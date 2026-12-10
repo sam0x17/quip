@@ -12,7 +12,9 @@
 //! has the free memory the load needs: the worker VRAM of the last full load
 //! of this preset and context plus a reserve, or without one the weights,
 //! the projector and a fixed overhead. Until then the dispatch waits, polling
-//! the GPU, with a message in the engine status.
+//! the GPU, with a message in the engine status. Once waiting, an unreadable
+//! GPU reading or a dip in available system memory is waited out too, the
+//! former for a minute at most.
 //!
 //! A load that spills, or that fails, is unloaded and waits the same way when
 //! the same load fit before or another compute process was on the GPU around
@@ -164,6 +166,19 @@ struct LoadState {
     failure: Option<Failure>,
 }
 
+/// One dispatch's progress through its GPU wait.
+#[derive(Default)]
+struct Dispatch {
+    /// The dispatch has waited at least once.
+    waited: bool,
+    /// Consecutive GPU readings that failed while it waited.
+    unreadable: u32,
+}
+
+/// Failed GPU readings in a row that a waiting dispatch tolerates: a minute
+/// at the 5-second poll.
+const UNREADABLE_READINGS: u32 = 12;
+
 /// How the GPU answered one admission check.
 enum Admit {
     /// Go ahead; with GPU offload, the reading that admitted the dispatch.
@@ -307,13 +322,14 @@ impl Loader {
     pub async fn ensure_loaded(&self, activity: &Activity) -> Result<(), LoadError> {
         let mut state = self.state.lock().await;
         let _waiting = Waiting(&self.waiting);
+        let mut dispatch = Dispatch::default();
         let mut wait: Option<GpuWait<'_>> = None;
         loop {
             let reading = match &wait {
                 Some(wait) => Some(wait.reading().await),
                 None => None,
             };
-            let message = match self.pass(&mut state).await {
+            let message = match self.pass(&mut state, &mut dispatch).await {
                 Ok(Pass::Wait(message)) => message,
                 Ok(Pass::Failed(failed)) => {
                     let message = failed.message.clone();
@@ -331,6 +347,7 @@ impl Loader {
                     return done.map(|_| ());
                 }
             };
+            dispatch.waited = true;
             if wait.is_none() {
                 wait = Some(activity.wait_for_gpu());
             }
@@ -341,7 +358,11 @@ impl Loader {
     }
 
     /// Admit, load and verify once.
-    async fn pass(&self, state: &mut LoadState) -> Result<Pass, LoadError> {
+    async fn pass(
+        &self,
+        state: &mut LoadState,
+        dispatch: &mut Dispatch,
+    ) -> Result<Pass, LoadError> {
         let started = Instant::now();
         let (mut progress, mut progressed) = (self.progress(), started);
         let mut requests = 0;
@@ -392,7 +413,7 @@ impl Loader {
                     }
                     // Even a loaded model never competes with another
                     // compute job.
-                    return Ok(match self.admit(None, None).await? {
+                    return Ok(match self.admit(None, None, dispatch).await? {
                         Admit::Wait(message) => Pass::Wait(message),
                         Admit::Go(_) => Pass::Ready,
                     });
@@ -424,7 +445,10 @@ impl Loader {
                             status: 400,
                         });
                     }
-                    match self.admit(self.need(), state.failure.as_ref()).await? {
+                    match self
+                        .admit(self.need(), state.failure.as_ref(), dispatch)
+                        .await?
+                    {
                         Admit::Wait(message) => return Ok(Pass::Wait(message)),
                         Admit::Go(gpu) => admitted = gpu,
                     }
@@ -485,20 +509,39 @@ impl Loader {
     }
 
     /// Check the dispatch against the GPU. Without GPU offload everything is
-    /// admitted.
+    /// admitted. Before the dispatch first waits, an unreadable GPU or low
+    /// system memory blocks it; once it waits, both are waited out, an
+    /// unreadable GPU for at most `UNREADABLE_READINGS` readings in a row.
     async fn admit(
         &self,
         need: Option<LoadNeed>,
         failure: Option<&Failure>,
+        dispatch: &mut Dispatch,
     ) -> Result<Admit, LoadError> {
         if self.offload.is_none() {
             return Ok(Admit::Go(None));
         }
-        let gpu = self
-            .gpu_state()
-            .await
-            .ok_or_else(|| LoadError::Host("could not verify NVIDIA GPU admission".into()))?;
+        let Some(gpu) = self.gpu_state().await else {
+            dispatch.unreadable += 1;
+            if dispatch.waited && dispatch.unreadable < UNREADABLE_READINGS {
+                return Ok(Admit::Wait(format!(
+                    "Quip could not read the GPU's memory and compute processes. It tries \
+                     again in {} seconds, and blocks the run after {} more failed readings in \
+                     a row.",
+                    self.timing.gpu_poll.as_secs(),
+                    UNREADABLE_READINGS - dispatch.unreadable
+                )));
+            }
+            return Err(LoadError::Host(
+                "could not verify NVIDIA GPU admission".into(),
+            ));
+        };
+        dispatch.unreadable = 0;
         match admission(&gpu, need) {
+            Admission::Refuse(message) if dispatch.waited => Ok(Admit::Wait(format!(
+                "{message}; {} GiB is available. Waiting for system memory.",
+                gib(gpu.available_ram_kib)
+            ))),
             Admission::Refuse(message) => Err(LoadError::Host(message)),
             Admission::Wait(message) => Ok(Admit::Wait(message)),
             Admission::Admit => Ok(
@@ -674,6 +717,13 @@ impl Loader {
             sleep(self.timing.poll).await;
         }
     }
+}
+
+/// KiB as GiB with one decimal, rounded down so a shortfall never reads as
+/// enough.
+fn gib(kib: u64) -> String {
+    let tenths = kib * 10 / (1024 * 1024);
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 fn gpu_facts(gpu: Option<&GpuState>) -> String {

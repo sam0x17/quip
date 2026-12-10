@@ -1174,6 +1174,70 @@ async fn a_recorded_load_needs_its_worker_vram_and_at_most_the_reserve_it_left()
 }
 
 #[tokio::test]
+async fn a_waiting_dispatch_waits_out_an_unreadable_gpu_for_a_minute() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.gpu.non_compute_mib = 2_048);
+    let result = harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            // nvidia-smi stalls once on a busy GPU.
+            harness.fake.with(|state| state.gpu.unreadable = true);
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "Quip could not read the GPU's memory and compute processes. It tries again in \
+                 5 seconds, and blocks the run after 11 more failed readings in a row."
+            );
+            // A good reading starts the count again.
+            harness.fake.with(|state| state.gpu.unreadable = false);
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            let message = harness.waiting().unwrap();
+            assert!(message.starts_with("GPU has 22,018 MiB free"), "{message}");
+            harness.fake.with(|state| state.gpu.unreadable = true);
+            harness.clock.poll_for(Duration::from_secs(55)).await;
+            let message = harness.waiting().unwrap();
+            assert!(
+                message.ends_with("after 1 more failed readings in a row."),
+                "{message}"
+            );
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await;
+    // The twelfth failed reading in a row blocks the run.
+    assert_eq!(result.unwrap_err(), "could not verify NVIDIA GPU admission");
+    assert_eq!(harness.fake.load_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_waiting_dispatch_waits_out_a_dip_in_available_system_memory() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| state.gpu.foreign = python(2_600));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            // The other job's host memory pushes available memory below
+            // 16 GiB for a while.
+            harness
+                .fake
+                .with(|state| state.gpu.available_ram_kib = 16 * 1024 * 1024 - 104_858);
+            harness.clock.poll_for(Duration::from_secs(60)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "llama.cpp needs 16 GiB of available system memory; 15.8 GiB is available. \
+                 Waiting for system memory."
+            );
+            harness.fake.with(|state| {
+                state.gpu.available_ram_kib = 64 * 1024 * 1024;
+                state.gpu.foreign.clear();
+            });
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
 async fn low_system_memory_or_an_unreadable_gpu_blocks_the_dispatch() {
     let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
     harness
