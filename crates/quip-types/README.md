@@ -18,6 +18,10 @@ a particular run lease. A preview is a snapshot; its partial tool arguments are
 never executable. Durable events have their own cursor. Blob upload and range
 read messages carry full-text storage independently of journal record limits.
 
+`GetActiveRun` requests a session's authoritative unfinished run. Paginated
+session queries use update time and ID as their cursor; paginated run queries
+order opaque IDs and do not establish creation chronology.
+
 `ToolFlags` holds Pi's `--tools`, `--exclude-tools`, `--no-tools`,
 `--no-builtin-tools` and `--no-mcp` choices for one chat, and `ToolSettings`
 the global `[tools]` settings table. `ToolFilter` resolves them for a chat and
@@ -26,10 +30,6 @@ settings exclusions apply to every chat. A child always keeps the agent tools
 that reach its parent, and `load_skill` follows `read` and `bash`. Names match
 as in Pi: an entry is an exact name, or a pattern in which `*` matches any run
 of characters.
-
-`GetActiveRun` requests a session's authoritative unfinished run. Paginated
-session queries use update time and ID as their cursor; paginated run queries
-order opaque IDs and do not establish creation chronology.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the
