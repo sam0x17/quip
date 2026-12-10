@@ -100,9 +100,21 @@ fn probe_plan_reports_this_host_without_a_daemon_or_engine() {
     assert_eq!(plan["backend"], backend);
     assert_eq!(plan["profile"], "setup");
     if cfg!(target_os = "linux") {
-        // Without an eligible GPU the plan says so instead of predicting.
+        // Without an eligible GPU the plan says so instead of predicting. An
+        // eligible GPU that other work is using gives the exact requirement
+        // instead, so this test passes whatever the GPU runs; the unit tests
+        // cover both with a fake inventory.
         let eligible = plan["eligibility"]["eligible"].as_bool().unwrap();
-        assert_eq!(plan["prediction"]["error"].is_null(), eligible, "{plan}");
+        let error = plan["prediction"]["error"].as_str();
+        if eligible {
+            assert!(
+                error.is_none_or(|error| error.starts_with("needs ")
+                    || error == "the GPU's free memory is unknown"),
+                "{plan}"
+            );
+        } else {
+            assert!(error.is_some(), "{plan}");
+        }
     }
 
     // Planning creates no state, settings or daemon files.
