@@ -12,6 +12,7 @@ mod exit;
 mod extension_cli;
 mod external_cli;
 mod goal_cli;
+mod import_cli;
 mod mcp_cli;
 mod migration_cli;
 mod model_cli;
@@ -387,14 +388,9 @@ enum SessionAction {
         #[arg(long, value_enum)]
         format: Option<ExportFormat>,
     },
-    /// Create a new chat from a Quip JSONL export or a Pi v3 session file.
-    Import {
-        path: PathBuf,
-        /// Directory the chat runs in. Defaults to the recorded directory when
-        /// it exists here, otherwise the current directory.
-        #[arg(long)]
-        cwd: Option<PathBuf>,
-    },
+    /// Create a new chat from a Quip JSONL export, a Pi v3 session file, or
+    /// a Claude Code session or Codex rollout (`--from`).
+    Import(import_cli::ImportArgs),
     /// Claude Code sessions and Codex threads on this machine.
     External {
         #[command(subcommand)]
@@ -576,13 +572,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Action::Session {
-            command: SessionAction::Import { path, cwd },
-        } => {
-            let mut client = Client::connect(&paths).await?;
-            let receipt =
-                quip_runtime::import_session(&mut client, &paths, &path, cwd.as_deref()).await?;
-            println!("{}", serde_json::to_string_pretty(&receipt)?);
-        }
+            command: SessionAction::Import(args),
+        } => import_cli::run(&paths, args).await?,
         action => {
             let mut client = Client::connect(&paths).await?;
             let request = match action {
@@ -1026,7 +1017,7 @@ async fn session_action(
             limit,
         },
         SessionAction::Export { .. }
-        | SessionAction::Import { .. }
+        | SessionAction::Import(_)
         | SessionAction::External { .. } => {
             unreachable!("transfers are handled before request dispatch")
         }
@@ -1153,9 +1144,58 @@ mod tests {
         assert!(matches!(
             arguments.command,
             Some(Action::Session {
-                command: SessionAction::Import { path, cwd: Some(cwd) }
+                command: SessionAction::Import(import_cli::ImportArgs { path: Some(path), cwd: Some(cwd), from: None, .. })
             }) if path == std::path::Path::new("chat.jsonl") && cwd == std::path::Path::new("/tmp")
         ));
+        let arguments = Arguments::try_parse_from([
+            "quip",
+            "session",
+            "import",
+            "--from",
+            "codex",
+            "--session-id",
+            "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b",
+            "--fill",
+            "0.7",
+            "--budget-tokens",
+            "40000",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::Import(import_cli::ImportArgs {
+                    path: None,
+                    from: Some(external_cli::ExternalSource::Codex),
+                    session_id: Some(_),
+                    budget_tokens: Some(40_000),
+                    dry_run: true,
+                    json: true,
+                    ..
+                })
+            })
+        ));
+        for invalid in [
+            vec!["quip", "session", "import", "--session-id", "x"],
+            vec!["quip", "session", "import", "--latest"],
+            vec![
+                "quip", "session", "import", "--from", "claude", "f.jsonl", "--latest",
+            ],
+            vec![
+                "quip",
+                "session",
+                "import",
+                "--from",
+                "claude",
+                "--cwd",
+                "/tmp",
+                "--use-recorded-cwd",
+            ],
+        ] {
+            assert!(Arguments::try_parse_from(&invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

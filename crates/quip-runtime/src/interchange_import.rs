@@ -706,3 +706,52 @@ pub fn import_report(
     }
     report
 }
+
+/// Whether a file given to `quip session import FILE` is a Claude Code
+/// session or a Codex rollout, judged from its name and first lines. `None`
+/// leaves it to the Quip and Pi importers.
+pub fn sniff_transcript(path: &Path) -> io::Result<Option<ExternalAgent>> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if name.ends_with(".zst") {
+        return Ok(Some(ExternalAgent::Codex));
+    }
+    let Some(head) = scan::read_first_line(path, 1024 * 1024)? else {
+        return Ok(None);
+    };
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(rename = "sessionId")]
+        session_id: Option<Value>,
+    }
+    let probe = serde_json::from_slice::<Probe>(&head).ok();
+    if probe
+        .as_ref()
+        .is_some_and(|probe| probe.kind.as_deref() == Some("session_meta"))
+    {
+        return Ok(Some(ExternalAgent::Codex));
+    }
+    if parse_rollout_file_name(name).is_some() {
+        return Ok(Some(ExternalAgent::Codex));
+    }
+    if probe
+        .as_ref()
+        .is_some_and(|probe| probe.session_id.is_some())
+    {
+        return Ok(Some(ExternalAgent::ClaudeCode));
+    }
+    // A Claude session can open with lines that carry no session id, such
+    // as a title or a file-history snapshot; its name is its id.
+    let claude_named = name
+        .strip_suffix(".jsonl")
+        .is_some_and(claude::is_session_id);
+    let quip_or_pi = probe
+        .as_ref()
+        .and_then(|probe| probe.kind.as_deref())
+        .is_some_and(|kind| matches!(kind, "quip_session" | "session"));
+    Ok((claude_named && !quip_or_pi).then_some(ExternalAgent::ClaudeCode))
+}
