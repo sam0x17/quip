@@ -34,7 +34,7 @@ pub(crate) fn settings_path(paths: &RuntimePaths) -> String {
 
 /// The refusal for a deleted chat, which names the command that restores a
 /// persistent one.
-pub(crate) fn deleted(session_id: SessionId, ephemeral: bool) -> ProtocolError {
+fn deleted(session_id: SessionId, ephemeral: bool) -> ProtocolError {
     protocol(
         ErrorCode::NotFound,
         // An ephemeral chat cannot be restored.
