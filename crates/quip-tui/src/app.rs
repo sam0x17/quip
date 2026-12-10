@@ -15,6 +15,7 @@ mod search;
 mod service;
 mod settings;
 mod shell;
+mod thinking;
 mod transfer;
 mod tree;
 
@@ -292,11 +293,13 @@ pub(crate) async fn run(
     }
     app.logo_frame = 0;
     let size = terminal.terminal.size()?;
-    terminal.finish(
+    let finished = terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
-    )
+    );
+    app.thinking_save.finish().await;
+    finished
 }
 
 /// Hold the front face between turns. The event loop sleeps until the next
@@ -375,6 +378,7 @@ struct App {
     input: input::Input,
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
+    thinking_save: thinking::ThinkingSave,
     settings: Option<settings::Modal>,
     models: models::Controls,
     tree: Option<tree::Picker>,
@@ -456,6 +460,7 @@ impl Default for App {
             input: input::Input::default(),
             paths: None,
             settings_source: None,
+            thinking_save: Default::default(),
             settings: None,
             models: models::Controls::default(),
             tree: None,

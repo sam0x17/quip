@@ -156,7 +156,9 @@ Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
 mode also accepts clicks. Choose **Save and apply changes** to save the draft.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
-in the current client.
+in the current client. Ctrl-T also saves its choice as the thinking default, as
+Pi saves `hideThinkingBlock`: only that field changes, the latest choice is
+saved last, and a failed save is silent. Ctrl-O is not saved, as in Pi.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
@@ -742,7 +744,7 @@ replay and print output.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
