@@ -16,6 +16,8 @@ mod message;
 mod protocol;
 mod transfer;
 
+pub mod skill_block;
+
 pub use agent::*;
 pub use appearance::Appearance;
 pub use chat_models::*;
