@@ -978,13 +978,20 @@ an already loaded body. Configure discovery in the `[skills]` table using
 Each chat records the revision of its environment snapshot, starting at 1, and
 `quip session show` prints it once it changes. The journal can already replace
 a chat's snapshot, optionally moving its stored directory, and record a
-directory override that execution uses while the stored directory is missing.
-Both can carry the chat's agent chats along. No client sends these changes
-yet; the refresh and missing-directory commands that will are still to come.
-The first such change advances the journal to schema 12 and saves a verified
-backup of the previous schema. A build from before environment bindings refuses
-that journal by its schema version, so use a schema 12 binary when rolling back,
-or restore the backup.
+directory override for a chat whose stored directory is missing. Both can
+carry the chat's agent chats along. No client sends these changes yet, and
+execution still runs every chat in its stored directory. The refresh and
+missing-directory commands, and execution in the override directory, are still
+to come. Once the journal holds bindings, `quip migration bind-session` binds
+an imported chat the way a refresh into the new directory does, agent chats
+included. Before that, it changes only the chat and records no revision.
+
+The first refresh or override takes the environment-binding schema step and
+saves a verified backup of the previous schema; a refused change takes no step
+and writes no backup. A build from before environment bindings refuses the
+journal by its schema version. This build accepts it but ignores overrides, so
+once a newer build has set an override, roll back only to a build that runs
+chats in their override directory, or restore the backup.
 
 ### Project instructions and prompt templates
 

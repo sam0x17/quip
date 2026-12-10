@@ -118,15 +118,21 @@ flag. On restart, `recover_interrupted` marks outstanding intents unknown.
 `uncertain_ephemeral_effects` lists these IDs for manual reconciliation.
 
 `RefreshSessionEnvironment` binds a chat to a new environment snapshot.
-`SetSessionCwdOverride` records a directory that execution uses while the
-stored one is missing. Both refuse deleted chats and stale metadata revisions.
-With `descendants`, a refresh also rebinds the agent chats that still share the
-previous snapshot. With a new directory it moves the agent chats that work in
-the chat's own directory, and an override reaches the same chats. A research or
-shared agent spawned while its parent runs under an override gets the same
-override. Worktree children keep their directory. The first such change advances the journal to
-schema 12 after a backup, so older builds refuse the journal instead of
-dropping the binding.
+`SetSessionCwdOverride` records a directory for execution to use while the
+stored one is missing; the runtime does not use it yet. Both refuse deleted
+chats and stale metadata revisions. With `descendants`, a refresh also rebinds
+the agent chats that still share the previous snapshot. With a new directory
+it moves the agent chats that work in the chat's own directory, and an
+override reaches the same chats. A research or shared agent spawned while its
+parent runs under an override gets the same override. Worktree children keep
+their directory.
+
+The first such change takes the environment-binding schema step after a
+backup, so older builds refuse the journal instead of dropping the binding.
+The change takes the step itself, after its checks, so a refused change writes
+no backup and a change applied in a goal operation takes the step too. Once
+the step is taken, `bind_imported_environment` records an offline binding as a
+refresh into the new directory.
 
 `ForkSession` can name the copy's directory and snapshot. Without them the copy
 takes the source's effective directory, override included, and its snapshot.

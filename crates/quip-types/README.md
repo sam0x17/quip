@@ -33,7 +33,7 @@ of characters.
 
 `Session::binding` records the revision, time and source of a chat's
 environment snapshot. After Pi's "Continue in", it also holds a `cwd_override`
-that execution uses while the stored `cwd` stays the chat's identity. A chat
+for execution to use while the stored `cwd` stays the chat's identity. A chat
 without a binding is at revision 1, with a source derived from its parent.
 `RefreshSessionEnvironment` and `SetSessionCwdOverride` change the binding, and
 `SessionEnvironmentBound` and `SessionDirectoryChanged` record each change.
