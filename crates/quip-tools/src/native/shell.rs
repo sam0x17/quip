@@ -612,7 +612,8 @@ fn validate_environment(context: &ToolContext) -> Result<(), ToolError> {
 }
 
 fn process_identity(pid: Pid, group: Pid) -> io::Result<ProcessIdentity> {
-    let (start_identity, boot_identity) = platform_identity(pid.as_raw_nonzero().get())?;
+    let (start_identity, boot_identity) =
+        super::process::platform_identity(pid.as_raw_nonzero().get())?;
     Ok(ProcessIdentity {
         pid: pid.as_raw_nonzero().get() as u32,
         start_identity,
@@ -717,38 +718,16 @@ fn group_snapshot(group: Pid, command: Pid) -> io::Result<Vec<GroupMember>> {
     Ok(members)
 }
 
-#[cfg(target_os = "linux")]
-fn platform_identity(pid: i32) -> io::Result<(String, String)> {
-    use std::io::Read;
-    let mut stat = Vec::new();
-    std::fs::File::open(format!("/proc/{pid}/stat"))?
-        .take(16_385)
-        .read_to_end(&mut stat)?;
-    if stat.len() > 16_384 {
-        return Err(io::Error::other("process stat exceeds its limit"));
-    }
-    let start = parse_linux_stat(&stat)?.start_ticks;
-    let mut boot = String::new();
-    std::fs::File::open("/proc/sys/kernel/random/boot_id")?
-        .take(129)
-        .read_to_string(&mut boot)?;
-    let boot = boot.trim();
-    if boot.is_empty() || boot.len() > 128 {
-        return Err(io::Error::other("boot identity is invalid"));
-    }
-    Ok((format!("linux-start-ticks:{start}"), boot.into()))
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct LinuxStat {
+    pub(super) state: u8,
+    pub(super) process_group: i32,
+    pub(super) threads: u64,
+    pub(super) start_ticks: u64,
 }
 
 #[cfg(any(target_os = "linux", test))]
-struct LinuxStat {
-    state: u8,
-    process_group: i32,
-    threads: u64,
-    start_ticks: u64,
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_stat(raw: &[u8]) -> io::Result<LinuxStat> {
+pub(super) fn parse_linux_stat(raw: &[u8]) -> io::Result<LinuxStat> {
     let tail = raw
         .iter()
         .rposition(|byte| *byte == b')')
@@ -772,27 +751,6 @@ fn parse_linux_stat(raw: &[u8]) -> io::Result<LinuxStat> {
             .parse()
             .map_err(|_| io::Error::other("process start identity is invalid"))?,
     })
-}
-
-#[cfg(target_os = "macos")]
-fn platform_identity(pid: i32) -> io::Result<(String, String)> {
-    use sysctl::Sysctl;
-    let info = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0)
-        .map_err(|_| io::Error::other("process start identity is unavailable"))?;
-    let boot = sysctl::Ctl::new("kern.bootsessionuuid")
-        .and_then(|ctl| ctl.value_string())
-        .map_err(|_| io::Error::other("boot identity is unavailable"))?;
-    let boot = boot.trim();
-    if boot.is_empty() || boot.len() > 128 || info.pbi_start_tvsec == 0 {
-        return Err(io::Error::other("process identity is invalid"));
-    }
-    Ok((
-        format!(
-            "macos-start:{}:{}",
-            info.pbi_start_tvsec, info.pbi_start_tvusec
-        ),
-        boot.into(),
-    ))
 }
 
 #[cfg(test)]

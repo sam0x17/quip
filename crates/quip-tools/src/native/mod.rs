@@ -6,6 +6,7 @@ mod gate;
 mod git;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod process;
 mod search;
 mod shell;
 mod shell_guard;
