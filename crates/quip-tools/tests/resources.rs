@@ -1,6 +1,7 @@
 #![cfg(feature = "native")]
 
 use quip_tools::resources::ProjectResources;
+use quip_types::ResourceScope;
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -158,6 +159,45 @@ fn project_templates_precede_global_templates_and_cli_paths_fill_missing_names()
             .filter(|d| d.contains("/review already loaded"))
             .count(),
         4
+    );
+    let scope = |name: &str| {
+        inventory
+            .templates
+            .iter()
+            .find(|template| template.name == name)
+            .unwrap()
+            .scope
+    };
+    for (name, expected) in [
+        ("review", ResourceScope::Project),
+        ("link", ResourceScope::Project),
+        ("global", ResourceScope::User),
+        (".named", ResourceScope::User),
+        ("one file", ResourceScope::User),
+    ] {
+        assert_eq!(scope(name), Some(expected), "{name}");
+    }
+}
+
+#[test]
+fn a_prompt_path_inside_the_project_prompts_is_a_user_template() {
+    // Discovery skips dotfiles in .quip/prompts, so this template comes
+    // only from the global prompt_paths.
+    let f = Fixture::new();
+    let hidden = put(f.project.join(".quip/prompts/.hidden.md"), "hidden body");
+    put(f.project.join(".quip/prompts/shown.md"), "shown body");
+    let inventory = f.load(&f.project, &[hidden]).manifest();
+    let scopes: Vec<_> = inventory
+        .templates
+        .iter()
+        .map(|template| (template.name.as_str(), template.scope))
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            (".hidden", Some(ResourceScope::User)),
+            ("shown", Some(ResourceScope::Project)),
+        ]
     );
 }
 

@@ -2,7 +2,7 @@
 mod template;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use quip_types::{MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceInventory};
+use quip_types::{MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceInventory, ResourceScope};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -38,6 +38,10 @@ pub struct ProjectResources {
 }
 
 impl ProjectResources {
+    /// Templates in the working directory's `.quip/prompts` and `.pi/prompts`
+    /// are `project` templates. Those in the Quip config and Pi agent
+    /// directories, and the `extra_prompts` from the global `prompt_paths`,
+    /// are `user` templates, as Pi files global settings.
     pub fn load(
         cwd: &Path,
         config: &Path,
@@ -63,20 +67,24 @@ impl ProjectResources {
         // Pi's package-manager rank places project auto-discovery before user auto-discovery.
         // The resource loader appends additional CLI template paths after those ranked entries.
         let roots = [
-            Some(cwd.join(".quip/prompts")),
-            Some(cwd.join(".pi/prompts")),
-            Some(config.join("prompts")),
-            pi.map(|p| p.join("prompts")),
+            Some((cwd.join(".quip/prompts"), ResourceScope::Project)),
+            Some((cwd.join(".pi/prompts"), ResourceScope::Project)),
+            Some((config.join("prompts"), ResourceScope::User)),
+            pi.map(|p| (p.join("prompts"), ResourceScope::User)),
         ];
         let mut seen = BTreeSet::new();
-        for (path, explicit) in roots
+        for (path, scope, explicit) in roots
             .into_iter()
             .flatten()
-            .map(|p| (p, false))
-            .chain(extra_prompts.iter().map(|p| (cwd.join(p), true)))
+            .map(|(path, scope)| (path, scope, false))
+            .chain(
+                extra_prompts
+                    .iter()
+                    .map(|p| (cwd.join(p), ResourceScope::User, true)),
+            )
         {
             if seen.insert((path.clone(), explicit)) {
-                resources.collect(&path, explicit, &mut budget);
+                resources.collect(&path, scope, explicit, &mut budget);
             }
         }
         resources
@@ -215,7 +223,7 @@ impl ProjectResources {
         None
     }
 
-    fn collect(&mut self, path: &Path, explicit: bool, budget: &mut Budget) {
+    fn collect(&mut self, path: &Path, scope: ResourceScope, explicit: bool, budget: &mut Budget) {
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(e) if !explicit && e.kind() == io::ErrorKind::NotFound => return,
@@ -225,7 +233,7 @@ impl ProjectResources {
             }
         };
         if meta.is_file() && explicit && markdown(path) {
-            self.prompt_file(path, budget);
+            self.prompt_file(path, scope, budget);
             return;
         }
         if !meta.is_dir() {
@@ -273,7 +281,7 @@ impl ProjectResources {
         }
         files.sort();
         for file in files {
-            self.prompt_file(&file, budget);
+            self.prompt_file(&file, scope, budget);
         }
     }
 
@@ -297,7 +305,7 @@ impl ProjectResources {
         rules.build().map_err(|_| "invalid prompt ignore rules")
     }
 
-    fn prompt_file(&mut self, path: &Path, budget: &mut Budget) {
+    fn prompt_file(&mut self, path: &Path, scope: ResourceScope, budget: &mut Budget) {
         let Some(name) = path.file_stem().and_then(|p| p.to_str()) else {
             self.warn(path, "invalid UTF-8 in prompt template name");
             return;
@@ -339,6 +347,7 @@ impl ProjectResources {
                     path: path.to_string_lossy().into_owned(),
                     description,
                     argument_hint,
+                    scope: Some(scope),
                 };
                 // Bound the actual wire size, including escapes in user-authored metadata.
                 let size = serde_json::to_vec(&info)

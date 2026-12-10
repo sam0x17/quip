@@ -578,6 +578,7 @@ mod tests {
             description: "Review the changes".into(),
             argument_hint: Some("<branch>".into()),
             path: "fixture.md".into(),
+            scope: None,
         };
         let mut menu = Menu::default();
         menu.set_templates(&[template("Review-λ"), template("reload"), template("pause")]);
@@ -610,6 +611,7 @@ mod tests {
             description: "Expand a greeting".into(),
             argument_hint: None,
             path: "fixture.md".into(),
+            scope: None,
         }]);
         menu.set_extension_commands(&[quip_types::ExtensionCommandInfo {
             extension: "hello".into(),
@@ -734,6 +736,7 @@ mod tests {
             description: String::new(),
             argument_hint: None,
             path: "fixture.md".into(),
+            scope: None,
         }]);
         menu.refresh("/bare");
         let rows: Vec<_> = menu

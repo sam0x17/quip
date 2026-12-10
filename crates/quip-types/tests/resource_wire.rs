@@ -23,6 +23,7 @@ fn inventories_read_across_the_added_fields_in_both_directions() {
     });
     let read: ResourceInventory = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(read.templates[0].name, "review");
+    assert_eq!(read.templates[0].scope, None);
     assert!(read.skills.is_empty() && read.extensions.is_empty());
     assert!(read.prompt_diagnostics.is_empty() && read.context_diagnostics.is_empty());
     assert!(read.skill_diagnostics.is_empty());
@@ -49,6 +50,10 @@ fn inventories_read_across_the_added_fields_in_both_directions() {
         collision: None,
     };
     let full = ResourceInventory {
+        templates: vec![PromptTemplateInfo {
+            scope: Some(ResourceScope::Project),
+            ..read.templates[0].clone()
+        }],
         prompt_diagnostics: vec![warning("invalid front matter")],
         context_diagnostics: vec![ResourceDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -82,6 +87,7 @@ fn inventories_read_across_the_added_fields_in_both_directions() {
         ..read
     };
     let wire = round_trip(&full);
+    assert_eq!(wire["templates"][0]["scope"], "project");
     assert_eq!(wire["skills"][0]["scope"], "user");
     assert_eq!(wire["skill_diagnostics"][0]["severity"], "warning");
     assert_eq!(wire["context_diagnostics"][0]["severity"], "error");
@@ -118,6 +124,7 @@ fn todays_inventory_stays_within_the_budget_at_discoverys_caps() {
         description: escaped(1024),
         argument_hint: Some(escaped(256)),
         path: path.clone(),
+        scope: Some(ResourceScope::Project),
     };
     let templates = (1024 * 1024) / wire_bytes(&template);
     let inventory = ResourceInventory {

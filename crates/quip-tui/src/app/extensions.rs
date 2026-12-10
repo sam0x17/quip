@@ -216,6 +216,7 @@ mod tests {
             description: String::new(),
             argument_hint: None,
             path: "hello.md".into(),
+            scope: None,
         }];
 
         let (actions, mut messages) = mpsc::channel(4);

@@ -45,6 +45,13 @@ pub struct PromptTemplateInfo {
     pub description: String,
     pub argument_hint: Option<String>,
     pub path: String,
+    /// The template's listing group: `project` for the working directory's
+    /// `.quip/prompts` and `.pi/prompts`, `user` for the Quip config and Pi
+    /// agent directories and the global `prompt_paths`, as Pi files global
+    /// settings, and `path` for a path given on the command line. A daemon
+    /// that predates it leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ResourceScope>,
 }
 
 /// Pi's three listing groups. Entries from global settings are `user`;

@@ -8,7 +8,8 @@
 use super::{App, collate::locale_compare};
 use crate::transcript::safe_text;
 use quip_types::{
-    DiagnosticSeverity, ResourceCollision, ResourceDiagnostic, ResourceInventory, ResourceScope,
+    DiagnosticSeverity, PromptTemplateInfo, ResourceCollision, ResourceDiagnostic,
+    ResourceInventory, ResourceScope,
 };
 use ratatui::{
     style::Style,
@@ -241,7 +242,7 @@ impl Listing<'_> {
                         .iter()
                         .map(|template| Entry {
                             path: &template.path,
-                            scope: self.template_scope(&template.path),
+                            scope: self.template_scope(template),
                             package: None,
                             label: format!("/{}", template.name),
                         })
@@ -360,11 +361,21 @@ impl Listing<'_> {
         }
     }
 
+    /// A template's group, as the daemon sends it. A daemon that predates
+    /// the field leaves it out, and the group is then guessed from the path.
+    fn template_scope(&self, template: &PromptTemplateInfo) -> ResourceScope {
+        template
+            .scope
+            .unwrap_or_else(|| self.guessed_template_scope(&template.path))
+    }
+
     /// Templates from the working directory's `.quip/prompts` and
     /// `.pi/prompts` are `project`, as Pi's project prompts are. The others,
     /// from the Quip config and Pi agent directories and from global
-    /// `prompt_paths`, are `user`.
-    fn template_scope(&self, path: &str) -> ResourceScope {
+    /// `prompt_paths`, are `user`. A `prompt_paths` entry inside the
+    /// project's prompt directories counts as `project` here, which is why a
+    /// daemon sends each template's group.
+    fn guessed_template_scope(&self, path: &str) -> ResourceScope {
         let parent = Path::new(path).parent();
         let project = self.cwd.is_some_and(|cwd| {
             [".quip/prompts", ".pi/prompts"]
@@ -394,7 +405,7 @@ impl Listing<'_> {
         for template in &inventory.templates {
             map.insert(
                 template.path.as_str(),
-                (self.template_scope(&template.path), None),
+                (self.template_scope(template), None),
             );
         }
         for source in &self.client.sources {

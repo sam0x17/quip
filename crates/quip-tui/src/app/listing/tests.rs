@@ -58,6 +58,7 @@ fn template(name: &str, path: &str) -> PromptTemplateInfo {
         description: String::new(),
         argument_hint: None,
         path: path.into(),
+        scope: None,
     }
 }
 
@@ -454,6 +455,56 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
 }
 
 #[test]
+fn a_template_lists_in_the_group_the_daemon_sends() {
+    let sent = |name: &str, path: &str, scope| PromptTemplateInfo {
+        scope: Some(scope),
+        ..template(name, path)
+    };
+    let inventory = ResourceInventory {
+        templates: vec![
+            // A global prompt_paths entry inside the project's prompts.
+            sent(
+                ".hidden",
+                "/home/u/proj/.quip/prompts/.hidden.md",
+                ResourceScope::User,
+            ),
+            sent("cli", "/tmp/cli.md", ResourceScope::Path),
+            sent(
+                "local",
+                "/home/u/proj/.quip/prompts/local.md",
+                ResourceScope::Project,
+            ),
+            // From a daemon that predates the field.
+            template("guessed", "/home/u/proj/.pi/prompts/guessed.md"),
+        ],
+        prompt_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/tmp/cli.md"),
+            "unused argument hint",
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&listing(&inventory, &[], &NO_CLIENT).rows(100, true)),
+        [
+            "[Prompts]",
+            "  project",
+            "    /guessed",
+            "    /local",
+            "  user",
+            "    /.hidden",
+            "  path",
+            "    /cli",
+            "",
+            "[Prompt conflicts]",
+            "  path /tmp/cli.md",
+            "    unused argument hint",
+            "",
+        ]
+    );
+}
+
+#[test]
 fn working_directory_templates_are_project_templates() {
     let inventory = ResourceInventory::default();
     let listing = listing(&inventory, &[], &NO_CLIENT);
@@ -465,14 +516,14 @@ fn working_directory_templates_are_project_templates() {
         ("/home/u/.quip/prompts/a.md", ResourceScope::User),
         ("/home/u/.pi/agent/prompts/a.md", ResourceScope::User),
     ] {
-        assert_eq!(listing.template_scope(path), scope, "{path}");
+        assert_eq!(listing.guessed_template_scope(path), scope, "{path}");
     }
     let unknown = Listing {
         cwd: None,
         ..listing
     };
     assert_eq!(
-        unknown.template_scope("/home/u/proj/.pi/prompts/a.md"),
+        unknown.guessed_template_scope("/home/u/proj/.pi/prompts/a.md"),
         ResourceScope::User
     );
 }

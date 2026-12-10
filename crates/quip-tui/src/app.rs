@@ -2986,6 +2986,7 @@ mod tests {
                 description: "Review changes".into(),
                 argument_hint: Some("<branch>".into()),
                 path: "/project/.pi/prompts/review.md".into(),
+                scope: None,
             }],
             diagnostics: vec!["fixture warning".into()],
             ..Default::default()
