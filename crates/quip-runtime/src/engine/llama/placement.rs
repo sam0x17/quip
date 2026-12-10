@@ -25,7 +25,9 @@
 //!    means the record is stale, and the full load replaces it.
 //!
 //! The thresholds hold only for the llama.cpp revision they were measured on,
-//! `b13085` (`aa16847d7`); a test fails when the backend pin changes.
+//! `b13085` (`aa16847d7`); a test fails when the backend pin changes. The
+//! capacity profile's preset digest includes the rules through
+//! [`rules_identity`], so changing one makes Linux capacity receipts stale.
 //!
 //! A load is full when every available signal says so and at least two are
 //! available, or when only the RSS signal is available and says so. Any spill
@@ -58,6 +60,21 @@ const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 const MIB: u64 = 1024 * 1024;
+/// The version of how the verdict combines its signals. Bump it with any
+/// change to [`classify`] or to the signal sources that the thresholds below
+/// do not show, so receipts measured under the old rules become stale.
+const RULES_VERSION: u32 = 1;
+/// The router's `CUDA0` model bytes must reach this share of the GPU bytes.
+const MINIMUM_GPU_PERCENT: u128 = 99;
+/// The router's `Host` model bytes must stay within this share of the
+/// host-side file bytes.
+const MAXIMUM_HOST_PERCENT: u128 = 105;
+/// The worker's file-backed RSS must stay below the GPU bytes divided by this.
+const FILE_RESIDENT_DIVISOR: u64 = 4;
+/// The worker VRAM band: the larger of the expected size divided by this
+/// (0.5%) and the minimum below.
+const VRAM_TOLERANCE_DIVISOR: u64 = 200;
+const VRAM_TOLERANCE_MINIMUM_MIB: u64 = 128;
 
 /// The llama.cpp source revision (`b13085`) these placement rules were
 /// measured on. The MTP exclusion, the tolerances and the file-backed RSS
@@ -65,6 +82,18 @@ const MIB: u64 = 1024 * 1024;
 /// backend pin must recheck them on hardware before this constant follows it.
 #[cfg(test)]
 const RULES_BACKEND_REVISION: &str = "aa16847d7c49c1094d076dc8e1cdd2413b485a98";
+
+/// The rules a full-offload verdict rests on: the signals, their thresholds
+/// and how they combine. The capacity profile's preset digest includes them,
+/// so a receipt whose loads were judged full under other rules is stale.
+pub(super) fn rules_identity() -> String {
+    format!(
+        "placement-rules-v{RULES_VERSION} memory_report:cuda0>={MINIMUM_GPU_PERCENT}%,\
+         host<={MAXIMUM_HOST_PERCENT}% rss_file:<gpu/{FILE_RESIDENT_DIVISOR} \
+         worker_vram:max(expected/{VRAM_TOLERANCE_DIVISOR},{VRAM_TOLERANCE_MINIMUM_MIB}MiB) \
+         full:all-agree-and-two-or-rss-only"
+    )
+}
 
 /// Where full offload puts the weights file's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,15 +134,15 @@ impl WeightPlacement {
     // With fit off llama.cpp moves no tensor to the CPU at all, so this
     // signal is a backstop.
     fn minimum_gpu(self) -> u64 {
-        (u128::from(self.gpu_bytes) * 99 / 100) as u64
+        (u128::from(self.gpu_bytes) * MINIMUM_GPU_PERCENT / 100) as u64
     }
 
     fn maximum_host(self) -> u64 {
-        (u128::from(self.host_bytes) * 105 / 100) as u64
+        (u128::from(self.host_bytes) * MAXIMUM_HOST_PERCENT / 100) as u64
     }
 
     fn maximum_file_resident(self) -> u64 {
-        self.gpu_bytes / 4
+        self.gpu_bytes / FILE_RESIDENT_DIVISOR
     }
 }
 
@@ -145,7 +174,7 @@ impl WorkerVram {
     /// spread that includes the creep after new request shapes, and the
     /// measured spill sat 175 MiB below a full load.
     fn tolerance_mib(self) -> u64 {
-        (self.expected_mib / 200).max(128)
+        (self.expected_mib / VRAM_TOLERANCE_DIVISOR).max(VRAM_TOLERANCE_MINIMUM_MIB)
     }
 
     fn minimum_mib(self) -> u64 {

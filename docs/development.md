@@ -195,7 +195,9 @@ records the largest stable context, its date, and the profile it applies to:
   GPU's UUID and the NVIDIA driver version on Linux;
 - the backend release, with a digest of the launch settings that change what
   the backend allocates, apart from the context and output sizes. For
-  llama.cpp it also names the server binary and the CUDA runtime;
+  llama.cpp it also names the server binary and the CUDA runtime, and the
+  digest covers the installed tier's files and the rules that judge a load
+  fully on the GPU;
 - the model weights and, for GGUF weights, the installed quantization tier;
 - the instance count and PLE offload.
 

@@ -103,6 +103,33 @@ fn a_load_is_full_only_when_the_signals_say_so() {
 }
 
 #[test]
+fn the_rules_identity_names_every_threshold_and_the_rules_version() {
+    // The llama.cpp capacity preset digest includes this text, so a change
+    // here invalidates every Linux capacity receipt. Change a threshold
+    // through its constant; bump RULES_VERSION for any other rule change.
+    assert_eq!(
+        rules_identity(),
+        "placement-rules-v1 memory_report:cuda0>=99%,host<=105% rss_file:<gpu/4 \
+         worker_vram:max(expected/200,128MiB) full:all-agree-and-two-or-rss-only"
+    );
+    assert_eq!(EXPECTED.minimum_gpu(), EXPECTED.gpu_bytes * 99 / 100);
+    assert_eq!(EXPECTED.maximum_file_resident(), EXPECTED.gpu_bytes / 4);
+    let band = WorkerVram {
+        used_mib: 0,
+        expected_mib: 22_944,
+    };
+    assert_eq!(band.tolerance_mib(), 128);
+    assert_eq!(
+        WorkerVram {
+            expected_mib: 40_000,
+            ..band
+        }
+        .tolerance_mib(),
+        200
+    );
+}
+
+#[test]
 fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
     use quip_models::catalog::{LLAMA_CPP_CANDIDATE_REVISION, MODEL_CATALOG, linux_model_files};
     // The rules hold for the measured backend only. A new pin fails here

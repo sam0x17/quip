@@ -669,8 +669,9 @@ impl PresetText {
 /// A digest of the launch settings that change what a GPU worker allocates,
 /// for the capacity profile's backend revision: the preset without
 /// `ctx-size` and `predict`, which the capacity receipt decides, the router's
-/// arguments, the per-image token limit, and where full offload puts the
-/// installed tier's weights and projector. `files` are that tier's files.
+/// arguments, the per-image token limit, where full offload puts the
+/// installed tier's weights and projector, and the placement rules that judge
+/// a load full. `files` are that tier's files.
 pub(crate) fn capacity_preset_digest(
     model_id: &str,
     files: quip_models::catalog::LinuxModelFiles,
@@ -704,6 +705,7 @@ fn capacity_digest(preset: &str, placement: WeightPlacement) -> String {
         &ROUTER_ARGUMENTS.join(" "),
         &images,
         &placement,
+        &placement::rules_identity(),
     ])
 }
 
