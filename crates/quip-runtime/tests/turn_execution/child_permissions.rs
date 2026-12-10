@@ -1,8 +1,11 @@
 //! A child stores the cap its spawner gave it, never the settings of the
-//! moment it started, so a request above the settings is kept for them to
-//! reach later, and a request that names only some permissions keeps the
-//! spawner's for the rest. The model reads what a child can use now, and
-//! when its own request made the cap narrower than the spawner's.
+//! moment it started: one started without permissions widens with the
+//! settings, one restricted on purpose or by a research workspace does not,
+//! a request above the settings is kept for them to reach later, and a
+//! request that names only some permissions keeps the spawner's for the
+//! rest. The model reads what a child can use now, and when its own request
+//! made the cap narrower than the spawner's. A child that may write the
+//! shared directory counts as its writer whatever the settings allow.
 use super::permissions_live::{NO_SHELL, advertised, begin, saved, say, set_permissions, start};
 use super::*;
 use quip_runtime::SettingsStore;
@@ -69,6 +72,35 @@ fn shell(request: &Value) -> bool {
     advertised(request, "bash")
 }
 
+async fn user_spawn(
+    client: &mut Client,
+    parent: SessionId,
+    objective: &str,
+    workspace: AgentWorkspaceChoice,
+    permissions: Option<AgentPermissions>,
+) -> AgentRecord {
+    let spawn = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            objective: objective.into(),
+            model: None,
+            name: None,
+            permissions: permissions.map(Into::into),
+            workspace: Some(workspace),
+        })),
+    };
+    let ServerResult::AgentCommand(receipt) =
+        ask(client, ClientAction::AgentCommand(Box::new(spawn))).await
+    else {
+        panic!("expected a spawn receipt");
+    };
+    let AgentCommandResult::Agent(child) = receipt.result else {
+        panic!("expected a child");
+    };
+    *child
+}
+
 /// A parent's children, oldest first.
 async fn children(client: &mut Client, parent: SessionId) -> Vec<AgentRecord> {
     let ServerResult::Agents(children) = ask(
@@ -98,6 +130,86 @@ fn set_default_workspace(store: &SettingsStore, workspace: AgentWorkspaceChoice)
     let mut settings = snapshot.settings;
     settings.agents.default_workspace = workspace;
     store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// Under read-only settings, a child started without permissions
+/// stores full access, a sibling given read-only permissions on purpose
+/// and one in a research workspace store read-only. The user's widening
+/// reaches the first child's running turn and the child it starts then,
+/// and not the siblings.
+#[tokio::test]
+async fn a_widening_reaches_a_child_that_left_its_permissions_out_and_not_restricted_siblings() {
+    const OMITTED: &str = "Fix the fixture.";
+    const EXPLICIT: &str = "Read the fixture as asked.";
+    const RESEARCH: &str = "Research the fixture.";
+    const GRANDCHILD: &str = "Fix the fixture's checks.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let omitted = user_spawn(
+        &mut client,
+        parent.id,
+        OMITTED,
+        AgentWorkspaceChoice::Shared,
+        None,
+    )
+    .await;
+    assert_eq!(omitted.permissions, AgentPermissions::FULL);
+    // It writes the shared directory, so the siblings start after it.
+    let (mut call, first) = request(&listener).await;
+    assert_eq!(delegated(&first).as_deref(), Some(OMITTED));
+    assert!(!writes(&first) && !shell(&first));
+    let explicit = user_spawn(
+        &mut client,
+        parent.id,
+        EXPLICIT,
+        AgentWorkspaceChoice::Shared,
+        Some(AgentPermissions::RESEARCH),
+    )
+    .await;
+    assert_eq!(explicit.permissions, AgentPermissions::RESEARCH);
+    let research = user_spawn(
+        &mut client,
+        parent.id,
+        RESEARCH,
+        AgentWorkspaceChoice::Research,
+        None,
+    )
+    .await;
+    assert_eq!(research.permissions, AgentPermissions::RESEARCH);
+
+    set_permissions(&store, AgentPermissions::FULL);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    assert_eq!(delegated(&second).as_deref(), Some(OMITTED));
+    assert!(
+        writes(&second) && shell(&second),
+        "the child's running turn"
+    );
+    let spawn = json!({"objective": GRANDCHILD, "workspace": "shared"});
+    reply(&mut call, &tool("grandchild", "agent_spawn", spawn)).await;
+
+    let mut pending = vec![EXPLICIT, RESEARCH, GRANDCHILD];
+    while !pending.is_empty() {
+        let (mut call, next) = request(&listener).await;
+        let task = delegated(&next);
+        match task.as_deref() {
+            Some(OMITTED | GRANDCHILD) => assert!(writes(&next) && shell(&next), "{task:?}"),
+            Some(EXPLICIT | RESEARCH) => {
+                assert!(advertised(&next, "read"));
+                assert!(!writes(&next) && !shell(&next), "{task:?}");
+            }
+            _ => panic!("unexpected request: {next}"),
+        }
+        pending.retain(|done| Some(*done) != task.as_deref());
+        say(&mut call, "Done.").await;
+    }
+    let [grandchild] = children(&mut client, omitted.id).await.try_into().unwrap();
+    assert_eq!(grandchild.objective, GRANDCHILD);
+    assert_eq!(grandchild.permissions, AgentPermissions::FULL);
+    daemon.stop().await;
 }
 
 /// A model under read-only settings that passes its own effective
@@ -311,5 +423,71 @@ async fn a_full_request_under_read_only_settings_is_stored_and_widens_with_them(
     say(&mut call, "Repaired.").await;
     let [child] = children(&mut client, parent.id).await.try_into().unwrap();
     assert_eq!(child.permissions, AgentPermissions::FULL);
+    daemon.stop().await;
+}
+
+/// A child in the shared directory whose cap allows writes counts as a
+/// writer there while the settings deny writes, so a widening in the
+/// middle of its turn cannot make a second writer the scheduler did not
+/// count. A sibling waits for it.
+#[tokio::test]
+async fn a_shared_child_that_may_write_holds_the_directory_while_settings_deny_writes() {
+    const WRITER: &str = "Rewrite the fixture.";
+    const READER: &str = "Read the fixture after it.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let writer = user_spawn(
+        &mut client,
+        parent.id,
+        WRITER,
+        AgentWorkspaceChoice::Shared,
+        None,
+    )
+    .await;
+    let (mut call, first) = request(&listener).await;
+    assert_eq!(delegated(&first).as_deref(), Some(WRITER));
+    assert!(!writes(&first));
+    let reader = user_spawn(
+        &mut client,
+        parent.id,
+        READER,
+        AgentWorkspaceChoice::Shared,
+        Some(AgentPermissions::RESEARCH),
+    )
+    .await;
+    sleep(Duration::from_millis(300)).await;
+    let ServerResult::Agent(waiting) = ask(
+        &mut client,
+        ClientAction::GetAgent {
+            agent_id: reader.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the reader");
+    };
+    assert_eq!(waiting.state, AgentState::Pending);
+    // Had the reader started, its request would have the slot next.
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    assert_eq!(delegated(&second).as_deref(), Some(WRITER));
+    say(&mut call, "Rewritten.").await;
+    let (mut call, third) = request(&listener).await;
+    assert_eq!(delegated(&third).as_deref(), Some(READER));
+    say(&mut call, "Read.").await;
+    let ServerResult::Agent(record) = ask(
+        &mut client,
+        ClientAction::GetAgent {
+            agent_id: writer.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the writer");
+    };
+    assert_eq!(record.permissions, AgentPermissions::FULL);
     daemon.stop().await;
 }
