@@ -1,6 +1,3 @@
- ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
- ⣿⣿  ⢤⣤⣌⠻⡇   escape to interrupt
- ⠻⢿⣷⣶⣶⣿⣿⣷⡀    ctrl+c to clear
    ⠉⠉⠉⠉⠉⠛⠛⠂   ctrl+c twice to exit
  ctrl+d to exit (empty)
  ctrl+z to suspend
@@ -118,6 +115,9 @@
  [056] clamp(5, 0, 3)                           PASS  got=3 want=3
 
  56 checks, 4 failed
+
+
+ Command exited with code 1
 
 
  Two bugs: mean uses floor division and round_money truncates. Fixing both.

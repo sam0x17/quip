@@ -573,11 +573,15 @@ impl Grouping<'_> {
                         .as_ref()
                         .and_then(|id| self.transcript.diffs.get(id))
                         .cloned();
+                    // An opened box needs no facts but a failed command's
+                    // exit, which ends its box as in Pi.
+                    let summary = call.summary.filter(|summary| {
+                        kind == ToolKind::Shell
+                            && !summary.uncertain
+                            && summary.exit_code.is_some_and(|code| code != 0)
+                    });
                     self.pieces.push(Piece::Box {
-                        call: Call {
-                            summary: None,
-                            ..call
-                        },
+                        call: Call { summary, ..call },
                         state: BoxState {
                             expanded,
                             diff,
@@ -832,12 +836,17 @@ impl Transcript {
                 spawner: entry.model.as_deref(),
             };
             let shape = view.shape(self.collapse);
-            // A box shows facts only for an unknown outcome, and an agent
-            // row none, so a fact arriving draws neither again. With every
-            // switch off the box is Pi's, which has no such outcome.
+            // A box shows facts only for an unknown outcome and for a command
+            // that exited with a non-zero status, whose box ends with Pi's
+            // `Command exited with code N`; an agent row shows none. So a
+            // fact arriving draws no other box or agent row again. With every
+            // switch off the box is Pi's, which has no unknown outcome.
             let unknown = view.unknown() && self.collapse != Collapse::none();
-            let summary =
-                summary.filter(|_| matches!(shape, Shape::Activity | Shape::Change) || unknown);
+            let summary = summary.filter(|_| {
+                matches!(shape, Shape::Activity | Shape::Change)
+                    || unknown
+                    || view.exit_failure().is_some()
+            });
             let call = Call {
                 node: entry.id,
                 section: section_index,

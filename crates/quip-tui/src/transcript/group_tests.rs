@@ -827,11 +827,19 @@ fn failed_calls_take_their_tools_pi_cap_when_collapsed() {
         }
         expected
     };
-    let last: Vec<String> = [" ... (25 earlier lines, ctrl+o to expand)".to_owned()]
+    // A command's box ends with Pi's exit status, two blank lines below
+    // output that ends with a line break, so its last five lines hold two
+    // of the output's.
+    let last: Vec<String> = [" ... (28 earlier lines, ctrl+o to expand)".to_owned()]
         .into_iter()
-        .chain((26..=30).map(|line| format!(" bash line {line}")))
+        .chain((29..=30).map(|line| format!(" bash line {line}")))
         .collect();
     assert_eq!(body(" $ make check"), last);
+    let at = rows
+        .iter()
+        .position(|row| row == " bash line 30")
+        .expect("the command's last line");
+    assert_eq!(rows[at + 1], " Command exited with code 2");
     assert_eq!(body(" grep /x/"), first("grep", 15));
     assert_eq!(body(" find *.py"), first("find", 20));
     assert_eq!(body(" ls src"), first("ls", 20));
@@ -841,6 +849,98 @@ fn failed_calls_take_their_tools_pi_cap_when_collapsed() {
     assert_eq!(
         body(" web_fetch https://example.com/a"),
         first("web_fetch", 10)
+    );
+}
+
+/// Pi's box of a settled command (`bash.js`): its output trimmed at both
+/// ends, or `(no output)`, then after a non-zero exit a blank line and
+/// `Command exited with code N`, which follows output ending with a line
+/// break by two blank lines. The exit needs the call's facts; without them
+/// the box shows the output alone. Ctrl+O opens a folded failed command
+/// into the same box, while its row's `⎿` line keeps the output's last line.
+#[test]
+fn command_boxes_end_with_pis_exit_status_and_say_when_nothing_was_printed() {
+    let mut chat = Chat::default();
+    chat.user("Go.")
+        .assistant(vec![bash("a1", "make check")])
+        .result("a1", "     3 passed\n     1 failed\n", true)
+        .assistant(vec![bash("a2", "test -f out.bin")])
+        .result("a2", "", true)
+        .assistant(vec![bash("a3", "printf done")])
+        .result("a3", "done", true)
+        .assistant(vec![bash("a4", "true")])
+        .result("a4", "", false)
+        .assistant(vec![said("Done.")]);
+    let facts = |chat: &mut Chat| {
+        for (id, exit) in [("a1", 2), ("a2", 1), ("a3", 3), ("a4", 0)] {
+            chat.fact(ToolSummary {
+                is_error: Some(exit != 0),
+                exit_code: Some(exit),
+                ..summary(id, "bash")
+            });
+        }
+    };
+    // The rows from a box's title to the next box or the answer, without
+    // the blank row under the title and the padding rows at the end.
+    let body = |rows: &[String], title: &str| -> Vec<String> {
+        let at = rows
+            .iter()
+            .position(|row| row == title)
+            .unwrap_or_else(|| panic!("no {title:?} box:\n{}", rows.join("\n")));
+        let end = rows[at + 1..]
+            .iter()
+            .position(|row| row.starts_with(" $ ") || row == " Done.")
+            .map_or(rows.len(), |end| at + 1 + end);
+        let mut body = rows[at + 2..end].to_vec();
+        while body.last().is_some_and(String::is_empty) {
+            body.pop();
+        }
+        body
+    };
+
+    let mut without_facts = chat.transcript(Appearance::pi());
+    let rows = text(&mut without_facts, 100);
+    assert_eq!(
+        body(&rows, " $ make check"),
+        [" 3 passed", "      1 failed"]
+    );
+    assert_eq!(body(&rows, " $ test -f out.bin"), [" (no output)"]);
+
+    facts(&mut chat);
+    let mut transcript = chat.transcript(Appearance::pi());
+    let rows = text(&mut transcript, 100);
+    assert_eq!(
+        body(&rows, " $ make check"),
+        [
+            " 3 passed",
+            "      1 failed",
+            "",
+            "",
+            " Command exited with code 2"
+        ]
+    );
+    assert_eq!(
+        body(&rows, " $ test -f out.bin"),
+        [" (no output)", "", " Command exited with code 1"]
+    );
+    assert_eq!(
+        body(&rows, " $ printf done"),
+        [" done", "", " Command exited with code 3"]
+    );
+    assert_eq!(body(&rows, " $ true"), [" (no output)"]);
+
+    let mut compact = chat.transcript(Appearance::default());
+    let rows = shown(&mut compact, 100, "Go.");
+    assert!(
+        rows.contains(&"   ⎿  make check · exit 2 · 1 failed".into()),
+        "{rows:#?}"
+    );
+    assert!(!rows.iter().any(|row| row.contains("Command exited")));
+    compact.set_visibility(false, true);
+    let rows = text(&mut compact, 100);
+    assert_eq!(
+        body(&rows, " $ make check")[2..],
+        ["", "", " Command exited with code 2"]
     );
 }
 

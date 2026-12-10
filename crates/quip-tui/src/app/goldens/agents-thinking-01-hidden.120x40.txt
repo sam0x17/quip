@@ -19,10 +19,10 @@
 
  $ git status --short
 
+ (no output)
+
 
  The tester finished and the tree is clean.
-
-
 
 
 

@@ -156,13 +156,22 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             (_, _, _) => 10,
         };
         if limit > 0 {
-            let output = result
+            let mut output = result
                 .sections
                 .iter()
                 .map(|section| section.body.trim_end_matches('\n'))
                 .filter(|body| !body.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
+            if shell && !unknown {
+                let final_newline = result
+                    .sections
+                    .iter()
+                    .rev()
+                    .find(|section| !section.body.trim_end_matches('\n').is_empty())
+                    .is_some_and(|section| section.body.ends_with('\n'));
+                output = pi_shell_output(output, final_newline, view.exit_failure());
+            }
             if !output.is_empty() {
                 rows.blank(base);
                 let color = if failed && matches!(name, "edit" | "write") {
@@ -203,6 +212,27 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             true,
         );
     }
+}
+
+/// What Pi's bash renderer shows of a settled command (`bash.js`): its
+/// output, or `(no output)` when it printed nothing, then, when it exited
+/// with a non-zero status, a blank line and `Command exited with code N`,
+/// all trimmed as Pi trims the result's text. Pi appends the status to the
+/// output as printed, so output that ends with a line break leaves two
+/// blank lines above it.
+fn pi_shell_output(output: String, final_newline: bool, exit: Option<i32>) -> String {
+    let mut text = if output.is_empty() {
+        "(no output)".to_owned()
+    } else {
+        output
+    };
+    if let Some(code) = exit {
+        if final_newline {
+            text.push('\n');
+        }
+        text.push_str(&format!("\n\nCommand exited with code {code}"));
+    }
+    text.trim().to_owned()
 }
 
 /// How to settle an unknown outcome. `quip run reconcile-effect` settles

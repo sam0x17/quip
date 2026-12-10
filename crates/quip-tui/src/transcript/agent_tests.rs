@@ -1065,7 +1065,8 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
             "{appearance:?}"
         );
         let expected: &[&str] = if appearance.collapse == Collapse::none() {
-            &[" Thinking...", last]
+            // Pi's box of a command that printed nothing says so.
+            &[" Thinking...", last, " (no output)"]
         } else {
             // The command's message has only a folded call, which absorbs it.
             &[last]
