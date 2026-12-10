@@ -238,7 +238,10 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
     };
     let (anchor_cost, anchor_items) = costs.anchor(anchor_tier);
     let room = budget.saturating_sub(summary.saturating_add(anchor_cost));
-    let full_pool = if input.contiguous && anchor_tier != AnchorTier::Full {
+    // Beside a shortened anchor, no turn is kept in full, not even one that
+    // costs nothing.
+    let shortened = input.contiguous && anchor_tier != AnchorTier::Full;
+    let full_pool = if shortened {
         0
     } else {
         share(room, FULL_SHARE)
@@ -246,7 +249,7 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
     let conversation_pool = room - full_pool;
     let mut full_start = anchor;
     let mut spent = 0_u64;
-    while full_start > 0 {
+    while !shortened && full_start > 0 {
         let next = spent.saturating_add(turns[full_start - 1].full);
         if next > full_pool {
             break;

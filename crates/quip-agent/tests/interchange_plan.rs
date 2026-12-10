@@ -390,6 +390,42 @@ fn a_contiguous_destination_keeps_no_full_turn_before_a_shortened_anchor() {
 }
 
 #[test]
+fn a_turn_that_costs_nothing_is_not_kept_in_full_beside_a_shortened_anchor() {
+    // A turn with no messages (metadata only) costs nothing in any tier.
+    let mut turns = vec![TurnCosts::default().normalized(); 3];
+    turns.push(
+        TurnCosts {
+            verbatim: 230_000,
+            full: 230_000,
+            tight: 16_500,
+            minimal: 2_600,
+            prompt_only: 200,
+            prompt_only_rest: 30,
+            conversation: 900,
+            ..TurnCosts::default()
+        }
+        .normalized(),
+    );
+    let input = PlanInput {
+        turns: &turns,
+        prior_tokens: 0,
+        untiered_overhead: 0,
+        unmaterialized: false,
+        budget: 30_000,
+        item_cap: None,
+        tiered_overhead: 400,
+        contiguous: true,
+    };
+    let chosen = plan(&input);
+    let Plan::Tiered(tiered) = &chosen else {
+        panic!("{chosen:?}")
+    };
+    assert_ne!(tiered.anchor_tier, AnchorTier::Full);
+    assert!(tiered.full.is_empty(), "{tiered:?}");
+    check_properties(&input, &chosen);
+}
+
+#[test]
 fn untiered_plans_leave_the_item_reserve_free() {
     // Ten turns of 399 items: 3,990 fit under 4,000 but not with the reserve.
     let turns: Vec<TurnCosts> = (0..10)
