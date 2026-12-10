@@ -422,14 +422,22 @@ async fn serve_inner(
                     if let Some(handle) = &probe {
                         // A probe answers from its progress; `quip engine
                         // stop` ends it first and then inhibits the engine.
+                        // Its status reads the chats it affects off this
+                        // loop, which polls the probe and its watchdog.
+                        if control.request == EngineRequest::Capacity(CapacityCommand::Status) {
+                            let status = handle.capacity_status();
+                            match &supervisor {
+                                Some(supervisor) => supervisor.answer_capacity_status(status, control.reply),
+                                None => {
+                                    let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+                                }
+                            }
+                            continue;
+                        }
                         let reply = match &control.request {
                             EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
                             EngineRequest::Capacity(CapacityCommand::Status) => {
-                                let mut status = handle.capacity_status();
-                                if let Some(supervisor) = &supervisor {
-                                    status.work = Some(supervisor.capacity_work().await);
-                                }
-                                Ok(ServerResult::Capacity(Box::new(status)))
+                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
                             }
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
@@ -464,16 +472,17 @@ async fn serve_inner(
                     let command = match control.request.clone() {
                         EngineRequest::Engine(command) => command,
                         EngineRequest::Capacity(request @ (CapacityCommand::Status | CapacityCommand::Cancel)) => {
-                            let mut status = engine.as_ref().expect("engine controller").capacity_status(&paths);
+                            let status = engine.as_ref().expect("engine controller").capacity_status(&paths);
                             // A client plans a probe from the chats it would
                             // affect; only a daemon-owned engine is probed.
                             if request == CapacityCommand::Status
                                 && status.current.is_some()
                                 && let Some(supervisor) = &supervisor
                             {
-                                status.work = Some(supervisor.capacity_work().await);
+                                supervisor.answer_capacity_status(status, control.reply);
+                            } else {
+                                let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
                             }
-                            let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
                             continue;
                         }
                         EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {

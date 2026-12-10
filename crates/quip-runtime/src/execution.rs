@@ -349,10 +349,26 @@ impl Supervisor {
         self.active.len() + self.branch_summaries.len()
     }
 
+    /// Answer a capacity `status` with the chats a probe would affect, on
+    /// a task of its own: the daemon's loop polls a running probe and its
+    /// resource watchdog, so it never waits for the journal read.
+    pub(crate) fn answer_capacity_status(
+        &self,
+        mut status: CapacityStatus,
+        reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
+    ) {
+        let work = self.capacity_work();
+        tokio::spawn(async move {
+            status.work = Some(work.await);
+            let _ = reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+        });
+    }
+
     /// The chats a capacity probe would affect: those with a turn running
     /// and those whose goal continuation is due, which a probe holds. A
     /// journal error leaves a list empty: the answer only informs a plan.
-    pub(crate) async fn capacity_work(&self) -> CapacityWork {
+    /// The read holds nothing of the supervisor.
+    fn capacity_work(&self) -> impl Future<Output = CapacityWork> + Send + 'static {
         let mut running = Vec::new();
         for run in self.active.values() {
             if run.ephemeral.is_none() && !running.contains(&run.session_id) {
@@ -360,32 +376,35 @@ impl Supervisor {
             }
         }
         let now = crate::now_ms();
-        self.journal
-            .call(move |store| {
-                let chat = |session_id: SessionId| CapacityChat {
-                    session_id,
-                    name: store
-                        .get_session(session_id)
-                        .map(|session| session.name)
-                        .unwrap_or_default(),
-                };
-                let mut waiting: Vec<CapacityChat> = Vec::new();
-                for goal in store.ready_goals(now, None, 16)? {
-                    if !running.contains(&goal.session_id)
-                        && !waiting
-                            .iter()
-                            .any(|chat| chat.session_id == goal.session_id)
-                    {
-                        waiting.push(chat(goal.session_id));
+        let journal = self.journal.clone();
+        async move {
+            journal
+                .call(move |store| {
+                    let chat = |session_id: SessionId| CapacityChat {
+                        session_id,
+                        name: store
+                            .get_session(session_id)
+                            .map(|session| session.name)
+                            .unwrap_or_default(),
+                    };
+                    let mut waiting: Vec<CapacityChat> = Vec::new();
+                    for goal in store.ready_goals(now, None, 16)? {
+                        if !running.contains(&goal.session_id)
+                            && !waiting
+                                .iter()
+                                .any(|chat| chat.session_id == goal.session_id)
+                        {
+                            waiting.push(chat(goal.session_id));
+                        }
                     }
-                }
-                Ok(CapacityWork {
-                    running: running.into_iter().map(chat).collect(),
-                    waiting,
+                    Ok(CapacityWork {
+                        running: running.into_iter().map(chat).collect(),
+                        waiting,
+                    })
                 })
-            })
-            .await
-            .unwrap_or_default()
+                .await
+                .unwrap_or_default()
+        }
     }
 
     /// A capacity probe holds new turns, goal continuations, agent turns
