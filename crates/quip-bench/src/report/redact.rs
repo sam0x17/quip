@@ -399,6 +399,14 @@ fn urls(text: &str) -> String {
             output.push_str(authority);
         }
         rest = &rest[end..];
+        // A URL that starts in this one's path (`/a,http://b/` or an
+        // archive link) is redacted as a URL of its own, query included.
+        let path = rest
+            .find(|c| ends_url(c) || matches!(c, '?' | '#'))
+            .unwrap_or(rest.len());
+        if rest[..path].contains("://") {
+            continue;
+        }
         let end = rest.find(ends_url).unwrap_or(rest.len());
         output.push_str(&hide_query(&rest[..end]));
         rest = &rest[end..];
@@ -703,6 +711,14 @@ mod tests {
                 "http://127.0.0.1:8000?<redacted>",
             ),
             ("http://127.0.0.1:8000/v1?", "http://127.0.0.1:8000/v1?"),
+            (
+                "http://127.0.0.1:1/a,http://gpu-box.lan/b?k=SECRET",
+                "http://127.0.0.1:1/a,http://<remote>/b?<redacted>",
+            ),
+            (
+                "https://web.archive.org/web/2026/http://gpu-box.lan/#SECRET",
+                "https://<remote>/web/2026/http://<remote>/#<redacted>",
+            ),
         ] {
             assert_eq!(redactor.text(text), redacted, "{text}");
         }
