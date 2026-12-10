@@ -95,8 +95,9 @@ async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
         .unwrap()
 }
 
-/// The decoded output of the command `a_running_shell_...` runs.
-fn expected() -> String {
+/// The decoded output of the command `a_running_shell_...` runs, up to the
+/// pause before its last line.
+fn before_end() -> String {
     let mut text = String::from("A\u{20ac}B\u{fffd}C\n");
     for index in 0..LINES {
         text.push_str(&format!(
@@ -145,8 +146,11 @@ async fn a_running_shell_decodes_split_and_invalid_bytes_with_exact_offsets() {
          while [ $i -lt {LINES} ]; do printf '%s\\n' \"$i caf\u{e9} \u{20ac} \u{1f600} \
          \u{65e5}\u{672c}\u{8a9e} r\u{e9}sum\u{e9}\"; i=$((i+1)); done; sleep 1; printf 'end\\n'"
     );
-    let expected = expected();
-    assert!(expected.len() > 2 * TAIL_BYTES);
+    let paused = before_end().len();
+    // The record says running until the daemon settles the finished shell,
+    // so a late poll can already hold the last line.
+    let expected = before_end() + "end\n";
+    assert!(paused > 2 * TAIL_BYTES);
     let shell = UserShellRequest {
         id: CommandId::new(),
         session_id: session.id,
@@ -187,7 +191,7 @@ async fn a_running_shell_decodes_split_and_invalid_bytes_with_exact_offsets() {
             // The first read ends inside the euro sign, which stays out.
             held |= record.output == "A";
             dropped |= start > 0;
-            whole |= end == expected.len();
+            whole |= end == paused;
             sleep(Duration::from_millis(20)).await;
         }
     })
