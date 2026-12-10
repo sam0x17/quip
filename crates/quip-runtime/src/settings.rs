@@ -556,6 +556,21 @@ pub struct AppliedSettings {
     pub applied_at_ms: TimestampMs,
 }
 
+impl AppliedSettings {
+    /// Whether the daemon runs with command-line overrides of the saved
+    /// settings. The record of a daemon started without a settings file always
+    /// sets `has_overrides`, so without a captured snapshot it counts only
+    /// when the daemon's effective settings differ from this build's
+    /// defaults.
+    pub fn ran_with_overrides(&self) -> bool {
+        self.has_overrides
+            && (self.captured.is_some()
+                || !Settings::default()
+                    .to_toml()
+                    .is_ok_and(|defaults| digest(defaults.as_bytes()) == self.effective_digest))
+    }
+}
+
 impl Settings {
     pub fn from_toml(document: &str) -> SettingsResult<Self> {
         if document.len() > MAX_SETTINGS_BYTES {

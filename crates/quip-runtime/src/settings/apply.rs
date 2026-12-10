@@ -278,7 +278,8 @@ impl AppliedState {
 }
 
 /// Compares the saved settings with the startup record a daemon wrote and the
-/// live status it reported.
+/// live status it reported. `desired` is `None` when there is no saved file
+/// or this build cannot read it.
 pub fn applied_state(
     desired: Option<&SettingsStamp>,
     record: Option<&AppliedSettings>,
@@ -287,23 +288,32 @@ pub fn applied_state(
     let Some(record) = record.filter(|record| record.daemon == status.identity) else {
         return AppliedState::Unrecorded;
     };
-    if record.has_overrides {
+    if record.ran_with_overrides() {
         return AppliedState::Overrides;
     }
-    let Some(desired) = desired else {
-        return AppliedState::Pending;
+    let invalid = || {
+        let error = status.settings.as_ref()?.error.clone()?;
+        Some(AppliedState::Invalid { error })
     };
-    if record.captured.as_ref() == Some(desired) {
+    // Without a readable saved file, the daemon's own error says why.
+    if desired.is_none()
+        && let Some(invalid) = invalid()
+    {
+        return invalid;
+    }
+    // Both started without a file count as started from it.
+    if record.captured.as_ref() == desired {
         return AppliedState::Started;
     }
     let Some(live) = &status.settings else {
         return AppliedState::Pending;
     };
-    if let Some(error) = &live.error {
-        return AppliedState::Invalid {
-            error: error.clone(),
-        };
+    if let Some(invalid) = invalid() {
+        return invalid;
     }
+    let Some(desired) = desired else {
+        return AppliedState::Pending;
+    };
     if live.hot.as_ref() != Some(&desired.to_revision()) {
         return AppliedState::Pending;
     }
@@ -445,6 +455,46 @@ command = "/bin/true"
     }
 
     #[test]
+    fn a_daemon_started_without_a_file_has_no_overrides_unless_it_ran_with_them() {
+        let defaults = super::super::digest(Settings::default().to_toml().unwrap().as_bytes());
+        let stamp = SettingsStamp {
+            revision: 0,
+            digest: format!("sha256:{:064}", 0),
+        };
+        let current = status(Some(quip_types::LiveSettingsStatus {
+            structural: None,
+            hot: Some(stamp.to_revision()),
+            restart_pending: Vec::new(),
+            error: None,
+        }));
+        let plain = AppliedSettings {
+            effective_digest: defaults,
+            ..record(&current, None)
+        };
+        assert!(!plain.ran_with_overrides());
+        // A file saved since startup, and no file then or now.
+        assert_eq!(
+            applied_state(Some(&stamp), Some(&plain), &current),
+            AppliedState::AppliedLive
+        );
+        let older = status(None);
+        let plain = AppliedSettings {
+            daemon: older.identity.clone(),
+            ..plain
+        };
+        assert_eq!(
+            applied_state(None, Some(&plain), &older),
+            AppliedState::Started
+        );
+        let overridden = record(&current, None);
+        assert!(overridden.ran_with_overrides());
+        assert_eq!(
+            applied_state(Some(&stamp), Some(&overridden), &current),
+            AppliedState::Overrides
+        );
+    }
+
+    #[test]
     fn writing_a_default_explicitly_is_not_a_change() {
         let before = Settings::default();
         let mut after = before.clone();
@@ -536,6 +586,20 @@ command = "/bin/true"
         assert_eq!(
             applied_state(Some(&stamp(1)), Some(&overrides), &current),
             AppliedState::Overrides
+        );
+        // Without a readable saved file, the daemon's error explains it.
+        let removed = status(live(1, &[], Some("the settings file was removed")));
+        let started = record(&removed, Some(stamp(1)));
+        assert_eq!(
+            applied_state(None, Some(&started), &removed),
+            AppliedState::Invalid {
+                error: "the settings file was removed".into()
+            }
+        );
+        // A daemon without live settings reports no error to show.
+        assert_eq!(
+            applied_state(None, Some(&record(&older, Some(stamp(1)))), &older),
+            AppliedState::Pending
         );
         let other = status(live(2, &[], None));
         assert_eq!(

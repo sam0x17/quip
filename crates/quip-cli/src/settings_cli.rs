@@ -2,7 +2,7 @@ use crate::exit::{CliExit, ExitCode};
 use clap::{Args, Subcommand};
 use quip_runtime::{
     AppliedState, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths, Settings,
-    SettingsSnapshot, SettingsStamp, SettingsStore, applied_state, lifecycle_status,
+    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state, lifecycle_status,
     settings::apply::{APPLY_CLASSES, activation, changes},
 };
 use quip_types::LifecycleStatus;
@@ -217,37 +217,66 @@ async fn inspect(paths: &RuntimePaths) -> Option<LifecycleStatus> {
     .flatten()
 }
 
+/// The saved settings, `None` without a file, or the error that keeps this
+/// build from reading them.
+fn load_saved(
+    store: &SettingsStore,
+) -> std::result::Result<Option<SettingsSnapshot>, SettingsError> {
+    match store.load() {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(SettingsError::Missing) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// An inspection makes the daemon read the saved file, so settings that do
-/// not need a restart are in effect when this reports them applied.
+/// not need a restart are in effect when this reports them applied. A saved
+/// file this build cannot read needs a fix, whether or not a daemon answers.
 async fn apply(paths: &RuntimePaths, store: &SettingsStore) -> Result<()> {
-    let mut snapshot = store.load()?;
-    let mut status = inspect(paths).await.ok_or_else(|| {
-        CliExit::new(
-            ExitCode::Unreachable,
-            "no daemon answered at the selected state directory; it reads the saved settings when it starts",
-        )
-    })?;
-    let mut state = applied_state(
-        Some(&snapshot.stamp),
-        store.load_applied(&paths.state)?.as_ref(),
-        &status,
-    );
+    let mut saved = load_saved(store);
+    let Some(mut status) = inspect(paths).await else {
+        return Err(match saved {
+            Err(error) => CliExit::new(
+                ExitCode::Blocked,
+                format!("the saved settings cannot be read, so the next daemon start fails: {error}"),
+            ),
+            Ok(_) => CliExit::new(
+                ExitCode::Unreachable,
+                "no daemon answered at the selected state directory; it reads the saved settings when it starts",
+            ),
+        }
+        .into());
+    };
+    let state_of = |saved: &std::result::Result<Option<SettingsSnapshot>, SettingsError>,
+                    status: &LifecycleStatus| {
+        let desired = saved.as_ref().ok().and_then(Option::as_ref);
+        Ok::<_, SettingsError>(applied_state(
+            desired.map(|snapshot| &snapshot.stamp),
+            store.load_applied(&paths.state)?.as_ref(),
+            status,
+        ))
+    };
+    let mut state = state_of(&saved, &status)?;
     // The file can change between reading it and the inspection. Compare
     // once more with what the daemon read.
-    if state == AppliedState::Pending && status.settings.is_some() {
-        snapshot = store.load()?;
+    if state == AppliedState::Pending && status.settings.is_some() && saved.is_ok() {
+        saved = load_saved(store);
         status = inspect(paths).await.unwrap_or(status);
-        state = applied_state(
-            Some(&snapshot.stamp),
-            store.load_applied(&paths.state)?.as_ref(),
-            &status,
-        );
+        state = state_of(&saved, &status)?;
     }
+    let desired = saved.as_ref().ok().and_then(Option::as_ref);
     write_json(serde_json::json!({
-        "desired_stamp": snapshot.stamp,
+        "desired_stamp": desired.map(|snapshot| &snapshot.stamp),
         "applied": state,
         "live": status.settings,
     }))?;
+    if let Err(error) = saved {
+        return Err(CliExit::new(
+            ExitCode::Blocked,
+            format!("the saved settings cannot be read, and the daemon keeps the settings it last read: {error}"),
+        )
+        .into());
+    }
     let message = match &state {
         AppliedState::Started | AppliedState::AppliedLive => return Ok(()),
         AppliedState::RestartRequired { paths } => format!(

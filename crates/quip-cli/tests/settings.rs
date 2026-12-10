@@ -438,3 +438,69 @@ fn apply_reports_hot_saves_as_applied_and_startup_settings_as_pending() {
         assert!(!text.contains("quip-private-prompt-sentinel"));
     }
 }
+
+#[test]
+fn apply_needs_a_fix_for_a_file_this_build_cannot_read() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let path = root.path().join("config").join("settings.toml");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let invalid = "schema_version = 1\nrevision = 9\n[nope]\n";
+    std::fs::write(&path, invalid).unwrap();
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(3), "no daemon, invalid file");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`nope`"));
+    std::fs::write(&path, &saved).unwrap();
+
+    let _daemon = Daemon::start(root.path());
+    std::fs::write(&path, invalid).unwrap();
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["desired_stamp"].is_null(), "{report}");
+    assert_eq!(report["applied"]["state"], "invalid", "{report}");
+    assert!(
+        report["applied"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("`nope`")
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("keeps the settings it last read"));
+
+    std::fs::remove_file(&path).unwrap();
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert_eq!(report["applied"]["state"], "invalid", "{report}");
+    assert!(
+        report["applied"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("removed")
+    );
+}
+
+#[test]
+fn a_daemon_started_without_a_file_applies_a_saved_prompt_live() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.path().join("config"))
+        .unwrap();
+    let _daemon = Daemon::start(root.path());
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "started");
+
+    success(&cli(root.path(), &["init"], None));
+    let saved = receipt(&cli(
+        root.path(),
+        &["set", "system_prompt", "Use the project style."],
+        None,
+    ));
+    assert_eq!(saved["activation"], "next_turn");
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "applied_live");
+    assert_eq!(report["live"]["hot"], saved["desired_stamp"]);
+}

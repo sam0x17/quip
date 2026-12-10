@@ -187,8 +187,11 @@ last valid settings and reports the error, which names keys but never values.
 `settings apply` asks the running daemon to read the saved file and reports the
 same `applied` state. It exits 0 when the saved settings are in effect, 3 when
 a restart or a fix is needed (run `quip daemon restart`, or restart a
-foreground daemon), and 8 when no daemon answers. It never restarts the daemon
-itself.
+foreground daemon), and 8 when no daemon answers. A saved file this build
+cannot read always needs a fix: the command exits 3 with the error, with or
+without a daemon, and `desired_stamp` is `null`. A daemon started without a
+settings file and without command-line overrides applies a file saved later
+as it does any other save. The command never restarts the daemon itself.
 
 In chat, `/settings` edits the system prompt and global skill discovery.
 Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
