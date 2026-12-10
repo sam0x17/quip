@@ -997,8 +997,14 @@ async fn wake_after_a_failed_answer_run_answers_the_staged_question() {
     );
     call.write_all(response.as_bytes()).await.unwrap();
     call.shutdown().await.unwrap();
-    let returned = stopped_run(&mut client, child.id).await;
-    assert_eq!((returned.id, returned.state), (stopped.id, RunState::Paused));
+    // The executor blocks the run, and the controller then returns it to
+    // the pause it resumed.
+    bounded(async {
+        while get_run(&mut client, stopped.id).await.state != RunState::Paused {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     let cursor = mailbox(&mut client, child.id).await;
     assert_eq!((cursor.consumed, cursor.read), (1, 0));
     quiet(&listener).await;
