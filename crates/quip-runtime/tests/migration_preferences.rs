@@ -1,13 +1,47 @@
 #![cfg(feature = "server")]
 
 use quip_runtime::{
-    RuntimePaths,
+    RuntimePaths, SettingsStore,
     migration::{
-        InventoryError, InventoryLimits, QwenPiSource, SettingsImportError, SourceProblem,
+        InventoryError, InventoryLimits, QwenPiPreferences, QwenPiSource, SettingsImportError,
+        SettingsSourceKind, SourceProblem,
     },
     settings::{MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings},
 };
-use std::{fs, os::unix::fs::symlink, path::Path};
+use quip_types::{
+    ContextPreferences, DoubleEscapeAction, ImagePreferences, PiThinkingLevel, QuietStartup,
+    TreeFilterMode, TuiMode, UiPreferences,
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
+
+/// qwen-pi's bundled Pi `settings.json` (`pi/settings.json` in qwen-pi),
+/// which a stock installation copies into its runtime unchanged.
+const QWEN_PI_BUNDLED: &str = r#"{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "omlx",
+  "defaultModel": "local-qwen4",
+  "defaultThinkingLevel": "high",
+  "enabledModels": ["omlx/local-qwen4"],
+  "defaultTools": ["read", "bash", "edit", "write", "grep", "find", "ls"],
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 65536,
+    "keepRecentTokens": 16384
+  },
+  "branchSummary": { "reserveTokens": 65536 },
+  "httpIdleTimeoutMs": 1800000,
+  "retry": {
+    "enabled": true,
+    "maxRetries": 2,
+    "baseDelayMs": 2000,
+    "maxAgentDelayMs": 10000,
+    "provider": { "maxRetries": 0 }
+  },
+  "cacheWarming": "off",
+  "enableAnalytics": false,
+  "extensions": ["./extensions/local-context.ts", "./extensions/global-settings.ts"]
+}"#;
 
 fn source(root: &Path, settings: &[u8]) -> QwenPiSource {
     let source = QwenPiSource {
@@ -17,6 +51,23 @@ fn source(root: &Path, settings: &[u8]) -> QwenPiSource {
     fs::create_dir_all(&source.config).unwrap();
     fs::write(source.config.join("settings.toml"), settings).unwrap();
     source
+}
+
+/// Review a qwen-pi installation whose only settings file is Pi's
+/// `settings.json`, holding `pi`.
+fn review_pi(root: &Path, pi: &str) -> Result<QwenPiPreferences, SettingsImportError> {
+    let source = QwenPiSource {
+        runtime: root.join("pi runtime"),
+        config: root.join("pi config"),
+    };
+    fs::create_dir_all(source.runtime.join("pi")).unwrap();
+    fs::write(source.runtime.join("pi/settings.json"), pi).unwrap();
+    let inventory = source.inventory(InventoryLimits::default()).unwrap();
+    source.review_preferences(inventory)
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
 }
 
 #[test]
@@ -158,4 +209,393 @@ fn migration_keeps_destination_writes_out_of_the_source_tree_and_aliased_weights
     preferences.destination(&paths).unwrap();
     assert!(!state.exists());
     assert!(!paths.config.exists());
+}
+
+#[test]
+fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
+    let root = tempfile::tempdir().unwrap();
+    let pi = json!({
+        "externalEditor": "private editor",
+        "defaultThinkingLevel": "max",
+        "modelThinkingLevels": {
+            "omlx/qwen4-standard": "low",
+            "openrouter/qwen4-abliterated": "minimal",
+        },
+        "compaction": { "enabled": false, "reserveTokens": 32768, "keepRecentTokens": 8192.0 },
+        "hideThinkingBlock": true,
+        "quietStartup": "header",
+        "doubleEscapeAction": "fork",
+        "treeFilterMode": "labeled-only",
+        "editorPaddingX": 3,
+        "autocompleteMaxVisible": 20,
+        "tuiMode": "regular",
+        "images": { "autoResize": false, "blockImages": true },
+        "theme": "private theme",
+    });
+    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    assert_eq!(
+        preferences.review.mapped_fields,
+        names(&[
+            "pi.autocompleteMaxVisible",
+            "pi.compaction.enabled",
+            "pi.compaction.keepRecentTokens",
+            "pi.compaction.reserveTokens",
+            "pi.defaultThinkingLevel",
+            "pi.doubleEscapeAction",
+            "pi.editorPaddingX",
+            "pi.externalEditor",
+            "pi.hideThinkingBlock",
+            "pi.images.autoResize",
+            "pi.images.blockImages",
+            "pi.modelThinkingLevels.omlx/qwen4-standard",
+            "pi.modelThinkingLevels.openrouter/qwen4-abliterated",
+            "pi.quietStartup",
+            "pi.treeFilterMode",
+            "pi.tuiMode",
+        ])
+    );
+    assert_eq!(preferences.review.unmapped_fields, names(&["pi.theme"]));
+    let report = serde_json::to_string(&preferences.review).unwrap();
+    assert!(!report.contains("private "));
+
+    let mut quip = Settings::default();
+    quip.appearance.hide_thinking = false;
+    quip.thinking
+        .models
+        .insert("qwen4-standard".into(), "xhigh".into());
+    quip.thinking
+        .models
+        .insert("remote-model".into(), "high".into());
+    preferences.apply_global(&mut quip).unwrap();
+    assert_eq!(quip.external_editor.as_deref(), Some("private editor"));
+    assert_eq!(quip.thinking.default, Some(PiThinkingLevel::Max));
+    // Pi's level for a model replaces Quip's; Quip's other models keep theirs.
+    assert_eq!(
+        quip.thinking.models,
+        BTreeMap::from(
+            [
+                ("qwen4-abliterated", "minimal"),
+                ("qwen4-standard", "low"),
+                ("remote-model", "high"),
+            ]
+            .map(|(model, level)| (model.to_owned(), level.to_owned()))
+        )
+    );
+    assert_eq!(
+        quip.context,
+        ContextPreferences {
+            auto_compaction: false,
+            reserve_tokens: Some(32_768),
+            keep_recent_tokens: Some(8_192),
+        }
+    );
+    assert!(quip.appearance.hide_thinking);
+    assert_eq!(
+        quip.ui,
+        UiPreferences {
+            tui_mode: TuiMode::Regular,
+            double_escape_action: DoubleEscapeAction::Fork,
+            tree_filter_mode: TreeFilterMode::LabeledOnly,
+            quiet_startup: QuietStartup::Header,
+            editor_padding_x: 3,
+            autocomplete_max_visible: 20,
+        }
+    );
+    assert_eq!(
+        quip.images,
+        ImagePreferences {
+            auto_resize: false,
+            block_images: true,
+        }
+    );
+
+    // Pi's other values for the same keys, including its defaults, replace
+    // Quip's as well.
+    let pi = json!({
+        "compaction": { "enabled": true },
+        "hideThinkingBlock": false,
+        "quietStartup": true,
+        "doubleEscapeAction": "none",
+        "treeFilterMode": "no-tools",
+        "editorPaddingX": 0,
+        "autocompleteMaxVisible": 3,
+        "tuiMode": "fullscreen",
+        "images": { "autoResize": true, "blockImages": false },
+    });
+    let root = tempfile::tempdir().unwrap();
+    review_pi(root.path(), &pi.to_string())
+        .unwrap()
+        .apply_global(&mut quip)
+        .unwrap();
+    assert!(quip.context.auto_compaction);
+    assert!(!quip.appearance.hide_thinking);
+    assert_eq!(quip.ui.quiet_startup, QuietStartup::On);
+    assert_eq!(quip.ui.double_escape_action, DoubleEscapeAction::None);
+    assert_eq!(quip.ui.tree_filter_mode, TreeFilterMode::NoTools);
+    assert_eq!(quip.ui.editor_padding_x, 0);
+    assert_eq!(quip.ui.autocomplete_max_visible, 3);
+    assert_eq!(quip.ui.tui_mode, TuiMode::Fullscreen);
+    assert_eq!(quip.images, ImagePreferences::default());
+}
+
+#[test]
+fn qwen_pi_bundled_compaction_budgets_keep_quip_automatic() {
+    let root = tempfile::tempdir().unwrap();
+    let preferences = review_pi(root.path(), QWEN_PI_BUNDLED).unwrap();
+    assert_eq!(
+        preferences.review.mapped_fields,
+        names(&[
+            "pi.compaction.enabled",
+            "pi.compaction.keepRecentTokens",
+            "pi.compaction.reserveTokens",
+            "pi.defaultThinkingLevel",
+        ])
+    );
+    assert_eq!(
+        preferences.review.unmapped_fields,
+        names(&[
+            "pi.$schema",
+            "pi.branchSummary",
+            "pi.cacheWarming",
+            "pi.defaultModel",
+            "pi.defaultProvider",
+            "pi.defaultTools",
+            "pi.enableAnalytics",
+            "pi.enabledModels",
+            "pi.extensions",
+            "pi.httpIdleTimeoutMs",
+            "pi.retry",
+        ])
+    );
+    let mut quip = Settings::default();
+    preferences.apply_global(&mut quip).unwrap();
+    assert_eq!(quip.context, ContextPreferences::default());
+    assert_eq!(quip.thinking.default, Some(PiThinkingLevel::High));
+    let document = quip.to_toml().unwrap();
+    assert!(!document.contains("[context]"), "{document}");
+    assert!(
+        document.contains("[thinking]\ndefault = \"high\""),
+        "{document}"
+    );
+
+    // The bundled values leave a budget Quip already has alone, and other
+    // values become overrides.
+    let mut quip = Settings::default();
+    quip.context.reserve_tokens = Some(8_192);
+    quip.context.keep_recent_tokens = Some(4_096);
+    preferences.apply_global(&mut quip).unwrap();
+    assert_eq!(quip.context.reserve_tokens, Some(8_192));
+    assert_eq!(quip.context.keep_recent_tokens, Some(4_096));
+    let mut changed: Value = serde_json::from_str(QWEN_PI_BUNDLED).unwrap();
+    changed["compaction"]["reserveTokens"] = json!(32_768);
+    let root = tempfile::tempdir().unwrap();
+    review_pi(root.path(), &changed.to_string())
+        .unwrap()
+        .apply_global(&mut quip)
+        .unwrap();
+    assert_eq!(quip.context.reserve_tokens, Some(32_768));
+    assert_eq!(quip.context.keep_recent_tokens, Some(4_096));
+}
+
+#[test]
+fn pi_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
+    let root = tempfile::tempdir().unwrap();
+    let pi = json!({
+        "defaultThinkingLevel": "extreme",
+        "modelThinkingLevels": {
+            "omlx/local-qwen4": "high",
+            "qwen4-standard": "high",
+            "omlx/qwen4-standard": "low",
+            "llama/qwen4-standard": "high",
+            "omlx/qwen4-abliterated": "turbo",
+            "omlx/a model with spaces": "high",
+        },
+        "compaction": {
+            "reserveTokens": 0,
+            "keepRecentTokens": 16_777_217,
+            "modelOverrides": { "omlx/local-qwen4": { "reserveTokens": 1 } },
+        },
+        "quietStartup": "loud",
+        "doubleEscapeAction": "both",
+        "treeFilterMode": "tools",
+        "editorPaddingX": 4,
+        "autocompleteMaxVisible": 21,
+        "tuiMode": "Fullscreen",
+        "images": { "maxWidth": 2000 },
+    });
+    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    assert_eq!(
+        preferences.review.mapped_fields,
+        names(&["pi.modelThinkingLevels.omlx/qwen4-standard"])
+    );
+    assert_eq!(
+        preferences.review.unmapped_fields,
+        names(&[
+            "pi.autocompleteMaxVisible (out of range)",
+            "pi.compaction.keepRecentTokens (out of range)",
+            "pi.compaction.modelOverrides",
+            "pi.compaction.reserveTokens (out of range)",
+            "pi.defaultThinkingLevel (out of range)",
+            "pi.doubleEscapeAction (out of range)",
+            "pi.editorPaddingX (out of range)",
+            "pi.images.maxWidth",
+            "pi.modelThinkingLevels.<nonstandard model name> (not a Quip model)",
+            "pi.modelThinkingLevels.llama/qwen4-standard (conflicting level)",
+            "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
+            "pi.modelThinkingLevels.omlx/qwen4-abliterated (out of range)",
+            "pi.modelThinkingLevels.qwen4-standard (not a Quip model)",
+            "pi.quietStartup (out of range)",
+            "pi.treeFilterMode (out of range)",
+            "pi.tuiMode (out of range)",
+        ])
+    );
+    let mut quip = Settings::default();
+    quip.context.reserve_tokens = Some(8_192);
+    quip.ui.editor_padding_x = 1;
+    quip.ui.autocomplete_max_visible = 7;
+    let mut expected = quip.clone();
+    expected
+        .thinking
+        .models
+        .insert("qwen4-standard".into(), "low".into());
+    preferences.apply_global(&mut quip).unwrap();
+    assert_eq!(quip.to_toml().unwrap(), expected.to_toml().unwrap());
+
+    for (pi, unmapped) in [
+        (json!({ "editorPaddingX": -1 }), "pi.editorPaddingX"),
+        (json!({ "editorPaddingX": 1.5 }), "pi.editorPaddingX"),
+        (
+            json!({ "autocompleteMaxVisible": 2 }),
+            "pi.autocompleteMaxVisible",
+        ),
+        (
+            json!({ "autocompleteMaxVisible": 300 }),
+            "pi.autocompleteMaxVisible",
+        ),
+        (
+            json!({ "compaction": { "reserveTokens": 16_777_217 } }),
+            "pi.compaction.reserveTokens",
+        ),
+        (
+            json!({ "compaction": { "keepRecentTokens": 0 } }),
+            "pi.compaction.keepRecentTokens",
+        ),
+        (
+            json!({ "compaction": { "keepRecentTokens": -16_384 } }),
+            "pi.compaction.keepRecentTokens",
+        ),
+        (
+            json!({ "compaction": { "reserveTokens": 65_536.5 } }),
+            "pi.compaction.reserveTokens",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+        assert!(preferences.review.mapped_fields.is_empty(), "{pi}");
+        assert_eq!(
+            preferences.review.unmapped_fields,
+            [format!("{unmapped} (out of range)")],
+            "{pi}"
+        );
+        let mut quip = Settings::default();
+        preferences.apply_global(&mut quip).unwrap();
+        assert_eq!(
+            quip.to_toml().unwrap(),
+            Settings::default().to_toml().unwrap(),
+            "{pi}"
+        );
+    }
+}
+
+#[test]
+fn pi_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
+    for pi in [
+        json!({ "externalEditor": ["vim"] }),
+        json!({ "defaultThinkingLevel": 4 }),
+        json!({ "modelThinkingLevels": ["omlx/qwen4-standard"] }),
+        json!({ "modelThinkingLevels": { "omlx/local-qwen4": 3 } }),
+        json!({ "compaction": true }),
+        json!({ "compaction": { "enabled": "yes" } }),
+        json!({ "compaction": { "reserveTokens": "65536" } }),
+        json!({ "hideThinkingBlock": "true" }),
+        json!({ "quietStartup": 1 }),
+        json!({ "doubleEscapeAction": false }),
+        json!({ "treeFilterMode": ["default"] }),
+        json!({ "editorPaddingX": "2" }),
+        json!({ "autocompleteMaxVisible": true }),
+        json!({ "tuiMode": false }),
+        json!({ "images": "blocked" }),
+        json!({ "images": { "blockImages": 1 } }),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            matches!(
+                review_pi(root.path(), &pi.to_string()),
+                Err(SettingsImportError::InvalidSettings(SettingsSourceKind::Pi))
+            ),
+            "{pi}"
+        );
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let pi = json!({
+        "editorPaddingX": null,
+        "compaction": null,
+        "images": { "blockImages": null },
+        "modelThinkingLevels": { "omlx/qwen4-standard": null },
+    });
+    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    assert!(preferences.review.mapped_fields.is_empty());
+    assert!(preferences.review.unmapped_fields.is_empty());
+}
+
+#[test]
+fn imported_pi_preferences_change_leaves_of_a_saved_file_and_keep_its_comments() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SettingsStore::open(root.path().join("quip config")).unwrap();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let document = "\
+# Quip settings kept by hand.
+schema_version = 1
+revision = 1
+
+[execution]
+mode = \"journal_only\" # No model yet.
+
+# Pi's editor padding.
+[ui]
+editor_padding_x = 1 # One cell.
+";
+    let saved = store.update_document(&initial.stamp, document).unwrap();
+    let pi = json!({
+        "editorPaddingX": 2,
+        "tuiMode": "regular",
+        "compaction": { "enabled": false },
+        "modelThinkingLevels": { "omlx/qwen4-standard": "xhigh" },
+    });
+    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    let mut settings = saved.settings.clone();
+    preferences.apply_global(&mut settings).unwrap();
+    // Setup saves the imported settings through the same merge.
+    let updated = store.update(&saved.stamp, settings).unwrap();
+    for comment in [
+        "# Quip settings kept by hand.",
+        "mode = \"journal_only\" # No model yet.",
+        "# Pi's editor padding.\n[ui]",
+        "editor_padding_x = 2 # One cell.",
+    ] {
+        assert!(updated.toml.contains(comment), "{}", updated.toml);
+    }
+    let loaded = store.load().unwrap().settings;
+    assert_eq!(loaded.ui.editor_padding_x, 2);
+    assert_eq!(loaded.ui.tui_mode, TuiMode::Regular);
+    assert!(!loaded.context.auto_compaction);
+    assert_eq!(
+        loaded
+            .thinking
+            .models
+            .get("qwen4-standard")
+            .map(String::as_str),
+        Some("xhigh")
+    );
 }

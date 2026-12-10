@@ -111,6 +111,74 @@ fn setup_preview_reads_qwen_pi_settings_without_a_runtime_or_destination() {
 }
 
 #[test]
+fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("qwen-pi runtime");
+    let config = temp.path().join("qwen-pi config");
+    let state = temp.path().join("quip state");
+    let quip_config = temp.path().join("quip config");
+    fs::create_dir_all(runtime.join("pi")).unwrap();
+    let original = json!({
+        "externalEditor": "local private editor",
+        "defaultThinkingLevel": "xhigh",
+        "modelThinkingLevels": { "omlx/local-qwen4": "low" },
+        "compaction": { "enabled": true, "reserveTokens": 65536, "keepRecentTokens": 0 },
+        "editorPaddingX": 9,
+        "theme": "local private theme",
+    })
+    .to_string();
+    let pi = runtime.join("pi/settings.json");
+    fs::write(&pi, &original).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_quip"))
+        .env_remove("HOME")
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--config-dir")
+        .arg(&quip_config)
+        .args([
+            "setup",
+            "--import-qwen-pi",
+            "--review-import",
+            "--source-runtime",
+        ])
+        .arg(&runtime)
+        .arg("--source-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let review: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        review["mapped_fields"],
+        json!([
+            "pi.compaction.enabled",
+            "pi.compaction.reserveTokens",
+            "pi.defaultThinkingLevel",
+            "pi.externalEditor",
+        ])
+    );
+    assert_eq!(
+        review["unmapped_fields"],
+        json!([
+            "pi.compaction.keepRecentTokens (out of range)",
+            "pi.editorPaddingX (out of range)",
+            "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
+            "pi.theme",
+        ])
+    );
+    assert!(!stdout.contains("local private"));
+    assert_eq!(fs::read_to_string(pi).unwrap(), original);
+    for path in [&state, &quip_config, &config] {
+        assert!(!path.exists());
+    }
+}
+
+#[test]
 fn cli_imports_binds_and_exports_a_reviewed_session() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("qwen-pi");

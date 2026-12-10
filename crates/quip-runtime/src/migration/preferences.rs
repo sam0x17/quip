@@ -8,10 +8,17 @@ use crate::{
     settings::{ManagedOmlxSettings, Settings, SettingsError},
 };
 use quip_models::catalog::catalog_entry;
-use serde::{Deserialize, Serialize};
+use quip_types::{
+    DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, MAX_THINKING_MODEL_ID_BYTES, PiThinkingLevel,
+    QuietStartup, TreeFilterMode, TuiMode, UiPreferences,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
     io,
     num::NonZeroU32,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 use toml_edit::DocumentMut;
@@ -35,11 +42,13 @@ pub enum SettingsImportError {
 }
 
 /// Reviewed source metadata and names of preferences Quip can apply. Values,
-/// prompts, and unrecognized payloads stay private.
+/// prompts, and unrecognized payloads stay private. An unmapped Pi value
+/// that Quip cannot take is named with the reason, such as
+/// `pi.editorPaddingX (out of range)`.
 #[derive(Serialize)]
 pub struct SettingsImportReview {
     pub inventory: ImportInventory,
-    pub mapped_fields: Vec<&'static str>,
+    pub mapped_fields: Vec<String>,
     pub unmapped_fields: Vec<String>,
 }
 
@@ -47,7 +56,7 @@ pub struct SettingsImportReview {
 /// accidentally include a system prompt or editor command.
 pub struct QwenPiPreferences {
     qwen: LegacySettings,
-    editor: Option<String>,
+    pi: PiPreferences,
     source_config: PathBuf,
     pub review: SettingsImportReview,
 }
@@ -79,7 +88,8 @@ impl QwenPiSource {
         inventory: ImportInventory,
     ) -> Result<QwenPiPreferences, SettingsImportError> {
         let mut qwen = LegacySettings::default();
-        let mut editor = None;
+        let mut pi = PiPreferences::default();
+        let mut pi_fields = Vec::new();
         let mut unmapped_fields = Vec::new();
         for reviewed in &inventory.settings {
             let kind = reviewed.kind;
@@ -98,27 +108,18 @@ impl QwenPiSource {
                     let fields = value
                         .as_object()
                         .ok_or(SettingsImportError::InvalidSettings(kind))?;
-                    if let Some(value) = fields.get("externalEditor")
-                        && !value.is_null()
-                    {
-                        let value = value
-                            .as_str()
-                            .ok_or(SettingsImportError::InvalidSettings(kind))?;
-                        editor = Some(value.to_owned());
-                    }
-                    unmapped_fields.extend(
-                        fields
-                            .keys()
-                            .filter(|name| name.as_str() != "externalEditor")
-                            .map(|name| report_name("pi", name)),
-                    );
+                    pi = PiPreferences::read(fields, &mut pi_fields, &mut unmapped_fields)
+                        .map_err(|WrongType| SettingsImportError::InvalidSettings(kind))?;
                 }
             }
         }
-        let mut mapped_fields = qwen.fields();
-        if editor.is_some() {
-            mapped_fields.push("pi.externalEditor");
-        }
+        pi_fields.sort_unstable();
+        let mapped_fields = qwen
+            .fields()
+            .into_iter()
+            .map(str::to_owned)
+            .chain(pi_fields)
+            .collect();
         unmapped_fields.sort_unstable();
         unmapped_fields.dedup();
         let source_config = match inventory
@@ -135,7 +136,7 @@ impl QwenPiSource {
         };
         let preferences = QwenPiPreferences {
             qwen,
-            editor,
+            pi,
             source_config,
             review: SettingsImportReview {
                 inventory,
@@ -224,9 +225,7 @@ impl QwenPiPreferences {
         if let Some(prompt) = &qwen.system_prompt {
             settings.system_prompt.clone_from(prompt);
         }
-        if let Some(editor) = &self.editor {
-            settings.external_editor = Some(editor.clone());
-        }
+        self.pi.apply(settings);
         if let Some(codex) = qwen.skills.codex {
             settings.skills.codex = codex;
         }
@@ -271,6 +270,216 @@ impl LegacySettings {
         .into_iter()
         .filter_map(|(present, name)| present.then_some(name))
         .collect()
+    }
+}
+
+/// The Pi `settings.json` values the review mapped. [`PiPreferences::apply`]
+/// lays each one over Quip's settings; a value Pi's file leaves out, or
+/// one the review reported unmapped, keeps Quip's own.
+#[derive(Default)]
+struct PiPreferences {
+    external_editor: Option<String>,
+    thinking_default: Option<PiThinkingLevel>,
+    thinking_models: BTreeMap<String, String>,
+    auto_compaction: Option<bool>,
+    reserve_tokens: Option<u64>,
+    keep_recent_tokens: Option<u64>,
+    hide_thinking: Option<bool>,
+    quiet_startup: Option<QuietStartup>,
+    double_escape_action: Option<DoubleEscapeAction>,
+    tree_filter_mode: Option<TreeFilterMode>,
+    editor_padding_x: Option<u8>,
+    autocomplete_max_visible: Option<u8>,
+    tui_mode: Option<TuiMode>,
+    auto_resize: Option<bool>,
+    block_images: Option<bool>,
+}
+
+/// A Pi value of the wrong JSON type, such as a string for
+/// `editorPaddingX`. The source is malformed, so the import stops, as it
+/// does for a source that is not JSON.
+struct WrongType;
+
+/// What the import does with one Pi value of the right type.
+enum Mapping {
+    /// Quip applies it.
+    Mapped,
+    /// Quip keeps its own setting, for this reason. Nothing is clamped.
+    Unmapped(&'static str),
+}
+
+/// A number outside the range Quip accepts, or a name Quip does not know.
+const OUT_OF_RANGE: &str = "out of range";
+/// A `modelThinkingLevels` key whose model is not in Quip's catalog.
+const NOT_A_QUIP_MODEL: &str = "not a Quip model";
+/// A second `modelThinkingLevels` level for a model that already has one.
+const CONFLICTING_LEVEL: &str = "conflicting level";
+
+/// qwen-pi's bundled `compaction` budgets. They equal Quip's automatic
+/// reserve and recent tail at its 1,048,576-token context, so the import
+/// leaves the automatic budgets in place for them and a stock install keeps
+/// sizing them from the backend's capacity.
+const QWEN_PI_RESERVE_TOKENS: u64 = 65_536;
+const QWEN_PI_KEEP_RECENT_TOKENS: u64 = 16_384;
+
+/// Reads one Pi value given its key into the imported preferences.
+type PiReader = fn(&str, &Value, &mut PiPreferences) -> Result<Mapping, WrongType>;
+
+/// The Pi `settings.json` keys Quip imports and how each one is read. A key
+/// inside an object is `object.key`, and `object.*` reads every entry of a
+/// map. Every other key is reported unmapped. Imports of later settings add
+/// their rows here.
+const PI_SETTINGS: &[(&str, PiReader)] = &[
+    ("externalEditor", |_, value, pi| {
+        pi.external_editor = Some(text(value)?.to_owned());
+        Ok(Mapping::Mapped)
+    }),
+    ("defaultThinkingLevel", |_, value, pi| {
+        named(value, &mut pi.thinking_default)
+    }),
+    ("modelThinkingLevels.*", model_thinking_level),
+    ("compaction.enabled", |_, value, pi| {
+        flag(value, &mut pi.auto_compaction)
+    }),
+    ("compaction.reserveTokens", |_, value, pi| {
+        tokens(value, QWEN_PI_RESERVE_TOKENS, &mut pi.reserve_tokens)
+    }),
+    ("compaction.keepRecentTokens", |_, value, pi| {
+        tokens(
+            value,
+            QWEN_PI_KEEP_RECENT_TOKENS,
+            &mut pi.keep_recent_tokens,
+        )
+    }),
+    ("hideThinkingBlock", |_, value, pi| {
+        flag(value, &mut pi.hide_thinking)
+    }),
+    ("quietStartup", |_, value, pi| {
+        if value.is_boolean() || value.is_string() {
+            Ok(decode(value, &mut pi.quiet_startup))
+        } else {
+            Err(WrongType)
+        }
+    }),
+    ("doubleEscapeAction", |_, value, pi| {
+        named(value, &mut pi.double_escape_action)
+    }),
+    ("treeFilterMode", |_, value, pi| {
+        named(value, &mut pi.tree_filter_mode)
+    }),
+    ("editorPaddingX", |_, value, pi| {
+        within(
+            value,
+            0..=UiPreferences::MAX_EDITOR_PADDING_X,
+            &mut pi.editor_padding_x,
+        )
+    }),
+    ("autocompleteMaxVisible", |_, value, pi| {
+        within(
+            value,
+            UiPreferences::MIN_AUTOCOMPLETE_MAX_VISIBLE
+                ..=UiPreferences::MAX_AUTOCOMPLETE_MAX_VISIBLE,
+            &mut pi.autocomplete_max_visible,
+        )
+    }),
+    ("tuiMode", |_, value, pi| named(value, &mut pi.tui_mode)),
+    ("images.autoResize", |_, value, pi| {
+        flag(value, &mut pi.auto_resize)
+    }),
+    ("images.blockImages", |_, value, pi| {
+        flag(value, &mut pi.block_images)
+    }),
+];
+
+impl PiPreferences {
+    /// Read Pi's settings through [`PI_SETTINGS`]. Each key Quip applies is
+    /// added to `mapped`, and every other key to `unmapped`, with the reason
+    /// when Quip cannot take its value. A JSON `null` is an unset key.
+    fn read(
+        fields: &Map<String, Value>,
+        mapped: &mut Vec<String>,
+        unmapped: &mut Vec<String>,
+    ) -> Result<Self, WrongType> {
+        let mut pi = Self::default();
+        // `None` is a key without a row.
+        let mut report = |name: String, mapping: Option<Mapping>| match mapping {
+            Some(Mapping::Mapped) => mapped.push(name),
+            Some(Mapping::Unmapped(reason)) => unmapped.push(format!("{name} ({reason})")),
+            None => unmapped.push(name),
+        };
+        for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+            if let Some(read) = pi_reader(key) {
+                report(format!("pi.{key}"), Some(read(key, value, &mut pi)?));
+                continue;
+            }
+            let object = PI_SETTINGS.iter().any(|(path, _)| {
+                path.split_once('.')
+                    .is_some_and(|(parent, _)| parent == key)
+            });
+            if !object {
+                report(report_name("pi", key), None);
+                continue;
+            }
+            let section = format!("pi.{key}");
+            let entries = value.as_object().ok_or(WrongType)?;
+            for (name, value) in entries.iter().filter(|(_, value)| !value.is_null()) {
+                if let Some(read) = pi_reader(&format!("{key}.{name}")) {
+                    report(
+                        format!("{section}.{name}"),
+                        Some(read(name, value, &mut pi)?),
+                    );
+                } else if let Some(read) = pi_reader(&format!("{key}.*")) {
+                    let mapping = read(name, value, &mut pi)?;
+                    report(report_model(&section, name), Some(mapping));
+                } else {
+                    report(report_name(&section, name), None);
+                }
+            }
+        }
+        Ok(pi)
+    }
+
+    /// Lay the mapped values over `settings`. A per-model level replaces
+    /// Quip's level for the same model and keeps the others.
+    fn apply(&self, settings: &mut Settings) {
+        fn overlay<T: Copy>(setting: &mut T, imported: Option<T>) {
+            if let Some(value) = imported {
+                *setting = value;
+            }
+        }
+        if let Some(editor) = &self.external_editor {
+            settings.external_editor = Some(editor.clone());
+        }
+        if let Some(level) = self.thinking_default {
+            settings.thinking.default = Some(level);
+        }
+        for (model, level) in &self.thinking_models {
+            settings
+                .thinking
+                .models
+                .insert(model.clone(), level.clone());
+        }
+        let context = &mut settings.context;
+        overlay(&mut context.auto_compaction, self.auto_compaction);
+        if let Some(tokens) = self.reserve_tokens {
+            context.reserve_tokens = Some(tokens);
+        }
+        if let Some(tokens) = self.keep_recent_tokens {
+            context.keep_recent_tokens = Some(tokens);
+        }
+        overlay(&mut settings.appearance.hide_thinking, self.hide_thinking);
+        let ui = &mut settings.ui;
+        overlay(&mut ui.quiet_startup, self.quiet_startup);
+        overlay(&mut ui.double_escape_action, self.double_escape_action);
+        overlay(&mut ui.tree_filter_mode, self.tree_filter_mode);
+        overlay(&mut ui.editor_padding_x, self.editor_padding_x);
+        overlay(
+            &mut ui.autocomplete_max_visible,
+            self.autocomplete_max_visible,
+        );
+        overlay(&mut ui.tui_mode, self.tui_mode);
+        overlay(&mut settings.images.auto_resize, self.auto_resize);
+        overlay(&mut settings.images.block_images, self.block_images);
     }
 }
 
@@ -328,6 +537,129 @@ fn report_name(section: &str, name: &str) -> String {
         format!("{section}.{name}")
     } else {
         format!("{section}.<nonstandard field name>")
+    }
+}
+
+fn pi_reader(path: &str) -> Option<PiReader> {
+    PI_SETTINGS
+        .iter()
+        .find(|(row, _)| *row == path)
+        .map(|(_, read)| *read)
+}
+
+/// `modelThinkingLevels["provider/id"]` becomes `[thinking.models][id]` when
+/// `id` is in Quip's catalog: `quip setup` configures a daemon that offers
+/// catalog models, whichever provider Pi reached the model through. The first
+/// level given for a model applies.
+fn model_thinking_level(
+    key: &str,
+    value: &Value,
+    pi: &mut PiPreferences,
+) -> Result<Mapping, WrongType> {
+    let level = text(value)?;
+    let Some((_, model)) = key
+        .split_once('/')
+        .filter(|(_, model)| catalog_entry(model).is_some())
+    else {
+        return Ok(Mapping::Unmapped(NOT_A_QUIP_MODEL));
+    };
+    if PiThinkingLevel::parse(level).is_none() {
+        return Ok(Mapping::Unmapped(OUT_OF_RANGE));
+    }
+    Ok(match pi.thinking_models.entry(model.to_owned()) {
+        Entry::Vacant(entry) => {
+            entry.insert(level.to_owned());
+            Mapping::Mapped
+        }
+        Entry::Occupied(entry) if entry.get() == level => Mapping::Mapped,
+        Entry::Occupied(_) => Mapping::Unmapped(CONFLICTING_LEVEL),
+    })
+}
+
+fn text(value: &Value) -> Result<&str, WrongType> {
+    value.as_str().ok_or(WrongType)
+}
+
+fn flag(value: &Value, setting: &mut Option<bool>) -> Result<Mapping, WrongType> {
+    *setting = Some(value.as_bool().ok_or(WrongType)?);
+    Ok(Mapping::Mapped)
+}
+
+/// A string naming one of Quip's values, which use Pi's spelling.
+fn named<T: DeserializeOwned>(
+    value: &Value,
+    setting: &mut Option<T>,
+) -> Result<Mapping, WrongType> {
+    text(value)?;
+    Ok(decode(value, setting))
+}
+
+fn decode<T: DeserializeOwned>(value: &Value, setting: &mut Option<T>) -> Mapping {
+    match T::deserialize(value) {
+        Ok(decoded) => {
+            *setting = Some(decoded);
+            Mapping::Mapped
+        }
+        Err(_) => Mapping::Unmapped(OUT_OF_RANGE),
+    }
+}
+
+/// A whole number in `range`, which Quip validates rather than clamps.
+fn within(
+    value: &Value,
+    range: RangeInclusive<u8>,
+    setting: &mut Option<u8>,
+) -> Result<Mapping, WrongType> {
+    let number = whole(value)?
+        .and_then(|number| u8::try_from(number).ok())
+        .filter(|number| range.contains(number));
+    Ok(match number {
+        Some(number) => {
+            *setting = Some(number);
+            Mapping::Mapped
+        }
+        None => Mapping::Unmapped(OUT_OF_RANGE),
+    })
+}
+
+/// A `[context]` token budget. qwen-pi's bundled value keeps the automatic
+/// budget; any other must be one `[context]` accepts.
+fn tokens(value: &Value, bundled: u64, setting: &mut Option<u64>) -> Result<Mapping, WrongType> {
+    Ok(match whole(value)? {
+        Some(tokens) if tokens == bundled => Mapping::Mapped,
+        Some(tokens) if (1..=MAX_CONTEXT_OVERRIDE_TOKENS).contains(&tokens) => {
+            *setting = Some(tokens);
+            Mapping::Mapped
+        }
+        _ => Mapping::Unmapped(OUT_OF_RANGE),
+    })
+}
+
+/// A JSON number as a whole number, as JavaScript reads `16384` and
+/// `16384.0` alike. `None` for a negative, fractional or unsafe number.
+fn whole(value: &Value) -> Result<Option<u64>, WrongType> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if let Some(number) = value.as_u64() {
+        return Ok(Some(number));
+    }
+    let number = value.as_f64().ok_or(WrongType)?;
+    Ok(
+        (number.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&number))
+            .then_some(number as u64),
+    )
+}
+
+/// A model key of a Pi map, such as `omlx/local-qwen4`, in the review.
+fn report_model(section: &str, key: &str) -> String {
+    if !key.is_empty()
+        && key.len() <= MAX_THINKING_MODEL_ID_BYTES
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_$-./:@+".contains(&byte))
+    {
+        format!("{section}.{key}")
+    } else {
+        format!("{section}.<nonstandard model name>")
     }
 }
 
