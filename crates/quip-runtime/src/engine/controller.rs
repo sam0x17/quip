@@ -712,6 +712,16 @@ mod tests {
             assert_eq!(routes.capacity().capacity.instances, 1);
             assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
 
+            // The three previous generations stay for their logs.
+            let ((), fourth) = fixture
+                .launch(async || restart(&mut controller, paths).await)
+                .await;
+            let ((), fifth) = fixture
+                .launch(async || restart(&mut controller, paths).await)
+                .await;
+            assert_eq!(fixture.generations(), [second, third, fourth, fifth].into());
+            assert!(!first.exists());
+
             // A stopped engine keeps showing the last generation's capacity.
             controller
                 .command(paths, EngineCommand::Stop { force: false })

@@ -6,6 +6,7 @@ use super::{
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
     capacity::{CapacityTarget, ContextCapacity},
+    engine::generations,
     settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
 };
 use fs2::FileExt;
@@ -16,7 +17,7 @@ use quip_models::{
 use quip_types::{CommandId, SessionId};
 use rustix::fs::{Mode, OFlags};
 use std::{
-    fs::{DirBuilder, File},
+    fs::{self, DirBuilder, File},
     io,
     net::{Ipv4Addr, TcpListener},
     num::{NonZeroU16, NonZeroU32},
@@ -28,6 +29,10 @@ use std::{
     },
 };
 use tokio::sync::Semaphore;
+
+/// Previous generation directories kept beside the current one, whose
+/// `omlx.log` files help after a crash.
+const PREVIOUS_GENERATIONS_KEPT: usize = 3;
 
 /// Validated before registration and activated under the daemon's state lock.
 pub struct ManagedOmlxPlan {
@@ -117,10 +122,11 @@ impl ManagedOmlxPlan {
         let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
         let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
 
-        // Old generation logs and configuration stay under state. Cache data is
-        // kept by model revision and the single engine lease excludes overlap.
+        // Recent generation logs and configuration stay under state. Cache
+        // data is kept by model revision and the single engine lease excludes
+        // overlap.
         let mut attempts = 0;
-        let engine = loop {
+        let (engine, generation) = loop {
             attempts += 1;
             let port = match self.managed.port {
                 Some(port) => port,
@@ -147,11 +153,17 @@ impl ManagedOmlxPlan {
                 .launch_with_lease(&self.managed.python, Some(process_lease.try_clone()?))
                 .await
             {
-                Ok(engine) => break engine,
-                Err(OmlxError::AddressInUse) if self.managed.port.is_none() && attempts < 5 => {}
+                Ok(engine) => break (engine, generation),
+                Err(OmlxError::AddressInUse) if self.managed.port.is_none() && attempts < 5 => {
+                    // Nothing ran in it, so it holds no log worth keeping.
+                    let _ = fs::remove_dir_all(&generation);
+                }
                 Err(error) => return Err(engine_error(error)),
             }
         };
+        // The healthy child holds the lease, so no other generation can
+        // belong to a running server.
+        generations::prune_previous(&root, &generation, PREVIOUS_GENERATIONS_KEPT, "oMLX");
         // The child retains the inherited lease independently of this function.
         drop(process_lease);
         let admission = engine.admission();

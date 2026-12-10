@@ -145,6 +145,27 @@ mod tests {
         assert!(!oldest.exists());
     }
 
+    /// oMLX keeps three previous generations for their logs. The current one
+    /// stays even when its directory is the oldest, as after a clock change.
+    #[test]
+    fn the_current_generation_stays_beside_the_three_newest_previous_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let current = generation(parent, "generation-current", 900);
+        let kept: Vec<_> = (1..=3)
+            .map(|age| generation(parent, &format!("generation-kept-{age}"), age * 100))
+            .collect();
+        let removed: Vec<_> = (4..=5)
+            .map(|age| generation(parent, &format!("generation-removed-{age}"), age * 100))
+            .collect();
+
+        assert!(prune_with(parent, &current, 3, |path| fs::remove_dir_all(path)).is_empty());
+
+        assert!(current.join("models.ini").exists());
+        assert!(kept.iter().all(|path| path.exists()));
+        assert!(removed.iter().all(|path| !path.exists()));
+    }
+
     #[test]
     fn a_failed_removal_is_reported_and_the_rest_still_go() {
         let root = tempfile::tempdir().unwrap();
