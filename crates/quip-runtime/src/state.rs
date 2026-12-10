@@ -212,12 +212,8 @@ fn rebind_with(
         paths,
         mut lock,
         marker,
-    } = lock_canonical(planned, |_, error| {
-        RuntimeError::State(if error.kind() == io::ErrorKind::WouldBlock {
-            "another daemon owns this state directory; stop it first (`quip stop`)".into()
-        } else {
-            format!("the state directory cannot be locked: {error}")
-        })
+    } = lock_canonical(planned, |paths, error| {
+        busy_refusal(paths, error, &options.home)
     })?;
     let binding_path = paths.state.join(BINDING_FILE);
     check_regular_if_present(&binding_path)?;
@@ -314,6 +310,121 @@ fn refusal(message: String) -> RuntimeError {
     RuntimeError::State(message)
 }
 
+/// The state lock is held. A daemon starts only on the directories its
+/// binding names, and the binding cannot change while the lock is held, so
+/// the binding says which daemon to stop and how.
+fn busy_refusal(paths: &RuntimePaths, error: io::Error, home: &Path) -> RuntimeError {
+    if error.kind() != io::ErrorKind::WouldBlock {
+        return RuntimeError::State(format!("the state directory cannot be locked: {error}"));
+    }
+    let Some((name, bound)) = binding::read(&paths.state)
+        .ok()
+        .flatten()
+        .and_then(|binding| {
+            let name = binding.installation()?;
+            Some((
+                name,
+                BoundPaths {
+                    state: binding.state,
+                    config: binding.config,
+                },
+            ))
+        })
+    else {
+        return RuntimeError::State(
+            "another Quip process owns this state directory; stop it, then rerun this command."
+                .into(),
+        );
+    };
+    let registration = Registration::of(name, &bound.state, home);
+    let text = if !registration.installed().unwrap_or(false) {
+        format!(
+            "another Quip process owns this state directory, such as a daemon started with \
+             `quip daemon run` for ({}, {}). Stop it (Ctrl-C in its terminal), then rerun this \
+             command.",
+            bound.state.display(),
+            bound.config.display(),
+        )
+    } else if still_bound(&bound) {
+        format!(
+            "the user service of ({state}, {config}) owns this state directory. Stop it with \
+             this command, then rerun this one:\n  quip --state-dir {state_word} --config-dir \
+             {config_word} stop",
+            state = bound.state.display(),
+            config = bound.config.display(),
+            state_word = shell_word(&bound.state),
+            config_word = shell_word(&bound.config),
+        )
+    } else {
+        // `quip stop` cannot reach a service whose state directory moved.
+        format!(
+            "the user service installed for the previous binding ({}, {}) still owns this state \
+             directory, and Quip's service commands cannot reach it. Stop it with this command, \
+             then rerun this one:\n  {}",
+            bound.state.display(),
+            bound.config.display(),
+            registration.stop_command(),
+        )
+    };
+    RuntimeError::State(text)
+}
+
+/// The user service registration that a binding's state directory selects.
+struct Registration {
+    platform: ServicePlatform,
+    uid: u32,
+    id: String,
+    file: PathBuf,
+}
+
+impl Registration {
+    fn of(name: InstallationName, state: &Path, home: &Path) -> Self {
+        let uid = rustix::process::geteuid().as_raw();
+        let platform = ServicePlatform::current();
+        let id = service::service_id(name, uid, state);
+        let file =
+            service::unit_directory(platform, home).join(service::registration_name(platform, &id));
+        Self {
+            platform,
+            uid,
+            id,
+            file,
+        }
+    }
+
+    fn installed(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.file) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn stop_command(&self) -> String {
+        match self.platform {
+            ServicePlatform::Launchd => format!("launchctl bootout gui/{}/{}", self.uid, self.id),
+            ServicePlatform::Systemd => format!("systemctl --user stop {}.service", self.id),
+        }
+    }
+
+    fn removal_commands(&self) -> String {
+        let file = shell_word(&self.file);
+        match self.platform {
+            ServicePlatform::Launchd => {
+                format!(
+                    "  launchctl bootout gui/{}/{}\n  rm {file}",
+                    self.uid, self.id
+                )
+            }
+            ServicePlatform::Systemd => format!(
+                "  systemctl --user disable --now {}.service\n  rm {file}\n  systemctl --user \
+                 daemon-reload",
+                self.id
+            ),
+        }
+    }
+}
+
 /// Whether `old` is another directory whose own binding still names it.
 /// Only a regular binding file is read; anything else is not a copy.
 fn bound_to_itself(old: &Path, new: &Path) -> bool {
@@ -324,6 +435,16 @@ fn bound_to_itself(old: &Path, new: &Path) -> bool {
         .ok()
         .flatten()
         .is_some_and(|binding| binding.state == old)
+}
+
+/// Whether a binding is still in use: its state directory exists and its
+/// own binding names it and the config directory, which exists.
+fn still_bound(bound: &BoundPaths) -> bool {
+    bound.config.is_dir()
+        && binding::read(&bound.state)
+            .ok()
+            .flatten()
+            .is_some_and(|binding| binding.state == bound.state && binding.config == bound.config)
 }
 
 fn refuse_lost_settings(
@@ -354,29 +475,17 @@ fn refuse_installed_service(
     previous: &BoundPaths,
     home: &Path,
 ) -> Result<()> {
-    let uid = rustix::process::geteuid().as_raw();
-    let platform = ServicePlatform::current();
-    let id = service::service_id(name, uid, &previous.state);
-    let registration =
-        service::unit_directory(platform, home).join(service::registration_name(platform, &id));
-    match fs::symlink_metadata(&registration) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-        Ok(_) => {}
+    let registration = Registration::of(name, &previous.state, home);
+    if !registration.installed()? {
+        return Ok(());
     }
-    let file = shell_word(&registration);
-    let commands = match platform {
-        ServicePlatform::Launchd => format!("  launchctl bootout gui/{uid}/{id}\n  rm {file}"),
-        ServicePlatform::Systemd => format!(
-            "  systemctl --user disable --now {id}.service\n  rm {file}\n  systemctl --user daemon-reload"
-        ),
-    };
     Err(refusal(format!(
         "the user service for the previous binding ({}, {}) is still installed at {}. Remove it \
-         with:\n{commands}\nthen rerun this command.",
+         with:\n{}\nthen rerun this command.",
         previous.state.display(),
         previous.config.display(),
-        registration.display(),
+        registration.file.display(),
+        registration.removal_commands(),
     )))
 }
 

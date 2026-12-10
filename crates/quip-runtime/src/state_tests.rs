@@ -155,6 +155,23 @@ impl Installations {
     }
 }
 
+fn install_registration(file: &Path) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "fixture registration").unwrap();
+}
+
+/// Hold the state lock as a daemon started on the directory would, across
+/// a move of the directory.
+fn hold_lock(state: &Path) -> File {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state.join("daemon.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&file).unwrap();
+    file
+}
+
 fn rebind(paths: &RuntimePaths, options: &RebindOptions) -> Result<RebindReport> {
     StateGuard::rebind(paths, options, |_| Ok(true))
 }
@@ -306,8 +323,27 @@ fn a_running_daemon_a_newer_binding_or_no_binding_is_refused() {
     let guard = StateGuard::acquire(&paths).unwrap();
     assert_eq!(
         refusal_text(rebind(&other, &installations.options())),
-        "another daemon owns this state directory; stop it first (`quip stop`)"
+        format!(
+            "another Quip process owns this state directory, such as a daemon started with `quip \
+             daemon run` for ({}, {}). Stop it (Ctrl-C in its terminal), then rerun this command.",
+            paths.state.display(),
+            paths.config.display(),
+        )
     );
+    assert!(!other.config.exists());
+    // A service of these directories stops with Quip's own command.
+    let registration = installations.registration(&paths.state);
+    install_registration(&registration);
+    assert_eq!(
+        refusal_text(rebind(&other, &installations.options())),
+        format!(
+            "the user service of ({state}, {config}) owns this state directory. Stop it with this \
+             command, then rerun this one:\n  quip --state-dir {state} --config-dir {config} stop",
+            state = paths.state.display(),
+            config = paths.config.display(),
+        )
+    );
+    fs::remove_file(&registration).unwrap();
     drop(guard);
 
     let mut binding = binding_json(&paths.state);
@@ -375,6 +411,54 @@ fn the_previous_binding_service_registration_must_be_removed_first() {
 
     fs::remove_file(&registration).unwrap();
     assert!(rebind(&paths, &installations.options()).unwrap().rebound);
+}
+
+#[test]
+fn a_busy_moved_directory_names_the_command_that_stops_its_daemon() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    // The daemon started on the old path keeps its lock across the move.
+    let held = hold_lock(&paths.state);
+
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "another Quip process owns this state directory, such as a daemon started with `quip \
+             daemon run` for ({}, {}). Stop it (Ctrl-C in its terminal), then rerun this command.",
+            old.state.display(),
+            old.config.display(),
+        )
+    );
+
+    // `quip stop` cannot reach a service whose state directory moved.
+    let registration = installations.registration(&old.state);
+    install_registration(&registration);
+    let id = registration.file_stem().unwrap().to_str().unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    let stop = if cfg!(target_os = "macos") {
+        format!("launchctl bootout gui/{uid}/{id}")
+    } else {
+        format!("systemctl --user stop {id}.service")
+    };
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "the user service installed for the previous binding ({}, {}) still owns this state \
+             directory, and Quip's service commands cannot reach it. Stop it with this command, \
+             then rerun this one:\n  {stop}",
+            old.state.display(),
+            old.config.display(),
+        )
+    );
+
+    // Once stopped, the rebind goes on to the registration itself.
+    drop(held);
+    assert!(
+        refusal_text(rebind(&paths, &installations.options()))
+            .starts_with("the user service for the previous binding")
+    );
 }
 
 #[test]
