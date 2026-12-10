@@ -1117,7 +1117,7 @@ holds:
 - 90 colors in hex, 256-color and truecolor form;
 - the text of Pi's built-in `dark` and `light` themes, with their colors per token
   and their HTML export colors;
-- the result or exact error for 96 theme documents loaded through Pi's own file
+- the result or exact error for 101 theme documents loaded through Pi's own file
   loader, with the HTML export colors of each one that loads;
 - 21 theme settings and 28 `COLORFGBG` values;
 - the SHA-256 of every Pi module that ran.
@@ -1137,9 +1137,22 @@ HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-theme.mjs \
 
 The script fails unless Pi is 1.8.0. Copy `dark.json` and `light.json` from the
 same release into `crates/quip-tui/src/theme/builtin/` and record their hashes in
-the README there. JSON syntax errors keep Pi's `Failed to parse theme <path>: `
-prefix, and the rest of the message is serde_json's. Quip also skips theme files
-over 256 KiB and rejects names over 1024 bytes, which Pi does not.
+the README there.
+
+The theme reader differs from Pi's in three ways:
+
+- JSON syntax errors keep Pi's `Failed to parse theme <path>: ` prefix, and the
+  rest of the message is serde_json's.
+- serde_json refuses three things that `JSON.parse` reads: a lone UTF-16
+  surrogate escape such as `\ud800`, a number outside the f64 range such as
+  `1e400`, and nesting deeper than 128 levels. Quip reports a parse error for
+  them, so it rejects some files that Pi loads. Pi accepts a lone surrogate in
+  any string. It accepts the other two where its schema leaves the value
+  unchecked, under a `vars` key that contains a line break, and reports a schema
+  error elsewhere. The oracle's `quip-parse-*` documents record Pi's result for
+  each case.
+- Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
+  Pi does not.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

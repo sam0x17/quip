@@ -244,6 +244,14 @@ const documents = [
   ["parse-empty", ""],
   ["parse-not-json", "name: x"],
   ["parse-bom-twice", `﻿﻿${json(base)}`],
+  // JSON that JSON.parse reads and serde_json refuses: a lone surrogate escape, a number beyond
+  // f64, and nesting deeper than 128. Pi accepts the surrogate in any string, and the other two
+  // where the schema leaves the value unchecked; elsewhere it reports a schema error.
+  ["quip-parse-surrogate", `{"$schema":"a\\ud800b","name":"x","colors":${json(base.colors)}}`],
+  ["quip-parse-huge-number", `{"name":"x","vars":{"a\\nb":1e400},"colors":${json(base.colors)}}`],
+  ["quip-parse-huge-number-checked", json(withColors({ accent: 12345 })).replace("12345", "1e400")],
+  ["quip-parse-deep", `{"name":"x","vars":{"a\\nb":${"[".repeat(200)}${"]".repeat(200)}},"colors":${json(base.colors)}}`],
+  ["quip-parse-deep-checked", `{"$schema":${"[".repeat(200)}${"]".repeat(200)},"name":"x","colors":${json(base.colors)}}`],
 ];
 const tmp = mkdtempSync(join(tmpdir(), "pi-theme-"));
 const documentResults = documents.map(([label, source]) => {

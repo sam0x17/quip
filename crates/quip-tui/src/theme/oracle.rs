@@ -87,12 +87,12 @@ fn oracle_holds_every_documented_case() {
     let count = |key: &str| oracle()[key].as_array().unwrap().len();
     assert_eq!(count("tokens"), 56);
     assert_eq!(count("colors"), 90);
-    assert_eq!(count("documents"), 96);
+    assert_eq!(count("documents"), 101);
     assert_eq!(count("settings"), 21);
     assert_eq!(count("colorfgbg"), 28);
     let documents = oracle()["documents"].as_array().unwrap();
     let loaded = documents.iter().filter(|case| case.get("ok").is_some());
-    assert_eq!(loaded.clone().count(), 30);
+    assert_eq!(loaded.clone().count(), 33);
     let exported = loaded.filter(|case| {
         case["ok"]["export"]
             .as_object()
@@ -213,6 +213,20 @@ fn theme_documents_load_or_fail_as_pi_does() {
         let label = case["label"].as_str().unwrap();
         let source = case["source"].as_str().unwrap();
         let result = file::parse(label, source.as_bytes());
+        if label.starts_with("quip-parse-") {
+            // A deliberate difference (docs/development.md): serde_json refuses JSON that Pi
+            // loads, or rejects with a schema error.
+            let actual = result.unwrap_err();
+            let prefix = format!("Failed to parse theme {label}: ");
+            assert!(actual.starts_with(&prefix), "{label}: {actual}");
+            assert!(
+                case["error"]
+                    .as_str()
+                    .is_none_or(|error| !error.starts_with(&prefix)),
+                "{label}: Pi also fails to parse it"
+            );
+            continue;
+        }
         if let Some(error) = case["error"].as_str() {
             let actual = result.unwrap_err();
             if label.starts_with("parse-") {

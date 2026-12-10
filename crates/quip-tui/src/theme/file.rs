@@ -84,6 +84,8 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Parse, validate and resolve one theme document, as Pi's `loadThemeFromPath` does. Invalid
 /// UTF-8 is replaced, as Node's decoder replaces it, and one leading byte order mark is dropped.
+/// Unlike `JSON.parse`, serde_json refuses lone surrogate escapes, numbers beyond `f64` and
+/// nesting deeper than 128, so those files fail to parse here (see docs/development.md).
 pub(crate) fn parse(label: &str, bytes: &[u8]) -> Result<ResolvedTheme, String> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
