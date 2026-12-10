@@ -1498,7 +1498,10 @@ async fn discovery_lists_models_once_per_ten_minutes() {
     assert_eq!(models.len(), 1);
     let found = DiscoveredModel::find(&models, OPUS).unwrap();
     assert_eq!(found.max_input_tokens, Some(1_000_000));
-    assert_eq!(found.efforts, ["low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(
+        found.efforts.as_deref(),
+        Some(&["low", "medium", "high", "xhigh", "max"].map(String::from)[..])
+    );
     let traits = ModelTraits::from_table(&resolved(OPUS)).with_discovery(found);
     assert_eq!(traits, ModelTraits::from_table(&resolved(OPUS)));
     // Cached: a clone sharing the memory sends nothing.
@@ -1519,6 +1522,40 @@ async fn discovery_lists_models_once_per_ten_minutes() {
         Some("test-api-key-not-a-secret")
     );
     assert!(requests[0].body.is_empty());
+}
+
+/// A gateway whose `/v1/models` answers in the OpenAI shape describes no
+/// capability: requests keep the table's thinking, effort and images.
+#[tokio::test]
+async fn an_openai_shaped_listing_keeps_the_tables_capabilities() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(Scripted::json(
+        200,
+        json!({"object": "list", "data": [
+            {"id": OPUS, "object": "model", "created": 1_780_000_000, "owned_by": "anthropic"}
+        ]}),
+    ));
+    let models = provider.discover().await.unwrap().unwrap();
+    let found = DiscoveredModel::find(&models, OPUS).unwrap();
+    let traits = ModelTraits::from_table(&resolved(OPUS)).with_discovery(found);
+    assert_eq!(traits, ModelTraits::from_table(&resolved(OPUS)));
+    let routed = provider.with_settings(AnthropicSettings::new(OPUS, traits));
+    let conversation = request(vec![RequestMessage::User {
+        content: vec![
+            UserContent::Text("What is this?".into()),
+            UserContent::Image(ImageSource::Inline {
+                media_type: "image/png".into(),
+                bytes: png(8, 8),
+            }),
+        ],
+    }]);
+    let captured = capture_drained(&fake, &routed, conversation).await;
+    let body = captured.json();
+    assert_eq!(body["messages"][0]["content"][1]["type"], "image");
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    assert_eq!(body["output_config"]["effort"], "medium");
+    assert!(body["context_management"].is_object());
 }
 
 #[tokio::test]

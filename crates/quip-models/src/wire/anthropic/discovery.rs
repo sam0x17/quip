@@ -1,31 +1,45 @@
 //! The Models API listing (EP §5.6.1 item 1): `GET /v1/models?limit=1000`.
 
 use crate::{ErrorKind, ModelError, Result};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The most a listing may hold. A thousand models with their capability
 /// trees fit with room to spare.
 pub const MAX_MODELS_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// What the Models API said about one model. A capability the listing
-/// leaves out counts as unsupported.
+/// What the Models API said about one model.
+///
+/// Each capability is read per subtree of `capabilities`: `thinking`,
+/// `effort`, `image_input` and `context_management`. A subtree the entry
+/// leaves out is `None`, unknown, so the fallback table's value stands; this
+/// covers a gateway that answers in the OpenAI shape or in the Models API's
+/// shape from before capabilities. Within a subtree that is present, a
+/// missing leaf counts as unsupported.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredModel {
     pub id: String,
     pub display_name: Option<String>,
     pub max_input_tokens: Option<u64>,
     pub max_tokens: Option<u64>,
-    /// `capabilities.thinking.types.adaptive.supported`.
-    pub adaptive_thinking: bool,
-    /// `capabilities.thinking.types.enabled.supported`.
-    pub budget_thinking: bool,
+    /// From `capabilities.thinking`, when present.
+    pub thinking: Option<DiscoveredThinking>,
     /// The `capabilities.effort.<level>` leaves that are supported, in the
-    /// listing's order.
-    pub efforts: Vec<String>,
-    /// `capabilities.image_input.supported`.
-    pub image_input: bool,
-    /// `capabilities.context_management.clear_thinking_20251015.supported`.
-    pub clear_thinking: bool,
+    /// listing's order, when `capabilities.effort` is present.
+    pub efforts: Option<Vec<String>>,
+    /// `capabilities.image_input.supported`, when `image_input` is present.
+    pub image_input: Option<bool>,
+    /// `capabilities.context_management.clear_thinking_20251015.supported`,
+    /// when `context_management` is present.
+    pub clear_thinking: Option<bool>,
+}
+
+/// The thinking types a listing reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredThinking {
+    /// `thinking.types.adaptive.supported`.
+    pub adaptive: bool,
+    /// `thinking.types.enabled.supported`.
+    pub budget: bool,
 }
 
 impl DiscoveredModel {
@@ -41,28 +55,31 @@ impl DiscoveredModel {
         if id.is_empty() {
             return None;
         }
-        let capabilities = value.get("capabilities");
-        let supported = |path: &[&str]| {
+        let capabilities = value.get("capabilities").and_then(Value::as_object);
+        // A subtree the entry lists, as an object.
+        let subtree = |name: &str| {
             capabilities
-                .and_then(|root| path.iter().try_fold(root, |node, key| node.get(key)))
+                .and_then(|capabilities| capabilities.get(name))
+                .and_then(Value::as_object)
+        };
+        // `supported` at `path` below a subtree; missing counts as false.
+        let supported = |root: &Map<String, Value>, path: &[&str]| {
+            path.iter()
+                .try_fold(root, |node, key| node.get(*key)?.as_object())
                 .and_then(|node| node.get("supported"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         };
-        let efforts = capabilities
-            .and_then(|capabilities| capabilities.get("effort"))
-            .and_then(Value::as_object)
-            .map(|levels| {
-                levels
-                    .iter()
-                    .filter(|(level, leaf)| {
-                        level.as_str() != "supported"
-                            && leaf.get("supported").and_then(Value::as_bool) == Some(true)
-                    })
-                    .map(|(level, _)| level.to_ascii_lowercase())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let efforts = subtree("effort").map(|levels| {
+            levels
+                .iter()
+                .filter(|(level, leaf)| {
+                    level.as_str() != "supported"
+                        && leaf.get("supported").and_then(Value::as_bool) == Some(true)
+                })
+                .map(|(level, _)| level.to_ascii_lowercase())
+                .collect()
+        });
         let positive = |name: &str| value.get(name).and_then(Value::as_u64).filter(|n| *n > 0);
         Some(Self {
             id: id.to_owned(),
@@ -72,11 +89,14 @@ impl DiscoveredModel {
                 .map(str::to_owned),
             max_input_tokens: positive("max_input_tokens"),
             max_tokens: positive("max_tokens"),
-            adaptive_thinking: supported(&["thinking", "types", "adaptive"]),
-            budget_thinking: supported(&["thinking", "types", "enabled"]),
+            thinking: subtree("thinking").map(|thinking| DiscoveredThinking {
+                adaptive: supported(thinking, &["types", "adaptive"]),
+                budget: supported(thinking, &["types", "enabled"]),
+            }),
             efforts,
-            image_input: supported(&["image_input"]),
-            clear_thinking: supported(&["context_management", "clear_thinking_20251015"]),
+            image_input: subtree("image_input").map(|image| supported(image, &[])),
+            clear_thinking: subtree("context_management")
+                .map(|management| supported(management, &["clear_thinking_20251015"])),
         })
     }
 }
@@ -143,11 +163,18 @@ mod tests {
                 display_name: Some("Claude Opus 5.5".into()),
                 max_input_tokens: Some(1_000_000),
                 max_tokens: Some(128_000),
-                adaptive_thinking: true,
-                budget_thinking: false,
-                efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
-                image_input: true,
-                clear_thinking: true,
+                thinking: Some(DiscoveredThinking {
+                    adaptive: true,
+                    budget: false,
+                }),
+                efforts: Some(vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "max".into()
+                ]),
+                image_input: Some(true),
+                clear_thinking: Some(true),
             }
         );
         assert_eq!(
@@ -160,6 +187,44 @@ mod tests {
         assert_eq!(
             DiscoveredModel::find(&models, "CLAUDE-OPUS-5-5").map(|model| model.id.as_str()),
             Some("claude-opus-5-5")
+        );
+        // An OpenAI-shaped entry, and one from before capabilities: nothing
+        // known. Present subtrees with missing leaves: unsupported.
+        let body = json!({
+            "object": "list",
+            "data": [
+                {"id": "claude-opus-5-5", "object": "model", "created": 1, "owned_by": "anthropic"},
+                {"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5",
+                 "created_at": "2026-09-01T00:00:00Z"},
+                {"id": "partial", "capabilities": {
+                    "thinking": {"supported": true}, "effort": {"supported": false},
+                    "image_input": {}, "context_management": {"supported": true}}}
+            ]
+        });
+        let models = parse_models(body.to_string().as_bytes()).unwrap();
+        for unknown in &models[..2] {
+            assert_eq!(
+                (
+                    unknown.thinking,
+                    &unknown.efforts,
+                    unknown.image_input,
+                    unknown.clear_thinking
+                ),
+                (None, &None, None, None),
+                "{}",
+                unknown.id
+            );
+        }
+        assert_eq!(
+            models[2],
+            DiscoveredModel {
+                id: "partial".into(),
+                thinking: Some(DiscoveredThinking::default()),
+                efforts: Some(Vec::new()),
+                image_input: Some(false),
+                clear_thinking: Some(false),
+                ..DiscoveredModel::default()
+            }
         );
         assert_eq!(
             parse_models(b"not json").unwrap_err().kind,
