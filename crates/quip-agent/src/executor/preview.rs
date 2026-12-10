@@ -55,6 +55,14 @@ impl Progress {
     }
 
     pub(super) fn generation(&mut self) {
+        self.clear_stream();
+        self.phase(TurnPhase::Generating);
+    }
+
+    /// Drop the last stream's output under a new stream id. A failed attempt
+    /// is durable history once persisted, so it must not stay in the preview.
+    /// The next publish carries the cleared stream.
+    pub(super) fn clear_stream(&mut self) {
         let Some(state) = &mut self.state else {
             return;
         };
@@ -67,7 +75,6 @@ impl Progress {
         // Offsets count from the start of each stream.
         state.preview.text_offset = 0;
         state.preview.thinking_offset = 0;
-        self.phase(TurnPhase::Generating);
     }
 
     pub(super) fn phase(&mut self, phase: TurnPhase) {
@@ -384,5 +391,28 @@ mod tests {
         assert_eq!((second.text.as_str(), second.text_offset), ("next", 0));
         assert_eq!(second.thinking_offset, 0);
         assert!(second.tools.is_empty());
+
+        // Clearing a stream starts every offset again under a new id. It
+        // publishes nothing and keeps the phase.
+        progress.event(&ModelEvent::Text(text.clone()));
+        progress.event(&ModelEvent::Thinking(thinking.clone()));
+        progress.phase(TurnPhase::WaitingForModel);
+        let waiting = snapshots.last();
+        assert!(waiting.text_offset > 0 && waiting.thinking_offset > 0);
+        let published = snapshots.0.lock().unwrap().len();
+        progress.clear_stream();
+        assert_eq!(snapshots.0.lock().unwrap().len(), published);
+        progress.flush();
+        let cleared = snapshots.last();
+        assert_ne!(cleared.stream_id, waiting.stream_id);
+        assert_eq!(cleared.phase, TurnPhase::WaitingForModel);
+        assert_eq!(
+            (
+                cleared.text.as_str(),
+                cleared.text_offset,
+                cleared.thinking_offset
+            ),
+            ("", 0, 0)
+        );
     }
 }
