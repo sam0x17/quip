@@ -30,8 +30,8 @@ fn pi_service_commands_explain_local_replacements() {
             "Use /export to save this chat as a self-contained HTML page",
         ),
         ("/bug", "https://github.com/sam0x17/quip/issues"),
-        ("/login", "there is no provider login"),
-        ("/logout", "remove [execution.auth]"),
+        ("/login", "Quip doesn't sign in to providers."),
+        ("/logout", "Sign out in Claude Code (`claude auth logout`)"),
     ] {
         app.command(command, &tx);
         assert!(app.status.is_empty(), "{command}: {}", app.status);
@@ -79,5 +79,42 @@ fn changelog_reports_the_version_revision_and_commit_history() {
     assert!(
         text.contains("Source revision: 0123456789abcdef0123456789abcdef01234567"),
         "{text}"
+    );
+}
+
+#[test]
+fn login_names_each_provider_by_labels_then_where_credentials_come_from() {
+    use quip_types::{CredentialSlot, ExternalProviderId, ProviderState, ProviderStatus};
+    let app = attached();
+    assert_eq!(
+        login(None),
+        "Claude: open a chat to see its status\nCodex: not enabled\nQuip doesn't sign in to \
+         providers. It uses what Claude Code and Codex are configured with; see `quip provider show`."
+    );
+    let mut state = crate::app::tests::model_state(&app);
+    assert!(login(Some(&state)).starts_with("Claude: not enabled\nCodex: not enabled\n"));
+    state.providers = vec![ProviderStatus {
+        provider_id: ExternalProviderId::Claude,
+        state: ProviderState::Ready,
+        code: String::new(),
+        guidance: String::new(),
+        credentials: vec![CredentialSlot {
+            header: "authorization".into(),
+            source: "ANTHROPIC_AUTH_TOKEN".into(),
+            layer: "user settings env".into(),
+        }],
+        endpoint: "llm-gateway.example.com".into(),
+    }];
+    assert_eq!(
+        login(Some(&state)),
+        "Claude: ready (Bearer token from ANTHROPIC_AUTH_TOKEN, user settings env) via \
+         llm-gateway.example.com\nCodex: not enabled\nQuip doesn't sign in to providers. It uses \
+         what Claude Code and Codex are configured with; see `quip provider show`."
+    );
+    state.providers[0].state = ProviderState::Unavailable;
+    state.providers[0].guidance = "Quip found no Claude credential it can use.".into();
+    assert!(
+        login(Some(&state))
+            .starts_with("Claude: unavailable. Quip found no Claude credential it can use.\n")
     );
 }

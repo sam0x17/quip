@@ -11,7 +11,10 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
+use quip_types::{
+    ModelRetryStatus, QueuedInputKind, ResourceInventory, Run, RunState, SessionShellActivity,
+    TurnPhase,
+};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -301,7 +304,23 @@ impl App {
                     },
                 )
             });
-        if let Some(message) = progress {
+        let retry = self
+            .run
+            .as_ref()
+            .filter(|_| self.compaction.is_none())
+            .and_then(|run| retry_message(run, quip_runtime::now_ms()));
+        if let Some(message) = retry {
+            dock.push(clip_line(
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(self.spinner().to_string(), role("warning")),
+                    Span::raw(" "),
+                    Span::styled(message, role("muted")),
+                ]),
+                usize::from(width),
+            ));
+            dock.push(Line::raw(""));
+        } else if let Some(message) = progress {
             dock.push(clip_line(
                 super::tree::summary::progress_row(self.spinner(), message),
                 usize::from(width),
@@ -510,15 +529,17 @@ impl App {
         let mut model = self
             .effective_profile()
             .map(|profile| {
+                // An external model shows its label: `(Claude) claude-opus-5-5`.
+                let name = self.models.model_label().unwrap_or(&profile.model);
                 if !self.models.reasoning_visible() {
-                    return profile.model.clone();
+                    return name.to_owned();
                 }
                 let thinking = if profile.thinking == "off" {
                     "thinking off"
                 } else {
                     &profile.thinking
                 };
-                format!("{} • {thinking}", profile.model)
+                format!("{name} • {thinking}")
             })
             .or_else(|| self.model.clone())
             .unwrap_or_else(|| "no-model".into());
@@ -1161,6 +1182,24 @@ fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool, fram
             line.spans.splice(0..0, mark.spans);
         }
     }
+}
+
+/// Pi's retry indicator while a model retry waits out its backoff (EP
+/// §9.3): `Retrying (1/3) in 5s... (escape to cancel)`, counted down from
+/// the daemon's `eligible_at`.
+pub(super) fn retry_message(run: &Run, now: u64) -> Option<String> {
+    if run.state != RunState::Waiting {
+        return None;
+    }
+    let retry = run.model_retry.as_ref()?;
+    let ModelRetryStatus::Scheduled { eligible_at, .. } = retry.status else {
+        return None;
+    };
+    let seconds = eligible_at.saturating_sub(now).div_ceil(1_000);
+    Some(format!(
+        "Retrying ({}/{}) in {seconds}s... (escape to cancel)",
+        retry.attempt, retry.max_attempts
+    ))
 }
 
 fn footer_stats(stats: String, model: &str, width: usize) -> Line<'static> {

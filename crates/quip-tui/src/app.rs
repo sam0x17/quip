@@ -945,6 +945,9 @@ impl App {
                 {
                     self.preview = None;
                 }
+                if let Some(message) = retry_failure(self.run.as_ref(), run.as_ref()) {
+                    self.transcript.add_error(message);
+                }
                 self.run = run;
             }
             Update::Preview(preview) => {
@@ -1698,7 +1701,7 @@ impl App {
             "/clone" => self.clone_session(actions),
             "/share" => self.explain(service::SHARE),
             "/bug" => self.explain(service::BUG),
-            "/login" => self.explain(service::LOGIN),
+            "/login" => self.explain(&service::login(self.models.state())),
             "/logout" => self.explain(service::LOGOUT),
             "/changelog" => self.show_changelog(),
             "/help" | "/hotkeys" => {
@@ -1875,6 +1878,29 @@ impl App {
     }
 }
 
+/// Pi's final retry error (EP §9.3), once, when a retry this client saw in
+/// progress fails: `Error: Retry failed after 3 attempts: Claude is
+/// overloaded`.
+fn retry_failure(before: Option<&Run>, after: Option<&Run>) -> Option<String> {
+    let (before, after) = (before?, after?);
+    let live = before.id == after.id
+        && before
+            .model_retry
+            .as_ref()
+            .is_some_and(quip_types::ModelRetry::is_live);
+    let retry = after.model_retry.as_ref()?;
+    (live
+        && matches!(retry.status, quip_types::ModelRetryStatus::Failed { .. })
+        && retry.attempt > 0)
+        .then(|| {
+            format!(
+                "Error: Retry failed after {} attempts: {}",
+                retry.attempt,
+                crate::transcript::safe_text(&retry.error)
+            )
+        })
+}
+
 fn git_branch(cwd: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -1978,7 +2004,7 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
-    fn model_state(app: &App) -> ChatModelState {
+    pub(super) fn model_state(app: &App) -> ChatModelState {
         use ReasoningLevel::*;
         ChatModelState {
             session_id: app.session.as_ref().unwrap().id,
@@ -2289,6 +2315,295 @@ mod tests {
             sent_change(&mut messages),
             ChatModelChange::Model("non-reasoning".into())
         );
+    }
+
+    /// `model_state` with Claude Opus 5.5 listed through a gateway (EP §6.2).
+    fn claude_state(app: &App) -> ChatModelState {
+        let mut state = model_state(app);
+        state.models.push(ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            provider: "Claude".into(),
+            context_tokens: 1_000_000,
+            output_tokens: 128_000,
+            images: true,
+            display_id: Some("claude-opus-5-5".into()),
+            context: Some(ModelContext {
+                choices: vec![200_000, 400_000, 1_000_000],
+                default: 400_000,
+                reason: "Claude Opus 5.5 supports 1M. 400K is Quip's default for it.".into(),
+            }),
+            external: Some(ExternalModelInfo {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "claude-opus-5-5".into(),
+                api_window: 1_000_000,
+                efforts: ["low", "medium", "high", "xhigh", "max"]
+                    .map(|id| EffortOption {
+                        id: id.into(),
+                        label: id.into(),
+                        description: String::new(),
+                    })
+                    .to_vec(),
+                default_effort: Some("medium".into()),
+                image_tier: Some(ImageTier::AnthropicHighRes),
+                billing: Billing::Unknown,
+                endpoint_label: "llm-gateway.example.com".into(),
+                via: None,
+                untested: false,
+            }),
+            ..Default::default()
+        });
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: vec![CredentialSlot {
+                header: "authorization".into(),
+                source: "ANTHROPIC_AUTH_TOKEN".into(),
+                layer: "user settings env".into(),
+            }],
+            endpoint: "llm-gateway.example.com".into(),
+        });
+        state
+    }
+
+    /// The chat on Claude Opus 5.5 at its default effort and ceiling.
+    fn on_claude(state: &mut ChatModelState) {
+        state.preferences.model = Some("claude/claude-opus-5-5".into());
+        state.display.model = "claude/claude-opus-5-5".into();
+        state.display.thinking = "medium".into();
+        state.display.context_tokens = 400_000;
+        state.context_limit = 1_000_000;
+        state.context_choices = vec![200_000, 400_000, 1_000_000];
+        state.context_reason = "Claude Opus 5.5 supports 1M. 400K is Quip's default for it.".into();
+        state.context_hint = String::new();
+    }
+
+    #[test]
+    fn a_highlighted_claude_row_shows_its_badge_efforts_and_recommended_context() {
+        let mut app = attached();
+        let mut state = claude_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 110);
+        for expected in [
+            "→   claude-opus-5-5  Claude Opus 5.5  [Claude]",
+            "  Effort   low · ●medium · high · xhigh · max",
+            "  Context  200K ─ ●400K (Recommended) ─ 1M",
+            "Model Name: Claude Opus 5.5 via llm-gateway.example.com",
+            "Claude Opus 5.5 supports 1M. 400K is Quip's default for it.",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        // 1M is one keypress right of the default.
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+        let text = panel_text(&app, 110);
+        assert!(
+            text.contains("→ Context  200K ─ 400K (Recommended) ─ ●1M"),
+            "{text}"
+        );
+        assert!(text.contains("Home selects the default, 400K."), "{text}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(
+            change,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Model("claude/claude-opus-5-5".into()),
+                ChatModelChange::Context(Some(1_000_000)),
+            ])
+        );
+        on_claude(&mut state);
+        state
+            .preferences
+            .context_by_model
+            .insert("claude/claude-opus-5-5".into(), 1_000_000);
+        state.display.context_tokens = 1_000_000;
+        chat_model_update(&mut app, &state, Some(change));
+        assert_eq!(
+            app.status,
+            "Model: claude-opus-5-5 · effort medium · context 1M"
+        );
+
+        // A local row keeps its own levels and ceilings.
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 110);
+        assert!(text.contains("→   qwen-abliterated"), "{text}");
+        assert!(text.contains("  Effort   off · low"), "{text}");
+        assert!(text.contains("(max)"), "{text}");
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+        // Search covers the provider and the label.
+        app.command("/model claude/opus", &actions);
+        let text = panel_text(&app, 110);
+        assert!(text.contains("→ ✓ claude-opus-5-5"), "{text}");
+        assert!(!text.contains("qwen"), "{text}");
+    }
+
+    #[test]
+    fn on_a_claude_model_effort_and_context_send_external_changes() {
+        let mut app = attached();
+        let mut state = claude_state(&app);
+        on_claude(&mut state);
+        state
+            .preferences
+            .context_by_model
+            .insert("claude/claude-opus-5-5".into(), 1_000_000);
+        state.display.context_tokens = 1_000_000;
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        let footer = app.inline_document(120, 32).last().unwrap().to_string();
+        assert!(
+            footer.contains("(Claude) claude-opus-5-5 • medium"),
+            "{footer}"
+        );
+
+        app.command("/model", &actions);
+        let text = panel_text(&app, 110);
+        assert!(text.contains("→ ✓ claude-opus-5-5"), "{text}");
+        assert!(
+            text.contains("  Context  200K ─ 400K (Recommended) ─ ●1M"),
+            "{text}"
+        );
+        // Home returns to the default, which is sent as `None`.
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
+        let text = panel_text(&app, 110);
+        assert!(text.contains("●400K (Recommended)"), "{text}");
+        assert!(text.contains("●high"), "{text}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(
+            change,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Effort(Some("high".into())),
+                ChatModelChange::Context(None),
+            ])
+        );
+        state.preferences.effort = Some("high".into());
+        state.preferences.context_by_model.clear();
+        state.display.thinking = "high".into();
+        state.display.context_tokens = 400_000;
+        chat_model_update(&mut app, &state, Some(change));
+        assert_eq!(
+            app.status,
+            "Model: claude-opus-5-5 · effort high · context default (400K)"
+        );
+
+        // Shift+Tab walks the efforts, and /effort names one.
+        app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(change, ChatModelChange::Effort(Some("xhigh".into())));
+        state.preferences.effort = Some("xhigh".into());
+        state.display.thinking = "xhigh".into();
+        chat_model_update(&mut app, &state, Some(change));
+        app.command("/effort MAX", &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(change, ChatModelChange::Effort(Some("max".into())));
+        state.preferences.effort = Some("max".into());
+        state.display.thinking = "max".into();
+        chat_model_update(&mut app, &state, Some(change));
+        assert_eq!(app.status, "Effort: max");
+        app.command("/effort minimal", &actions);
+        assert_eq!(
+            app.status,
+            "Unknown effort level \"minimal\". Available levels: low, medium, high, xhigh, max."
+        );
+        assert!(messages.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_unusable_provider_shows_one_dim_status_line_and_no_rows() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Unavailable,
+            code: "claude.helper_not_yet".into(),
+            guidance: "Claude Code gets its key from apiKeyHelper (user settings), which this \
+                       version of Quip doesn't run yet."
+                .into(),
+            credentials: Vec::new(),
+            endpoint: String::new(),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        let text = panel_text(&app, 200);
+        assert!(!text.contains("[Claude]"), "{text}");
+        assert!(
+            text.contains(
+                "  Claude unavailable: Claude Code gets its key from apiKeyHelper (user \
+                 settings), which this version of Quip doesn't run yet. Run `quip provider \
+                 check claude`."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_scheduled_retry_counts_down_and_a_failed_one_leaves_pi_error() {
+        let mut app = attached();
+        let mut run = running(&app);
+        run.state = RunState::Waiting;
+        let now = quip_runtime::now_ms();
+        run.model_retry = Some(ModelRetry {
+            attempt: 1,
+            max_attempts: 3,
+            cause: Some(TransientCause::Overloaded),
+            error: "Claude is overloaded".into(),
+            status: ModelRetryStatus::Scheduled {
+                delay_ms: 5_000,
+                scheduled_at: now,
+                eligible_at: now + 4_500,
+            },
+        });
+        assert_eq!(
+            render::retry_message(&run, now).as_deref(),
+            Some("Retrying (1/3) in 5s... (escape to cancel)")
+        );
+        app.update(Update::Run(Some(run.clone())));
+        let dock = app
+            .inline_document(120, 32)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dock.contains("Retrying (1/3) in "), "{dock}");
+        assert!(!dock.contains("Working"), "{dock}");
+
+        let mut failed = run.clone();
+        failed.state = RunState::Blocked;
+        failed.model_retry = Some(ModelRetry {
+            attempt: 3,
+            status: ModelRetryStatus::Failed {
+                final_transient: true,
+            },
+            ..run.model_retry.clone().unwrap()
+        });
+        app.update(Update::Run(Some(failed.clone())));
+        let text = app
+            .inline_document(160, 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Error: Retry failed after 3 attempts: Claude is overloaded"),
+            "{text}"
+        );
+        // A refresh of the same failed run adds nothing.
+        assert_eq!(retry_failure(Some(&failed), Some(&failed)), None);
     }
 
     #[test]
