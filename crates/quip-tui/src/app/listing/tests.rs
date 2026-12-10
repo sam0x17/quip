@@ -505,7 +505,7 @@ fn a_template_lists_in_the_group_the_daemon_sends() {
 }
 
 #[test]
-fn extensions_are_labelled_by_the_shortest_end_of_their_path_as_in_pi() {
+fn extensions_list_by_name_collapsed_and_by_path_expanded() {
     let extension = |name: &str, path: &str, scope| ExtensionInfo {
         name: name.into(),
         path: path.into(),
@@ -1092,13 +1092,15 @@ const WRAPPED_30: Expected = &[
     &[],
 ];
 
-/// Pi's rows for the extensions of
-/// `extensions_are_labelled_by_the_shortest_end_of_their_path_as_in_pi`.
+/// The rows for the extensions of
+/// `extensions_list_by_name_collapsed_and_by_path_expanded`: their sorted
+/// names collapsed, so two that run one interpreter stay apart, and Pi's
+/// display paths in scope groups expanded.
 const EXTENSIONS_COLLAPSED: Expected = &[
     &[("mdHeading", "[Extensions]")],
     &[(
         "dim",
-        "  ~, b, bin/notes, ext, lint, tools/bin/notes, usr/bin/python3, usr/bin/python3",
+        "  home, lint, node, notes, notes-two, py-a, py-b, slash",
     )],
     &[],
 ];
