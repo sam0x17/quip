@@ -312,7 +312,7 @@ admitted can finish within its deadline. Both commands change only the server's
 has the value. When another client saved the file between the read and the
 write, they read it again and write once more; a second conflict fails. The
 terminal's settings host saves the same flag in the same way for the `/mcp`
-manager's Enable and Disable, which the terminal does not offer yet. For
+manager's Enable and Disable. For
 Lightpanda it saves the top-level `lightpanda` flag. On is the default, which
 the file omits, so enabling Lightpanda removes the `lightpanda = false` line
 and moves the line's comments to the end of the file, as a `/settings` save
@@ -323,8 +323,8 @@ daemon start.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review is planned separately.
 
-The local protocol has a per-chat MCP request for the `/mcp` manager, which the
-terminal does not send yet. Each answer is the chat's view after the request:
+The local protocol has a per-chat MCP request, which the `/mcp` manager sends.
+Each answer is the chat's view after the request:
 every configured server with its state (disabled, starting, connecting,
 connected, disconnected, failed with its error, or unavailable with the
 reason), its command line, or its URL without userinfo and with each query
@@ -948,7 +948,21 @@ Use `--tui-mode=regular` to keep the chat on the main terminal screen.
 The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-In-chat MCP server controls are in development.
+
+Use `/mcp` to manage the chat's MCP servers, also during a turn. The manager
+takes the editor's place and keeps the draft. It lists failed servers first,
+then disconnected, starting or connecting, connected and disabled ones, each
+with its state and scope. Enter opens a server's menu. Tools lists a connected
+server's tools, Reconnect starts a new connection, and Enable or Disable saves
+the server's `enabled` key in the global settings file and applies it to the
+chat; a server that a project's settings define or override has neither. Exposure shows
+Pi's choices, but Quip declares MCP tools directly, so the others cannot be
+saved. Escape or Ctrl+C goes back, and closes the manager from the list. While
+the manager is open it connects the chat's enabled servers and refreshes the
+list every 2 seconds, or every 250 milliseconds while a server connects, over
+its own connection to the daemon. A failed save shows on the server's menu
+until its next action. `/mcp` with arguments shows its usage;
+`login`, `logout` and `reconnect` are not available yet.
 
 ### Print, piped input, and JSONL
 
