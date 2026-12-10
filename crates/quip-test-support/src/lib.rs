@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod bounded;
+pub mod canary;
 pub mod dirs;
 pub mod fixture_bin;
 pub mod http;

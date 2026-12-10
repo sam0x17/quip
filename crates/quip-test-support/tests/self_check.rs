@@ -3,6 +3,8 @@
 
 #[path = "self_check/bounded.rs"]
 mod bounded;
+#[path = "self_check/canary.rs"]
+mod canary;
 #[path = "self_check/dirs.rs"]
 mod dirs;
 #[path = "self_check/http.rs"]
