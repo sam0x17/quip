@@ -10,6 +10,9 @@
 //! | `codex --version` | `CODEX_HOME` |
 //! | `codex debug models --bundled` | `CODEX_HOME` |
 //!
+//! A home that a signal or crash left behind is removed by a later process's
+//! next spawn ([`ProcessSpawner`]).
+//!
 //! One more command, [`ExplicitQuery::ClaudeAuthStatus`] (`claude auth status
 //! --json`), runs with the user's real configuration. It refines a verdict
 //! only on an explicit user action (`quip provider check`, doctor), never
@@ -279,6 +282,11 @@ pub trait Spawner {
 /// child gets the view's variables minus the child-session ones;
 /// `claude --version` also gets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
 ///
+/// A process stopped by a signal, such as Ctrl-C during `quip provider
+/// check`, exits without deleting its directory. Before creating one, each
+/// run therefore removes this user's directories under `temp_root` whose
+/// names carry the id of a process that no longer runs.
+///
 /// Explicit queries are refused unless [`Self::allow_explicit_queries`] was
 /// called. They keep the view's own `CLAUDE_CONFIG_DIR` (the user's real
 /// configuration), get `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and run
@@ -542,20 +550,26 @@ pub fn find_program(program: &str, env: &EnvView) -> Option<PathBuf> {
         })
 }
 
+/// The start of a temporary home's name, which goes on with the creating
+/// process's id, a dash and 16 hex digits.
+const TEMP_HOME_PREFIX: &str = "quip-cli-home-";
+
 /// A fresh owner-only directory, deleted on drop.
 struct TempHome {
     path: PathBuf,
 }
 
 impl TempHome {
+    /// Sweeps `root` ([`sweep_stale_homes`]), then creates a home in it.
     fn create(root: &Path) -> io::Result<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        sweep_stale_homes(root);
         let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
         for _ in 0..16 {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
             let name: OsString = format!(
-                "quip-cli-home-{}-{:016x}",
+                "{TEMP_HOME_PREFIX}{}-{:016x}",
                 std::process::id(),
                 hasher.finish()
             )
@@ -579,6 +593,61 @@ impl Drop for TempHome {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Removes the temporary homes in `root` that a process which no longer
+/// runs left behind: a signal ends a process without running [`Drop`].
+/// Only a real directory (not a symlink) owned by this user, whose name is a
+/// home's with the id of a process that no longer exists, is removed.
+/// Errors are ignored: the sweep is best effort.
+fn sweep_stale_homes(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let own = std::process::id();
+    let uid = rustix::process::geteuid().as_raw();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(home_pid) else {
+            continue;
+        };
+        if pid == own || process_exists(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let owned_directory = std::fs::symlink_metadata(&path).is_ok_and(|metadata| {
+            use std::os::unix::fs::MetadataExt;
+            metadata.file_type().is_dir() && metadata.uid() == uid
+        });
+        if owned_directory {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// The process id in a temporary home's name, or `None` for any other name.
+fn home_pid(name: &str) -> Option<u32> {
+    let (pid, suffix) = name.strip_prefix(TEMP_HOME_PREFIX)?.split_once('-')?;
+    let digits = |text: &str, hex: bool| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (hex && matches!(byte, b'a'..=b'f')))
+    };
+    (digits(pid, false) && suffix.len() == 16 && digits(suffix, true))
+        .then(|| pid.parse().ok())
+        .flatten()
+}
+
+/// Whether a process with this id exists. A process this user may not
+/// signal exists too; only `ESRCH` says it does not.
+fn process_exists(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return true;
+    };
+    rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
 }
 
 /// The first version-shaped word: `2.1.340 (Claude Code)` gives `2.1.340`,
@@ -612,4 +681,70 @@ pub fn codex_version(spawner: &dyn Spawner, env: &EnvView) -> Option<String> {
         .run(CliQuery::CodexVersion, env)
         .ok()
         .and_then(|output| parse_version(&output.stdout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The id of a process that ran and was reaped.
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn home_names_parse_only_in_the_created_shape() {
+        assert_eq!(home_pid("quip-cli-home-123-0123456789abcdef"), Some(123));
+        for name in [
+            "quip-cli-home-123-0123456789ABCDEF",
+            "quip-cli-home-123-0123456789abcde",
+            "quip-cli-home--0123456789abcdef",
+            "quip-cli-home-12a-0123456789abcdef",
+            "quip-cli-home-123-0123456789abcdef-x",
+            "quip-cli-home-99999999999-0123456789abcdef",
+            "other-123-0123456789abcdef",
+        ] {
+            assert_eq!(home_pid(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn creating_a_home_removes_only_a_dead_processs_own_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let dead = dead_pid();
+        assert!(!process_exists(dead), "pid {dead} was reused");
+        let name =
+            |pid: u32, suffix: &str| root.path().join(format!("quip-cli-home-{pid}-{suffix}"));
+        // Left by a signal: removed with what the CLI wrote into it.
+        let stale = name(dead, "0123456789abcdef");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join(".claude.json"), "{}").unwrap();
+        // This process's, a live process's (pid 1, which this user may not
+        // signal), a name in another shape, a symlink and a file stay.
+        let own = name(std::process::id(), "1111111111111111");
+        let live = name(1, "2222222222222222");
+        let other = root.path().join(format!("quip-cli-home-{dead}-x"));
+        for dir in [&own, &live, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "").unwrap();
+        let link = name(dead, "3333333333333333");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = name(dead, "4444444444444444");
+        std::fs::write(&file, "").unwrap();
+
+        let home = TempHome::create(root.path()).unwrap();
+        assert!(!stale.exists());
+        for kept in [&own, &live, &other, &file] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(target.join("keep").exists());
+        assert!(home.path().is_dir());
+    }
 }

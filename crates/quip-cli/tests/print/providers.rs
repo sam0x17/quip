@@ -442,6 +442,83 @@ fn provider_check_and_doctor_notice_a_gateway_with_subscription_headers() {
     );
 }
 
+/// Ctrl-C during `claude auth status` ends `quip provider check` before it
+/// deletes its temporary home; the next run removes it.
+#[test]
+fn a_check_removes_the_temporary_home_an_interrupted_check_left() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let tmp = fixture.home.with_file_name("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let mark = fixture.home.with_file_name("auth-started");
+    let base = fake.base_url();
+    let env = [
+        ("ANTHROPIC_BASE_URL", base.as_str()),
+        ("TMPDIR", tmp.to_str().unwrap()),
+        ("FAKE_MARK", mark.to_str().unwrap()),
+    ];
+    let homes = || -> Vec<String> {
+        std::fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    // A `claude` whose `auth status` waits.
+    let slow = fixture.bin.join("claude");
+    std::fs::write(
+        &slow,
+        "#!/bin/sh\n\
+         if [ \"$1\" = --version ]; then echo '2.1.340 (Claude Code)'; exit 0; fi\n\
+         : > \"$FAKE_MARK\"\n\
+         sleep 10\n\
+         cat \"$FAKE_CLAUDE_AUTH\"\n",
+    )
+    .unwrap();
+
+    let mut child = fixture
+        .command(&env)
+        .args(["provider", "check", "claude"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !mark.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "claude auth status never started"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let leftover = homes();
+    assert_eq!(leftover.len(), 1, "{leftover:?}");
+    assert!(
+        leftover[0].starts_with(&format!("quip-cli-home-{}-", child.id())),
+        "{leftover:?}"
+    );
+    // Ctrl-C reaches the terminal's foreground process group.
+    let group = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process_group(group, rustix::process::Signal::INT).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(2), "{status:?}");
+    assert_eq!(
+        homes(),
+        leftover,
+        "the interrupted check could not clean up"
+    );
+
+    std::fs::copy(format!("{FIXTURES}/fake-cli/claude"), &slow).unwrap();
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let next = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(next.status.code(), Some(0), "{next:?}");
+    assert_eq!(homes(), Vec::<String>::new());
+}
+
 /// Off in settings, a ready configuration is still not what a chat lists:
 /// `show` and `check` exit 3. `check` alone runs no `claude` and sends
 /// nothing; `check claude` checks it anyway.

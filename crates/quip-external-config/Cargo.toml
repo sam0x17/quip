@@ -19,6 +19,8 @@ quip-types = { path = "../quip-types", version = "0.1.0-alpha.1" }
 serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+# The liveness check that sweeps a dead process's temporary homes.
+rustix.workspace = true
 zeroize = { workspace = true, optional = true }
 quip-secrets = { workspace = true, optional = true }
 
