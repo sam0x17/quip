@@ -1,3 +1,7 @@
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE},
+};
 use quip_test_support::{
     canary::{Canary, Hit, SecretScan},
     dirs::RuntimeDirs,
@@ -109,11 +113,13 @@ fn canaries_are_unique_and_named_by_tag() {
 #[test]
 fn every_variant_decodes_to_the_value() {
     let plain = Canary::new("plain");
-    // Encodings that leave a plain value unchanged appear once.
+    // Encodings that leave a plain value unchanged appear once. (Whether the
+    // URL-safe base64 forms differ from the standard ones depends on the UUID.)
     let labels: Vec<&str> = plain
         .labeled_variants()
         .iter()
         .map(|(label, _)| *label)
+        .filter(|label| !label.contains("base64"))
         .collect();
     assert_eq!(
         labels,
@@ -128,8 +134,18 @@ fn every_variant_decodes_to_the_value() {
     let special = Canary::with_suffix("sensitive", "+/= &\"\\é");
     let value = special.value.as_bytes();
     let variants = special.labeled_variants();
-    assert_eq!(variants.len(), 9, "{variants:?}");
-    for (label, bytes) in &variants {
+    assert_eq!(
+        variants
+            .iter()
+            .filter(|(label, _)| !label.contains("base64"))
+            .count(),
+        9,
+        "{variants:?}"
+    );
+    for (label, bytes) in variants
+        .iter()
+        .filter(|(label, _)| !label.contains("base64"))
+    {
         let decoded = match *label {
             "raw" => bytes.clone(),
             "JSON string" | "JSON string, escaped /" => {
@@ -166,6 +182,59 @@ fn every_variant_decodes_to_the_value() {
             .unwrap()
             .contains("%3D+%26")
     );
+}
+
+#[test]
+fn base64_variants_match_the_value_at_every_alignment_of_a_larger_document() {
+    for canary in [
+        Canary::new("plain"),
+        Canary::with_suffix("sensitive", "+/= &\"\\é?>~"),
+    ] {
+        let variants = canary.labeled_variants();
+        let labels: Vec<&str> = variants.iter().map(|(label, _)| *label).collect();
+        for (label, bytes) in variants
+            .iter()
+            .filter(|(label, _)| label.contains("base64"))
+        {
+            // Only the characters that share bits with neighbouring bytes are
+            // left out, at most one byte's worth.
+            assert!(
+                6 * bytes.len() >= 8 * (canary.value.len() - 1),
+                "{label}: {} characters",
+                bytes.len()
+            );
+        }
+        for prefix in 0..7 {
+            for suffix in 0..3 {
+                let mut document = b"{\"token\":\"".repeat(prefix)[..prefix].to_vec();
+                document.extend(canary.value.as_bytes());
+                document.extend(&b"\"}\n"[..suffix]);
+                let standard = format!("base64, offset {}", prefix % 3);
+                let url_safe = format!("URL-safe base64, offset {}", prefix % 3);
+                // A URL-safe form identical to the standard one is listed once,
+                // under the standard label.
+                let url_safe = if labels.contains(&url_safe.as_str()) {
+                    url_safe
+                } else {
+                    standard.clone()
+                };
+                for (encoded, expected) in [
+                    (STANDARD.encode(&document), standard),
+                    (URL_SAFE.encode(&document), url_safe),
+                ] {
+                    let hits = SecretScan::new()
+                        .bytes("encoded", encoded.clone())
+                        .hits(std::slice::from_ref(&canary));
+                    let encodings: Vec<&str> = hits.iter().map(|hit| hit.encoding).collect();
+                    assert_eq!(
+                        encodings,
+                        [expected.as_str()],
+                        "prefix {prefix}, suffix {suffix}: {encoded}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

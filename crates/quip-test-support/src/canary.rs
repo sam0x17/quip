@@ -1,5 +1,9 @@
 //! Canary secrets and a scanner that proves no encoding of them leaked.
 
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+};
 use std::{
     fmt,
     fs::{self, File},
@@ -70,6 +74,12 @@ impl Canary {
             ("hex, lower case", hex(value, LOWER)),
             ("hex, upper case", hex(value, UPPER)),
         ];
+        for (offset, label) in BASE64.into_iter().enumerate() {
+            variants.push((label, aligned_base64(&STANDARD_NO_PAD, value, offset)));
+        }
+        for (offset, label) in URL_SAFE_BASE64.into_iter().enumerate() {
+            variants.push((label, aligned_base64(&URL_SAFE_NO_PAD, value, offset)));
+        }
         let mut entry = format!("{}={}", self.name, self.value).into_bytes();
         entry.push(0);
         variants.push(("environment entry", entry));
@@ -82,6 +92,25 @@ impl Canary {
         }
         unique
     }
+}
+
+const BASE64: [&str; 3] = ["base64, offset 0", "base64, offset 1", "base64, offset 2"];
+const URL_SAFE_BASE64: [&str; 3] = [
+    "URL-safe base64, offset 0",
+    "URL-safe base64, offset 1",
+    "URL-safe base64, offset 2",
+];
+
+/// The base64 characters that depend only on `value` when it starts `offset`
+/// bytes into a three-byte group of a larger encoded document. Characters that
+/// share bits with the bytes before or after it are left out.
+fn aligned_base64(engine: &impl Engine, value: &[u8], offset: usize) -> Vec<u8> {
+    let mut document = vec![0; offset];
+    document.extend_from_slice(value);
+    let encoded = engine.encode(&document);
+    let first = (8 * offset).div_ceil(6);
+    let end = 8 * (offset + value.len()) / 6;
+    encoded.as_bytes()[first..end].to_vec()
 }
 
 const UPPER: &[u8; 16] = b"0123456789ABCDEF";

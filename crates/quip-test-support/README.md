@@ -50,10 +50,11 @@ Base modules:
   to per external effect, so a test can prove an effect ran exactly once.
 - `canary`: unique `QUIP_CANARY_<UUID v7>` secrets and `SecretScan`, which
   searches directory trees, files and captured bytes for every encoding of
-  them (raw, JSON, percent and form encoding, hex and the `NAME=value\0`
-  environment entry) and reports each occurrence's source and byte offset.
-  Symbolic links, FIFOs and devices are not read, and a missing source fails
-  the scan rather than passing it.
+  them (raw, JSON, percent and form encoding, hex, standard and URL-safe
+  base64 at each of the three alignments a larger encoded document can give
+  it, and the `NAME=value\0` environment entry) and reports each
+  occurrence's source and byte offset. Symbolic links, FIFOs and devices are
+  not read, and a missing source fails the scan rather than passing it.
 
 The `quip-pty-exec PROGRAM [ARGS...]` binary starts a new session, makes its
 standard input (a pseudo-terminal) the controlling terminal and replaces

@@ -27,6 +27,7 @@ path = "src/bin/pty_exec.rs"
 default = []
 
 [dependencies]
+base64 = "0.22.1"
 rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 serde_json.workspace = true
 sha2.workspace = true
