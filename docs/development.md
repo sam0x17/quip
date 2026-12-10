@@ -217,10 +217,12 @@ without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
 name the unknown table in the error.
 A chat that uses a global `SYSTEM.md` keeps its text in a separate system
-prompt section. A build without `SYSTEM.md` support sends that section after
-the built-in instructions instead of in their place, so the chat gets both.
-To avoid that, remove `SYSTEM.md` and run a turn in each such chat before
-rolling back.
+prompt section on each branch. A build without `SYSTEM.md` support sends that
+section after the built-in instructions instead of in their place, so the chat
+gets both. To avoid that, remove `SYSTEM.md` and, before rolling back, run a
+turn on every branch that used it, in forked chats too. Removing the section
+from one branch leaves it on the others, so a branch that has not run since
+the file was removed still sends both prompts on the older build.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
