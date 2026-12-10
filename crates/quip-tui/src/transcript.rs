@@ -3058,7 +3058,11 @@ mod tests {
             );
             let mut transcript = Transcript::new();
             transcript.append(&node(NodePayload::Message(skill)));
-            transcript.append(&node(NodePayload::AgentMail { items: Vec::new() }));
+            transcript.append(&node(NodePayload::AgentMail {
+                items: Vec::new(),
+                framing: None,
+                envelope: None,
+            }));
             transcript.append(&node(NodePayload::CustomMessage {
                 kind: "note".into(),
                 content: vec![ContentBlock::text(

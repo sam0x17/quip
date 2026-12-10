@@ -3743,6 +3743,7 @@ mod tests {
                 usage: None,
                 reason: "stream ended".into(),
                 partial_response: serde_json::json!({"raw": "fragment"}),
+                failure: None,
             }),
             node(NodePayload::CustomMessage {
                 kind: "note".into(),
