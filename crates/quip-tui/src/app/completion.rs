@@ -653,11 +653,12 @@ mod tests {
         assert!(!menu.wait_for_paths(before).await);
         assert!(menu.open());
         assert!(!menu.apply(&mut editor).unwrap());
+        // Pi adds a space after a file and keeps the one already there.
         assert_eq!(
             editor.text(),
-            "line one\nreview @\"café notes/日本.txt\" END"
+            "line one\nreview @\"café notes/日本.txt\"  END"
         );
-        assert_eq!(&editor.text()[editor.cursor()..], "END");
+        assert_eq!(&editor.text()[editor.cursor()..], " END");
         editor.undo();
         assert_eq!(editor.text(), "line one\nreview @\"café notes/日\" END");
     }
@@ -753,6 +754,16 @@ mod tests {
             "→ resume      Resume another session"
         );
         assert_eq!(apply_command(&mut menu, "  /res"), "  /resume ");
+        // A space after the caret stays, as in pi-tui.
+        let mut editor = Editor::new();
+        editor.set_text("/mo and").unwrap();
+        for _ in 0.." and".len() {
+            editor.left();
+        }
+        menu.refresh(&editor.text()[..editor.cursor()]);
+        assert!(menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "/model  and");
+        assert_eq!(&editor.text()[..editor.cursor()], "/model ");
         menu.refresh("/settings unrelated");
         assert!(!menu.open());
         menu.refresh("old\n/res");
@@ -850,7 +861,8 @@ mod tests {
             !menu.apply(&mut editor).unwrap(),
             "an argument never submits"
         );
-        assert_eq!(editor.text(), "/mcp reconnect and more");
+        // pi-tui keeps the text after the caret, also its leading space.
+        assert_eq!(editor.text(), "/mcp reconnect  and more");
         assert_eq!(&editor.text()[..editor.cursor()], "/mcp reconnect ");
         assert!(!menu.open());
         editor.undo();
