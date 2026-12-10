@@ -631,3 +631,30 @@ fn written_sessions_read_back_to_the_same_entries() {
         assert_eq!(actual, expected, "case {case}");
     }
 }
+
+#[test]
+fn derived_identities_repeat_for_the_same_key_only() {
+    let key = b"0193a000-0000-7000-8000-000000000001";
+    let (session, ids) = derived_identity(key);
+    assert_eq!(session.get_version_num(), 4);
+    assert_eq!((session, ids), derived_identity(key));
+    let (other, other_ids) = derived_identity(b"another command");
+    assert_ne!(session, other);
+    assert_ne!(ids, other_ids);
+    let LineIds::Derived { namespace, .. } = ids else {
+        panic!("derived ids");
+    };
+    assert_eq!(namespace, session);
+    // The same key renders the same bytes.
+    let render_with = |key: &[u8]| {
+        let (session_id, ids) = derived_identity(key);
+        let header = SessionHeader {
+            session_id,
+            ids,
+            ..header()
+        };
+        render(&header, &verbatim()).unwrap().bytes
+    };
+    assert_eq!(render_with(key), render_with(key));
+    assert_ne!(render_with(key), render_with(b"another command"));
+}

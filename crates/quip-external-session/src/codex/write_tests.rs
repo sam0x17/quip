@@ -115,6 +115,17 @@ fn thread_ids_are_time_ordered_v7_and_seeded() {
 }
 
 #[test]
+fn derived_thread_ids_repeat_for_the_same_key_only() {
+    let key = b"0193a000-0000-7000-8000-000000000001";
+    let id = derived_thread_id(CREATED, key);
+    assert_eq!(id, derived_thread_id(CREATED, key));
+    assert_ne!(id, derived_thread_id(CREATED, b"another command"));
+    assert_eq!(id.get_version_num(), 7);
+    let (seconds, _) = id.get_timestamp().unwrap().to_unix();
+    assert_eq!(seconds as i64, CREATED / 1000);
+}
+
+#[test]
 fn lines_are_stamped_from_the_creation_time() {
     let rendered = render(&header(), &turns()).unwrap();
     let lines: Vec<Value> = rendered

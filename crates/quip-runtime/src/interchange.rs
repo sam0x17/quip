@@ -290,7 +290,12 @@ fn check_cwd(inspect: &ForeignInspect, recorded: Option<&str>) -> Reply<()> {
     Ok(())
 }
 
-fn secrets(services: &ForeignServices, environment: Option<EnvironmentId>) -> Reply<KnownSecrets> {
+/// The credential values of an environment snapshot, which imports and
+/// exports redact. No snapshot means no known values.
+pub(crate) fn secrets(
+    services: &ForeignServices,
+    environment: Option<EnvironmentId>,
+) -> Reply<KnownSecrets> {
     let Some(id) = environment else {
         return Ok(KnownSecrets::default());
     };
@@ -300,7 +305,7 @@ fn secrets(services: &ForeignServices, environment: Option<EnvironmentId>) -> Re
         .ok_or_else(|| internal("this daemon keeps no environment snapshots"))?;
     let variables = store
         .load(id)
-        .map_err(|_| invalid("the import's environment snapshot is unavailable"))?;
+        .map_err(|_| invalid("the chat's environment snapshot is unavailable"))?;
     Ok(KnownSecrets::from_vars(variables.iter().filter_map(
         |(name, value)| Some((name.to_str()?, value.to_str()?)),
     )))

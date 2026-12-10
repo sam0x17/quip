@@ -10,6 +10,7 @@ use crate::{
     ephemeral::EphemeralChats,
     execution::{protocol, store_error},
     interchange::{self, ForeignServices, ForeignStage},
+    interchange_render,
     journal::JournalHandle,
     lifecycle::Activity,
     migration::{SessionImportError, prepare_pi_file},
@@ -82,7 +83,7 @@ pub(crate) struct StagedFile {
 }
 
 impl StagedFile {
-    fn create(directory: &Path) -> std::io::Result<Self> {
+    pub(crate) fn create(directory: &Path) -> std::io::Result<Self> {
         let id = CommandId::new().to_string();
         let path = directory.join(format!("{id}{STAGED_SUFFIX}"));
         let file = OpenOptions::new()
@@ -97,6 +98,12 @@ impl StagedFile {
     /// A random name, unique to this staged file.
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Writes `bytes` at the start of the file and flushes them.
+    pub(crate) fn write_all(&self, bytes: &[u8]) -> std::io::Result<()> {
+        (&self.file).write_all(bytes)?;
+        (&self.file).flush()
     }
 
     pub(crate) fn reader(&self) -> std::io::Result<BufReader<File>> {
@@ -571,6 +578,17 @@ impl Transfer {
                     interchange::commit(services, file, converted, &commit, activity).await?;
                 self.0 = None;
                 transfer(SessionTransferResult::ImportedForeign(Box::new(receipt)))
+            }
+            SessionTransferAction::ExportExternal(request) => {
+                self.0 = None;
+                let (file, prepared) = interchange_render::export(services, *request).await?;
+                if let Some(file) = file {
+                    self.0 = Some(Staged::Export {
+                        file: Arc::new(file),
+                        length: prepared.length,
+                    });
+                }
+                transfer(SessionTransferResult::ExportedExternal(Box::new(prepared)))
             }
             SessionTransferAction::Close => {
                 self.0 = None;

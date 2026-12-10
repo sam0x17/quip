@@ -5,8 +5,8 @@
 //! protocol. An import binds an environment the client captured locally.
 
 use crate::{
-    EnvironmentId, ForeignImportCommit, ForeignImportPreview, ForeignImportReceipt, ForeignInspect,
-    Session, SessionId,
+    EnvironmentId, ExternalExportPrepared, ExternalExportRequest, ForeignImportCommit,
+    ForeignImportPreview, ForeignImportReceipt, ForeignInspect, Session, SessionId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +131,9 @@ pub enum SessionTransferAction {
     InspectForeign(Box<ForeignInspect>),
     /// Create the chat for an inspected Claude Code or Codex bundle.
     CommitForeign(Box<ForeignImportCommit>),
+    /// Render a persistent chat as a new Claude Code session or Codex
+    /// thread and stage it for `Read`.
+    ExportExternal(Box<ExternalExportRequest>),
     Close,
 }
 
@@ -143,6 +146,7 @@ pub enum SessionTransferResult {
     Inspected(SessionImportPreview),
     Imported(SessionImportReceipt),
     ImportedForeign(Box<ForeignImportReceipt>),
+    ExportedExternal(Box<ExternalExportPrepared>),
     Closed,
 }
 

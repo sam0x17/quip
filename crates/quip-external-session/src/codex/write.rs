@@ -13,6 +13,7 @@
 //! ([`rollout_path`]).
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -178,6 +179,18 @@ pub fn thread_id(created_at_ms: i64, seed: &[u8; 32]) -> Uuid {
     random.copy_from_slice(&seed[..10]);
     let millis = u64::try_from(created_at_ms).unwrap_or(0);
     uuid::Builder::from_unix_timestamp_millis(millis, &random).into_uuid()
+}
+
+/// The thread id of an export created at `created_at_ms`, derived from `key`
+/// (such as a command id) so that repeating the export renders the same
+/// bytes: its random bits come from `sha256("codex-thread" ‖ key)`.
+pub fn derived_thread_id(created_at_ms: i64, key: &[u8]) -> Uuid {
+    let seed: [u8; 32] = Sha256::new()
+        .chain_update(b"codex-thread")
+        .chain_update(key)
+        .finalize()
+        .into();
+    thread_id(created_at_ms, &seed)
 }
 
 /// `<home>/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<thread id>.jsonl`

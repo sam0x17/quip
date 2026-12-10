@@ -395,6 +395,21 @@ impl Store {
         read_history_page(&self.connection, branch.session_id, start, None, limit)
     }
 
+    /// A page of `node` and its ancestors, newest first: `node` itself, then
+    /// its parent, and so on. Continue from the last node's parent. The node
+    /// must belong to the session.
+    pub fn read_ancestry(
+        &self,
+        session_id: SessionId,
+        node: NodeId,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        session(&self.connection, session_id)?;
+        commands::own_node(&self.connection, session_id, node)?;
+        read_history_page(&self.connection, session_id, Some(node), None, limit)
+    }
+
     pub fn read_events(&self, after: EventSequence, limit: u32) -> Result<Vec<JournalEvent>> {
         query_limit(limit)?;
         let mut stmt = self.connection.prepare(

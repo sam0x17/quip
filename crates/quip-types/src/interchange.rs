@@ -381,6 +381,108 @@ pub struct ForeignImportReceipt {
     pub checkpoint: bool,
 }
 
+/// The Claude Code or Codex setup an export is written for, as the client
+/// resolved it from the user's own configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "agent", rename_all = "snake_case")]
+pub enum ExternalTarget {
+    ClaudeCode {
+        /// The absolute folder recorded on every line, where `claude --resume`
+        /// finds the session.
+        cwd: String,
+        /// Written on assistant messages; set only when the user named a
+        /// model.
+        model: Option<String>,
+        /// `claude --version`, when known.
+        version: Option<String>,
+        git_branch: Option<String>,
+    },
+    Codex {
+        /// The absolute folder recorded in `session_meta`.
+        cwd: String,
+        /// The configured provider Codex resolves now; Codex filters and
+        /// resumes threads by it.
+        model_provider: String,
+        /// `codex --version`, or `0.0.0` when it is unknown.
+        cli_version: String,
+        /// The client's offset east of UTC, for the file name and its date
+        /// folders.
+        utc_offset_seconds: i32,
+    },
+}
+
+impl ExternalTarget {
+    pub fn agent(&self) -> ExternalAgent {
+        match self {
+            Self::ClaudeCode { .. } => ExternalAgent::ClaudeCode,
+            Self::Codex { .. } => ExternalAgent::Codex,
+        }
+    }
+
+    pub fn cwd(&self) -> &str {
+        match self {
+            Self::ClaudeCode { cwd, .. } | Self::Codex { cwd, .. } => cwd,
+        }
+    }
+}
+
+/// `ExportExternal`: render a chat as a new Claude Code session or Codex
+/// thread and stage its bytes for the client to write. Nothing is written
+/// to the journal.
+///
+/// External ids derive from `command_id` and timestamps from `created_at`,
+/// so repeating a request renders the same bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalExportRequest {
+    pub command_id: crate::CommandId,
+    pub session_id: SessionId,
+    /// The newest node to export; the settled head of the active branch
+    /// when `None`.
+    pub node: Option<crate::NodeId>,
+    pub target: ExternalTarget,
+    pub capacity: TargetCapacity,
+    #[serde(default)]
+    pub policy: FitPolicy,
+    pub created_at: crate::TimestampMs,
+    /// Plan and render without staging anything.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// A rendered export, staged on the connection unless it was a dry run.
+/// It holds counts only, never conversation text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalExportPrepared {
+    pub agent: ExternalAgent,
+    /// The new Claude session id or Codex thread id.
+    pub external_session_id: String,
+    pub file_name: String,
+    /// Codex: the `YYYY`, `MM` and `DD` folders under `sessions/`.
+    pub date_dirs: Option<[String; 3]>,
+    pub length: u64,
+    pub sha256: String,
+    /// The node the export ends at.
+    pub head: crate::NodeId,
+    /// Turns in the exported branch.
+    pub turns: u32,
+    pub fit: FitSummary,
+    /// The file opens with a note and a summary rather than the first
+    /// request.
+    pub condensed: bool,
+    /// Messages (Claude Code) or response items (Codex) in the file.
+    pub items: u64,
+    /// Text pieces in which a known secret value or token was replaced.
+    pub redactions: u32,
+    pub images_omitted: u32,
+    pub thinking_omitted: u32,
+    /// A step still running when the branch was read was left out.
+    pub in_flight_excluded: bool,
+    /// What the user should know, as plain sentences.
+    pub notices: Vec<String>,
+    /// False for a dry run: nothing can be read.
+    pub staged: bool,
+}
+
 /// The `CustomMessage` kind of both import-boundary notices.
 pub const IMPORT_BOUNDARY_KIND: &str = "quip.import_boundary";
 
@@ -635,5 +737,34 @@ mod tests {
         for outside in [0.0, 0.1, 0.96, 1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(FitPolicy::with_fill(outside, None), None, "{outside}");
         }
+    }
+
+    #[test]
+    fn export_requests_name_their_agent_and_default_their_policy() {
+        let target = ExternalTarget::Codex {
+            cwd: "/work/demo".into(),
+            model_provider: "openai".into(),
+            cli_version: "0.175.0".into(),
+            utc_offset_seconds: -18_000,
+        };
+        assert_eq!(target.agent(), ExternalAgent::Codex);
+        assert_eq!(target.cwd(), "/work/demo");
+        let request = ExternalExportRequest {
+            command_id: crate::CommandId::new(),
+            session_id: SessionId::new(),
+            node: None,
+            target,
+            capacity: quip(138_240, 9_000),
+            policy: FitPolicy::default(),
+            created_at: 1_796_824_800_000,
+            dry_run: false,
+        };
+        let mut value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["target"]["agent"], "codex");
+        let object = value.as_object_mut().unwrap();
+        object.remove("policy");
+        object.remove("dry_run");
+        let decoded: ExternalExportRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, request);
     }
 }

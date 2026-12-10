@@ -324,6 +324,34 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+/// The session id and line ids of an export, derived from `key` (such as a
+/// command id) so that repeating the export renders the same bytes. The
+/// session id is a version 4 UUID from `sha256("claude-session" ‖ key)`;
+/// line uuids and message ids hash `sha256("claude-line" ‖ key)` with each
+/// line's position.
+pub fn derived_identity(key: &[u8]) -> (Uuid, LineIds) {
+    let session: [u8; 32] = Sha256::new()
+        .chain_update(b"claude-session")
+        .chain_update(key)
+        .finalize()
+        .into();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&session[..16]);
+    let session_id = uuid::Builder::from_random_bytes(bytes).into_uuid();
+    let seed: [u8; 32] = Sha256::new()
+        .chain_update(b"claude-line")
+        .chain_update(key)
+        .finalize()
+        .into();
+    (
+        session_id,
+        LineIds::Derived {
+            namespace: session_id,
+            seed,
+        },
+    )
+}
+
 /// Whether `id` matches `^[A-Za-z0-9_-]{1,128}$`, the pattern for tool call
 /// and message ids.
 pub fn is_valid_id(id: &str) -> bool {

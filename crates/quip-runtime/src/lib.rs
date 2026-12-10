@@ -30,6 +30,8 @@ pub mod interchange_client;
 #[cfg(feature = "client")]
 mod interchange_import;
 #[cfg(feature = "server")]
+mod interchange_render;
+#[cfg(feature = "server")]
 mod journal;
 #[cfg(feature = "server")]
 mod live;
