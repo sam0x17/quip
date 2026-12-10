@@ -37,12 +37,16 @@ impl CommitBus {
     /// A receiver that changes when a job that ends after this call commits
     /// an event for the chat. A job ends once the worker has published its
     /// commits, which it does after the job has replied, so a job that
-    /// replied before this call may still change the receiver. Its value is
-    /// the newest sequence the bus has published for the chat, or 0 before
-    /// the first; it never decreases, and it is a wake signal, not the chat's
-    /// head. A receiver may also change with nothing new for its chat, when
-    /// the worker could not tell chats apart. Once the journal's worker stops,
-    /// `changed` fails.
+    /// replied before this call may still change the receiver. A receiver
+    /// may also change with nothing new for its chat, when the worker could
+    /// not tell chats apart. Once the journal's worker stops, `changed`
+    /// fails.
+    ///
+    /// The value is only a wake signal, never the chat's head. It starts at 0
+    /// and grows to the newest sequence published since the chat's watch was
+    /// made, but the bus drops a chat's watch once its last receiver goes, so
+    /// the next watcher starts at 0 again however far the chat has got. Read
+    /// the journal after subscribing to learn where the chat is.
     pub(crate) fn watch(&self, session: SessionId) -> watch::Receiver<EventSequence> {
         let mut commits = self.lock();
         if commits.closed {

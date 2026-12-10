@@ -217,13 +217,17 @@ fn unwatched_chats_are_pruned_without_losing_the_journals_end() {
     let bus = CommitBus::default();
     bus.publish_with(|| Ok(3), no_heads);
     let id = SessionId::new();
-    let commits = bus.watch(id);
+    let mut commits = bus.watch(id);
+    bus.publish_with(|| Ok(4), |_| Ok(vec![(id, 4)]));
+    assert_eq!(*commits.borrow_and_update(), 4);
     drop(commits);
     // With nobody watching, the worker tells no chats apart but keeps
     // reading where the journal ends.
     bus.publish_with(|| Ok(5), no_heads);
     assert_eq!(state(&bus), (Some(5), 0));
 
+    // The pruned watch took the chat's last published sequence with it, so a
+    // new watch starts at 0 again: the value is a wake signal, not a head.
     let mut commits = bus.watch(id);
     assert_eq!(*commits.borrow(), 0);
     bus.publish_with(
