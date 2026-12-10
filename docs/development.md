@@ -973,6 +973,48 @@ worktree child whose checkout may exist but whose registration did not commit
 settings), and a `git_integrate` or `git_worktree` call whose Git command may
 have run.
 
+In the terminal, the pending area shows agent mail below Pi's queued
+messages and their Alt+Up hint, which do not change. The terminal reads the
+chat's mailbox every 250 ms. A question shows as `Agent question (Builder):
+...`, followed by `↳ /agents reply <answer>` when it is the chat's only open
+question, or by how many are open. The two newest unread updates follow, then
+why mail waits, for example `Held: chat paused. Resume to deliver 2
+messages.`, `Held: the engine is stopped. Start it to deliver 1 message.` or
+`Deferred until 14:02:10: rate limit (Builder)`. A message you sent shows as
+`Sent to Builder: ...` until Builder reads it and `Read by Builder: ...`
+after, for 5 minutes after you sent it or until it is read. In the
+transcript, a turn that mail started is headed `Woken by mail from Builder`,
+and a one-turn answer run is labelled with why the agent was stopped, for
+example `Woken for one turn to answer mail (paused by parent)`, and ends with
+`Back to paused`. A message an answer run sent says so in its recipient's
+transcript, and each message there shows its kind, origin, sender and the
+first 8 characters of its ID. Esc still only aborts the turn, as in Pi.
+
+`/agents` lists the chat's direct agents with their state and pause cause,
+whether each is answering mail in a one-turn run, its unread mail in both
+directions and the questions it has open; `/agents help` lists every command.
+An agent can be named by its name, its ID, or a unique start of either.
+`/agents ask AGENT QUESTION`, `/agents tell AGENT MESSAGE` (or `guide`) and
+`/agents follow-up AGENT OBJECTIVE` send a question, an update and a new task,
+which reopens a finished agent. `/agents reply ANSWER` answers the chat's only
+open question; `/agents reply AGENT ANSWER` or `/agents reply MAIL_ID ANSWER`
+picks one. `/agents inbox` shows unread mail newest first with each message's
+state, and `/agents inbox all` shows everything. `/agents activity [AGENT]`
+shows every message on the chat's edges, including what you and Quip sent.
+`/agents pause AGENT [--stop]`, `resume`, `cancel`, `reconcile` and `wake`
+act as the CLI commands do. Typing in an agent's chat sends it an update.
+
+`quip agents SESSION_ID inbox` shows when each message was accepted and its
+state: pending, queued for the recipient's next turn, held with the reason,
+deferred until a time, staged, read, or answered with the answer's ID.
+`--unread` keeps only mail the chat's model has not read, `--newest` lists the
+newest first, and `--before SEQUENCE` pages back from a mailbox position.
+`quip agents SESSION_ID wait AGENT_ID --timeout SECONDS` gives up after that
+many seconds with an error and leaves the agent as it was. In `quip resume`, a
+chat's row shows its held mail, open questions, deferred wakes and the turns
+agent mail started since you last wrote there, for example `2 held messages ·
+1 open question · 3 turns started by agent mail`.
+
 The first delegated agent in a journal advances it to schema 13, which adds
 wait timeouts, and saves a verified backup of the previous schema; a journal
 that already has agents takes the same step when the daemon opens it. Mail left
@@ -980,8 +1022,8 @@ unread across that step keeps the rule it was accepted under, so only a
 question, answer, redirect or result, or a reply to a question its recipient
 still waits on, starts a turn; an older update is read at the recipient's next
 turn. Use a schema 13 binary when rolling back a daemon that has done so.
-Status mail, delivery decisions and run origins use local protocol 4, so run
-`quip restart` after updating.
+Status mail, delivery decisions, run origins, mailbox summaries and each
+message's state use local protocol 4, so run `quip restart` after updating.
 
 ### Terminal controls
 
@@ -1096,14 +1138,15 @@ addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
 Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
-`/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/session`, `/older`,
-`/latest`, and `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
+`/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
+`/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
 During an active turn, Enter submits a steering message after the current
 response and tool group. Alt+Enter queues a follow-up for when the turn would
 otherwise finish. Alt+Up moves pending input back to the editor, with steering
 messages first, follow-ups next, and the original draft last. A persistent
 chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
+Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
 
 `/model` opens one panel for the chat's model, reasoning effort and context

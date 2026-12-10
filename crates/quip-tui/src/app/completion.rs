@@ -68,7 +68,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("pi-settings", "Alias for /appearance"),
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
-    ("agents", "Inspect coordinated agents and their mail"),
+    ("agents", "List, message and control coordinated agents"),
     (
         "reconcile",
         "[tool-id] succeeded|failed — Record what a tool call with an unknown outcome did",

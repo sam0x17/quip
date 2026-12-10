@@ -50,13 +50,19 @@ controls. An objective-only `/goal edit` keeps the existing criteria.
 The chat footer shows the goal state. The resume picker shows and searches goal
 objectives, including chats with no current turn.
 
-`/agents` lists the current chat's children. `/agents open <id>` opens a child's
-transcript, and `/agents parent` returns to its parent. Type into an attached
-agent chat to send guidance. In the parent, `/agents inbox` shows incoming
-mail and `/agents sent <id>` shows outgoing mail. Reply to a question with
-`/agents reply <id> <mail-id> <answer>`. The resume picker groups agents with
-their parents and searches their objectives, including waiting agents with no
-current turn.
+`/agents` lists the current chat's children with their state, pause cause,
+unread mail and open questions. Name an agent by its name, its ID or a unique
+start of either. `/agents open <agent>` opens a child's transcript, and
+`/agents parent` returns to its parent. Type into an attached agent chat to
+send it an update. `/agents ask`, `/agents tell` and `/agents follow-up` send a
+question, an update or a new task; `/agents reply <answer>` answers the only
+open question. `/agents inbox` shows unread mail newest first with each
+message's state, `/agents activity` shows all mail on the chat's edges, and
+`/agents sent <agent>` shows outgoing mail. Agent mail lines, such as open
+questions, held mail and what you sent, appear below the queued messages and
+their Alt+Up hint. The resume picker groups agents with their parents, searches
+their objectives, including waiting agents with no current turn, and shows held
+mail, open questions, deferred wakes and turns started by agent mail.
 
 The client retries uncertain command acknowledgments with the original command
 ID. Definite rejections restore the draft, and an initial prompt survives a
