@@ -485,7 +485,7 @@ impl ProbePlan {
         line(String::new());
         let fallback = if self.fallback.applies {
             format!(
-                "{} tokens, which set this profile's ceiling until a probe measures it",
+                "{} tokens, which sets this profile's ceiling until a probe measures it",
                 grouped(self.fallback.current)
             )
         } else if self.backend.as_deref() == Some("external") {

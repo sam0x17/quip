@@ -112,6 +112,16 @@ fn the_request_follows_the_flags() {
     );
 }
 
+/// With the engine stopped by `quip engine stop`, a probe says it runs its
+/// own engines, and installing a candidate says it runs none.
+#[test]
+fn an_inhibited_engine_is_explained_for_what_the_run_does() {
+    assert!(inhibited_line(&parse(&[]).unwrap()).contains("The probe runs its own engines"));
+    let apply = inhibited_line(&parse(&["--apply", "r7"]).unwrap());
+    assert!(apply.contains("Installing the candidate starts no engine"));
+    assert!(!apply.contains("runs its own engines"));
+}
+
 #[test]
 fn exit_codes_follow_how_the_run_ended() {
     assert_eq!(exit_code(CapacityPhase::Applied), 0);

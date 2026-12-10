@@ -695,7 +695,7 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
         "  - 2: unavailable: A second resident copy needs 17,220 MiB",
         "Duration: a probe stops the model for about 2 minutes, 80 seconds more if the \
          weights are read from disk, at most 20 minutes; --plan stops nothing",
-        "Fallback without a matching receipt: 32,768 tokens, which set this profile's ceiling \
+        "Fallback without a matching receipt: 32,768 tokens, which sets this profile's ceiling \
          until a probe measures it.",
         "  An engine start with these settings uses 32,768 tokens (conservative automatic \
          limit; not measured on this host); the daemon applies changed settings when it starts.",
@@ -1046,7 +1046,7 @@ fn mac_external_and_unsupported_plans() {
     let text = plan.render();
     assert!(text.contains("(the profile quip setup would install)"));
     assert!(text.contains(
-        "Fallback without a matching receipt: 262,144 tokens, which set this profile's \
+        "Fallback without a matching receipt: 262,144 tokens, which sets this profile's \
          ceiling until a probe measures it.\n"
     ));
     assert_eq!(plan.duration.worst_seconds, 45 * 60);

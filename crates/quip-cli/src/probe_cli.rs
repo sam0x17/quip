@@ -90,8 +90,9 @@ pub(crate) struct ProbeArgs {
     /// 10m or 1h (default 10m, at most 1h).
     #[arg(long, value_name = "DURATION", value_parser = parse_wait)]
     wait: Option<u64>,
-    /// Reuse the last run's load and calibration from the past 7 days, and
-    /// fail if there is none.
+    /// Check before starting that the last run kept a load and calibration
+    /// of this profile from the past 7 days, and fail if not. Every run
+    /// reuses them while they last, with or without this flag.
     #[arg(long)]
     resume: bool,
     /// Cancel the running probe; production comes back with its limits.
@@ -240,10 +241,7 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         && !args.cancel
         && let Ok(EngineIntent::Inhibited) = read_engine_intent(&paths.state)
     {
-        output.line(
-            "The engine is stopped (quip engine stop). The probe runs its own engines and \
-             leaves production stopped; the result applies at the next `quip engine start`.",
-        )?;
+        output.line(inhibited_line(args))?;
     }
     let ended = follow_command(&mut client, args, &mut output, SystemClock, CtrlC::new()).await?;
     let Some(status) = ended else {
@@ -282,6 +280,17 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         }
     }
     finish(code)
+}
+
+/// What a run does while `quip engine stop` keeps production stopped.
+fn inhibited_line(args: &ProbeArgs) -> &'static str {
+    if args.apply.is_some() {
+        "The engine is stopped (quip engine stop). Installing the candidate starts no engine \
+         and leaves production stopped; it applies at the next `quip engine start`."
+    } else {
+        "The engine is stopped (quip engine stop). The probe runs its own engines and leaves \
+         production stopped; the result applies at the next `quip engine start`."
+    }
 }
 
 /// `quip doctor --probe`: a probe with the defaults, then the doctor. With

@@ -4,22 +4,28 @@ use quip_runtime::{
 };
 use serde_json::Value;
 use std::{
+    io::{Read, Seek, SeekFrom},
     path::Path,
     process::{Command, Output},
 };
 
 /// Run quip with its state and configuration in `root` only.
 fn quip(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_quip"))
+    command(root, args).output().unwrap()
+}
+
+/// The command [`quip`] runs.
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
+    command
         .args(args)
         .env("QUIP_HOME", root.join("state"))
         .env("QUIP_CONFIG_HOME", root.join("config"))
         .env("HOME", root)
         .env_remove("STRAPON_HOME")
         .env_remove("STRAPON_CONFIG_HOME")
-        .env_remove("SHELL")
-        .output()
-        .unwrap()
+        .env_remove("SHELL");
+    command
 }
 
 fn keys(value: &Value) -> Vec<&str> {
@@ -185,6 +191,22 @@ fn doctor_probe_runs_the_probe_first_and_keeps_the_json_report_on_stdout() {
         .collect();
     assert_eq!(names.first(), Some(&"version"), "{names:?}");
     assert!(names.contains(&"daemon"), "{names:?}");
+
+    // Both streams in one file show the order: the probe's line comes
+    // before the report.
+    let mut combined = tempfile::tempfile().unwrap();
+    let status = command(root.path(), &["doctor", "--probe", "--json"])
+        .stdout(combined.try_clone().unwrap())
+        .stderr(combined.try_clone().unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let mut text = String::new();
+    combined.seek(SeekFrom::Start(0)).unwrap();
+    combined.read_to_string(&mut text).unwrap();
+    let probe = text.find("quip: probe: the daemon is not running").unwrap();
+    let report = text.find("\"checks\"").unwrap();
+    assert!(probe < report, "{text}");
 
     let output = quip(root.path(), &["doctor", "--probe"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");

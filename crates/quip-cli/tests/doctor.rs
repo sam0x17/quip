@@ -519,7 +519,7 @@ fn doctor_warns_when_quip_engine_stop_left_the_engine_stopped() {
         .write_all(b"inhibited-v1\n")
         .unwrap();
     let (status, detail) = engine(&paths);
-    assert_eq!(status, "warning");
+    assert_eq!(status, "warn");
     assert!(detail.contains("(intent inhibited-v1)"), "{detail}");
     assert!(
         detail.ends_with("Run `quip engine start` to use it."),
@@ -527,7 +527,7 @@ fn doctor_warns_when_quip_engine_stop_left_the_engine_stopped() {
     );
     let text = command(&paths).arg("doctor").output().unwrap();
     assert!(
-        String::from_utf8_lossy(&text.stdout).contains("\n[warning] engine  The inference engine"),
+        String::from_utf8_lossy(&text.stdout).contains("\n[warn] engine  The inference engine"),
         "{text:?}"
     );
 }

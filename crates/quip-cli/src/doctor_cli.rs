@@ -42,6 +42,7 @@ enum Status {
     Notice,
     /// Something to act on that is not a failure, such as an engine that
     /// `quip engine stop` left stopped.
+    #[serde(rename = "warn")]
     Warning,
     Failed,
 }
@@ -51,7 +52,7 @@ impl Status {
         match self {
             Self::Ok => "ok",
             Self::Notice => "notice",
-            Self::Warning => "warning",
+            Self::Warning => "warn",
             Self::Failed => "failed",
         }
     }
@@ -1452,7 +1453,7 @@ mod tests {
         write(b"inhibited-v1\n");
         let (status, detail) = check(&state);
         assert_eq!(status, Status::Warning);
-        assert_eq!(status.label(), "warning");
+        assert_eq!(status.label(), "warn");
         assert_eq!(
             detail,
             "The inference engine is stopped by `quip engine stop` (intent inhibited-v1) and \
