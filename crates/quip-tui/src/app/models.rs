@@ -4,7 +4,7 @@
 //! `/model` opens one panel for the model, its reasoning effort, and the
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.
 
-use super::{App, completion::match_score, input::dialog_key, render::format_tokens};
+use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
 use crate::{editor::Editor, network::Action, palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
@@ -698,13 +698,17 @@ impl Modal {
             Mode::Thinking => thinking_levels(state)
                 .iter()
                 .map(|level| {
-                    let description = level_description(*level);
+                    // Pi marks the global default, which the daemon reports.
+                    let mut description = level_description(*level).to_owned();
+                    if state.thinking_default.as_deref() == Some(level.as_str()) {
+                        description.push_str(" · default");
+                    }
                     Item {
                         value: ChatModelChange::Thinking(*level),
                         label: level.as_str().into(),
-                        description: description.into(),
-                        marked: level.as_str() == state.display.thinking,
                         search: format!("{} {description}", level.as_str()).to_lowercase(),
+                        description,
+                        marked: level.as_str() == state.display.thinking,
                     }
                 })
                 .collect(),
@@ -901,6 +905,8 @@ impl Modal {
             Mode::Panel(panel) => Some(panel),
             _ => None,
         };
+        let muted = role("muted");
+        let accent = role("accent");
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => (
                 "Select Model",
@@ -910,26 +916,44 @@ impl Modal {
                     "All models · tab for scoped models"
                 } else {
                     "Models available from this daemon"
-                },
-                if panel.focus == Focus::List {
-                    "↑↓ navigate · enter apply · escape cancel"
-                } else {
-                    "←→ adjust · ↑↓ navigate · enter apply · escape cancel"
-                },
+                }
+                .to_owned(),
+                Line::styled(
+                    if panel.focus == Focus::List {
+                        " ↑↓ navigate · enter apply · escape cancel"
+                    } else {
+                        " ←→ adjust · ↑↓ navigate · enter apply · escape cancel"
+                    },
+                    muted,
+                ),
             ),
+            // Pi's `ThinkingSelectorComponent` builds both lines from its
+            // keybindings.
             Mode::Thinking => (
                 "Thinking Level",
-                "Shift+Tab cycles thinking levels in this chat",
-                "↑↓ navigate · enter select · escape cancel",
+                format!(
+                    "{} cycles thinking levels in-session",
+                    keys::display(keys::THINKING_CYCLE)
+                ),
+                Line::styled(
+                    format!(
+                        "  {} to select · {} to set as default · {} to cancel",
+                        keys::display(keys::SELECT_CONFIRM),
+                        keys::display(keys::THINKING_SAVE),
+                        keys::display(keys::SELECT_CANCEL)
+                    ),
+                    role("dim"),
+                ),
             ),
             Mode::Scope { .. } => (
                 "Scoped Models",
-                "Choose which models Ctrl+P cycles in this chat",
-                "enter toggle · ctrl+a all · ctrl+x clear · ctrl+p provider · alt+↑/↓ reorder · escape close",
+                "Choose which models Ctrl+P cycles in this chat".to_owned(),
+                Line::styled(
+                    " enter toggle · ctrl+a all · ctrl+x clear · ctrl+p provider · alt+↑/↓ reorder · escape close",
+                    muted,
+                ),
             ),
         };
-        let muted = role("muted");
-        let accent = role("accent");
         let view = self.search.display(width.saturating_sub(3).max(1), 1);
         let mut rows = vec![
             Line::raw(""),
@@ -1007,7 +1031,7 @@ impl Modal {
             self.panel_rows(panel, state, width, &mut rows);
         }
         rows.push(Line::raw(""));
-        rows.push(Line::styled(format!(" {hint}"), muted));
+        rows.push(hint);
         (rows, cursor)
     }
 

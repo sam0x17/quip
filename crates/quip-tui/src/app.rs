@@ -4,6 +4,7 @@ pub(crate) mod completion;
 mod delete;
 mod extensions;
 mod input;
+mod keys;
 mod models;
 mod picker;
 pub(crate) mod render;
