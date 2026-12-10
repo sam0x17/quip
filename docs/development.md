@@ -975,6 +975,17 @@ an already loaded body. Configure discovery in the `[skills]` table using
 `enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
 `disabled_skills`. Changes apply at the next daemon start.
 
+Each chat records the revision of its environment snapshot, starting at 1, and
+`quip session show` prints it once it changes. The journal can already replace
+a chat's snapshot, optionally moving its stored directory, and record a
+directory override that execution uses while the stored directory is missing.
+Both can carry the chat's agent chats along. No client sends these changes
+yet; the refresh and missing-directory commands that will are still to come.
+The first such change advances the journal to schema 12 and saves a verified
+backup of the previous schema. A build from before environment bindings refuses
+that journal by its schema version, so use a schema 12 binary when rolling back,
+or restore the backup.
+
 ### Project instructions and prompt templates
 
 Quip reads instructions when a turn starts or resumes. It puts the custom
