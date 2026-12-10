@@ -160,8 +160,24 @@ in the current client.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
-and sets the idle unload interval in seconds. A changed count is saved as a
-pin; saving an automatic count unchanged keeps it automatic. Use `0` to
+and sets the idle unload interval in seconds. Without a capacity measurement
+for this Mac and profile, the instance picker offers the counts the RAM limit
+allows; a changed count is saved as a pin, and saving an automatic count
+unchanged keeps it automatic. With one, the row reads `Automatic (2)` or `2
+(saved; recommended 2)`, and the picker lists **Automatic** and each count up
+to the RAM limit with what the measurement's report says of it: `2: 1,048,576
+measured`, `1: 1,048,576 predicted`, or `3: unavailable, …` with the reason,
+which the picker refuses. The RAM limit stays the upper bound even when the
+report predicts more. **Automatic** removes a saved count. Choosing a count
+other than the measured one asks first: `Changing instances invalidates the
+capacity measurement. Quip uses 262,144 until it is measured again (about 10
+minutes).` **Apply and probe** saves and applies the draft through the
+settings transaction and then asks the daemon that runs it for a
+context-only probe that lets running turns finish (`quip probe --status`
+follows it); a foreground daemon, which applies settings only when
+restarted, is not probed, and the message says to run `quip probe
+--context-only` after the restart. **Apply** saves and applies without a
+probe, and **Cancel** returns to the counts. Use `0` to
 keep models loaded while the daemon runs. When you select a model whose weights are missing,
 choose **Save and apply changes** to download and verify it. The panel shows
 bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
@@ -320,9 +336,19 @@ automatic:
   it cannot tell whether you chose them, and setup and `quip doctor` explain
   how to remove them.
 
+- Managed llama.cpp `allow_unqualified_gpu`: `quip setup --linux-candidate
+  --allow-unqualified-gpu` saves `allow_unqualified_gpu = true`, and later
+  setups keep it. Setup's requirement check, the engine, the probe's routers,
+  `quip probe --plan` and doctor then accept an NVIDIA GPU that meets every
+  requirement but is not a qualified model, and choose the same GPU. A
+  measurement on such a GPU says so in its receipt's method (`llama Q3_K_M on
+  an unqualified GPU`). The key is written only when set. Builds before this
+  one refuse a file that sets it, so remove the line before rolling back to
+  one.
+
 An explicit value stays in the file as a pin, even when it equals the default.
-Earlier builds read the llama.cpp keys the same way, so a rollback needs no
-edit.
+Earlier builds read the other llama.cpp keys the same way, so a rollback needs
+no edit for them.
 
 `quip probe --plan` shows what the automatic probe would choose on this host.
 It starts no daemon or engine and writes no file. It prints the host facts,
@@ -371,14 +397,20 @@ run until it ends and prints the context and instances before and after:
   run, including when another client's probe starts between its status
   request and its start.
 - `--unpin` removes pins earlier setups wrote, through the settings
-  transaction, so a service daemon applies the change without a restart:
-  managed llama.cpp's explicit `context_tokens` of 8,192 or 32,768, or one
-  equal to the matching measurement, and a Mac's `instances = 1`, which
-  earlier releases always saved. It names each line first and asks at a
-  terminal; elsewhere it needs `--yes`. A run whose result conflicts with a
-  pin prints the proposal. When an earlier setup wrote that pin, it offers
-  the removal at a terminal or applies it with `--yes`; a pin you chose stays
-  for `quip settings edit`.
+  transaction (`ServiceManager::activate_settings`), so the service daemon
+  restarts with the change and rolls back if the new one fails: managed
+  llama.cpp's explicit `context_tokens` of 8,192 or 32,768, or one equal to
+  the matching measurement, and a Mac's `instances = 1`, which earlier
+  releases always saved. It names each line first and asks at a terminal.
+  Elsewhere it needs `--yes`; without it, it names the lines and the command
+  and changes nothing. A daemon that refuses to stop for running work leaves
+  everything as it was, and `--unpin` retries it after 2 seconds, then twice
+  as long each time up to 30, for `--wait` (10 minutes by default). Still
+  busy then, it says nothing changed and exits 3. Without a service daemon
+  only the file changes, and the settings apply when the daemon starts. A
+  run whose result conflicts with a pin prints the proposal. When an earlier
+  setup wrote that pin, it offers the removal at a terminal or applies it
+  with `--yes`; a pin you chose stays for `quip settings edit`.
 - Output. At a terminal a spinner shows the step and ETA and keeps each step
   the run moved on from as a line. The progress does not say how a step
   ended, so the line has no outcome: a size the backend rejected is followed
@@ -426,7 +458,7 @@ limit:
 
 The runtime library has a capacity probe and the parts it measures with, and
 the daemon runs it when a client asks through the protocol's `capacity`
-action (below), as `quip probe` does; setup does not ask yet:
+action (below), as `quip probe` and `quip setup` do:
 
 - Probe engines. A probe takes the managed engine's lease, so it can run only
   while the production engine is stopped, and stages each engine generation
@@ -999,10 +1031,30 @@ On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
 `quip setup` prepares the pinned oMLX environment and starts the owned Quip
 daemon. It installs Lightpanda when enabled. It ends with `Quip is ready`
 only when the engine can start with the daemon. When `quip engine stop` left
-the intent at `inhibited-v1`, the engine stays stopped and setup ends with
-``Quip is installed. The inference engine is stopped (quip engine stop). Run
-`quip engine start` to use it, then `quip probe` to measure this hardware.``
-An intent file it cannot read ends setup with the error and `quip doctor`.
+the intent at `inhibited-v1`, the engine stays stopped, setup runs no probe,
+and it ends with ``Quip is installed. The inference engine is stopped (quip
+engine stop). Run `quip engine start` to use it, then `quip probe` to measure
+this hardware.`` An intent file it cannot read ends setup with the error and
+`quip doctor`.
+
+Once the daemon it activated runs, setup measures the hardware unless a
+capacity measurement of this host and profile already applies. Then it prints
+``Context: 589,824 tokens (measured 2026-12-09, probe v1). Run `quip probe` to
+measure again.`` and asks the daemon for nothing, so an identical rerun keeps
+the daemon and its process. Otherwise it asks the daemon for a full probe
+that starts once no turn runs and no inference is active, and shows its
+progress on standard error as `quip probe` does. Ctrl-C cancels the probe
+alone: setup still ends normally, with the conservative limit and `quip probe`
+to measure later; a second Ctrl-C stops waiting while the daemon finishes
+the cancel. A probe the daemon refuses or that fails leaves setup successful
+with the same advice. `--skip-probe` starts no probe and says which limit
+applies until one runs, and `--reprobe` measures even when a measurement
+applies. When a measurement applies and the saved settings keep a pin an
+earlier setup wrote (a managed llama.cpp `context_tokens` of 8,192 or 32,768
+or one equal to the measurement, or a Mac's `instances = 1` when the
+measurement recommends more), setup names it and asks at a terminal whether
+to remove it through the settings transaction; elsewhere it prints `quip
+probe --unpin`.
 `quip setup --model qwen4-standard` chooses that model for activation. A rerun
 uses the saved model and verifies existing files. If the default model
 directory is absent, setup looks for the same pinned model in qwen-pi and can
@@ -1022,6 +1074,27 @@ install the arm64 build. `quip doctor` prints the same requirements on one
 line, on a Mac and on x86_64 Linux. On Linux, facts that do not refuse the
 host, such as a GPU that drives a display, appear as notices in setup, in the
 doctor's `managed_backend_host` line and in the daemon's log.
+
+On Linux the check also plans the quantization tier from the selected GPU's
+free memory, counting Quip's own loaded worker as free, and then checks the
+disk space the chosen tier's weights still need where setup puts them, so a
+refusal lists the disk with the rest:
+
+```
+Quip's managed inference cannot run on this machine:
+  - NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer); found NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver 560.35.03)
+  - Disk: Q3_K_M weights need 30,615,031,392 bytes in /home/u/.quip/models/qwen4-abliterated; 12,884,901,888 free
+```
+
+An eligible host gets the plan and the disk line before the downloads start,
+such as `Plan: Q3_K_M, predicted ceiling 184,320 tokens; Q4_K_M needs 24,880
+MiB …` and `Disk: Q3_K_M weights need 30,615,031,392 bytes in …; … free`, or
+`Disk: verified Q3_K_M weights in …; nothing to download`. A GPU that is
+eligible but too busy to hold the model now is a notice, not a refusal: setup
+continues and the probe waits for the memory. Only Q3_K_M has download pins,
+so it is the tier the plan chooses. `--allow-unqualified-gpu` (with
+`--linux-candidate`) accepts an NVIDIA GPU that meets every requirement but is
+not a qualified model, and saves that choice (see the settings above).
 
 On Linux, setup also reads the header of each verified GGUF weights file, after
 hashing it and again when a rerun reuses it. It refuses weights whose

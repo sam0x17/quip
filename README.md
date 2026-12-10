@@ -12,7 +12,7 @@ On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and 
 cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup
 ```
 
-Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Until `quip probe` measures this Mac, the engine uses a conservative 262,144-token context, or 131,072 below 128 GiB of memory. `quip probe` stops the model for about 10 minutes and applies the largest context that held, without a restart. Run `quip doctor` to check the installation.
+Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Once the daemon runs, setup measures this Mac with the capacity probe, which stops the model for about 10 minutes and applies the largest context that held, without a restart. A rerun with a matching measurement skips it. Until a probe finishes, for example after Ctrl-C or `quip setup --skip-probe`, the engine uses a conservative 262,144-token context, or 131,072 below 128 GiB of memory; run `quip probe` to measure later. Run `quip doctor` to check the installation.
 
 The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`.
 
@@ -24,7 +24,7 @@ On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and 
 cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup --linux-candidate
 ```
 
-Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. GPU inference, the largest usable context and idle unloading still need real-hardware qualification. [Linux feasibility and measurements](docs/linux-feasibility.md)
+Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. As on a Mac, setup then runs the capacity probe, which can raise the context, unless a measurement already matches or `--skip-probe` is given. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. GPU inference, the largest usable context and idle unloading still need real-hardware qualification. [Linux feasibility and measurements](docs/linux-feasibility.md)
 
 ## Chat
 
