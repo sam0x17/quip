@@ -295,13 +295,18 @@ async fn a_lasting_failure_is_final_and_records_no_cause() {
                 failures(&fixture),
                 [Some((Some(TransientCause::ServerError), Some(1))), lasting]
             );
-            let retry = run.model_retry.expect("the live retry is marked failed");
-            assert_eq!((retry.attempt, retry.cause), (1, None));
             assert_eq!(
-                retry.status,
-                ModelRetryStatus::Failed {
-                    final_transient: false
-                }
+                run.model_retry,
+                Some(ModelRetry {
+                    attempt: 1,
+                    max_attempts: 2,
+                    cause: None,
+                    error: "Invalid API key.".into(),
+                    status: ModelRetryStatus::Failed {
+                        final_transient: false
+                    },
+                }),
+                "the live retry is marked failed with the bare diagnostic"
             );
             assert_eq!(server.finish().await.len(), 2);
         } else {
@@ -735,6 +740,9 @@ async fn a_lasting_token_count_failure_is_a_failed_attempt() {
                 [Some((Some(TransientCause::ServerError), Some(1))), lasting],
                 "both counts are failed attempts, as both generations would be"
             );
+            let retry = fixture.saved_run().model_retry.unwrap();
+            assert_eq!((retry.attempt, retry.cause), (1, None));
+            assert_eq!(retry.error, "Invalid API key.");
         } else {
             assert!(clock.delays().is_empty());
             assert_eq!(failures(&fixture), [lasting]);

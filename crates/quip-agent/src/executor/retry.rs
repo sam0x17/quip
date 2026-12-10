@@ -212,8 +212,10 @@ impl Executor {
 
     /// Record the final failure of the pending request. A transient one keeps
     /// its cause, even with retry disabled, so goal accounting can tell it
-    /// from a lasting failure. A lasting one blocks the run; the journal marks
-    /// a live retry as failed.
+    /// from a lasting failure. A lasting one after a retry marks the retry
+    /// failed with no cause. Either way the record keeps the bare diagnostic,
+    /// as a failed attempt does, while the run's reason has the error kind. A
+    /// lasting failure with no retry blocks the run and leaves no record.
     pub(super) async fn fail_request(
         &self,
         lease: RunLease,
@@ -222,15 +224,15 @@ impl Executor {
         failure: ModelFailure,
     ) -> Result<TurnOutcome, ExecutorError> {
         let ModelFailure { error, reason } = failure;
-        let Some(cause) = error.transient else {
+        if error.transient.is_none() && !request.live {
             return self.block(lease, reason).await;
-        };
+        }
         self.command(Command::RecordModelRetry {
             lease,
             update: ModelRetryUpdate::Fail {
                 attempt: request.attempt,
                 max_attempts,
-                cause: Some(cause),
+                cause: error.transient,
                 error: bound_retry_error(&error.message),
                 reason: reason.clone(),
             },
