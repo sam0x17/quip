@@ -9,7 +9,9 @@
 //!
 //! - **Transport.** Proxies (`https_proxy`, `http_proxy`, `all_proxy` and
 //!   `no_proxy`, lower case winning over upper case as in curl and Node's
-//!   undici) and extra roots (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+//!   undici; a proxy must be an `http` or `https` URL, as Claude Code
+//!   requires, so a SOCKS proxy refuses the client instead of failing every
+//!   connection) and extra roots (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
 //!   `NODE_EXTRA_CA_CERTS`) and the client certificate
 //!   (`CLAUDE_CODE_CLIENT_CERT` with `CLAUDE_CODE_CLIENT_KEY`) come only from
 //!   the plan's transport variables, never from the daemon's environment.
@@ -819,6 +821,17 @@ fn proxies(transport: &TransportEnv) -> Result<Vec<Proxy>, ModelError> {
         .into_iter()
         .map(|(scope, name, value)| {
             let url = reveal(value);
+            if !is_http_proxy(url) {
+                // reqwest is built without SOCKS support, and Claude Code
+                // sends nothing through such a proxy either.
+                return Err(ModelError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "{name} is not an http:// or https:// proxy URL; Quip, like Claude Code, \
+                         sends no request through a SOCKS or other proxy"
+                    ),
+                ));
+            }
             let proxy = match scope {
                 ProxyScope::Https => Proxy::https(url),
                 ProxyScope::Http => Proxy::http(url),
@@ -834,6 +847,17 @@ fn proxies(transport: &TransportEnv) -> Result<Vec<Proxy>, ModelError> {
                 })
         })
         .collect()
+}
+
+/// Whether a proxy value names an `http` or `https` proxy. A value without a
+/// scheme, such as `proxy.example:3128`, is one: reqwest reads it as
+/// `http://`. A value that doesn't parse is left to reqwest, which refuses
+/// it as unusable.
+fn is_http_proxy(value: &str) -> bool {
+    match Url::parse(value.trim()) {
+        Ok(url) if url.has_host() => matches!(url.scheme(), "http" | "https"),
+        _ => true,
+    }
 }
 
 /// Reads a PEM file named by a transport variable, at most 4 MiB.

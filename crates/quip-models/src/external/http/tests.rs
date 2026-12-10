@@ -141,7 +141,7 @@ fn lower_case_proxy_variables_win_and_empty_ones_are_ignored() {
         ("https_proxy", "http://lower.example:1"),
         ("HTTP_PROXY", "http://plain.example:1"),
         ("all_proxy", ""),
-        ("ALL_PROXY", "socks5://all.example:1"),
+        ("ALL_PROXY", "http://all.example:1"),
     ]);
     let picked: Vec<_> = proxy_variables(&env)
         .into_iter()
@@ -159,6 +159,45 @@ fn lower_case_proxy_variables_win_and_empty_ones_are_ignored() {
     let bad = transport(&[("HTTPS_PROXY", "::not a url QUIP-UNIT-555555")]);
     let error = proxies(&bad).unwrap_err();
     assert_eq!(error.message, "HTTPS_PROXY is not a usable proxy URL");
+}
+
+#[test]
+fn only_http_and_https_proxies_are_used() {
+    for (name, value) in [
+        ("ALL_PROXY", "socks5://127.0.0.1:1080"),
+        (
+            "all_proxy",
+            "socks5h://user:QUIP-UNIT-777777@tunnel.example",
+        ),
+        ("HTTPS_PROXY", "socks4://proxy.example:1080"),
+        ("http_proxy", "ftp://proxy.example"),
+    ] {
+        let error = proxies(&transport(&[(name, value)])).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest, "{name}");
+        assert!(!error.is_transient(), "{name}");
+        assert!(
+            error
+                .message
+                .starts_with(&format!("{name} is not an http:// or https:// proxy URL")),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("QUIP-UNIT"), "{}", error.message);
+    }
+    for value in [
+        "http://proxy.example:3128",
+        "HTTPS://proxy.example",
+        "proxy.example:3128",
+        "localhost:3128",
+    ] {
+        assert_eq!(
+            proxies(&transport(&[("HTTPS_PROXY", value)]))
+                .unwrap()
+                .len(),
+            1,
+            "{value}"
+        );
+    }
 }
 
 #[test]

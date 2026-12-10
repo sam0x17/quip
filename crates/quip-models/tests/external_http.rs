@@ -218,6 +218,40 @@ async fn an_error_response_never_debug_prints_its_body() {
     echoed.assert_absent("the Debug of ErrorResponse", format!("{failure:?}"));
 }
 
+/// A SOCKS `ALL_PROXY`, common for SSH tunnels, refuses the client with a
+/// message naming the variable, as Claude Code refuses to send through it,
+/// instead of a connect failure that model-retry would keep retrying.
+#[tokio::test]
+async fn a_socks_proxy_refuses_the_client_and_sends_nothing() {
+    let fake = FakeAnthropic::start().await;
+    let tunnel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    tunnel.set_nonblocking(true).unwrap();
+    let error = HttpClient::new(HttpPlan::claude(
+        BaseUrl::parse(&fake.base_url()).unwrap(),
+        AuthPlan::default(),
+        Vec::new(),
+        TransportEnv {
+            values: vec![(
+                "all_proxy",
+                Secret::new(&format!("socks5://{}", tunnel.local_addr().unwrap())),
+                EnvSource::Shell,
+            )],
+        },
+    ))
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(!error.is_transient());
+    assert!(
+        error
+            .message
+            .starts_with("all_proxy is not an http:// or https:// proxy URL"),
+        "{}",
+        error.message
+    );
+    assert!(tunnel.accept().is_err(), "the tunnel got a connection");
+    assert!(fake.requests().is_empty());
+}
+
 #[tokio::test]
 async fn a_refused_connection_is_a_transient_connect_failure() {
     // The listener is gone, so connecting is refused.
