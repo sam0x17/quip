@@ -2,7 +2,8 @@
 //! request of a running turn, goal or child, including one queued for the
 //! only inference slot while another chat uses it. So does an MCP server or
 //! extension enabled while a root chat runs, and one disabled stops before
-//! the turn ends.
+//! the turn ends. A turn without file access keeps the skills its chat
+//! loaded.
 use super::*;
 use quip_runtime::{
     CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
@@ -396,6 +397,118 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
         advertised(&fourth, "bash"),
         "the grandchild's first request"
     );
+    daemon.stop().await;
+}
+
+/// Starts the next turn of a chat with the fixture prompt.
+async fn follow_up(client: &mut Client, session: &Session) -> Run {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the active branch");
+    };
+    receipt_run(&command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(session, branch.context_revision))),
+        )
+        .await,
+    ))
+}
+
+/// A turn whose settings allow no file reads keeps the skill the chat
+/// loaded, even after its file changed, instead of marking it unavailable
+/// for good. Once files are readable again, the next turn's request carries
+/// the revised body.
+#[tokio::test]
+async fn a_turn_without_file_access_keeps_a_loaded_skill_until_files_are_readable() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let home = fixture._directory.path().join("skill home");
+    let skill = home.join(".codex/skills/fix-slop/SKILL.md");
+    let source = |body: &str| {
+        format!("---\nname: fix-slop\ndescription: Improve technical prose.\n---\n{body}\n")
+    };
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, source("ORIGINAL_SKILL_BODY")).unwrap();
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                (OsString::from("HOME"), home.into_os_string()),
+                (OsString::from("SHELL"), OsString::from("/bin/sh")),
+            ],
+        )
+        .await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, "load_skill"));
+    reply(
+        &mut call,
+        &tool("skill", "load_skill", json!({"name": "fix-slop"})),
+    )
+    .await;
+    let (mut call, loaded) = request(&listener).await;
+    assert!(
+        loaded["messages"]
+            .to_string()
+            .contains("ORIGINAL_SKILL_BODY")
+    );
+    say(&mut call, "Loaded.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    set_permissions(
+        &store,
+        AgentPermissions {
+            files: AgentFileAccess::None,
+            shell: false,
+            ..AgentPermissions::FULL
+        },
+    );
+    fs::write(&skill, source("REVISED_SKILL_BODY")).unwrap();
+    let run = follow_up(&mut client, &session).await;
+    let (mut call, without) = request(&listener).await;
+    assert!(!advertised(&without, "load_skill") && !advertised(&without, "read"));
+    let context = without["messages"].to_string();
+    assert!(context.contains("ORIGINAL_SKILL_BODY"), "{context}");
+    assert!(!context.contains("REVISED_SKILL_BODY"));
+    assert!(!context.contains("unavailable for this turn"));
+    say(&mut call, "Kept.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let edits = |nodes: &[ConversationNode]| {
+        nodes
+            .iter()
+            .filter(|node| matches!(node.payload, NodePayload::ContextEdit { .. }))
+            .count()
+    };
+    assert_eq!(edits(&history(&mut client, session.active_branch).await), 0);
+
+    set_permissions(&store, AgentPermissions::RESEARCH);
+    let run = follow_up(&mut client, &session).await;
+    let (mut call, readable) = request(&listener).await;
+    assert!(advertised(&readable, "load_skill"));
+    let context = readable["messages"].to_string();
+    assert!(context.contains("REVISED_SKILL_BODY"), "{context}");
+    assert!(!context.contains("ORIGINAL_SKILL_BODY"));
+    say(&mut call, "Refreshed.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(edits(&history(&mut client, session.active_branch).await), 1);
     daemon.stop().await;
 }
 

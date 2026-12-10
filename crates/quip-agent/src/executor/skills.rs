@@ -7,6 +7,8 @@ impl Executor {
     /// Refresh only bodies already present in the active branch projection.
     /// Context edits retain the original tool results and their source blobs in
     /// raw history while making the next request use this turn's skill sources.
+    /// A turn that may not load skills leaves the loaded bodies unchanged; a
+    /// turn without a catalog marks them unavailable.
     pub(super) async fn refresh_loaded_skills(
         &self,
         lease: RunLease,
@@ -59,15 +61,17 @@ impl Executor {
                 ));
             }
         }
-        let catalog = self
-            .skill_catalog
-            .clone()
-            // Settings that cannot be read leave loaded skills as they are.
-            .filter(|_| {
-                self.current_permissions().map_or(true, |permissions| {
-                    self.tool_permitted("load_skill", permissions)
-                })
-            });
+        // Settings that cannot be read refresh as before; the loop top waits
+        // for them first anyway.
+        let permitted = self.current_permissions().map_or(true, |permissions| {
+            self.tool_permitted("load_skill", permissions)
+        });
+        if self.skill_catalog.is_some() && !permitted {
+            // The bodies are already in context, so keeping them reads no file.
+            // The next turn that may read files refreshes them.
+            return Ok(false);
+        }
+        let catalog = self.skill_catalog.clone();
         let artifacts = StoredArtifacts(self.blobs.clone());
         let journal_lifetime = self.journal.clone();
         let worker_cancellation = cancellation.child_token();

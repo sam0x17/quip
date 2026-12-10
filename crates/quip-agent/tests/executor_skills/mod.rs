@@ -402,3 +402,72 @@ async fn turn_boundary_refreshes_loaded_bodies_and_records_edits_without_eager_u
         "unused bodies must remain unread even when other loaded skills refresh"
     );
 }
+
+/// A turn that may not read files keeps the skills already in context and
+/// records no edit, even when a source changed; the next turn that may read
+/// files refreshes them. Only a missing catalog marks them unavailable.
+#[tokio::test]
+async fn a_turn_without_file_access_keeps_loaded_skills_for_the_next_permitted_turn() {
+    let server = FakeServer::start(vec![
+        tool_reply("skill", "load_skill", json!({"name":"fix-slop"})),
+        answer("Loaded."),
+        answer("No file access."),
+        answer("Files readable again."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let (_, old_source) = install_skill(&mut fixture, "ORIGINAL_LOADED_INSTRUCTIONS");
+    async fn run(fixture: &Fixture) -> TurnOutcome {
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap()
+    }
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let (_, new_source) = install_skill(&mut fixture, "REVISED_LOADED_INSTRUCTIONS");
+    begin_followup(&mut fixture, "Continue without file access.");
+    fixture.executor.permissions = Some(AgentPermissions {
+        files: AgentFileAccess::None,
+        shell: false,
+        ..AgentPermissions::FULL
+    });
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let edits = |fixture: &Fixture| {
+        fixture
+            .history()
+            .into_iter()
+            .filter(|node| matches!(node.payload, NodePayload::ContextEdit { .. }))
+            .count()
+    };
+    assert_eq!(edits(&fixture), 0);
+    begin_followup(&mut fixture, "Use the revised instructions.");
+    fixture.executor.permissions = Some(AgentPermissions::RESEARCH);
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(edits(&fixture), 1);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 4);
+    let turn_tools = |index: usize| {
+        requests[index]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let offers_load_skill = |index: usize| {
+        requests[index]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|tool| tool["function"]["name"] == "load_skill")
+    };
+    assert!(turn_tools(2).contains(&old_source));
+    assert!(!turn_tools(2).contains("unavailable for this turn"));
+    assert!(!offers_load_skill(2));
+    assert!(turn_tools(3).contains(&new_source));
+    assert!(!turn_tools(3).contains("ORIGINAL_LOADED_INSTRUCTIONS"));
+    assert!(offers_load_skill(3));
+}
