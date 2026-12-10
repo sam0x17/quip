@@ -91,7 +91,7 @@ impl Executor {
 
     /// Keep a failed or cancelled attempt as non-executable history. Partial
     /// tool arguments stay in blobs and are never projected. `failure`
-    /// classifies a model failure; a cancellation has none.
+    /// classifies a model failure; a cancellation or engine stop has none.
     pub(super) async fn persist_partial(
         &self,
         lease: RunLease,

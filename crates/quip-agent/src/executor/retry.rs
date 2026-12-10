@@ -84,9 +84,10 @@ pub(super) struct RequestRetry {
     /// Retries already scheduled for this request.
     pub attempt: u32,
     /// The request's one compaction (plan line 154), kept across its retries.
-    /// Spent when a compaction commits or finds nothing to remove. A transient
-    /// summary failure leaves it unspent, so the retried request plans
-    /// compaction again.
+    /// Spent when a compaction commits, or when the threshold check finds
+    /// nothing to remove; the other sites block when nothing can be removed.
+    /// A transient summary failure leaves it unspent, so the retried request
+    /// plans compaction again.
     pub recovered_capacity: bool,
     /// A generation reported the request over capacity and the compaction it
     /// started failed transiently. The retried request compacts before it is
