@@ -337,10 +337,49 @@ async fn restricted_chat_never_starts_an_enabled_external_server() {
     daemon.stop().await;
 }
 
+/// A server without tools that records the label in its environment.
+const LABELS: &str = r#"
+printf '%s\n' "${QUIP_MCP_LABEL-unset}" >> labels
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"labels","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id";;
+    esac
+done
+"#;
+
 #[tokio::test]
 async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
     let fixture = Fixture::new();
-    initialize(&fixture);
+    let (store, _) = initialize(&fixture);
+    add(
+        &store,
+        "broken",
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: fixture.cwd.join("missing-server"),
+            args: Vec::new(),
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(Vec::new()),
+        },
+    );
+    add(
+        &store,
+        "labels",
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), LABELS.into()],
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+        },
+    );
     let (_provider, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let durable = chat(&fixture, &mut client, "durable").await;
@@ -350,12 +389,16 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
     assert_eq!(row(&shown, "notes").state, McpConnectionState::Starting);
 
     let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
-    let CommandResult::Session(ephemeral) =
-        command(ask(&mut owner, fixture.ephemeral_create()).await).result
-    else {
+    let mut create = fixture.ephemeral_create();
+    let ClientAction::OpenEphemeral { environment, .. } = &mut create else {
+        unreachable!();
+    };
+    environment.0 =
+        STANDARD.encode("QUIP_MCP_LABEL=ephemeral\0PRIVATE_TEST_VALUE=PRIVATE_DO_NOT_INHERIT\0");
+    let CommandResult::Session(ephemeral) = command(ask(&mut owner, create).await).result else {
         panic!("expected the ephemeral chat");
     };
-    let refused = bounded(client.request(mcp(ephemeral.id, LOOK))).await;
+    let refused = bounded(client.request(mcp(ephemeral.id, CONNECT))).await;
     assert!(
         matches!(
             &refused,
@@ -366,9 +409,34 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
     );
     let shown = view(&mut owner, ephemeral.id, LOOK).await;
     assert_eq!(row(&shown, "notes").state, McpConnectionState::Starting);
-    // Neither view started the enabled server.
+    // Neither the refused connect nor the view started a server.
     assert!(!fixture.cwd.join("process-ids").exists());
-    assert_eq!(statuses(&mut client).await[0].connected_sessions, 0);
+    assert!(!fixture.cwd.join("labels").exists());
+
+    // The bound connection connects the chat's servers with the chat's
+    // environment, as its turns would.
+    view(&mut owner, ephemeral.id, CONNECT).await;
+    let shown = settled(&mut owner, ephemeral.id).await;
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Connected);
+    assert_eq!(row(&shown, "labels").state, McpConnectionState::Connected);
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("labels")).unwrap(),
+        "ephemeral\n"
+    );
+
+    // Its failures keep no text, in its view and in the status that every
+    // client reads.
+    const REDACTED: &str = "ephemeral tool request failed";
+    assert_eq!(
+        row(&shown, "broken").state,
+        McpConnectionState::Failed {
+            error: REDACTED.into()
+        }
+    );
+    let statuses = statuses(&mut client).await;
+    let status = |name: &str| statuses.iter().find(|status| status.name == name).unwrap();
+    assert_eq!(status("broken").last_error.as_deref(), Some(REDACTED));
+    assert_eq!(status("notes").connected_sessions, 1);
     drop(owner);
     daemon.stop().await;
 }
