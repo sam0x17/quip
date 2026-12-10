@@ -7,12 +7,17 @@
 //! reply. A request that matches no exchange, or that exceeds the [`Limits`],
 //! is answered with an error status and recorded; [`FakeHttp::finish`] then
 //! fails, so an extra or malformed request never passes silently.
+//!
+//! A fake of a stateful protocol, whose replies depend on what came before,
+//! computes each reply with a [`Responder`] instead
+//! ([`FakeHttp::respond_with`]).
 
 use crate::bounded::{DEFAULT, bounded_for};
 use serde_json::Value;
 use std::{
     fmt, io,
     net::SocketAddr,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -302,8 +307,43 @@ impl CapturedRequest {
     }
 }
 
+/// Computes the reply to one request. `Err` is a fixture failure: the server
+/// records it, so [`FakeHttp::finish`] fails, and answers `400` with the
+/// message. A panic is recorded the same way and answered with `500`.
+pub type Responder = dyn Fn(&CapturedRequest) -> Result<Reply, String> + Send + Sync;
+
+/// Where replies come from.
+enum Source {
+    /// Scripted exchanges; a used one becomes `None`.
+    Script(Vec<Option<Exchange>>),
+    /// A reply computed from each request.
+    Responder(Arc<Responder>),
+}
+
+impl Source {
+    /// The matchers of exchanges that were never used.
+    fn unused(&self) -> Vec<String> {
+        match self {
+            Self::Script(script) => script
+                .iter()
+                .flatten()
+                .map(|exchange| exchange.matcher.to_string())
+                .collect(),
+            Self::Responder(_) => Vec::new(),
+        }
+    }
+}
+
+/// How a request is answered, decided while the state is locked.
+enum Answer {
+    /// The matching exchange's reply, or `None` if nothing matched.
+    Scripted(Option<Reply>),
+    /// Computed after the lock is released.
+    Computed(Arc<Responder>),
+}
+
 struct State {
-    script: Vec<Option<Exchange>>,
+    source: Source,
     requests: Vec<CapturedRequest>,
     problems: Vec<String>,
     connections: Vec<JoinHandle<()>>,
@@ -343,22 +383,46 @@ impl FakeHttp {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a loopback port");
-        Self::serve(listener, script, limits)
+        Self::serve(
+            listener,
+            Source::Script(script.into_iter().map(Some).collect()),
+            limits,
+        )
     }
 
     /// Starts a server on a chosen address, for example the port of a
     /// [`refused_endpoint`]. Fails if another process took the port.
     pub async fn start_on(address: SocketAddr, script: Vec<Exchange>) -> io::Result<Self> {
         let listener = TcpListener::bind(address).await?;
-        Ok(Self::serve(listener, script, Limits::default()))
+        Ok(Self::serve(
+            listener,
+            Source::Script(script.into_iter().map(Some).collect()),
+            Limits::default(),
+        ))
     }
 
-    fn serve(listener: TcpListener, script: Vec<Exchange>, limits: Limits) -> Self {
+    /// Starts a server on an unused loopback port that answers every request
+    /// with `responder`, for fakes of stateful protocols. [`Self::finish`]
+    /// fails if the responder reported a problem or panicked.
+    pub async fn respond_with(
+        responder: impl Fn(&CapturedRequest) -> Result<Reply, String> + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        Self::serve(
+            listener,
+            Source::Responder(Arc::new(responder)),
+            Limits::default(),
+        )
+    }
+
+    fn serve(listener: TcpListener, source: Source, limits: Limits) -> Self {
         let address = listener.local_addr().expect("listener address");
         let shared = Arc::new(Shared {
             limits,
             state: Mutex::new(State {
-                script: script.into_iter().map(Some).collect(),
+                source,
                 requests: Vec::new(),
                 problems: Vec::new(),
                 connections: Vec::new(),
@@ -435,7 +499,8 @@ impl FakeHttp {
 
     /// Waits for every exchange to be used and every reply to be sent, stops
     /// the server, and returns the requests. Panics if an exchange was never
-    /// used, or a request was unexpected or exceeded the limits.
+    /// used, a request was unexpected or exceeded the limits, or a
+    /// [`Responder`] reported a problem or panicked.
     pub async fn finish(self) -> Vec<CapturedRequest> {
         self.try_finish()
             .await
@@ -459,7 +524,7 @@ impl FakeHttp {
             loop {
                 arrivals.borrow_and_update();
                 let idle = *busy.borrow_and_update() == 0;
-                if idle && self.shared.state().script.iter().all(Option::is_none) {
+                if idle && self.shared.state().source.unused().is_empty() {
                     return;
                 }
                 tokio::select! {
@@ -479,12 +544,7 @@ impl FakeHttp {
             connection.abort();
         }
         let mut problems = std::mem::take(&mut state.problems);
-        let unused: Vec<String> = state
-            .script
-            .iter()
-            .flatten()
-            .map(|exchange| exchange.matcher.to_string())
-            .collect();
+        let unused = state.source.unused();
         if !unused.is_empty() {
             problems.push(format!(
                 "{} scripted exchange(s) were never requested: {}",
@@ -620,17 +680,22 @@ async fn connection(shared: Arc<Shared>, mut stream: TcpStream) {
             return;
         }
     };
-    let exchange = {
+    let answer = {
         let mut state = shared.state();
-        let exchange = state
-            .script
-            .iter_mut()
-            .find(|slot| {
-                slot.as_ref()
-                    .is_some_and(|exchange| exchange.matcher.matches(&request))
-            })
-            .and_then(Option::take);
-        if exchange.is_none() {
+        let answer = match &mut state.source {
+            Source::Script(script) => Answer::Scripted(
+                script
+                    .iter_mut()
+                    .find(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|exchange| exchange.matcher.matches(&request))
+                    })
+                    .and_then(Option::take)
+                    .map(|exchange| exchange.reply),
+            ),
+            Source::Responder(responder) => Answer::Computed(responder.clone()),
+        };
+        if matches!(answer, Answer::Scripted(None)) {
             state.problems.push(format!(
                 "no scripted reply for {} {}",
                 request.method, request.target
@@ -639,19 +704,39 @@ async fn connection(shared: Arc<Shared>, mut stream: TcpStream) {
         state.requests.push(request.clone());
         let count = state.requests.len();
         shared.arrivals.send_replace(count);
-        exchange
+        answer
     };
-    let reply = match exchange {
-        Some(exchange) => exchange.reply,
-        None => Reply::json(
+    let reply = match answer {
+        Answer::Scripted(Some(reply)) => reply,
+        Answer::Scripted(None) => Reply::json(
             500,
             serde_json::json!({"error": {"message": format!(
                 "quip-test-support has no scripted reply for {} {}",
                 request.method, request.target
             )}}),
         ),
+        Answer::Computed(responder) => compute(&shared, &*responder, &request),
     };
     send(&mut stream, reply, &mut busy).await;
+}
+
+/// Runs a responder, recording a reported problem or a panic.
+fn compute(shared: &Shared, responder: &Responder, request: &CapturedRequest) -> Reply {
+    let (status, problem) = match catch_unwind(AssertUnwindSafe(|| responder(request))) {
+        Ok(Ok(reply)) => return reply,
+        Ok(Err(problem)) => (400, problem),
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                .unwrap_or_default();
+            (500, format!("the responder panicked: {message}"))
+        }
+    };
+    let problem = format!("{} {}: {problem}", request.method, request.target);
+    shared.state().problems.push(problem.clone());
+    Reply::json(status, serde_json::json!({"error": {"message": problem}}))
 }
 
 async fn read_more(stream: &mut TcpStream, buffer: &mut Vec<u8>, busy: &mut Busy) -> bool {
@@ -802,11 +887,13 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         413 => "Content Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",

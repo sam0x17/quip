@@ -28,7 +28,9 @@ Base modules:
 - `http`: a scripted HTTP/1.1 server on a loopback port. Requests match
   exchanges by method and path; replies choose content-length or chunked
   framing and can hold, delay, truncate (FIN) or reset (RST) the connection.
-  Unexpected, oversized or unrequested exchanges fail `finish`.
+  Unexpected, oversized or unrequested exchanges fail `finish`. A fake of a
+  stateful protocol computes each reply with `respond_with` instead; a
+  problem the responder reports, or a panic in it, also fails `finish`.
   `refused_endpoint` names a loopback port that it bound and released, so
   connections are refused until something binds it. Nothing holds the port in
   between: another process can take it, and `FakeHttp::start_on` then fails.

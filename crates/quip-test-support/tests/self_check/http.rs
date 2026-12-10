@@ -350,6 +350,75 @@ async fn unexpected_and_oversized_requests_are_refused_and_fail_finish() {
 }
 
 #[tokio::test]
+async fn a_responder_computes_each_reply_and_its_failures_fail_finish() {
+    let server = FakeHttp::respond_with(|request| match request.path() {
+        "/echo" => Ok(Reply::json(
+            200,
+            json!({"method": request.method, "body": request.text()}),
+        )
+        .with_header("X-Seen", request.header("x-sent").unwrap_or("none"))),
+        "/refuse" => Err("the fake refused this request".into()),
+        _ => panic!("no route for {}", request.target),
+    })
+    .await;
+    let address = server.address();
+
+    let (response, end) = roundtrip(address, &post("/echo", b"first")).await;
+    assert_eq!(end, End::Eof);
+    let (head, body) = split(&response);
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.contains("X-Seen: none\r\n"), "{head}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"method": "POST", "body": "first"})
+    );
+    let (response, _) = roundtrip(
+        address,
+        b"GET /echo HTTP/1.1\r\nx-sent: yes\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split(&response);
+    assert!(head.contains("X-Seen: yes\r\n"), "{head}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"method": "GET", "body": ""})
+    );
+
+    // A finished responder server with no problems returns every request.
+    let clean = FakeHttp::respond_with(|_| Ok(Reply::json(202, json!(null)))).await;
+    let (response, _) = roundtrip(clean.address(), &post("/any", b"")).await;
+    assert!(split(&response).0.starts_with("HTTP/1.1 202 Accepted\r\n"));
+    assert_eq!(clean.finish().await.len(), 1);
+
+    let (response, _) = roundtrip(address, &post("/refuse", b"")).await;
+    let (head, body) = split(&response);
+    assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+    assert!(
+        String::from_utf8_lossy(&body).contains("the fake refused this request"),
+        "{body:?}"
+    );
+    let (response, _) = roundtrip(address, &post("/missing", b"")).await;
+    let (head, body) = split(&response);
+    assert!(head.starts_with("HTTP/1.1 500 "), "{head}");
+    assert!(
+        String::from_utf8_lossy(&body).contains("no route for /missing"),
+        "{body:?}"
+    );
+
+    let error = server.try_finish().await.unwrap_err();
+    for expected in [
+        "POST /refuse: the fake refused this request",
+        "POST /missing: the responder panicked: no route for /missing",
+        "requests received: [POST /echo, GET /echo, POST /refuse, POST /missing]",
+    ] {
+        assert!(
+            error.contains(expected),
+            "{expected:?} missing from {error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn finish_reports_exchanges_that_were_never_requested() {
     let server = FakeHttp::start(vec![
         Exchange::post("/used", Reply::json(200, json!(null))),
