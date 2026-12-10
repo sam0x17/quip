@@ -2,6 +2,7 @@
 //! Claude Code and Codex exports through a running daemon, written into
 //! temporary homes, with the fake CLIs on `PATH`. Synthetic chats only.
 
+use quip_agent::interchange::plan::ITEM_RESERVE;
 use quip_external_session::{
     claude::{read as claude_read, slug_for},
     codex::read as codex_read,
@@ -636,7 +637,7 @@ async fn codex_exports_stamp_the_configured_provider_in_dated_folders() {
     .unwrap();
     assert_eq!(prepared.fit, dry.fit);
     assert_eq!(prepared.fit.budget_tokens, 106_400);
-    assert!(prepared.items <= 4_000);
+    assert!(prepared.items + ITEM_RESERVE <= 4_000);
     let written = bounded(write_external_export(&mut client, &resolved, &prepared))
         .await
         .unwrap();

@@ -941,8 +941,10 @@ the current folder would see it; the session is recorded in that folder.
   notice. The window follows Codex's formula, and the capacity is its working
   limit less 16,000 tokens of scaffold and 16,000 for the first turn: a 272K
   model gives 244,800 and a budget of 106,400 at the default fill. An export
-  holds at most 4,000 response items (Codex's cap is 16,320). `cli_version`
-  is `codex --version`, or `0.0.0` when Codex is absent. The file goes into
+  holds at most 4,000 response items (Codex's cap is 16,320), and its turns
+  at most 3,935: the planner keeps 64 free and the note turn takes one.
+  `cli_version` is `codex --version`, or `0.0.0` when Codex is absent. The
+  file goes into
   `sessions/YYYY/MM/DD/`, dated in the local time zone, read before the CLI
   starts any thread.
 

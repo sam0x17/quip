@@ -17,7 +17,7 @@ use crate::{
 use quip_agent::interchange::{
     export::{
         ExportDocument, ExportError, ExportRequest, RenderedExport, drop_in_flight_step,
-        export_name, render_export, strip_model_prefix,
+        export_name, item_allowance, render_export, strip_model_prefix,
     },
     plan::Plan,
 };
@@ -202,7 +202,12 @@ fn budget_error(error: BudgetError, request: &ExternalExportRequest) -> Protocol
     }
 }
 
-fn notices(rendered: &RenderedExport, capacity: &TargetCapacity, in_flight: bool) -> Vec<String> {
+fn notices(
+    rendered: &RenderedExport,
+    agent: ExternalAgent,
+    capacity: &TargetCapacity,
+    in_flight: bool,
+) -> Vec<String> {
     let mut notices = Vec::new();
     if in_flight {
         notices
@@ -223,7 +228,9 @@ fn notices(rendered: &RenderedExport, capacity: &TargetCapacity, in_flight: bool
         && let Some(cap) = capacity.item_cap
     {
         notices.push(format!(
-            "The latest turn alone holds more than {cap} items, the most this export allows."
+            "The latest turn alone holds more than {} items, the most this export allows \
+             under a {cap}-item limit.",
+            item_allowance(agent, cap)
         ));
     }
     if rendered.stats.images_omitted > 0 {
@@ -337,7 +344,7 @@ pub(crate) async fn export(
             images_omitted: rendered.stats.images_omitted,
             thinking_omitted: rendered.stats.thinking_omitted,
             in_flight_excluded: in_flight,
-            notices: notices(&rendered, &request.capacity, in_flight),
+            notices: notices(&rendered, agent, &request.capacity, in_flight),
             staged: staged.is_some(),
         };
         Ok((staged, prepared))
@@ -417,16 +424,54 @@ mod tests {
             })
         };
         let shortened = "The latest request alone exceeds the budget; it was shortened.";
-        let planned = notices(&rendered(tiered(true), 12_000, true), &capacity, false);
+        let planned = notices(
+            &rendered(tiered(true), 12_000, true),
+            ExternalAgent::ClaudeCode,
+            &capacity,
+            false,
+        );
         assert_eq!(planned, [shortened]);
         // An estimate over the budget that the planner did not expect is
         // reported as such, for any plan.
         let estimate = "The export is estimated at 10500 tokens, over its budget of 10000.";
-        let unplanned = notices(&rendered(tiered(false), 10_500, true), &capacity, false);
+        let unplanned = notices(
+            &rendered(tiered(false), 10_500, true),
+            ExternalAgent::ClaudeCode,
+            &capacity,
+            false,
+        );
         assert_eq!(unplanned, [estimate]);
-        let verbatim = notices(&rendered(Plan::Verbatim, 10_500, false), &capacity, false);
+        let verbatim = notices(
+            &rendered(Plan::Verbatim, 10_500, false),
+            ExternalAgent::ClaudeCode,
+            &capacity,
+            false,
+        );
         assert_eq!(verbatim, [estimate]);
-        assert!(notices(&rendered(tiered(false), 9_000, false), &capacity, false).is_empty());
+        assert!(
+            notices(
+                &rendered(tiered(false), 9_000, false),
+                ExternalAgent::ClaudeCode,
+                &capacity,
+                false
+            )
+            .is_empty()
+        );
+        // The item limit names what the turns may hold: a Codex note turn and
+        // the planner's reserve come off the cap.
+        let mut crowded = rendered(tiered(false), 9_000, false);
+        crowded.stats.items_over_cap = true;
+        let codex = TargetCapacity {
+            item_cap: Some(4_000),
+            ..capacity
+        };
+        assert_eq!(
+            notices(&crowded, ExternalAgent::Codex, &codex, false),
+            [
+                "The latest turn alone holds more than 3935 items, the most this export allows \
+              under a 4000-item limit."
+            ]
+        );
     }
 
     #[test]

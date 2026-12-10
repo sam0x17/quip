@@ -29,7 +29,7 @@ use super::{
     fit::{files_and_commands, request_text},
     import::prior_label,
     ir::{Conversation, Item, Turn},
-    plan::{Plan, PlanInput, TurnCosts, plan, summary_reserve},
+    plan::{ITEM_RESERVE, Plan, PlanInput, TurnCosts, plan, summary_reserve},
 };
 use crate::{
     context::counters::{count_text, framing},
@@ -193,6 +193,17 @@ pub fn export_name(name: &str, secrets: &KnownSecrets) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     clip_end(&line, EXPORT_NAME_CHARS)
+}
+
+/// The most items an export's turns may hold under an item cap: the cap less
+/// the planner's reserve and, for Codex, the note turn's prompt, which a
+/// condensed export adds besides its turns.
+pub fn item_allowance(agent: ExternalAgent, cap: u32) -> u64 {
+    let note = match agent {
+        ExternalAgent::Codex => 1,
+        ExternalAgent::ClaudeCode => 0,
+    };
+    u64::from(cap).saturating_sub(ITEM_RESERVE + note)
 }
 
 /// `name` without a `claude/` or `codex/` provider prefix.
@@ -910,7 +921,10 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
         untiered_overhead,
         unmaterialized: false,
         budget,
-        item_cap: capacity.item_cap.map(u64::from),
+        // The planner keeps its reserve below the cap it is given.
+        item_cap: capacity
+            .item_cap
+            .map(|cap| item_allowance(request.agent, cap).saturating_add(ITEM_RESERVE)),
         tiered_overhead: message_cost(&tiered_note, counter)
             .saturating_add(framing(counter, 1, 0))
             .saturating_add(count_text(counter, "\n\n")),

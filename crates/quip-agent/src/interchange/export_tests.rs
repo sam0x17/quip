@@ -925,3 +925,38 @@ fn an_earlier_unanswered_call_is_kept_when_anything_else_follows_it() {
     assert!(drop_in_flight_step(&mut nodes));
     assert_eq!(nodes.len(), before);
 }
+
+#[test]
+fn a_codex_export_keeps_its_item_reserve_with_the_note_turn() {
+    use crate::interchange::plan::ITEM_RESERVE;
+    let mut chat = Chat::new();
+    for index in 0..60 {
+        chat.user(&format!("Request {index}."))
+            .reply(&format!("Done {index}."));
+    }
+    let secrets = KnownSecrets::default();
+    for cap in 70..=140 {
+        let capacity = TargetCapacity {
+            item_cap: Some(cap),
+            ..codex_capacity()
+        };
+        let rendered = render_export(&request(
+            ExternalAgent::Codex,
+            &chat.nodes,
+            &capacity,
+            FitPolicy::default(),
+            &secrets,
+        ))
+        .unwrap();
+        assert!(!rendered.stats.items_over_cap, "cap {cap}");
+        let ExportDocument::Codex(turns) = &rendered.document else {
+            panic!("codex document");
+        };
+        let items: u64 = turns.iter().map(|turn| 1 + turn.items.len() as u64).sum();
+        assert_eq!(items, rendered.stats.items, "cap {cap}");
+        assert!(
+            items + ITEM_RESERVE <= u64::from(cap),
+            "cap {cap}: {items} items"
+        );
+    }
+}
