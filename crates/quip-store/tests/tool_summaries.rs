@@ -284,7 +284,12 @@ fn older_invocations_derive_the_facts_their_other_fields_hold() {
         "call-read",
         "read",
         false,
-        json!({"display_complete_lines": 7, "wall_time_seconds": 2}),
+        json!({
+            "lines_read": 7,
+            "display_truncated": false,
+            "display_complete_lines": 7,
+            "wall_time_seconds": 2
+        }),
     );
     settled(
         &mut store,
@@ -353,6 +358,119 @@ fn older_invocations_derive_the_facts_their_other_fields_hold() {
             ("call-odd", None, None, false, false, None, None),
             ("call-flagged", None, None, false, true, None, None),
         ]
+    );
+}
+
+#[test]
+fn older_invocations_count_lines_only_from_fields_that_counted_the_same_lines() {
+    let mut store = Store::in_memory().unwrap();
+    let session = create(&mut store);
+    let run = begin(&mut store, &session);
+    // Structured content as the tools recorded it before display facts.
+    // `display_complete_lines` counts the text the model was shown: notices
+    // and context lines included, and only the kept part of cut output.
+    let cases = [
+        (
+            "grep-none",
+            "grep",
+            json!({"matches": 0, "match_limit_reached": false, "display_truncated": false, "display_lines": 1, "display_complete_lines": 1}),
+            Some(0),
+        ),
+        (
+            "grep-context",
+            "grep",
+            json!({"matches": 2, "match_limit_reached": true, "display_truncated": false, "display_lines": 9, "display_complete_lines": 9}),
+            Some(2),
+        ),
+        (
+            "find-incomplete",
+            "find",
+            json!({"matches": 3, "incomplete": true, "display_truncated": false, "display_complete_lines": 5}),
+            Some(3),
+        ),
+        (
+            "ls-empty",
+            "ls",
+            json!({"entries": 0, "display_truncated": false, "display_complete_lines": 1}),
+            Some(0),
+        ),
+        (
+            "ls-entries",
+            "ls",
+            json!({"entries": 4, "entry_limit_reached": true, "display_truncated": false, "display_complete_lines": 6}),
+            Some(4),
+        ),
+        (
+            "bash-whole",
+            "bash",
+            json!({"exit_code": 0, "display_truncated": false, "display_complete_lines": 12}),
+            Some(12),
+        ),
+        (
+            "bash-cut",
+            "bash",
+            json!({"exit_code": 0, "display_truncated": true, "display_lines": 2000, "display_complete_lines": 1999}),
+            None,
+        ),
+        (
+            "bash-unsure",
+            "bash",
+            json!({"exit_code": 0, "display_complete_lines": 4}),
+            None,
+        ),
+        (
+            "read-cut",
+            "read",
+            json!({"lines_read": 3000, "display_truncated": true, "display_complete_lines": 1999}),
+            Some(1999),
+        ),
+        (
+            "read-bytes",
+            "read",
+            json!({"byte_offset": 0, "next_byte_offset": 10, "display_truncated": false, "display_complete_lines": 3}),
+            None,
+        ),
+        (
+            "read-image",
+            "read",
+            json!({"media_type": "image/png", "source_bytes": 10}),
+            None,
+        ),
+        (
+            "fetch",
+            "web_fetch",
+            json!({"display_truncated": false, "display_complete_lines": 5}),
+            None,
+        ),
+        (
+            "mcp",
+            "mcp__docs__search",
+            json!({"display_truncated": false, "display_complete_lines": 5}),
+            None,
+        ),
+        // A result with display facts is not counted from other fields.
+        (
+            "grep-new",
+            "grep",
+            json!({"matches": 3, "display": {}}),
+            None,
+        ),
+    ];
+    for (call_id, name, structured, _) in &cases {
+        settled(&mut store, &run, call_id, name, false, structured.clone());
+    }
+    let call_ids = cases.iter().map(|case| case.0).collect::<Vec<_>>();
+    let (summaries, more) = store.tool_summaries(session.id, &ids(&call_ids)).unwrap();
+    assert!(more.is_empty());
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|summary| (summary.call_id.as_str(), summary.lines))
+            .collect::<Vec<_>>(),
+        cases
+            .iter()
+            .map(|(call_id, _, _, lines)| (*call_id, *lines))
+            .collect::<Vec<_>>()
     );
 }
 

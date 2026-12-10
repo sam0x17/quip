@@ -18,7 +18,11 @@ const SUMMARY: &str = "SELECT id, state, record ->> '$.name',
         CASE WHEN record ->> '$.name' = 'edit'
                   AND json_type(record, '$.outcome.structured_content.display') IS NULL
                   AND json_type(record, '$.outcome.structured_content.patch') = 'text'
-             THEN record ->> '$.outcome.structured_content.patch' END
+             THEN record ->> '$.outcome.structured_content.patch' END,
+        json_type(record, '$.outcome.structured_content.display_truncated'),
+        record ->> '$.outcome.structured_content.lines_read',
+        record ->> '$.outcome.structured_content.matches',
+        record ->> '$.outcome.structured_content.entries'
    FROM tools INDEXED BY tools_session_call
   WHERE session_id = ?1 AND call_id = ?2
   ORDER BY rowid DESC LIMIT 1";
@@ -94,14 +98,15 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
     };
     let name = name.unwrap_or_default();
     let is_error = integer(row, 3)?.map(|value| value != 0);
+    let older_lines = match display {
+        Some(_) => None,
+        None => older_lines(&name, row)?,
+    };
     let display = display
         .filter(|text| text.len() <= MAX_TOOL_DISPLAY_BYTES)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .map(|value| ToolDisplay::from_value(&value))
         .unwrap_or_default();
-    let complete_lines = integer(row, 8)?
-        .and_then(|lines| u64::try_from(lines).ok())
-        .filter(|_| name != "edit");
     let wall_ms = real(row, 6)?
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .map(|seconds| (seconds * 1000.0).round() as u64);
@@ -113,7 +118,7 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
         uncertain: state == ToolState::OutcomeUnknown || integer(row, 7)? == Some(1),
         exit_code: integer(row, 5)?.and_then(|code| i32::try_from(code).ok()),
         wall_ms,
-        lines: display.lines.or(complete_lines),
+        lines: display.lines.or(older_lines),
         diff: display
             .diff()
             .or_else(|| patch.as_deref().map(DiffStat::of_patch)),
@@ -123,6 +128,36 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
             && (patch_type.as_deref() == Some("text") || blob_type.as_deref() == Some("object")),
         name,
     }))
+}
+
+/// [`ToolDisplay::lines`] of a native tool's result recorded without display
+/// facts, from a field that counted the same lines. `display_complete_lines`
+/// counts the lines of the text the model was shown, notices included: what a
+/// read by lines counts, and all of a command's output only when none was cut.
+/// Searches counted their results in `matches` and `entries`. Other tools
+/// recorded no count with this meaning.
+fn older_lines(name: &str, row: &Row<'_>) -> rusqlite::Result<Option<u64>> {
+    let count = |index| -> rusqlite::Result<Option<u64>> {
+        Ok(integer(row, index)?.and_then(|count| u64::try_from(count).ok()))
+    };
+    let truncated = match row.get_ref(12)? {
+        ValueRef::Text(b"true") => Some(true),
+        ValueRef::Text(b"false") => Some(false),
+        _ => None,
+    };
+    Ok(match name {
+        // The lines the model received; a cut display ends at its last
+        // complete line. `lines_read` marks a read by lines, not bytes.
+        "read" => match (count(13)?, truncated) {
+            (Some(_), Some(true)) => count(8)?,
+            (Some(read), Some(false)) => Some(read),
+            _ => None,
+        },
+        "bash" if truncated == Some(false) => count(8)?,
+        "grep" | "find" => count(14)?,
+        "ls" => count(15)?,
+        _ => None,
+    })
 }
 
 /// A JSON integer (or boolean) field; any other type is treated as absent.
