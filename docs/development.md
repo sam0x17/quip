@@ -361,6 +361,8 @@ against it, and a choice names the folder and the resources the user
 reviewed, so that it never lands on a folder the user did not see. Until the
 daemon can start project resources, it refuses both with `project trust is not
 available in this daemon yet`, keeps the connection open and writes nothing.
+A client learns from that refusal, not from the protocol version, whether its
+daemon serves project trust.
 `quip mcp status` and `quip extension status` print rows from the global
 settings file as before.
 

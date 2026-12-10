@@ -572,7 +572,10 @@ pub enum ClientAction {
     Mcp(Box<McpSessionRequest>),
     // project-trust
     /// Read the trust of a chat's folder and the resources it defines. Never
-    /// writes.
+    /// writes. The handshake does not say whether a daemon serves this
+    /// request and the next: one of this protocol version may refuse both
+    /// with `InvalidRequest`, and a client then reports project trust as
+    /// unavailable from that daemon.
     GetProjectTrust {
         session_id: SessionId,
     },

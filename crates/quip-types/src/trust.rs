@@ -6,6 +6,11 @@
 //! trust decision admits that exact resource, and it enforces that itself.
 //! Clients only show the decision and the resources under review, and send
 //! the user's choice.
+//!
+//! The handshake does not say whether a daemon serves the trust requests: a
+//! daemon of the same protocol version may refuse them with
+//! `InvalidRequest`, and a client then reports project trust as unavailable
+//! from that daemon. The daemon still enforces trust without the client.
 
 use crate::SessionId;
 use serde::{Deserialize, Serialize};
