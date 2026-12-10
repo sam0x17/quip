@@ -1,7 +1,7 @@
 //! While the effective permissions are narrower than full access, `write`
 //! and `edit` refuse to change Quip's settings or state, however the path
-//! names them, except the sub-agents' worktrees in the state. Under full
-//! access they write there as anywhere.
+//! names them and whether or not they exist yet, except the sub-agents'
+//! worktrees in the state. Under full access they write there as anywhere.
 use super::*;
 use quip_agent::executor::{QUIP_PATHS_REFUSAL, QuipPaths};
 use std::{
@@ -23,6 +23,16 @@ struct Quip {
 
 impl Quip {
     fn new() -> Self {
+        let quip = Self::missing();
+        let paths = &quip.paths;
+        fs::create_dir_all(paths.worktrees.join("child")).unwrap();
+        fs::create_dir(&paths.config).unwrap();
+        fs::write(paths.config.join("settings.toml"), SETTINGS).unwrap();
+        quip
+    }
+
+    /// Quip's paths before the settings and the state exist.
+    fn missing() -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().to_owned();
         let paths = QuipPaths {
@@ -30,9 +40,6 @@ impl Quip {
             state: home.join("state"),
             worktrees: home.join("state/agent-workspaces/worktrees"),
         };
-        fs::create_dir_all(paths.worktrees.join("child")).unwrap();
-        fs::create_dir(&paths.config).unwrap();
-        fs::write(paths.config.join("settings.toml"), SETTINGS).unwrap();
         Self {
             _root: root,
             home,
@@ -70,6 +77,34 @@ impl Quip {
 
 fn display(path: &Path) -> String {
     path.to_str().unwrap().to_owned()
+}
+
+/// The names besides the canonical one that macOS gives `path` and that
+/// lead to the same directory on this system: `/System/Volumes/Data/...`
+/// on every supported version, and `/.nofollow/...` and `/.resolve/1/...`
+/// where the system has them.
+#[cfg(target_os = "macos")]
+fn other_names(path: &Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    let parent = fs::canonicalize(path.parent().unwrap()).unwrap();
+    let canonical = parent.join(path.file_name().unwrap());
+    let names: Vec<String> = ["/System/Volumes/Data", "/.nofollow", "/.resolve/1"]
+        .into_iter()
+        .map(|prefix| format!("{prefix}{}", canonical.display()))
+        .filter(|name| identity(Path::new(name).parent().unwrap()) == identity(&parent))
+        .collect();
+    assert!(
+        names
+            .first()
+            .is_some_and(|name| name.starts_with("/System/Volumes/Data/")),
+        "{names:?}"
+    );
+    names
 }
 
 /// Runs a turn whose model calls `name` once and then ends. Returns the
@@ -252,6 +287,80 @@ async fn worktrees_and_full_access_are_written() {
     fixture.executor.quip_paths = None;
     let (tool, _) = call(&fixture, &mut model, write(&display(&quip.settings()))).await;
     assert_ran(&tool);
+}
+
+/// Before the settings and the state exist, a write that would create them
+/// is refused, whatever the case of the names still to be created, and a
+/// write beside them runs.
+#[tokio::test]
+async fn quip_paths_that_do_not_exist_yet_are_guarded() {
+    let mut model = ScriptedModel::start(false).await;
+    let quip = Quip::missing();
+    let refused = [
+        write(&display(&quip.settings())),
+        write("~/config/settings.toml"),
+        write("~/CONFIG/Settings.toml"),
+        write("~/config"),
+        write("~/State/sessions.sqlite3"),
+        write("~/state/agent-workspaces/worktrees/child/output.txt"),
+    ];
+    for (name, arguments) in refused {
+        let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
+        let (tool, next) = call(&fixture, &mut model, (name, arguments.clone())).await;
+        assert_refused(&tool, &next);
+        for created in ["config", "CONFIG", "state", "State"] {
+            assert!(!quip.home.join(created).exists(), "{arguments}");
+        }
+    }
+    let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
+    let (tool, _) = call(&fixture, &mut model, write("~/config-notes.txt")).await;
+    assert_ran(&tool);
+    assert!(quip.home.join("config-notes.txt").is_file());
+}
+
+/// macOS also names a directory `/System/Volumes/Data/...`, and on recent
+/// versions `/.nofollow/...` and `/.resolve/1/...`, which canonicalizing
+/// keeps; a case-insensitive volume names it in any case. A write through
+/// each is refused for Quip's paths and runs in a checkout.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn other_names_macos_gives_quip_paths_are_refused() {
+    let mut model = ScriptedModel::start(false).await;
+    let quip = Quip::new();
+    let guarded = [
+        quip.settings(),
+        quip.paths.config.join("new.toml"),
+        quip.paths.state.join("sessions.sqlite3"),
+    ];
+    let mut refused: Vec<_> = guarded
+        .iter()
+        .flat_map(|path| other_names(path))
+        .map(|name| write(&name))
+        .collect();
+    refused.extend(other_names(&quip.settings()).iter().map(|name| edit(name)));
+    // A case-insensitive volume, as macOS's is by default.
+    if quip.home.join("CONFIG").exists() {
+        refused.push(write("~/CONFIG/SETTINGS.TOML"));
+    }
+    for (name, arguments) in refused {
+        let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
+        let (tool, next) = call(&fixture, &mut model, (name, arguments.clone())).await;
+        assert_refused(&tool, &next);
+        assert_eq!(
+            fs::read_to_string(quip.settings()).unwrap(),
+            SETTINGS,
+            "{arguments}"
+        );
+    }
+    assert!(!guarded[1].exists() && !guarded[2].exists());
+
+    let checkout = quip.paths.worktrees.join("child/output.txt");
+    for name in other_names(&checkout) {
+        let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
+        let (tool, _) = call(&fixture, &mut model, write(&name)).await;
+        assert_ran(&tool);
+    }
+    assert_eq!(fs::read_to_string(checkout).unwrap(), "[agents]\n");
 }
 
 /// Checking a write against Quip's paths reads the file system, which can

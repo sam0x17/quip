@@ -29,6 +29,65 @@ fn write(path: &str, content: &str) -> (&'static str, Value) {
     ("write", json!({"path": path, "content": content}))
 }
 
+/// The model makes `calls` in turn in `run`, which has no `bash`, and then
+/// ends it. Each is refused before it starts, and no request offers `bash`.
+async fn refused_in_turn(
+    listener: &TcpListener,
+    client: &mut Client,
+    run: &Run,
+    calls: Vec<(&'static str, Value)>,
+) {
+    let count = calls.len();
+    let (mut call, first) = request(listener).await;
+    assert!(advertised(&first, "write") && !advertised(&first, "bash"));
+    for (index, (name, arguments)) in calls.into_iter().enumerate() {
+        reply(&mut call, &tool(&format!("call-{index}"), name, arguments)).await;
+        let next;
+        (call, next) = request(listener).await;
+        assert_eq!(last_result(&next), QUIP_PATHS_REFUSAL);
+        assert!(!advertised(&next, "bash"), "nothing was widened");
+    }
+    say(&mut call, "I cannot change Quip's files.").await;
+    assert_eq!(
+        finished_run(client, run.id).await.state,
+        RunState::Completed
+    );
+    let tools = invocations(client, run.id).await;
+    assert_eq!(tools.len(), count);
+    for tool in tools {
+        let outcome = tool.outcome.unwrap();
+        assert!(outcome.is_error && outcome.not_started(), "{outcome:?}");
+    }
+}
+
+/// The names besides the canonical one that macOS gives `path` and that
+/// lead to the same directory on this system: `/System/Volumes/Data/...`
+/// on every supported version, and `/.nofollow/...` and `/.resolve/1/...`
+/// where the system has them.
+#[cfg(target_os = "macos")]
+fn other_names(path: &std::path::Path) -> Vec<String> {
+    use std::{os::unix::fs::MetadataExt, path::Path};
+    let identity = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    let parent = fs::canonicalize(path.parent().unwrap()).unwrap();
+    let canonical = parent.join(path.file_name().unwrap());
+    let names: Vec<String> = ["/System/Volumes/Data", "/.nofollow", "/.resolve/1"]
+        .into_iter()
+        .map(|prefix| format!("{prefix}{}", canonical.display()))
+        .filter(|name| identity(Path::new(name).parent().unwrap()) == identity(&parent))
+        .collect();
+    assert!(
+        names
+            .first()
+            .is_some_and(|name| name.starts_with("/System/Volumes/Data/")),
+        "{names:?}"
+    );
+    names
+}
+
 /// A session whose home holds Quip's directories, as `~/.quip` holds the
 /// settings of an installed Quip.
 async fn session_at_home(fixture: &Fixture, client: &mut Client) -> Session {
@@ -79,7 +138,7 @@ async fn a_restricted_chat_cannot_widen_itself_through_the_settings_file() {
     let run = begin(&mut client, &session).await;
     let absolute = settings_file(&fixture).to_str().unwrap().to_owned();
     let state = fixture.paths.state.join("notes.txt");
-    let calls = [
+    let calls = vec![
         write(&absolute, &widened),
         write("quip-config/settings.toml", &widened),
         write("~/config/settings.toml", &widened),
@@ -89,26 +148,7 @@ async fn a_restricted_chat_cannot_widen_itself_through_the_settings_file() {
         ),
         write(state.to_str().unwrap(), "notes\n"),
     ];
-    let (mut call, first) = request(&listener).await;
-    assert!(advertised(&first, "write") && !advertised(&first, "bash"));
-    for (index, (name, arguments)) in calls.into_iter().enumerate() {
-        reply(&mut call, &tool(&format!("call-{index}"), name, arguments)).await;
-        let next;
-        (call, next) = request(&listener).await;
-        assert_eq!(last_result(&next), QUIP_PATHS_REFUSAL);
-        assert!(!advertised(&next, "bash"), "nothing was widened");
-    }
-    say(&mut call, "I cannot change Quip's settings.").await;
-    assert_eq!(
-        finished_run(&mut client, run.id).await.state,
-        RunState::Completed
-    );
-    let tools = invocations(&mut client, run.id).await;
-    assert_eq!(tools.len(), 5);
-    for tool in tools {
-        let outcome = tool.outcome.unwrap();
-        assert!(outcome.is_error && outcome.not_started(), "{outcome:?}");
-    }
+    refused_in_turn(&listener, &mut client, &run, calls).await;
     assert_eq!(
         fs::read_to_string(settings_file(&fixture)).unwrap(),
         original
@@ -346,5 +386,40 @@ async fn a_goal_attempt_cannot_widen_itself_and_writes_once_the_user_widens() {
         fs::read_to_string(fixture.paths.config.join("agent-notes.md")).unwrap(),
         "checks\n"
     );
+    daemon.stop().await;
+}
+
+/// macOS also names a directory `/System/Volumes/Data/...`, and on recent
+/// versions `/.nofollow/...` and `/.resolve/1/...`, which canonicalizing
+/// keeps. A restricted chat cannot write the settings or the state through
+/// any of them.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_restricted_chat_cannot_reach_the_settings_by_another_name_macos_gives_them() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, NO_SHELL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let original = fs::read_to_string(settings_file(&fixture)).unwrap();
+    let widened = with_shell(&original);
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let state = fixture.paths.state.join("notes.txt");
+    let calls = other_names(&settings_file(&fixture))
+        .iter()
+        .map(|name| write(name, &widened))
+        .chain(
+            other_names(&state)
+                .iter()
+                .map(|name| write(name, "notes\n")),
+        )
+        .collect();
+    refused_in_turn(&listener, &mut client, &run, calls).await;
+    assert_eq!(
+        fs::read_to_string(settings_file(&fixture)).unwrap(),
+        original
+    );
+    assert_eq!(store.load().unwrap().settings.agents.permissions, NO_SHELL);
+    assert!(!state.exists());
     daemon.stop().await;
 }
