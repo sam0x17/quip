@@ -276,7 +276,10 @@ pub struct AgentSpawnArgs {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSendArgs {
-    pub recipient: AgentId,
+    /// Required unless `reply_to` names the message this replies to, whose
+    /// other participant is then the recipient.
+    #[serde(default)]
+    pub recipient: Option<AgentId>,
     pub kind: MailKind,
     pub body: String,
     pub reply_to: Option<MailId>,

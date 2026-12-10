@@ -17,7 +17,7 @@ impl Action {
         let (command, rest) = word(input.trim_start());
         if matches!(command, "guide" | "reply") {
             let (target, message) = word(rest);
-            let recipient = target.parse().map_err(|_| "Expected a full agent ID.")?;
+            let recipient = Some(target.parse().map_err(|_| "Expected a full agent ID.")?);
             let (kind, reply_to, message) = if command == "reply" {
                 let (id, body) = word(message);
                 let id = id.parse().map_err(|_| "Expected the question's mail ID.")?;

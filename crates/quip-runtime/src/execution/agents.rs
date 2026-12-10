@@ -334,7 +334,44 @@ impl Coordination {
         from: SessionId,
         args: AgentSendArgs,
     ) -> quip_store::Result<AgentOutcome> {
-        self.apply(actor, mail_request(operation, from, args)).await
+        let request = self.mail_request(operation, from, args).await?;
+        self.apply(actor, request).await
+    }
+
+    /// The message a send asks for. A reply that names no recipient goes to
+    /// the other participant of the message it replies to.
+    async fn mail_request(
+        &self,
+        operation: CommandId,
+        from: SessionId,
+        args: AgentSendArgs,
+    ) -> quip_store::Result<AgentRequest> {
+        let to = match (args.recipient, args.reply_to) {
+            (Some(recipient), _) => recipient,
+            (None, Some(reply_to)) => {
+                self.journal
+                    .call(move |store| store.reply_recipient(from, reply_to))
+                    .await?
+            }
+            (None, None) => {
+                return Err(StoreError::Invalid(
+                    "Not sent: set recipient, or set reply_to to the message you are replying to."
+                        .into(),
+                ));
+            }
+        };
+        Ok(AgentRequest {
+            id: operation,
+            command: AgentCommand::SendMail(Box::new(AgentMail {
+                id: MailId(operation.0),
+                from,
+                to,
+                reply_to: args.reply_to,
+                kind: args.kind,
+                body: args.body,
+                attachments: args.attachments,
+            })),
+        })
     }
 
     /// A model's message, with its outcome known: sent, or refused unchanged.
@@ -346,13 +383,11 @@ impl Coordination {
         args: AgentSendArgs,
     ) -> std::result::Result<AgentOutcome, ToolError> {
         let policy = self.policy(self.settings());
-        self.apply_known(
-            actor,
-            mail_request(operation, from, args),
-            policy,
-            Act::Send,
-        )
-        .await
+        let request = self
+            .mail_request(operation, from, args)
+            .await
+            .map_err(|error| refused(Act::Send, &error))?;
+        self.apply_known(actor, request, policy, Act::Send).await
     }
 
     async fn change_child(
@@ -373,21 +408,6 @@ impl Coordination {
             change_request(operation, id, expected_revision, state),
         )
         .await
-    }
-}
-
-fn mail_request(operation: CommandId, from: SessionId, args: AgentSendArgs) -> AgentRequest {
-    AgentRequest {
-        id: operation,
-        command: AgentCommand::SendMail(Box::new(AgentMail {
-            id: MailId(operation.0),
-            from,
-            to: args.recipient,
-            reply_to: args.reply_to,
-            kind: args.kind,
-            body: args.body,
-            attachments: args.attachments,
-        })),
     }
 }
 
@@ -478,7 +498,7 @@ impl CoordinatedTools for ModelCoordination {
                             operation,
                             session,
                             AgentSendArgs {
-                                recipient: args.agent_id,
+                                recipient: Some(args.agent_id),
                                 kind: MailKind::Redirect,
                                 body: args.objective,
                                 reply_to: None,

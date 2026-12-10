@@ -221,7 +221,7 @@ fn original_command(
                 invocation,
                 mail,
                 AgentSendArgs {
-                    recipient: args.agent_id,
+                    recipient: Some(args.agent_id),
                     kind: MailKind::Redirect,
                     body: args.objective,
                     reply_to: None,
@@ -240,10 +240,17 @@ fn recover_send(
     args: AgentSendArgs,
 ) -> Option<AgentCommand> {
     let id = MailId(invocation.id.0);
+    // A reply that named no recipient went to the other participant of the
+    // message it replied to, as its receipt records.
+    let to = match (args.recipient, args.reply_to) {
+        (Some(recipient), _) => recipient,
+        (None, Some(_)) => envelope.item.mail.to,
+        (None, None) => return None,
+    };
     let mail = AgentMail {
         id,
         from: run.session_id,
-        to: args.recipient,
+        to,
         reply_to: args.reply_to,
         kind: args.kind,
         body: args.body,

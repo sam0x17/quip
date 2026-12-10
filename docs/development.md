@@ -725,8 +725,10 @@ A persistent chat delegates work through the model tools `agent_spawn`,
 `agent_send`, `agent_wait`, `agent_follow_up`, `agent_interrupt`, `agent_list`
 and `agent_result`. `quip agents SESSION_ID --help` lists the same controls for
 a user acting as that chat. Mail goes one level at a time, between a parent and
-its direct child. Mail to a cancelled or deleted agent is refused, and the
-refusal gives the UTC time the agent was cancelled or its chat deleted.
+its direct child. A reply needs no recipient: `agent_send` with `reply_to` goes
+to the other participant of the message it replies to. Mail to a cancelled or
+deleted agent is refused, and the refusal gives the UTC time the agent was
+cancelled or its chat deleted.
 
 A running recipient reads mail in its next model request. Mail accepted during
 a tool group is in the request after that group, and mail accepted while the

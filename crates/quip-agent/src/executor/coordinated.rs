@@ -189,14 +189,14 @@ impl ModelTool {
                 &[],
             ),
             Self::Send => schema(
-                "Send a durable message to your parent or a direct child. It reaches the recipient automatically as part of its conversation and wakes it if it is idle. Use question when you need a reply; for an answer, set reply_to to the question's message ID. Do not send acknowledgement-only messages.",
+                "Send a durable message to your parent or a direct child. It reaches the recipient automatically as part of its conversation and wakes it if it is idle. Use question when you need a reply; for an answer, set reply_to to the question's message ID. A reply goes to the other participant of the message in reply_to, so recipient can be left out. Do not send acknowledgement-only messages.",
                 json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
                 "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
                     "type": "object", "properties": {"sha256": {"type": "string"},
                         "byte_length": {"type": "integer", "minimum": 0}, "media_type": {"type": "string"}},
                     "required": ["sha256", "byte_length", "media_type"], "additionalProperties": false
                 }}}),
-                &["recipient", "kind", "body"],
+                &["kind", "body"],
             ),
             Self::Wait => schema(
                 "Wait for a child to reach a terminal state, or for the answer to a question you sent. The turn closes and Quip wakes it when the dependency settles. Answers arrive automatically: ending your turn with an unanswered question already waits for it.",

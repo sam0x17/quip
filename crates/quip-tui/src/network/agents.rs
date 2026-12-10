@@ -87,7 +87,7 @@ impl Worker {
         self.send_agent_mail(
             parent,
             AgentSendArgs {
-                recipient: session.id,
+                recipient: Some(session.id),
                 kind: MailKind::Redirect,
                 body,
                 reply_to: None,

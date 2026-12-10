@@ -288,7 +288,7 @@ fn mail(
     reply_to: Option<MailId>,
 ) -> AgentUserCommand {
     AgentUserCommand::Send(Box::new(AgentSendArgs {
-        recipient,
+        recipient: Some(recipient),
         kind,
         body,
         reply_to,

@@ -308,6 +308,24 @@ pub(super) fn send(
     })
 }
 
+/// The other participant of `reply_to`, as seen by `sender`: where a reply
+/// that names no recipient goes.
+pub(super) fn reply_recipient(
+    c: &Connection,
+    sender: SessionId,
+    reply_to: MailId,
+) -> Result<SessionId> {
+    let original = lookup(c, reply_to)?.map(|saved| saved.envelope.item.mail);
+    match original {
+        Some(mail) if mail.from == sender && mail.to != sender => Ok(mail.to),
+        Some(mail) if mail.to == sender && mail.from != sender => Ok(mail.from),
+        _ => Err(StoreError::Invalid(format!(
+            "Not sent: {} is not a message to or from you. Set recipient, or set reply_to to a message you sent or received.",
+            short_id(reply_to)
+        ))),
+    }
+}
+
 fn follow_up(
     c: &Connection,
     policy: &AgentPolicy,

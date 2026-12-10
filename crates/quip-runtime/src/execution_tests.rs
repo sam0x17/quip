@@ -679,7 +679,7 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
                 "send",
                 ToolInvocationId::new(),
                 CoordinatedCall::Send(AgentSendArgs {
-                    recipient: stranger,
+                    recipient: Some(stranger),
                     kind: MailKind::Update,
                     body: "Hello.".into(),
                     reply_to: None,
@@ -813,7 +813,7 @@ async fn coordination_calls_stopped_before_they_run_are_not_run() {
         let stopped = Cancellation::new();
         stopped.cancel();
         let send = CoordinatedCall::Send(AgentSendArgs {
-            recipient: child,
+            recipient: Some(child),
             kind: MailKind::Update,
             body: "Use fixture A.".into(),
             reply_to: None,

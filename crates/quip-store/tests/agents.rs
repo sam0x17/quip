@@ -3482,3 +3482,38 @@ fn replies_to_an_open_question_name_it() {
     let answer = parent_sends(&mut fixture, MailKind::Answer, Some(question.context.id));
     assert_eq!(answer, [None]);
 }
+
+#[test]
+fn reply_to_routes_without_a_recipient() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let other = fixture.spawn(root);
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Question, None, "Ready?"),
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        fixture
+            .store
+            .reply_recipient(child.id, question.context.id)
+            .unwrap(),
+        root
+    );
+    assert_eq!(
+        fixture
+            .store
+            .reply_recipient(root, question.context.id)
+            .unwrap(),
+        child.id
+    );
+    let short: String = question.context.id.to_string().chars().take(8).collect();
+    assert!(matches!(
+        fixture.store.reply_recipient(other.id, question.context.id),
+        Err(StoreError::Invalid(text)) if text.starts_with(&format!("Not sent: {short} is not a message to or from you."))
+    ));
+}

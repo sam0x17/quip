@@ -693,7 +693,7 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Send(Box::new(AgentSendArgs {
-            recipient: child.id,
+            recipient: Some(child.id),
             kind: MailKind::Answer,
             body: ANSWER.into(),
             reply_to: Some(correlation),
@@ -890,7 +890,7 @@ async fn full_mailbox_refusal_reaches_the_model_as_text() {
                 id: CommandId::new(),
                 session_id: parent.id,
                 command: AgentUserCommand::Send(Box::new(AgentSendArgs {
-                    recipient: child.id,
+                    recipient: Some(child.id),
                     kind: MailKind::Update,
                     body: format!("Context note {index}."),
                     reply_to: None,
@@ -1207,6 +1207,54 @@ async fn answer_child(stream: &mut TcpStream, child: AgentId, question: MailId) 
     .await;
 }
 
+/// An answer that names only the question it replies to reaches the
+/// question's sender. A send that names neither is refused with text.
+#[tokio::test]
+async fn reply_to_routes_an_answer_without_a_recipient() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Ask for the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    ask_parent(&mut call, parent.id).await;
+    let (mut call, _) = request(&listener).await;
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    let question = question.item.mail.id;
+    wait_for_answer(&mut call, question).await;
+
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let run = active_run(&mut client, parent.id).await;
+    let unaddressed = json!({"kind": "answer", "body": ANSWER});
+    reply(&mut call, &tool("unaddressed", "agent_send", unaddressed)).await;
+    let (mut call, _) = request(&listener).await;
+    assert_eq!(
+        known_refusal(&mut client, run.id).await,
+        "Not sent: set recipient, or set reply_to to the message you are replying to."
+    );
+    let answer = json!({"kind": "answer", "body": ANSWER, "reply_to": question});
+    reply(&mut call, &tool("answer", "agent_send", answer)).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Answered the child.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    let (mut call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    let answer = inbox(&mut client, child.id).await.pop().unwrap();
+    assert_eq!(
+        (answer.item.mail.from, answer.item.mail.reply_to),
+        (parent.id, Some(question))
+    );
+    say(&mut call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn ask_and_wait_with_one_active_run() {
     let fixture = Fixture::new();
@@ -1467,7 +1515,7 @@ async fn informal_reply(typed: bool) {
                 id: CommandId::new(),
                 session_id: parent.id,
                 command: AgentUserCommand::Send(Box::new(AgentSendArgs {
-                    recipient: child.id,
+                    recipient: Some(child.id),
                     kind: MailKind::Redirect,
                     body: GUIDANCE.into(),
                     reply_to: None,
@@ -1672,7 +1720,7 @@ async fn user_reply(
             id: CommandId::new(),
             session_id: from,
             command: AgentUserCommand::Send(Box::new(AgentSendArgs {
-                recipient: to,
+                recipient: Some(to),
                 kind,
                 body: body.into(),
                 reply_to,

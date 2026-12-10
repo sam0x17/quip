@@ -279,6 +279,12 @@ impl Store {
         receipt(&self.connection, id, &intent_hash(&(actor, command))?)
     }
 
+    /// Where a message that replies to `reply_to` and names no recipient
+    /// goes: the other participant of the message it replies to.
+    pub fn reply_recipient(&self, sender: SessionId, reply_to: MailId) -> Result<SessionId> {
+        mail::reply_recipient(&self.connection, sender, reply_to)
+    }
+
     pub fn get_agent(&self, id: AgentId) -> Result<AgentRecord> {
         find_agent(&self.connection, id)?.ok_or_else(|| missing_agent(id))
     }

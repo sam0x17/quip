@@ -256,7 +256,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
                 let AgentUserCommand::Send(message) = request.command else {
                     panic!("expected send mail");
                 };
-                assert_eq!(message.recipient, child_id);
+                assert_eq!(message.recipient, Some(child_id));
                 assert_eq!(message.kind, MailKind::Redirect);
                 assert_eq!(message.body, format!("{prefix}{body}"));
                 assert_eq!(message.attachments.as_slice(), std::slice::from_ref(&image_ref));
