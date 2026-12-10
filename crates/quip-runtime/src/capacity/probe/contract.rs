@@ -210,7 +210,7 @@ impl fmt::Display for GateFailure {
                     Some(ResidencyUnknown::NoTool) => " (fincore is not installed)",
                     Some(ResidencyUnknown::Failed) => " (fincore failed)",
                     Some(ResidencyUnknown::Unparsable) => " (fincore's output was unreadable)",
-                    None => "",
+                    None => " (no weight file was measured)",
                 }
             ),
         }
@@ -350,7 +350,8 @@ pub fn mac_start_gate(samples: &[MacSample]) -> Result<(), GateRefusal> {
 /// least 16 GiB and memory pressure `some avg10` under 5 in every sample. A
 /// kernel without pressure stall information skips the pressure condition.
 /// An automatic probe also needs the weights at least 90% in the page
-/// cache; unknown residency counts as cold.
+/// cache; unknown residency, which includes no weight files, counts as
+/// cold.
 pub fn linux_start_gate(
     samples: &[LinuxSample],
     trigger: ProbeTrigger,

@@ -66,11 +66,30 @@ fn a_prediction_sums_each_files_residency_and_one_unknown_file_makes_it_unknown(
     // An unknown residency may have to read every byte.
     assert_eq!(partly.missing_bytes(), FILE + 1);
 
-    let none = LoadPrediction::from_residency([]);
-    assert_eq!(
-        (none.resident_percent(), none.kind()),
-        (Some(100), PredictedLoad::Warm)
-    );
+    // No files, or only empty ones, say nothing about the page cache: an
+    // unresolved list of weight files is unknown, not warm.
+    for files in [vec![], vec![(0, Residency::Resident(0))]] {
+        let none = LoadPrediction::from_residency(files);
+        assert_eq!(
+            none,
+            LoadPrediction {
+                file_bytes: 0,
+                resident_bytes: None,
+                unknown: None,
+            }
+        );
+        assert_eq!(
+            (none.resident_percent(), none.kind()),
+            (None, PredictedLoad::Unknown)
+        );
+    }
+    // Even with a residency filled in by hand.
+    let by_hand = LoadPrediction {
+        file_bytes: 0,
+        resident_bytes: Some(0),
+        unknown: None,
+    };
+    assert_eq!(by_hand.kind(), PredictedLoad::Unknown);
 }
 
 #[test]
@@ -153,6 +172,14 @@ fn a_notice_states_what_a_load_that_may_be_cold_costs() {
     );
     let warm = LoadPrediction::from_residency([(FILE, Residency::Resident(FILE))]);
     assert_eq!(warm.notice(estimate, Some(4 * GIB)), None);
+    assert_eq!(
+        LoadPrediction::from_residency([])
+            .notice(estimate, None)
+            .unwrap(),
+        "Quip cannot tell how much of the weights is in the page cache (no weight file was \
+         measured), so the first load may read the weights from disk (about 90 s) and push \
+         other processes' memory to swap."
+    );
 }
 
 #[test]

@@ -313,10 +313,27 @@ fn an_automatic_probe_needs_ninety_percent_residency_and_counts_unknown_as_cold(
         "Quip cannot tell how much of the weights is in the page cache (fincore is not \
          installed); an automatic probe needs 90% so it never reads them from disk"
     );
+    // No weight files, as from a tier whose files did not resolve, never
+    // pass as cached.
+    let none = LoadPrediction::from_residency([]);
+    let refused = linux_start_gate(&samples, ProbeTrigger::Automatic, &none).unwrap_err();
+    assert_eq!(
+        refused.failures,
+        [GateFailure::ColdWeights {
+            resident_percent: None,
+            unknown: None,
+        }]
+    );
+    assert_eq!(
+        refused.to_string(),
+        "Quip cannot tell how much of the weights is in the page cache (no weight file was \
+         measured); an automatic probe needs 90% so it never reads them from disk"
+    );
     // Explicit and setup probes state the cost of a cold load and proceed.
     for trigger in [ProbeTrigger::Explicit, ProbeTrigger::Setup] {
         assert_eq!(gate(trigger, &cold), Ok(()));
         assert_eq!(gate(trigger, &unknown), Ok(()));
+        assert_eq!(gate(trigger, &none), Ok(()));
     }
 }
 

@@ -49,7 +49,8 @@ pub struct LoadPrediction {
 
 impl LoadPrediction {
     /// From each file's size and residency. One unknown residency makes the
-    /// whole prediction unknown.
+    /// whole prediction unknown, and so do no files or only empty ones,
+    /// since then nothing says how much of the weights is in the page cache.
     pub fn from_residency(files: impl IntoIterator<Item = (u64, Residency)>) -> Self {
         let mut prediction = Self {
             file_bytes: 0,
@@ -70,6 +71,9 @@ impl LoadPrediction {
                 }
             }
         }
+        if prediction.file_bytes == 0 {
+            prediction.resident_bytes = None;
+        }
         prediction
     }
 
@@ -85,11 +89,13 @@ impl LoadPrediction {
         }))
     }
 
-    /// The share of the files in the page cache, rounded down.
+    /// The share of the files in the page cache, rounded down, or `None`
+    /// when unknown. Files of no bytes have no known share: an unresolved
+    /// list of weight files must never pass as a warm load.
     pub fn resident_percent(&self) -> Option<u8> {
         let resident = self.resident_bytes?;
         if self.file_bytes == 0 {
-            return Some(100);
+            return None;
         }
         u8::try_from(u128::from(resident) * 100 / u128::from(self.file_bytes)).ok()
     }
@@ -120,18 +126,22 @@ impl LoadPrediction {
             PredictedLoad::Unknown => format!(
                 "Quip cannot tell how much of the weights is in the page cache ({}), so ",
                 match self.unknown {
-                    Some(ResidencyUnknown::NoTool) | None => "fincore is not installed",
+                    Some(ResidencyUnknown::NoTool) => "fincore is not installed",
                     Some(ResidencyUnknown::Failed) => "fincore failed",
                     Some(ResidencyUnknown::Unparsable) => "fincore's output was unreadable",
+                    None => "no weight file was measured",
                 }
             ),
         };
+        let size = match self.file_bytes {
+            0 => "the weights".to_string(),
+            _ => format!("up to {:.1} GB", self.missing_bytes() as f64 / 1e9),
+        };
         let mut line = format!(
-            "{}{}he first load may read up to {:.1} GB from disk (about {} s) and push other \
-             processes' memory to swap.",
+            "{}{}he first load may read {size} from disk (about {} s) and push other processes' \
+             memory to swap.",
             reason,
             if reason.is_empty() { "T" } else { "t" },
-            self.missing_bytes() as f64 / 1e9,
             estimate.as_secs()
         );
         if let Some(bytes) = last_swap_out_bytes.filter(|bytes| *bytes > 0) {
