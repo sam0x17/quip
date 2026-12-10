@@ -626,6 +626,19 @@ url = "https://example.invalid/mcp"
             Err("unknown MCP server".into())
         );
         assert_eq!(store.load().unwrap().stamp.revision, 4);
+
+        // The executable applies at the next daemon start, so a file that no
+        // longer names one refuses Enable, as /settings does.
+        let current = store.load().unwrap();
+        let mut settings = current.settings;
+        settings.lightpanda = false;
+        settings.lightpanda_executable = None;
+        store.update(&current.stamp, settings).unwrap();
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, true),
+            Err("configure the Lightpanda executable before enabling it".into())
+        );
+        assert_eq!(store.load().unwrap().stamp.revision, 5);
         assert!(!root.path().join("state").exists());
     }
 

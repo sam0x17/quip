@@ -101,7 +101,7 @@ impl fmt::Display for EnableError {
         match self {
             Self::UnknownServer => formatter.write_str("unknown MCP server"),
             Self::NoLightpandaExecutable => {
-                formatter.write_str("set lightpanda_executable before enabling Lightpanda")
+                formatter.write_str("configure the Lightpanda executable before enabling it")
             }
             Self::Settings(error) => error.fmt(formatter),
         }
@@ -129,6 +129,11 @@ impl From<SettingsError> for EnableError {
 /// other keys stay; a flag that already has the value is not written. When
 /// another writer saved between the read and the write, the file is read again
 /// and the write retried once, since setting the flag twice is harmless.
+///
+/// Enabling Lightpanda is refused while the file names no
+/// `lightpanda_executable`, as in `/settings`. A daemon that started with an
+/// executable still lists Lightpanda then, but the saved flag would not start
+/// it after the daemon restarts.
 pub(crate) fn save_enabled(
     store: &SettingsStore,
     server: &McpServerRef,
@@ -299,11 +304,17 @@ url = "https://example.invalid/mcp"
         assert!(matches!(error, EnableError::NoLightpandaExecutable));
         assert_eq!(
             error.to_string(),
-            "set lightpanda_executable before enabling Lightpanda"
+            "configure the Lightpanda executable before enabling it"
         );
         assert_eq!(store.load().unwrap().toml, before.toml);
         let saved = save_enabled(&store, &McpServerRef::Lightpanda, false).unwrap();
         assert!(!saved.settings.lightpanda);
+
+        // A view from a daemon started with an executable still offers Enable
+        // once the file names none; the refusal leaves the file as it is.
+        let error = save_enabled(&store, &McpServerRef::Lightpanda, true).unwrap_err();
+        assert!(matches!(error, EnableError::NoLightpandaExecutable));
+        assert_eq!(store.load().unwrap().toml, saved.toml);
     }
 
     #[test]
