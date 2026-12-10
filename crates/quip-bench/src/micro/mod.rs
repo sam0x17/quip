@@ -27,7 +27,7 @@ use crate::{
 };
 use std::{
     ffi::OsStr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -126,12 +126,14 @@ impl Case {
     }
 }
 
-/// What every group builds on: the scale, a fixture cache and a scratch
-/// directory for state copies.
+/// What every group builds on: the scale, a fixture cache, a scratch
+/// directory for state copies and the `quip-perf` binary that serves them
+/// in processes of their own.
 pub struct Context {
     scale: Scale,
     cache: FixtureCache,
     scratch: TempDir,
+    quip_perf: Option<PathBuf>,
     /// The private cache of a test-scale run, removed with it.
     _cache: Option<TempDir>,
 }
@@ -158,14 +160,27 @@ impl Context {
             scale,
             cache,
             scratch,
+            quip_perf: None,
             _cache: private,
         })
+    }
+
+    /// Names the `quip-perf` binary whose `__daemon` the groups start, as
+    /// `CARGO_BIN_EXE_quip-perf` gives it to the benchmark target.
+    pub fn with_quip_perf(mut self, quip_perf: impl Into<PathBuf>) -> Self {
+        self.quip_perf = Some(quip_perf.into());
+        self
     }
 
     pub fn scale(&self) -> Scale {
         self.scale
     }
 
+    fn quip_perf(&self) -> Result<&Path, Error> {
+        self.quip_perf
+            .as_deref()
+            .ok_or_else(|| Error::Fixture("no quip-perf binary to start daemons with".into()))
+    }
 
     /// The fixture of `full` at full scale, of `tail` at test scale.
     fn fixture(&self, full: Profile) -> Result<Fixture, Error> {

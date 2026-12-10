@@ -10,7 +10,9 @@ use quip_bench::micro::{self, Context, GROUPS, Scale};
 
 fn main() {
     let scale = Scale::from_args(std::env::args_os());
-    let context = Context::new(scale).unwrap_or_else(|error| panic!("benchmark setup: {error}"));
+    let context = Context::new(scale)
+        .unwrap_or_else(|error| panic!("benchmark setup: {error}"))
+        .with_quip_perf(env!("CARGO_BIN_EXE_quip-perf"));
     let mut criterion = Criterion::default().configure_from_args();
     for name in GROUPS {
         let cases =

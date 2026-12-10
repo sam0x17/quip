@@ -2,9 +2,10 @@
 //!
 //! The daemon is `quip_runtime::serve` on a copy of the fixture's state, in
 //! this process on a runtime and thread of its own, with no model endpoint.
-//! Its CPU time is therefore not separable here: `poll_load` reports the
-//! clients' rounds, and daemon CPU waits for the out-of-process daemon of
-//! the `tui` group.
+//! `poll_load` times the clients' rounds against it. `poll_load_daemon_cpu`
+//! sends the same rounds to `quip-perf __daemon` in a process of its own and
+//! reports the CPU time that process spent on them in place of wall time, so
+//! criterion's "time" there is daemon CPU per round.
 //!
 //! `poll_load` and `attach_sequence` send the requests `quip-tui`'s network
 //! worker sends (`Worker::refresh` and `Worker::attach`), in its order. With
@@ -16,8 +17,9 @@
 use super::{Case, Context, Throughput};
 use crate::{
     Error,
-    daemon::{self, JournalDaemon},
+    daemon::{self, DaemonProcess, JournalDaemon},
     fixtures::Fixture,
+    metrics,
     synth::Profile,
 };
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
@@ -88,6 +90,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
     let fixture = context.fixture(Profile::Long)?;
     let target = fixture.manifest.target.clone();
     let daemon = Rc::new(Daemon::start(&fixture)?);
+    let process = Rc::new(DaemonProcess::start(context.quip_perf()?, &fixture)?);
     drop(fixture);
     let runtime = Rc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -151,6 +154,42 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                 },
             ));
         }
+    }
+
+    // The same idle rounds, measured as the CPU time of a daemon in a
+    // process of its own.
+    let pid = process.id();
+    if metrics::cpu_time(pid).is_none() {
+        return Err(Error::Fixture(format!(
+            "the CPU time of daemon process {pid} cannot be read"
+        )));
+    }
+    for tuis in CONCURRENCY {
+        let (runtime, process) = (runtime.clone(), process.clone());
+        cases.push(Case::new(
+            format!("poll_load_daemon_cpu/{tuis}_tuis"),
+            Some(Throughput::Elements(tuis as u64)),
+            move |iterations| {
+                let mut clients: Vec<_> = (0..tuis)
+                    .map(|_| {
+                        runtime
+                            .block_on(Client::connect(process.paths()))
+                            .expect("connect to the daemon process")
+                    })
+                    .collect();
+                let before = metrics::cpu_time(pid).expect("daemon CPU time");
+                polls(
+                    &runtime,
+                    &mut clients,
+                    iterations,
+                    Poll::Idle,
+                    session,
+                    branch,
+                );
+                let after = metrics::cpu_time(pid).expect("daemon CPU time");
+                after.saturating_sub(before)
+            },
+        ));
     }
 
     // A TUI attaching to the chat on a new connection.
