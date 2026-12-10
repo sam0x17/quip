@@ -134,9 +134,13 @@ pub enum ExportError {
     Empty,
 }
 
-/// Drops a trailing assistant step whose tool calls have no results yet, as
-/// a running turn leaves it, and anything after it. Returns whether a step
-/// was dropped.
+/// Drops the step a running turn is in the middle of: the newest assistant
+/// message, when some of its tool calls have no result yet and nothing but
+/// results of its own calls follows it. Returns whether a step was dropped.
+///
+/// Anything else after the message settles it: a newer prompt, a note, or
+/// the interruption Quip appends for a tool whose effect is uncertain. Such
+/// a call stays in the export, shown without a result.
 pub fn drop_in_flight_step(nodes: &mut Vec<ConversationNode>) -> bool {
     let Some(index) = nodes.iter().rposition(|node| {
         matches!(
@@ -152,19 +156,26 @@ pub fn drop_in_flight_step(nodes: &mut Vec<ConversationNode>) -> bool {
     let NodePayload::Message(message) = &nodes[index].payload else {
         return false;
     };
-    let answered = |call: &str| {
-        nodes[index + 1..].iter().any(|node| {
-            matches!(&node.payload, NodePayload::Message(Message {
+    let calls: Vec<&str> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut answered = Vec::new();
+    for node in &nodes[index + 1..] {
+        match &node.payload {
+            NodePayload::Message(Message {
                 role: Role::Tool,
                 tool_call_id: Some(id),
                 ..
-            }) if id == call)
-        })
-    };
-    let open = message
-        .content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ToolCall { call_id, .. } if !answered(call_id)));
+            }) if calls.contains(&id.as_str()) => answered.push(id.as_str()),
+            _ => return false,
+        }
+    }
+    let open = calls.iter().any(|call| !answered.contains(call));
     if open {
         nodes.truncate(index);
     }

@@ -950,8 +950,12 @@ Only `claude --version`, `codex --version` and `codex debug models --bundled`
 run, each with a fresh, empty, owner-only home that is deleted afterwards.
 
 The daemon's `ExportExternal` reads the branch from a snapshot, so a running
-turn is not blocked. When a run is on the exported head, its newest
-assistant step with unanswered tool calls is left out with a notice.
+turn is not blocked. When a run is on the exported head and the branch ends
+with an assistant step whose tool calls are not all answered, followed by
+nothing but their results, that step is left out with a notice. A call
+settled by anything after it (a newer prompt, a note, or the interruption
+Quip records for a tool whose effect is uncertain) stays, shown without a
+result.
 Ephemeral chats, empty chats and targets with fewer than 8,192 usable tokens
 are refused (exit 3; the message names the window). The chat's snapshot
 supplies the known secret values, which are redacted with token shapes before

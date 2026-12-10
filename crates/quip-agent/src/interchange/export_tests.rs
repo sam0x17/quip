@@ -846,3 +846,84 @@ fn the_chat_name_is_redacted_and_kept_to_one_short_line() {
         }
     }
 }
+
+#[test]
+fn an_earlier_unanswered_call_is_kept_when_anything_else_follows_it() {
+    let unanswered = |chat: &mut Chat, id: &str| {
+        chat.push(NodePayload::Message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                call_id: id.into(),
+                name: "bash".into(),
+                arguments: json!({"command": "make migrate"}),
+            }],
+            tool_call_id: None,
+            model: None,
+            usage: None,
+        }));
+    };
+    let interrupted = NodePayload::InterruptedAssistant {
+        run_id: RunId::new(),
+        content: vec![ContentBlock::text("Tool bash requires reconciliation.")],
+        model: None,
+        usage: None,
+        reason: "tool effect requires reconciliation".into(),
+        partial_response: Value::Null,
+    };
+    // Run 1 ended on an uncertain tool; run 2 is still waiting for the
+    // model, so the newest prompt is the head.
+    let mut settled = small_chat();
+    unanswered(&mut settled, "call_uncertain");
+    settled.push(interrupted.clone());
+    settled.user("Check whether the migration ran.");
+    // A call left unanswered without an interruption is kept once a newer
+    // prompt follows it.
+    let mut prompted = small_chat();
+    unanswered(&mut prompted, "call_lost");
+    prompted.user("Try again.");
+    // So is one followed by a note.
+    let mut noted = small_chat();
+    unanswered(&mut noted, "call_noted");
+    noted.push(NodePayload::CustomMessage {
+        kind: "pi.note".into(),
+        content: vec![ContentBlock::text("Remember the staging server.")],
+        display: true,
+    });
+    for chat in [settled, prompted, noted] {
+        let mut nodes = chat.nodes.clone();
+        assert!(!drop_in_flight_step(&mut nodes));
+        assert_eq!(nodes.len(), chat.nodes.len());
+    }
+    // A step whose calls are partly answered is still running.
+    let mut running = small_chat();
+    running.user("Run both.");
+    let before = running.nodes.len();
+    running.push(NodePayload::Message(Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::ToolCall {
+                call_id: "call_a".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "true"}),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_b".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "sleep 60"}),
+            },
+        ],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+    running.push(NodePayload::Message(Message {
+        role: Role::Tool,
+        content: vec![ContentBlock::text("")],
+        tool_call_id: Some("call_a".into()),
+        model: None,
+        usage: None,
+    }));
+    let mut nodes = running.nodes.clone();
+    assert!(drop_in_flight_step(&mut nodes));
+    assert_eq!(nodes.len(), before);
+}
