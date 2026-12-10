@@ -742,7 +742,41 @@ turn, `Sent. Builder sees it before its next model request.`, `Sent and
 deferred until 2026-12-09 20:15:02 UTC (rate limit).`, or `Sent and held: ...`
 when the recipient's chat is paused by the user, blocked or interrupted, or the
 engine is stopped. Mail to a paused or finished child, or to a child below a
-paused chat, waits for the child's next turn, and the result says so.
+paused chat, starts one answering turn, and the result says so.
+
+An answering turn reads the mail after a note on why the agent is stopped. It
+can use `read`, `grep`, `find`, `ls`, `agent_list`, `agent_result`, and
+`agent_send` with an update, a question or an answer, and makes at most 16
+model requests. Other tools return a refusal as their result. A call from
+before the pause that never started shows that it did not run, and a call whose
+outcome is unknown shows a placeholder and stays unknown. Afterwards the agent
+returns to where it was: a paused agent stays paused, and a finished agent
+keeps its recorded result. A finished child whose worktree was removed answers
+with mail tools only. Three answering turns started by each other's mail are
+the limit; later mail in that exchange is held. When a turn that mail started
+fails before reading it, later mail is held, and each agent whose mail it left
+unread gets one notice.
+
+A pause records its cause: the user, the parent, Quip after a tool call with
+an unknown outcome, or a paused chat above. The user's cause outranks the
+parent's, which outranks Quip's and the ancestor's. A pause, including
+`agent_interrupt`, stops a child at its next boundary: its model stops, started
+tools finish, and it pauses before its next model request. `quip agents
+SESSION_ID pause AGENT_ID --stop`, `/agents pause AGENT_ID --stop`, or Escape
+in the child's chat also stops its turn now. When the user pauses a chat, its
+running descendants pause at their boundaries and resume when it resumes. A
+blocked or interrupted chat pauses nothing below it. A parent's
+`agent_follow_up` without an objective resumes a child it paused. It cannot
+resume a child the user paused, and its result says what it can do instead.
+
+Mail to a root chat the user paused is held until the user resumes it. Set
+`paused_root = "one_turn"` under `[agents.mail]` in `~/.quip/settings.toml` to
+give such a root one answering turn instead. Mail to a root whose turn is blocked or
+interrupted is held, and the result names the reason. A root whose goal is
+blocked, other than by an unknown effect, gets one answering turn for mail, and
+its goal stays blocked. A paused goal holds mail. A goal attempt that mail
+started is not counted as an attempt without progress until the fourth such
+attempt in a row.
 
 A running recipient reads mail in its next model request. Mail accepted during
 a tool group is in the request after that group, and mail accepted while the
@@ -973,8 +1007,8 @@ addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
 Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
-`/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
-`/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
+`/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/session`, `/older`,
+`/latest`, and `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
 During an active turn, Enter submits a steering message after the current
 response and tool group. Alt+Enter queues a follow-up for when the turn would
 otherwise finish. Alt+Up moves pending input back to the editor, with steering
@@ -1080,9 +1114,15 @@ storing these requests in its prefix cache. External inference endpoints and
 MCP servers control their own storage.
 
 After a daemon crash, use `quip run uncertain-effects` to list the run and
-invocation IDs of tools with an unknown outcome. Check the external effect,
-then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded` or use `failed`.
-Quip records the outcome without running the tool again. Restart recovery,
+invocation IDs of tools with an unknown outcome in ephemeral chats, or `quip run
+uncertain-effects --session SESSION_ID` for a persistent chat. Check the
+external effect, then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded`
+or use `failed`. Quip records the outcome without running the tool again.
+`quip agents SESSION_ID reconcile AGENT_ID [TOOL_ID] succeeded|failed` does the
+same for a child, and `/reconcile [TOOL_ID] succeeded|failed` does it for the
+chat attached in the terminal. The tool ID may be left out when only one call
+is unknown. Reconciling resumes nothing; the chat reads a quiet notice at its
+next turn. Restart recovery,
 and any other stop of a run while tools are running (a pause, an executor
 failure, a goal closing its run, or deleting the chat), settles what it can
 know. A read-only tool that was running settles as `Interrupted before it
