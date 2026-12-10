@@ -1432,18 +1432,22 @@ that a live row in scrollback holds still (TX-12).
 The cursor can climb only over the document rows still on the screen: at most
 one row less than the terminal's height, and fewer after the document shrinks,
 because the rows above it have scrolled into scrollback. A change above that
-window, such as Ctrl+O on a long chat or a diff arriving late for an edit
-drawn earlier, and a new terminal width or height take Pi's full render, as in Pi's
-`doRender`: one synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that
-clears the screen, homes the cursor, clears the scrollback and prints the whole
-document. Clearing the document before a suspend only rewinds over the rows on
-screen. A randomized test applies appends, edits, insertions, removals,
-truncations and resizes to a document printed below a shell prompt. The logo
-animates in regular mode only while all of it is on screen, since a frame that
-changed a row in scrollback would take a full render. The draw that moves it
-off the screen also returns it to its front face, so no turned frame freezes
-into scrollback, and quitting rewrites no row there. Pi does not draw on exit,
-and a full render on exit would clear the terminal's scrollback.
+window, such as Ctrl+O on a long chat or a diff arriving late for an edit drawn
+earlier, and a new terminal width or height take Pi's full render, as in Pi's
+`doRender`: one synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that clears
+the screen, homes the cursor, clears the scrollback and prints the whole
+document. On a short terminal, so does a call that settles into an activity row
+already in scrollback, as when `Ran 1 command, read 1 file` becomes `Ran 2
+commands, read 1 file`; Pi likewise renders everything again when a pending box
+in scrollback settles and changes its background. Clearing the document before
+a suspend only rewinds over the rows on screen. A randomized test applies
+appends, edits, insertions, removals, truncations and resizes to a document
+printed below a shell prompt. The logo animates in regular mode only while all
+of it is on screen, since a frame that changed a row in scrollback would take a
+full render. The draw that moves it off the screen also returns it to its front
+face, so no turned frame freezes into scrollback, and quitting rewrites no row
+there. Pi does not draw on exit, and a full render on exit would clear the
+terminal's scrollback.
 
 The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
 model and are kept out of Git in `.local/verification/transcript-ui/`. The
