@@ -55,6 +55,7 @@ impl Store {
             output: String::new(),
             truncated: false,
             artifact: None,
+            output_offset: 0,
         };
         let encoded = json(&record)?;
         if encoded.len() > MAX_ENCODED_INTENT_BYTES {

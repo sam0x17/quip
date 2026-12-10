@@ -365,9 +365,23 @@ pub enum UserShellStatus {
 pub struct UserShellRecord {
     pub request: UserShellRequest,
     pub status: UserShellStatus,
+    /// While the command runs, the newest output decoded as UTF-8, with
+    /// invalid bytes replaced by U+FFFD as `String::from_utf8_lossy` does for
+    /// the whole output and a character still arriving left out. Once it
+    /// ends, its final display output.
     pub output: String,
     pub truncated: bool,
     pub artifact: Option<BlobRef>,
+    /// While the command runs, the decoded bytes dropped from the front of
+    /// `output`, so `output` covers bytes `output_offset..output_offset +
+    /// output.len()` of its decoded output. A finished command's `output`
+    /// continues no running tail and has 0. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_offset: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Base64 of NUL-terminated Unix environment entries. Values can be non-UTF-8.

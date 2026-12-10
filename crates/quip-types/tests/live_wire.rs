@@ -129,3 +129,37 @@ fn wait_events_and_its_answer_keep_their_wire_shapes() {
     );
     assert_eq!(MAX_EVENT_WAIT_MS, 25_000);
 }
+
+fn shell(output_offset: u64) -> UserShellRecord {
+    UserShellRecord {
+        request: UserShellRequest {
+            id: "018f0000-0000-7000-8000-000000000005".parse().unwrap(),
+            session_id: "018f0000-0000-7000-8000-000000000002".parse().unwrap(),
+            branch_id: "018f0000-0000-7000-8000-000000000003".parse().unwrap(),
+            command: "make check".into(),
+            exclude_from_context: false,
+        },
+        status: UserShellStatus::Running,
+        output: "caf\u{e9}\n".into(),
+        truncated: output_offset != 0,
+        artifact: None,
+        output_offset,
+    }
+}
+
+#[test]
+fn a_shell_records_output_offset_is_written_only_once_its_tail_drops_bytes() {
+    let whole = serde_json::to_value(shell(0)).unwrap();
+    assert!(whole.get("output_offset").is_none());
+    let dropped = serde_json::to_value(shell(70_000)).unwrap();
+    assert_eq!(dropped["output_offset"], 70_000);
+    assert_eq!(
+        serde_json::from_value::<UserShellRecord>(dropped).unwrap(),
+        shell(70_000)
+    );
+    // Records saved or sent before the field read with no offset.
+    let mut older = whole;
+    older["truncated"] = json!(true);
+    let read: UserShellRecord = serde_json::from_value(older).unwrap();
+    assert_eq!((read.output_offset, read.truncated), (0, true));
+}

@@ -1023,7 +1023,13 @@ time, plus the branch and context revision projected and the total count, which
 `limit: 0` reads alone. Each read projects the whole context within the
 executor's limits, so a client caches the total by branch and context revision.
 `ReadSessionNodes` pages all of a chat's nodes, on every branch, in the order
-they were appended, which puts each after its parent.
+they were appended, which puts each after its parent. While a `!` command runs,
+the daemon decodes its output as UTF-8 read by read, replacing invalid bytes
+with U+FFFD as a lossy decode of the whole output would and holding back a
+character until its last byte arrives, and keeps the newest 16 KiB on
+character boundaries. Its record's `output_offset` counts the decoded bytes
+dropped before `output`, so successive polls give exact deltas; a finished
+command's record has its final output and no offset.
 These actions are additive, so the local protocol version is unchanged; a daemon
 from before them answers with a `quip restart` hint. The TUI, print mode and
 `quip rpc` still poll.
