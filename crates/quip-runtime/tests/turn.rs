@@ -101,7 +101,7 @@ fn begun(command: &CommandRequest) -> (Revision, &Message) {
 }
 
 fn only_text(message: &Message) -> &str {
-    let [ContentBlock::Text { text }] = message.content.as_slice() else {
+    let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
         panic!("expected one text block, got {:?}", message.content);
     };
     text
