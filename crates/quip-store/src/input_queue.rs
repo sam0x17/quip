@@ -91,7 +91,10 @@ impl Store {
         if final_response {
             agents::delivery::count_step(&tx, run.session_id, &branch(&tx, run.branch_id)?)?;
         }
-        let queued = if run.pause_requested {
+        // An answer run answers its mail and nothing else: queued input waits
+        // for the next work turn, and its end restores the run it resumed.
+        let answering = agents::answer_record(&tx, run.id)?.is_some();
+        let queued = if run.pause_requested || answering {
             None
         } else {
             next(&tx, run.branch_id, final_response)?
@@ -126,6 +129,8 @@ impl Store {
             && agents::delivery::continuing_mail(&tx, &limits, run.session_id)?
         {
             InputAdvance::Mail
+        } else if final_response && answering && !run.pause_requested {
+            InputAdvance::Finished(agents::end_answer(&tx, run, now)?)
         } else if final_response {
             // SetRunState also preserves a pause that arrived before this commit.
             // A paused run leaves its mail unread for the turn that resumes it.

@@ -1,0 +1,726 @@
+//! Pause causes, the fence on paused ancestors, and one-turn answer runs:
+//! how a paused, finished or fenced agent reads and answers its mail without
+//! continuing its task.
+
+use super::*;
+
+/// What the scheduler does to a coordinated run that is executing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunFence {
+    /// It may keep executing.
+    None,
+    /// Stop it at its next boundary: its generation ends, started tools
+    /// finish, and no further tool starts.
+    Boundary(PauseCause),
+    /// Abort it: it was cancelled, archived or moved off its branch.
+    Stop,
+}
+
+/// The text of a call an answer run settles because it never started.
+pub const NOT_RUN: &str = "Not run: you were paused before this call started. Re-issue it after you are resumed if it is still needed.";
+
+/// The record of the run's answer run, while its turn is unsettled.
+pub(crate) fn answer_record(c: &Connection, run: RunId) -> Result<Option<AnswerRun>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let wake: Option<Option<String>> = c
+        .query_row(
+            "SELECT wake FROM agent_turns WHERE run_id = ?1 AND settled = 0 AND kind = 'answer'",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match wake {
+        None => Ok(None),
+        Some(None) => Err(StoreError::Corrupt("an answer run has no record".into())),
+        Some(Some(raw)) => {
+            check_record(&raw)?;
+            Ok(Some(serde_json::from_str(&raw)?))
+        }
+    }
+}
+
+/// Whether the user paused the root chat `id`: its live run is paused or
+/// asked to pause, an answer run is answering in it while it is paused, or
+/// its active goal is paused.
+pub(in crate::agents) fn root_user_paused(c: &Connection, id: SessionId) -> Result<bool> {
+    if let Some(run) = commands::live_run(c, id)? {
+        if run.pause_requested || run.state == RunState::Paused {
+            return Ok(true);
+        }
+        if answer_record(c, run.id)?
+            .and_then(|record| record.resumed)
+            .is_some_and(|ret| ret.pause_requested || ret.state == RunState::Paused)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(goals::active(c, id)?.is_some_and(|goal| goal.checkpoint.status == GoalStatusKind::Paused))
+}
+
+/// The nearest chat above `id` that is paused: a paused agent, an agent or
+/// root whose run is paused or asked to pause, or a root whose active goal is
+/// paused. Blocked and interrupted chats never count.
+pub(in crate::agents) fn paused_ancestor(
+    c: &Connection,
+    id: SessionId,
+) -> Result<Option<SessionId>> {
+    let mut cursor = session(c, id)?.parent_id;
+    while let Some(ancestor) = cursor {
+        let chat = session(c, ancestor)?;
+        let paused = match find_agent(c, ancestor)? {
+            Some(agent) => {
+                agent.state == AgentState::Paused
+                    || commands::live_run(c, ancestor)?
+                        .is_some_and(|run| run.pause_requested || run.state == RunState::Paused)
+            }
+            None => root_user_paused(c, ancestor)?,
+        };
+        if paused {
+            return Ok(Some(ancestor));
+        }
+        cursor = chat.parent_id;
+    }
+    Ok(None)
+}
+
+/// What the scheduler does to the executing run `run`.
+pub(in crate::agents) fn fence(c: &Connection, run: &Run) -> Result<RunFence> {
+    let Some(agent) = find_agent(c, run.session_id)? else {
+        return Ok(RunFence::None);
+    };
+    let chat = session(c, run.session_id)?;
+    if chat.archived || agent.state == AgentState::Cancelled {
+        return Ok(RunFence::Stop);
+    }
+    if answer_record(c, run.id)?.is_some() {
+        return Ok(RunFence::None);
+    }
+    if agent.branch_id != run.branch_id || chat.active_branch != run.branch_id {
+        return Ok(RunFence::Stop);
+    }
+    match agent.paused_by() {
+        Some(cause) => return Ok(RunFence::Boundary(cause)),
+        None if agent.state != AgentState::Running => return Ok(RunFence::Stop),
+        None => {}
+    }
+    if paused_ancestor(c, agent.id)?.is_some() {
+        return Ok(RunFence::Boundary(PauseCause::Ancestor));
+    }
+    match require_agent_parent(c, &agent) {
+        Ok(()) => Ok(RunFence::None),
+        Err(StoreError::Busy(_) | StoreError::Conflict(_)) => Ok(RunFence::Stop),
+        Err(error) => Err(error),
+    }
+}
+
+/// Ask the executing run to pause at its next boundary for `cause`. A pause
+/// already requested keeps the stronger cause; the user's own pause request
+/// has no cause and stays as it is.
+pub(crate) fn request_boundary_pause(
+    c: &Connection,
+    lease: RunLease,
+    cause: PauseCause,
+    now: TimestampMs,
+) -> Result<Run> {
+    let mut run = commands::executing_run(c, lease, true)?;
+    let reason = cause.as_str().to_owned();
+    if run.pause_requested {
+        match run
+            .pause_reason
+            .as_deref()
+            .and_then(PauseCause::from_pause_reason)
+        {
+            Some(existing) if cause.rank() > existing.rank() => {}
+            _ => return Ok(run),
+        }
+    }
+    run.pause_requested = true;
+    run.pause_reason = Some(reason);
+    put_run(c, &run)?;
+    emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+    Ok(run)
+}
+
+/// Why the controller pauses an agent whose run stopped: the cause its run
+/// recorded, the user's pause request, or an unknown effect Quip found.
+pub(in crate::agents) fn stopped_cause(c: &Connection, id: AgentId) -> Result<PauseCause> {
+    let Some(run) = commands::live_run(c, id)? else {
+        return Ok(PauseCause::System);
+    };
+    if let Some(cause) = run
+        .pause_reason
+        .as_deref()
+        .and_then(PauseCause::from_pause_reason)
+    {
+        return Ok(cause);
+    }
+    if run.pause_requested {
+        return Ok(PauseCause::User);
+    }
+    if commands::has_unknown(c, run.id)? {
+        return Ok(PauseCause::System);
+    }
+    Ok(if run.state == RunState::Paused {
+        PauseCause::User
+    } else {
+        PauseCause::System
+    })
+}
+
+/// Resume the stopped run `run` with a fresh epoch, without the checks a
+/// work resume makes: an answer run may execute where work may not.
+pub(in crate::agents) fn resume_stopped(
+    c: &Connection,
+    mut run: Run,
+    now: TimestampMs,
+) -> Result<Run> {
+    if !matches!(
+        run.state,
+        RunState::Paused | RunState::Blocked | RunState::Interrupted
+    ) {
+        return Err(StoreError::Conflict(
+            "only paused, blocked, or interrupted runs can resume".into(),
+        ));
+    }
+    let chat = commands::writable_session(c, run.session_id)?;
+    if chat.active_branch != run.branch_id {
+        return Err(StoreError::Conflict(
+            "select the run's branch before resuming it".into(),
+        ));
+    }
+    run.epoch = increment(run.epoch)?;
+    run.state = RunState::Running;
+    run.reason = None;
+    run.pause_requested = false;
+    run.pause_reason = None;
+    put_run(c, &run)?;
+    emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+    Ok(run)
+}
+
+/// How many answer runs lead to the one unread waking mail would start:
+/// one more than the shortest chain that sent it. Mail from a work run, the
+/// user or Quip starts a chain of one.
+pub(in crate::agents) fn answer_chain(
+    c: &Connection,
+    limits: &MailLimits,
+    id: SessionId,
+) -> Result<u8> {
+    let chain: Option<i64> = c.query_row(
+        concat!(
+            "SELECT min(coalesce(json_extract(a.record, '$.sent_from.chain'), 0))
+             FROM mail m JOIN agent_mail a ON a.id = m.id
+                 JOIN mailbox_cursors c ON c.session_id = m.recipient
+             WHERE m.recipient = ?1 AND m.sequence > c.consumed AND ",
+            wakes!("?2")
+        ),
+        params![id.to_string(), limits.chatter_limit],
+        |row| row.get(0),
+    )?;
+    Ok(u8::try_from(chain.unwrap_or(0).max(0))
+        .unwrap_or(u8::MAX)
+        .saturating_add(1))
+}
+
+/// Why mail starts no turn for `id`: its latest mail-started turn ended
+/// before it read the mail that started it, and no turn started since.
+pub(in crate::agents) fn broken(c: &Connection, id: SessionId) -> Result<Option<String>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let row: Option<String> = c
+        .query_row(
+            "SELECT r.record FROM agent_turns t JOIN runs r ON r.id = t.run_id
+             WHERE t.session_id = ?1 AND t.mail_started = 1 AND t.started_at IS NOT NULL
+               AND t.settled = 1 AND t.responded = 0
+               AND t.started_at = (SELECT max(n.started_at) FROM agent_turns n
+                                   WHERE n.session_id = ?1)
+               AND NOT EXISTS(SELECT 1 FROM runs later WHERE later.session_id = ?1
+                              AND later.rowid > r.rowid)",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    row.map(|record| {
+        check_record(&record)?;
+        let run: Run = serde_json::from_str(&record)?;
+        Ok(run
+            .reason
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or_else(|| "no reason recorded".into()))
+    })
+    .transpose()
+}
+
+/// Record whether the session's mail-started turn in `run` responded: it
+/// ended as its executor meant to, or it read the mail that started it
+/// before it `failed`. A turn already recorded keeps its record.
+pub(in crate::agents) fn record_responded(c: &Connection, run: RunId, failed: bool) -> Result<()> {
+    c.execute(
+        "UPDATE agent_turns SET responded = NOT ?2 OR
+             (SELECT b.read FROM mailbox_cursors b WHERE b.session_id = agent_turns.session_id)
+                 >= coalesce(json_extract(cause, '$.sequence'), 0)
+         WHERE run_id = ?1 AND mail_started = 1 AND settled = 0 AND responded IS NULL",
+        params![run.to_string(), failed],
+    )?;
+    Ok(())
+}
+
+/// The opening of an answer run's mail: why the agent is stopped, that it
+/// answers in one turn, and the tools it may use.
+pub(in crate::agents) fn framing(
+    c: &Connection,
+    id: SessionId,
+    agent: Option<&AgentRecord>,
+    tools: AnswerTools,
+) -> Result<String> {
+    let first = match agent {
+        Some(agent) if matches!(agent.state, AgentState::Complete | AgentState::Failed) => {
+            let outcome = if agent.state == AgentState::Complete {
+                "complete"
+            } else {
+                "failed"
+            };
+            format!(
+                "You finished your assignment ({outcome}); your recorded result stays as it is."
+            )
+        }
+        Some(agent) => {
+            let why = match agent.paused_by() {
+                Some(PauseCause::Parent) => "paused by your parent".to_owned(),
+                Some(PauseCause::User | PauseCause::Unknown) => "paused by the user".to_owned(),
+                Some(PauseCause::System) => {
+                    "paused after a tool call with an unknown outcome".to_owned()
+                }
+                Some(PauseCause::Ancestor) | None => match paused_ancestor(c, id)? {
+                    Some(ancestor) => {
+                        format!("paused because {} is paused", session_label(c, ancestor)?)
+                    }
+                    None => "paused".to_owned(),
+                },
+            };
+            format!("You are {why}.")
+        }
+        None => "You are paused by the user.".to_owned(),
+    };
+    let tools = match tools {
+        AnswerTools::ReadAndMail => {
+            "read, grep, find, ls, agent_list, agent_result and agent_send (update, question, answer)"
+        }
+        AnswerTools::MailOnly => {
+            "agent_send (update, question, answer), agent_list and agent_result"
+        }
+    };
+    Ok(format!(
+        "{first} Quip woke you for one turn to read and answer the mail below. Do not continue your task. You can use {tools}. End your turn when you have replied."
+    ))
+}
+
+/// End the answer run in `run`: restore the stopped run it resumed, or
+/// complete the run it began. The user's own pause during the answer run
+/// keeps the run paused and makes the agent's pause the user's.
+pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Result<Run> {
+    let Some(record) = answer_record(c, run.id)? else {
+        return Ok(run);
+    };
+    let executing = matches!(run.state, RunState::Running | RunState::Waiting);
+    // A run its executor stopped without the user's pause failed.
+    record_responded(c, run.id, !executing && !run.pause_requested)?;
+    if executing {
+        commands::mark_started_unknown(c, &run, now)?;
+        run.epoch = increment(run.epoch)?;
+    }
+    if !executing && run.pause_requested {
+        if let Some(ret) = &record.resumed {
+            run.final_response = ret.final_response;
+        }
+        if let Some(mut agent) = find_agent(c, run.session_id)?
+            && agent.state == AgentState::Paused
+            && agent.paused_by() != Some(PauseCause::User)
+        {
+            agent.pause_cause = Some(PauseCause::User);
+            put_agent(c, &mut agent, now)?;
+            notices::transition(
+                c,
+                &MailLimits::default(),
+                DEFAULT_PENDING_MAIL,
+                AgentActor::Controller,
+                &agent,
+                now,
+            )?;
+        }
+    } else {
+        match &record.resumed {
+            Some(ret) => {
+                run.state = ret.state;
+                run.reason = ret.reason.clone();
+                run.pause_reason = ret.pause_reason.clone();
+                run.pause_requested = ret.pause_requested;
+                run.final_response = ret.final_response;
+            }
+            None => {
+                run.state = RunState::Completed;
+                run.reason = None;
+            }
+        }
+    }
+    if run.state == RunState::Completed
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state != 'settled')",
+            [run.id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        run.state = RunState::Interrupted;
+        run.reason = Some("an answer run left a tool call unsettled".into());
+    }
+    put_run(c, &run)?;
+    emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+    user_shell::publish_ready(c, run.branch_id, now)?;
+    Ok(run)
+}
+
+/// Give the call `call_id` a result without executing it, in an answer run.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_unrun(
+    c: &Connection,
+    lease: RunLease,
+    call_id: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+    disposition: UnrunCall,
+    expected_revision: Revision,
+    node_id: NodeId,
+    now: TimestampMs,
+) -> Result<ToolInvocation> {
+    let run = commands::executing_run(c, lease, true)?;
+    let Some(record) = answer_record(c, run.id)? else {
+        return Err(StoreError::Conflict(
+            "only an answer run settles calls it does not run".into(),
+        ));
+    };
+    let existing: Option<String> = c
+        .query_row(
+            "SELECT record FROM tools WHERE run_id = ?1 AND call_id = ?2",
+            params![run.id.to_string(), call_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let existing = existing
+        .map(|raw| {
+            check_record(&raw)?;
+            Ok::<ToolInvocation, StoreError>(serde_json::from_str(&raw)?)
+        })
+        .transpose()?;
+    if let Some(tool) = &existing {
+        if tool.name != name || tool.arguments != *arguments {
+            return Err(StoreError::Conflict(
+                "stored tool invocation disagrees with the call".into(),
+            ));
+        }
+        if tool.result_node_id.is_some() {
+            emit(c, run.session_id, Event::ToolChanged(tool.clone()), now)?;
+            return Ok(tool.clone());
+        }
+    }
+    let text = match disposition {
+        UnrunCall::Skipped => NOT_RUN.to_owned(),
+        UnrunCall::UnknownPlaceholder => {
+            let reason = record
+                .resumed
+                .as_ref()
+                .and_then(|ret| ret.reason.clone())
+                .or(run.reason.clone())
+                .unwrap_or_else(|| "no reason recorded".into());
+            format!(
+                "Outcome unknown: this call was stopped after it started ({reason}). Its effects stay unknown until the user reconciles it. Do not assume it ran or did not run, and do not repeat it."
+            )
+        }
+    };
+    let outcome = ToolOutcome {
+        content: vec![ContentBlock::text(text)],
+        is_error: true,
+        structured_content: serde_json::Value::Null,
+    };
+    let mut tool = match (disposition, existing) {
+        (UnrunCall::Skipped, None) => {
+            let tool = ToolInvocation {
+                id: ToolInvocationId::new(),
+                run_id: run.id,
+                session_id: run.session_id,
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                arguments: arguments.clone(),
+                effect: EffectKind::Unknown,
+                state: ToolState::Settled,
+                process: None,
+                outcome: Some(outcome.clone()),
+                result_node_id: None,
+            };
+            c.execute(
+                "INSERT INTO tools(id,run_id,session_id,call_id,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    tool.id.to_string(),
+                    run.id.to_string(),
+                    run.session_id.to_string(),
+                    call_id,
+                    tool_state(tool.state),
+                    json(&tool)?
+                ],
+            )?;
+            tool
+        }
+        (UnrunCall::Skipped, Some(mut tool)) if tool.state == ToolState::Prepared => {
+            tool.state = ToolState::Settled;
+            tool.outcome = Some(outcome.clone());
+            tool
+        }
+        (UnrunCall::UnknownPlaceholder, Some(tool)) if tool.state == ToolState::OutcomeUnknown => {
+            tool
+        }
+        _ => {
+            return Err(StoreError::Conflict(
+                "the call's recorded state does not allow this result".into(),
+            ));
+        }
+    };
+    commands::apply(
+        c,
+        &Command::AppendNode {
+            session_id: run.session_id,
+            branch_id: run.branch_id,
+            expected_revision,
+            id: node_id,
+            payload: NodePayload::Message(outcome.message(call_id.to_owned())),
+            lease: Some(lease),
+            consume_mail: None,
+        },
+        now,
+    )?;
+    tool.result_node_id = Some(node_id);
+    put_tool(c, &tool)?;
+    emit(c, run.session_id, Event::ToolChanged(tool.clone()), now)?;
+    Ok(tool)
+}
+
+/// Why accepted mail to `id` would wait for the user now, if it would:
+/// the engine is stopped, a root chat is paused, blocked or interrupted, or
+/// the recipient could not take its last turn.
+pub(in crate::agents) fn hold_reason(
+    c: &Connection,
+    id: SessionId,
+    engine_available: bool,
+) -> Result<Option<HoldReason>> {
+    let live = commands::live_run(c, id)?;
+    if live
+        .as_ref()
+        .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+    {
+        return Ok(None);
+    }
+    if !engine_available {
+        return Ok(Some(HoldReason::EngineStopped));
+    }
+    let agent = find_agent(c, id)?;
+    if agent.is_none()
+        && let Some(run) = &live
+    {
+        let resumes = run.state == RunState::Interrupted
+            && !run.pause_requested
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_turns WHERE run_id = ?1 AND settled = 0)",
+                [run.id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if !resumes {
+            return Ok(Some(match run.state {
+                _ if run.pause_requested || run.state == RunState::Paused => HoldReason::UserPaused,
+                RunState::Blocked if commands::session_has_unknown(c, id)? => {
+                    HoldReason::UnknownEffect
+                }
+                RunState::Blocked => HoldReason::Blocked {
+                    reason: run
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "no reason recorded".into()),
+                },
+                _ => HoldReason::Interrupted,
+            }));
+        }
+    }
+    Ok(broken(c, id)?.map(|reason| HoldReason::RecipientBroken { reason }))
+}
+
+/// Tell each agent whose mail to `id` is still unread that it is held, once
+/// for the run that left `id` in a state that holds it. Mail that was held
+/// when it was accepted said so in its receipt.
+pub(in crate::agents) fn notify_held(
+    c: &Connection,
+    limits: &MailLimits,
+    run: RunId,
+    engine_available: bool,
+    now: TimestampMs,
+) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    let id = crate::run(c, run)?.session_id;
+    let Some(reason) = hold_reason(c, id, engine_available)? else {
+        return Ok(());
+    };
+    let rows: Vec<(String, String)> = {
+        let mut statement = c.prepare(
+            "SELECT m.sender, m.id FROM mail m JOIN agent_mail a ON a.id = m.id
+                 JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE m.recipient = ?1 AND m.sequence > b.read AND m.sender != m.recipient
+               AND json_extract(a.record, '$.origin') = 'agent'
+               AND coalesce(json_extract(a.delivery, '$.decision.kind'), '') != 'held'
+             ORDER BY m.sender, m.sequence",
+        )?;
+        statement
+            .query_map([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut senders: Vec<(SessionId, Vec<MailId>)> = Vec::new();
+    for (sender, mail) in rows {
+        let sender: SessionId = sender
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid mail sender".into()))?;
+        let mail: MailId = mail
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?;
+        match senders.last_mut() {
+            Some((last, ids)) if *last == sender => ids.push(mail),
+            _ => senders.push((sender, vec![mail])),
+        }
+    }
+    for (sender, mut mail) in senders {
+        mail.truncate(32);
+        notices::send_status(
+            c,
+            limits,
+            DEFAULT_PENDING_MAIL,
+            (id, sender),
+            MailEvent::Held {
+                mail,
+                reason: reason.clone(),
+            },
+            &format!("held:{run}"),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+/// The name of an unknown-outcome tool call in `id`, for messages that ask
+/// the user to reconcile it.
+pub(in crate::agents) fn unknown_tool(c: &Connection, id: SessionId) -> Result<Option<String>> {
+    let record: Option<String> = c
+        .query_row(
+            "SELECT record FROM tools WHERE session_id = ?1 AND state = 'outcome_unknown'
+             ORDER BY id LIMIT 1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    record
+        .map(|raw| {
+            check_record(&raw)?;
+            let tool: ToolInvocation = serde_json::from_str(&raw)?;
+            Ok(format!("{} ({})", tool.name, tool.id))
+        })
+        .transpose()
+}
+
+/// A parent resumes a child it paused, reopens a finished child, or gives a
+/// live child a new objective.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::agents) fn follow_up(
+    c: &Connection,
+    limits: &MailLimits,
+    actor: AgentActor,
+    policy: &AgentPolicy,
+    blobs: &BlobStore,
+    id: AgentId,
+    mail: Option<&AgentMail>,
+    now: TimestampMs,
+) -> Result<(AgentCommandResult, Option<mail::AcceptedMail>)> {
+    let AgentActor::Session { id: parent, .. } = actor else {
+        return Err(StoreError::Invalid(
+            "only a parent agent can follow up on its child".into(),
+        ));
+    };
+    require_sender(c, actor, parent, Purpose::Work)?;
+    let mut child = find_agent(c, id)?.ok_or_else(|| missing_agent(id))?;
+    if child.parent_id != parent {
+        return Err(StoreError::Invalid(format!(
+            "{} is not your direct child.",
+            session_label(c, id)?
+        )));
+    }
+    if let Some(mail) = mail
+        && (mail.from != parent || mail.to != id || mail.kind != MailKind::Redirect)
+    {
+        return Err(StoreError::Invalid(
+            "a follow-up objective is redirect mail from the parent to the child".into(),
+        ));
+    }
+    let name = session_label(c, id)?;
+    let send = |mail: &AgentMail| -> Result<(AgentCommandResult, Option<mail::AcceptedMail>)> {
+        let accepted = mail::send(c, limits, actor, policy, blobs, mail, now)?;
+        Ok((
+            AgentCommandResult::Mail(Box::new(accepted.envelope.clone())),
+            Some(accepted),
+        ))
+    };
+    match child.state {
+        AgentState::Paused => {
+            match child.paused_by() {
+                Some(PauseCause::User | PauseCause::Unknown) => {
+                    return Err(StoreError::Conflict(format!(
+                        "{name} was paused by the user. Send it mail to ask something (it answers in one turn), or ask the user to resume it."
+                    )));
+                }
+                Some(PauseCause::Ancestor) => {
+                    let ancestor = match paused_ancestor(c, id)? {
+                        Some(ancestor) => session_label(c, ancestor)?,
+                        None => "the chat above it".into(),
+                    };
+                    return Err(StoreError::Conflict(format!(
+                        "{name} resumes automatically when {ancestor} resumes."
+                    )));
+                }
+                _ => {}
+            }
+            if let Some(tool) = unknown_tool(c, id)? {
+                return Err(StoreError::Conflict(format!(
+                    "The user must reconcile {tool} first (quip agents reconcile)."
+                )));
+            }
+            require_executor_stopped(c, id, true)?;
+            child.state = AgentState::Pending;
+            child.reason = None;
+            child.pause_cause = None;
+            put_agent(c, &mut child, now)?;
+            match mail {
+                Some(mail) => send(mail),
+                None => Ok((AgentCommandResult::Agent(Box::new(child)), None)),
+            }
+        }
+        AgentState::Complete | AgentState::Failed => match mail {
+            Some(mail) => send(mail),
+            None => Err(StoreError::Conflict(format!(
+                "{name} finished. Give an objective to reopen it, or send mail to ask about its result."
+            ))),
+        },
+        AgentState::Cancelled => Err(StoreError::Conflict(format!(
+            "{name} was cancelled. Use agent_spawn for new work."
+        ))),
+        AgentState::Pending | AgentState::Running | AgentState::Waiting => match mail {
+            Some(mail) => send(mail),
+            None => Err(StoreError::Conflict(format!("{name} is not paused."))),
+        },
+    }
+}

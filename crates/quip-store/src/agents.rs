@@ -36,12 +36,13 @@ macro_rules! unreplied {
 }
 
 /// The question's recipient can still answer: its chat is not deleted and it
-/// is not a finished or cancelled agent.
+/// is not a cancelled agent. A finished agent answers in a one-turn answer
+/// run.
 macro_rules! answerable {
     () => {
         "NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.recipient AND qs.archived = 1)
          AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.recipient
-                        AND qr.state IN ('complete','failed','cancelled'))"
+                        AND qr.state = 'cancelled')"
     };
 }
 
@@ -87,7 +88,7 @@ macro_rules! chatter_mail {
          AND (json_extract(m.record, '$.mail.kind') = 'update'
               OR (json_extract(m.record, '$.mail.kind') = 'status'
                   AND coalesce(json_extract(a.record, '$.event.kind'), '')
-                      NOT IN ('completed','failed','cancelled','undelivered')
+                      NOT IN ('completed','failed','cancelled','undelivered','held')
                   AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
                            AND coalesce(json_extract(a.record, '$.event.cause'), '') = 'system')))"
     };
@@ -183,12 +184,16 @@ macro_rules! owed {
     };
 }
 
+mod answers;
 pub(super) mod delivery;
 mod mail;
 mod notices;
 pub(super) mod recovery;
 pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
+
+pub use answers::RunFence;
+pub(crate) use answers::{answer_record, end_answer, request_boundary_pause, settle_unrun};
 
 use crate::*;
 use delivery::MailLimits;
@@ -218,6 +223,8 @@ pub struct AgentPolicy {
     /// Whether the engine admits new turns. Mail to an idle recipient is
     /// held while it does not.
     pub engine_available: bool,
+    /// What child mail does to a root chat the user paused.
+    pub paused_root: PausedRootMail,
 }
 
 impl AgentPolicy {
@@ -229,6 +236,7 @@ impl AgentPolicy {
             root_permissions: AgentPermissions::FULL,
             model,
             engine_available: true,
+            paused_root: PausedRootMail::Hold,
         }
     }
 }
@@ -296,6 +304,35 @@ impl Store {
             )?)),
             AgentCommand::Wake { id } => {
                 AgentCommandResult::Agent(Box::new(wake(&tx, actor, *id, now)?))
+            }
+            AgentCommand::FollowUp { id, mail } => {
+                let (result, accepted) = answers::follow_up(
+                    &tx,
+                    &limits,
+                    actor,
+                    policy,
+                    blobs,
+                    *id,
+                    mail.as_deref(),
+                    now,
+                )?;
+                if let Some(accepted) = accepted
+                    && accepted.disposition == CommandDisposition::Replayed
+                {
+                    let outcome = AgentOutcome {
+                        command_id: request.id,
+                        first_event: accepted.first_event,
+                        last_event: accepted.last_event,
+                        result,
+                    };
+                    write_receipt(&tx, &hash, &outcome)?;
+                    tx.commit()?;
+                    return Ok(AgentExecution {
+                        outcome,
+                        disposition: CommandDisposition::Replayed,
+                    });
+                }
+                result
             }
             AgentCommand::SendMail(item) => {
                 let accepted = mail::send(&tx, &limits, actor, policy, blobs, item, now)?;
@@ -432,6 +469,83 @@ impl Store {
         Ok(agent.branch_id == branch && agent.state == AgentState::Running)
     }
 
+    /// What the scheduler does to an executing run: let it run, pause it at
+    /// its next boundary, or stop it.
+    pub fn run_fence(&self, run_id: RunId) -> Result<RunFence> {
+        let run = run(&self.connection, run_id)?;
+        if !matches!(run.state, RunState::Running | RunState::Waiting) {
+            return Ok(RunFence::None);
+        }
+        answers::fence(&self.connection, &run)
+    }
+
+    /// The answer run executing in `run_id`, while its turn is unsettled.
+    pub fn answer_run(&self, run_id: RunId) -> Result<Option<AnswerRun>> {
+        answer_record(&self.connection, run_id)
+    }
+
+    /// The text that opens the mail of the answer run in `run_id`.
+    pub fn answer_framing(&self, run_id: RunId) -> Result<Option<String>> {
+        let Some(record) = answer_record(&self.connection, run_id)? else {
+            return Ok(None);
+        };
+        let session_id = run(&self.connection, run_id)?.session_id;
+        let agent = find_agent(&self.connection, session_id)?;
+        answers::framing(&self.connection, session_id, agent.as_ref(), record.tools).map(Some)
+    }
+
+    /// Let the answer run in `run_id` use only the agent read and mail
+    /// tools, because the agent's worktree is gone.
+    pub fn answer_with_mail_only(&mut self, run_id: RunId) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mut record) = answer_record(&tx, run_id)? {
+            record.tools = AnswerTools::MailOnly;
+            tx.execute(
+                "UPDATE agent_turns SET wake = ?2 WHERE run_id = ?1",
+                params![run_id.to_string(), json(&record)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// End the answer run in the stopped run `run_id`, as its executor
+    /// would have: restore the run it resumed, or complete the run it began.
+    pub fn end_stopped_answer_run(&mut self, run_id: RunId, now: TimestampMs) -> Result<Run> {
+        sql_integer(now)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = run(&tx, run_id)?;
+        let run = if matches!(run.state, RunState::Running | RunState::Waiting) {
+            run
+        } else {
+            end_answer(&tx, run, now)?
+        };
+        tx.commit()?;
+        Ok(run)
+    }
+
+    /// Tell the agents whose mail to the session of `run_id` is unread that
+    /// it is held, if the run left the session in a state that holds mail.
+    pub fn notify_held_senders(
+        &mut self,
+        run_id: RunId,
+        engine_available: bool,
+        now: TimestampMs,
+    ) -> Result<()> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        answers::notify_held(&tx, &limits, run_id, engine_available, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn agent_parent_ready(&self, agent: &AgentRecord) -> Result<bool> {
         match require_agent_parent(&self.connection, agent) {
             Ok(()) => Ok(true),
@@ -528,6 +642,7 @@ fn spawn(
         created_at: now,
         updated_at: now,
         assignment_event: last_sequence(tx)?,
+        pause_cause: None,
     };
     tx.execute(
         "INSERT INTO agents(id, parent_id, root_id, branch_id, parent_goal, depth, state, revision, record)
@@ -561,7 +676,7 @@ fn check_spawn(
     policy: &AgentPolicy,
     spec: &SpawnAgent,
 ) -> Result<SpawnAdmission> {
-    require_sender(tx, actor, spec.parent_id)?;
+    require_sender(tx, actor, spec.parent_id, Purpose::Work)?;
     validate_text(&spec.objective, 65_536, "agent objective")?;
     let parent = session(tx, spec.parent_id)?;
     let parent_goal = match actor {
@@ -685,16 +800,24 @@ fn update(
         return Err(StoreError::Conflict("the agent revision changed".into()));
     }
     let Changes {
-        state,
+        mut state,
         reason,
         result,
     } = changes;
-    if child.state == state || child.state.is_terminal() {
+    let paused_again = child.state == AgentState::Paused && state == AgentState::Paused;
+    if (child.state == state && !paused_again) || child.state.is_terminal() {
         return Err(StoreError::Conflict(
             "agent state is unchanged or terminal".into(),
         ));
     }
+    // The cause a pause claims, and whether it replaces a stronger one: only
+    // the user's resume under a paused ancestor lowers a cause.
+    let mut cause = None;
+    let mut lowers = false;
     match actor {
+        AgentActor::Controller if state == AgentState::Paused => {
+            cause = Some(answers::stopped_cause(connection, child.id)?);
+        }
         AgentActor::Controller if child.state == AgentState::Paused && !state.is_terminal() => {
             return Err(StoreError::Conflict(
                 "a paused agent needs explicit user resume".into(),
@@ -702,7 +825,7 @@ fn update(
         }
         AgentActor::Controller if state == AgentState::Running => {
             require_agent_parent(connection, &child)?;
-            require_executor_stopped(connection, child.id)?;
+            require_executor_stopped(connection, child.id, false)?;
         }
         AgentActor::Controller if state == AgentState::Pending => {
             return Err(StoreError::Invalid(
@@ -710,30 +833,52 @@ fn update(
             ));
         }
         AgentActor::Controller => {}
-        AgentActor::User
-            if matches!(state, AgentState::Paused | AgentState::Cancelled)
-                || (state == AgentState::Pending && child.state == AgentState::Paused) =>
-        {
-            if state == AgentState::Pending {
-                require_agent_parent(connection, &child)?;
-                require_executor_stopped(connection, child.id)?;
-                if commands::session_has_unknown(connection, child.id)? {
-                    return Err(StoreError::Conflict(
-                        "reconcile unknown tool outcomes before resuming the agent".into(),
-                    ));
+        AgentActor::User if state == AgentState::Paused => cause = Some(PauseCause::User),
+        AgentActor::User if state == AgentState::Cancelled => {}
+        AgentActor::User if state == AgentState::Pending && child.state == AgentState::Paused => {
+            require_executor_stopped(connection, child.id, true)?;
+            if commands::session_has_unknown(connection, child.id)? {
+                return Err(StoreError::Conflict(
+                    "reconcile unknown tool outcomes before resuming the agent".into(),
+                ));
+            }
+            if let Some(ancestor) = answers::paused_ancestor(connection, child.id)? {
+                if child.paused_by() == Some(PauseCause::Ancestor) {
+                    return Err(StoreError::Conflict(format!(
+                        "{} stays paused while {} is paused; it resumes with it.",
+                        session_label(connection, child.id)?,
+                        session_label(connection, ancestor)?
+                    )));
                 }
+                // The user's resume leaves only the ancestor's pause.
+                state = AgentState::Paused;
+                cause = Some(PauseCause::Ancestor);
+                lowers = true;
+            } else {
+                require_agent_parent(connection, &child)?;
             }
         }
-        AgentActor::Session { .. }
-            if matches!(state, AgentState::Paused | AgentState::Cancelled) =>
-        {
-            require_sender(connection, actor, child.parent_id)?;
+        AgentActor::Session { .. } if state == AgentState::Paused => {
+            require_sender(connection, actor, child.parent_id, Purpose::Work)?;
+            cause = Some(PauseCause::Parent);
+        }
+        AgentActor::Session { .. } if state == AgentState::Cancelled => {
+            require_sender(connection, actor, child.parent_id, Purpose::Work)?;
         }
         _ => {
             return Err(StoreError::Invalid(
                 "agent state change is not authorized".into(),
             ));
         }
+    }
+    let cause = cause.map(|cause| match child.paused_by() {
+        Some(existing) if !lowers => existing.max(cause),
+        _ => cause,
+    });
+    if paused_again && cause == child.paused_by() {
+        return Err(StoreError::Conflict(
+            "agent state is unchanged or terminal".into(),
+        ));
     }
     if let Some(text) = &reason {
         validate_text(text, 4_096, "agent status reason")?;
@@ -746,10 +891,28 @@ fn update(
         }
         validate_result(result, blobs)?;
     }
+    let was_paused = child.state == AgentState::Paused;
     child.state = state;
-    child.reason = reason;
+    if !(paused_again && reason.is_none()) {
+        child.reason = reason;
+    }
     child.result = result;
+    child.pause_cause = if state == AgentState::Paused {
+        cause
+    } else {
+        None
+    };
     put_agent(connection, &mut child, now)?;
+    // A pause asked of an agent whose turn is executing stops that turn at
+    // its next boundary. An answer run finishes its one turn.
+    if state == AgentState::Paused
+        && let Some(run) = commands::live_run(connection, child.id)?
+        && matches!(run.state, RunState::Running | RunState::Waiting)
+        && answer_record(connection, run.id)?.is_none()
+        && let Some(cause) = cause
+    {
+        request_boundary_pause(connection, run.lease(), cause, now)?;
+    }
     if child.state == AgentState::Cancelled {
         cancel_children(connection, Some(child.id), None, now)?;
         // A parent that cancelled its own child knows, and its descendants'
@@ -757,7 +920,7 @@ fn update(
         if !matches!(actor, AgentActor::Session { .. }) {
             notices::cancelled(connection, limits, cap, &child, now)?;
         }
-    } else {
+    } else if !(was_paused && child.state == AgentState::Paused && lowers) {
         notices::transition(connection, limits, cap, actor, &child, now)?;
     }
     Ok(child)
@@ -774,6 +937,12 @@ fn wake(c: &Connection, actor: AgentActor, id: AgentId, now: TimestampMs) -> Res
     }
     let agent = find_agent(c, id)?.ok_or_else(|| missing_agent(id))?;
     delivery::reset_chatter(c, agent.parent_id, agent.id)?;
+    // The user asks mail to try the agent again after a turn it could not
+    // take.
+    c.execute(
+        "UPDATE agent_turns SET responded = NULL WHERE session_id = ?1 AND responded = 0",
+        [agent.id.to_string()],
+    )?;
     emit(
         c,
         agent.parent_id,
@@ -993,9 +1162,12 @@ fn require_agent_parent(c: &Connection, child: &AgentRecord) -> Result<()> {
     require_admission(c, child.parent_id)
 }
 
-fn require_executor_stopped(c: &Connection, id: SessionId) -> Result<()> {
-    if commands::live_run(c, id)?
-        .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+/// The agent's run must not be executing, except, when `answering` allows
+/// it, an answer run: work follows when it ends.
+fn require_executor_stopped(c: &Connection, id: SessionId, answering: bool) -> Result<()> {
+    if let Some(run) = commands::live_run(c, id)?
+        && matches!(run.state, RunState::Running | RunState::Waiting)
+        && !(answering && answer_record(c, run.id)?.is_some())
     {
         return Err(StoreError::Busy(
             "the agent's executor must settle first".into(),
@@ -1029,17 +1201,90 @@ pub(super) fn require_execution(c: &Connection, id: SessionId, branch: BranchId)
     Ok(())
 }
 
-fn require_sender(c: &Connection, actor: AgentActor, sender: SessionId) -> Result<()> {
+/// The run `run` may execute: an agent's work on its running assignment
+/// with nothing above it paused, a chat's own turn, or an answer run in a
+/// chat that is neither deleted nor cancelled.
+pub(super) fn may_execute(c: &Connection, run: &Run) -> Result<()> {
+    if answer_record(c, run.id)?.is_some() {
+        if session(c, run.session_id)?.archived
+            || find_agent(c, run.session_id)?
+                .is_some_and(|agent| agent.state == AgentState::Cancelled)
+        {
+            return Err(StoreError::Conflict(
+                "the answering agent was cancelled or its chat deleted".into(),
+            ));
+        }
+        return Ok(());
+    }
+    require_execution(c, run.session_id, run.branch_id)
+}
+
+/// Tell the session whose tool call the user reconciled, quietly: it reads
+/// the outcome at its next model request. Reconciling resumes nothing.
+pub(super) fn reconciled(c: &Connection, tool: &ToolInvocation, now: TimestampMs) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    notices::send_status(
+        c,
+        &MailLimits::default(),
+        DEFAULT_PENDING_MAIL,
+        (tool.session_id, tool.session_id),
+        MailEvent::Reconciled {
+            tool: tool.id,
+            name: tool.name.clone(),
+            succeeded: tool
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| !outcome.is_error),
+        },
+        &format!("reconciled:{}", tool.id),
+        now,
+    )?;
+    Ok(())
+}
+
+/// What a session actor does with its authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// Send mail. A turn may send while a chat above it is paused, and a
+    /// started send finishes after a pause is requested.
+    Send,
+    /// Change agents: spawn, pause, cancel, resume or wait.
+    Work,
+}
+
+fn require_sender(
+    c: &Connection,
+    actor: AgentActor,
+    sender: SessionId,
+    purpose: Purpose,
+) -> Result<()> {
     match actor {
         AgentActor::User => Ok(()),
         AgentActor::Session { id, lease } if id == sender => {
             let run = commands::executing_run(c, lease, true)?;
-            if run.session_id != sender || run.pause_requested {
+            if run.session_id != sender || (purpose == Purpose::Work && run.pause_requested) {
                 return Err(StoreError::Conflict(
                     "agent sender does not own its live executor".into(),
                 ));
             }
-            require_execution(c, sender, run.branch_id)
+            match purpose {
+                Purpose::Work => require_execution(c, sender, run.branch_id),
+                Purpose::Send if answer_record(c, run.id)?.is_some() => may_execute(c, &run),
+                Purpose::Send => match find_agent(c, sender)? {
+                    Some(agent)
+                        if agent.state != AgentState::Running
+                            || agent.branch_id != run.branch_id =>
+                    {
+                        Err(StoreError::Conflict(
+                            "a coordinated agent needs a running assignment on its pinned branch"
+                                .into(),
+                        ))
+                    }
+                    _ => Ok(()),
+                },
+            }
         }
         _ => Err(StoreError::Invalid("agent sender is not authorized".into())),
     }

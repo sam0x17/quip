@@ -1236,7 +1236,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 builder.content(content, true, Color::Reset, false);
             }
         }
-        NodePayload::AgentMail { items } => {
+        NodePayload::AgentMail { items, .. } => {
             kind = EntryKind::Custom { collapsed: None };
             builder.section("Agent activity", "", Kind::Plain, Color::Magenta);
             for item in items.iter().take(MAX_BLOCKS) {
@@ -1937,6 +1937,7 @@ mod tests {
                 mail(2, Some(AgentMailOrigin::User), MailKind::Answer, "Yes."),
                 mail(3, None, MailKind::Update, "Earlier correspondence."),
             ],
+            framing: None,
         }));
         assert!(matches!(
             transcript.entries[0].kind,

@@ -496,7 +496,7 @@ impl Executor {
                     ceiling.min(self.policy.context_window)
                 });
             if self
-                .stage_pending_mail(lease, &loaded.branch, window)
+                .stage_pending_mail(lease, &loaded.branch, window, None)
                 .await?
             {
                 loaded = match self.load_context(run.branch_id).await {

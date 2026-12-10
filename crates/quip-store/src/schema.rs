@@ -684,6 +684,7 @@ mod tests {
                     created_at: 1,
                     updated_at: 1,
                     assignment_event: 1,
+                    pause_cause: None,
                 };
                 store
                     .connection
@@ -827,6 +828,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 1,
                 assignment_event: 1,
+                pause_cause: None,
             };
             store
                 .connection

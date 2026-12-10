@@ -794,6 +794,7 @@ impl Supervisor {
             User::Pause {
                 agent_id,
                 expected_revision,
+                ..
             } => {
                 self.coordination
                     .change_child(

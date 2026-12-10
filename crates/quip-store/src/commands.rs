@@ -177,7 +177,7 @@ fn apply_with_waiting(
             } else {
                 None
             };
-            if let NodePayload::AgentMail { items } = payload {
+            if let NodePayload::AgentMail { items, .. } = payload {
                 agents::validate_mail_context(c, *session_id, items, consumption)?;
             }
             let node = ConversationNode {
@@ -479,6 +479,9 @@ fn apply_with_waiting(
             }
             Ok(CommandResult::Run(run))
         }
+        Command::RequestRunBoundaryPause { lease, cause } => Ok(CommandResult::Run(
+            agents::request_boundary_pause(c, *lease, *cause, now)?,
+        )),
         Command::ResumeRun {
             run_id,
             expected_epoch,
@@ -526,7 +529,7 @@ fn apply_with_waiting(
             effect,
         } => {
             let run = executing_run(c, *lease, false)?;
-            agents::require_execution(c, run.session_id, run.branch_id)?;
+            agents::may_execute(c, &run)?;
             if run.pause_requested {
                 return Err(StoreError::Conflict(
                     "run has a pending user pause request".into(),
@@ -568,7 +571,7 @@ fn apply_with_waiting(
         }
         Command::StartTool { lease, id } => {
             let run = executing_run(c, *lease, false)?;
-            agents::require_execution(c, run.session_id, run.branch_id)?;
+            agents::may_execute(c, &run)?;
             if run.pause_requested {
                 return Err(StoreError::Conflict(
                     "run has a pending user pause request".into(),
@@ -715,7 +718,34 @@ fn apply_with_waiting(
             tool.outcome = Some(outcome.clone());
             put_tool(c, &tool)?;
             emit(c, tool.session_id, Event::ToolChanged(tool.clone()), now)?;
+            agents::reconciled(c, &tool, now)?;
             Ok(CommandResult::Tool(tool))
+        }
+        Command::SettleUnrunCall {
+            lease,
+            call_id,
+            name,
+            arguments,
+            disposition,
+            expected_revision,
+            node_id,
+        } => Ok(CommandResult::Tool(agents::settle_unrun(
+            c,
+            *lease,
+            call_id,
+            name,
+            arguments,
+            *disposition,
+            *expected_revision,
+            *node_id,
+            now,
+        )?)),
+        Command::EndAnswerRun { lease } => {
+            let run = executing_run(c, *lease, true)?;
+            if agents::answer_record(c, run.id)?.is_none() {
+                return Err(StoreError::Conflict("the run is not an answer run".into()));
+            }
+            Ok(CommandResult::Run(agents::end_answer(c, run, now)?))
         }
         Command::SendMail { mail, lease } => {
             if agents::typed_mail_required(c, mail.from, mail.to)? {
@@ -856,6 +886,44 @@ pub(super) fn begin_run(
             "reconcile unknown tool outcomes before starting another run".into(),
         ));
     }
+    insert_run(c, id, session_id, branch_id, now)
+}
+
+/// Begin a run for a one-turn answer run, which may execute where work may
+/// not: under a paused ancestor, for a paused or finished agent, or with an
+/// earlier unknown outcome.
+pub(super) fn begin_answer_run(
+    c: &Connection,
+    id: RunId,
+    session_id: SessionId,
+    branch_id: BranchId,
+    now: TimestampMs,
+) -> Result<Run> {
+    let session = writable_session(c, session_id)?;
+    let branch = own_branch(c, session_id, branch_id)?;
+    if pi_import::require_executable(c, &session, &branch)? {
+        return Err(StoreError::Conflict(
+            "start imported history with a new user turn".into(),
+        ));
+    }
+    if session.active_branch != branch_id {
+        return Err(StoreError::Conflict(
+            "run must own the selected branch".into(),
+        ));
+    }
+    if live_run(c, session_id)?.is_some() {
+        return Err(StoreError::Busy("session already has a live run".into()));
+    }
+    insert_run(c, id, session_id, branch_id, now)
+}
+
+fn insert_run(
+    c: &Connection,
+    id: RunId,
+    session_id: SessionId,
+    branch_id: BranchId,
+    now: TimestampMs,
+) -> Result<Run> {
     unused(c, "runs", &id.to_string())?;
     let run = Run {
         id,

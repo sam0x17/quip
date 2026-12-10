@@ -147,6 +147,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::Failed { .. }
                 | MailEvent::Cancelled { .. }
                 | MailEvent::Undelivered { .. }
+                | MailEvent::Held { .. }
                 | MailEvent::Paused {
                     cause: PauseCause::System
                 }
@@ -273,7 +274,7 @@ pub(crate) fn count_step(c: &Connection, id: SessionId, branch: &Branch) -> Resu
                 complete = true;
                 break;
             }
-            NodePayload::AgentMail { items } => {
+            NodePayload::AgentMail { items, .. } => {
                 began_with_mail = true;
                 read.extend(items.iter().cloned());
             }
@@ -402,9 +403,47 @@ pub(in crate::agents) fn decide(
             format!("Sent. It starts no turn by itself; {name} reads it at its next turn."),
         ));
     }
+    // Whether a one-turn answer run reads it: the recipient is paused,
+    // finished, fenced by a paused chat above it, a root the user paused with
+    // one-turn answers on, or a root whose goal is blocked.
+    let mut answers = None;
     match &agent {
         None => {
-            if let Some(run) = &live {
+            if let Some(goal) = goals::active(c, mail.to)? {
+                match goal.checkpoint.status {
+                    GoalStatusKind::Paused if policy.paused_root == PausedRootMail::OneTurn => {
+                        answers = Some(format!(
+                            "{subject}'s goal is paused by the user; it answers in one turn."
+                        ));
+                    }
+                    GoalStatusKind::Paused => {
+                        return Ok(held(
+                            HoldReason::UserPaused,
+                            format!(
+                                "{name} is paused by the user. It sees this when the user resumes it."
+                            ),
+                        ));
+                    }
+                    GoalStatusKind::Blocked if commands::session_has_unknown(c, mail.to)? => {
+                        return Ok(held(
+                            HoldReason::UnknownEffect,
+                            format!("{name} is waiting for the user to reconcile a tool call."),
+                        ));
+                    }
+                    GoalStatusKind::Blocked => {
+                        answers = Some(
+                            if find_agent(c, mail.from)?
+                                .is_some_and(|sender| sender.parent_id == mail.to)
+                            {
+                                "Your parent will answer in one turn.".to_owned()
+                            } else {
+                                format!("{subject} is blocked and answers in one turn.")
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            } else if let Some(run) = &live {
                 let resumes = run.state == RunState::Interrupted
                     && !run.pause_requested
                     && c.query_row(
@@ -413,62 +452,77 @@ pub(in crate::agents) fn decide(
                         |row| row.get::<_, bool>(0),
                     )?;
                 if !resumes {
-                    return Ok(match run.state {
-                        _ if run.pause_requested || run.state == RunState::Paused => held(
-                            HoldReason::UserPaused,
-                            format!(
-                                "{name} is paused by the user. It sees this when the user resumes it."
-                            ),
-                        ),
-                        RunState::Blocked if commands::session_has_unknown(c, mail.to)? => held(
-                            HoldReason::UnknownEffect,
-                            format!("{name} is waiting for the user to reconcile a tool call."),
-                        ),
+                    match run.state {
+                        _ if (run.pause_requested || run.state == RunState::Paused)
+                            && policy.paused_root == PausedRootMail::OneTurn =>
+                        {
+                            answers = Some(format!(
+                                "{subject} is paused by the user and answers in one turn."
+                            ));
+                        }
+                        _ if run.pause_requested || run.state == RunState::Paused => {
+                            return Ok(held(
+                                HoldReason::UserPaused,
+                                format!(
+                                    "{name} is paused by the user. It sees this when the user resumes it."
+                                ),
+                            ));
+                        }
+                        RunState::Blocked if commands::session_has_unknown(c, mail.to)? => {
+                            return Ok(held(
+                                HoldReason::UnknownEffect,
+                                format!("{name} is waiting for the user to reconcile a tool call."),
+                            ));
+                        }
                         RunState::Blocked => {
                             let reason = run
                                 .reason
                                 .clone()
                                 .unwrap_or_else(|| "no reason recorded".into());
-                            held(
+                            return Ok(held(
                                 HoldReason::Blocked {
                                     reason: reason.clone(),
                                 },
                                 format!("{name} is blocked ({reason})."),
-                            )
+                            ));
                         }
-                        _ => held(
-                            HoldReason::Interrupted,
-                            format!("{name} was interrupted and waits for the user to resume it."),
-                        ),
-                    });
+                        _ => {
+                            return Ok(held(
+                                HoldReason::Interrupted,
+                                format!(
+                                    "{name} was interrupted and waits for the user to resume it."
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         }
         Some(agent) => match agent.state {
-            AgentState::Paused => {
-                return Ok(queued(format!(
-                    "{subject} is paused; it reads this when it is resumed."
-                )));
+            AgentState::Paused
+                if agent.paused_by() != Some(PauseCause::Ancestor)
+                    || answers::paused_ancestor(c, agent.id)?.is_some() =>
+            {
+                answers = Some(format!("{subject} is paused and answers in one turn."));
             }
             AgentState::Complete | AgentState::Failed => {
-                return Ok(queued(format!(
-                    "{subject} finished its assignment; it reads this only if it is given a new one."
-                )));
+                answers = Some(format!(
+                    "{subject} finished; it answers in one turn and its result stays as recorded."
+                ));
             }
-            _ if live.is_some() => {
+            _ if live.is_some() && agent.state != AgentState::Paused => {
                 return Ok(queued(format!(
                     "{subject} is stopping; it reads this at its next turn."
                 )));
             }
-            _ => {
-                if let Err(StoreError::Busy(_) | StoreError::Conflict(_)) =
-                    require_agent_parent(c, agent)
-                {
-                    return Ok(queued(format!(
-                        "{subject} is held while a chat above it is paused; it reads this when that pause ends."
-                    )));
-                }
+            AgentState::Pending | AgentState::Waiting
+                if answers::paused_ancestor(c, agent.id)?.is_some() =>
+            {
+                answers = Some(format!(
+                    "{subject} is paused while a chat above it is paused, and answers in one turn."
+                ));
             }
+            _ => {}
         },
     }
     if let Some(exchanged) = exchanged {
@@ -476,12 +530,34 @@ pub(in crate::agents) fn decide(
             "{exchanged}; it reads this at its next turn. Send a question if you need a reply."
         )));
     }
+    if let Some(reason) = answers::broken(c, mail.to)? {
+        return Ok(held(
+            HoldReason::RecipientBroken {
+                reason: reason.clone(),
+            },
+            format!("{subject} could not take a turn ({reason}). It reads this at its next turn."),
+        ));
+    }
+    if answers.is_some()
+        && context
+            .sent_from
+            .is_some_and(|sent| sent.chain >= AnswerRun::CHAIN_LIMIT)
+    {
+        return Ok(held(
+            HoldReason::ChainLimit,
+            format!(
+                "this exchange reached {} one-turn answers in a row, so it starts no other. {subject} reads it at its next turn.",
+                AnswerRun::CHAIN_LIMIT
+            ),
+        ));
+    }
     // A wait that this message resolves, or that is already resolved, starts
     // its turn at once: rate limits apply only to turns that mail starts.
     if context.origin != AgentMailOrigin::User
-        && agent.is_none_or(|agent| agent.state == AgentState::Waiting)
-        && goals::active_id(c, mail.to)?.is_none()
-        && !turns::wait_resolved_by(c, mail)?
+        && (answers.is_some()
+            || (agent.is_none_or(|agent| agent.state == AgentState::Waiting)
+                && goals::active_id(c, mail.to)?.is_none()
+                && !turns::wait_resolved_by(c, mail)?))
         && let Some(until) = deferral(c, limits, mail.to, now)?
     {
         return Ok(delivery(
@@ -491,6 +567,9 @@ pub(in crate::agents) fn decide(
                 crate::transfer::utc(until)
             ),
         ));
+    }
+    if let Some(text) = answers {
+        return Ok(delivery(DeliveryDecision::Wake, format!("Sent. {text}")));
     }
     Ok(delivery(DeliveryDecision::Wake, "Sent.".into()))
 }
@@ -532,6 +611,10 @@ mod tests {
                 reason: "was cancelled".into(),
             }),
             Some(MailEvent::Resumed { by_user: true }),
+            Some(MailEvent::Held {
+                mail: vec![id],
+                reason: HoldReason::UserPaused,
+            }),
             Some(MailEvent::Reconciled {
                 tool: ToolInvocationId::new(),
                 name: "bash".into(),
@@ -597,6 +680,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 11 * 6 * 3);
+        assert_eq!(checked, 12 * 6 * 3);
     }
 }

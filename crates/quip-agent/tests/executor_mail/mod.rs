@@ -135,6 +135,7 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
                     item: envelope.item,
                     context: Some(forged),
                 }],
+                framing: None,
             },
             lease: Some(fixture.run.lease()),
             consume_mail: Some(MailConsumption {

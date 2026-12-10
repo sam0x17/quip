@@ -1050,7 +1050,7 @@ impl<W: Write> Renderer<'_, W> {
                 self.content(content, &result)?;
                 self.page.raw("</div>\n")
             }
-            NodePayload::AgentMail { items } => {
+            NodePayload::AgentMail { items, .. } => {
                 self.page.raw(&format!(
                     "<details class=\"custom-message\" id=\"{anchor}\"><summary class=\"custom-label\">Agent activity</summary>"
                 ))?;

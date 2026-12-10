@@ -200,7 +200,7 @@ fn payload_blobs(
             replacement: Some(content),
             ..
         } => content,
-        NodePayload::AgentMail { items } => {
+        NodePayload::AgentMail { items, .. } => {
             for item in items {
                 for source in &item.item.mail.attachments {
                     visit(source)?;

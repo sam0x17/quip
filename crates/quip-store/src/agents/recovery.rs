@@ -99,14 +99,18 @@ fn known_outcome(
             "coordinated receipt ID does not match its row".into(),
         ));
     }
-    let Some(command) = original_command(run, invocation, &receipt.result) else {
-        return Ok(None);
-    };
     let actor = AgentActor::Session {
         id: run.session_id,
         lease: run.lease(),
     };
-    if saved_hash != intent_hash(&(actor, command))? {
+    let mut matched = false;
+    for command in original_commands(run, invocation, &receipt.result) {
+        if saved_hash == intent_hash(&(actor, command))? {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
         return Ok(None);
     }
 
@@ -152,6 +156,45 @@ fn not_applied() -> ToolOutcome {
         is_error: true,
         structured_content: Value::Null,
     }
+}
+
+/// The commands the invocation could have journaled. A follow-up journaled
+/// before follow-ups had their own command was redirect mail.
+fn original_commands(
+    run: &Run,
+    invocation: &ToolInvocation,
+    result: &AgentCommandResult,
+) -> Vec<AgentCommand> {
+    let mut commands = Vec::new();
+    if invocation.name == "agent_follow_up"
+        && let Some(args) = arguments::<AgentFollowUp>(invocation)
+    {
+        let mail = args.objective.clone().map(|objective| {
+            Box::new(AgentMail {
+                id: MailId(invocation.id.0),
+                from: run.session_id,
+                to: args.agent_id,
+                reply_to: None,
+                kind: MailKind::Redirect,
+                body: objective,
+                attachments: Vec::new(),
+            })
+        });
+        let matches = match result {
+            AgentCommandResult::Mail(envelope) => mail
+                .as_deref()
+                .is_some_and(|mail| envelope.item.mail == *mail),
+            AgentCommandResult::Agent(child) => mail.is_none() && child.id == args.agent_id,
+        };
+        if matches {
+            commands.push(AgentCommand::FollowUp {
+                id: args.agent_id,
+                mail,
+            });
+        }
+    }
+    commands.extend(original_command(run, invocation, result));
+    commands
 }
 
 fn original_command(
@@ -229,7 +272,7 @@ fn original_command(
                 AgentSendArgs {
                     recipient: Some(args.agent_id),
                     kind: MailKind::Redirect,
-                    body: args.objective,
+                    body: args.objective?,
                     reply_to: None,
                     attachments: Vec::new(),
                 },
@@ -282,5 +325,6 @@ struct AgentTarget {
 #[serde(deny_unknown_fields)]
 struct AgentFollowUp {
     agent_id: AgentId,
-    objective: String,
+    #[serde(default)]
+    objective: Option<String>,
 }

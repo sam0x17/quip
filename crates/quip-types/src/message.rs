@@ -211,6 +211,9 @@ pub enum NodePayload {
     /// One delivered mailbox prefix captured by its recipient's turn.
     AgentMail {
         items: Vec<crate::AgentInboxItem>,
+        /// Text that opens the mail of a one-turn answer run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framing: Option<String>,
     },
     ImportedMetadata(ImportedMetadata),
     /// Unknown imported entries are preserved; the importer decides if execution is safe.

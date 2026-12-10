@@ -685,6 +685,7 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         command: AgentUserCommand::Pause {
             agent_id: child.id,
             expected_revision: waiting.revision,
+            stop: false,
         },
     };
     control(&mut client, &pause).await;
@@ -2619,7 +2620,7 @@ async fn mail_turn_is_attributed_to_agent_mail() {
     let first = nodes
         .iter()
         .find(|node| !matches!(node.payload, NodePayload::SystemPatch(_)));
-    let Some(NodePayload::AgentMail { items }) = first.map(|node| &node.payload) else {
+    let Some(NodePayload::AgentMail { items, .. }) = first.map(|node| &node.payload) else {
         panic!("the woken turn begins with the mail: {nodes:?}");
     };
     assert_eq!(items[0].item.mail.id, question);

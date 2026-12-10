@@ -5,6 +5,8 @@ use quip_store::{
 use quip_types::*;
 use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::PathBuf};
 
+#[path = "agents/answers.rs"]
+mod answers;
 #[path = "agents/comms.rs"]
 mod comms;
 
@@ -3072,10 +3074,10 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
     );
 }
 
-/// The reachable way for an asker's question to lose its recipient: the
-/// parent agent it asked fails. The asker cannot run under a terminal parent,
-/// so it is not woken with a lost question; once the parent is reopened, the
-/// question is open again and the asker keeps waiting for it.
+/// The parent agent an asker asked fails. A finished agent still answers in
+/// a one-turn answer run, so the question stays open; but the turn that
+/// failed never read it, so mail starts no turn for the parent until another
+/// turn starts. Once the parent is reopened, the asker keeps waiting.
 #[test]
 fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() {
     let mut fixture = Fixture::new();
@@ -3146,7 +3148,14 @@ fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() 
         .unwrap();
     fixture.store.settle_agent_turn(failed_run.id, 3).unwrap();
 
-    assert!(!fixture.store.agent_awaits_answer(grandchild.id).unwrap());
+    assert!(fixture.store.agent_awaits_answer(grandchild.id).unwrap());
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(middle.id, "fixture-qwen", 8)
+            .unwrap()
+            .is_none()
+    );
     assert!(
         fixture
             .store

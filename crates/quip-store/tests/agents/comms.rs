@@ -616,7 +616,10 @@ fn read_cursor_advances_with_the_next_assistant_message() {
     };
     append(
         &mut fixture,
-        NodePayload::AgentMail { items },
+        NodePayload::AgentMail {
+            items,
+            framing: None,
+        },
         Some(MailConsumption {
             expected_consumed: 0,
             through: 1,
@@ -723,6 +726,7 @@ fn stage(
                 id: NodeId::new(),
                 payload: NodePayload::AgentMail {
                     items: items.clone(),
+                    framing: None,
                 },
                 lease: Some(lease),
                 consume_mail: Some(MailConsumption {
@@ -1038,10 +1042,11 @@ fn an_answer_to_a_registered_wait_is_not_reported_as_deferred() {
             )
             .unwrap(),
     );
-    assert!(matches!(
-        delivery(&more).decision,
-        DeliveryDecision::Deferred { .. }
-    ));
+    assert!(
+        matches!(delivery(&more).decision, DeliveryDecision::Deferred { .. }),
+        "{:?}",
+        delivery(&more)
+    );
     let answer = accepted(
         fixture
             .operation(

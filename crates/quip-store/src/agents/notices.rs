@@ -135,6 +135,38 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
                 ids.join(", ")
             )
         }
+        MailEvent::Held { mail, reason } => {
+            let ids = mail.iter().map(MailId::to_string).collect::<Vec<_>>();
+            let plural = if mail.len() == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            let why = match reason {
+                HoldReason::EngineStopped => "the engine is stopped".to_owned(),
+                HoldReason::UserPaused => format!("{name} is paused by the user"),
+                HoldReason::UnknownEffect => {
+                    format!("{name} waits for the user to reconcile a tool call")
+                }
+                HoldReason::Blocked { reason } => format!("{name} is blocked ({reason})"),
+                HoldReason::Interrupted => {
+                    format!("{name} was interrupted and waits for the user to resume it")
+                }
+                HoldReason::RecipientBroken { reason } => {
+                    format!("{name} could not take a turn ({reason})")
+                }
+                HoldReason::ChainLimit => {
+                    "the exchange reached its limit of one-turn answers".to_owned()
+                }
+                HoldReason::Unknown => "of a reason this version cannot read".to_owned(),
+            };
+            format!(
+                "{} {plural} you sent to {name} {} held: {why}. {name} reads them when that changes. Held: {}.",
+                mail.len(),
+                if mail.len() == 1 { "is" } else { "are" },
+                ids.join(", ")
+            )
+        }
         MailEvent::Reconciled {
             name: tool,
             succeeded,
@@ -207,21 +239,14 @@ pub(in crate::agents) fn transition(
             )
         }
         AgentState::Failed => send(MailEvent::Failed { reason: reason() }, "failed"),
-        AgentState::Paused => {
-            let cause = match actor {
-                AgentActor::User => PauseCause::User,
-                AgentActor::Controller
-                    if commands::live_run(c, child.id)?
-                        .is_some_and(|run| run.state == RunState::Paused) =>
-                {
-                    PauseCause::User
-                }
-                AgentActor::Controller => PauseCause::System,
-                // A parent knows about the pause it asked for.
-                AgentActor::Session { .. } => return Ok(()),
-            };
-            send(MailEvent::Paused { cause }, "paused")
-        }
+        AgentState::Paused => match child.paused_by() {
+            Some(cause @ (PauseCause::User | PauseCause::System)) => {
+                send(MailEvent::Paused { cause }, "paused")
+            }
+            // A parent knows about the pause it asked for, and a pause above
+            // the parent pauses the parent too.
+            _ => Ok(()),
+        },
         AgentState::Pending if actor == AgentActor::User => {
             send(MailEvent::Resumed { by_user: true }, "resumed")?;
             send_status(

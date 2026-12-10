@@ -209,7 +209,7 @@ pub(super) fn send(
     mail: &AgentMail,
     now: TimestampMs,
 ) -> Result<AcceptedMail> {
-    require_sender(c, actor, mail.from)?;
+    require_sender(c, actor, mail.from, Purpose::Send)?;
     let origin = match actor {
         AgentActor::User => AgentMailOrigin::User,
         AgentActor::Session { .. } => AgentMailOrigin::Agent,
@@ -292,7 +292,17 @@ pub(super) fn send(
     if parent_to_child && mail.kind == MailKind::Redirect {
         follow_up(c, policy, mail.to, now)?;
     }
-    let context = AgentMailContext::new(mail.id, correlation_id, origin);
+    let mut context = AgentMailContext::new(mail.id, correlation_id, origin);
+    // Mail sent from an answer run carries its chain, which bounds the
+    // answer runs one exchange starts.
+    if let AgentActor::Session { lease, .. } = actor
+        && let Some(record) = answer_record(c, lease.run_id)?
+    {
+        context.sent_from = Some(SentFrom {
+            answer_run: lease.run_id,
+            chain: record.chain,
+        });
+    }
     if delivery::ends_chatter(mail, origin, None) {
         delivery::reset_chatter(c, mail.from, mail.to)?;
     }

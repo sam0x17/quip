@@ -649,7 +649,7 @@ impl Segment {
             }
             NodePayload::Message(message) if message.role == Role::User => Step::Other,
             NodePayload::UserShell(_) | NodePayload::CustomMessage { .. } => Step::Other,
-            NodePayload::AgentMail { items } => {
+            NodePayload::AgentMail { items, .. } => {
                 let mut step = MailStep {
                     replies: true,
                     redirect: false,

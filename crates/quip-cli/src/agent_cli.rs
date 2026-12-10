@@ -249,6 +249,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
                 AgentUserCommand::Pause {
                     agent_id,
                     expected_revision,
+                    stop: false,
                 }
             })
             .await?
@@ -489,6 +490,7 @@ mod tests {
         let pause = |agent_id, expected_revision| AgentUserCommand::Pause {
             agent_id,
             expected_revision,
+            stop: false,
         };
         assert!(
             revision_command(&paths, parent, args(None), pause)
@@ -503,7 +505,8 @@ mod tests {
             command,
             AgentUserCommand::Pause {
                 agent_id: child,
-                expected_revision: 4
+                expected_revision: 4,
+                stop: false,
             }
         );
     }

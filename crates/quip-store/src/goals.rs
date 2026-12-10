@@ -865,6 +865,10 @@ pub(super) fn blocks_coordination(c: &Connection, id: SessionId) -> Result<bool>
     }))
 }
 
+pub(super) fn active(c: &Connection, id: SessionId) -> Result<Option<GoalRecord>> {
+    active_goal(c, id)
+}
+
 pub(super) fn active_id(c: &Connection, id: SessionId) -> Result<Option<GoalId>> {
     Ok(active_goal(c, id)?.map(|goal| goal.id))
 }

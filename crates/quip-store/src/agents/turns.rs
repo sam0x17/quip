@@ -14,6 +14,9 @@ pub struct AgentTurnClaim {
     pub run: Run,
     pub agent: Option<AgentRecord>,
     pub trigger: AgentTurnTrigger,
+    /// Set when the claim is a one-turn answer run.
+    #[serde(default)]
+    pub answer: Option<AnswerRun>,
 }
 
 /// What a claim found for a session.
@@ -96,12 +99,24 @@ impl Store {
         model: &str,
         now: TimestampMs,
     ) -> Result<AgentClaim> {
+        self.try_claim_agent_turn_with(session_id, model, PausedRootMail::Hold, now)
+    }
+
+    /// Like `try_claim_agent_turn`, with what child mail does to a root chat
+    /// the user paused.
+    pub fn try_claim_agent_turn_with(
+        &mut self,
+        session_id: SessionId,
+        model: &str,
+        paused_root: PausedRootMail,
+        now: TimestampMs,
+    ) -> Result<AgentClaim> {
         sql_integer(now)?;
         let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = claim(&tx, &limits, session_id, model, now)?;
+        let result = claim(&tx, &limits, paused_root, session_id, model, now)?;
         tx.commit()?;
         Ok(result)
     }
@@ -180,7 +195,8 @@ impl Store {
         }
         page_records(
             &self.connection,
-            "SELECT json_object('run', json(r.record), 'agent', json(a.record), 'trigger', json(t.cause))
+            "SELECT json_object('run', json(r.record), 'agent', json(a.record), 'trigger', json(t.cause),
+                                'answer', CASE WHEN t.kind = 'answer' THEN json(t.wake) END)
              FROM agent_turns t JOIN runs r ON r.id = t.run_id
                  LEFT JOIN agents a ON a.id = t.session_id
              WHERE t.settled = 0 AND t.run_id > ?1 ORDER BY t.run_id LIMIT ?2",
@@ -201,6 +217,11 @@ impl Store {
                     "coordinated turn still owns execution".into(),
                 ));
             }
+            answers::record_responded(
+                &tx,
+                run_id,
+                matches!(record.run.state, RunState::Blocked | RunState::Interrupted),
+            )?;
             tx.execute(
                 "UPDATE agent_turns SET settled = 1, settled_at = coalesce(settled_at, ?2)
                  WHERE run_id = ?1",
@@ -215,6 +236,9 @@ impl Store {
 const CANDIDATES: &str = concat!(
     "WITH candidates(id) AS (
          SELECT id FROM agents WHERE state = 'pending'
+         UNION
+         SELECT id FROM agents WHERE state = 'paused'
+               AND json_extract(record, '$.pause_cause') = 'ancestor'
          UNION
          SELECT a.id FROM agents a WHERE a.state = 'waiting'
                AND json_extract(a.record, '$.reason') = 'awaiting delegated work'
@@ -305,7 +329,8 @@ fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
         return Ok(None);
     }
     let record = c.query_row(
-        "SELECT json_object('run', json(r.record), 'agent', json(a.record), 'trigger', json(t.cause))
+        "SELECT json_object('run', json(r.record), 'agent', json(a.record), 'trigger', json(t.cause),
+                            'answer', CASE WHEN t.kind = 'answer' THEN json(t.wake) END)
          FROM agent_turns t JOIN runs r ON r.id = t.run_id
              LEFT JOIN agents a ON a.id = t.session_id
          WHERE t.run_id = ?1",
@@ -323,6 +348,7 @@ fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
 fn claim(
     c: &Connection,
     limits: &MailLimits,
+    paused_root: PausedRootMail,
     id: SessionId,
     model: &str,
     now: TimestampMs,
@@ -331,18 +357,215 @@ fn claim(
         return Ok(AgentClaim::Idle);
     }
     let chat = session(c, id)?;
-    let mut agent = find_agent(c, id)?;
+    let agent = find_agent(c, id)?;
     if chat.archived
         || (chat.parent_id.is_some() && agent.is_none())
-        || goals::active_id(c, id)?.is_some()
+        || agent
+            .as_ref()
+            .is_some_and(|agent| agent.state == AgentState::Cancelled)
     {
         return Ok(AgentClaim::Idle);
     }
-    if commands::session_has_unknown(c, id)? {
+    let live = commands::live_run(c, id)?;
+    let unsettled_answer = c
+        .query_row(
+            "SELECT run_id FROM agent_turns WHERE session_id = ?1 AND settled = 0 AND kind = 'answer'",
+            [id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| parse_run_id(&raw))
+        .transpose()?;
+    if let Some(answering) = unsettled_answer {
+        // A restart interrupted the answer run: it resumes as it began, with
+        // the same record. Any other unsettled answer run waits for the
+        // controller to settle it.
+        return match live {
+            Some(run)
+                if run.id == answering
+                    && run.state == RunState::Interrupted
+                    && run.branch_id == chat.active_branch =>
+            {
+                require_model(agent.as_ref(), model)?;
+                let Some(recorded) = recorded_turn(c, run.id)? else {
+                    return Ok(AgentClaim::Idle);
+                };
+                let run = answers::resume_stopped(c, run, now)?;
+                Ok(AgentClaim::Started(Box::new(AgentTurnClaim {
+                    run,
+                    agent,
+                    trigger: recorded.trigger,
+                    answer: recorded.answer,
+                })))
+            }
+            _ => Ok(AgentClaim::Idle),
+        };
+    }
+    if live
+        .as_ref()
+        .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+    {
         return Ok(AgentClaim::Idle);
     }
+    let answers = match &agent {
+        None => match goals::active(c, id)? {
+            Some(goal) => match goal.checkpoint.status {
+                GoalStatusKind::Paused => paused_root == PausedRootMail::OneTurn,
+                GoalStatusKind::Blocked => !commands::session_has_unknown(c, id)?,
+                _ => false,
+            },
+            None => {
+                let paused = live
+                    .as_ref()
+                    .is_some_and(|run| run.pause_requested || run.state == RunState::Paused);
+                if paused && paused_root == PausedRootMail::Hold {
+                    return Ok(AgentClaim::Idle);
+                }
+                paused
+            }
+        },
+        Some(child) if child.branch_id != chat.active_branch => return Ok(AgentClaim::Idle),
+        Some(child) => match child.state {
+            AgentState::Complete | AgentState::Failed => true,
+            AgentState::Paused => {
+                child.paused_by() != Some(PauseCause::Ancestor)
+                    || answers::paused_ancestor(c, id)?.is_some()
+            }
+            AgentState::Pending | AgentState::Waiting => answers::paused_ancestor(c, id)?.is_some(),
+            _ => false,
+        },
+    };
+    if answers {
+        answer(c, limits, &chat, agent, live, model, now)
+    } else {
+        work(c, limits, &chat, agent, model, now)
+    }
+}
+
+fn require_model(agent: Option<&AgentRecord>, model: &str) -> Result<()> {
+    if agent.is_some_and(|agent| agent.model != model) {
+        return Err(StoreError::Conflict(
+            "the child's recorded model is unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Claim a one-turn answer run for unread waking mail: resume the stopped
+/// run in answer mode and record the state it returns to, or begin a new
+/// run. The agent's state does not change.
+fn answer(
+    c: &Connection,
+    limits: &MailLimits,
+    chat: &Session,
+    agent: Option<AgentRecord>,
+    live: Option<Run>,
+    model: &str,
+    now: TimestampMs,
+) -> Result<AgentClaim> {
+    let id = chat.id;
+    let Some((sequence, mail)) = waits::wake_mail(c, limits, id)? else {
+        return Ok(AgentClaim::Idle);
+    };
+    if answers::broken(c, id)?.is_some() {
+        return Ok(AgentClaim::Idle);
+    }
+    let chain = answers::answer_chain(c, limits, id)?;
+    if chain > AnswerRun::CHAIN_LIMIT {
+        return Ok(AgentClaim::Idle);
+    }
+    if let Some(until) = delivery::deferral(c, limits, id, now)? {
+        return Ok(AgentClaim::Deferred(until));
+    }
+    let resumable = match live {
+        Some(run)
+            if run.branch_id == chat.active_branch
+                && matches!(
+                    run.state,
+                    RunState::Paused | RunState::Blocked | RunState::Interrupted
+                ) =>
+        {
+            Some(run)
+        }
+        Some(_) => return Ok(AgentClaim::Idle),
+        None => None,
+    };
+    // A turn the controller has not settled yet keeps its claim.
+    let unsettled = c
+        .query_row(
+            "SELECT run_id FROM agent_turns WHERE session_id = ?1 AND settled = 0",
+            [id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| parse_run_id(&raw))
+        .transpose()?;
+    if unsettled.is_some_and(|run| resumable.as_ref().is_none_or(|live| live.id != run)) {
+        return Ok(AgentClaim::Idle);
+    }
+    require_model(agent.as_ref(), model)?;
+    let record = AnswerRun {
+        chain,
+        tools: AnswerTools::ReadAndMail,
+        requests: 0,
+        resumed: resumable.as_ref().map(|run| RunReturn {
+            state: run.state,
+            reason: run.reason.clone(),
+            pause_reason: run.pause_reason.clone(),
+            pause_requested: run.pause_requested,
+            final_response: run.final_response,
+        }),
+    };
+    let trigger = AgentTurnTrigger::Mailbox {
+        sequence,
+        mail: Some(mail),
+    };
+    let run = match resumable {
+        Some(run) => answers::resume_stopped(c, run, now)?,
+        None => commands::begin_answer_run(c, RunId::new(), id, chat.active_branch, now)?,
+    };
+    c.execute(
+        "INSERT INTO agent_turns(run_id, session_id, cause, settled, kind, mail_started, wake, started_at, responded)
+         VALUES (?1, ?2, ?3, 0, 'answer', 1, ?4, ?5, NULL)
+         ON CONFLICT(run_id) DO UPDATE SET settled = 0, settled_at = NULL, cause = excluded.cause,
+             kind = 'answer', mail_started = 1, wake = excluded.wake,
+             started_at = excluded.started_at, responded = NULL",
+        params![
+            run.id.to_string(),
+            id.to_string(),
+            json(&trigger)?,
+            json(&record)?,
+            sql_integer(now)?
+        ],
+    )?;
+    Ok(AgentClaim::Started(Box::new(AgentTurnClaim {
+        run,
+        agent,
+        trigger,
+        answer: Some(record),
+    })))
+}
+
+/// Claim a work turn: the agent's assignment, a chat's wake, or the resume
+/// of a run a restart interrupted. An agent paused only because a chat above
+/// it was paused resumes here once nothing above it is paused.
+fn work(
+    c: &Connection,
+    limits: &MailLimits,
+    chat: &Session,
+    mut agent: Option<AgentRecord>,
+    model: &str,
+    now: TimestampMs,
+) -> Result<AgentClaim> {
+    let id = chat.id;
+    if goals::active_id(c, id)?.is_some() || commands::session_has_unknown(c, id)? {
+        return Ok(AgentClaim::Idle);
+    }
+    let resumes_with_ancestor = agent
+        .as_ref()
+        .is_some_and(|child| child.paused_by() == Some(PauseCause::Ancestor));
     if let Some(child) = &agent {
-        if child.state == AgentState::Paused
+        if (child.state == AgentState::Paused && !resumes_with_ancestor)
             || child.state.is_terminal()
             || child.branch_id != chat.active_branch
         {
@@ -369,9 +592,10 @@ fn claim(
         .optional()?;
     let unsettled = unsettled_id.map(|raw| parse_run_id(&raw)).transpose()?;
     let live = commands::live_run(c, id)?;
-    let pending = agent
-        .as_ref()
-        .is_some_and(|a| a.state == AgentState::Pending);
+    let pending = resumes_with_ancestor
+        || agent
+            .as_ref()
+            .is_some_and(|a| a.state == AgentState::Pending);
     // An interrupted claim resumes as it started; it is not a new start.
     let mut recovering = false;
     let mut mail_started = false;
@@ -441,6 +665,7 @@ fn claim(
     {
         child.state = AgentState::Running;
         child.reason = None;
+        child.pause_cause = None;
         put_agent(c, child, now)?;
     }
     let run = match live {
@@ -466,8 +691,8 @@ fn claim(
     c.execute(
         "INSERT INTO agent_turns(run_id, session_id, cause, settled, kind, mail_started, started_at)
          VALUES (?1, ?2, ?3, 0, 'work', ?4, ?5)
-         ON CONFLICT(run_id) DO UPDATE SET settled = 0, settled_at = NULL,
-             cause = excluded.cause, kind = excluded.kind,
+         ON CONFLICT(run_id) DO UPDATE SET settled = 0, settled_at = NULL, responded = NULL,
+             wake = NULL, cause = excluded.cause, kind = excluded.kind,
              mail_started = CASE WHEN ?6 THEN agent_turns.mail_started ELSE excluded.mail_started END,
              started_at = CASE WHEN ?6 THEN coalesce(agent_turns.started_at, excluded.started_at)
                                ELSE excluded.started_at END",
@@ -484,6 +709,7 @@ fn claim(
         run,
         agent,
         trigger,
+        answer: None,
     })))
 }
 

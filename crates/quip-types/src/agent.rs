@@ -126,6 +126,17 @@ pub struct AgentRecord {
     /// redirect. Only `result` mail sent after it reports on this assignment.
     #[serde(default)]
     pub assignment_event: EventSequence,
+    /// Why a paused agent is paused. A paused agent recorded before causes
+    /// existed reads as paused by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_cause: Option<PauseCause>,
+}
+
+impl AgentRecord {
+    /// The cause of a paused agent's pause, or `None` when it is not paused.
+    pub fn paused_by(&self) -> Option<PauseCause> {
+        (self.state == AgentState::Paused).then(|| self.pause_cause.unwrap_or(PauseCause::User))
+    }
 }
 
 /// A bounded preview for interactive session lists.
@@ -221,6 +232,49 @@ pub enum PauseCause {
     Unknown,
 }
 
+impl PauseCause {
+    /// How strong a claim the cause has: a new pause never lowers it. A cause
+    /// this build does not know is treated as the user's.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::User | Self::Unknown => 3,
+            Self::Parent => 2,
+            Self::System => 1,
+            Self::Ancestor => 0,
+        }
+    }
+
+    /// The stronger of two causes.
+    pub fn max(self, other: Self) -> Self {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// The run pause reason a boundary pause for this cause records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User | Self::Unknown => "user",
+            Self::Parent => "parent",
+            Self::Ancestor => "ancestor",
+            Self::System => "system",
+        }
+    }
+
+    /// The cause a run pause reason names, if it names one.
+    pub fn from_pause_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "user" => Some(Self::User),
+            "parent" => Some(Self::Parent),
+            "ancestor" => Some(Self::Ancestor),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
 /// What a `status` message reports about its sender.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -250,6 +304,12 @@ pub enum MailEvent {
         recipient: SessionId,
         mail: Vec<MailId>,
         reason: String,
+    },
+    /// Mail the sender's correspondent sent is held: the sender stopped in
+    /// a state that waits for the user.
+    Held {
+        mail: Vec<MailId>,
+        reason: HoldReason,
     },
     /// The user settled a tool call whose outcome was unknown.
     Reconciled {
@@ -334,8 +394,62 @@ pub enum HoldReason {
     Blocked { reason: String },
     /// The recipient chat's turn was interrupted and waits to be resumed.
     Interrupted,
+    /// The recipient's latest mail-started turn ended before it read its
+    /// mail, so mail starts no turn for it until another turn starts.
+    RecipientBroken { reason: String },
+    /// The mail came from a chain of answer runs that reached its limit.
+    ChainLimit,
     #[serde(other)]
     Unknown,
+}
+
+/// Which tools a one-turn answer run may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerTools {
+    /// Read-only file tools and the agent read and mail tools.
+    ReadAndMail,
+    /// Only the agent read and mail tools; the agent's worktree is gone.
+    MailOnly,
+}
+
+/// A one-turn run that lets a paused, finished or fenced agent read and
+/// answer its mail without continuing its task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerRun {
+    /// How many answer runs led to this one, counting it.
+    pub chain: u8,
+    pub tools: AnswerTools,
+    /// Model requests the run made; the executor bounds them.
+    #[serde(default)]
+    pub requests: u8,
+    /// The state the run returns to when the answer run resumed a stopped
+    /// run, or `None` when it began a new run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<RunReturn>,
+}
+
+impl AnswerRun {
+    /// The most answer runs one chain of mail starts.
+    pub const CHAIN_LIMIT: u8 = 3;
+    /// The most model requests one answer run makes.
+    pub const REQUEST_LIMIT: u8 = 16;
+}
+
+/// The stopped state an answer run restores when it ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReturn {
+    pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub pause_requested: bool,
+    /// The work run's final response before the answer run, which the
+    /// answer run's own final response must not replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_response: Option<NodeId>,
 }
 
 /// Why a coordinated turn started.
@@ -420,6 +534,13 @@ pub enum AgentCommand {
     Wake {
         id: AgentId,
     },
+    /// A parent resumes a child it paused, reopens a finished child, or
+    /// redirects a live one. `mail` carries the new objective as redirect
+    /// mail.
+    FollowUp {
+        id: AgentId,
+        mail: Option<Box<AgentMail>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -460,6 +581,8 @@ pub struct AgentSettings {
     pub max_depth: NonZeroU16,
     pub permissions: AgentPermissions,
     pub default_workspace: AgentWorkspaceChoice,
+    #[serde(skip_serializing_if = "AgentMailSettings::is_default")]
+    pub mail: AgentMailSettings,
 }
 
 impl Default for AgentSettings {
@@ -469,8 +592,33 @@ impl Default for AgentSettings {
             max_depth: NonZeroU16::new(2).unwrap(),
             permissions: AgentPermissions::FULL,
             default_workspace: AgentWorkspaceChoice::Worktree,
+            mail: AgentMailSettings::default(),
         }
     }
+}
+
+/// How agent mail treats its recipients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentMailSettings {
+    pub paused_root: PausedRootMail,
+}
+
+impl AgentMailSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What child mail does to a root chat the user paused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PausedRootMail {
+    /// Hold it, visibly, until the user resumes the chat.
+    #[default]
+    Hold,
+    /// Wake the chat for one turn to answer, leaving it paused.
+    OneTurn,
 }
 
 impl AgentSettings {
@@ -545,9 +693,13 @@ pub struct AgentWorkspaceChange {
 pub enum AgentUserCommand {
     Spawn(Box<AgentSpawnArgs>),
     Send(Box<AgentSendArgs>),
+    /// Pause at the agent's next boundary; `stop` aborts its turn now, as
+    /// Esc does.
     Pause {
         agent_id: AgentId,
         expected_revision: Revision,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop: bool,
     },
     Resume {
         agent_id: AgentId,

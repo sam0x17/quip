@@ -16,6 +16,7 @@ impl Executor {
         lease: RunLease,
         branch: &Branch,
         window: u64,
+        framing: Option<String>,
     ) -> Result<bool, ExecutorError> {
         let (cursor, pending) = self
             .journal
@@ -65,7 +66,7 @@ impl Executor {
         self.append_with_mail(
             lease,
             branch,
-            NodePayload::AgentMail { items },
+            NodePayload::AgentMail { items, framing },
             Some(MailConsumption {
                 expected_consumed: cursor.consumed,
                 through,
