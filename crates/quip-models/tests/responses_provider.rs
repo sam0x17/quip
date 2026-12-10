@@ -17,7 +17,10 @@ use quip_external_config::{
 use quip_models::{
     AssistantPart, BlockKind, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
     ModelEvent, ModelProvider, RequestMessage, ToolCall, TransientCause, UserContent,
-    external::http::{Bearer, ProviderHeader, ResponsesEndpoint},
+    external::{
+        egress,
+        http::{Bearer, ProviderHeader, ResponsesEndpoint},
+    },
     vision::ImageTokenProfile,
     wire::{
         responses::{ResponsesProvider, ResponsesSettings, ResponsesStream},
@@ -878,6 +881,11 @@ fn chatgpt_token() -> String {
 
 #[tokio::test]
 async fn the_chatgpt_backend_and_its_tokens_send_nothing() {
+    // The guard under test is not the only thing between this test and
+    // chatgpt.com: the egress guard refuses the host too, even under a plain
+    // `cargo test`, should the ChatGPT guard ever let the request through.
+    egress::deny_non_loopback();
+    let fake = FakeResponses::start().await;
     let backend = ResponsesProvider::new(
         endpoint_at("https://chatgpt.com/backend-api/codex", Some(KEY)),
         settings(),
@@ -890,7 +898,6 @@ async fn the_chatgpt_backend_and_its_tokens_send_nothing() {
         Some("codex.chatgpt_backend")
     );
 
-    let fake = FakeResponses::start().await;
     let token = chatgpt_token();
     let as_bearer =
         ResponsesProvider::new(endpoint_at(&fake.base_url(), Some(&token)), settings()).unwrap();
