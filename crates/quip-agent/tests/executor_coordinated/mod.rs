@@ -367,18 +367,29 @@ async fn coordination_call_cancelled_before_dispatch_is_not_unknown() {
     assert_eq!(server.finish().await.len(), 1);
 }
 
-/// Delegates to the fixture journal, and accepts one message to the root chat
-/// just before the first final boundary, as if it arrived while the final
-/// response streamed.
+/// Delegates to the fixture journal, and accepts the next queued message to
+/// the root chat just before each final boundary, as if it arrived while the
+/// final response streamed.
 struct LateMail {
     inner: Arc<MemoryJournal>,
     blobs: Arc<BlobStore>,
     route: (SessionId, SessionId),
-    kind: MailKind,
-    sent: AtomicBool,
+    late: Mutex<VecDeque<(MailKind, String)>>,
 }
 
 const LATE: &str = "Late note: the fixture moved to the archive.";
+
+impl LateMail {
+    fn install(fixture: &mut Fixture, late: impl IntoIterator<Item = (MailKind, String)>) {
+        let route = (child_of(fixture), fixture.run.session_id);
+        fixture.executor.journal = Arc::new(Self {
+            inner: fixture.journal.clone(),
+            blobs: fixture.executor.blobs.clone(),
+            route,
+            late: Mutex::new(late.into_iter().collect()),
+        });
+    }
+}
 
 impl Journal for LateMail {
     fn advance_input(
@@ -387,10 +398,10 @@ impl Journal for LateMail {
         boundary: InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
         if matches!(boundary, InputBoundary::Final { .. })
-            && !self.sent.swap(true, Ordering::SeqCst)
+            && let Some((kind, body)) = self.late.lock().unwrap().pop_front()
         {
             let mut store = self.inner.store.lock().unwrap();
-            send_mail(&mut store, &self.blobs, self.route, self.kind, LATE);
+            send_mail(&mut store, &self.blobs, self.route, kind, &body);
         }
         self.inner.advance_input(lease, boundary)
     }
@@ -446,14 +457,8 @@ async fn mail_during_the_final_response_continues_the_run() {
         ])
         .await;
         let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
-        let (root, child) = (fixture.run.session_id, child_of(&fixture));
-        fixture.executor.journal = Arc::new(LateMail {
-            inner: fixture.journal.clone(),
-            blobs: fixture.executor.blobs.clone(),
-            route: (child, root),
-            kind,
-            sent: AtomicBool::new(false),
-        });
+        let root = fixture.run.session_id;
+        LateMail::install(&mut fixture, [(kind, LATE.to_owned())]);
         assert_eq!(
             fixture
                 .executor
@@ -528,4 +533,157 @@ async fn mail_during_a_wait_registering_group_continues_the_run() {
         .mailbox_cursor(root)
         .unwrap();
     assert_eq!((cursor.accepted, cursor.consumed), (1, 1));
+}
+
+/// The bytes of agent mail each request adds to the one before it.
+fn staged_mail(requests: &[Value]) -> Vec<usize> {
+    let mail = |request: &Value| -> Vec<String> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].to_string())
+            .filter(|content| content.contains("[Q"))
+            .collect()
+    };
+    let mut seen = 0;
+    requests
+        .iter()
+        .map(|request| {
+            let mail = mail(request);
+            let added = mail[seen..].iter().map(String::len).sum();
+            seen = mail.len();
+            added
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn staging_budget_splits_a_large_backlog_without_overflow() {
+    // 70 short questions exceed the 64 messages one request stages. Six 3 KiB
+    // questions exceed 20% of a 64K-token window at three: 13,107 tokens, or
+    // 11,650 bytes by the executor's conservative estimate.
+    for (window, count, size, batches) in
+        [(None, 70, 0, [64, 6]), (Some(65_536), 6, 3 * 1024, [3, 3])]
+    {
+        let server = FakeServer::start(vec![
+            answer("Answered the first questions."),
+            answer("Answered the rest."),
+        ])
+        .await;
+        let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+        if let Some(window) = window {
+            fixture.executor.policy = CompactionPolicy::for_capacity(window, 4_096).unwrap();
+        }
+        let (root, child) = (fixture.run.session_id, child_of(&fixture));
+        {
+            let mut store = fixture.journal.store.lock().unwrap();
+            for index in 0..count {
+                let body = format!("[Q{index:02}] {}", "x".repeat(size));
+                send_mail(
+                    &mut store,
+                    &fixture.executor.blobs,
+                    (child, root),
+                    MailKind::Question,
+                    &body,
+                );
+            }
+        }
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2);
+        let first = batches[0];
+        for index in 0..count {
+            let tag = format!("[Q{index:02}]");
+            assert_eq!(
+                position(&requests[0], &tag).is_some(),
+                index < first,
+                "{tag}"
+            );
+            assert!(position(&requests[1], &tag).is_some(), "{tag}");
+        }
+        if let Some(window) = window {
+            let budget = usize::try_from(window / 5 * 8 / 9).unwrap();
+            for added in staged_mail(&requests) {
+                assert!(added > 0 && added <= budget, "{added} > {budget}");
+            }
+        }
+        let cursor = fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .mailbox_cursor(root)
+            .unwrap();
+        assert_eq!((cursor.accepted, cursor.consumed), (count, count));
+    }
+}
+
+#[tokio::test]
+async fn update_only_continuations_stop_after_four() {
+    use MailKind::{Question as Q, Update as U};
+    // Mail sent at each final boundary, whether the third response does work,
+    // the requests the run makes, and the messages it reads.
+    let cases: [(&[MailKind], bool, usize, u64); 4] = [
+        // Four update-only continuations end the run; the fifth update stays
+        // unread for the next turn.
+        (&[U, U, U, U, U], false, 5, 4),
+        // A question still continues the run after the cap.
+        (&[U, U, U, U, Q], false, 6, 5),
+        // A question resets the count, so later updates continue it again.
+        (&[U, U, U, Q, U, U], false, 7, 6),
+        // So does a continuation in which the model does other work.
+        (&[U, U, U, U, U, U], true, 8, 6),
+    ];
+    for (late, works, requests, consumed) in cases {
+        let replies = (0..requests)
+            .map(|index| {
+                if works && index == 2 {
+                    tool_reply("list", "ls", json!({}))
+                } else {
+                    answer(&format!("Acknowledged {index}."))
+                }
+            })
+            .collect();
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+        let root = fixture.run.session_id;
+        LateMail::install(
+            &mut fixture,
+            late.iter()
+                .enumerate()
+                .map(|(index, kind)| (*kind, format!("{kind:?} {index}: still working."))),
+        );
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        assert_eq!(server.finish().await.len(), requests, "{late:?} {works}");
+        assert_eq!(fixture.saved_run().state, RunState::Completed);
+        let cursor = fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .mailbox_cursor(root)
+            .unwrap();
+        let accepted = u64::try_from(late.len()).unwrap();
+        assert_eq!(
+            (cursor.accepted, cursor.consumed),
+            (accepted, consumed),
+            "{late:?} {works}"
+        );
+    }
 }

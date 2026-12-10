@@ -737,8 +737,18 @@ group that registers an `agent_wait`, continues the same run: the next request
 carries it after that response or group, and the wait stays registered. The
 run ends only when no queued input and no unread mail remain, in one journal
 transaction, so a message accepted as the run ends either reaches that run or
-arrives after it, as mail to an idle session. A pause still ends the run and leaves the mail
-for the turn that resumes it.
+arrives after it, as mail to an idle session. A pause still ends the run and
+leaves the mail for the turn that resumes it.
+
+One request reads at most 64 messages, and at most 512 KiB of them or 20% of
+the model's context window, whichever is smaller. Quip measures the window with
+the same conservative estimate it uses to decide when to compact, so a large
+backlog never pushes the request past its window; the rest is read in later
+requests of the same run. Two agents that only acknowledge each other cannot
+keep a run going: after four continuations in a row that read only `update`
+mail and sent nothing but updates, further updates wait for the session's next
+turn. Any other message, or a continuation that does other work, still
+continues the run and resets the count.
 
 Questions, answers, redirects, and results wake an idle recipient, which reads
 them as part of its next turn. So does any message that replies to a question

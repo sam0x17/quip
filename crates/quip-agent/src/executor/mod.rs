@@ -20,6 +20,7 @@ pub use coordinated::{
     CoordinatedResult, CoordinatedTools, NOT_RUN, coordinated_tool_definitions,
 };
 pub use journal::load_context;
+use mail::Continuations;
 pub use model::{ImageSizes, context_costs};
 use model::{has_partial, is_capacity};
 use preview::Progress;
@@ -264,6 +265,7 @@ impl Executor {
         // Set when unread mail continued the run at a final boundary, until
         // the response to that mail is appended.
         let mut continuing = false;
+        let mut continuations = Continuations::default();
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -375,7 +377,7 @@ impl Executor {
             let at_final_response = run.final_response.is_some()
                 && loaded.projection.message_source_ids().last() == run.final_response;
             if (prior_tools.waiting || at_final_response) && !continuing {
-                match self.final_boundary(lease).await? {
+                match self.final_boundary(lease, &mut continuations).await? {
                     FinalBoundary::Steered => steering_checked = true,
                     FinalBoundary::Mail => continuing = true,
                     FinalBoundary::Finished(outcome) => return Ok(outcome),
@@ -488,7 +490,16 @@ impl Executor {
             // Mail is staged here, after admission, so a message accepted
             // while this request waited for the engine is part of it. Queued
             // steering was appended before routing and stays ahead of the mail.
-            if self.stage_pending_mail(lease, &loaded.branch).await? {
+            let window = route
+                .as_ref()
+                .and_then(|route| route.context_tokens)
+                .map_or(self.policy.context_window, |ceiling| {
+                    ceiling.min(self.policy.context_window)
+                });
+            if self
+                .stage_pending_mail(lease, &loaded.branch, window, &mut continuations)
+                .await?
+            {
                 loaded = match self.load_context(run.branch_id).await {
                     Ok(context) => context,
                     Err(ExecutorError::Invariant(reason)) => {
@@ -758,12 +769,13 @@ impl Executor {
                         .await?;
                         return self.block(lease, error.to_string()).await;
                     }
+                    continuations.responded(&message);
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
                     steering_checked = false;
                     continuing = false;
                     if !has_tools {
-                        match self.final_boundary(lease).await? {
+                        match self.final_boundary(lease, &mut continuations).await? {
                             FinalBoundary::Steered => steering_checked = true,
                             FinalBoundary::Mail => continuing = true,
                             FinalBoundary::Finished(outcome) => return Ok(outcome),
@@ -794,13 +806,21 @@ impl Executor {
 
     /// Take queued input or unread mail where the run would end, or end it.
     /// The store checks both and completes the run in one transaction.
-    async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
-        let boundary = InputBoundary::Final {
-            updates_continue: true,
-        };
+    async fn final_boundary(
+        &self,
+        lease: RunLease,
+        continuations: &mut Continuations,
+    ) -> Result<FinalBoundary, ExecutorError> {
+        let boundary = continuations.boundary();
         match self.journal.advance_input(lease, boundary).await? {
-            InputAdvance::Appended => Ok(FinalBoundary::Steered),
-            InputAdvance::Mail => Ok(FinalBoundary::Mail),
+            InputAdvance::Appended => {
+                continuations.steered();
+                Ok(FinalBoundary::Steered)
+            }
+            InputAdvance::Mail => {
+                continuations.continued();
+                Ok(FinalBoundary::Mail)
+            }
             InputAdvance::Finished(run) => Self::completed(run).map(FinalBoundary::Finished),
             InputAdvance::Empty => Err(ExecutorError::Invariant(
                 "final input boundary returned no run".into(),

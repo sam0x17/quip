@@ -52,6 +52,11 @@ fn byte_tokens(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(8))
 }
 
+/// The most UTF-8 bytes whose conservative estimate fits in `tokens`.
+pub(crate) fn bytes_within(tokens: u64) -> u64 {
+    tokens.saturating_mul(8) / 9
+}
+
 pub fn estimate_text(text: &str) -> TokenEstimate {
     TokenEstimate::new(byte_tokens(text.len() as u64))
 }
