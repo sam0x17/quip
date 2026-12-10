@@ -4,7 +4,7 @@ use quip_runtime::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     capacity::{grouped, host::Eligibility},
     engine::{
-        EngineIntent,
+        EngineIntent, INVALID_ENGINE_INTENT,
         omlx::{OmlxError, provision},
         read_engine_intent,
     },
@@ -579,12 +579,25 @@ fn engine_detail(intent: Result<EngineIntent, RuntimeError>, state: &Path) -> (S
             "The inference engine starts with the daemon; `quip engine stop` has not stopped it."
                 .into(),
         ),
+        // Only a value this build does not know is the file's fault.
+        Err(RuntimeError::State(message)) if message == INVALID_ENGINE_INTENT => (
+            Status::Failed,
+            format!(
+                "{message}: the daemon does not start while {} holds it. Remove that file to \
+                 start the engine with the daemon.",
+                state.join("inference-engine").display()
+            ),
+        ),
+        // The directory or file cannot be trusted or read. Removing the file
+        // would drop an inhibition that keeps a shared GPU released.
         Err(error) => (
             Status::Failed,
             format!(
-                "{error}: the daemon does not start while {} holds it. Remove that file to \
-                 start the engine with the daemon.",
-                state.join("inference-engine").display()
+                "{error}: the daemon cannot read the engine intent in {} and does not start. \
+                 Make the directory and its inference-engine file owned by you and private \
+                 (`chmod 700` on the directory, `chmod 600` on the file), and keep the file: \
+                 it records whether `quip engine stop` stopped the engine.",
+                state.display()
             ),
         ),
     }
@@ -1397,7 +1410,8 @@ mod tests {
     /// The engine check reads the intent with the daemon's parser: an
     /// enabled or unrecorded engine is ok, one `quip engine stop` left
     /// stopped warns with the command that starts it, and an intent the
-    /// daemon refuses is the daemon's own error.
+    /// daemon refuses is the daemon's own error, with advice that depends on
+    /// whether the value or the directory is at fault.
     #[test]
     fn the_engine_check_follows_the_intent_the_daemon_honors() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -1454,6 +1468,25 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains("inference-engine"), "{detail}");
+
+        // A state directory the daemon cannot trust is not the file's fault:
+        // the advice keeps an inhibition that holds a shared GPU released.
+        write(b"inhibited-v1\n");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = read_engine_intent(&state).unwrap_err().to_string();
+        let (status, detail) = check(&state);
+        assert_eq!(status, Status::Failed);
+        assert_eq!(
+            detail,
+            format!(
+                "{daemon}: the daemon cannot read the engine intent in {} and does not start. \
+                 Make the directory and its inference-engine file owned by you and private \
+                 (`chmod 700` on the directory, `chmod 600` on the file), and keep the file: it \
+                 records whether `quip engine stop` stopped the engine.",
+                state.display()
+            )
+        );
+        assert!(!detail.contains("Remove"), "{detail}");
     }
 
     #[test]

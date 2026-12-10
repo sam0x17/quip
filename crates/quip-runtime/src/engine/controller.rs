@@ -64,6 +64,10 @@ impl EngineIntent {
     }
 }
 
+/// The error [`read_engine_intent`] gives for an intent file whose content
+/// this build does not know, unlike one it cannot read.
+pub const INVALID_ENGINE_INTENT: &str = "invalid managed engine intent";
+
 /// The intent in `directory`, the daemon's private state directory. An
 /// unknown value is an error, so a daemon never starts an engine that a
 /// later build's intent may have stopped.
@@ -76,7 +80,7 @@ fn read_intent(directory: &Directory) -> Result<EngineIntent> {
         Some(INHIBITED) => Ok(EngineIntent::Inhibited),
         Some(ENABLED) => Ok(EngineIntent::Enabled),
         None => Ok(EngineIntent::Unrecorded),
-        Some(_) => Err(state_error("invalid managed engine intent")),
+        Some(_) => Err(state_error(INVALID_ENGINE_INTENT)),
     }
 }
 
