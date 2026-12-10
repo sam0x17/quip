@@ -111,13 +111,16 @@ impl BackendConfig {
     /// first token, each later one a token interval after the previous.
     /// The events after the deltas are due with the last one.
     fn delta_offsets(&self, deltas: usize) -> Vec<Duration> {
+        (0..deltas).map(|index| self.delta_offset(index)).collect()
+    }
+
+    /// When delta `index` is due after the headers.
+    fn delta_offset(&self, index: usize) -> Duration {
         let interval = match self.rate {
             Rate::TokensPerSecond(rate) => Duration::from_secs(1) / rate.get(),
             Rate::Max => Duration::ZERO,
         };
-        (0..deltas)
-            .map(|index| self.ttft + interval * u32::try_from(index).unwrap_or(u32::MAX))
-            .collect()
+        self.ttft + interval * u32::try_from(index).unwrap_or(u32::MAX)
     }
 }
 
@@ -231,11 +234,7 @@ impl Response {
 
     /// How long after its headers the reply's last event is due.
     pub fn duration(&self, config: &BackendConfig) -> Duration {
-        config
-            .delta_offsets(self.deltas.len())
-            .last()
-            .copied()
-            .unwrap_or(config.ttft)
+        config.delta_offset(self.deltas.len().saturating_sub(1))
     }
 
     /// The reply, and the index of the last chunk of each delta.
@@ -542,17 +541,26 @@ impl FakeBackend {
     }
 
     /// Waits for every reply to be sent, stops the server and returns the
-    /// records. The wait is bounded by the longest reply's schedule plus
-    /// quip-test-support's [`DEFAULT`] bound, so a long paced stream can
-    /// end. Fails if a request was unexpected or malformed, or found no
-    /// response queued, or a reply was still being sent at the bound.
+    /// records. The wait is bounded by the longest schedule of a reply sent
+    /// or still queued, plus quip-test-support's [`DEFAULT`] bound, so a long
+    /// paced stream can end, even one whose request arrives during the wait.
+    /// Fails if a request was unexpected or malformed, or found no response
+    /// queued, or a reply was still being sent at the bound.
     pub async fn finish(self) -> Result<Vec<RequestRecord>, String> {
         let bound = self.finish_bound();
         self.finish_within(bound).await
     }
 
     fn finish_bound(&self) -> Duration {
-        DEFAULT + *self.state.longest()
+        let config = &self.state.config;
+        let queued = self
+            .state
+            .queue()
+            .iter()
+            .map(|response| response.duration(config))
+            .max()
+            .unwrap_or_default();
+        DEFAULT + queued.max(*self.state.longest())
     }
 
     /// [`finish`](Self::finish) with another bound on the wait for replies
@@ -879,6 +887,12 @@ mod tests {
         assert!(long.duration(&config) > DEFAULT);
         assert_eq!(Response::new().duration(&config), DEFAULT_TTFT);
 
+        // A queued reply counts before its request arrives.
+        let backend = FakeBackend::start(config).await;
+        backend.extend([Response::new(), long.clone(), Response::text("x")]);
+        assert_eq!(backend.finish_bound(), DEFAULT + long.duration(&config));
+        assert_eq!(backend.finish().await.unwrap(), []);
+
         // A reply due over 390 ms: finish's bound covers it, a 50 ms bound
         // does not.
         let short = Response::text(&"abcd".repeat(20));
@@ -886,6 +900,7 @@ mod tests {
             let backend = FakeBackend::start(config).await;
             assert_eq!(backend.finish_bound(), DEFAULT);
             backend.push(short.clone());
+            assert_eq!(backend.finish_bound(), DEFAULT + short.duration(&config));
             let client = client(&backend);
             let streaming = tokio::spawn(async move {
                 let mut stream = client.stream(request("go")).await?;
@@ -904,9 +919,10 @@ mod tests {
                 );
                 assert!(streaming.await.unwrap().is_err());
             } else {
-                // The reply is planned once its request has been read.
+                // Once its request has been read the reply is no longer
+                // queued, and it still counts.
                 tokio::time::timeout(WAIT, async {
-                    while backend.finish_bound() == DEFAULT {
+                    while backend.remaining() > 0 {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
