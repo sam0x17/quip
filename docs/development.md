@@ -558,7 +558,8 @@ A file Quip cannot read, because of a syntax error or an invalid `[agents]` or
 `[agents.permissions]` table, neither narrows nor widens the permissions.
 Running turns wait before their next model request or tool call, without an
 inference slot, and the terminal shows `Waiting for settings.toml (<keys>).
-quip doctor shows the problem.` No goal attempt or sub-agent turn starts. A
+quip doctor shows the problem.` That turn phase needs local protocol 6, so
+run `quip restart` after updating. No goal attempt or sub-agent turn starts. A
 goal stays running and is not charged for the wait, and `/goal status` gives
 the reason. Within a second of the fix, the work goes on with the same tools,
 plus any server, extension or Lightpanda the fix enabled. Browsers, MCP servers
@@ -1069,10 +1070,11 @@ Current limits:
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
   local protocol 2, those from before the chat model catalog and Claude Code
-  and Codex transfers use protocol 3, and those from before status mail and
-  background jobs use protocol 4; this build uses protocol 5. A protocol 3 or
-  4 daemon answers every request from this client, new actions included, with
-  a version mismatch, which the client reports with a hint to run `quip
+  and Codex transfers use protocol 3, those from before status mail and
+  background jobs use protocol 4, and those from before turns held for
+  unreadable settings use protocol 5; this build uses protocol 6. A protocol
+  3, 4 or 5 daemon answers every request from this client, new actions
+  included, with a version mismatch, which the client reports with a hint to run `quip
   restart`. Only daemons from before protocol 3 close the connection on a
   request they cannot read; the client reports that with the same hint. A
   terminal still open from an older build gets a mismatch from an updated
@@ -2188,7 +2190,7 @@ a reply to a question its recipient still waits on, starts a turn; an older
 update is read at the recipient's next turn. Use a schema 16 binary when
 rolling back a daemon that has done so.
 Status mail, delivery decisions, run origins, mailbox summaries, each
-message's state and background jobs use local protocol 5, so run
+message's state and background jobs need local protocol 5 or later, so run
 `quip restart` after updating.
 
 ### Terminal controls
