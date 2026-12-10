@@ -176,10 +176,15 @@ fn agent_record(child: SessionId, model: &str, state: &str) -> String {
     .to_string()
 }
 
-/// What the daemon returns for a send or follow-up: the delivery context
-/// and the recipient's mailbox sequence.
+/// What the daemon returns for a send or follow-up: what its delivery
+/// decided, then the delivery context and the recipient's mailbox sequence.
 fn delivered(mail: MailId) -> String {
-    json!([{ "id": mail, "correlation_id": mail, "origin": "agent" }, 3]).to_string()
+    delivered_as(mail, "Sent.")
+}
+
+fn delivered_as(mail: MailId, delivery: &str) -> String {
+    let details = json!([{ "id": mail, "correlation_id": mail, "origin": "agent" }, 3]);
+    format!("{delivery}\n{details}")
 }
 
 fn text(transcript: &mut Transcript, width: u16) -> Vec<String> {
@@ -768,6 +773,37 @@ fn opened_agent_rows_are_readable_boxes_without_raw_json() {
     );
     click(&mut transcript, 120, "agent_send");
     assert_eq!(text(&mut transcript, 120), compact);
+}
+
+/// A send's box names the mail it delivered, under either form of its
+/// result, and repeats what its delivery decided when that was more than
+/// `Sent.`.
+#[test]
+fn a_send_box_names_its_mail_and_any_hold() {
+    let family = Family::new();
+    let held = "Sent and held: Tester is blocked (provider error).";
+    for (result, last) in [
+        (
+            json!([{ "id": MailId::new(), "correlation_id": MailId::new(), "origin": "agent" }, 3])
+                .to_string(),
+            None,
+        ),
+        (delivered_as(MailId::new(), held), Some(held)),
+    ] {
+        let mut chat = Chat::default();
+        chat.user("Tell the tester.")
+            .assistant(vec![call(
+                "m1",
+                "agent_send",
+                json!({ "recipient": family.tester, "kind": "update", "body": "Rebase first." }),
+            )])
+            .result("m1", &result, false);
+        let mut transcript = chat.transcript(Appearance::default(), &family.names);
+        transcript.set_visibility(false, true);
+        let rows = shown(&mut transcript, 120, "agent_send");
+        assert!(rows[2].starts_with(" Sent to Tester · mail "), "{rows:#?}");
+        assert_eq!(rows.get(3).map(|row| row.trim()), last, "{rows:#?}");
+    }
 }
 
 /// The rows of a transcript of the Pi preset, Ctrl+O on or off.

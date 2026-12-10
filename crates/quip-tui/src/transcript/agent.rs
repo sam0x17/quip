@@ -247,8 +247,12 @@ pub(super) enum Receipt {
         workspace: Option<String>,
         permissions: Option<AgentPermissions>,
     },
-    /// The message a send or follow-up delivered.
-    Mail(MailId),
+    /// The message a send or follow-up delivered, and the sentence on what
+    /// its delivery decided when it says more than `Sent.`, such as a hold.
+    Mail {
+        id: MailId,
+        delivery: Option<String>,
+    },
     /// A wait: whether the turn ended to wait.
     Wait(bool),
     /// The direct children `agent_list` returned.
@@ -379,10 +383,23 @@ impl Receipt {
         let Some(ContentBlock::Text { text }) = blocks.first() else {
             return None;
         };
-        if text.len() > RECEIPT_LIMIT || !text.starts_with(['{', '[']) {
+        if text.len() > RECEIPT_LIMIT {
             return None;
         }
-        let value: Value = serde_json::from_str(text).ok()?;
+        // A send's result starts with a sentence on what its delivery
+        // decided, on a line of its own above the JSON.
+        let (delivery, json) = match text.split_once('\n') {
+            Some((sentence, json)) if !text.starts_with(['{', '[']) => (Some(sentence), json),
+            _ => (None, text.as_str()),
+        };
+        if !json.starts_with(['{', '[']) {
+            return None;
+        }
+        let value: Value = serde_json::from_str(json).ok()?;
+        let delivery = delivery
+            .map(str::trim)
+            .filter(|sentence| *sentence != "Sent.")
+            .map(|sentence| clipped(sentence, 512));
         fn id<T: std::str::FromStr>(value: &Value) -> Option<T> {
             value.as_str().and_then(|text| text.parse().ok())
         }
@@ -404,7 +421,10 @@ impl Receipt {
                             .get("permissions")
                             .and_then(|value| serde_json::from_value(value.clone()).ok()),
                     }),
-                    "mail" => Some(Self::Mail(id(data.get("context")?.get("id")?)?)),
+                    "mail" => Some(Self::Mail {
+                        id: id(data.get("context")?.get("id")?)?,
+                        delivery,
+                    }),
                     _ => None,
                 }
             }
@@ -412,7 +432,10 @@ impl Receipt {
             Value::Array(items) => match items.as_slice() {
                 [context, sequence] if sequence.is_u64() => {
                     context.get("correlation_id")?;
-                    Some(Self::Mail(id(context.get("id")?)?))
+                    Some(Self::Mail {
+                        id: id(context.get("id")?)?,
+                        delivery,
+                    })
                 }
                 [agent, agent_state, reason, result] if id::<SessionId>(agent).is_some() => {
                     Some(Self::Result {
@@ -443,7 +466,8 @@ impl Receipt {
             Self::Agent {
                 model, workspace, ..
             } => model.as_ref().map_or(0, String::len) + workspace.as_ref().map_or(0, String::len),
-            Self::Mail(_) | Self::Wait(_) => 16,
+            Self::Mail { delivery, .. } => 16 + delivery.as_ref().map_or(0, String::len),
+            Self::Wait(_) => 16,
             Self::List(children) => children.bytes(Listed::bytes),
             Self::Result { reason, result, .. } => {
                 reason.as_ref().map_or(0, String::len)
@@ -469,7 +493,7 @@ impl Receipt {
                 }
             }
             // A model, a workspace and IDs, each bounded when read.
-            Self::Agent { .. } | Self::Mail(_) | Self::Wait(_) => {}
+            Self::Agent { .. } | Self::Mail { .. } | Self::Wait(_) => {}
         }
     }
 }
@@ -1254,10 +1278,17 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
     let mut done = Vec::new();
     let mail = |done: &mut Vec<String>, to: &Option<SessionId>| {
         let mut sent = format!("Sent to {}", name(names, *to));
-        if let Some(Receipt::Mail(id)) = receipt {
+        if let Some(Receipt::Mail { id, .. }) = receipt {
             sent.push_str(&format!(" · mail {}", short(id)));
         }
         done.push(sent);
+        if let Some(Receipt::Mail {
+            delivery: Some(delivery),
+            ..
+        }) = receipt
+        {
+            done.push(delivery.clone());
+        }
     };
     match call.agent() {
         Some(AgentCall::Spawn {
