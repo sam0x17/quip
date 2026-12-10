@@ -402,7 +402,7 @@ impl CompactionPolicy {
     /// and whether the backend's tokenizer counted them.
     pub fn check_fixed_fit(self, costs: &ContextCosts) -> Result<(), CompactionError> {
         let fixed = costs.fixed.total();
-        if fixed.saturating_add(self.summary_retry_output_tokens) <= self.trigger_tokens() {
+        if self.leaves_summary_room(fixed) {
             return Ok(());
         }
         Err(CompactionError::SystemPromptTooLarge {
@@ -438,12 +438,9 @@ impl CompactionPolicy {
     /// override, so the fixed costs never stop a request under a configured
     /// reserve that they would not stop under the automatic one.
     pub fn with_fixed_costs(self, fixed: FixedContextCosts) -> Self {
-        let needed = fixed
-            .total()
-            .saturating_add(self.summary_retry_output_tokens);
         let automatic = automatic_reserve(self.context_window, self.output_tokens);
         if self.overrides.reserve.is_none()
-            || needed <= self.trigger_tokens()
+            || self.leaves_summary_room(fixed.total())
             || automatic >= self.reserve_tokens
         {
             return self;
@@ -456,37 +453,45 @@ impl CompactionPolicy {
     }
 
     /// Explain why this per-chat policy, lowered from `maximum`, cannot hold
-    /// the fixed system prompt and tool schemas below its compaction trigger,
-    /// naming the smallest ceiling that can. Compaction never removes those
-    /// costs, so such a chat cannot run until its ceiling is raised. Every
-    /// ceiling is judged as a request would use it: with this policy's
-    /// overrides, fitted to the fixed costs by
+    /// the fixed system prompt and tool schemas with room for a summary
+    /// below its compaction trigger, naming the smallest ceiling that can.
+    /// Compaction never removes those costs, so such a chat cannot run until
+    /// its ceiling is raised. Every ceiling is judged as a request would use
+    /// it: with this policy's overrides, fitted to the fixed costs by
     /// [`with_fixed_costs`](Self::with_fixed_costs), so the suggestion is
     /// always larger than this ceiling.
     pub fn ceiling_shortfall(self, maximum: Self, fixed: FixedContextCosts) -> Option<String> {
         if self.context_window >= maximum.context_window || self.holds_fixed_costs(fixed) {
             return None;
         }
-        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
+        let needed = fixed.total();
         let suggested = smallest_ceiling_where(maximum.context_window, |tokens| {
             Self::for_capacity_with(tokens, maximum.provider_max_output_tokens, self.overrides)
                 .is_ok_and(|policy| policy.holds_fixed_costs(fixed))
         });
         Some(format!(
             "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
-             (about {needed} tokens) below the compaction trigger; choose {suggested} tokens or \
-             more in /model",
+             (about {needed} tokens) and a summary below the compaction trigger; choose \
+             {suggested} tokens or more in /model",
             self.context_window
         ))
     }
 
-    /// Whether the system prompt and tool schemas fit below this policy's
-    /// trigger, with the policy fitted to `fixed` as a request fits it by
+    /// Whether a chat at this policy's window can compact beside `fixed`:
+    /// [`check_fixed_fit`](Self::check_fixed_fit), with the policy fitted to
+    /// `fixed` as a request fits it by
     /// [`with_fixed_costs`](Self::with_fixed_costs). Compaction never removes
-    /// them, so a chat whose ceiling fails this cannot run.
+    /// these costs, so a ceiling that fails this is neither offered in
+    /// `/model` nor accepted by a turn: its first compaction would stop.
     pub fn holds_fixed_costs(self, fixed: FixedContextCosts) -> bool {
-        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
-        needed <= self.with_fixed_costs(fixed).trigger_tokens()
+        self.with_fixed_costs(fixed)
+            .leaves_summary_room(fixed.total())
+    }
+
+    /// Whether `fixed_tokens` leave room below the trigger for a summary as
+    /// large as a retried summary request may write.
+    fn leaves_summary_room(self, fixed_tokens: u64) -> bool {
+        fixed_tokens.saturating_add(self.summary_retry_output_tokens) <= self.trigger_tokens()
     }
 
     pub fn trigger_tokens(self) -> u64 {

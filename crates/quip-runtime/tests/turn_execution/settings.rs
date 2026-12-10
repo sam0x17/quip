@@ -216,13 +216,12 @@ async fn context_choices_follow_a_saved_prompt() {
         .await;
     let session = fixture.session(&mut client).await;
     let before = context_choices(&mut client, session.id).await;
-    assert_eq!(before.first(), Some(&16_384), "{before:?}");
+    assert_eq!(before, [32_768, 65_536]);
     let mut settings = startup.settings.clone();
     settings.system_prompt = "Follow the house style. ".repeat(2_600);
     store.update(&startup.stamp, settings).unwrap();
     let after = context_choices(&mut client, session.id).await;
-    assert!(!after.contains(&16_384), "{after:?}");
-    assert_eq!(after.last(), Some(&65_536));
+    assert_eq!(after, [65_536]);
     drop(client);
     daemon.stop().await;
 }
@@ -255,12 +254,13 @@ async fn context_choices_follow_a_saved_reserve() {
         };
         FixedContextCosts::from_system(&system, 0, 0).total()
     };
-    // About 13,300 tokens: above the 12,288-token trigger of a 16,384-token
-    // ceiling with its automatic 4,096-token reserve, below the 14,336 a
-    // 2,048-token reserve leaves.
-    let prompt = "x".repeat(usize::try_from((13_312 - fixed("")) * 8 / 9).unwrap());
+    // About 22,500 tokens. A 32,768-token ceiling's automatic 8,192-token
+    // reserve leaves a 24,576-token trigger, which cannot hold them and a
+    // 4,096-token retried summary; the minimum 4,096-token reserve a
+    // configured 2,048 is clamped to leaves 28,672, which can.
+    let prompt = "x".repeat(usize::try_from((22_528 - fixed("")) * 8 / 9).unwrap());
     let cost = fixed(&prompt);
-    assert!((12_289..14_336).contains(&cost), "{cost}");
+    assert!((20_481..=24_576).contains(&cost), "{cost}");
 
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let startup = store
@@ -281,10 +281,7 @@ async fn context_choices_follow_a_saved_reserve() {
         })
         .await;
     let session = fixture.session(&mut client).await;
-    assert_eq!(
-        context_choices(&mut client, session.id).await,
-        [32_768, 65_536]
-    );
+    assert_eq!(context_choices(&mut client, session.id).await, [65_536]);
     save_context(
         &store,
         ContextPreferences {
@@ -294,7 +291,7 @@ async fn context_choices_follow_a_saved_reserve() {
     );
     assert_eq!(
         context_choices(&mut client, session.id).await,
-        [16_384, 32_768, 65_536]
+        [32_768, 65_536]
     );
     drop(client);
     daemon.stop().await;
@@ -498,7 +495,7 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
         fixed_counted: false,
     };
     assert_eq!(shown.display.context_policy, Some(configured));
-    assert_eq!(shown.context_choices, [16_384, 32_768, 65_536]);
+    assert_eq!(shown.context_choices, [32_768, 65_536]);
     assert_eq!(
         display_profile(&mut client).await.context_policy,
         Some(configured)
@@ -551,22 +548,22 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
     let small = change(
         &mut client,
         &clamped,
-        ChatModelChange::Context(Some(16_384)),
+        ChatModelChange::Context(Some(32_768)),
     )
     .await;
-    assert_eq!(small.display.context_tokens, 16_384);
+    assert_eq!(small.display.context_tokens, 32_768);
     assert_eq!(
         small.display.context_policy,
         Some(ContextPolicyView {
             automatic: true,
-            trigger_tokens: 12_288,
+            trigger_tokens: 24_576,
             reserve: ContextBudget {
-                tokens: 4_096,
+                tokens: 8_192,
                 configured: Some(65_536),
                 clamp: Some(ContextClamp::Backend),
             },
             keep_recent: ContextBudget {
-                tokens: 1_024,
+                tokens: 2_048,
                 configured: None,
                 clamp: None,
             },

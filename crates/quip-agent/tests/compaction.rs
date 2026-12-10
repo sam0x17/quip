@@ -769,25 +769,63 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
         images,
         other: 0,
     };
-    assert_eq!(chat.trigger_tokens(), 12_288);
+    // The fixed costs must leave room below the 12,288-token trigger for a
+    // retried summary of up to 4,096 tokens, so a chat at the ceiling can
+    // compact.
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(4_000, 8_288, 0)),
+        (chat.trigger_tokens(), chat.summary_retry_output_tokens),
+        (12_288, 4_096)
+    );
+    assert_eq!(
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_192, 0)),
         None
     );
-    // Images leave with the messages that carry them, so they do not count.
+    assert!(
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_193, 0))
+            .is_some()
+    );
+    // A message's images are charged to it and leave with it; images in the
+    // fixed costs belong to no message, so they stay and count.
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(4_000, 6_000, 50_000)),
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_000, 192)),
         None
+    );
+    assert!(
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_000, 193))
+            .is_some()
     );
     assert_eq!(
         chat.ceiling_shortfall(maximum, fixed(6_000, 8_000, 0))
             .as_deref(),
         Some(
             "the chat's 16384-token context ceiling cannot hold its system prompt and tool \
-             schemas (about 14000 tokens) below the compaction trigger; choose 32768 tokens or \
-             more in /model"
+             schemas (about 14000 tokens) and a summary below the compaction trigger; choose \
+             32768 tokens or more in /model"
         )
     );
+    // 17,000 tokens fit below a 32,768-token ceiling's 24,576-token trigger
+    // but leave no room for its 8,192-token retried summary, so the
+    // suggestion is a ceiling whose compaction can run.
+    let suggested = chat
+        .ceiling_shortfall(maximum, fixed(10_000, 7_000, 0))
+        .unwrap();
+    assert!(
+        suggested.ends_with("choose 65536 tokens or more in /model"),
+        "{suggested}"
+    );
+    for ceiling in [32_768, 65_536] {
+        let policy = maximum
+            .with_ceiling(Some(ceiling))
+            .unwrap()
+            .with_fixed_costs(fixed(10_000, 7_000, 0));
+        assert_eq!(
+            policy
+                .check_fixed_fit(&fixed(10_000, 7_000, 0).into())
+                .is_ok(),
+            ceiling == 65_536,
+            "{ceiling}"
+        );
+    }
     // The daemon's own window is not a chat choice; it compacts as before.
     assert_eq!(
         maximum.ceiling_shortfall(maximum, fixed(900_000, 100_000, 0)),
@@ -805,9 +843,10 @@ fn ceiling_shortfalls_judge_each_ceiling_with_the_configured_reserve() {
     };
     let automatic = CompactionPolicy::mac_qwen();
     // A configured reserve above the automatic one, clamped to 131,072
-    // tokens at a 524,288-token ceiling. 455,000 tokens of fixed costs do
-    // not fit below that trigger, so the request uses the automatic reserve,
-    // which holds them: no shortfall, as without the override.
+    // tokens at a 524,288-token ceiling. 450,000 tokens of fixed costs and
+    // a retried summary do not fit below that trigger, so the request uses
+    // the automatic reserve, which holds them: no shortfall, as without the
+    // override.
     let large =
         CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
             .unwrap();
@@ -815,18 +854,18 @@ fn ceiling_shortfalls_judge_each_ceiling_with_the_configured_reserve() {
     assert_eq!(chat.trigger_tokens(), 393_216);
     for (chat, maximum) in [
         (chat, large),
-        (chat.with_fixed_costs(fixed(455_000)), large),
+        (chat.with_fixed_costs(fixed(450_000)), large),
         (automatic.with_ceiling(Some(524_288)).unwrap(), automatic),
     ] {
-        assert_eq!(chat.ceiling_shortfall(maximum, fixed(455_000)), None);
+        assert_eq!(chat.ceiling_shortfall(maximum, fixed(450_000)), None);
         // Costs the automatic reserve cannot hold either name a larger
         // ceiling, never the chat's own.
         assert_eq!(
             chat.ceiling_shortfall(maximum, fixed(470_000)).as_deref(),
             Some(
                 "the chat's 524288-token context ceiling cannot hold its system prompt and tool \
-                 schemas (about 470000 tokens) below the compaction trigger; choose 1048576 \
-                 tokens or more in /model"
+                 schemas (about 470000 tokens) and a summary below the compaction trigger; \
+                 choose 1048576 tokens or more in /model"
             )
         );
     }

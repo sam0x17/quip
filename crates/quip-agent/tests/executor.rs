@@ -1559,7 +1559,9 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
     // About 18K estimated tokens of instructions: more than a 16K ceiling
-    // leaves before compaction, and compaction cannot remove them.
+    // leaves before compaction, and compaction cannot remove them. A 32K
+    // ceiling's 24,576-token trigger holds them but not an 8,192-token
+    // retried summary beside them, so its compaction could not run either.
     fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(667);
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
@@ -1582,7 +1584,7 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         "{reason}"
     );
     assert!(
-        reason.ends_with("choose 32768 tokens or more in /model"),
+        reason.ends_with("choose 65536 tokens or more in /model"),
         "{reason}"
     );
     assert_eq!(fixture.saved_run().state, RunState::Blocked);

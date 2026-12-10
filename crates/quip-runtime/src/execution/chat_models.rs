@@ -482,8 +482,9 @@ impl ContextChoices {
 
 /// Powers of two from the smallest usable ceiling below `policy`'s window,
 /// then the window. A ceiling is usable when `policy`, lowered to it with its
-/// `[context]` settings, holds the fixed system prompt and tool schemas below
-/// its compaction trigger, judged as a turn judges its ceiling.
+/// `[context]` settings, holds the fixed system prompt and tool schemas with
+/// room for a retried summary below its compaction trigger: a turn accepts
+/// exactly these ceilings, and a chat at one can compact.
 pub(crate) fn context_choices(policy: CompactionPolicy, fixed: FixedContextCosts) -> Vec<u64> {
     let limit = policy.context_window;
     let mut choices: Vec<u64> =
@@ -935,13 +936,26 @@ mod tests {
     #[test]
     fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
         assert_eq!(
-            context_choices(automatic(1_048_576, 32_768), prompt(10_000)),
+            context_choices(automatic(1_048_576, 32_768), prompt(8_000)),
             [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
         );
         // A limit that is not a power of two is still offered, as automatic sizing.
         assert_eq!(
-            context_choices(automatic(200_000, 32_768), prompt(10_000)),
+            context_choices(automatic(200_000, 32_768), prompt(8_000)),
             [16_384, 32_768, 65_536, 131_072, 200_000]
+        );
+        // 10,000 tokens fit below 16,384's 12,288-token trigger but leave no
+        // room for its 4,096-token retried summary, so a chat there could
+        // never compact.
+        assert_eq!(
+            context_choices(automatic(1_048_576, 32_768), prompt(10_000)),
+            [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+        );
+        // Likewise 45,000 counted tokens at 65,536 (trigger 49,152, retried
+        // summaries of up to 8,192 tokens).
+        assert_eq!(
+            context_choices(automatic(1_048_576, 32_768), prompt(45_000)),
+            [131_072, 262_144, 524_288, 1_048_576]
         );
         // 8K is never offered, even when the fixed cost would fit.
         assert_eq!(
@@ -972,15 +986,15 @@ mod tests {
             })
         };
         // At 16,384 the automatic reserve is 4,096, so the trigger is
-        // 12,288: 13,000 tokens of prompt do not fit, but they do under a
-        // 2,048-token reserve.
+        // 12,288: 9,000 tokens of prompt and a 4,096-token retried summary
+        // do not fit, but they do under a 2,048-token reserve.
         assert_eq!(
-            context_choices(automatic(65_536, 4_096), prompt(13_000)),
+            context_choices(automatic(65_536, 4_096), prompt(9_000)),
             [32_768, 65_536]
         );
         let smaller = reserve(automatic(65_536, 4_096), 2_048);
         assert_eq!(
-            context_choices(smaller, prompt(13_000)),
+            context_choices(smaller, prompt(9_000)),
             [16_384, 32_768, 65_536]
         );
         // A larger reserve removes no choice: a request whose fixed costs it
@@ -997,7 +1011,7 @@ mod tests {
             context_choices(larger, prompt(400_000)),
             [524_288, 1_048_576]
         );
-        for (policy, tokens) in [(smaller, 13_000), (larger, 400_000), (larger, 900_000)] {
+        for (policy, tokens) in [(smaller, 9_000), (larger, 400_000), (larger, 900_000)] {
             let fixed = prompt(tokens);
             let offered = context_choices(policy, fixed);
             for ceiling in [16_384, 32_768, 65_536, 131_072, 262_144, 524_288] {
@@ -1010,6 +1024,47 @@ mod tests {
                     chat.ceiling_shortfall(policy, fixed).is_none(),
                     "{tokens} at {ceiling}"
                 );
+            }
+        }
+    }
+
+    /// Every ceiling `/model` offers lets a chat there compact: its turn
+    /// policy passes the fit check compaction makes first, and every ceiling
+    /// it leaves out fails it. This holds with retried summaries of 8,192
+    /// tokens, under a 32,768-token output limit, as with 4,096.
+    #[test]
+    fn every_offered_ceiling_leaves_room_to_compact() {
+        use quip_agent::compaction::{ContextCosts, ContextOverrides};
+        let reserves = [None, Some(2_048), Some(1 << 24)];
+        for (limit, output) in [(1_048_576, 32_768), (1_048_576, 4_096), (65_536, 32_768)] {
+            for reserve in reserves {
+                let policy = automatic(limit, output).with_overrides(ContextOverrides {
+                    reserve,
+                    ..ContextOverrides::default()
+                });
+                for tokens in (1_000..1_000_000).step_by(1_999) {
+                    let fixed = prompt(tokens);
+                    let offered = context_choices(policy, fixed);
+                    let mut ceiling = MINIMUM_CONTEXT_CHOICE;
+                    while ceiling < limit {
+                        let chat = policy
+                            .with_ceiling(Some(ceiling))
+                            .unwrap()
+                            .with_fixed_costs(fixed);
+                        let fits = chat.check_fixed_fit(&ContextCosts::from(fixed)).is_ok();
+                        assert_eq!(
+                            offered.contains(&ceiling),
+                            fits,
+                            "{limit}/{output} {reserve:?}: {tokens} at {ceiling}"
+                        );
+                        assert_eq!(
+                            chat.ceiling_shortfall(policy, fixed).is_none(),
+                            fits,
+                            "{limit}/{output} {reserve:?}: {tokens} at {ceiling}"
+                        );
+                        ceiling *= 2;
+                    }
+                }
             }
         }
     }
@@ -1611,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn the_native_prompt_and_tools_fit_the_smallest_choice() {
+    fn the_native_prompt_and_tools_compact_from_a_32k_ceiling() {
         let config = ExecutionConfig::qwen(
             "http://127.0.0.1:1/v1/chat/completions",
             "fixture",
@@ -1645,10 +1700,13 @@ mod tests {
             fixed > native + coordinated,
             "every persistent chat carries both tool sets: {fixed}"
         );
-        // Quip's prompt and tools are about 10K tokens: 8K is never usable.
+        // Quip's prompt and tools are about 10K tokens: 8K is never usable,
+        // and below a 16K ceiling's 12,288-token trigger they leave no room
+        // for its 4,096-token retried summary, so the smallest choice that
+        // can compact is 32K.
         assert!((8_192..12_288).contains(&fixed), "{fixed}");
         let choices = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
-        assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
+        assert_eq!(choices.choices.first(), Some(&32_768));
         assert_eq!(choices.choices.last(), Some(&1_048_576));
         assert_eq!(choices.effective(None), 1_048_576);
         assert_eq!(choices.effective(Some(65_536)), 65_536);
