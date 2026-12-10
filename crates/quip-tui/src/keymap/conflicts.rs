@@ -3,7 +3,8 @@
 //! Pi's `getConflicts` counts any key claimed by two configured actions, wherever they apply,
 //! and never shows the result. Quip reports a key only when two actions on the same surface
 //! claim it, at least one of them from the user's file, and the pair is not one the defaults
-//! already share on purpose ([`ALLOWED`]). The report names the action that runs first.
+//! on this platform already share on purpose ([`ALLOWED`]). The report names the action that
+//! runs first.
 
 use super::{Action, Keymap, actions::Context};
 use Action::*;
@@ -372,8 +373,8 @@ pub(crate) const SURFACES: &[Surface] = &[
 
 /// The pairs of actions whose default keys overlap on a surface on some platform. The
 /// defaults share these keys on purpose (state decides which action runs), so they never
-/// warn. `ALLOWED` is checked against the defaults by a test; each pair is in [`Action`]
-/// order.
+/// warn on a platform where the defaults share them ([`allowed`]). `ALLOWED` is checked
+/// against the defaults by a test; each pair is in [`Action`] order.
 pub(crate) const ALLOWED: &[(Action, Action)] = &[
     (TuiEditorCursorUp, TuiSelectUp),
     (TuiEditorCursorDown, TuiSelectDown),
@@ -403,8 +404,21 @@ pub(crate) const ALLOWED: &[(Action, Action)] = &[
     (AppThinkingSave, AppModelsSave),
 ];
 
-fn allowed(a: Action, b: Action) -> bool {
-    ALLOWED.contains(&(a.min(b), a.max(b)))
+/// Whether a listed pair's default keys overlap on the platform of `defaults`. A pair whose
+/// defaults share a key only on another platform still warns here, since a press is lost.
+fn allowed(defaults: &Keymap, a: Action, b: Action) -> bool {
+    ALLOWED.contains(&(a.min(b), a.max(b))) && share_a_key(defaults, a, b)
+}
+
+/// Whether some key press matches a key of each action.
+fn share_a_key(keymap: &Keymap, a: Action, b: Action) -> bool {
+    let platform = keymap.platform();
+    keymap.keys(a).iter().any(|first| {
+        keymap
+            .keys(b)
+            .iter()
+            .any(|second| first.overlaps(second, &platform))
+    })
 }
 
 /// One line per key two actions on the same surface claim, when the user's file set at least
@@ -413,13 +427,16 @@ fn allowed(a: Action, b: Action) -> bool {
 /// Each pair and key is reported once, for the first surface where they meet.
 pub(crate) fn conflicts(keymap: &Keymap) -> Vec<String> {
     let platform = keymap.platform();
+    let defaults = Keymap::defaults(platform);
     let mut reported: Vec<(Action, Action, &str)> = Vec::new();
     let mut lines = Vec::new();
     for surface in SURFACES {
         for (index, &winner) in surface.order.iter().enumerate() {
             for &loser in &surface.order[index + 1..] {
                 let loser_configured = keymap.configured(loser);
-                if !(keymap.configured(winner) || loser_configured) || allowed(winner, loser) {
+                if !(keymap.configured(winner) || loser_configured)
+                    || allowed(&defaults, winner, loser)
+                {
                     continue;
                 }
                 for first in keymap.keys(winner) {
@@ -525,12 +542,7 @@ mod tests {
             for surface in SURFACES {
                 for (index, &a) in surface.order.iter().enumerate() {
                     for &b in &surface.order[index + 1..] {
-                        if keymap.keys(a).iter().any(|first| {
-                            keymap
-                                .keys(b)
-                                .iter()
-                                .any(|second| first.overlaps(second, &platform))
-                        }) {
+                        if share_a_key(&keymap, a, b) {
                             overlaps.insert((a.min(b), a.max(b)));
                         }
                     }
@@ -615,6 +627,29 @@ mod tests {
                 Vec::<String>::new(),
                 "{}",
                 action.id()
+            );
+        }
+    }
+
+    #[test]
+    fn a_pair_is_allowed_only_where_the_defaults_share_a_key() {
+        // Search is ctrl+f only on WSL, where it shares the key with cursorRight by default.
+        let [linux, darwin, wsl, windows_terminal] = platforms();
+        for platform in [linux, darwin] {
+            assert_eq!(
+                conflicts(&keymap(platform, &[(TuiAltScreenSearch, &["ctrl+f"])])),
+                [
+                    "ctrl+f: tui.editor.cursorRight and tui.altScreen.search both apply in the \
+                     chat editor; tui.altScreen.search runs first"
+                ],
+                "{platform:?}"
+            );
+        }
+        for platform in [wsl, windows_terminal] {
+            assert_eq!(
+                conflicts(&keymap(platform, &[(TuiAltScreenSearch, &["ctrl+f"])])),
+                Vec::<String>::new(),
+                "{platform:?}"
             );
         }
     }
