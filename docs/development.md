@@ -957,6 +957,42 @@ needs to reject state changes since an earlier observation. After a daemon
 restart, inspect unfinished runs and resume them explicitly. Automatic goal
 continuation remains a later milestone.
 
+### Tool display facts
+
+The native tools record a few counts for the terminal in a result's structured
+content, under `display`, outside model context. `bash` counts every output
+line, including lines cut from what the model sees. `read` counts the lines the
+model received, `grep` and `find` their matches, `ls` its entries, and `write`
+the lines written, with `created` when the file did not exist. `edit` counts
+the added and removed lines and the hunks of its whole diff, even when the
+diff's text is cut. When a result's structured content moves to a blob, the
+journal keeps `display` (at most 512 bytes), `exit_code`, `wall_time_seconds`
+and `outcome_unknown` beside the blob reference. `quip_types::tool_target`
+names what a call works on, such as a path or a command, in at most 120
+characters with control and format characters removed.
+
+`GetToolSummaries { session_id, call_ids }` returns these facts for up to 256
+of a chat's call IDs, with each call's name, state, error flag, exit code and
+wall time, but never its arguments or output. A call recorded before display
+facts gets the facts that can be derived from its other fields. An ID with no
+invocation in that chat is left out. A reply stops at 64 KiB and lists the IDs
+it did not reach in `more`. More than 256 IDs are refused as an invalid
+request, and one connection may ask four times a second before the daemon
+answers busy. An ephemeral chat answers only on its bound connection. Each
+lookup uses the `tools_session_call` index; `tools_session_id` lists a chat's
+tools by ID. A journal gains both indexes when it opens, without a schema
+change.
+
+The request needs no protocol change: a daemon too old for it answers
+`InvalidRequest`, and the terminal stops asking on that connection, without an
+error, until it reconnects. The terminal asks for the calls of each history
+page before it draws the page. On a refresh it asks again, at most once a
+second, for calls that were cut, refused as busy or not yet settled, and for
+calls without a result while the chat has a run. The terminal does not draw
+these facts yet. The tests are in `crates/quip-store/tests/tool_summaries.rs`,
+`crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
+`--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.
+
 ### Skills and captured environments
 
 New sessions save their launching client's environment in private storage.
