@@ -50,6 +50,9 @@ quip-tui = { workspace = true, features = ["bench"] }
 # The allocation probes' counting allocator (performance design 4.8): MIT OR
 # Apache-2.0, no dependencies, edition 2018.
 cap = { version = "0.1.2", features = ["stats"] }
+# The model's grep tool, which the search microbenchmarks run on a synthetic
+# repository.
+quip-tools = { workspace = true, features = ["native"] }
 # The per-key fixture lock.
 fs2.workspace = true
 serde.workspace = true

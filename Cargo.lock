@@ -1924,6 +1924,7 @@ dependencies = [
  "quip-runtime",
  "quip-store",
  "quip-test-support",
+ "quip-tools",
  "quip-tui",
  "quip-types",
  "rustix",

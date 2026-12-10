@@ -14,6 +14,7 @@
 mod ipc;
 mod mail;
 mod projection;
+mod search;
 mod store;
 mod stream;
 mod tui;
@@ -32,9 +33,10 @@ use std::{
 use tempfile::TempDir;
 
 /// The groups this module provides, in the order the target runs them.
-pub const GROUPS: [&str; 6] = [
+pub const GROUPS: [&str; 7] = [
     "projection",
     "stream",
+    "search",
     "mail",
     "ipc",
     "store",
@@ -176,6 +178,10 @@ impl Context {
         fixture.copy_state(&self.scratch.path().join(name))
     }
 
+    /// A path in the scratch directory, named for the case that uses it.
+    fn scratch(&self, name: &str) -> PathBuf {
+        self.scratch.path().join(name)
+    }
 }
 
 /// The cases of `group`, set up and ready to run.
@@ -186,6 +192,7 @@ pub fn cases(group: &str, context: &Context) -> Result<Vec<Case>, Error> {
         "mail" => mail::cases(context),
         "ipc" => ipc::cases(context),
         "store" => store::cases(context),
+        "search" => search::cases(context),
         "tui" => tui::cases(context),
         _ => Err(Error::Generation(format!("no benchmark group {group:?}"))),
     }
