@@ -336,3 +336,50 @@ async fn restricted_chat_never_starts_an_enabled_external_server() {
     assert_eq!(statuses(&mut client).await[0].connected_sessions, 0);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_controls_reach_the_executor_only_from_a_bound_connection() {
+    let fixture = Fixture::new();
+    initialize(&fixture);
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let durable = chat(&fixture, &mut client, "durable").await;
+    let view = |session_id| {
+        ClientAction::Mcp(Box::new(McpSessionRequest {
+            session_id,
+            action: McpSessionAction::View {
+                connect: true,
+                keepalive: true,
+            },
+        }))
+    };
+    fn refused(result: Result<ServerResult, RuntimeError>, expected: &str) {
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message }))
+                    if message == expected
+            ),
+            "{result:?}"
+        );
+    }
+    const NOT_YET: &str = "MCP controls are not available yet";
+    refused(bounded(client.request(view(durable.id))).await, NOT_YET);
+
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let CommandResult::Session(ephemeral) =
+        command(ask(&mut owner, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected the ephemeral chat");
+    };
+    refused(
+        bounded(client.request(view(ephemeral.id))).await,
+        "bind the ephemeral session before sending commands",
+    );
+    refused(bounded(owner.request(view(ephemeral.id))).await, NOT_YET);
+    // The request reached the executor without starting the enabled server.
+    assert!(!fixture.cwd.join("process-ids").exists());
+    assert_eq!(statuses(&mut client).await[0].connected_sessions, 0);
+    drop(owner);
+    daemon.stop().await;
+}

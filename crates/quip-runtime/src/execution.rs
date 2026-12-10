@@ -5,6 +5,7 @@ mod branch_summary;
 mod chat_models;
 mod extension_commands;
 pub(crate) mod goals;
+mod mcp_controls;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;
 
@@ -463,6 +464,9 @@ impl Supervisor {
     }
 
     pub async fn handle(&mut self, control: Control) {
+        let Some(control) = self.mcp_control(control) else {
+            return;
+        };
         let Some(control) = self.extension_control(control).await else {
             return;
         };

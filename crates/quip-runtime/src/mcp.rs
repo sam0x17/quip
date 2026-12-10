@@ -1,3 +1,5 @@
+pub(crate) mod view;
+
 use crate::{
     Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, settings::McpServerSettings,
 };

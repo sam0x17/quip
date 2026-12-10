@@ -743,6 +743,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
                     | ClientAction::AgentCommand(_)
+                    | ClientAction::Mcp(_)
             ) || (control.is_some()
                 && (matches!(
                     &request.action,
@@ -777,6 +778,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     Ok(ServerResult::ExtensionCommands(
                         ExtensionCommandList::default(),
                     ))
+                } else if let ClientAction::Mcp(mcp) = &request.action {
+                    crate::mcp::view::journal_only(journal, resources.paths(), mcp.session_id).await
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -889,6 +892,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
+        ClientAction::Mcp(request) => Some(request.session_id),
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),

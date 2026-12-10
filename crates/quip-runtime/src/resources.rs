@@ -30,6 +30,10 @@ impl SessionResources {
         }
     }
 
+    pub fn paths(&self) -> &RuntimePaths {
+        &self.paths
+    }
+
     pub async fn query(
         &self,
         journal: &JournalHandle,

@@ -742,6 +742,70 @@ async fn the_previous_protocol_is_refused_before_binding() {
 }
 
 #[tokio::test]
+async fn a_journal_only_daemon_lists_no_mcp_servers_and_says_why() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let before = last_event(&mut client).await;
+    let mcp =
+        |session_id, action| ClientAction::Mcp(Box::new(McpSessionRequest { session_id, action }));
+    let expected = McpSessionView {
+        session_id: chat.id,
+        settings_path: fixture
+            .paths
+            .config
+            .join("settings.toml")
+            .display()
+            .to_string(),
+        notices: Vec::new(),
+        restriction: Some(
+            "This daemon has no inference endpoint, so it runs no MCP servers.".into(),
+        ),
+        servers: Vec::new(),
+    };
+    for action in [
+        McpSessionAction::View {
+            connect: true,
+            keepalive: true,
+        },
+        McpSessionAction::Reconnect {
+            server: McpServerRef::Lightpanda,
+            expected_attempt: None,
+        },
+        McpSessionAction::Sync {
+            server: McpServerRef::Configured("notes".into()),
+        },
+    ] {
+        let ServerResult::McpSession(view) = ask(&mut client, mcp(chat.id, action)).await else {
+            panic!("expected an MCP view");
+        };
+        assert_eq!(*view, expected);
+    }
+    let error = bounded(client.request(mcp(
+        SessionId::new(),
+        McpSessionAction::View {
+            connect: false,
+            keepalive: false,
+        },
+    )))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::NotFound,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(last_event(&mut client).await, before);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn environment_values_survive_restart_without_entering_journal_or_ipc() {
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
