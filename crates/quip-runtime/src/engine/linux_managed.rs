@@ -1,6 +1,6 @@
 //! Bind the provisioned server and the verified GGUF pair to daemon execution.
 use super::{
-    linux_provision,
+    generations, linux_provision,
     llama::{LlamaConfig, LlamaEngine, WeightPlacement},
     llama_weights,
     omlx::ManagedInference,
@@ -86,10 +86,8 @@ impl ManagedLlamaPlan {
             ));
         }
         let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
-        let work = paths
-            .state
-            .join("managed-llama")
-            .join(format!("generation-{}", quip_types::CommandId::new()));
+        let lease_dir = paths.state.join("managed-llama");
+        let work = lease_dir.join(format!("generation-{}", quip_types::CommandId::new()));
         Directory::create(&work).map_err(super::state_error)?;
         let files = linux_model_files(self.catalog);
         let engine = LlamaEngine::start(LlamaConfig {
@@ -105,10 +103,13 @@ impl ManagedLlamaPlan {
                 gpu_bytes: files.weights_bytes.gpu_resident,
                 host_bytes: files.weights_bytes.host_resident(),
             },
-            working_directory: work,
+            working_directory: work.clone(),
         })
         .await
         .map_err(super::state_error)?;
+        // The healthy router holds the lease, so no earlier router can still
+        // use an earlier generation.
+        generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.managed_inference = Some(ManagedInference::single(
             config.provider.clone(),

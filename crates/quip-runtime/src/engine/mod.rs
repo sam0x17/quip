@@ -1,6 +1,7 @@
 //! Daemon-side adapters for managed inference processes.
 
 mod controller;
+mod generations;
 mod linux_managed;
 pub mod linux_provision;
 pub mod llama;
