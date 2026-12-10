@@ -31,6 +31,17 @@ use tests::role;
 #[cfg(test)]
 mod tests;
 
+/// The roles the listing draws with.
+const ROLES: [&str; 7] = [
+    "accent",
+    "dim",
+    "error",
+    "mdHeading",
+    "mdLink",
+    "success",
+    "warning",
+];
+
 /// A listing section that the terminal's own loads fill, after the
 /// daemon's sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,18 +80,81 @@ pub(crate) struct ClientResources {
 
 impl App {
     /// The listing for the attached chat, after the header's last blank row.
-    pub(super) fn loaded_resources(&self, width: u16) -> Vec<Line<'static>> {
+    pub(super) fn loaded_resources(&mut self, width: u16) -> &[Line<'static>] {
         let home = std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from);
-        Listing {
+        let listing = Listing {
             inventory: &self.resources,
             extension_issues: &self.extension_issues,
             client: &self.client_resources,
             cwd: self.session.as_ref().map(|session| Path::new(&session.cwd)),
             home: home.as_deref(),
+        };
+        self.listing.rows(listing, width, self.tools)
+    }
+}
+
+/// The listing's rows from the last frame, and what they were drawn from.
+/// A frame is drawn every 33 ms during a turn, and sorting, labelling and
+/// wrapping a large inventory each time is slow, so the rows are kept until
+/// one of their inputs differs. The inputs are compared, rather than
+/// changes counted, so the rows stay right however a field is changed.
+#[derive(Default)]
+pub(crate) struct ListingCache {
+    drawn: Option<Drawn>,
+    rows: Vec<Line<'static>>,
+    /// How many times the rows were drawn.
+    #[cfg(test)]
+    draws: usize,
+}
+
+/// Everything the listing's rows depend on.
+#[derive(PartialEq)]
+struct Drawn {
+    width: u16,
+    expanded: bool,
+    /// The palette's styles for [`ROLES`], which change when the terminal
+    /// reports its colors.
+    styles: [Style; ROLES.len()],
+    cwd: Option<PathBuf>,
+    home: Option<PathBuf>,
+    extension_issues: Vec<String>,
+    client: ClientResources,
+    inventory: ResourceInventory,
+}
+
+impl ListingCache {
+    fn rows(&mut self, listing: Listing<'_>, width: u16, expanded: bool) -> &[Line<'static>] {
+        let styles = ROLES.map(role);
+        let fresh = self.drawn.as_ref().is_some_and(|drawn| {
+            drawn.width == width
+                && drawn.expanded == expanded
+                && drawn.styles == styles
+                && drawn.cwd.as_deref() == listing.cwd
+                && drawn.home.as_deref() == listing.home
+                && drawn.extension_issues == listing.extension_issues
+                && drawn.client == *listing.client
+                && drawn.inventory == *listing.inventory
+        });
+        if !fresh {
+            self.rows = listing.rows(width, expanded);
+            self.drawn = Some(Drawn {
+                width,
+                expanded,
+                styles,
+                cwd: listing.cwd.map(Path::to_path_buf),
+                home: listing.home.map(Path::to_path_buf),
+                extension_issues: listing.extension_issues.to_vec(),
+                client: listing.client.clone(),
+                inventory: listing.inventory.clone(),
+            });
+            #[cfg(test)]
+            {
+                self.draws += 1;
+            }
         }
-        .rows(width, self.tools)
+        &self.rows
     }
 }
 

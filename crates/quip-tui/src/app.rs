@@ -420,6 +420,8 @@ struct App {
     /// The terminal's own theme and keybinding loads: their files, and
     /// their diagnostics, listed after the chat's resources.
     client_resources: listing::ClientResources,
+    /// The listing's rows from the last frame.
+    listing: listing::ListingCache,
     /// The extension command waiting for its outcome. Escape cancels it.
     extension_running: Option<String>,
     git_branch: Option<String>,
@@ -493,6 +495,7 @@ impl Default for App {
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
             client_resources: listing::ClientResources::default(),
+            listing: listing::ListingCache::default(),
             extension_running: None,
             git_branch: None,
             picker_all: false,

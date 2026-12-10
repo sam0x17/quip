@@ -16,17 +16,6 @@ use ratatui::style::Color;
 
 type Expected = &'static [&'static [(&'static str, &'static str)]];
 
-/// The roles the listing draws with.
-const ROLES: [&str; 7] = [
-    "accent",
-    "dim",
-    "error",
-    "mdHeading",
-    "mdLink",
-    "success",
-    "warning",
-];
-
 /// The listing's palette under test: a style of its own for each role, so a
 /// row drawn with the wrong role fails even where the terminal's fallback
 /// palette draws both roles alike.
@@ -587,6 +576,71 @@ fn tabs_are_three_spaces_as_in_pi() {
             "",
         ]
     );
+}
+
+#[test]
+fn the_listing_is_drawn_again_only_when_an_input_changes() {
+    let mut app = attached();
+    let draw = |app: &mut App, width| {
+        let rows = text(app.loaded_resources(width));
+        (rows, app.listing.draws)
+    };
+    assert_eq!(draw(&mut app, 60), (Vec::new(), 1));
+    assert_eq!(draw(&mut app, 60), (Vec::new(), 1));
+
+    // The listing reads each of these fields, and changes with each.
+    app.resources.templates = vec![template(
+        "review",
+        "/project with spaces/.pi/prompts/review.md",
+    )];
+    assert_eq!(
+        draw(&mut app, 60),
+        (strings(&["[Prompts]", "  /review", ""]), 2)
+    );
+    app.extension_issues = vec!["Extension broken".into()];
+    app.client_resources.diagnostics.push(ClientDiagnostic {
+        section: ClientSection::KeybindingIssues,
+        diagnostic: diagnostic(DiagnosticSeverity::Error, None, "unknown action"),
+    });
+    let collapsed = strings(&[
+        "[Prompts]",
+        "  /review",
+        "",
+        "[Extension issues]",
+        "  Extension broken",
+        "",
+        "[Keybinding issues]",
+        "  unknown action",
+        "",
+    ]);
+    assert_eq!(draw(&mut app, 60), (collapsed.clone(), 3));
+    assert_eq!(draw(&mut app, 60), (collapsed, 3));
+    app.tools = true;
+    let (rows, draws) = draw(&mut app, 60);
+    assert_eq!(
+        (&rows[..4], draws),
+        (
+            &strings(&["[Prompts]", "  project", "    /review", ""])[..],
+            4
+        )
+    );
+    // Outside the working directory, the template is a user template.
+    app.session.as_mut().unwrap().cwd = "/elsewhere".into();
+    let (rows, draws) = draw(&mut app, 60);
+    assert_eq!(
+        (&rows[..4], draws),
+        (&strings(&["[Prompts]", "  user", "    /review", ""])[..], 5)
+    );
+    let (rows, draws) = draw(&mut app, 8);
+    assert_eq!(
+        (&rows[..3], draws),
+        (&strings(&["[Prompts", "]", "  user"])[..], 6)
+    );
+    assert_eq!(draw(&mut app, 8).1, 6);
+}
+
+fn strings(rows: &[&str]) -> Vec<String> {
+    rows.iter().map(|row| (*row).to_owned()).collect()
 }
 
 #[test]

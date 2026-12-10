@@ -338,7 +338,7 @@ impl App {
 
     fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
         let mut lines = header(width, self.tools, self.logo_frame);
-        lines.extend(self.loaded_resources(width));
+        lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
         lines.extend_from_slice(self.transcript.rows(width));
         let mut prompts: Vec<usize> = self
