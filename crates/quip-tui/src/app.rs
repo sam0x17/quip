@@ -20,7 +20,7 @@ use crate::{
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
     network::{self, Action, PickerRow, Update},
-    palette::{Probe, role},
+    palette::{self, Probe},
     terminal::TerminalGuard,
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
@@ -119,7 +119,9 @@ pub(crate) async fn run(
     {
         app.apply_appearance(snapshot.draft.appearance);
     }
-    let mut palette = Probe::query();
+    let mut probe = Probe::query();
+    app.truecolor = probe.truecolor();
+    app.apply_palette();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -175,16 +177,13 @@ pub(crate) async fn run(
             event = events.next() => match event {
                 Some(Ok(event)) => {
                     let mut exit = false;
-                    let changed = palette.filter(event, |event| {
+                    probe.filter(event, |event| {
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
                     });
                     if exit { break; }
-                    if changed {
-                        app.update_theme();
-                        dirty = true;
-                    }
+                    dirty |= app.take_palette(&mut probe);
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
@@ -202,18 +201,15 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
                 let mut exit = false;
-                let changed = palette.tick(|event| {
+                probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
                     exit |= quit;
                     dirty |= redraw;
                 });
                 if exit { break; }
-                if changed {
-                    app.update_theme();
-                    dirty = true;
-                }
+                dirty |= app.take_palette(&mut probe);
                 dirty |= app.poll_settings(&actions);
                 dirty |= app.poll_flash();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
@@ -434,6 +430,10 @@ struct App {
     fullscreen: bool,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    /// The colors the terminal reported, which the system theme is solved from.
+    reports: palette::Reports,
+    /// Whether the terminal renders 24-bit color.
+    truecolor: bool,
 }
 
 impl Default for App {
@@ -501,25 +501,31 @@ impl Default for App {
             fullscreen: false,
             search: None,
             view: render::TranscriptView::default(),
+            reports: palette::Reports::default(),
+            truecolor: false,
         }
     }
 }
 
 impl App {
+    /// Apply the terminal's color reports when they changed. Returns whether the styles did.
+    fn take_palette(&mut self, probe: &mut Probe) -> bool {
+        let Some(reports) = probe.take_changed() else {
+            return false;
+        };
+        self.reports = reports;
+        self.apply_palette();
+        true
+    }
+
+    /// Install Pi's system theme for the terminal's reports, and redraw the transcript with it.
+    fn apply_palette(&mut self) {
+        palette::install(palette::ActiveStyles::system(&self.reports, self.truecolor));
+        self.update_theme();
+    }
+
     fn update_theme(&mut self) {
-        self.transcript.set_theme(TranscriptTheme {
-            user: role("userMessageBg").patch(role("userMessageText")),
-            custom: role("customMessageBg").patch(role("customMessageText")),
-            tool_pending: role("toolPendingBg"),
-            tool_success: role("toolSuccessBg"),
-            tool_error: role("toolErrorBg"),
-            thinking: role("thinkingText").add_modifier(ratatui::style::Modifier::ITALIC),
-            tool_output: role("toolOutput"),
-            tool_title: role("toolTitle").add_modifier(ratatui::style::Modifier::BOLD),
-            accent: role("accent"),
-            error: role("error"),
-            warning: role("warning"),
-        });
+        self.transcript.set_theme(TranscriptTheme::current());
     }
 
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
@@ -1912,8 +1918,13 @@ fn path_argument(argument: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::role;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        style::{Modifier, Style},
+    };
 
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {
@@ -3393,6 +3404,57 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The style of the first cell of `text` on the drawn screen.
+    fn cell_style(app: &mut App, width: u16, height: u16, text: &str) -> Style {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let rows = screen(&terminal);
+        let (y, x) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                let byte = row.find(text)?;
+                Some((y, row[..byte].chars().count()))
+            })
+            .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", rows.join("\n")));
+        terminal.backend().buffer()[(x as u16, y as u16)].style()
+    }
+
+    #[test]
+    fn color_replies_repaint_the_transcript_with_the_solved_system_theme() {
+        use crate::palette::fixtures;
+        let mut app = attached();
+        let nodes = vec![message(&app, Role::User, "Prompt about opal")];
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+        });
+        let mut probe = fixtures::probe(app.reports.clone());
+        app.truecolor = probe.truecolor();
+        app.apply_palette();
+        let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
+        assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
+
+        // No reply: the fallback stays.
+        probe.tick(|event| panic!("no keys were pending, yet {event:?} arrived"));
+        assert!(!app.take_palette(&mut probe));
+        assert_eq!(cell_style(&mut app, 60, 20, "Prompt about opal"), fallback);
+
+        for event in fixtures::replies(&fixtures::dark()) {
+            probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
+        }
+        assert!(app.take_palette(&mut probe));
+        assert_eq!(app.reports, fixtures::dark());
+        let solved = role("userMessageBg").bg.unwrap();
+        assert!(matches!(solved, ratatui::style::Color::Rgb(..)));
+        assert_eq!(
+            cell_style(&mut app, 60, 20, "Prompt about opal").bg,
+            Some(solved)
+        );
     }
 
     #[test]

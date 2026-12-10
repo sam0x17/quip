@@ -42,6 +42,9 @@ const ERROR: Style = Style::new().fg(Color::Red);
 /// Pi's ANSI palette fallback when the terminal cannot report its colors.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranscriptTheme {
+    /// The [`crate::palette::generation`] these styles came from. Rows that look tokens up as
+    /// they draw, such as Markdown, are cached, so a new generation redraws them.
+    pub(crate) generation: u64,
     pub(crate) user: Style,
     pub(crate) custom: Style,
     pub(crate) tool_pending: Style,
@@ -55,9 +58,31 @@ pub(crate) struct TranscriptTheme {
     pub(crate) warning: Style,
 }
 
+impl TranscriptTheme {
+    /// The styles of the installed theme.
+    pub(crate) fn current() -> Self {
+        use crate::palette::role;
+        Self {
+            generation: crate::palette::generation(),
+            user: role("userMessageBg").patch(role("userMessageText")),
+            custom: role("customMessageBg").patch(role("customMessageText")),
+            tool_pending: role("toolPendingBg"),
+            tool_success: role("toolSuccessBg"),
+            tool_error: role("toolErrorBg"),
+            thinking: role("thinkingText").add_modifier(Modifier::ITALIC),
+            tool_output: role("toolOutput"),
+            tool_title: role("toolTitle").add_modifier(Modifier::BOLD),
+            accent: role("accent"),
+            error: role("error"),
+            warning: role("warning"),
+        }
+    }
+}
+
 impl Default for TranscriptTheme {
     fn default() -> Self {
         Self {
+            generation: 0,
             user: Style::new(),
             custom: Style::new(),
             tool_pending: Style::new(),
@@ -269,7 +294,8 @@ impl Transcript {
         rows.finish(width)
     }
 
-    // The terminal may discover theme colors after the first frame.
+    /// Redraw cached rows when the styles or their generation change. The terminal may report
+    /// its colors after the first frame.
     pub(crate) fn set_theme(&mut self, theme: TranscriptTheme) {
         if self.theme != theme {
             self.theme = theme;
@@ -2040,6 +2066,44 @@ mod tests {
         transcript.replace(&[]);
         assert!(transcript.is_empty());
         assert!(transcript.rows(80).is_empty());
+    }
+
+    #[test]
+    fn markdown_rows_redraw_when_the_palette_generation_changes() {
+        use crate::palette::{self, ActiveStyles, fixtures, role};
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "# Heading",
+        ))));
+        let theme = TranscriptTheme {
+            generation: 1,
+            ..TranscriptTheme::default()
+        };
+        transcript.set_theme(theme);
+        let heading = |transcript: &mut Transcript| {
+            transcript
+                .rows(40)
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains("Heading"))
+                .map(|span| span.style)
+                .unwrap()
+        };
+        let fallback = heading(&mut transcript);
+        assert_eq!(fallback.fg, role("mdHeading").fg);
+        palette::with_styles(ActiveStyles::system(&fixtures::dark(), true), || {
+            let solved = role("mdHeading").fg;
+            assert_ne!(solved, fallback.fg);
+            // The same styles from the same generation keep the cached rows.
+            transcript.set_theme(theme);
+            assert_eq!(heading(&mut transcript), fallback);
+            transcript.set_theme(TranscriptTheme {
+                generation: 2,
+                ..theme
+            });
+            assert_eq!(heading(&mut transcript).fg, solved);
+        });
     }
 
     #[test]
