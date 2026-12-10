@@ -242,6 +242,15 @@ pub struct ChatModelState {
     /// is older than this field; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_default: Option<String>,
+    /// The level this chat gets when it switches to each other model without
+    /// choosing a level, by model ID, as the daemon's switch rule gives it:
+    /// the level saved for that model or the saved default when one applies,
+    /// else the chat's own level clamped to the model, else the level the
+    /// model gets by default. Models without levels are left out. Empty from
+    /// daemons older than this field, which keep the chat's own level on a
+    /// model that offers it; omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub switch_thinking: BTreeMap<String, ReasoningLevel>,
 }
 
 /// The models a daemon routes, independent of any chat.
@@ -317,15 +326,14 @@ mod tests {
         assert!(state.context_hint.is_empty());
         assert_eq!(state.default_thinking, None);
         assert_eq!(state.thinking_default, None);
-        assert!(
-            !serde_json::to_string(&state)
-                .unwrap()
-                .contains("thinking_default")
-        );
+        assert!(state.switch_thinking.is_empty());
+        let wire = serde_json::to_string(&state).unwrap();
+        assert!(!wire.contains("thinking_default"));
+        assert!(!wire.contains("switch_thinking"));
     }
 
     #[test]
-    fn the_global_default_level_keeps_pi_spelling_and_older_clients_ignore_it() {
+    fn saved_level_fields_keep_pi_spelling_and_older_clients_ignore_them() {
         let state = ChatModelState {
             session_id: SessionId::new(),
             preferences: ChatModelPreferences {
@@ -351,18 +359,23 @@ mod tests {
             context_hint: String::new(),
             default_thinking: Some(ReasoningLevel::High),
             thinking_default: Some("medium".into()),
+            switch_thinking: BTreeMap::from([("local-qwen4-standard".into(), ReasoningLevel::Low)]),
         };
         let wire = serde_json::to_value(&state).unwrap();
         assert_eq!(wire["thinking_default"], "medium");
+        assert_eq!(
+            wire["switch_thinking"],
+            serde_json::json!({"local-qwen4-standard": "low"})
+        );
         assert_eq!(
             serde_json::from_value::<ChatModelState>(wire.clone()).unwrap(),
             state
         );
 
-        /// `ChatModelState` as a client from before the field has it, with
-        /// the same serde attributes.
+        /// `ChatModelState` as a client from before these fields has it,
+        /// with the same serde attributes.
         #[derive(Debug, PartialEq, Deserialize)]
-        struct BeforeDefault {
+        struct BeforeSavedLevels {
             session_id: SessionId,
             preferences: ChatModelPreferences,
             models: Vec<ChatModel>,
@@ -378,10 +391,10 @@ mod tests {
             #[serde(default)]
             default_thinking: Option<ReasoningLevel>,
         }
-        let older: BeforeDefault = serde_json::from_value(wire).unwrap();
+        let older: BeforeSavedLevels = serde_json::from_value(wire).unwrap();
         assert_eq!(
             older,
-            BeforeDefault {
+            BeforeSavedLevels {
                 session_id: state.session_id,
                 preferences: state.preferences,
                 models: state.models,

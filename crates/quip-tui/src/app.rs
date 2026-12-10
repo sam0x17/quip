@@ -2056,6 +2056,7 @@ mod tests {
                 .into(),
             default_thinking: Some(ReasoningLevel::High),
             thinking_default: Some("high".into()),
+            switch_thinking: Default::default(),
         }
     }
 

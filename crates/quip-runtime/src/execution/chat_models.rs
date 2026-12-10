@@ -482,11 +482,13 @@ impl ChatInference {
             .as_ref()
             .and_then(|id| self.models.iter().find(|model| model.id == *id))
             .unwrap_or(&self.models[0]);
-        let reasoning = preferences
-            .thinking
-            .and_then(|level| PiThinkingLevel::from(level).clamp(&model.thinking_levels))
-            .or_else(|| self.default_level(model));
-        (model, reasoning)
+        (model, self.level_on(model, preferences.thinking))
+    }
+
+    /// The level a chat whose own level is `own` gets on `model`.
+    fn level_on(&self, model: &ChatModel, own: Option<ReasoningLevel>) -> Option<ReasoningLevel> {
+        own.and_then(|level| PiThinkingLevel::from(level).clamp(&model.thinking_levels))
+            .or_else(|| self.default_level(model))
     }
 
     /// The level `model` gets without the chat's own level.
@@ -531,6 +533,16 @@ impl ChatInference {
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
         let (model, reasoning) = self.selection(&preferences);
         let default_thinking = self.default_level(model);
+        // What a switch without a level gives, so a client can preview it.
+        let switch_thinking = self
+            .models
+            .iter()
+            .filter(|other| other.id != model.id)
+            .filter_map(|other| {
+                let own = self.level_after_switch(preferences.thinking, other);
+                Some((other.id.clone(), self.level_on(other, own)?))
+            })
+            .collect();
         let context_tokens = self.context.effective(preferences.context_tokens);
         let display = DisplayProfile {
             model: model.id.clone(),
@@ -550,6 +562,7 @@ impl ChatInference {
             context_hint: self.context.hint.into(),
             default_thinking,
             thinking_default: self.thinking_default(),
+            switch_thinking,
         }
     }
 
@@ -1334,6 +1347,83 @@ mod tests {
             apply(&default, ChatModelChange::Context(None)).thinking,
             Some(ReasoningLevel::Xhigh)
         );
+    }
+
+    /// A chat's model state reports, for each other model with levels, the
+    /// level a switch to it without a level gives, so the `/model` panel can
+    /// preview it.
+    #[test]
+    fn the_state_reports_the_level_each_switch_gives() {
+        use ReasoningLevel::{High, Low, Off, Xhigh};
+        let models = vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("other", "oMLX", true),
+            chat_model("plain", "OpenAI-compatible", false),
+            ChatModel {
+                thinking_levels: vec![Off, Low],
+                ..chat_model("two", "OpenAI-compatible", false)
+            },
+        ];
+        let saved = |thinking: ThinkingPreferences| ChatInference {
+            thinking: Arc::new(thinking),
+            ..inference(models.clone())
+        };
+        let preferences = |model: &str, thinking| ChatModelPreferences {
+            model: Some(model.into()),
+            thinking,
+            ..ChatModelPreferences::default()
+        };
+        let reported = |inference: &ChatInference, model: &str, own| {
+            inference
+                .state(SessionId::new(), preferences(model, own))
+                .switch_thinking
+        };
+
+        let backend = saved(ThinkingPreferences::default());
+        assert_eq!(
+            reported(&backend, "qwen", Some(Xhigh)),
+            BTreeMap::from([("other".into(), Xhigh), ("two".into(), Low)])
+        );
+        assert_eq!(
+            reported(&backend, "plain", None),
+            BTreeMap::from([
+                ("qwen".into(), High),
+                ("other".into(), High),
+                ("two".into(), Low),
+            ])
+        );
+        let default = saved(ThinkingPreferences {
+            default: Some(PiThinkingLevel::Low),
+            models: BTreeMap::from([("two".into(), "off".into())]),
+        });
+        assert_eq!(
+            reported(&default, "qwen", Some(High)),
+            BTreeMap::from([("other".into(), Low), ("two".into(), Off)])
+        );
+
+        // Each value is what the switch gives.
+        for inference in [&backend, &default] {
+            for current in ["qwen", "plain", "two"] {
+                for own in [None, Some(Off), Some(Low), Some(High), Some(Xhigh)] {
+                    let expected = models
+                        .iter()
+                        .filter(|target| target.id != current)
+                        .filter_map(|target| {
+                            let mut switched = preferences(current, own);
+                            inference
+                                .apply(&mut switched, ChatModelChange::Model(target.id.clone()))
+                                .unwrap();
+                            Some((target.id.clone(), inference.selection(&switched).1?))
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    assert_eq!(
+                        reported(inference, current, own),
+                        expected,
+                        "{current} {own:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

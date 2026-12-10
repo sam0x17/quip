@@ -768,6 +768,11 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
     .await;
     assert_eq!(kept.preferences.thinking, Some(ReasoningLevel::Low));
     assert_eq!(kept.display.thinking, "low");
+    // The chat's model state says what a switch would give.
+    assert_eq!(
+        kept.switch_thinking,
+        [("primary".to_owned(), ReasoningLevel::Low)].into()
+    );
 
     save_thinking(
         &store,
@@ -776,8 +781,13 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
             models: [("primary".to_owned(), "xhigh".to_owned())].into(),
         },
     );
-    // Saving changes no chat's own level.
-    assert_eq!(state(&mut client, session.id).await.display.thinking, "low");
+    // Saving changes no chat's own level, only what a switch would give.
+    let saved = state(&mut client, session.id).await;
+    assert_eq!(saved.display.thinking, "low");
+    assert_eq!(
+        saved.switch_thinking,
+        [("primary".to_owned(), ReasoningLevel::Xhigh)].into()
+    );
     let switched = change(&mut client, &kept, ChatModelChange::Model("primary".into())).await;
     assert_eq!(switched.preferences.thinking, None);
     assert_eq!(switched.display.thinking, "xhigh");
