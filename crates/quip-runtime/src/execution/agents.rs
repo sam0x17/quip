@@ -5,7 +5,8 @@ mod workspace;
 
 use super::*;
 use quip_agent::executor::{
-    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    Cause, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    permission_refusal_with,
 };
 use quip_store::{AgentActor, AgentPolicy, Store, StoreError};
 use quip_tools::ToolResult;
@@ -145,16 +146,22 @@ impl Coordination {
         cancellation: Cancellation,
     ) -> std::result::Result<ToolResult, ToolError> {
         let ceiling = self.settings().permissions;
-        let permissions = self
+        let cap = self
             .registered(operation.session_id)
             .await
             .map_err(tool_error)?
-            .map_or(ceiling, |agent| agent.permissions.intersect(ceiling));
-        if !permissions.shell || permissions.files != AgentFileAccess::ReadWrite {
-            return Err(ToolError::Refused(
-                "Git workspace changes require write and process access in the parent checkout"
-                    .into(),
-            ));
+            .map_or(AgentPermissions::FULL, |agent| agent.permissions);
+        let user = operation.tool.is_none();
+        let action = (
+            "Integrating or cleaning up a child's Git worktree",
+            "Nothing was changed.",
+        );
+        if let Some(denied) = writes_refusal(action, user, cap, ceiling) {
+            return if user {
+                Err(ToolError::Refused(denied.text))
+            } else {
+                Ok(denied.result())
+            };
         }
         self.workspaces
             .integrate(operation, child, change, cancellation)
@@ -168,10 +175,10 @@ impl Coordination {
         parent: SessionId,
         args: AgentSpawnArgs,
         checkout: SpawnCheckout<'_>,
-    ) -> std::result::Result<AgentOutcome, ToolError> {
+    ) -> std::result::Result<AgentOutcome, SpawnError> {
         let id = SessionId(operation.0);
         let _serial = tokio::select! {
-            _ = checkout.cancellation.cancelled() => return Err(ToolError::Cancelled),
+            _ = checkout.cancellation.cancelled() => return Err(ToolError::Cancelled.into()),
             lock = self.spawn_lock.lock() => lock,
         };
         let current = self.registered(id).await.map_err(tool_error)?;
@@ -241,8 +248,9 @@ impl Coordination {
         {
             return Ok(outcome);
         }
-        if let Some(refused) = spawn_refusal(cap, settings.permissions, limit, permissions) {
-            return Err(ToolError::Refused(refused));
+        let user = actor == AgentActor::User;
+        if let Some(denied) = spawn_refusal(user, cap, settings.permissions, limit, permissions) {
+            return Err(SpawnError::Denied(denied));
         }
         let check = spec.clone();
         let policy = self.policy(settings);
@@ -252,8 +260,9 @@ impl Coordination {
             .await
             .map_err(|error| ToolError::Refused(error.to_string()))?;
         if workspace_choice == AgentWorkspaceChoice::Worktree {
-            if let Some(refused) = worktree_refusal(cap, settings.permissions) {
-                return Err(ToolError::Refused(refused));
+            let action = ("Creating a Git worktree", "Nothing was started.");
+            if let Some(denied) = writes_refusal(action, user, cap, settings.permissions) {
+                return Err(SpawnError::Denied(denied));
             }
             spec.workspace = self
                 .workspaces
@@ -280,13 +289,13 @@ impl Coordination {
         )
         .await
         .map_err(|error| {
-            if workspace_choice == AgentWorkspaceChoice::Worktree {
+            SpawnError::Tool(if workspace_choice == AgentWorkspaceChoice::Worktree {
                 ToolError::Uncertain(format!(
                     "checkout prepared but agent registration did not commit: {error}"
                 ))
             } else {
                 tool_error(error)
-            }
+            })
         })
     }
 
@@ -349,6 +358,45 @@ impl Coordination {
     }
 }
 
+/// A spawn or a change to a child's worktree that the agent permissions
+/// refused before it did anything: the first capability excluded, the
+/// restriction that excluded it, and the words for whoever asked.
+#[derive(Debug, PartialEq)]
+struct Denied {
+    capability: AgentCapability,
+    cause: Cause,
+    text: String,
+}
+
+impl Denied {
+    /// The result the model reads, recorded like a call refused before it
+    /// started, so the journal and the goal checks can tell why.
+    fn result(self) -> ToolResult {
+        permission_refusal_with(self.text, self.capability, &self.cause)
+    }
+}
+
+/// Why a spawn registered no child.
+enum SpawnError {
+    Denied(Denied),
+    Tool(ToolError),
+}
+
+impl From<ToolError> for SpawnError {
+    fn from(error: ToolError) -> Self {
+        Self::Tool(error)
+    }
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(denied) => formatter.write_str(&denied.text),
+            Self::Tool(error) => error.fmt(formatter),
+        }
+    }
+}
+
 struct SpawnCheckout<'a> {
     context: &'a ToolContext,
     model_tool: Option<(RunLease, ToolInvocationId)>,
@@ -381,7 +429,7 @@ impl CoordinatedTools for ModelCoordination {
             let operation = CommandId(invocation.0);
             let output = match call {
                 CoordinatedCall::Spawn(args) => {
-                    let outcome = coordination
+                    let spawned = coordination
                         .spawn(
                             actor,
                             operation,
@@ -393,8 +441,12 @@ impl CoordinatedTools for ModelCoordination {
                                 cancellation,
                             },
                         )
-                        .await?;
-                    output(&outcome)?
+                        .await;
+                    match spawned {
+                        Ok(outcome) => output(&outcome)?,
+                        Err(SpawnError::Denied(denied)) => denied.result(),
+                        Err(SpawnError::Tool(error)) => return Err(error),
+                    }
                 }
                 CoordinatedCall::Send(args) => {
                     let outcome = coordination
@@ -699,72 +751,131 @@ pub(super) fn child_instruction(child: &AgentRecord) -> String {
     )
 }
 
+/// How whoever asked lifts a refusal by the settings: the user, when
+/// `user`, or the model, through the user.
+fn turn_on(user: bool, pronoun: &str) -> String {
+    if user {
+        format!("Turn {pronoun} on in /settings, under Agent permissions and coordination.")
+    } else {
+        format!(
+            "The user can turn {pronoun} on at any time in /settings, under Agent permissions \
+             and coordination."
+        )
+    }
+}
+
+/// The limits a parent gave, in words for the user when `user`, or for the
+/// model that has them.
+const fn parent_gave(user: bool) -> &'static str {
+    if user {
+        "the permissions this agent's parent gave it"
+    } else {
+        "the permissions your parent gave you"
+    }
+}
+
 /// Why a spawn of a child with `requested` permissions may not start, most
 /// deliberate cause first: the spawner's `cap`, then the child's workspace
 /// `limit` (the cap, within `RESEARCH` for a research workspace), then the
-/// live `settings`.
+/// live `settings`. In words for the user when `user`.
 fn spawn_refusal(
+    user: bool,
     cap: AgentPermissions,
     settings: AgentPermissions,
     limit: AgentPermissions,
     requested: AgentPermissions,
-) -> Option<String> {
-    if !cap.spawn {
-        return Some(
-            "Starting sub-agents is outside the permissions your parent gave you. Nothing was \
-             started."
-                .into(),
-        );
-    }
-    let exceeded = if requested.files > cap.files {
-        Some(match cap.files {
-            AgentFileAccess::None => "file access: none",
-            _ => "file access: read only",
+) -> Option<Denied> {
+    use AgentCapability::*;
+    let denied = |capability, cause, text| {
+        Some(Denied {
+            capability,
+            cause,
+            text,
         })
-    } else if requested.shell && !cap.shell {
-        Some("shell commands: off")
-    } else if requested.browser && !cap.browser {
-        Some("browser tools: off")
-    } else {
-        None
     };
-    if let Some(exceeded) = exceeded {
-        return Some(format!(
-            "The requested permissions exceed yours ({exceeded}, assigned by your parent). \
-             Nothing was started."
-        ));
-    }
-    if !limit.allows(requested) {
-        return Some(
-            "A research workspace is read-only. Use a worktree or shared workspace for a child \
-             that writes. Nothing was started."
-                .into(),
+    if !cap.spawn {
+        let text = format!(
+            "Starting sub-agents is outside {}. Nothing was started.",
+            parent_gave(user)
         );
+        return denied(Spawn, Cause::Assignment, text);
     }
-    (!settings.spawn).then(|| {
-        "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
-         in /settings, under Agent permissions and coordination."
-            .into()
-    })
+    let excluded = |limit: AgentPermissions| {
+        [FileRead, FileWrite, Shell, Browser, Spawn]
+            .into_iter()
+            .find(|capability| capability.allowed_by(requested) && !capability.allowed_by(limit))
+    };
+    if let Some(capability) = excluded(cap) {
+        let exceeded = match capability {
+            FileRead => "file access: none",
+            FileWrite => "file access: read only",
+            Shell => "shell commands: off",
+            Browser => "browser tools: off",
+            Spawn | FullAccess => "sub-agents: off",
+        };
+        let (whose, by) = if user {
+            ("this agent's", "its parent")
+        } else {
+            ("yours", "your parent")
+        };
+        let text = format!(
+            "The requested permissions exceed {whose} ({exceeded}, assigned by {by}). Nothing \
+             was started."
+        );
+        return denied(capability, Cause::Assignment, text);
+    }
+    if let Some(capability) = excluded(limit) {
+        let text = "A research workspace is read-only. Use a worktree or shared workspace for a \
+                    child that writes. Nothing was started.";
+        return denied(capability, Cause::Workspace, text.into());
+    }
+    if !settings.spawn {
+        let text = format!(
+            "Starting sub-agents is turned off in Quip's agent permissions. {} Nothing was \
+             started.",
+            turn_on(user, "it")
+        );
+        return denied(Spawn, Cause::Settings, text);
+    }
+    None
 }
 
-/// Why the spawner cannot create a Git worktree for a child: it needs file
-/// writes and shell commands, which its `cap` or the live `settings` exclude.
-fn worktree_refusal(cap: AgentPermissions, settings: AgentPermissions) -> Option<String> {
-    let writes = |permissions: AgentPermissions| {
-        permissions.shell && permissions.files == AgentFileAccess::ReadWrite
+/// Why `action`, which needs file writes and shell commands, may not run
+/// under the spawner's `cap` and the live `settings`, in words for the user
+/// when `user`. The text ends with `unchanged`.
+fn writes_refusal(
+    (action, unchanged): (&str, &str),
+    user: bool,
+    cap: AgentPermissions,
+    settings: AgentPermissions,
+) -> Option<Denied> {
+    let excluded = |permissions: AgentPermissions| {
+        [AgentCapability::Shell, AgentCapability::FileWrite]
+            .into_iter()
+            .find(|need| !need.allowed_by(permissions))
     };
-    let source = if !writes(cap) {
-        "outside the permissions your parent gave you"
-    } else if !writes(settings) {
-        "turned off in Quip's agent permissions"
-    } else {
-        return None;
+    let (capability, cause, source) = match excluded(cap) {
+        Some(capability) => (
+            capability,
+            Cause::Assignment,
+            format!("outside {}.", parent_gave(user)),
+        ),
+        None => (
+            excluded(settings)?,
+            Cause::Settings,
+            format!(
+                "turned off in Quip's agent permissions. {}",
+                turn_on(user, "them")
+            ),
+        ),
     };
-    Some(format!(
-        "Creating a Git worktree needs file writes and shell commands, which are {source}. \
-         Nothing was started."
-    ))
+    Some(Denied {
+        capability,
+        cause,
+        text: format!(
+            "{action} needs file writes and shell commands, which are {source} {unchanged}"
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -778,6 +889,7 @@ mod tests {
 
     #[test]
     fn spawn_refusals_name_the_most_deliberate_cause() {
+        use AgentCapability::*;
         let full = AgentPermissions::FULL;
         let research = full.intersect(AgentPermissions::RESEARCH);
         let no_spawn = AgentPermissions {
@@ -795,78 +907,193 @@ mod tests {
                 no_spawn,
                 no_spawn,
                 AgentPermissions::RESEARCH,
-                Some(
+                Some((
+                    Spawn,
+                    Cause::Assignment,
                     "Starting sub-agents is outside the permissions your parent gave you. \
                      Nothing was started.",
-                ),
+                )),
             ),
             (
                 read_only,
                 no_spawn,
                 research,
                 full,
-                Some(
+                Some((
+                    FileWrite,
+                    Cause::Assignment,
                     "The requested permissions exceed yours (file access: read only, assigned \
                      by your parent). Nothing was started.",
-                ),
+                )),
             ),
             (
                 NO_SHELL,
                 full,
                 NO_SHELL,
                 full,
-                Some(
+                Some((
+                    Shell,
+                    Cause::Assignment,
                     "The requested permissions exceed yours (shell commands: off, assigned by \
                      your parent). Nothing was started.",
-                ),
+                )),
             ),
             (
                 full,
                 no_spawn,
                 research,
                 full,
-                Some(
+                Some((
+                    FileWrite,
+                    Cause::Workspace,
                     "A research workspace is read-only. Use a worktree or shared workspace for a \
                      child that writes. Nothing was started.",
-                ),
+                )),
             ),
             (
                 full,
                 no_spawn,
                 full,
                 full,
-                Some(
-                    "Starting sub-agents is turned off in Quip's agent permissions. The user \
-                     can turn it on in /settings, under Agent permissions and coordination.",
-                ),
+                Some((
+                    Spawn,
+                    Cause::Settings,
+                    "Starting sub-agents is turned off in Quip's agent permissions. The user can \
+                     turn it on at any time in /settings, under Agent permissions and \
+                     coordination. Nothing was started.",
+                )),
             ),
         ] {
+            let expected = expected.map(|(capability, cause, text)| Denied {
+                capability,
+                cause,
+                text: text.into(),
+            });
             assert_eq!(
-                spawn_refusal(cap, settings, limit, requested).as_deref(),
+                spawn_refusal(false, cap, settings, limit, requested),
                 expected
             );
         }
     }
 
+    /// The user's own spawn, from a child's chat, reads about that agent's
+    /// parent and where to turn sub-agents on, not words for the model.
+    #[test]
+    fn spawn_refusals_for_the_user_speak_to_the_user() {
+        let full = AgentPermissions::FULL;
+        let no_spawn = AgentPermissions {
+            spawn: false,
+            ..full
+        };
+        let text = |cap, settings, requested| {
+            spawn_refusal(true, cap, settings, cap, requested).map(|denied| denied.text)
+        };
+        assert_eq!(
+            text(no_spawn, full, NO_SHELL).as_deref(),
+            Some(
+                "Starting sub-agents is outside the permissions this agent's parent gave it. \
+                 Nothing was started."
+            )
+        );
+        assert_eq!(
+            text(NO_SHELL, full, full).as_deref(),
+            Some(
+                "The requested permissions exceed this agent's (shell commands: off, assigned \
+                 by its parent). Nothing was started."
+            )
+        );
+        assert_eq!(
+            text(full, no_spawn, full).as_deref(),
+            Some(
+                "Starting sub-agents is turned off in Quip's agent permissions. Turn it on in \
+                 /settings, under Agent permissions and coordination. Nothing was started."
+            )
+        );
+    }
+
     #[test]
     fn worktree_refusals_say_which_permissions_exclude_writes() {
+        let worktree = ("Creating a Git worktree", "Nothing was started.");
+        let refusal = |user, cap, settings| writes_refusal(worktree, user, cap, settings);
         assert_eq!(
-            worktree_refusal(AgentPermissions::FULL, AgentPermissions::FULL),
+            refusal(false, AgentPermissions::FULL, AgentPermissions::FULL),
             None
         );
         assert_eq!(
-            worktree_refusal(AgentPermissions::FULL, NO_SHELL).as_deref(),
+            refusal(false, AgentPermissions::FULL, NO_SHELL),
+            Some(Denied {
+                capability: AgentCapability::Shell,
+                cause: Cause::Settings,
+                text: "Creating a Git worktree needs file writes and shell commands, which are \
+                       turned off in Quip's agent permissions. The user can turn them on at any \
+                       time in /settings, under Agent permissions and coordination. Nothing was \
+                       started."
+                    .into(),
+            })
+        );
+        let read_only = AgentPermissions {
+            files: AgentFileAccess::Read,
+            ..AgentPermissions::FULL
+        };
+        assert_eq!(
+            refusal(false, read_only, NO_SHELL),
+            Some(Denied {
+                capability: AgentCapability::FileWrite,
+                cause: Cause::Assignment,
+                text: "Creating a Git worktree needs file writes and shell commands, which are \
+                       outside the permissions your parent gave you. Nothing was started."
+                    .into(),
+            })
+        );
+        assert_eq!(
+            refusal(true, NO_SHELL, NO_SHELL).map(|denied| denied.text),
             Some(
                 "Creating a Git worktree needs file writes and shell commands, which are \
-                 turned off in Quip's agent permissions. Nothing was started."
+                 outside the permissions this agent's parent gave it. Nothing was started."
+                    .into()
             )
         );
         assert_eq!(
-            worktree_refusal(NO_SHELL, NO_SHELL).as_deref(),
+            refusal(true, AgentPermissions::FULL, NO_SHELL).map(|denied| denied.text),
             Some(
-                "Creating a Git worktree needs file writes and shell commands, which are \
-                 outside the permissions your parent gave you. Nothing was started."
+                "Creating a Git worktree needs file writes and shell commands, which are turned \
+                 off in Quip's agent permissions. Turn them on in /settings, under Agent \
+                 permissions and coordination. Nothing was started."
+                    .into()
             )
+        );
+    }
+
+    /// The model reads a runtime refusal recorded like one decided before
+    /// the call started, with its capability and source.
+    #[test]
+    fn a_runtime_refusal_records_its_capability_and_source() {
+        let denied = writes_refusal(
+            (
+                "Integrating or cleaning up a child's Git worktree",
+                "Nothing was changed.",
+            ),
+            false,
+            NO_SHELL,
+            AgentPermissions::FULL,
+        )
+        .unwrap();
+        let result = denied.result();
+        assert!(result.is_error);
+        assert_eq!(
+            result.content,
+            [ContentBlock::text(
+                "Integrating or cleaning up a child's Git worktree needs file writes and shell \
+                 commands, which are outside the permissions your parent gave you. Nothing was \
+                 changed."
+            )]
+        );
+        assert_eq!(
+            result.structured_content,
+            serde_json::json!({
+                "permission_denied": {"capability": "shell", "source": "assignment"},
+                "not_started": true
+            })
         );
     }
 }

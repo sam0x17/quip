@@ -206,8 +206,8 @@ async fn user_spawn_refusals_say_why_nothing_started() {
         .await;
     assert_eq!(
         refused(off),
-        "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
-         in /settings, under Agent permissions and coordination."
+        "Starting sub-agents is turned off in Quip's agent permissions. Turn it on in \
+         /settings, under Agent permissions and coordination. Nothing was started."
     );
     set_permissions(&store, AgentPermissions::FULL);
     let research = client
@@ -307,4 +307,44 @@ async fn an_ephemeral_chat_reads_a_refusal_made_before_the_call_started() {
             "{name} recorded no intent"
         );
     }
+}
+
+/// A spawn the runtime refuses, here a research child asked to write, is
+/// recorded like a refusal decided before the call started, with the
+/// capability and the restriction that excluded it.
+#[tokio::test]
+async fn a_spawn_the_runtime_refuses_records_why() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let run = begin(&mut client, &parent).await;
+    let (mut call, _) = request(&listener).await;
+    let spawn = json!({
+        "objective": "Write the fixture.",
+        "workspace": "research",
+        "permissions": AgentPermissions::FULL,
+    });
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, next) = request(&listener).await;
+    let text = "A research workspace is read-only. Use a worktree or shared workspace for a \
+                child that writes. Nothing was started.";
+    assert_eq!(tool_error(&next), text);
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let tools = invocations(&mut client, run.id).await;
+    let [spawn] = tools.as_slice() else {
+        panic!("expected one call: {tools:?}");
+    };
+    let outcome = spawn.outcome.as_ref().unwrap();
+    assert!(outcome.is_error && outcome.not_started(), "{outcome:?}");
+    assert_eq!(
+        outcome.structured_content["permission_denied"],
+        json!({"capability": "file_write", "source": "workspace"})
+    );
+    daemon.stop().await;
 }

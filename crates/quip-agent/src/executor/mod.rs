@@ -30,7 +30,7 @@ pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
-pub use refusal::{Cause, permission_refusal};
+pub use refusal::{Cause, permission_refusal, permission_refusal_with};
 use tools::pending_calls;
 
 use crate::{
