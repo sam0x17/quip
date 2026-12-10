@@ -1,5 +1,6 @@
 //! The executor under the user's `[context]` overrides: automatic compaction
-//! off, and configured budgets kept when the backend reports a smaller window.
+//! off, configured budgets kept when the backend reports a smaller window,
+//! and a configured reserve giving way to a system prompt it crowds out.
 
 use super::*;
 use quip_agent::{compaction::ContextOverrides, executor::AUTO_COMPACTION_OFF_REASON};
@@ -246,4 +247,60 @@ async fn a_configured_reserve_survives_the_backend_window_from_the_tokenizer() {
             assert_eq!((summaries, checkpoints(&fixture)), (1, 1));
         }
     }
+}
+
+/// About 405,000 estimated tokens of custom prompt: more than the trigger
+/// a configured 131,072-token reserve leaves at a 524,288-token window
+/// (393,216), less than the automatic 65,536-token reserve leaves
+/// (458,752).
+fn large_custom_prompt(fixture: &mut Fixture) {
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(15_000);
+}
+
+fn configured_reserve(fixture: &mut Fixture, window: u64, reserve: u64) {
+    fixture.executor.policy = CompactionPolicy::for_capacity_with(
+        window,
+        32_768,
+        ContextOverrides {
+            reserve: Some(reserve),
+            ..ContextOverrides::default()
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_configured_reserve_gives_way_to_a_system_prompt_it_crowds_out() {
+    let server = FakeServer::start(vec![answer("Answered under the large prompt.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    configured_reserve(&mut fixture, 524_288, 131_072);
+    large_custom_prompt(&mut fixture);
+    // Under the configured trigger no summary could fit beside the prompt,
+    // so the request uses the automatic reserve and is sent as it is.
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1, "no summary request");
+    assert!(requests[0].get("tools").is_some(), "the turn's own request");
+    assert_eq!(requests[0]["max_tokens"], 32_768);
+    assert_eq!(checkpoints(&fixture), 0);
+}
+
+#[tokio::test]
+async fn a_configured_reserve_gives_way_to_a_system_prompt_in_the_backend_window() {
+    // A configured 262,144-token reserve holds the prompt below the 1M
+    // profile's 786,432-token trigger. The tokenizer reports a 524,288-token
+    // backend, where that reserve is clamped to 131,072 tokens and its
+    // trigger falls below the prompt: the request uses the automatic reserve
+    // there, and 420,000 counted tokens are sent without compaction.
+    let server = CountingServer::start(420_000, 524_288).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    configured_reserve(&mut fixture, 1_048_576, 262_144);
+    large_custom_prompt(&mut fixture);
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2, "one count and the request");
+    assert!(requests[0].get("add_generation_prompt").is_some());
+    assert!(requests[1].get("tools").is_some(), "the turn's own request");
+    assert_eq!(requests[1]["max_tokens"], 32_768);
+    assert_eq!(checkpoints(&fixture), 0);
 }
