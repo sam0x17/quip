@@ -755,7 +755,13 @@ fn question_staged_before_a_pause_gets_an_answer_run() {
         .unwrap();
     let cursor = fixture.store.mailbox_cursor(child.id).unwrap();
     assert_eq!((cursor.consumed, cursor.read), (1, 0));
-    assert!(fixture.store.agent_candidates(None, 32).unwrap().contains(&child.id));
+    assert!(
+        fixture
+            .store
+            .agent_candidates(None, 32)
+            .unwrap()
+            .contains(&child.id)
+    );
     let answer = claim(&mut fixture, child.id, 10).expect("an answer run for the staged question");
     assert_eq!(answer.run.id, child_lease.run_id);
     assert_eq!(
@@ -962,7 +968,10 @@ fn answer_runs_on_one_paused_run_count_toward_the_hourly_cap() {
                 at + 1,
             )
             .unwrap();
-        fixture.store.settle_agent_turn(answer.run.id, at + 1).unwrap();
+        fixture
+            .store
+            .settle_agent_turn(answer.run.id, at + 1)
+            .unwrap();
     }
     let held = accepted(
         fixture
@@ -1013,10 +1022,7 @@ fn an_answer_run_resumed_after_it_ended_restores_its_run() {
     let end = |fixture: &mut Fixture, lease: RunLease, at: u64| {
         let receipt = fixture
             .store
-            .execute(
-                &CommandRequest::new(Command::EndAnswerRun { lease }),
-                at,
-            )
+            .execute(&CommandRequest::new(Command::EndAnswerRun { lease }), at)
             .unwrap();
         let CommandResult::Run(ended) = receipt.result else {
             panic!("expected the ended run");
@@ -1062,7 +1068,13 @@ fn a_pausing_turn_may_send_until_its_boundary() {
         fixture
             .operation(pauser, &change(&child, AgentState::Paused))
             .unwrap();
-        assert!(fixture.store.get_run(child_lease.run_id).unwrap().pause_requested);
+        assert!(
+            fixture
+                .store
+                .get_run(child_lease.run_id)
+                .unwrap()
+                .pause_requested
+        );
         let sent = accepted(
             fixture
                 .operation(
@@ -1231,7 +1243,13 @@ fn a_root_recovers_from_a_failed_mail_turn() {
             let CommandResult::Run(resumed) = receipt.result else {
                 panic!("expected the resumed run");
             };
-            consume(&mut fixture, root, branch, resumed.lease(), first.item.sequence);
+            consume(
+                &mut fixture,
+                root,
+                branch,
+                resumed.lease(),
+                first.item.sequence,
+            );
             run_state(&mut fixture, resumed.lease(), RunState::Completed);
         } else {
             run_state(&mut fixture, blocked.lease(), RunState::Cancelled);
@@ -1246,10 +1264,7 @@ fn a_root_recovers_from_a_failed_mail_turn() {
         );
         // Spaced after the failed turn, but not held.
         assert!(
-            matches!(
-                delivery(&next).decision,
-                DeliveryDecision::Deferred { .. }
-            ),
+            matches!(delivery(&next).decision, DeliveryDecision::Deferred { .. }),
             "resumes: {resumes}: {:?}",
             delivery(&next)
         );
@@ -1390,7 +1405,8 @@ fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
         InputAdvance::Empty
     ));
     consume(&mut fixture, root, branch, lease, question.item.sequence);
-    let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 13).unwrap() else {
+    let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 13).unwrap()
+    else {
         panic!("expected the answer run to end");
     };
     assert_eq!(ended.state, RunState::Paused);
@@ -1411,10 +1427,19 @@ fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
         panic!("expected the resumed run");
     };
     assert!(matches!(
-        fixture.store.advance_input(resumed.lease(), false, 15).unwrap(),
+        fixture
+            .store
+            .advance_input(resumed.lease(), false, 15)
+            .unwrap(),
         InputAdvance::Appended
     ));
-    assert!(fixture.store.queued_inputs(root, branch).unwrap().is_empty());
+    assert!(
+        fixture
+            .store
+            .queued_inputs(root, branch)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Answer runs started by each other's mail stop at three: the third's mail
@@ -1491,9 +1516,15 @@ fn answer_run_chains_stop_at_three() {
         );
         fixture
             .store
-            .execute(&CommandRequest::new(Command::EndAnswerRun { lease }), at + 1)
+            .execute(
+                &CommandRequest::new(Command::EndAnswerRun { lease }),
+                at + 1,
+            )
             .unwrap();
-        fixture.store.settle_agent_turn(answer.run.id, at + 1).unwrap();
+        fixture
+            .store
+            .settle_agent_turn(answer.run.id, at + 1)
+            .unwrap();
         at += 10;
     }
     assert_eq!(

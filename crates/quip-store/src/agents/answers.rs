@@ -281,8 +281,7 @@ pub(in crate::agents) fn answers_mail(
         Some(child) => match child.state {
             AgentState::Complete | AgentState::Failed => true,
             AgentState::Paused => {
-                child.paused_by() != Some(PauseCause::Ancestor)
-                    || paused_ancestor(c, id)?.is_some()
+                child.paused_by() != Some(PauseCause::Ancestor) || paused_ancestor(c, id)?.is_some()
             }
             AgentState::Pending | AgentState::Waiting => paused_ancestor(c, id)?.is_some(),
             _ => false,

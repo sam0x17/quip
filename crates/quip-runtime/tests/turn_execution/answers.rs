@@ -370,7 +370,10 @@ async fn paused_child_answers_in_one_turn_and_stays_paused() {
     let resumed = text(&child_body);
     let note = "Your parent resumed you. Continue your assignment.";
     assert_eq!(resumed.matches(note).count(), 1, "{resumed}");
-    assert!(resumed.rfind(note) > resumed.rfind("Answered."), "{resumed}");
+    assert!(
+        resumed.rfind(note) > resumed.rfind("Answered."),
+        "{resumed}"
+    );
     say(&mut child_call, RESULT).await;
     say(&mut root_call, "Noted.").await;
     let completed = child_at(&mut client, child.id, AgentState::Complete).await;
@@ -589,7 +592,10 @@ async fn resume_during_an_answer_run_continues_after_it() {
     let resumed = text(&body);
     let note = "Your pause ended. Continue your assignment.";
     assert_eq!(resumed.matches(note).count(), 1, "{resumed}");
-    assert!(resumed.rfind(note) > resumed.rfind("The value is 42."), "{resumed}");
+    assert!(
+        resumed.rfind(note) > resumed.rfind("The value is 42."),
+        "{resumed}"
+    );
     assert_eq!(active_run(&mut client, child.id).await.id, paused_run.id);
     say(&mut call, RESULT).await;
     let completed = child_at(&mut client, child.id, AgentState::Complete).await;
@@ -687,7 +693,10 @@ async fn restart_after_an_answer_run_ended_keeps_the_pause() {
         ] {
             store.execute(&CommandRequest::new(command), 2).unwrap();
         }
-        assert_eq!(store.get_run(paused_run.id).unwrap().state, RunState::Paused);
+        assert_eq!(
+            store.get_run(paused_run.id).unwrap().state,
+            RunState::Paused
+        );
     }
 
     let (daemon, mut client) = fixture
@@ -1007,7 +1016,11 @@ async fn esc_on_a_blocked_goals_answer_run_ends_it() {
     )
     .await;
     let (_call, body) = request(&listener).await;
-    assert!(text(&body).contains("Your goal is blocked"), "{}", text(&body));
+    assert!(
+        text(&body).contains("Your goal is blocked"),
+        "{}",
+        text(&body)
+    );
     let answering = active_run(&mut client, root.id).await;
     pause_run(&mut client, &answering).await;
     // The executor pauses the run, and the controller then ends it.
@@ -1019,7 +1032,13 @@ async fn esc_on_a_blocked_goals_answer_run_ends_it() {
     .await;
     bounded(async {
         while !matches!(
-            ask(&mut client, ClientAction::GetActiveRun { session_id: root.id }).await,
+            ask(
+                &mut client,
+                ClientAction::GetActiveRun {
+                    session_id: root.id
+                }
+            )
+            .await,
             ServerResult::ActiveRun(None)
         ) {
             sleep(Duration::from_millis(5)).await;
@@ -1039,7 +1058,11 @@ async fn esc_on_a_blocked_goals_answer_run_ends_it() {
     .await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
-    assert!(text(&body).contains("Your goal is blocked"), "{}", text(&body));
+    assert!(
+        text(&body).contains("Your goal is blocked"),
+        "{}",
+        text(&body)
+    );
     say(&mut call, "The other value is 7.").await;
     settle_root(&mut client, &listener, root.id).await;
     goal_at(&mut client, root.id, goal, GoalStatusKind::Blocked).await;
@@ -1090,7 +1113,9 @@ async fn answers_while_user_paused(
     let returned = stopped_run(client, child).await;
     assert_eq!((returned.id, returned.state), (stopped, RunState::Paused));
     assert_eq!(
-        child_at(client, child, AgentState::Paused).await.paused_by(),
+        child_at(client, child, AgentState::Paused)
+            .await
+            .paused_by(),
         Some(PauseCause::User)
     );
     let cursor = bounded(async {

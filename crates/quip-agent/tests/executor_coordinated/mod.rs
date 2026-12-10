@@ -1127,7 +1127,12 @@ async fn boundary_pause_while_queued_for_a_slot_stages_no_mail() {
         MailKind::Question,
         "Which file should I read?",
     );
-    let slot = fixture.executor.admission.clone().try_acquire_owned().unwrap();
+    let slot = fixture
+        .executor
+        .admission
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
     let cancellation = Cancellation::new();
     let generation_stop = cancellation.child_token();
     let stopper = generation_stop.clone();
@@ -1217,9 +1222,7 @@ async fn answer_run_frames_mail_the_stopped_turn_staged() {
             },
             Command::RequestRunPause { lease },
         ] {
-            store
-                .execute(&CommandRequest::new(command), 1_500)
-                .unwrap();
+            store.execute(&CommandRequest::new(command), 1_500).unwrap();
         }
         paused(&mut store, lease);
         let quip_store::AgentClaim::Started(claim) = store
