@@ -187,8 +187,8 @@ fn vram(used_mib: u64) -> Option<WorkerVram> {
 
 #[test]
 fn worker_vram_below_the_last_full_load_is_a_spill() {
-    // The tolerance is 3% of 22,944 MiB, 688 MiB.
-    let minimum = RECORDED_MIB - 688;
+    // The tolerance is the 128 MiB floor, above 0.5% of 22,944 MiB.
+    let minimum = RECORDED_MIB - 128;
     // A plateau below the band is a spill even when the file-backed RSS
     // looks full or cannot be read, or the memory report is missing.
     for (report, rss_file) in [
@@ -206,14 +206,48 @@ fn worker_vram_below_the_last_full_load_is_a_spill() {
             "{report:?} {rss_file:?}"
         );
     }
-    let Verdict::Spilled(evidence) = classify(EXPECTED, None, None, vram(21_300)) else {
-        panic!("21,300 MiB is below the band");
+    let Verdict::Spilled(evidence) = classify(EXPECTED, None, None, vram(22_700)) else {
+        panic!("22,700 MiB is below the band");
     };
     assert_eq!(
         evidence.to_string(),
-        "the worker holds 21,300 MiB of GPU memory; the last full load of this context held \
-         22,944 MiB, and a full load holds at least 22,256 MiB"
+        "the worker holds 22,700 MiB of GPU memory; the last full load of this context held \
+         22,944 MiB, and a full load holds at least 22,816 MiB"
     );
+}
+
+#[test]
+fn the_band_separates_the_measured_full_loads_from_the_measured_spill() {
+    let worker = |used_mib, expected_mib| {
+        classify(
+            EXPECTED,
+            None,
+            Some(gib(0.55)),
+            Some(WorkerVram {
+                used_mib,
+                expected_mib,
+            }),
+        )
+    };
+    // At 196,608 tokens the fit logic moved tensors to the CPU and the worker
+    // held 23,090 MiB, where a full load needed 23,265 MiB.
+    assert!(matches!(
+        worker(23_090, 23_265),
+        Verdict::Spilled(Evidence::VramShort {
+            minimum: 23_137,
+            ..
+        })
+    ));
+    // Full 184,320-token loads held 22,908 to 22,966 MiB, after a text-only
+    // first request and after the creep that new request shapes add.
+    for (used, recorded) in [
+        (22_908, 22_944),
+        (22_908, 22_966),
+        (22_966, 22_908),
+        (22_944, 22_944),
+    ] {
+        assert_eq!(worker(used, recorded), Verdict::Full, "{used} {recorded}");
+    }
 }
 
 #[test]
@@ -234,14 +268,14 @@ fn two_direct_signals_saying_full_outrank_the_recorded_vram() {
 
 #[test]
 fn worker_vram_within_the_band_joins_the_vote() {
-    let minimum = RECORDED_MIB - 688;
+    let minimum = RECORDED_MIB - 128;
     // With an unreadable worker the report and the VRAM make two signals.
     assert_eq!(
         classify(EXPECTED, measured_full(), None, vram(minimum)),
         Verdict::Full
     );
     assert_eq!(
-        classify(EXPECTED, measured_full(), None, vram(RECORDED_MIB + 688)),
+        classify(EXPECTED, measured_full(), None, vram(RECORDED_MIB + 128)),
         Verdict::Full
     );
     assert_eq!(
@@ -270,7 +304,7 @@ fn worker_vram_above_the_band_abstains() {
     // More VRAM than the last full load is not a spill, and not evidence of
     // a full load either.
     assert_eq!(
-        classify(EXPECTED, measured_full(), None, vram(RECORDED_MIB + 689)),
+        classify(EXPECTED, measured_full(), None, vram(RECORDED_MIB + 129)),
         Verdict::Unknown(Evidence::WorkerUnreadable)
     );
     assert_eq!(
@@ -280,7 +314,7 @@ fn worker_vram_above_the_band_abstains() {
 }
 
 #[test]
-fn small_records_use_the_256_mib_floor() {
+fn small_records_use_the_128_mib_floor() {
     let small = |used_mib| {
         classify(
             EXPECTED,
@@ -292,11 +326,17 @@ fn small_records_use_the_256_mib_floor() {
             }),
         )
     };
-    assert_eq!(small(4_000 - 256), Verdict::Full);
+    assert_eq!(small(4_000 - 128), Verdict::Full);
     assert!(matches!(
-        small(4_000 - 257),
-        Verdict::Spilled(Evidence::VramShort { minimum: 3_744, .. })
+        small(4_000 - 129),
+        Verdict::Spilled(Evidence::VramShort { minimum: 3_872, .. })
     ));
+    // Large records use 0.5%.
+    let large = WorkerVram {
+        used_mib: 0,
+        expected_mib: 80_000,
+    };
+    assert_eq!(large.minimum_mib(), 79_600);
 }
 
 fn status_change(model: &str, data: serde_json::Value) -> Vec<u8> {

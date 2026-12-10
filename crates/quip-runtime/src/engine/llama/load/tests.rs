@@ -710,14 +710,14 @@ async fn a_worker_below_the_recorded_vram_is_unloaded_as_spilled_without_the_mem
     let harness = recorded_harness(None).await;
     harness
         .fake
-        .with(|state| state.gpu.worker_mib = Some(21_300));
+        .with(|state| state.gpu.worker_mib = Some(WORKER_MIB - 175));
     let (message, worker) = spilled(&harness).await;
     assert_eq!(
         message,
         format!(
             "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
-             worker holds 21,300 MiB of GPU memory; the last full load of this context held \
-             22,944 MiB, and a full load holds at least 22,256 MiB), so Quip unloaded it. The \
+             worker holds 22,769 MiB of GPU memory; the last full load of this context held \
+             22,944 MiB, and a full load holds at least 22,816 MiB), so Quip unloaded it. The \
              weights and the 184,320-token context must fit in free GPU memory; free GPU \
              memory or lower context_tokens. {WAITING_FOR_CHANGE} {RETRY_NOTE}"
         )

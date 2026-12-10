@@ -14,9 +14,12 @@
 //!    0.2-0.8 GiB of the mmapped model file resident; a load with tensors on
 //!    the CPU kept 15.7 GiB. The limit is 25% of the GPU bytes.
 //! 3. The worker's VRAM, once an earlier full load of the same preset and
-//!    context recorded it. A load within the larger of 3% and 256 MiB of that
-//!    record is full; one below the band is spilled. A worker above the band
-//!    holds more than any spill leaves, so the signal abstains. It also
+//!    context recorded it. A load within the larger of 0.5% and 128 MiB of
+//!    that record is full; one below the band is spilled. Full loads of one
+//!    preset and context measured 22,908-22,966 MiB, and a spilled load held
+//!    23,090 MiB against the 23,265 MiB a full one needed, so the band sits
+//!    between the two. A worker above the band holds more than any spill
+//!    leaves, so the signal abstains. It also
 //!    abstains when the memory report and the file-backed RSS both say full:
 //!    they observe the weights directly, so a worker below the record then
 //!    means the record is stale, and the full load replaces it.
@@ -137,9 +140,12 @@ pub(super) struct WorkerVram {
 }
 
 impl WorkerVram {
-    /// The larger of 3% of the expected size and 256 MiB.
+    /// The larger of 0.5% of the expected size and 128 MiB. On the RTX 4090
+    /// at 184,320 tokens, full loads held 22,908 to 22,966 MiB, a 58 MiB
+    /// spread that includes the creep after new request shapes, and the
+    /// measured spill sat 175 MiB below a full load.
     fn tolerance_mib(self) -> u64 {
-        (self.expected_mib * 3 / 100).max(256)
+        (self.expected_mib / 200).max(128)
     }
 
     fn minimum_mib(self) -> u64 {

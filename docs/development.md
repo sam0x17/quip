@@ -229,8 +229,8 @@ cancel.
 If a load puts part of the model on the CPU, or Quip cannot confirm where it
 went, Quip unloads it and waits the same way. Quip checks placement from the
 router's memory report, the worker's file-backed memory, and the worker's GPU
-memory against the last full load; a worker below that load by more than 3%
-or 256 MiB, whichever is larger, counts as part of the model on the CPU. A
+memory against the last full load; a worker below that load by more than
+0.5% or 128 MiB, whichever is larger, counts as part of the model on the CPU. A
 waiting turn loads again at most once every 5 minutes, because each load may
 read the weights from disk. A failed load waits too when the same load fit
 before or another compute process was running, and retries after free GPU
