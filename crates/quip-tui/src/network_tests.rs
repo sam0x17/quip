@@ -1876,6 +1876,7 @@ fn preview(existing: Option<SessionId>, cwd: &str) -> SessionImportPreview {
         branches: 1,
         nodes: 1,
         existing,
+        foreign: None,
     }
 }
 

@@ -403,6 +403,7 @@ impl Transfer {
                                 branches: inspected.branches,
                                 nodes: inspected.nodes,
                                 existing: None,
+                                foreign: None,
                             };
                             Ok((preview, Some(Arc::new(inspected))))
                         }
@@ -412,6 +413,9 @@ impl Transfer {
                             let prepared =
                                 prepare_pi_file(&bytes, &sha256, &blobs).map_err(import_error)?;
                             Ok((pi_preview(&prepared, sha256), None))
+                        }
+                        SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
+                            Err(foreign_unsupported())
                         }
                     }
                 })
@@ -425,6 +429,7 @@ impl Transfer {
                         SessionImportFormat::PiV3 => Ok(store
                             .latest_pi_import(&format!("pi-file:{sha256}"))?
                             .map(|revision| revision.session_id)),
+                        SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => Ok(None),
                     })
                     .await
                     .map_err(store_error)?;
@@ -470,9 +475,15 @@ impl Transfer {
                         )
                         .await?
                     }
+                    SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
+                        return Err(foreign_unsupported());
+                    }
                 };
                 self.0 = None;
                 transfer(SessionTransferResult::Imported(receipt))
+            }
+            SessionTransferAction::InspectForeign(_) | SessionTransferAction::CommitForeign(_) => {
+                Err(foreign_unsupported())
             }
             SessionTransferAction::Close => {
                 self.0 = None;
@@ -491,7 +502,12 @@ fn pi_preview(prepared: &PreparedImport, sha256: String) -> SessionImportPreview
         branches: prepared.heads.len().max(1) as u64,
         nodes: prepared.entries.len() as u64,
         existing: None,
+        foreign: None,
     }
+}
+
+fn foreign_unsupported() -> ProtocolError {
+    invalid("this daemon cannot import Claude Code or Codex sessions yet")
 }
 
 fn binding_required() -> ProtocolError {
@@ -734,6 +750,9 @@ pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::
                 .revision
                 .session_id;
             (session, header)
+        }
+        SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
+            return Err(reply_error(foreign_unsupported()));
         }
     };
     let destination = std::path::absolute(output)?;

@@ -501,8 +501,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             || matches!(&request.action, ClientAction::Compact(action)
                 if matches!(action.as_ref(), CompactionAction::Start(_)))
             || matches!(&request.action, ClientAction::SessionTransfer(action)
-                if matches!(action.as_ref(), SessionTransferAction::Commit { .. }))
-        {
+            if matches!(
+                action.as_ref(),
+                SessionTransferAction::Commit { .. } | SessionTransferAction::CommitForeign(_)
+            )) {
             admission.enter().map(Some)
         } else {
             Ok(None)

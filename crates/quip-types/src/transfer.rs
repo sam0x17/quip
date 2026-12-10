@@ -4,7 +4,10 @@
 //! state directory, so neither file paths nor environment values cross this
 //! protocol. An import binds an environment the client captured locally.
 
-use crate::{EnvironmentId, Session, SessionId};
+use crate::{
+    EnvironmentId, ForeignImportCommit, ForeignImportPreview, ForeignImportReceipt, ForeignInspect,
+    Session, SessionId,
+};
 use serde::{Deserialize, Serialize};
 
 /// Version of the native JSONL envelope written by `export`.
@@ -52,6 +55,18 @@ pub enum SessionImportFormat {
     Quip,
     /// A Pi v3 session file, converted by the reviewed Pi importer.
     PiV3,
+    /// A Claude Code session, uploaded as an external bundle.
+    ClaudeCode,
+    /// A Codex rollout, uploaded as an external bundle.
+    Codex,
+}
+
+impl SessionImportFormat {
+    /// Whether this format is imported with `InspectForeign` and
+    /// `CommitForeign`.
+    pub fn is_foreign(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::Codex)
+    }
 }
 
 /// A verified import file, described before any chat is created.
@@ -67,6 +82,9 @@ pub struct SessionImportPreview {
     pub nodes: u64,
     /// A chat that already holds this exact file.
     pub existing: Option<SessionId>,
+    /// A Claude Code or Codex import, described by `InspectForeign`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<Box<ForeignImportPreview>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +127,10 @@ pub enum SessionTransferAction {
         environment: Option<EnvironmentId>,
         cwd: Option<String>,
     },
+    /// Convert a staged Claude Code or Codex bundle without creating a chat.
+    InspectForeign(Box<ForeignInspect>),
+    /// Create the chat for an inspected Claude Code or Codex bundle.
+    CommitForeign(Box<ForeignImportCommit>),
     Close,
 }
 
@@ -120,6 +142,7 @@ pub enum SessionTransferResult {
     Received { length: u64 },
     Inspected(SessionImportPreview),
     Imported(SessionImportReceipt),
+    ImportedForeign(Box<ForeignImportReceipt>),
     Closed,
 }
 

@@ -1,12 +1,20 @@
 //! Capacity and fit vocabulary for moving conversations between Quip, Claude
-//! Code and Codex. These are plain data: the planner lives in `quip-agent`,
-//! and no request or event carries them yet.
+//! Code and Codex, and the requests and previews of a Claude Code or Codex
+//! import. These are plain data: the planner lives in `quip-agent`.
 
+use crate::{EnvironmentId, Revision, Session, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// The default share of a destination's usable window an import or export
-/// fills, so the destination can keep working before it compacts.
-pub const FILL_DEFAULT: f64 = 0.5;
+/// fills, in thousandths, so the destination can keep working before it
+/// compacts.
+pub const FILL_DEFAULT_PERMILLE: u16 = 500;
+
+/// The smallest fill share a policy accepts, in thousandths.
+pub const MIN_FILL_PERMILLE: u16 = 200;
+
+/// The largest fill share a policy accepts, in thousandths.
+pub const MAX_FILL_PERMILLE: u16 = 950;
 
 /// A destination whose usable window is smaller than this is too small.
 pub const MIN_USABLE_TOKENS: u64 = 8_192;
@@ -91,18 +99,20 @@ impl TargetCapacity {
 }
 
 /// How much of the usable window a fit may fill.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FitPolicy {
-    /// A share of the usable window, in (0, 1].
-    pub fill: f64,
+    /// A share of the usable window, in thousandths, from
+    /// [`MIN_FILL_PERMILLE`] to [`MAX_FILL_PERMILLE`].
+    pub fill_permille: u16,
     /// An explicit budget; the smaller of it and the usable window wins.
+    #[serde(default)]
     pub budget_tokens: Option<u64>,
 }
 
 impl Default for FitPolicy {
     fn default() -> Self {
         Self {
-            fill: FILL_DEFAULT,
+            fill_permille: FILL_DEFAULT_PERMILLE,
             budget_tokens: None,
         }
     }
@@ -113,15 +123,32 @@ impl Default for FitPolicy {
 pub enum BudgetError {
     #[error("the destination has {usable} usable tokens, fewer than {minimum}")]
     TooSmall { usable: u64, minimum: u64 },
-    #[error("the fill share must be greater than 0 and at most 1")]
+    #[error("the fill share must be from 0.2 to 0.95")]
     InvalidFill,
 }
 
 impl FitPolicy {
+    /// A policy filling `fill` of the usable window, rounded to the nearest
+    /// thousandth; `None` outside 0.2 to 0.95.
+    pub fn with_fill(fill: f64, budget_tokens: Option<u64>) -> Option<Self> {
+        let permille = (fill * 1000.0).round();
+        (permille >= f64::from(MIN_FILL_PERMILLE) && permille <= f64::from(MAX_FILL_PERMILLE)).then(
+            || Self {
+                fill_permille: permille as u16,
+                budget_tokens,
+            },
+        )
+    }
+
+    /// Whether the fill share is in range.
+    pub fn is_valid(&self) -> bool {
+        (MIN_FILL_PERMILLE..=MAX_FILL_PERMILLE).contains(&self.fill_permille)
+    }
+
     /// `min(usable, budget_tokens ?? floor(usable × fill))`, at most
     /// [`MAX_BUDGET_TOKENS`].
     pub fn budget(&self, capacity: &TargetCapacity) -> Result<u64, BudgetError> {
-        if !(self.fill > 0.0 && self.fill <= 1.0) {
+        if !self.is_valid() {
             return Err(BudgetError::InvalidFill);
         }
         let usable = capacity.usable_tokens();
@@ -133,8 +160,10 @@ impl FitPolicy {
         }
         let filled = match self.budget_tokens {
             Some(tokens) => tokens,
-            // Exact for any usable window below 2^53 tokens.
-            None => (usable as f64 * self.fill).floor() as u64,
+            None => {
+                let filled = u128::from(usable) * u128::from(self.fill_permille) / 1000;
+                u64::try_from(filled).unwrap_or(u64::MAX)
+            }
         };
         Ok(filled.min(usable).min(MAX_BUDGET_TOKENS))
     }
@@ -177,6 +206,163 @@ pub struct FitSummary {
     pub estimated_tokens: u64,
     pub counter: TokenCounter,
     pub outcome: FitOutcome,
+}
+
+/// Which working directory an imported chat gets, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CwdSource {
+    /// `--cwd` named it.
+    Flag,
+    /// The recorded folder is the importing folder, so it is used silently.
+    RecordedMatch,
+    /// The importing folder, chosen over a different recorded one.
+    Client,
+    /// `--use-recorded-cwd` chose the recorded folder.
+    RecordedExplicit,
+}
+
+impl CwdSource {
+    /// Whether the chat runs in the folder the transcript recorded.
+    pub fn is_recorded(self) -> bool {
+        matches!(self, Self::RecordedMatch | Self::RecordedExplicit)
+    }
+}
+
+/// Whether an import is fitted to the new chat's context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    /// Add a checkpoint when the history does not fit as imported.
+    #[default]
+    Auto,
+    /// Import as is; native compaction handles the first turn.
+    None,
+}
+
+/// `InspectForeign`: convert a staged Claude Code or Codex bundle and
+/// describe the chat it would create. Nothing is written to the journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignInspect {
+    /// The absolute folder the chat would run in.
+    pub cwd: String,
+    pub cwd_source: CwdSource,
+    /// The recorded folder the client read from the transcript, which the
+    /// daemon checks against the one it parses. `None` when the client could
+    /// not read it, as for a compressed rollout.
+    pub reported_recorded_cwd: Option<String>,
+    /// The snapshot the new chat will bind. Its credential values are
+    /// redacted from the imported history. `None` for a dry run, which
+    /// redacts token shapes only.
+    pub environment: Option<EnvironmentId>,
+    #[serde(default)]
+    pub fit: FitMode,
+    #[serde(default)]
+    pub policy: FitPolicy,
+}
+
+/// `CommitForeign`: create the chat a preview described. The daemon reuses
+/// the conversion when `prepared_key` and `environment` match the inspected
+/// one, and converts again otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignImportCommit {
+    pub command_id: crate::CommandId,
+    pub prepared_key: String,
+    /// The snapshot the chat binds; a repeated import needs none.
+    pub environment: Option<EnvironmentId>,
+    pub cwd: String,
+    pub cwd_source: CwdSource,
+}
+
+/// What the import ledger already knows about a source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReimportStatus {
+    New,
+    /// The same bytes were imported into this chat.
+    Unchanged {
+        session: SessionId,
+    },
+    /// An earlier version of this source is in this chat; the import creates
+    /// a new chat.
+    EarlierImportExists {
+        session: SessionId,
+    },
+}
+
+impl ReimportStatus {
+    /// The chat an earlier import created, if any.
+    pub fn session(&self) -> Option<SessionId> {
+        match self {
+            Self::New => None,
+            Self::Unchanged { session } | Self::EarlierImportExists { session } => Some(*session),
+        }
+    }
+}
+
+/// Counts of import findings by kind. None of them hold source text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingCounts {
+    /// Things left out on purpose: harness entries, other branches,
+    /// metadata, subagent transcripts.
+    pub info: u32,
+    /// Things that could not be kept as recorded: unreadable or oversized
+    /// lines, orphan results, rejected images, skipped sidecars.
+    pub lossy: u32,
+    /// Problems the projection check found; any makes the chat read-only.
+    pub structural: u32,
+}
+
+/// A converted Claude Code session or Codex rollout, before any chat exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignImportPreview {
+    pub agent: ExternalAgent,
+    /// The Claude session id or the Codex thread id.
+    pub external_session_id: String,
+    /// The transcript's file name; full paths stay on the client.
+    pub source_file: String,
+    pub title: Option<String>,
+    pub recorded_cwd: Option<String>,
+    pub cwd: String,
+    pub cwd_source: CwdSource,
+    /// Quip has no folder trust yet, so an import never gets any.
+    pub folder_trusted: bool,
+    /// Turns in the source, including those before the materialization
+    /// window and before the source's latest compaction.
+    pub turns: u64,
+    /// Nodes the chat gets, notices and checkpoint included.
+    pub entries: u64,
+    /// The first source turn that became nodes (1-based).
+    pub materialized_from_turn: u64,
+    /// Harness entries left out (attachments, injected context, developer
+    /// messages).
+    pub spliced_harness: u64,
+    pub findings: FindingCounts,
+    /// Known secret values and token shapes replaced in the imported text.
+    pub redactions: u32,
+    /// The chat could not be checked as runnable history.
+    pub read_only: bool,
+    pub status: ReimportStatus,
+    /// `None` with `--fit none`, for a read-only import, and for a repeat.
+    pub fit: Option<FitSummary>,
+    /// What the user should know, as plain sentences.
+    pub notices: Vec<String>,
+    /// Identifies this conversion for `CommitForeign`.
+    pub prepared_key: String,
+}
+
+/// The chat a Claude Code or Codex import created or found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignImportReceipt {
+    pub session: Session,
+    pub agent: ExternalAgent,
+    /// The import ledger's source row.
+    pub source_id: String,
+    pub revision: Revision,
+    /// False when the same bytes had already been imported.
+    pub applied: bool,
+    /// A fit checkpoint was committed with the history.
+    pub checkpoint: bool,
 }
 
 /// The `CustomMessage` kind of both import-boundary notices.
@@ -400,13 +586,37 @@ mod tests {
                 minimum: MIN_USABLE_TOKENS
             })
         );
-        let zero = FitPolicy {
-            fill: 0.0,
-            budget_tokens: None,
-        };
+        for fill_permille in [0, 199, 951, 1000] {
+            let policy = FitPolicy {
+                fill_permille,
+                budget_tokens: None,
+            };
+            assert_eq!(
+                policy.budget(&quip(138_240, 9_000)),
+                Err(BudgetError::InvalidFill)
+            );
+        }
+    }
+
+    #[test]
+    fn fills_round_to_thousandths_within_range() {
         assert_eq!(
-            zero.budget(&quip(138_240, 9_000)),
-            Err(BudgetError::InvalidFill)
+            FitPolicy::with_fill(0.8, Some(9)),
+            Some(FitPolicy {
+                fill_permille: 800,
+                budget_tokens: Some(9)
+            })
         );
+        assert_eq!(
+            FitPolicy::with_fill(0.2, None).map(|policy| policy.fill_permille),
+            Some(200)
+        );
+        assert_eq!(
+            FitPolicy::with_fill(0.95, None).map(|policy| policy.fill_permille),
+            Some(950)
+        );
+        for outside in [0.0, 0.1, 0.96, 1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(FitPolicy::with_fill(outside, None), None, "{outside}");
+        }
     }
 }
