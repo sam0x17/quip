@@ -768,9 +768,10 @@ an unknown outcome, or a paused chat above. The user's cause outranks the
 parent's, which outranks Quip's and the ancestor's. A pause, including
 `agent_interrupt`, stops a child at its next boundary: its model stops, started
 tools finish, and it pauses before its next model request. `agent_interrupt`
-takes an optional `reason` of up to 4,096 bytes. It becomes the pause's reason
-in `/agents` and `quip agents`, and the child reads it when mail wakes it for
-one answering turn; without one the reason is `requested pause`. `quip agents
+takes an optional `reason` of up to 4,096 bytes. It becomes the pause's reason,
+which `quip agents SESSION_ID status AGENT_ID` shows (`/agents` shows only who
+paused the child), and the child reads it when mail wakes it for one answering
+turn; without one the reason is `requested pause`. `quip agents
 SESSION_ID pause AGENT_ID --stop`, `/agents pause AGENT_ID --stop`, or Escape
 in the child's chat also stops its turn now, including after a plain pause
 of the same child. When the user pauses a chat, its
