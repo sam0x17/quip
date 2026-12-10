@@ -38,6 +38,8 @@ mod live;
 mod mcp;
 #[path = "turn_execution/permissions_live.rs"]
 mod permissions_live;
+#[path = "turn_execution/refusals.rs"]
+mod refusals;
 #[path = "turn_execution/resources.rs"]
 mod resources;
 #[path = "turn_execution/settings_reads.rs"]

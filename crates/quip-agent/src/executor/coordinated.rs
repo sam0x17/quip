@@ -344,7 +344,7 @@ impl Executor {
         let Some(permissions) = permissions else {
             return true;
         };
-        self.needs(name)
+        self.needs(name, None)
             .is_some_and(|needs| needs.iter().all(|need| need.allowed_by(permissions)))
     }
 

@@ -84,7 +84,7 @@ impl Executor {
         // settings can decide while they cannot be read neither starts nor
         // is refused until they read again.
         loop {
-            match self.dispatch_check(&name) {
+            match self.dispatch_check(&name, &arguments) {
                 Dispatch::Run => break,
                 Dispatch::Refuse(result) => {
                     self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
@@ -137,7 +137,7 @@ impl Executor {
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 // Again, for a change in the moment since the check above.
-                let refused = match owner.dispatch_check(&name) {
+                let refused = match owner.dispatch_check(&name, &arguments) {
                     Dispatch::Run => None,
                     Dispatch::Refuse(result) => Some(result),
                     Dispatch::Hold { capability, keys } => Some(permission_refusal(

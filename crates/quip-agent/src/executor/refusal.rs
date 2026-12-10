@@ -73,16 +73,27 @@ fn refusal_text(tool: &str, capability: AgentCapability, cause: &Cause) -> Strin
         AgentCapability::Spawn => ("Starting sub-agents", "is", "it"),
         AgentCapability::FullAccess => ("MCP and extension tools", "are", "them"),
     };
+    // A redirect can restart a finished child, so it needs sub-agents; the
+    // tool itself stays in the list for other kinds of mail.
+    let redirect = tool == "agent_send";
     match cause {
         Cause::SettingsUnreadable(keys) => settings_unreadable(keys),
         Cause::Workspace => format!(
             "This agent works in a read-only research workspace, so {} {verb} not available.",
             lower_first(subject)
         ),
+        Cause::Assignment if redirect => "Redirecting a child can restart it, and starting \
+             sub-agents is outside the permissions your parent gave you. Use kind update to \
+             message a running child."
+            .into(),
         Cause::Assignment => format!(
             "{subject} {verb} outside the permissions your parent gave you. Ask your parent \
              with agent_send if you need {pronoun}."
         ),
+        Cause::Settings if redirect => "Redirecting a child can restart it, and starting \
+             sub-agents is turned off in Quip's agent permissions. Use kind update to message a \
+             running child, or ask the user to turn sub-agents on with /permissions."
+            .into(),
         Cause::Settings if capability == AgentCapability::FullAccess => {
             let family = if is_mcp_tool(tool) {
                 "MCP"
@@ -144,14 +155,23 @@ impl Executor {
     }
 
     /// What a call to `name` needs from the agent permissions, or `None`
-    /// for a tool this chat does not have.
-    pub(super) fn needs(&self, name: &str) -> Option<&'static [AgentCapability]> {
+    /// for a tool this chat does not have. Without `arguments`, as for
+    /// offering a tool, `agent_send` needs nothing; with them, a redirect
+    /// needs `Spawn`, since it can restart a finished child.
+    pub(super) fn needs(
+        &self,
+        name: &str,
+        arguments: Option<&Value>,
+    ) -> Option<&'static [AgentCapability]> {
         use AgentCapability::*;
         Some(match name {
             "read" | "grep" | "find" | "ls" | "load_skill" => &[FileRead],
             "write" | "edit" => &[FileWrite],
             "bash" | "git_integrate" | "git_worktree" => &[Shell, FileWrite],
             "agent_spawn" | "agent_follow_up" => &[Spawn],
+            "agent_send" if arguments.is_some_and(|arguments| arguments["kind"] == "redirect") => {
+                &[Spawn]
+            }
             _ if ModelTool::named(name).is_some() => &[],
             _ if is_browser_tool(name) => &[Browser],
             _ if is_mcp_tool(name) && self.mcp.is_some() => &[FullAccess],
@@ -165,12 +185,12 @@ impl Executor {
     /// names the refusal (see [`Cause`]). The settings are consulted last,
     /// so while they cannot be read, only a call that nothing else refuses
     /// and that needs a permission is held.
-    pub(super) fn dispatch_check(&self, name: &str) -> Dispatch {
+    pub(super) fn dispatch_check(&self, name: &str, arguments: &Value) -> Dispatch {
         let ceiling = self.permission_ceiling.as_ref().map(|current| current());
         if self.permissions.is_none() && !self.research_workspace && ceiling.is_none() {
             return Dispatch::Run;
         }
-        let Some(needs) = self.needs(name) else {
+        let Some(needs) = self.needs(name, Some(arguments)) else {
             return Dispatch::Refuse(not_started(
                 format!("Tool {name} is not available in this chat."),
                 Value::Null,
@@ -253,6 +273,12 @@ mod tests {
             ),
             "Extension tools need full agent permissions in Quip settings. The user can turn \
              them on with /permissions full."
+        );
+        assert_eq!(
+            text("agent_send", AgentCapability::Spawn, Cause::Settings),
+            "Redirecting a child can restart it, and starting sub-agents is turned off in \
+             Quip's agent permissions. Use kind update to message a running child, or ask the \
+             user to turn sub-agents on with /permissions."
         );
         assert_eq!(
             text(
