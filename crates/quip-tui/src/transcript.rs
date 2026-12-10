@@ -1238,7 +1238,13 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
             envelope,
         } => {
             let mut senders = Vec::new();
-            for item in items.iter().take(MAX_BLOCKS) {
+            // A chat's notes to itself, such as the copy of what the user
+            // sent as it, name no sender.
+            for item in items
+                .iter()
+                .take(MAX_BLOCKS)
+                .filter(|item| item.item.mail.from != item.item.mail.to)
+            {
                 let name = mail_party(envelope.as_deref(), item.item.mail.from)
                     .unwrap_or_else(|| item.item.mail.from.to_string().chars().take(8).collect());
                 if !senders.contains(&name) {
@@ -1370,13 +1376,21 @@ fn entry(node: &ConversationNode) -> Entry {
                 }
                 let mail = &item.item.mail;
                 let context = item.context.as_ref();
-                // Kind, origin and the first eight characters of the ID.
+                // Kind, origin, sender and the first eight characters of
+                // the ID. A chat's note to itself names no sender.
+                let from = if mail.from == mail.to {
+                    String::new()
+                } else {
+                    format!(
+                        " from {}",
+                        mail_party(envelope.as_deref(), mail.from)
+                            .unwrap_or_else(|| mail.from.to_string())
+                    )
+                };
                 let mut title = format!(
-                    "{} {} from {} · {}",
+                    "{} {}{from} · {}",
                     crate::agent_lines::origin_label(context.map(|context| context.origin)),
                     crate::agent_lines::kind_label(mail.kind),
-                    mail_party(envelope.as_deref(), mail.from)
-                        .unwrap_or_else(|| mail.from.to_string()),
                     mail.id.to_string().chars().take(8).collect::<String>()
                 );
                 if context.is_some_and(|context| context.sent_from.is_some()) {
@@ -2205,6 +2219,55 @@ mod tests {
             None,
         )));
         assert!(!lines(&mut transcript, 120).contains("Woken by mail"));
+    }
+
+    #[test]
+    fn a_chats_note_to_itself_names_no_sender() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        let NodePayload::AgentMail {
+            mut items,
+            framing,
+            envelope,
+        } = named_mail(
+            (child, "Builder"),
+            parent,
+            MailKind::Question,
+            "Keep the old API?",
+            None,
+            None,
+        )
+        else {
+            unreachable!()
+        };
+        let NodePayload::AgentMail { items: note, .. } = named_mail(
+            (parent, "Parent chat"),
+            parent,
+            MailKind::Status,
+            "The user, acting as you, sent an update to Builder.",
+            None,
+            None,
+        ) else {
+            unreachable!()
+        };
+        items.extend(note);
+        let mut transcript = Transcript::new();
+        transcript.append(&node(reply("Waiting.")));
+        transcript.append(&node(NodePayload::AgentMail {
+            items,
+            framing,
+            envelope,
+        }));
+        let output = lines(&mut transcript, 120);
+        let header = output
+            .lines()
+            .find(|line| line.contains("Woken by mail from"))
+            .expect(&output);
+        assert!(
+            header.trim_end().ends_with("Woken by mail from Builder"),
+            "{output}"
+        );
+        assert!(output.contains("Agent status · "), "{output}");
+        assert!(!output.contains("from Parent chat"), "{output}");
     }
 
     #[test]

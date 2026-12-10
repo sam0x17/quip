@@ -570,9 +570,11 @@ impl Worker {
             let name = self.chat_name(record.id).await;
             let outgoing = self.inbox_page(record.id, false, None, 100).await?;
             let answering = self.answering_mail(record.id).await;
+            // The whole ID: IDs made within a minute of each other share
+            // their first characters.
             let mut columns = vec![
                 name,
-                agents::short(record.id),
+                record.id.to_string(),
                 agent_lines::agent_state(record),
             ];
             if answering {

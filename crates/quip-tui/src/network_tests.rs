@@ -2549,3 +2549,145 @@ async fn mailbox_summary_is_polled_on_the_tick() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn agents_list_shows_pause_cause_answering_mail_unread_and_open_questions() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let mut builder = child_record(root, AgentState::Paused);
+        builder.pause_cause = Some(PauseCause::Parent);
+        let child = builder.id;
+        let record = builder.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let list = read_request(&mut stream).await;
+            assert!(matches!(
+                list.action,
+                ClientAction::ListAgents { parent_id, .. } if parent_id == root
+            ));
+            reply(&mut stream, &list, ServerResult::Agents(vec![record])).await;
+            let incoming = read_request(&mut stream).await;
+            assert!(matches!(
+                incoming.action,
+                ClientAction::ReadAgentInbox { session_id, .. } if session_id == root
+            ));
+            reply(
+                &mut stream,
+                &incoming,
+                ServerResult::AgentInbox(vec![
+                    inbox_item(
+                        child,
+                        root,
+                        (MailKind::Question, AgentMailOrigin::Agent),
+                        "Keep the old API?",
+                        (20, MailState::Pending),
+                    ),
+                    inbox_item(
+                        child,
+                        root,
+                        (MailKind::Update, AgentMailOrigin::Agent),
+                        "Started.",
+                        (10, MailState::Read),
+                    ),
+                ]),
+            )
+            .await;
+            reply_session_name(&mut stream, child, "Builder").await;
+            let outgoing = read_request(&mut stream).await;
+            assert!(matches!(
+                outgoing.action,
+                ClientAction::ReadAgentInbox { session_id, .. } if session_id == child
+            ));
+            reply(
+                &mut stream,
+                &outgoing,
+                ServerResult::AgentInbox(vec![
+                    inbox_item(
+                        root,
+                        child,
+                        (MailKind::Update, AgentMailOrigin::User),
+                        "Use the new API.",
+                        (30, MailState::Queued),
+                    ),
+                    inbox_item(
+                        root,
+                        child,
+                        (MailKind::Question, AgentMailOrigin::Agent),
+                        "Which grammar?",
+                        (
+                            5,
+                            MailState::Answered {
+                                answer: MailId::new(),
+                            },
+                        ),
+                    ),
+                ]),
+            )
+            .await;
+            // The paused child is answering mail in a one-turn run.
+            let active = read_request(&mut stream).await;
+            assert!(matches!(
+                active.action,
+                ClientAction::GetActiveRun { session_id } if session_id == child
+            ));
+            let run = Run {
+                id: RunId::new(),
+                session_id: child,
+                branch_id: BranchId::new(),
+                epoch: 1,
+                state: RunState::Running,
+                reason: None,
+                pause_requested: false,
+                pause_reason: None,
+                final_response: None,
+            };
+            let run_id = run.id;
+            reply(&mut stream, &active, ServerResult::ActiveRun(Some(run))).await;
+            let origin = read_request(&mut stream).await;
+            assert!(matches!(
+                origin.action,
+                ClientAction::GetRunOrigin { run_id: id } if id == run_id
+            ));
+            reply(
+                &mut stream,
+                &origin,
+                ServerResult::RunOrigin(Some(RunOrigin {
+                    trigger: AgentTurnTrigger::Mailbox {
+                        sequence: 1,
+                        mail: None,
+                    },
+                    kind: AgentTurnKind::Answer,
+                    mail_started: true,
+                    sender: Some(root),
+                    started_at: Some(40),
+                    settled_at: None,
+                })),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "").await;
+        let Some(Update::AgentNotice(notice)) = rx.recv().await else {
+            panic!("expected the agent list");
+        };
+        assert_eq!(
+            notice.lines().collect::<Vec<_>>(),
+            [
+                format!(
+                    "Builder · {child} · paused by this chat · answering mail · unread: 1 to it, 1 from it · 1 open question"
+                )
+                .as_str(),
+                "Build the parser.",
+            ]
+        );
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

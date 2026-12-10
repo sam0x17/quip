@@ -218,7 +218,7 @@ pub(super) fn resolve<'a>(
             "{wanted} matches several agents: {}. Use more of the name or the ID.",
             several
                 .iter()
-                .map(|(id, name)| format!("{name} ({})", short(*id)))
+                .map(|(id, name)| format!("{name} ({id})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -253,7 +253,7 @@ pub(super) fn resolve<'a>(
     Err(format!("No agent of this chat is named {wanted}."))
 }
 
-/// The first eight characters of an ID, as the transcript shows it.
+/// The first eight characters of a mail ID, as the transcript shows it.
 pub(super) fn short(id: impl std::fmt::Display) -> String {
     id.to_string().chars().take(8).collect()
 }

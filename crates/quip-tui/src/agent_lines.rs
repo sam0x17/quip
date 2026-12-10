@@ -124,12 +124,9 @@ pub(crate) fn state_label(state: &MailState) -> String {
         MailState::Queued => "unread, waits for its next turn".into(),
         MailState::Held { reason } => format!("held: {}", hold_label(reason)),
         MailState::Deferred { until } => format!("deferred until {}", clock(*until)),
-        MailState::Staged => "being read".into(),
+        MailState::Staged => "staged".into(),
         MailState::Read => "read".into(),
-        MailState::Answered { answer } => format!(
-            "answered by {}",
-            answer.to_string().chars().take(8).collect::<String>()
-        ),
+        MailState::Answered { .. } => "answered".into(),
         MailState::Unknown => "unknown state".into(),
     }
 }
