@@ -2723,7 +2723,7 @@ async fn mcp_subcommands_wait_for_the_attach_connects_and_reconnects_for_their_a
 }
 
 #[tokio::test]
-async fn mcp_subcommands_say_when_the_daemon_is_gone() {
+async fn mcp_subcommands_skip_a_pending_receipt_and_say_when_the_daemon_is_gone() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
         drop(listener);
@@ -2733,8 +2733,19 @@ async fn mcp_subcommands_say_when_the_daemon_is_gone() {
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker.attached = Some(session.clone());
+        // A pending chat command receipt does not hold subcommands up.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
         // The manager's line promises a retry; a subcommand's answer does not.
-        worker.mcp_command(id, McpCommand::Logout(None));
+        worker
+            .handle(Action::McpCommand {
+                session_id: id,
+                command: McpCommand::Logout(None),
+            })
+            .await
+            .unwrap();
         assert_eq!(
             mcp_next(&mut rx, id).await,
             McpUpdate::View(Err(MCP_LOST.into()))
@@ -2746,12 +2757,15 @@ async fn mcp_subcommands_say_when_the_daemon_is_gone() {
                 view: Err("Lost connection to the Quip daemon.".into()),
             }
         );
-        worker.mcp_reconnect(McpReconnect {
-            session_id: id,
-            name: "notes".into(),
-            server: McpServerRef::Configured("notes".into()),
-            expected_attempt: 1,
-        });
+        worker
+            .handle(Action::McpReconnect(McpReconnect {
+                session_id: id,
+                name: "notes".into(),
+                server: McpServerRef::Configured("notes".into()),
+                expected_attempt: 1,
+            }))
+            .await
+            .unwrap();
         assert_eq!(
             mcp_next(&mut rx, id).await,
             McpUpdate::View(Err(MCP_LOST.into()))
@@ -2765,7 +2779,14 @@ async fn mcp_subcommands_say_when_the_daemon_is_gone() {
             }
         );
         // Commands for a chat that is not attached are dropped.
-        worker.mcp_command(SessionId::new(), McpCommand::Login(None));
+        worker
+            .handle(Action::McpCommand {
+                session_id: SessionId::new(),
+                command: McpCommand::Login(None),
+            })
+            .await
+            .unwrap();
+        assert!(worker.pending.is_some());
         assert!(
             tokio::time::timeout(Duration::from_millis(300), rx.recv())
                 .await
