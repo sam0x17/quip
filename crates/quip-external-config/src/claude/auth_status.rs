@@ -8,7 +8,7 @@
 //! (`fixtures/claude-2.1.340/auth-status`).
 
 use super::settings::plain_label;
-use crate::{EnvView, ExplicitQuery, SpawnError, Spawner};
+use crate::{EnvView, ExplicitQuery, SpawnError, Spawner, scrub::Scrubber};
 use serde::Deserialize;
 use std::fmt;
 
@@ -141,10 +141,16 @@ impl std::error::Error for AuthStatusError {}
 
 /// Runs `claude auth status --json` through an explicit spawner and parses
 /// it. Any exit status with parseable JSON is an answer: 2.1.340 exits 1
-/// when signed out.
-pub fn check(spawner: &dyn Spawner, env: &EnvView) -> Result<AuthStatus, AuthStatusError> {
+/// when signed out. `scrubber` holds the resolution's secrets
+/// (`ClaudeConfig::scrubber`, or [`Scrubber::from_env`] without the
+/// `credentials` feature); its stderr is scrubbed with them.
+pub fn check(
+    spawner: &dyn Spawner,
+    env: &EnvView,
+    scrubber: &Scrubber<'_>,
+) -> Result<AuthStatus, AuthStatusError> {
     let output = spawner
-        .run_explicit(ExplicitQuery::ClaudeAuthStatus, env)
+        .run_explicit(ExplicitQuery::ClaudeAuthStatus, env, scrubber)
         .map_err(AuthStatusError::Spawn)?;
     AuthStatus::parse(&output.stdout).ok_or(AuthStatusError::Unreadable {
         status: output.status,

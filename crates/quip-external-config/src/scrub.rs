@@ -15,8 +15,15 @@
 //! `PAT`, or that are on an explicit list, skipping values shorter than 8
 //! characters and paths. `quip_agent::secrets::KnownSecrets` applies the same
 //! rule to tool output.
+//!
+//! A [`Scrubber`] is the per-resolution form (EP §10.4): the snapshot's
+//! known secrets, the userinfo and query values of its endpoint and proxy
+//! URLs and the values of its custom headers, plus whatever a resolution
+//! adds, such as every credential `env` entry of the Claude settings layers
+//! (`ClaudeConfig::scrubber`).
 
 use crate::EnvView;
+use std::fmt;
 
 /// What a scrubbed value becomes.
 pub const REDACTED: &str = "<redacted>";
@@ -118,6 +125,129 @@ pub fn scrub(text: &str, secrets: &[&str]) -> String {
 /// Scrubs with the patterns and the snapshot's known secrets.
 pub fn scrub_with_env(text: &str, env: &EnvView) -> String {
     scrub(text, &env_secrets(env))
+}
+
+/// Variables whose value is a URL that can carry a password in its userinfo
+/// or a key in its query.
+pub const URL_SECRET_NAMES: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// Variables whose value is a list of `Name: value` header lines, each
+/// value a possible credential.
+pub const HEADER_SECRET_NAMES: &[&str] = &["ANTHROPIC_CUSTOM_HEADERS"];
+
+/// The known secrets of one resolution, borrowed from the snapshot and the
+/// resolution, and the credential-shape patterns. Its `Debug` shows only how
+/// many values it holds.
+#[derive(Clone, Default)]
+pub struct Scrubber<'a> {
+    known: Vec<&'a str>,
+}
+
+impl<'a> Scrubber<'a> {
+    /// The snapshot's values: [`env_secrets`] plus the parts
+    /// [`Self::add_env`] finds in URL and header variables.
+    pub fn from_env(env: &'a EnvView) -> Self {
+        let mut scrubber = Self::default();
+        for (name, value) in env.iter() {
+            if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
+                scrubber.add_env(name, value);
+            }
+        }
+        scrubber
+    }
+
+    /// Adds one variable's value: the whole value when the name marks a
+    /// credential ([`is_secret_name`]), the userinfo, password and query
+    /// values of a [`URL_SECRET_NAMES`] URL, and each header value of a
+    /// [`HEADER_SECRET_NAMES`] list. Values shorter than
+    /// [`MIN_SECRET_LEN`] and paths are kept but never matched.
+    pub fn add_env(&mut self, name: &str, value: &'a str) {
+        if is_secret_name(name) {
+            self.add(value);
+        }
+        if URL_SECRET_NAMES.contains(&name) {
+            for part in url_secret_parts(value) {
+                self.add(part);
+            }
+        }
+        if HEADER_SECRET_NAMES.contains(&name) {
+            for line in value.lines() {
+                if let Some((_, header)) = line.split_once(':') {
+                    self.add(header.trim());
+                }
+            }
+        }
+    }
+
+    /// Adds a value to match exactly.
+    pub fn add(&mut self, value: &'a str) {
+        if is_secret_value(value) && !self.known.contains(&value) {
+            self.known.push(value);
+        }
+    }
+
+    /// Adds every value `other` holds.
+    pub fn extend(&mut self, other: &Scrubber<'a>) {
+        for value in &other.known {
+            self.add(value);
+        }
+    }
+
+    /// How many values are matched.
+    pub fn len(&self) -> usize {
+        self.known.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
+    /// [`scrub`] with these values.
+    pub fn scrub(&self, text: &str) -> String {
+        scrub(text, &self.known)
+    }
+}
+
+impl fmt::Debug for Scrubber<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scrubber")
+            .field("known", &self.known.len())
+            .finish()
+    }
+}
+
+/// The userinfo, its password and each query value of a URL, as slices of
+/// it. The authority ends at the first `/`, `?`, `#` or `\`, as WHATWG
+/// URLs end it for http and https.
+fn url_secret_parts(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let Some((_, rest)) = value.split_once("://") else {
+        return parts;
+    };
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    if let Some((userinfo, _)) = rest[..end].rsplit_once('@') {
+        parts.push(userinfo);
+        if let Some((_, password)) = userinfo.split_once(':') {
+            parts.push(password);
+        }
+    }
+    if let Some((_, query)) = rest.split_once('?') {
+        let query = query.split('#').next().unwrap_or_default();
+        parts.extend(
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('=').map(|(_, value)| value)),
+        );
+    }
+    parts
 }
 
 /// The byte length of the leading run of characters that pass `keep`.
@@ -262,6 +392,44 @@ mod tests {
         assert_eq!(
             scrub_with_env("x QUIP-SCRUB-0123456789 QUIP-NOT-A-SECRET-01", &env),
             "x <redacted> QUIP-NOT-A-SECRET-01"
+        );
+    }
+
+    #[test]
+    fn a_scrubber_covers_url_userinfo_queries_and_header_values() {
+        let env = EnvView::from_vars([
+            ("API_KEY", "QUIP-SCRUB-0123456789"),
+            (
+                "HTTPS_PROXY",
+                "http://proxyuser:QUIP-PROXY-PASS-01@proxy.example:3128",
+            ),
+            (
+                "ANTHROPIC_BASE_URL",
+                "https://gw.example/v1?tenant=QUIP-QUERY-VALUE-01&x=1",
+            ),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "X-Gateway-Key: QUIP-HEADER-VALUE-01\nX-Team: core",
+            ),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+        ]);
+        let scrubber = Scrubber::from_env(&env);
+        assert_eq!(format!("{scrubber:?}"), "Scrubber { known: 5 }");
+        let text = "QUIP-SCRUB-0123456789 QUIP-PROXY-PASS-01 proxyuser:QUIP-PROXY-PASS-01 \
+                    QUIP-QUERY-VALUE-01 QUIP-HEADER-VALUE-01 core localhost,127.0.0.1 proxy.example";
+        assert_eq!(
+            scrubber.scrub(text),
+            "<redacted> <redacted> <redacted> \
+                    <redacted> <redacted> core localhost,127.0.0.1 proxy.example"
+        );
+        let mut extended = Scrubber::default();
+        extended.add("QUIP-ADDED-VALUE-0001");
+        extended.add("short");
+        extended.extend(&scrubber);
+        assert_eq!(extended.len(), 6);
+        assert_eq!(
+            url_secret_parts("https://gw.example\\@api.anthropic.com"),
+            Vec::<&str>::new()
         );
     }
 }

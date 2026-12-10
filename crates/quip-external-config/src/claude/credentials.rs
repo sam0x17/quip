@@ -34,7 +34,7 @@ use super::auth_status::{AuthStatus, LoginState};
 use super::env::{ClaudeEnv, EnvSource, IGNORED_WHEN_MANAGED_BY_HOST, effective, managed_by_host};
 use super::settings::{ClaudeLayerKind, ClaudeSettings, plain_label};
 use super::transport::LoginKind;
-use crate::{EnvView, FileKind, Fs, Notice, Platform, Secret, guidance, home_dir};
+use crate::{EnvView, FileKind, Fs, Notice, Platform, Secret, guidance, home_dir, scrub::Scrubber};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::{collections::BTreeMap, fmt, path::Path};
 
@@ -295,6 +295,20 @@ impl ClaudeConfig {
             env,
             secrets,
         }
+    }
+
+    /// The scrubber for this resolution's command stderr and error text
+    /// (EP §10.4): the snapshot's known secrets and every credential, proxy
+    /// and header value in the env blocks of the settings layers Quip
+    /// applied, whether or not the merge used it.
+    pub fn scrubber<'a>(&'a self, snapshot: &'a EnvView) -> Scrubber<'a> {
+        let mut scrubber = Scrubber::from_env(snapshot);
+        for (_, layer) in self.secrets.layers() {
+            for (name, value) in &layer.values {
+                scrubber.add_env(name, value.value());
+            }
+        }
+        scrubber
     }
 }
 

@@ -21,7 +21,7 @@
 //! `-p`, no `exec`, no `app-server`, no login commands, no `auth status
 //! --text` (it prints the base URL) and no catalog fetch without `--bundled`.
 
-use crate::{EnvView, scrub};
+use crate::{EnvView, scrub::Scrubber};
 use std::{
     collections::hash_map::RandomState,
     ffi::{OsStr, OsString},
@@ -180,8 +180,8 @@ pub struct ExplicitOutput {
     /// The exit status; `None` when a signal stopped the command.
     pub status: Option<i32>,
     pub stdout: Vec<u8>,
-    /// At most [`MAX_EXPLICIT_STDERR_BYTES`] of standard error, with known
-    /// secrets from the environment and token shapes redacted.
+    /// At most [`MAX_EXPLICIT_STDERR_BYTES`] of standard error, with the
+    /// caller's known secrets, the environment's and token shapes redacted.
     pub stderr: String,
 }
 
@@ -253,13 +253,16 @@ pub trait Spawner {
     }
 
     /// Runs an explicit-only query. Refused unless the implementation was
-    /// built for an explicit user action.
+    /// built for an explicit user action. Its stderr is scrubbed with
+    /// `scrubber` (the resolution's secrets, such as
+    /// `ClaudeConfig::scrubber`) as well as the view's own.
     fn run_explicit(
         &self,
         query: ExplicitQuery,
         env: &EnvView,
+        scrubber: &Scrubber<'_>,
     ) -> Result<ExplicitOutput, SpawnError> {
-        let _ = (query, env);
+        let _ = (query, env, scrubber);
         Err(SpawnError::NotAllowed)
     }
 }
@@ -336,6 +339,7 @@ impl Spawner for ProcessSpawner {
         &self,
         query: ExplicitQuery,
         env: &EnvView,
+        scrubber: &Scrubber<'_>,
     ) -> Result<ExplicitOutput, SpawnError> {
         if !self.explicit {
             return Err(SpawnError::NotAllowed);
@@ -373,7 +377,7 @@ impl Spawner for ProcessSpawner {
         Ok(ExplicitOutput {
             status: status.code(),
             stdout: finished.stdout,
-            stderr: scrubbed_stderr(&finished.stderr, env),
+            stderr: scrubbed_stderr(&finished.stderr, env, scrubber),
         })
     }
 }
@@ -388,10 +392,12 @@ fn is_child_session_variable(name: &OsStr) -> bool {
     })
 }
 
-/// Scrubs the captured window, then cuts it to
-/// [`MAX_EXPLICIT_STDERR_BYTES`] on a character boundary.
-fn scrubbed_stderr(bytes: &[u8], env: &EnvView) -> String {
-    let text = scrub::scrub_with_env(&String::from_utf8_lossy(bytes), env);
+/// Scrubs the captured window with the caller's secrets and the view's, then
+/// cuts it to [`MAX_EXPLICIT_STDERR_BYTES`] on a character boundary.
+fn scrubbed_stderr(bytes: &[u8], env: &EnvView, scrubber: &Scrubber<'_>) -> String {
+    let mut known = Scrubber::from_env(env);
+    known.extend(scrubber);
+    let text = known.scrub(&String::from_utf8_lossy(bytes));
     let mut end = text.len().min(MAX_EXPLICIT_STDERR_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;

@@ -11,6 +11,7 @@ use quip_external_config::{
         catalog::{self, CatalogSource, parse_catalog},
         layers::CodexConfigView,
     },
+    scrub::Scrubber,
     spawn::{
         MAX_CATALOG_STDOUT_BYTES, MAX_EXPLICIT_STDERR_BYTES, MAX_STDOUT_BYTES, claude_version,
         codex_version, find_program, parse_version,
@@ -621,17 +622,23 @@ fn explicit_queries_run_only_on_a_spawner_built_for_them() {
     let env = explicit_env(&sandbox, &fixture, &[]);
     // A plain spawner, and a fake that doesn't override the method, refuse.
     assert_eq!(
-        sandbox
-            .spawner()
-            .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env),
+        sandbox.spawner().run_explicit(
+            ExplicitQuery::ClaudeAuthStatus,
+            &env,
+            &Scrubber::from_env(&env)
+        ),
         Err(SpawnError::NotAllowed)
     );
     assert_eq!(
-        FakeSpawner::default().run_explicit(ExplicitQuery::ClaudeAuthStatus, &env),
+        FakeSpawner::default().run_explicit(
+            ExplicitQuery::ClaudeAuthStatus,
+            &env,
+            &Scrubber::from_env(&env)
+        ),
         Err(SpawnError::NotAllowed)
     );
     assert_eq!(
-        auth_status::check(&sandbox.spawner(), &env),
+        auth_status::check(&sandbox.spawner(), &env, &Scrubber::from_env(&env)),
         Err(AuthStatusError::Spawn(SpawnError::NotAllowed))
     );
     // The static path never runs it, even on an explicit spawner.
@@ -664,13 +671,17 @@ fn auth_status_runs_with_the_real_config_dir_outside_any_project() {
     let env = explicit_env(&sandbox, &fixture, &[("FAKE_CLAUDE_AUTH_EXIT", "1")]);
     let spawner = sandbox.spawner().allow_explicit_queries();
     let output = spawner
-        .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env)
+        .run_explicit(
+            ExplicitQuery::ClaudeAuthStatus,
+            &env,
+            &Scrubber::from_env(&env),
+        )
         .unwrap();
     assert_eq!(output.status, Some(1));
     assert_eq!(output.stdout, AUTH_NONE.as_bytes());
     assert_eq!(output.stderr, "");
     // Signed out exits 1 and is still an answer.
-    let status = auth_status::check(&spawner, &env).unwrap();
+    let status = auth_status::check(&spawner, &env, &Scrubber::from_env(&env)).unwrap();
     assert_eq!(status.login(), LoginState::SignedOut);
     let invocations = sandbox.invocations();
     assert_eq!(invocations.len(), 2);
@@ -688,7 +699,11 @@ fn auth_status_runs_with_the_real_config_dir_outside_any_project() {
     )
     .unwrap();
     let output = spawner
-        .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env)
+        .run_explicit(
+            ExplicitQuery::ClaudeAuthStatus,
+            &env,
+            &Scrubber::from_env(&env),
+        )
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let temp = std::fs::canonicalize(sandbox.temp()).unwrap();
@@ -705,7 +720,8 @@ fn every_auth_status_fixture_maps_to_a_login_state() {
     let fixture = sandbox.root.path().join("auth.json");
     for (name, text) in AUTH_FIXTURES {
         std::fs::write(&fixture, text).unwrap();
-        let status = auth_status::check(&spawner, &explicit_env(&sandbox, &fixture, &[])).unwrap();
+        let env = explicit_env(&sandbox, &fixture, &[]);
+        let status = auth_status::check(&spawner, &env, &Scrubber::from_env(&env)).unwrap();
         let expected = match name {
             "none" => LoginState::SignedOut,
             "claude-ai" => LoginState::Subscription,
@@ -785,7 +801,11 @@ fn auth_status_stderr_is_scrubbed_and_capped() {
         ],
     );
     let output = spawner
-        .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env)
+        .run_explicit(
+            ExplicitQuery::ClaudeAuthStatus,
+            &env,
+            &Scrubber::from_env(&env),
+        )
         .unwrap();
     assert_eq!(output.status, Some(2));
     // Scrubbed first, then cut: the key is redacted whole, not cut in two.
@@ -793,7 +813,7 @@ fn auth_status_stderr_is_scrubbed_and_capped() {
     assert_eq!(output.stderr, format!("{}<redacted> A", "w".repeat(500)));
     key.assert_absent("auth status stderr", &output.stderr);
     key.assert_absent("explicit output debug", format!("{output:?}"));
-    let error = auth_status::check(&spawner, &env).unwrap_err();
+    let error = auth_status::check(&spawner, &env, &Scrubber::from_env(&env)).unwrap_err();
     let AuthStatusError::Unreadable { status, stderr } = &error else {
         panic!("{error:?}");
     };
@@ -809,20 +829,22 @@ fn auth_status_stderr_is_scrubbed_and_capped() {
             &format!("failed: Bearer {} and {}", token.as_str(), key.as_str()),
         )],
     );
-    let error = auth_status::check(&spawner, &env).unwrap_err();
+    let error = auth_status::check(&spawner, &env, &Scrubber::from_env(&env)).unwrap_err();
     assert_eq!(
         error.to_string(),
         format!(
             "claude auth status printed no status (exit status 0): failed: Bearer <redacted> and {}",
             key.as_str()
         ),
-        "a value is redacted only when the environment names it or its shape gives it away"
+        "a value is redacted only when a known secret or its shape gives it away"
     );
     token.assert_absent("the check error", error.to_string());
     // A missing fixture is the fake's own failure, still with a status.
     let env = explicit_env(&sandbox, Path::new("/nonexistent"), &[]);
     assert_eq!(
-        auth_status::check(&spawner, &env).unwrap_err().to_string(),
+        auth_status::check(&spawner, &env, &Scrubber::from_env(&env))
+            .unwrap_err()
+            .to_string(),
         "claude auth status printed no status (exit status 93): fake claude: FAKE_CLAUDE_AUTH names no fixture"
     );
     // A hung command times out.
@@ -836,8 +858,87 @@ fn auth_status_stderr_is_scrubbed_and_capped() {
         .allow_explicit_queries()
         .with_timeout(std::time::Duration::from_millis(200));
     assert_eq!(
-        auth_status::check(&slow, &env),
+        auth_status::check(&slow, &env, &Scrubber::from_env(&env)),
         Err(AuthStatusError::Spawn(SpawnError::TimedOut))
     );
     assert_eq!(std::fs::read_dir(sandbox.temp()).unwrap().count(), 0);
+}
+
+/// The check's stderr is scrubbed with the resolution's secrets: values that
+/// live only in the env blocks of Claude settings, and the proxy and header
+/// values of the snapshot that the name rule misses.
+#[cfg(feature = "credentials")]
+#[test]
+fn auth_status_stderr_is_scrubbed_with_the_resolutions_secrets() {
+    use quip_external_config::{Platform, RootedFs, claude::credentials::ClaudeConfig};
+    let sandbox = Sandbox::new();
+    let spawner = sandbox.spawner().allow_explicit_queries();
+    let fixture = sandbox.root.path().join("auth.json");
+    std::fs::write(&fixture, "warning: not json").unwrap();
+    let settings_token = Sentinel::new();
+    let settings_header = Sentinel::new();
+    let settings_proxy = Sentinel::new();
+    let shell_proxy = Sentinel::new();
+    let shell_header = Sentinel::new();
+    let unknown = "QUIP-UNKNOWN-VALUE-0123456789";
+    let stderr = format!(
+        "token {} header {} proxy http://u:{}@settings.example shell http://u:{}@shell.example {} unknown {unknown}",
+        settings_token.as_str(),
+        settings_header.as_str(),
+        settings_proxy.as_str(),
+        shell_proxy.as_str(),
+        shell_header.as_str(),
+    );
+    let shell_proxy_url = format!("http://u:{}@shell.example:3128", shell_proxy.as_str());
+    let shell_headers = format!("X-Shell: {}", shell_header.as_str());
+    let env = explicit_env(
+        &sandbox,
+        &fixture,
+        &[
+            ("FAKE_CLAUDE_AUTH_STDERR", &stderr),
+            ("HTTPS_PROXY", &shell_proxy_url),
+            ("ANTHROPIC_CUSTOM_HEADERS", &shell_headers),
+        ],
+    );
+    std::fs::write(
+        sandbox.root.path().join("home/.claude/settings.json"),
+        serde_json::json!({"env": {
+            "ANTHROPIC_AUTH_TOKEN": settings_token.as_str(),
+            "ANTHROPIC_CUSTOM_HEADERS": format!("X-Upstream-Auth: {}", settings_header.as_str()),
+            "HTTP_PROXY": format!("http://u:{}@settings.example:3128", settings_proxy.as_str()),
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let fs = RootedFs::new(sandbox.root.path()).unwrap();
+    let config = ClaudeConfig::load(&fs, Path::new("/home/.claude"), Platform::Linux, &env);
+    // The snapshot alone covers the shell's proxy password and header value,
+    // but not what lives only in settings.
+    let error = auth_status::check(&spawner, &env, &Scrubber::from_env(&env))
+        .unwrap_err()
+        .to_string();
+    // (Whole values only: every sentinel starts with the same characters.)
+    assert!(!error.contains(shell_proxy.as_str()));
+    assert!(!error.contains(shell_header.as_str()));
+    assert!(error.contains(settings_token.as_str()));
+    // The resolution's scrubber covers all of them.
+    let scrubber = config.scrubber(&env);
+    assert!(!format!("{scrubber:?}").contains("QUIP-"));
+    let error = auth_status::check(&spawner, &env, &scrubber).unwrap_err();
+    let text = format!("{error}\n{error:?}");
+    for sentinel in [
+        &settings_token,
+        &settings_header,
+        &settings_proxy,
+        &shell_proxy,
+        &shell_header,
+    ] {
+        sentinel.assert_absent("the resolution-scrubbed error", &text);
+    }
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "claude auth status printed no status (exit status 0): token <redacted> header <redacted> proxy http://<redacted>@settings.example shell http://<redacted>@shell.example <redacted> unknown {unknown}"
+        )
+    );
 }
