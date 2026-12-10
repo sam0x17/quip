@@ -5,15 +5,20 @@
 //! `.quip/extensions/`. None of them may start until a trust decision admits
 //! that exact resource, so a decision binds to each definition as written and
 //! to the identity of every file the launch opens. This module records those
-//! identities and saves decisions in `<state>/trust/projects.json`. The
-//! daemon does not read project definitions or saved decisions yet, and it
-//! refuses the protocol's trust requests.
+//! identities, saves decisions in `<state>/trust/projects.json` and resolves
+//! them for a chat. The daemon does not read project definitions or saved
+//! decisions yet, and it refuses the protocol's trust requests.
 
+mod evaluate;
 mod identity;
 mod mcp_config;
 mod scan;
 mod store;
 
+pub use evaluate::{
+    ChoiceChat, ChoiceOutcome, EvaluatedEntry, Evaluation, apply_choice, child_directory, evaluate,
+    evaluate_child, evaluate_directory, folder_decision,
+};
 pub use identity::{FileRef, IdentityCache};
 pub use scan::{
     EntryState, ProjectEntry, ProjectLaunch, ProjectScan, ResolvedEntry, ScanError, ScanInput,
