@@ -1151,7 +1151,10 @@ fakes against the real client, does not reach crates that use it.
 - `oracle`, `ledger` and `canary`: byte-exact document checks, a hidden
   temporary-file rule, directory snapshots, an effect ledger that counts side
   effects, and canary secrets with a scan over files, trees and captured
-  output for every common encoding of them.
+  output for every common encoding of them. SQLite can split a stored value
+  across pages where a byte scan cannot see it, so the scan will not call a
+  canary absent from a SQLite database or log; exclude those files and check
+  their rows.
 
 `fixture_bin(package, name)` returns a binary from any workspace package. The
 first call in a test process runs `cargo build --offline --locked` into

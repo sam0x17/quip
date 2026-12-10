@@ -1,4 +1,14 @@
 //! Canary secrets and a scanner that proves no encoding of them leaked.
+//!
+//! The scan compares bytes, so it finds an occurrence only where the bytes
+//! are contiguous. SQLite breaks that assumption: a value longer than a page
+//! continues on overflow pages that each start with a 4-byte page pointer,
+//! and a write-ahead log puts a 24-byte header before each page. A canary
+//! placed across one of those boundaries is not in the file as one run of
+//! bytes (about 1% of placements in a 15 KB value with 4 KiB pages).
+//! [`SecretScan::assert_absent`] therefore refuses to call a canary absent
+//! from a SQLite database, write-ahead log or rollback journal; exclude those
+//! files and check their rows instead.
 
 use base64::{
     Engine,
@@ -155,7 +165,8 @@ fn percent(bytes: &[u8], digits: &[u8; 16], form: bool) -> Vec<u8> {
 }
 
 /// Searches files, directory trees and captured bytes for every variant of a
-/// set of canaries.
+/// set of canaries. See the [module documentation](self) for the SQLite files
+/// a byte scan cannot clear.
 #[derive(Clone, Debug, Default)]
 pub struct SecretScan {
     sources: Vec<Source>,
@@ -193,6 +204,43 @@ impl fmt::Display for Hit {
 }
 
 const CHUNK: usize = 64 * 1024;
+
+/// How many leading bytes [`sqlite_kind`] reads.
+const HEAD: usize = 16;
+
+/// A scanned source in which SQLite may have split a value.
+struct Paged {
+    source: String,
+    kind: &'static str,
+}
+
+/// The kind of SQLite file a source is, from its first bytes or, for a log
+/// whose header SQLite has not written yet, from the file name.
+fn sqlite_kind(head: &[u8], path: Option<&Path>) -> Option<&'static str> {
+    const WAL: [[u8; 4]; 2] = [[0x37, 0x7f, 0x06, 0x82], [0x37, 0x7f, 0x06, 0x83]];
+    const JOURNAL: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    if head.starts_with(b"SQLite format 3\0") {
+        return Some("SQLite database");
+    }
+    if WAL.iter().any(|magic| head.starts_with(magic)) {
+        return Some("SQLite write-ahead log");
+    }
+    if head.starts_with(&JOURNAL) {
+        return Some("SQLite rollback journal");
+    }
+    // A rollback journal's header stays zero until SQLite syncs it. An empty
+    // log holds nothing.
+    let name = path?.file_name()?.to_string_lossy();
+    if head.is_empty() {
+        None
+    } else if name.ends_with("-wal") {
+        Some("SQLite write-ahead log")
+    } else if name.ends_with("-journal") {
+        Some("SQLite rollback journal")
+    } else {
+        None
+    }
+}
 
 struct Needle<'a> {
     canary: &'a str,
@@ -235,7 +283,15 @@ impl SecretScan {
 
     /// Every occurrence of every variant of `canaries`. A missing file or
     /// directory source panics, so a mistyped path cannot pass a scan.
+    ///
+    /// An occurrence that SQLite split across pages is not among the hits;
+    /// use [`SecretScan::assert_absent`] to prove absence.
     pub fn hits(&self, canaries: &[Canary]) -> Vec<Hit> {
+        self.search(canaries).0
+    }
+
+    /// The hits, and the sources in which SQLite may have split a value.
+    fn search(&self, canaries: &[Canary]) -> (Vec<Hit>, Vec<Paged>) {
         let needles: Vec<Needle<'_>> = canaries
             .iter()
             .flat_map(|canary| {
@@ -250,18 +306,30 @@ impl SecretScan {
             })
             .collect();
         let mut hits = Vec::new();
+        let mut paged = Vec::new();
+        let mut note = |head: &[u8], source: &str, path: Option<&Path>| {
+            if let Some(kind) = sqlite_kind(head, path) {
+                paged.push(Paged {
+                    source: source.to_owned(),
+                    kind,
+                });
+            }
+        };
         for source in &self.sources {
             match source {
                 Source::Bytes(label, bytes) => {
-                    scan(&mut bytes.as_slice(), label, &needles, &mut hits)
+                    let head = scan(&mut bytes.as_slice(), label, &needles, &mut hits)
                         .expect("reading memory cannot fail");
+                    note(&head, label, None);
                 }
                 Source::File(path) => {
                     let mut file = File::open(path).unwrap_or_else(|error| {
                         panic!("cannot open scan source {path:?}: {error}")
                     });
-                    scan(&mut file, &path.to_string_lossy(), &needles, &mut hits)
+                    let label = path.to_string_lossy();
+                    let head = scan(&mut file, &label, &needles, &mut hits)
                         .unwrap_or_else(|error| panic!("cannot read {path:?}: {error}"));
+                    note(&head, &label, Some(path));
                 }
                 Source::Dir(path) => {
                     let root = fs::canonicalize(path).unwrap_or_else(|error| {
@@ -278,23 +346,42 @@ impl SecretScan {
                             Err(error) if error.kind() == ErrorKind::NotFound => continue,
                             Err(error) => panic!("cannot open {file:?}: {error}"),
                         };
-                        scan(&mut reader, &file.to_string_lossy(), &needles, &mut hits)
+                        let label = file.to_string_lossy();
+                        let head = scan(&mut reader, &label, &needles, &mut hits)
                             .unwrap_or_else(|error| panic!("cannot read {file:?}: {error}"));
+                        note(&head, &label, Some(&file));
                     }
                 }
             }
         }
-        hits
+        (hits, paged)
     }
 
     /// Panics, listing every occurrence, if any variant of any canary appears.
+    ///
+    /// Also panics if a source is a SQLite database, write-ahead log or
+    /// rollback journal, which can hold a canary split across pages where no
+    /// byte scan sees it (see the [module documentation](self)). Exclude such
+    /// files from directory scans and check their rows instead.
     pub fn assert_absent(&self, canaries: &[Canary]) {
-        let hits = self.hits(canaries);
+        let (hits, paged) = self.search(canaries);
         assert!(
             hits.is_empty(),
             "{} canary occurrence(s) found:\n{}",
             hits.len(),
             lines(&hits)
+        );
+        let paged: Vec<String> = paged
+            .iter()
+            .map(|file| format!("  {} ({})", file.source, file.kind))
+            .collect();
+        assert!(
+            paged.is_empty(),
+            "a byte scan cannot show that the canaries are absent from {} SQLite file(s), \
+             which can split a value across pages; exclude them and check their rows \
+             instead:\n{}",
+            paged.len(),
+            paged.join("\n")
         );
     }
 
@@ -360,13 +447,14 @@ fn lines(hits: &[Hit]) -> String {
 
 /// Searches `reader` in chunks that overlap by one byte less than the longest
 /// needle, so an occurrence split across two reads is found exactly once, and
-/// appends the occurrences in offset order.
+/// appends the occurrences in offset order. Returns the source's first
+/// [`HEAD`] bytes, or all of them if it is shorter.
 fn scan(
     reader: &mut impl Read,
     source: &str,
     needles: &[Needle<'_>],
     hits: &mut Vec<Hit>,
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
     let longest = needles
         .iter()
         .map(|needle| needle.bytes.len())
@@ -374,6 +462,7 @@ fn scan(
         .unwrap_or(1);
     let first = hits.len();
     let mut window = Vec::with_capacity(CHUNK + longest);
+    let mut head = Vec::with_capacity(HEAD);
     let mut base = 0_u64;
     loop {
         let carried = window.len();
@@ -388,8 +477,10 @@ fn scan(
         window.truncate(carried + read);
         if read == 0 {
             hits[first..].sort_by_key(|hit| hit.offset);
-            return Ok(());
+            return Ok(head);
         }
+        let missing = HEAD - head.len();
+        head.extend(&window[carried..][..read.min(missing)]);
         for needle in needles {
             let length = needle.bytes.len();
             for (start, candidate) in window.windows(length).enumerate() {

@@ -387,3 +387,82 @@ fn exclusions_and_missing_sources() {
     });
     assert!(message.contains("is not a directory"), "{message}");
 }
+
+#[test]
+fn absence_is_not_claimed_for_sqlite_files_that_can_split_a_value() {
+    let dirs = RuntimeDirs::new("canary-sqlite");
+    let state = &dirs.state;
+    let canary = Canary::new("journal");
+    let value = canary.value.as_bytes();
+    // A long value continues on an overflow page whose first four bytes
+    // point to the next one, so the stored canary is not one run of bytes.
+    let mut database = b"SQLite format 3\0".to_vec();
+    database.resize(4096, 0);
+    database.extend(&value[..20]);
+    database.resize(8192, 0);
+    database.extend([0, 0, 0, 4]);
+    database.extend(&value[20..]);
+    let journal = state.join("journal.sqlite3");
+    fs::write(&journal, &database).unwrap();
+    let mut wal = vec![0x37, 0x7f, 0x06, 0x82];
+    wal.resize(32 + 24 + 4096, 0);
+    fs::write(state.join("journal.sqlite3-wal"), &wal).unwrap();
+    // SQLite writes a rollback journal's header only when it syncs it.
+    fs::write(state.join("journal.sqlite3-journal"), [0; 512]).unwrap();
+    // An empty log holds nothing, and other files are scanned as before.
+    fs::write(state.join("other.sqlite3-wal"), "").unwrap();
+    fs::write(state.join("notes.txt"), "clean\n").unwrap();
+
+    let scan = SecretScan::new().dir(state);
+    assert_eq!(scan.hits(std::slice::from_ref(&canary)), []);
+    let message = refusal(|| scan.assert_absent(std::slice::from_ref(&canary)));
+    assert!(message.contains("3 SQLite file(s)"), "{message}");
+    for listed in [
+        "journal.sqlite3 (SQLite database)",
+        "journal.sqlite3-wal (SQLite write-ahead log)",
+        "journal.sqlite3-journal (SQLite rollback journal)",
+    ] {
+        assert!(message.contains(listed), "{listed}: {message}");
+    }
+    assert!(!message.contains("other.sqlite3-wal"), "{message}");
+    assert!(!message.contains("notes.txt"), "{message}");
+
+    // Files and captured bytes are recognized by their headers, whatever
+    // their names.
+    let mut checksummed_wal = vec![0x37, 0x7f, 0x06, 0x83];
+    checksummed_wal.resize(32, 0);
+    let mut hot_journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    hot_journal.resize(512, 0);
+    let copy = dirs.cwd.join("copy.bin");
+    fs::write(&copy, &database).unwrap();
+    for (scan, expected) in [
+        (SecretScan::new().file(&copy), "copy.bin (SQLite database)"),
+        (
+            SecretScan::new().bytes("log", checksummed_wal),
+            "log (SQLite write-ahead log)",
+        ),
+        (
+            SecretScan::new().bytes("hot", hot_journal),
+            "hot (SQLite rollback journal)",
+        ),
+    ] {
+        let message = refusal(|| scan.assert_absent(std::slice::from_ref(&canary)));
+        assert!(message.contains(expected), "{expected}: {message}");
+    }
+
+    // Excluding the SQLite files leaves a scan that can pass, and one that
+    // finds the canary whole reports it as a leak first.
+    let without_sqlite = || {
+        SecretScan::new()
+            .dir(state)
+            .exclude(&journal)
+            .exclude(state.join("journal.sqlite3-wal"))
+            .exclude(state.join("journal.sqlite3-journal"))
+    };
+    without_sqlite().assert_absent(std::slice::from_ref(&canary));
+    database.extend(value);
+    fs::write(&journal, &database).unwrap();
+    let message = refusal(|| scan.assert_absent(std::slice::from_ref(&canary)));
+    assert!(message.contains("1 canary occurrence(s)"), "{message}");
+    assert!(message.contains("journal.sqlite3 at byte"), "{message}");
+}

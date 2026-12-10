@@ -54,7 +54,10 @@ Base modules:
   base64 at each of the three alignments a larger encoded document can give
   it, and the `NAME=value\0` environment entry) and reports each
   occurrence's source and byte offset. Symbolic links, FIFOs and devices are
-  not read, and a missing source fails the scan rather than passing it.
+  not read, and a missing source fails the scan rather than passing it. The
+  scan finds only contiguous bytes, and SQLite can split a long value across
+  overflow pages and log frames, so `assert_absent` refuses SQLite databases,
+  write-ahead logs and rollback journals. Exclude them and check their rows.
 
 The `quip-pty-exec PROGRAM [ARGS...]` binary starts a new session, makes its
 standard input (a pseudo-terminal) the controlling terminal and replaces
