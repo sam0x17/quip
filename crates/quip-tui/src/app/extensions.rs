@@ -15,6 +15,7 @@ impl App {
     /// A list the client could not fetch is recorded under `[Extension issues]`
     /// without replacing the status line.
     pub(super) fn set_extension_commands(&mut self, result: Result<ExtensionCommandList, String>) {
+        self.extension_commands_listed();
         let (commands, mut diagnostics, quiet) = match result {
             Ok(list) => (list.commands, list.diagnostics, false),
             Err(message) => (
@@ -58,6 +59,7 @@ impl App {
         &mut self,
         result: Result<ExtensionCommandList, String>,
     ) {
+        self.extension_commands_listed();
         if let Ok(list) = result {
             let status = std::mem::take(&mut self.status);
             self.set_extension_commands(Ok(list));

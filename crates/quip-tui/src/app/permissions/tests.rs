@@ -599,3 +599,81 @@ async fn the_warning_goes_once_the_permissions_are_full() {
     settle(&mut app, &actions).await;
     assert!(warnings(&mut app).is_empty());
 }
+
+/// T26: a change from another terminal reaches an idle chat without a run
+/// stopping. Typing a command the list does not have yet lists the
+/// commands again and keeps the draft; a change to the settings file is
+/// seen by its stamp.
+#[tokio::test]
+async fn an_idle_chat_lists_commands_again_after_a_change_elsewhere() {
+    let host = Host::new(AgentPermissions::RESEARCH);
+    let mut app = with_host(&host);
+    let id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    app.update(Update::ExtensionCommands {
+        session_id: id,
+        result: Ok(restricted()),
+    });
+    // `quip settings permissions full` in a shell, with no run here.
+    *host.saved.lock().unwrap() = Some(AgentPermissions::FULL);
+    app.editor.set_text("/hello Ada").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert_eq!(refreshed(&mut messages), Some(id));
+    assert_eq!(
+        app.status,
+        "Agent permissions changed; listing extension commands again. Try /hello again in a \
+         moment."
+    );
+    assert_eq!(app.editor.text(), "/hello Ada");
+    // Until the list arrives, the command is not called unknown.
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert!(
+        app.status.starts_with("Agent permissions changed;"),
+        "{}",
+        app.status
+    );
+    assert_eq!(refreshed(&mut messages), None);
+    app.update(Update::ExtensionCommandsRefreshed {
+        session_id: id,
+        result: Ok(hello()),
+    });
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert!(matches!(
+        messages.try_recv(),
+        Ok(Action::RunExtensionCommand(request)) if request.command == "hello"
+    ));
+    // A command no extension has is unknown, as before.
+    app.update(Update::ExtensionCommand {
+        session_id: id,
+        command: "hello".into(),
+        result: Err("done".into()),
+    });
+    app.editor.set_text("/nothing").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert_eq!(app.status, "Unknown command /nothing. Type / for commands.");
+
+    // The settings file's stamp: no change, no check; a save, one check.
+    let root = tempfile::tempdir().unwrap();
+    app.paths =
+        Some(RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap());
+    std::fs::create_dir_all(root.path().join("config")).unwrap();
+    let file = root.path().join("config/settings.toml");
+    std::fs::write(&file, "schema_version = 1\n").unwrap();
+    reattach(&mut app);
+    assert!(!app.watch_permissions());
+    *host.saved.lock().unwrap() = Some(AgentPermissions::NO_SHELL);
+    std::fs::write(&file, "schema_version = 1\n# saved elsewhere\n").unwrap();
+    assert!(app.watch_permissions());
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), Some(id));
+    assert!(!app.watch_permissions());
+    // Opening the `/` menu checks the stamp too.
+    *host.saved.lock().unwrap() = Some(AgentPermissions::FULL);
+    std::fs::remove_file(&file).unwrap();
+    app.editor.set_text("").unwrap();
+    press(&mut app, KeyCode::Char('/'), &actions);
+    assert!(app.input.menu.open());
+    assert!(app.permissions_pending());
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), Some(id));
+}

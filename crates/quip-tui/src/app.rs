@@ -135,6 +135,10 @@ pub(crate) async fn run(
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Saved agent permissions another terminal changed reach this chat's
+    // extension commands within a second, also while it is idle.
+    let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
+    settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
@@ -181,6 +185,9 @@ pub(crate) async fn run(
             }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
+            }
+            _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
+                dirty |= app.watch_permissions();
             }
             event = events.next() => match event {
                 Some(Ok(event)) => {
@@ -1904,6 +1911,12 @@ impl App {
                 .any(|(name, _)| command.strip_prefix('/') == Some(*name)) =>
             {
                 self.status = format!("{command} is unavailable in this build.");
+            }
+            _ if self.relisting_extension_commands(actions) => {
+                self.status = format!(
+                    "Agent permissions changed; listing extension commands again. Try {command} again in a moment."
+                );
+                return false;
             }
             _ => {
                 self.status = format!("Unknown command {command}. Type / for commands.");

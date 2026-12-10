@@ -15,7 +15,8 @@ use crate::{
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use quip_types::{AgentFileAccess, AgentPermissions, Run, RunState};
+use quip_runtime::RuntimePaths;
+use quip_types::{AgentFileAccess, AgentPermissions, Run, RunState, SessionId};
 use ratatui::text::{Line, Span};
 use tokio::sync::{mpsc, oneshot};
 
@@ -36,9 +37,34 @@ pub(super) struct Permissions {
     /// next poll, after a run stops or `/settings` saves: another terminal
     /// or `quip settings permissions` may have changed them.
     check: bool,
+    /// The settings file's stamp when the saved permissions were last read,
+    /// which every save and hand edit changes.
+    stamp: Option<Stamp>,
+    /// The chat whose extension commands are being listed again after the
+    /// permissions changed, until the list arrives.
+    relisting: Option<SessionId>,
     /// The warning that opening the chat added to the transcript, which a
     /// change to full permissions removes.
     warning: Option<String>,
+}
+
+/// The settings file's device, inode, size and timestamps, as the daemon's
+/// watch of goal work waiting for a permission reads them; `None` while the
+/// file is absent.
+type Stamp = Option<(u64, u64, u64, i64, i64, i64, i64)>;
+
+fn stamp(paths: &RuntimePaths) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(paths.config.join("settings.toml")).ok()?;
+    Some((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
 }
 
 pub(super) struct Selector {
@@ -363,9 +389,11 @@ impl App {
     /// says, gets one warning line; under full permissions nothing is shown,
     /// so the screen stays Pi's.
     pub(super) fn permissions_attached(&mut self) {
+        self.permissions.stamp = self.paths.as_ref().map(stamp);
         let saved = self.agent_permissions();
         self.permissions.listed_under = saved;
         self.permissions.check = false;
+        self.permissions.relisting = None;
         self.permissions.warning = None;
         if self
             .session
@@ -411,6 +439,38 @@ impl App {
         warning.is_some()
     }
 
+    /// Checks the saved permissions at the next poll when the settings file
+    /// changed since they were last read, as when another terminal or `quip
+    /// settings permissions` saved it. It costs one `stat`, so the terminal
+    /// calls it every second while a chat is open and as the `/` menu opens.
+    /// Returns whether a check is due.
+    pub(super) fn watch_permissions(&mut self) -> bool {
+        if self.session.is_none() || self.settings_source.is_none() {
+            return false;
+        }
+        let Some(paths) = &self.paths else {
+            return false;
+        };
+        if self.permissions.stamp != Some(stamp(paths)) {
+            self.permissions.check = true;
+        }
+        self.permissions.check
+    }
+
+    /// Whether the chat's extension commands are being listed again after
+    /// the permissions changed, reading the saved permissions first: a
+    /// command not listed yet may be one of them.
+    pub(super) fn relisting_extension_commands(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        self.check_saved_permissions(actions);
+        let session = self.session.as_ref().map(|session| session.id);
+        session.is_some() && self.permissions.relisting == session
+    }
+
+    /// The chat's commands arrived, listed under the permissions in force.
+    pub(super) fn extension_commands_listed(&mut self) {
+        self.permissions.relisting = None;
+    }
+
     /// Checks the saved permissions at the next poll when `next` replaces a
     /// run that was running.
     pub(super) fn permissions_after_run(&mut self, next: Option<&Run>) {
@@ -442,12 +502,14 @@ impl App {
                 .is_ok()
         {
             self.permissions.listed_under = now;
+            self.permissions.relisting = Some(session.id);
         }
     }
 
     /// Reads the saved permissions and lists the extension commands again
     /// when they changed. Returns whether the transcript changed.
     fn check_saved_permissions(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        self.permissions.stamp = self.paths.as_ref().map(stamp);
         let now = self.agent_permissions();
         self.relist_extension_commands(actions, now);
         now == Some(AgentPermissions::FULL) && self.permissions_now_full()
