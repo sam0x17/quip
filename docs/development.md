@@ -389,7 +389,9 @@ no command runs them yet:
   into the probe router's process group and every other process,
   `MemAvailable`, memory pressure, the swap-in and swap-out counters, and
   the probe worker's resident memory and `/proc/<pid>/io` `read_bytes`. The
-  worker is known by its start time, so a reused PID is never read as it. A
+  Mac engine, the worker and the router's group leader are known by the
+  start time they had when the sampler was told about them, so a reused PID
+  is never taken for one, and one that had already exited is never read. A
   value that cannot be read is left out of the sample. Samples hold numbers,
   PIDs and command names only.
 - Start gates over at least three samples spanning 10 seconds. A Mac probe
@@ -399,8 +401,9 @@ no command runs them yet:
   16 GiB of `MemAvailable` and memory pressure `some avg10` under 5 in every
   sample; a kernel without pressure information skips that condition. An
   automatic probe also needs `fincore` to find at least 90% of the weights
-  in the page cache, and unknown residency counts as cold. A refusal lists
-  every unmet condition once, with its worst value.
+  in the page cache, and unknown residency, including no weight files at
+  all, counts as cold. A refusal lists every unmet condition once, with its
+  worst value.
 - Abort rules for each new sample. A Mac step stops when the free level
   falls under 12%, the footprint peak passes the budget `B`, swap grows by
   more than 1 GiB, or the other backend loads a model. `B` is the smaller of
@@ -414,9 +417,18 @@ no command runs them yet:
   for 10 seconds. Swap-out alone never stops a step, since cold loads in the
   qualification swapped out up to 5 GiB while over 37 GiB stayed available.
   A value unreadable in two samples in a row stops a step; one failed read
-  does not. Another compute process stops the probe engine at once; every
-  other abort cancels the request and stops the engine only if its memory
-  keeps rising for 2 seconds.
+  does not, and a sample that could not read the GPU at all lacks its free
+  memory too. Another compute process stops the probe engine at once; every
+  other abort cancels the request. From 2 seconds after the cancel, the
+  engine is stopped when the latest sample is still under 12% free or over
+  `B` with its current footprint on a Mac, or under the GPU reserve or
+  8 GiB available on Linux, when one of those values stays unreadable, or
+  once the probe's memory rises more than 64 MiB past the most it reached in
+  those 2 seconds: the footprint on a Mac, and the probe's VRAM, the GPU
+  memory in use and the worker's resident memory on Linux. The bar is that
+  most, not a steady rise, because a prefill that frees buffers after each
+  chunk grows in a sawtooth, and whether a backend abandons a cancelled
+  prefill is unverified.
 - Load costs. Before a Linux load, `fincore` predicts it warm, with at least
   90% of the files in the page cache, cold, or unknown. After it, the
   worker's `read_bytes` decides: a load that read at least 10% of the files
