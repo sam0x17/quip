@@ -9,8 +9,8 @@ use crossterm::{
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
     terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode,
+        BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
+        LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     },
 };
 use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text::Line};
@@ -88,21 +88,27 @@ pub(crate) struct TerminalGuard {
 /// the next one. The cursor rests at the start of the row after the document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InlinePlan {
-    /// The document and width are unchanged.
+    /// The document and terminal size are unchanged.
     Unchanged,
     /// Same width and row count: repaint these rows where they stand.
     InPlace(Vec<usize>),
     /// Move up `rewind` rows, clear to the end of the screen and print the
     /// document from row `from`.
     From { rewind: usize, from: usize },
+    /// Pi's full render: clear the screen and scrollback, then print the
+    /// whole document from the top of the screen, in one synchronized
+    /// update.
+    Full,
 }
 
-/// The document regular mode last printed, the width it printed it at, and
-/// how many of its last rows are still on the screen above the cursor.
+/// The document regular mode last printed, the terminal size it printed it
+/// at, and how many of its last rows are still on the screen above the
+/// cursor.
 #[derive(Default)]
 pub(crate) struct Inline {
     previous: Vec<Line<'static>>,
     width: u16,
+    height: u16,
     on_screen: usize,
 }
 
@@ -115,46 +121,56 @@ impl Inline {
         self.on_screen.min(usize::from(height.saturating_sub(1)))
     }
 
+    /// How many of the document's last rows are on the screen after the last
+    /// update.
+    pub(crate) fn on_screen(&self) -> usize {
+        self.on_screen
+    }
+
     /// How many of the document's last rows `plan` leaves on the screen.
     fn on_screen_after(&self, plan: &InlinePlan, height: u16, length: usize) -> usize {
+        let fits = usize::from(height.saturating_sub(1));
         let window = self.window(height);
         match *plan {
             InlinePlan::Unchanged | InlinePlan::InPlace(_) => window,
             // The rows left above the cursor, then the printed rows, of which
             // the screen keeps at most `height - 1` above the cursor.
-            InlinePlan::From { rewind, from } => {
-                (window - rewind + (length - from)).min(usize::from(height.saturating_sub(1)))
-            }
+            InlinePlan::From { rewind, from } => (window - rewind + (length - from)).min(fits),
+            InlinePlan::Full => length.min(fits),
         }
     }
 
-    /// Plan the update to `lines` on a `width` x `height` terminal. Only rows
-    /// inside the window can be rewritten where they stand. A change above it
-    /// stays as it was in scrollback, a gap only a full reprint closes (P5);
-    /// when the screen would then show less of the new document than fits,
-    /// the planner rewinds the window and prints the document again from the
-    /// change, or its last screenful, below the rows already in scrollback.
+    /// Plan the update to `lines` on a `width` x `height` terminal. Rows
+    /// inside the window are rewritten where they stand. As in Pi's
+    /// `doRender`, a change above the window, or a new terminal size, takes
+    /// a full render, since rows in scrollback cannot be rewritten. Clearing
+    /// to an empty document, as before suspending, only rewinds.
     pub(crate) fn plan(&self, width: u16, height: u16, lines: &[Line<'static>]) -> InlinePlan {
-        let same_width = width == self.width;
-        if same_width && lines == self.previous.as_slice() {
+        let resized = !self.previous.is_empty() && (width != self.width || height != self.height);
+        if !resized && lines == self.previous.as_slice() {
             return InlinePlan::Unchanged;
         }
-        let prefix = if same_width {
+        let prefix = if resized {
+            0
+        } else {
             self.previous
                 .iter()
                 .zip(lines)
                 .take_while(|(old, new)| old == new)
                 .count()
-        } else {
-            0
         };
         let window = self.window(height);
-        let plan = if same_width && self.previous.len() == lines.len() {
+        if !self.previous.is_empty()
+            && !lines.is_empty()
+            && (resized || prefix < self.previous.len() - window)
+        {
+            return InlinePlan::Full;
+        }
+        if self.previous.len() == lines.len() {
             // For in-place changes (including header animation), repaint only
-            // changed visible rows. Leave the shell cursor below the document.
-            let start = prefix.max(lines.len().saturating_sub(window));
+            // changed rows. Leave the shell cursor below the document.
             InlinePlan::InPlace(
-                (start..lines.len())
+                (prefix..lines.len())
                     .filter(|&index| self.previous[index] != lines[index])
                     .collect(),
             )
@@ -162,17 +178,7 @@ impl Inline {
             let rewind = (self.previous.len() - prefix).min(window);
             let from = (self.previous.len() - rewind).min(lines.len());
             InlinePlan::From { rewind, from }
-        };
-        let fits = lines.len().min(usize::from(height.saturating_sub(1)));
-        if prefix < self.previous.len() - window
-            && self.on_screen_after(&plan, height, lines.len()) < fits
-        {
-            return InlinePlan::From {
-                rewind: window,
-                from: prefix.max(lines.len() - fits),
-            };
         }
-        plan
     }
 
     /// Plan and write the update to `lines`, then remember them.
@@ -189,6 +195,7 @@ impl Inline {
         if plan != InlinePlan::Unchanged {
             self.previous = lines;
             self.width = width;
+            self.height = height;
         }
         Ok(plan)
     }
@@ -217,6 +224,22 @@ fn write_plan(
             }
             queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
             write_rows(output, width, &lines[from..])
+        }
+        InlinePlan::Full => {
+            // Pi's order: clear the screen, home, then clear the scrollback.
+            queue!(
+                output,
+                BeginSynchronizedUpdate,
+                Clear(ClearType::All),
+                MoveTo(0, 0),
+                Clear(ClearType::Purge)
+            )?;
+            for line in lines {
+                write_row(output, width, line)?;
+                queue!(output, Print("\r\n"))?;
+            }
+            queue!(output, EndSynchronizedUpdate)?;
+            output.flush()
         }
     }
 }
@@ -278,15 +301,17 @@ impl TerminalGuard {
         Ok(())
     }
 
+    /// Draw `lines` in regular mode and return how many of their last rows
+    /// are on the screen.
     pub fn draw_inline(
         &mut self,
         width: u16,
         height: u16,
         lines: Vec<Line<'static>>,
-    ) -> Result<(), TuiError> {
+    ) -> Result<usize, TuiError> {
         self.inline
             .draw(&mut io::stdout().lock(), width, height, lines)?;
-        Ok(())
+        Ok(self.inline.on_screen())
     }
 
     pub fn finish(

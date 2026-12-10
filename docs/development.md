@@ -908,7 +908,9 @@ while keeping recent messages and the original transcript. Optional
 instructions guide the summary. Press Esc during compaction to cancel.
 
 Use `--tui-mode=regular` to keep the chat on the main terminal screen.
-The resume picker opens on that screen
+As in Pi, a change to rows that have scrolled into scrollback, such as Ctrl+O
+or Ctrl+T on a long chat, and a terminal resize clear the screen and
+scrollback and print the whole chat again. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
 In-chat MCP server controls are in development.
@@ -1223,21 +1225,23 @@ edit's display facts with each history page and answers the patch the terminal
 asks for, so the edit shows its diff.
 
 Regular mode has its own model test. The inline renderer plans each update
-(unchanged, rows repainted in place, or a reprint from a row) and then writes
-it. Tests in `crates/quip-tui/src/terminal/model.rs` and the baseline walk,
-which draws after every update and key as the run loop does, feed the written
-bytes to a small terminal with scrollback and check that it shows exactly the
-document after each update. The cursor can climb only over the document rows
-still on the screen: at most one row less than the terminal's height, and fewer
-after the document shrinks, because the rows above it have scrolled into
-scrollback. A change above that window, such as Ctrl+O on a long chat, cannot
-be redrawn where it stands, so scrollback keeps the old rows. When the screen
-would then show less of the document than fits, the document is printed again
-below them, from the change or from its last screenful. The tests record that
-gap and check that after every update the screen ends with the document and
-shows the changed rows, as many as fit. A randomized test applies appends,
-edits, insertions, removals and truncations to a document printed below a shell
-prompt.
+(unchanged, rows repainted in place, a reprint from a row, or Pi's full
+render) and then writes it. Tests in `crates/quip-tui/src/terminal/model.rs`
+and the baseline walk, which draws after every update and key as the run loop
+does, feed the written bytes to a small terminal with scrollback and check that
+it shows exactly the document, scrollback included, after each update (TX-16).
+The cursor can climb only over the document rows still on the screen: at most
+one row less than the terminal's height, and fewer after the document shrinks,
+because the rows above it have scrolled into scrollback. A change above that
+window, such as Ctrl+O on a long chat or a diff arriving for an edit drawn
+earlier, and a new terminal width or height take Pi's full render, as in Pi's
+`doRender`: one synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that
+clears the screen, homes the cursor, clears the scrollback and prints the whole
+document. Clearing the document before a suspend only rewinds over the rows on
+screen. A randomized test applies appends, edits, insertions, removals,
+truncations and resizes to a document printed below a shell prompt. The logo
+animates in regular mode only while all of it is on screen, since a frame that
+changed a row in scrollback would take a full render.
 
 The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
 model and are kept out of Git in `.local/verification/transcript-ui/`. The
@@ -1262,6 +1266,11 @@ logs in `out/<scenario>/`. `fixture.py` turns the baseline scenario's recorded
 histories into `goldens/baseline.json`. `pi_oracle.py` compares Quip with Pi
 1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
 `~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
+The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and
+Quip, both in regular mode, through the same five scripted edits and fails
+unless every edit's box has the same text and style runs in both. The
+harness's terminal erases with the current background, as xterm does, so
+rows Quip pads with an erase compare equal to rows Pi pads with spaces.
 
 ## Fixtures and live qualification
 

@@ -18,13 +18,10 @@ use crate::{
     app::render::Clock,
     network::SummaryUpdate,
     palette::{InstalledPalette, TestPalette},
-    terminal::model::Replay,
+    terminal::{InlinePlan, model::Replay},
 };
 use crossterm::event::KeyEvent;
-use std::{
-    cell::{Cell, RefCell},
-    sync::Arc,
-};
+use std::{cell::RefCell, sync::Arc};
 
 const PROJECT: &str = "/work/fixture/project";
 const OBJECTIVE: &str = "Survey notes.txt and report the fixture value.";
@@ -487,56 +484,56 @@ fn baseline_screens_match_their_goldens() {
 }
 
 /// Regular mode prints the same walk inline, drawing after every update and
-/// key as the run loop does. While each change starts inside the rewind
-/// window, the terminal shows exactly the document. On `main`, Ctrl+O, or
-/// a patch arriving for an edit, changes rows above that window and they
-/// stay as they were (P5); the test
-/// names the first screen at or after the first draw that differs. Every
-/// draw, before and after that, leaves the screen ending with the document
-/// and showing its changes. On a terminal tall enough for the whole chat,
-/// every draw matches.
+/// key as the run loop does: attaching, history pages with their display
+/// facts, a held call, patches arriving after the edit was drawn, Ctrl+O and
+/// Ctrl+T, the child's chat and a terminal resize (TX-16). After every draw
+/// the terminal, scrollback included, shows exactly the document. Changes
+/// above the rewind window, such as Ctrl+O or a diff that grows an edit
+/// drawn earlier, and the resize take Pi's full render.
 #[test]
-fn regular_mode_shows_the_document_until_a_change_above_the_window() {
-    for (width, height, diverges) in [
-        (120, 40, Some("06-expanded")),
-        // The edit's diff arrives after its box was drawn, and grows it
-        // above the window.
-        (80, 24, Some("01b-bash-running")),
-        (120, 240, None),
+fn regular_mode_shows_the_document_after_every_draw() {
+    for (size, resized) in [
+        ((120, 40), (100, 30)),
+        ((80, 24), (120, 40)),
+        ((120, 240), (120, 200)),
     ] {
-        let mut replay = Replay::new(width, height);
-        let (mut draws, mut differs, mut first_difference) = (0, false, None);
+        let mut replay = Replay::new(size.0, size.1);
+        let (mut current, mut draws, mut full) = (size, 0, 0);
         walk(TestPalette::Dark, false, |visit, app| match visit {
             Visit::Step => {
+                let (width, height) = current;
                 let lines = app.inline_document(width, height);
-                replay.draw(lines.clone());
+                let plan = replay.draw(lines.clone());
+                app.inline_drawn(width, lines.len() - replay.rows_on_screen());
                 draws += 1;
+                full += usize::from(plan == InlinePlan::Full);
+                if let Err(problem) = replay.check(&lines) {
+                    panic!("draw {draws} at {width}x{height}, {plan:?}: {problem}");
+                }
                 if let Err(problem) = replay.check_screen(&lines) {
-                    panic!("draw {draws} at {width}x{height}: {problem}");
-                }
-                differs |= replay.check(&lines).is_err();
-            }
-            Visit::Screen(name) => {
-                if differs && first_difference.is_none() {
-                    first_difference = Some(name.to_owned());
+                    panic!("draw {draws} at {width}x{height}, {plan:?}: {problem}");
                 }
             }
+            Visit::Screen("08-user-shell") => {
+                current = resized;
+                replay.resize(resized.0, resized.1);
+            }
+            Visit::Screen(_) => {}
         });
         assert!(draws > 20, "{draws} draws");
-        assert_eq!(first_difference.as_deref(), diverges, "at {width}x{height}");
+        assert!(full >= 1, "{full} full renders at {size:?}");
     }
 }
 
 /// Closing a long picker shrinks the document, so fewer than `height - 1`
 /// of its rows stay on screen. Typing then changes rows inside that smaller
-/// window and is drawn exactly. Ctrl+T then changes rows in scrollback (P5):
-/// the document is printed again from the first of them, so the screen
-/// shows the change, and typing after it is drawn in place.
+/// window and is drawn exactly. Ctrl+T then changes rows in scrollback,
+/// which takes Pi's full render, and typing after it is drawn in place.
 #[test]
 fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     let (width, height) = (80, 24);
     let replay = RefCell::new(Replay::new(width, height));
-    let exact = Cell::new(true);
+    let last = RefCell::new(None);
     let (fixture, root, child, mut walk) = start(TestPalette::Dark, false, |visit, app| {
         let Visit::Step = visit else {
             return;
@@ -544,14 +541,11 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
         let lines = app.inline_document(width, height);
         let mut replay = replay.borrow_mut();
         let plan = replay.draw(lines.clone());
-        if let Err(problem) = replay.check_screen(&lines) {
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        if let Err(problem) = replay.check(&lines) {
             panic!("{plan:?}: {problem}");
         }
-        if exact.get()
-            && let Err(problem) = replay.check(&lines)
-        {
-            panic!("{plan:?}: {problem}");
-        }
+        last.replace(Some(plan));
     });
     walk.attach(&child, &fixture.child);
     let mut rows = vec![picker_row(
@@ -571,16 +565,17 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     walk.key(KeyCode::Backspace, KeyModifiers::NONE);
     walk.type_text("hello");
     assert_eq!(walk.app.editor.text(), "hello");
+    assert!(matches!(*last.borrow(), Some(InlinePlan::InPlace(_))));
     let window = replay.borrow().rows_on_screen();
     assert!(window < usize::from(height) - 1, "{window} rows on screen");
-    // Ctrl+T changes rows in scrollback, which only Pi's full reprint can
-    // redraw (P5). The document is printed again from the first of them, so
-    // the screen ends with the document and shows the change.
-    exact.set(false);
+    // The screen shows the document from below the logo, so it stays still.
+    assert!(!walk.app.logo_visible);
     walk.control('t');
+    assert_eq!(*last.borrow(), Some(InlinePlan::Full));
     let length = walk.app.inline_document(width, height).len();
-    let shown = replay.borrow().shown_rows();
-    assert!(shown > length, "{shown} rows shown for {length}");
+    assert_eq!(replay.borrow().shown_rows(), length);
+    assert_eq!(replay.borrow().rows_on_screen(), usize::from(height) - 1);
     // Typing is drawn where it stands again.
     walk.type_text("!");
+    assert!(matches!(*last.borrow(), Some(InlinePlan::InPlace(_))));
 }

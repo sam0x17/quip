@@ -434,7 +434,16 @@ impl App {
         (lines, prompts)
     }
 
+    /// Whether the logo is on screen when the first row shown is
+    /// `first_visible`. Fullscreen animates any part of it on screen. Regular
+    /// mode animates it only while all of it is on screen: a frame that
+    /// changed a row in scrollback would take a full reprint.
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
+        let limit = match (self.fullscreen, wide_logo(width, self.tools)) {
+            (true, true) => 5,
+            (true, false) => 3,
+            (false, _) => 1,
+        };
         self.screen == Screen::Chat
             && self.settings.is_none()
             && self.models.modal.is_none()
@@ -442,9 +451,12 @@ impl App {
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
             && width >= 7
-            && first_visible < if wide_logo(width, self.tools) { 5 } else { 3 }
+            && first_visible < limit
     }
 
+    /// The regular-mode document for a `width` x `height` terminal. Until
+    /// [`App::inline_drawn`] says otherwise, it assumes the screen will show
+    /// its last `height - 1` rows.
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
         let mut surface = self.surface(width, height);
         let first_visible = (surface.document.len() + surface.dock.len())
@@ -461,6 +473,15 @@ impl App {
         }
         surface.document.extend(surface.dock);
         surface.document
+    }
+
+    /// Record that the terminal shows the regular-mode document from row
+    /// `first_visible`. After the document shrinks the screen shows fewer
+    /// than `height - 1` of its rows, and the rest are in scrollback.
+    pub(super) fn inline_drawn(&mut self, width: u16, first_visible: usize) {
+        let end = self.view.shown.end;
+        self.view.shown = first_visible.clamp(self.view.shown.start, end)..end;
+        self.logo_visible &= self.logo_in_view(width, first_visible);
     }
 
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {

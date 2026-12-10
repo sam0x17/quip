@@ -224,7 +224,10 @@ pub(crate) async fn run(
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
+                        let lines = app.inline_document(size.width, size.height);
+                        let length = lines.len();
+                        let on_screen = terminal.draw_inline(size.width, size.height, lines)?;
+                        app.inline_drawn(size.width, length - on_screen);
                     } else {
                         terminal.terminal.draw(|frame| app.draw(frame))?;
                     }

@@ -50,6 +50,8 @@ pub(crate) struct Screen {
     pen: Pen,
     /// A row was filled to its last column; the next printable wraps.
     wrap: bool,
+    /// Synchronized output (mode 2026) is on.
+    synchronized: bool,
     pending: Vec<u8>,
 }
 
@@ -65,6 +67,7 @@ impl Screen {
             column: 0,
             pen: Pen::default(),
             wrap: false,
+            synchronized: false,
             pending: Vec::new(),
         }
     }
@@ -78,7 +81,11 @@ impl Screen {
         while index < input.len() {
             match input[index] {
                 0x1b => match csi(&input[index..]) {
-                    Some((parameters, final_byte, length)) => {
+                    Some((true, parameters, final_byte, length)) => {
+                        self.mode(&parameters, final_byte);
+                        index += length;
+                    }
+                    Some((false, parameters, final_byte, length)) => {
                         self.control(&parameters, final_byte);
                         index += length;
                     }
@@ -188,6 +195,34 @@ impl Screen {
         for cell in &mut self.rows[row][columns] {
             *cell = Cell::blank(pen.clone());
         }
+    }
+
+    /// A private mode. Synchronized output (2026) only defers what the
+    /// screen shows until it ends, so it changes nothing here, but every
+    /// update that begins one must end it.
+    fn mode(&mut self, parameters: &[Option<u16>], final_byte: u8) {
+        match (parameters, final_byte) {
+            ([Some(2026)], b'h') => {
+                assert!(!self.synchronized, "synchronized output begun twice");
+                self.synchronized = true;
+            }
+            ([Some(2026)], b'l') => {
+                assert!(
+                    self.synchronized,
+                    "synchronized output ended before it began"
+                );
+                self.synchronized = false;
+            }
+            _ => panic!(
+                "unsupported private mode {parameters:?} {:?}",
+                final_byte as char
+            ),
+        }
+    }
+
+    /// Whether synchronized output was begun and not yet ended.
+    pub(crate) fn synchronizing(&self) -> bool {
+        self.synchronized
     }
 
     fn control(&mut self, parameters: &[Option<u16>], final_byte: u8) {
@@ -334,7 +369,31 @@ impl Replay {
             .draw(&mut output, self.width, self.height, lines)
             .expect("writing to memory");
         self.screen.feed(&output);
+        assert!(
+            !self.screen.synchronizing(),
+            "{plan:?} left synchronized output on"
+        );
+        if plan == InlinePlan::Full {
+            // A full render clears the shell rows with the rest.
+            self.prompt = 0;
+        }
         plan
+    }
+
+    /// Resize the terminal to `width` x `height`. Terminals differ in what
+    /// they keep and reflow, so the model keeps only the scrollback and
+    /// fills the new screen with rows the next draw must clear: a full
+    /// render, which takes a document on both sides of the resize.
+    pub(crate) fn resize(&mut self, width: u16, height: u16) {
+        let mut screen = Screen::new(width, height);
+        for _ in 1..height {
+            screen.feed(b"stale\r\n");
+        }
+        screen.scrollback = std::mem::take(&mut self.screen.scrollback);
+        self.screen = screen;
+        // Where the shell rows end is unknown until a full render clears them.
+        self.prompt = 0;
+        (self.width, self.height) = (width, height);
     }
 
     /// Whether scrollback plus screen show exactly `lines`, with the styles
@@ -442,9 +501,10 @@ fn row_text(row: &[Cell]) -> String {
         .to_owned()
 }
 
-/// A complete `ESC [ ... final` sequence at the start of `input`: its numeric
-/// parameters, final byte and length. `None` asks for more input.
-fn csi(input: &[u8]) -> Option<(Vec<Option<u16>>, u8, usize)> {
+/// A complete `ESC [ ... final` sequence at the start of `input`: whether it
+/// is a private (`ESC [ ?`) one, its numeric parameters, final byte and
+/// length. `None` asks for more input.
+fn csi(input: &[u8]) -> Option<(bool, Vec<Option<u16>>, u8, usize)> {
     match input.get(1) {
         None => return None,
         Some(b'[') => {}
@@ -455,6 +515,10 @@ fn csi(input: &[u8]) -> Option<(Vec<Option<u16>>, u8, usize)> {
         .position(|byte| (0x40..=0x7e).contains(byte))?
         + 2;
     let body = std::str::from_utf8(&input[2..end]).expect("ASCII parameters");
+    let (private, body) = match body.strip_prefix('?') {
+        Some(body) => (true, body),
+        None => (false, body),
+    };
     assert!(
         body.bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b';'),
@@ -465,7 +529,7 @@ fn csi(input: &[u8]) -> Option<(Vec<Option<u16>>, u8, usize)> {
     } else {
         body.split(';').map(|part| part.parse().ok()).collect()
     };
-    Some((parameters, input[end], end + 1))
+    Some((private, parameters, input[end], end + 1))
 }
 
 fn utf8_length(input: &[u8]) -> Option<usize> {
@@ -586,40 +650,66 @@ mod tests {
         replay.assert_shows(&document);
     }
 
-    /// Today's planner cannot reach rows above the rewind window, which is
-    /// the gap Pi's full reprint closes: the change reaches only the visible
-    /// rows and the scrollback keeps the old row.
+    /// Rows above the rewind window are in scrollback, which the cursor
+    /// cannot reach. As in Pi, a change there clears the screen and
+    /// scrollback and prints the whole document, shell rows included.
     #[test]
-    fn a_change_above_the_rewind_window_leaves_scrollback_unchanged() {
-        let mut replay = Replay::new(30, 6);
+    fn a_change_above_the_rewind_window_reprints_the_whole_document() {
+        let mut replay = Replay::below_prompt(30, 6, 2);
         let mut document = numbered(20, "line");
         replay.draw(document.clone());
         document[2] = Line::raw("line 002 edited");
         document.push(Line::raw("appended"));
-        assert_eq!(
-            replay.draw(document.clone()),
-            InlinePlan::From {
-                rewind: 5,
-                from: 15
-            }
-        );
-        assert_eq!(replay.screen.text()[2], "line 002");
-        assert!(replay.check(&document).is_err());
-        replay.check_screen(&document).unwrap();
-        // The same change made in place, at the same length, is dropped too.
-        let mut replay = Replay::new(30, 6);
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
+        assert_eq!(replay.screen.text()[2], "line 002 edited");
+        assert_eq!(replay.rows_on_screen(), 5);
+        // The same change made at the same length.
+        document[3] = Line::raw("line 003 edited");
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
+        // Changes inside the window are still drawn where they stand.
+        document[19] = Line::raw("line 019 edited");
+        assert_eq!(replay.draw(document.clone()), InlinePlan::InPlace(vec![19]));
+        replay.assert_shows(&document);
+        // A document shorter than the screen starts at its top.
+        let mut replay = Replay::below_prompt(30, 12, 3);
         let mut document = numbered(20, "line");
         replay.draw(document.clone());
-        document[2] = Line::raw("line 002 edited");
+        document.truncate(4);
+        document[0] = Line::raw("line 000 edited");
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
+        assert_eq!(replay.screen.row, 4);
+    }
+
+    /// The bytes of a full render, in Pi's order.
+    #[test]
+    fn a_full_render_is_one_synchronized_update_in_pis_order() {
+        let mut inline = Inline::default();
+        let mut document = numbered(10, "line");
+        inline
+            .draw(&mut Vec::new(), 30, 4, document.clone())
+            .unwrap();
+        document[0] = Line::raw("first");
+        let mut output = Vec::new();
         assert_eq!(
-            replay.draw(document.clone()),
-            InlinePlan::InPlace(Vec::new())
+            inline.draw(&mut output, 30, 4, document).unwrap(),
+            InlinePlan::Full
         );
-        assert!(replay.check(&document).is_err());
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.starts_with("\x1b[?2026h\x1b[2J\x1b[1;1H\x1b[3J"),
+            "{output:?}"
+        );
+        assert!(output.ends_with("\r\n\x1b[?2026l"), "{output:?}");
+        assert_eq!(output.matches("\r\n").count(), 10);
+        assert_eq!(inline.on_screen(), 3);
     }
 
     /// After the document shrinks, the rows above the cursor are fewer than
-    /// `height - 1`; the planner rewinds only over them.
+    /// `height - 1`; the planner rewinds only over them, and a change above
+    /// them takes a full render.
     #[test]
     fn a_shrunken_document_rewinds_only_over_the_rows_left_on_screen() {
         let shrunken = || {
@@ -655,95 +745,88 @@ mod tests {
         replay.assert_shows(&document);
 
         // Row 11 is within `height - 1` of the end but already in
-        // scrollback, where it stays (P5). The screen has room, so the
-        // document is printed again from row 11 below the rows in
-        // scrollback, and the edit shows; the cursor stays at the end.
+        // scrollback.
         let (mut replay, mut document) = shrunken();
         document[11] = Line::raw("line 011 edited");
-        assert_eq!(
-            replay.draw(document.clone()),
-            InlinePlan::From {
-                rewind: 4,
-                from: 11
-            }
-        );
-        replay.check_screen(&document).unwrap();
-        assert_eq!(replay.rows_on_screen(), 6);
-        let mut shown: Vec<String> = vec!["line 011".into(), "line 012".into()];
-        shown.extend(document[11..].iter().map(ToString::to_string));
-        assert_eq!(replay.screen.text()[11..], shown);
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
+        assert_eq!(replay.rows_on_screen(), 7);
         // Later changes inside the window are drawn where they stand.
-        document[16] = Line::raw("line 016 edited");
-        assert_eq!(replay.draw(document.clone()), InlinePlan::InPlace(vec![16]));
-        replay.check_screen(&document).unwrap();
-        document.extend(numbered(3, "tail"));
-        replay.draw(document.clone());
-        replay.check_screen(&document).unwrap();
+        document[11] = Line::raw("line 011 edited again");
+        assert_eq!(replay.draw(document.clone()), InlinePlan::InPlace(vec![11]));
+        replay.assert_shows(&document);
 
         // An insertion there is printed the same way.
         let (mut replay, mut document) = shrunken();
         document.insert(12, Line::raw("inserted"));
-        assert_eq!(
-            replay.draw(document.clone()),
-            InlinePlan::From {
-                rewind: 4,
-                from: 12
-            }
-        );
-        replay.check_screen(&document).unwrap();
-        assert_eq!(replay.rows_on_screen(), 6);
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
     }
 
-    /// When a shrink removes the rows on screen and more, nothing of the new
-    /// document would be left on screen; the planner prints its last
-    /// screenful instead of leaving the screen blank, and later edits to it
-    /// are drawn.
+    /// A shrink whose new end is above the window would leave nothing of the
+    /// document on screen; as in Pi, it takes a full render.
     #[test]
-    fn a_shrink_above_the_window_leaves_the_end_on_screen() {
+    fn a_shrink_past_the_window_reprints_the_whole_document() {
         let mut replay = Replay::new(30, 8);
         let mut document = numbered(40, "line");
         replay.draw(document.clone());
         document.truncate(20);
-        document[5] = Line::raw("line 005 edited");
-        assert_eq!(
-            replay.draw(document.clone()),
-            InlinePlan::From {
-                rewind: 7,
-                from: 13
-            }
-        );
-        replay.check_screen(&document).unwrap();
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
         assert_eq!(replay.rows_on_screen(), 7);
         document[18] = Line::raw("line 018 edited");
         assert_eq!(replay.draw(document.clone()), InlinePlan::InPlace(vec![18]));
-        replay.check_screen(&document).unwrap();
+        replay.assert_shows(&document);
     }
 
-    /// A lower terminal keeps fewer rows on screen, so the window shrinks
-    /// with the height.
+    /// Clearing the document, as before suspending, rewinds over the rows on
+    /// screen and leaves scrollback alone.
+    #[test]
+    fn clearing_the_document_only_rewinds() {
+        let mut replay = Replay::below_prompt(30, 6, 1);
+        replay.draw(numbered(20, "line"));
+        assert_eq!(
+            replay.draw(Vec::new()),
+            InlinePlan::From { rewind: 5, from: 0 }
+        );
+        assert!(replay.screen.blank_from_cursor());
+        assert_eq!(replay.screen.scrollback.len(), 16);
+        // The next document prints below the cursor.
+        let document = numbered(3, "again");
+        assert_eq!(
+            replay.draw(document.clone()),
+            InlinePlan::From { rewind: 0, from: 0 }
+        );
+        assert_eq!(
+            replay.screen.text()[16..],
+            ["again 000", "again 001", "again 002"]
+        );
+    }
+
+    /// The window is at most `height - 1` rows, so a lower terminal reaches
+    /// fewer rows.
     #[test]
     fn the_window_never_exceeds_the_height() {
-        let mut inline = Inline::default();
-        let mut document = numbered(10, "line");
-        inline
-            .draw(&mut Vec::new(), 30, 6, document.clone())
-            .unwrap();
-        document[7] = Line::raw("line 007 edited");
-        assert_eq!(inline.plan(30, 6, &document), InlinePlan::InPlace(vec![7]));
-        assert_eq!(inline.plan(30, 4, &document), InlinePlan::InPlace(vec![7]));
-        assert_eq!(
-            inline.plan(30, 3, &document),
-            InlinePlan::InPlace(Vec::new())
-        );
-        document[7] = Line::raw("line 007");
-        document.push(Line::raw("appended"));
-        assert_eq!(
-            inline.plan(30, 3, &document),
-            InlinePlan::From {
-                rewind: 0,
-                from: 10
-            }
-        );
+        for (height, reached) in [(6, true), (4, true), (3, false)] {
+            let mut inline = Inline::default();
+            let mut document = numbered(10, "line");
+            inline
+                .draw(&mut Vec::new(), 30, height, document.clone())
+                .unwrap();
+            document[7] = Line::raw("line 007 edited");
+            let plan = inline.plan(30, height, &document);
+            assert_eq!(plan == InlinePlan::InPlace(vec![7]), reached, "{plan:?}");
+            assert_eq!(plan == InlinePlan::Full, !reached, "{plan:?}");
+            document[7] = Line::raw("line 007");
+            document.push(Line::raw("appended"));
+            assert_eq!(
+                inline.plan(30, height, &document),
+                InlinePlan::From {
+                    rewind: 0,
+                    from: 10
+                }
+            );
+        }
     }
 
     /// A small deterministic generator, so a failing seed can be replayed.
@@ -780,23 +863,30 @@ mod tests {
 
     /// Random appends, edits, insertions, removals and truncations, mostly
     /// inside the window and sometimes above it, below a shell prompt of
-    /// random height. After every draw the screen ends with the document and
-    /// shows its changed rows, as many as fit, and the planner's count of
-    /// rows on screen matches the terminal's. Until a change lands above the
-    /// window the terminal shows exactly the document.
+    /// random height, with an occasional resize. After every draw the
+    /// terminal shows exactly the document, and the planner's count of rows
+    /// on screen matches the terminal's.
     #[test]
-    fn random_updates_keep_the_screen_on_the_document() {
+    fn random_updates_keep_the_terminal_equal_to_the_document() {
         const WIDTH: u16 = 24;
         for seed in 1..=300_u64 {
             let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-            let height = 3 + random.below(8) as u16;
+            let mut height = 3 + random.below(8) as u16;
+            let mut width = WIDTH;
             let prompt = random.below(usize::from(height) + 3);
-            let mut replay = Replay::below_prompt(WIDTH, height, prompt);
+            let mut replay = Replay::below_prompt(width, height, prompt);
             let mut document: Vec<Line<'static>> = Vec::new();
             let mut label = 0;
-            let mut exact = true;
             for step in 0..40 {
-                let before = document.clone();
+                // The model fills a resized screen with stale rows, which
+                // the full render after it clears.
+                let size = (WIDTH - random.below(6) as u16, 3 + random.below(8) as u16);
+                let resize =
+                    !document.is_empty() && random.below(12) == 0 && size != (width, height);
+                if resize {
+                    (width, height) = size;
+                    replay.resize(width, height);
+                }
                 let length = document.len();
                 let window = replay.rows_on_screen();
                 let low = if random.below(8) == 0 {
@@ -806,11 +896,11 @@ mod tests {
                 };
                 let at = low + random.below(length - low + 1);
                 let count = 1 + random.below(10);
-                let width = usize::from(WIDTH);
+                let row_width = usize::from(width);
                 match random.below(5) {
                     0 => {
                         for _ in 0..count {
-                            let row = fresh(&mut random, &mut label, width);
+                            let row = fresh(&mut random, &mut label, row_width);
                             document.insert(at, row);
                         }
                     }
@@ -821,24 +911,33 @@ mod tests {
                     3 => {
                         for (offset, row) in document[at..].iter_mut().enumerate() {
                             if offset == 0 || random.below(3) == 0 {
-                                *row = fresh(&mut random, &mut label, width);
+                                *row = fresh(&mut random, &mut label, row_width);
                             }
                         }
                     }
                     _ => {
                         if at < length {
-                            document[at] = fresh(&mut random, &mut label, width);
+                            document[at] = fresh(&mut random, &mut label, row_width);
                         }
                         for _ in 0..count {
-                            let row = fresh(&mut random, &mut label, width);
+                            let row = fresh(&mut random, &mut label, row_width);
                             document.push(row);
                         }
                     }
                 }
+                // The app's document always holds its dock; only clearing
+                // it before a suspend draws none, which only rewinds.
+                if document.is_empty() {
+                    document.push(fresh(&mut random, &mut label, row_width));
+                }
                 let plan = replay.draw(document.clone());
                 let context = format!(
-                    "seed {seed}, step {step}, {WIDTH}x{height} below {prompt} rows, {plan:?}"
+                    "seed {seed}, step {step}, {width}x{height} below {prompt} rows, {plan:?}"
                 );
+                assert!(!resize || plan == InlinePlan::Full, "{context}");
+                if let Err(problem) = replay.check(&document) {
+                    panic!("{context}: {problem}");
+                }
                 if let Err(problem) = replay.check_screen(&document) {
                     panic!("{context}: {problem}");
                 }
@@ -847,26 +946,24 @@ mod tests {
                     replay.rows_on_screen(),
                     "{context}: rows on screen"
                 );
-                exact &= first_change(&before, &document)
-                    .is_none_or(|first| first >= length.saturating_sub(window));
-                if exact && let Err(problem) = replay.check(&document) {
-                    panic!("{context}: {problem}");
-                }
             }
         }
     }
 
+    /// As in Pi, a new width or height reprints the whole document; the
+    /// terminal may have reflowed or dropped rows.
     #[test]
-    fn a_width_change_reprints_the_window_without_a_prefix() {
-        let mut inline = Inline::default();
+    fn a_new_terminal_size_reprints_the_whole_document() {
+        let mut replay = Replay::below_prompt(40, 6, 2);
         let document = numbered(10, "line");
-        inline
-            .draw(&mut Vec::new(), 40, 6, document.clone())
-            .unwrap();
-        assert_eq!(
-            inline.plan(30, 6, &document),
-            InlinePlan::From { rewind: 5, from: 5 }
-        );
-        assert_eq!(inline.plan(40, 6, &document), InlinePlan::Unchanged);
+        replay.draw(document.clone());
+        replay.resize(30, 6);
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
+        replay.resize(30, 9);
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Full);
+        replay.assert_shows(&document);
+        assert_eq!(replay.rows_on_screen(), 8);
+        assert_eq!(replay.draw(document.clone()), InlinePlan::Unchanged);
     }
 }
