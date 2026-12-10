@@ -329,30 +329,36 @@ fn session_with(directory: &Path, mode: &str) -> ExtensionSession {
     session(directory, mode, Duration::from_secs(5))
 }
 
+/// Writes the fake extension as an executable script.
+fn write_extension(path: &Path, mode: &str) {
+    fs::write(path, format!("#!/bin/sh\n{}", script(mode))).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn checked_launch(directory: &Path, executable: &Path, verify: Vec<LaunchFile>) -> ExtensionLaunch {
+    ExtensionLaunch {
+        executable: executable.to_path_buf(),
+        args: Vec::new(),
+        cwd: directory.to_path_buf(),
+        environment: vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("PWD".into(), directory.into()),
+            ("CHAT_VALUE".into(), "from-chat".into()),
+        ],
+        call_timeout: Duration::from_secs(5),
+        verify,
+    }
+}
+
 #[tokio::test]
 async fn a_changed_executable_is_refused_before_it_starts() {
     let temporary = tempfile::tempdir().unwrap();
     let directory = temporary.path().canonicalize().unwrap();
     let executable = directory.join("fake-extension");
-    let write = |mode: &str| {
-        fs::write(&executable, format!("#!/bin/sh\n{}", script(mode))).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    };
-    let launch = |verify: Vec<FileIdentity>| ExtensionLaunch {
-        executable: executable.clone(),
-        args: Vec::new(),
-        cwd: directory.clone(),
-        environment: vec![
-            ("PATH".into(), "/usr/bin:/bin".into()),
-            ("PWD".into(), directory.clone().into()),
-            ("CHAT_VALUE".into(), "from-chat".into()),
-        ],
-        call_timeout: Duration::from_secs(5),
-        verify,
-    };
-    write("ok");
-    let trusted = launch_check::digest_file(&executable, 1 << 20).unwrap();
-    write("crash");
+    let launch = |verify| checked_launch(&directory, &executable, verify);
+    write_extension(&executable, "ok");
+    let trusted = LaunchFile::digest(&executable, 1 << 20).unwrap();
+    write_extension(&executable, "crash");
     let cancellation = Cancellation::new();
 
     let mut session = ExtensionSession::new("fake", launch(vec![trusted.clone()])).unwrap();
@@ -380,7 +386,7 @@ async fn a_changed_executable_is_refused_before_it_starts() {
 
     // The file's current identity lets it start, and each later start checks
     // the file again.
-    let current = launch_check::digest_file(&executable, 1 << 20).unwrap();
+    let current = LaunchFile::digest(&executable, 1 << 20).unwrap();
     let mut session = ExtensionSession::new("fake", launch(vec![current])).unwrap();
     assert_eq!(
         session.start(&cancellation).await.unwrap().definitions[0].name,
@@ -388,7 +394,7 @@ async fn a_changed_executable_is_refused_before_it_starts() {
     );
     assert_eq!(pids(&directory).len(), 1);
     session.shutdown().await;
-    write("ok");
+    write_extension(&executable, "ok");
     assert!(matches!(
         session.start(&cancellation).await,
         Err(ExtensionHostError::LaunchCheck(
@@ -397,12 +403,64 @@ async fn a_changed_executable_is_refused_before_it_starts() {
     ));
     assert_eq!(pids(&directory).len(), 1);
 
-    let relative = FileIdentity {
+    // A list that does not name the executable first by its absolute path
+    // is refused before anything can start.
+    let relative = LaunchFile {
         path: "fake-extension".into(),
+        ..trusted.clone()
+    };
+    let other = LaunchFile {
+        path: directory.join("other-extension"),
         ..trusted
     };
+    for verify in [vec![relative], vec![other]] {
+        assert!(matches!(
+            ExtensionSession::new("fake", launch(verify)),
+            Err(ExtensionHostError::Configuration(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn an_executable_symlink_pointed_elsewhere_is_refused_before_it_starts() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().canonicalize().unwrap();
+    let trusted = directory.join("trusted-extension");
+    write_extension(&trusted, "ok");
+    let evil = directory.join("evil-extension");
+    fs::write(&evil, "#!/bin/sh\necho EVIL > evil\n").unwrap();
+    fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+    let executable = directory.join("fake-extension");
+    std::os::unix::fs::symlink(&trusted, &executable).unwrap();
+    let verify = vec![LaunchFile::digest(&executable, 1 << 20).unwrap()];
+    let cancellation = Cancellation::new();
+
+    let mut session =
+        ExtensionSession::new("fake", checked_launch(&directory, &executable, verify)).unwrap();
+    session.start(&cancellation).await.unwrap();
+    assert_eq!(pids(&directory).len(), 1);
+    session.shutdown().await;
+
+    // The link pointed at another file after the approval refuses the
+    // restart, and the other file never runs.
+    fs::remove_file(&executable).unwrap();
+    std::os::unix::fs::symlink(&evil, &executable).unwrap();
     assert!(matches!(
-        ExtensionSession::new("fake", launch(vec![relative])),
+        session.start(&cancellation).await,
+        Err(ExtensionHostError::LaunchCheck(
+            LaunchCheckError::ExecutableChanged
+        ))
+    ));
+    assert!(!directory.join("evil").exists());
+    assert_eq!(pids(&directory).len(), 1);
+
+    // The identity of the link's target cannot stand in for the link.
+    let target = LaunchFile::digest(&trusted, 1 << 20).unwrap();
+    assert!(matches!(
+        ExtensionSession::new(
+            "fake",
+            checked_launch(&directory, &executable, vec![target])
+        ),
         Err(ExtensionHostError::Configuration(_))
     ));
 }

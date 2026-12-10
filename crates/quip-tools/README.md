@@ -138,8 +138,9 @@ policy before connecting and before dispatch. It sends one tool request and
 reports lost or incomplete responses through `McpError::effect_uncertain`.
 Record those outcomes for reconciliation before issuing a replacement call.
 Stdio processes are reaped when the session closes. A stdio endpoint's `verify`
-list holds [launch check](#launch-checks) identities for its executable and the
-files its arguments name. Every spawn, including a reconnect, checks them first
+list holds [launch check](#launch-checks) files: the executable, by the same
+path as `executable`, and then files its arguments name. `McpSession::new`
+refuses any other list. Every spawn, including a reconnect, checks them first
 on a blocking thread and fails with `McpError::LaunchCheck`, starting nothing,
 when one differs; an empty list skips the check. The caller owns server
 configuration, trust, credentials, and the tool journal.
@@ -230,9 +231,10 @@ starts a new process. Startup has a 10-second deadline, a cancelled call gets 2 
 answer, and shutdown waits 1 second before stopping the group. Dropping a
 running session blocks while it reaps; async owners call `shutdown` or move
 `detach_process` to a blocking thread. Extension standard error is discarded. An
-`ExtensionLaunch` can list [launch check](#launch-checks) identities in
-`verify`, the executable's first. Each start, including the replacement for a
-process that exited, checks them first on a blocking thread and fails with
+`ExtensionLaunch` can list [launch check](#launch-checks) files in `verify`,
+the executable first by the same path as `executable`; `ExtensionSession::new`
+refuses any other list. Each start, including the replacement for a process
+that exited, checks them first on a blocking thread and fails with
 `ExtensionHostError::LaunchCheck`, starting nothing, when one differs; an empty
 list skips the check.
 
@@ -245,16 +247,21 @@ With `native`, `native::launch_check` lets a caller refuse to start a process
 whose files changed after the user approved them. `digest_file` resolves a path
 to its canonical file, which must be a regular file within the given size, and
 records its SHA-256, size, device, inode, and modification and status-change
-times as a `FileIdentity`. `verify` checks a list of identities, the
-executable's first and then those of files its arguments name. A file whose
-status is unchanged passes after one `open` and `fstat`; any other file is read
-again and passes only with the same content. The final path component is never
-followed, so a symlink put in place of a file fails even when it leads to the
-same bytes. Filesystems with coarse timestamps can leave a file's status
-unchanged across a rewrite, so a file whose status changed less than two
-seconds before it was hashed is read again at every check. The check cannot
-stop a file from being replaced between the check and the spawn, and it does
-not cover code the process loads later, such as modules or packages.
+times as a `FileIdentity`. A `LaunchFile` pairs an identity with the absolute
+path the launch names: the executable, or an argument joined to the working
+directory. That path may pass through symlinks, such as a virtual
+environment's `bin/python`. `verify` checks a list of launch files, the
+executable first and then files its arguments name. Each path must still
+resolve to its identity's canonical path, so a symlink pointed at another file
+after the approval fails even when that file holds the same bytes. A file whose
+status is unchanged then passes after one `open` and `fstat`; any other file is
+read again and passes only with the same content. The canonical path's final
+component is never followed, so a symlink put in place of the file fails too.
+Filesystems with coarse timestamps can leave a file's status unchanged across a
+rewrite, so a file whose status changed less than two seconds before it was
+hashed is read again at every check. The check cannot stop a file from being
+replaced between the check and the spawn, and it does not cover code the
+process loads later, such as modules or packages.
 
 ## Skills
 

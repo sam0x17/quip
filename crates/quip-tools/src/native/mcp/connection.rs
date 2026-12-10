@@ -1,6 +1,6 @@
 use super::{CALL_TIMEOUT, MAX_FRAME_BYTES, McpEndpoint, McpError};
 use crate::native::{
-    launch_check::{self, FileIdentity},
+    launch_check::{self, LaunchFile},
     shell::OwnedProcess,
 };
 use reqwest::Url;
@@ -37,7 +37,7 @@ pub(super) enum ServerTarget {
         args: Vec<OsString>,
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
-        verify: Vec<FileIdentity>,
+        verify: Vec<LaunchFile>,
     },
     Http {
         uri: Url,
@@ -55,12 +55,11 @@ impl ServerTarget {
                 environment,
                 verify,
             } => {
-                if !executable.is_absolute()
-                    || !cwd.is_absolute()
-                    || verify.iter().any(|file| !file.path.is_absolute())
-                {
+                if !executable.is_absolute() || !cwd.is_absolute() {
                     return Err(McpError::Configuration("stdio paths must be absolute"));
                 }
+                launch_check::check_launch(&verify, &executable)
+                    .map_err(McpError::Configuration)?;
                 if executable.as_os_str().as_encoded_bytes().contains(&0)
                     || cwd.as_os_str().as_encoded_bytes().contains(&0)
                     || args.iter().any(|arg| arg.as_encoded_bytes().contains(&0))

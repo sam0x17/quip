@@ -5,7 +5,7 @@ mod output;
 
 use super::{
     Cancellation, ToolContext,
-    launch_check::{FileIdentity, LaunchCheckError},
+    launch_check::{LaunchCheckError, LaunchFile},
 };
 use crate::{ToolError, ToolResult};
 use connection::{Connection, ServerTarget, map_service_error};
@@ -42,9 +42,9 @@ pub enum McpEndpoint {
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
         /// Files checked with [`launch_check::verify`](super::launch_check::verify)
-        /// before each spawn: empty, or the executable's identity followed by
-        /// those of files the arguments name. A mismatch refuses the spawn.
-        verify: Vec<FileIdentity>,
+        /// before each spawn: empty, or `executable` followed by files the
+        /// arguments name. A mismatch refuses the spawn.
+        verify: Vec<LaunchFile>,
     },
     Http {
         url: String,

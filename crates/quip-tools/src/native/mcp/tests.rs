@@ -1,7 +1,6 @@
 use super::*;
 use crate::native::{
-    ArtifactSink, ObserverFuture, ProcessObserver, ToolLimits,
-    launch_check::{self, FileIdentity},
+    ArtifactSink, ObserverFuture, ProcessObserver, ToolLimits, launch_check::LaunchFile,
 };
 use quip_types::{BlobRef, ContentBlock, ProcessIdentity};
 use rustix::{
@@ -13,7 +12,7 @@ use std::{
     cell::Cell,
     fs,
     io::Read,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -268,9 +267,16 @@ done
 "#;
 
 fn write_server(path: &Path, comment: &str) {
-    fs::write(path, format!("{RECORDING_SERVER}# {comment}\n")).unwrap();
+    write_script(path, &format!("{RECORDING_SERVER}# {comment}\n"));
+}
+
+fn write_script(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// A script that leaves `evil` behind if it ever runs.
+const EVIL_SERVER: &str = "#!/bin/sh\necho EVIL > evil\n";
 
 fn starts(root: &Path) -> usize {
     fs::read_to_string(root.join("process-ids"))
@@ -279,13 +285,15 @@ fn starts(root: &Path) -> usize {
         .count()
 }
 
+/// A session through the public API only, so these tests can move to an
+/// integration test. A refused launch never waits on the call deadline.
 fn recording_session(
     root: &Path,
     executable: PathBuf,
     args: Vec<OsString>,
-    verify: Vec<FileIdentity>,
+    verify: Vec<LaunchFile>,
 ) -> Result<McpSession, McpError> {
-    let mut session = McpSession::new(
+    McpSession::new(
         "fixture".into(),
         McpEndpoint::Stdio {
             executable,
@@ -294,9 +302,7 @@ fn recording_session(
             environment: vec![("PATH".into(), "/usr/bin:/bin".into())],
             verify,
         },
-    )?;
-    session.timeout = Duration::from_secs(5);
-    Ok(session)
+    )
 }
 
 #[tokio::test]
@@ -305,7 +311,7 @@ async fn stdio_refuses_to_start_a_server_whose_executable_changed() {
     let root = directory.path().canonicalize().unwrap();
     let server = root.join("server.sh");
     write_server(&server, "trusted");
-    let trusted = launch_check::digest_file(&server, 1 << 20).unwrap();
+    let trusted = LaunchFile::digest(&server, 1 << 20).unwrap();
     write_server(&server, "edited");
     let token = Cancellation::new();
 
@@ -342,7 +348,7 @@ async fn stdio_refuses_to_start_a_server_whose_executable_changed() {
 
     // The file's current identity lets it start, and each reconnect checks
     // the file again.
-    let current = launch_check::digest_file(&server, 1 << 20).unwrap();
+    let current = LaunchFile::digest(&server, 1 << 20).unwrap();
     let mut session = recording_session(&root, server.clone(), Vec::new(), vec![current]).unwrap();
     assert_eq!(session.definitions(&token).await.unwrap().len(), 1);
     assert_eq!(starts(&root), 1);
@@ -354,12 +360,59 @@ async fn stdio_refuses_to_start_a_server_whose_executable_changed() {
     ));
     assert_eq!(starts(&root), 1);
 
-    let relative = FileIdentity {
+    // A list that does not name the executable first by its absolute path
+    // is refused before anything can start.
+    let relative = LaunchFile {
         path: "server.sh".into(),
+        ..trusted.clone()
+    };
+    let other = LaunchFile {
+        path: root.join("other.sh"),
         ..trusted
     };
+    for verify in [vec![relative], vec![other]] {
+        assert!(matches!(
+            recording_session(&root, server.clone(), Vec::new(), verify),
+            Err(McpError::Configuration(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn stdio_refuses_to_start_a_server_whose_symlink_leads_elsewhere() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let trusted = root.join("trusted.sh");
+    write_server(&trusted, "trusted");
+    let evil = root.join("evil.sh");
+    write_script(&evil, EVIL_SERVER);
+    // The server runs by its link path, as a virtual environment's
+    // interpreter must.
+    let server = root.join("server");
+    symlink(&trusted, &server).unwrap();
+    let verify = vec![LaunchFile::digest(&server, 1 << 20).unwrap()];
+    let token = Cancellation::new();
+
+    let mut session = recording_session(&root, server.clone(), Vec::new(), verify).unwrap();
+    assert_eq!(session.definitions(&token).await.unwrap().len(), 1);
+    assert_eq!(starts(&root), 1);
+    assert!(session.close());
+
+    // The link pointed at another file after the approval refuses the
+    // reconnect, and the other file never runs.
+    fs::remove_file(&server).unwrap();
+    symlink(&evil, &server).unwrap();
     assert!(matches!(
-        recording_session(&root, server, Vec::new(), vec![relative]),
+        session.definitions(&token).await,
+        Err(McpError::LaunchCheck(LaunchCheckError::ExecutableChanged))
+    ));
+    assert!(!root.join("evil").exists());
+    assert_eq!(starts(&root), 1);
+
+    // The identity of the link's target cannot stand in for the link.
+    let target = LaunchFile::digest(&trusted, 1 << 20).unwrap();
+    assert!(matches!(
+        recording_session(&root, server, Vec::new(), vec![target]),
         Err(McpError::Configuration(_))
     ));
 }
@@ -372,8 +425,8 @@ async fn stdio_refuses_to_start_a_server_whose_referenced_file_changed() {
     write_server(&server, "trusted");
     let shell = fs::canonicalize("/bin/sh").unwrap();
     let verify = vec![
-        launch_check::digest_file(&shell, 256 << 20).unwrap(),
-        launch_check::digest_file(&server, 1 << 20).unwrap(),
+        LaunchFile::digest(&shell, 256 << 20).unwrap(),
+        LaunchFile::digest(&server, 1 << 20).unwrap(),
     ];
     write_server(&server, "edited");
     let token = Cancellation::new();

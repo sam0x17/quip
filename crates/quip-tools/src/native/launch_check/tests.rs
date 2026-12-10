@@ -7,25 +7,30 @@ use std::{
 };
 
 /// Verifies one file and counts how often it was read again.
-fn counted(identity: &FileIdentity) -> (Result<(), LaunchCheckError>, usize) {
+fn counted(launch: &LaunchFile) -> (Result<(), LaunchCheckError>, usize) {
     let mut reads = 0;
-    let result = verify_with(slice::from_ref(identity), |file, size| {
+    let result = verify_with(slice::from_ref(launch), |file, size| {
         reads += 1;
         hash(file, size)
     });
     (result, reads)
 }
 
-/// The identity of a file written just now, as if it had been hashed after
-/// the racy window.
-fn settled(path: &Path) -> FileIdentity {
-    let mut identity = digest_file(path, 1024).unwrap();
+/// A launch of a file written just now, as if it had been hashed after the
+/// racy window.
+fn settled(path: &Path) -> LaunchFile {
+    let mut launch = LaunchFile::digest(path, 1024).unwrap();
     assert!(
-        identity.racy,
+        launch.identity.racy,
         "a file written just now is in the racy window"
     );
-    identity.racy = false;
-    identity
+    launch.identity.racy = false;
+    launch
+}
+
+fn point(link: &Path, target: &Path) {
+    let _ = fs::remove_file(link);
+    symlink(target, link).unwrap();
 }
 
 fn modified(path: &Path) -> SystemTime {
@@ -60,10 +65,18 @@ fn an_identity_records_the_canonical_path_size_and_digest() {
     );
     assert!(identity.racy);
 
-    // A symlink is resolved, so the identity names the file it leads to.
+    // A symlink is resolved, so the identity names the file it leads to,
+    // while a launch file keeps the path the launch names.
     let link = directory.path().join("link");
     symlink(&path, &link).unwrap();
     assert_eq!(digest_file(&link, 1024).unwrap(), identity);
+    assert_eq!(
+        LaunchFile::digest(&link, 1024).unwrap(),
+        LaunchFile {
+            path: link,
+            identity
+        }
+    );
 }
 
 #[test]
@@ -71,19 +84,19 @@ fn an_unchanged_file_passes_without_being_read_once_it_has_settled() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("server.sh");
     fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
-    let mut identity = digest_file(&path, 1024).unwrap();
+    let mut launch = LaunchFile::digest(&path, 1024).unwrap();
     // Inside the racy window the status proves nothing, so the file is read.
-    assert_eq!(counted(&identity), (Ok(()), 1));
-    identity.racy = false;
-    assert_eq!(counted(&identity), (Ok(()), 0));
-    assert_eq!(verify(&[identity.clone(), identity]), Ok(()));
+    assert_eq!(counted(&launch), (Ok(()), 1));
+    launch.identity.racy = false;
+    assert_eq!(counted(&launch), (Ok(()), 0));
+    assert_eq!(verify(&[launch.clone(), launch]), Ok(()));
 }
 
 #[test]
 fn a_file_that_changed_long_before_it_was_hashed_is_checked_by_its_status() {
-    let identity = digest_file(Path::new("/bin/sh"), 256 << 20).unwrap();
-    assert!(!identity.racy);
-    assert_eq!(counted(&identity), (Ok(()), 0));
+    let launch = LaunchFile::digest(Path::new("/bin/sh"), 256 << 20).unwrap();
+    assert!(!launch.identity.racy);
+    assert_eq!(counted(&launch), (Ok(()), 0));
 }
 
 #[test]
@@ -91,7 +104,7 @@ fn a_same_size_rewrite_that_keeps_the_modification_time_fails() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("server.sh");
     fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
-    let identity = settled(&path);
+    let launch = settled(&path);
     let before = modified(&path);
     // Let a coarse filesystem clock move on, so the rewrite's status change
     // time differs from the one recorded.
@@ -101,16 +114,16 @@ fn a_same_size_rewrite_that_keeps_the_modification_time_fails() {
     let metadata = fs::metadata(&path).unwrap();
     assert_eq!(
         (metadata.ino(), metadata.len(), modified(&path)),
-        (identity.ino, identity.size, before)
+        (launch.identity.ino, launch.identity.size, before)
     );
     assert_eq!(
-        counted(&identity),
+        counted(&launch),
         (Err(LaunchCheckError::ExecutableChanged), 1)
     );
 
     // The same bytes written back are the same identity again.
     fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
-    assert_eq!(counted(&identity), (Ok(()), 1));
+    assert_eq!(counted(&launch), (Ok(()), 1));
 }
 
 #[test]
@@ -118,7 +131,7 @@ fn a_renamed_replacement_or_a_symlink_in_place_of_the_file_fails() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("server.sh");
     fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
-    let identity = settled(&path);
+    let launch = settled(&path);
 
     // Another file of the same size and modification time renamed over it.
     let other = directory.path().join("other");
@@ -126,21 +139,20 @@ fn a_renamed_replacement_or_a_symlink_in_place_of_the_file_fails() {
     set_modified(&other, modified(&path));
     fs::rename(&other, &path).unwrap();
     assert_eq!(
-        verify(slice::from_ref(&identity)),
+        verify(slice::from_ref(&launch)),
         Err(LaunchCheckError::ExecutableChanged)
     );
 
     // A symlink to a file with the trusted content is not opened at all.
     let copy = directory.path().join("copy");
     fs::write(&copy, b"#!/bin/sh\nexit 0\n").unwrap();
-    fs::remove_file(&path).unwrap();
-    symlink(&copy, &path).unwrap();
+    point(&path, &copy);
     assert_eq!(
-        counted(&identity),
+        counted(&launch),
         (Err(LaunchCheckError::ExecutableChanged), 0)
     );
-    let mut racy = identity.clone();
-    racy.racy = true;
+    let mut racy = launch.clone();
+    racy.identity.racy = true;
     assert_eq!(
         counted(&racy),
         (Err(LaunchCheckError::ExecutableChanged), 0)
@@ -149,13 +161,61 @@ fn a_renamed_replacement_or_a_symlink_in_place_of_the_file_fails() {
     // So is a missing file or a directory in its place.
     fs::remove_file(&path).unwrap();
     assert_eq!(
-        verify(slice::from_ref(&identity)),
+        verify(slice::from_ref(&launch)),
         Err(LaunchCheckError::ExecutableChanged)
     );
     fs::create_dir(&path).unwrap();
     assert_eq!(
-        verify(slice::from_ref(&identity)),
+        verify(slice::from_ref(&launch)),
         Err(LaunchCheckError::ExecutableChanged)
+    );
+}
+
+#[test]
+fn a_path_whose_symlink_now_leads_elsewhere_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    // A virtual environment's interpreter runs by its link path.
+    let interpreter = root.join("python3.12");
+    fs::write(&interpreter, b"interpreter").unwrap();
+    fs::create_dir_all(root.join("venv/bin")).unwrap();
+    let link = root.join("venv/bin/python");
+    point(&link, &interpreter);
+    let launch = settled(&link);
+    assert_eq!(launch.path, link);
+    assert_eq!(
+        launch.identity.path,
+        fs::canonicalize(&interpreter).unwrap()
+    );
+    assert_eq!(counted(&launch), (Ok(()), 0));
+
+    // Pointed at another file, even one with the same bytes, the link fails
+    // without being read; pointed back, it passes again.
+    let copy = root.join("copy");
+    fs::write(&copy, b"interpreter").unwrap();
+    point(&link, &copy);
+    assert_eq!(
+        counted(&launch),
+        (Err(LaunchCheckError::ExecutableChanged), 0)
+    );
+    point(&link, &interpreter);
+    assert_eq!(counted(&launch), (Ok(()), 0));
+
+    // A symlinked directory on the way to a referenced file counts too.
+    for version in ["lib-1", "lib-2"] {
+        fs::create_dir(root.join(version)).unwrap();
+        fs::write(root.join(version).join("server.js"), b"console.log(1)").unwrap();
+    }
+    point(&root.join("lib"), &root.join("lib-1"));
+    let script = root.join("lib/./server.js");
+    let files = [launch, settled(&script)];
+    assert_eq!(verify(&files), Ok(()));
+    point(&root.join("lib"), &root.join("lib-2"));
+    assert_eq!(
+        verify(&files),
+        Err(LaunchCheckError::ReferencedChanged(
+            root.join("lib/server.js")
+        ))
     );
 }
 
@@ -171,15 +231,12 @@ fn an_error_names_the_executable_or_the_referenced_file_that_changed() {
 
     fs::write(&script, b"console.log(2)").unwrap();
     let error = verify(&files).unwrap_err();
-    assert_eq!(
-        error,
-        LaunchCheckError::ReferencedChanged(files[1].path.clone())
-    );
+    assert_eq!(error, LaunchCheckError::ReferencedChanged(script.clone()));
     assert_eq!(
         error.to_string(),
         format!(
             "referenced file {} changed since it was trusted",
-            files[1].path.display()
+            script.display()
         )
     );
 
@@ -187,6 +244,32 @@ fn an_error_names_the_executable_or_the_referenced_file_that_changed() {
     let error = verify(&files).unwrap_err();
     assert_eq!(error, LaunchCheckError::ExecutableChanged);
     assert_eq!(error.to_string(), "executable changed since it was trusted");
+}
+
+#[test]
+fn a_launch_lists_its_executable_first_by_absolute_paths() {
+    let shell = LaunchFile::digest(Path::new("/bin/sh"), 256 << 20).unwrap();
+    let executable = Path::new("/bin/sh");
+    assert_eq!(check_launch(&[], executable), Ok(()));
+    assert_eq!(check_launch(slice::from_ref(&shell), executable), Ok(()));
+    assert_eq!(
+        check_launch(slice::from_ref(&shell), Path::new("/bin/bash")),
+        Err("the first verified file must be the executable")
+    );
+    let relative = LaunchFile {
+        path: "sh".into(),
+        ..shell.clone()
+    };
+    assert_eq!(
+        check_launch(&[relative], Path::new("sh")),
+        Err("verified files must have absolute paths")
+    );
+    let mut relative = shell;
+    relative.identity.path = "sh".into();
+    assert_eq!(
+        check_launch(&[relative], executable),
+        Err("verified files must have absolute paths")
+    );
 }
 
 #[test]

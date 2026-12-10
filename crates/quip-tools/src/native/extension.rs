@@ -8,7 +8,7 @@
 
 use super::{
     Cancellation,
-    launch_check::{self, FileIdentity, LaunchCheckError},
+    launch_check::{self, LaunchCheckError, LaunchFile},
     shell::OwnedProcess,
 };
 use crate::{
@@ -54,9 +54,9 @@ pub struct ExtensionLaunch {
     /// Deadline for each tool call or command.
     pub call_timeout: Duration,
     /// Files checked with [`launch_check::verify`] before each start: empty,
-    /// or the executable's identity followed by those of files the arguments
-    /// name. A mismatch refuses the start.
-    pub verify: Vec<FileIdentity>,
+    /// or `executable` followed by files the arguments name. A mismatch
+    /// refuses the start.
+    pub verify: Vec<LaunchFile>,
 }
 
 impl std::fmt::Debug for ExtensionLaunch {
@@ -158,15 +158,13 @@ impl ExtensionSession {
         let name = name.into();
         validate_extension_name(&name)
             .map_err(|error| ExtensionHostError::Configuration(error.to_string()))?;
-        if !launch.executable.is_absolute()
-            || !launch.cwd.is_absolute()
-            || launch.verify.iter().any(|file| !file.path.is_absolute())
-        {
+        if !launch.executable.is_absolute() || !launch.cwd.is_absolute() {
             return Err(ExtensionHostError::Configuration(
-                "extension executable, working directory and verified files must be absolute"
-                    .into(),
+                "extension executable and working directory must be absolute".into(),
             ));
         }
+        launch_check::check_launch(&launch.verify, &launch.executable)
+            .map_err(|error| ExtensionHostError::Configuration(error.into()))?;
         if launch.call_timeout.is_zero()
             || launch
                 .environment

@@ -1,10 +1,12 @@
 //! Identity checks for an executable and the files its arguments name.
 //!
-//! A caller records a [`FileIdentity`] for each file when the user approves a
-//! launch and gives the list to the MCP or extension host. The host calls
+//! A caller records a [`LaunchFile`] for each file when the user approves a
+//! launch: the path the launch names and the [`FileIdentity`] of the file that
+//! path leads to. It gives the list to the MCP or extension host, which calls
 //! [`verify`] immediately before each spawn and refuses to start the process
-//! when any file differs. A file whose status is unchanged costs one `open` and
-//! `fstat`; any other file is read again and compared by content.
+//! when any path leads elsewhere or any file differs. A file whose status is
+//! unchanged costs resolving its path, one `open` and one `fstat`; any other
+//! file is read again and compared by content.
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -39,12 +41,36 @@ pub struct FileIdentity {
     pub racy: bool,
 }
 
+/// One file a launch opens: the path the launch gives the process, and the
+/// identity of the file that path led to when the user approved the launch.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LaunchFile {
+    /// Absolute path as the launch names it: the executable, or an argument
+    /// joined to the working directory. It may pass through symlinks, such as
+    /// a virtual environment's `bin/python`, but [`verify`] requires it to
+    /// lead to `identity.path` still.
+    pub path: PathBuf,
+    pub identity: FileIdentity,
+}
+
+impl LaunchFile {
+    /// Hashes the file `path` leads to with [`digest_file`] and keeps `path`
+    /// as the launch names it.
+    pub fn digest(path: &Path, max: u64) -> Result<Self, LaunchCheckError> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            identity: digest_file(path, max)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LaunchCheckError {
-    /// The first identity given to [`verify`] no longer matches its file.
+    /// The first file given to [`verify`] no longer matches.
     #[error("executable changed since it was trusted")]
     ExecutableChanged,
-    /// A later identity given to [`verify`] no longer matches its file.
+    /// A later file given to [`verify`] no longer matches. The path is the
+    /// one the launch names.
     #[error("referenced file {} changed since it was trusted", .0.display())]
     ReferencedChanged(PathBuf),
     #[error("{} is not a regular file", .0.display())]
@@ -95,24 +121,45 @@ pub fn digest_file(path: &Path, max: u64) -> Result<FileIdentity, LaunchCheckErr
     })
 }
 
-/// Checks that each file still matches its identity. The first identity is
-/// the executable's and the others are files its arguments name; the order
-/// only decides which error a mismatch returns. A missing file, a symlink in
-/// place of the file, another file type or other content fails the check.
-pub fn verify(files: &[FileIdentity]) -> Result<(), LaunchCheckError> {
+/// Checks that each path still leads to its identity's canonical path and
+/// that the file there still matches the identity. The first file is the
+/// executable and the others are files its arguments name; the order only
+/// decides which error a mismatch returns. A path whose symlinks now lead
+/// elsewhere, a missing file, a symlink in place of the file, another file
+/// type or other content fails the check.
+pub fn verify(files: &[LaunchFile]) -> Result<(), LaunchCheckError> {
     verify_with(files, hash)
 }
 
+/// Checks that `files` can describe a launch of `executable`: empty, or the
+/// executable's own path first, with every path absolute. The hosts refuse a
+/// launch whose list fails this, because [`verify`] would otherwise check a
+/// file the process never opens.
+pub(crate) fn check_launch(files: &[LaunchFile], executable: &Path) -> Result<(), &'static str> {
+    if files
+        .iter()
+        .any(|file| !file.path.is_absolute() || !file.identity.path.is_absolute())
+    {
+        return Err("verified files must have absolute paths");
+    }
+    match files.first() {
+        Some(first) if first.path != executable => {
+            Err("the first verified file must be the executable")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn verify_with(
-    files: &[FileIdentity],
+    files: &[LaunchFile],
     mut rehash: impl FnMut(&File, u64) -> io::Result<Option<[u8; 32]>>,
 ) -> Result<(), LaunchCheckError> {
-    for (index, identity) in files.iter().enumerate() {
-        if !matches(identity, &mut rehash) {
+    for (index, file) in files.iter().enumerate() {
+        if !matches(file, &mut rehash) {
             return Err(if index == 0 {
                 LaunchCheckError::ExecutableChanged
             } else {
-                LaunchCheckError::ReferencedChanged(identity.path.clone())
+                LaunchCheckError::ReferencedChanged(file.path.components().collect())
             });
         }
     }
@@ -120,9 +167,16 @@ fn verify_with(
 }
 
 fn matches(
-    identity: &FileIdentity,
+    launch: &LaunchFile,
     rehash: &mut impl FnMut(&File, u64) -> io::Result<Option<[u8; 32]>>,
 ) -> bool {
+    let identity = &launch.identity;
+    // A symlink on the way, or the path itself, can be pointed at another
+    // file after the approval, so the path must still lead to the file that
+    // was hashed. The open below then refuses a symlink put in its place.
+    if fs::canonicalize(&launch.path).ok().as_deref() != Some(identity.path.as_path()) {
+        return false;
+    }
     let Ok(file) = open(&identity.path) else {
         return false;
     };
