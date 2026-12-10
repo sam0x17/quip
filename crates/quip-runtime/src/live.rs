@@ -137,6 +137,8 @@ mod tests {
             tools: vec![],
             usage: TokenUsage::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
         }
     }
 

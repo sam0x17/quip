@@ -27,8 +27,11 @@ daemon's local protocol version.
 
 `TurnPreview` and `PreviewCursor` describe bounded, temporary model progress for
 a particular run lease. A preview is a snapshot; its partial tool arguments are
-never executable. Durable events have their own cursor. Blob upload and range
-read messages carry full-text storage independently of journal record limits.
+never executable. Its text, reasoning and tool-argument tails each carry the
+number of bytes dropped from their front since the stream began, so a client
+can tell new output from a gap. Durable events have their own cursor. Blob
+upload and range read messages carry full-text storage independently of journal
+record limits.
 
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated
 session queries use update time and ID as their cursor; paginated run queries

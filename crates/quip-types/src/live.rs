@@ -14,6 +14,14 @@ pub struct TurnPreview {
     pub tools: Vec<PreviewToolCall>,
     pub usage: TokenUsage,
     pub truncated: bool,
+    /// Bytes dropped from the front of `text` since this stream began, so
+    /// `text` covers bytes `text_offset..text_offset + text.len()` of the
+    /// stream's text. A new `stream_id` starts at 0. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub text_offset: u64,
+    /// As `text_offset`, for `thinking`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub thinking_offset: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +31,13 @@ pub struct PreviewToolCall {
     pub name: String,
     /// A partial argument string; never executable tool-call arguments.
     pub arguments: String,
+    /// As [`TurnPreview::text_offset`], for `arguments`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub arguments_offset: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

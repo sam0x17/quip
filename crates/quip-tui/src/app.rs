@@ -4401,6 +4401,8 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -4416,6 +4418,7 @@ mod tests {
             call_id: "call-1".into(),
             name: "read".into(),
             arguments: "{\"path\":\"a.txt\"}".into(),
+            arguments_offset: 0,
         });
         app.preview = Some(preview);
         redraw(&mut app, &mut terminal);
@@ -4570,6 +4573,8 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
         }));
         assert!(app.preview.is_none());
     }

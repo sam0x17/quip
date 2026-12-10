@@ -992,7 +992,10 @@ output retrieves the full final text from stored blobs when needed.
 `--json` emits versioned JSONL records for session start, durable journal events,
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
 each preview replaces the previous display snapshot for its lease. Partial tool
-arguments in a preview are display data only.
+arguments in a preview are display data only. Once a preview's text, reasoning or
+tool-argument tail has dropped bytes from its front, `text_offset`,
+`thinking_offset` or that tool's `arguments_offset` says how many, counted from
+the start of its stream.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
 A session-level RPC modeled on Pi's `--mode rpc` is in development. Its records,

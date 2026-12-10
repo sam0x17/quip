@@ -1974,12 +1974,19 @@ async fn observer_receives_bounded_utf8_snapshots_before_partial_tools_can_execu
                 assert!(snapshot.thinking.len() <= PREVIEW_THINKING_BYTES);
                 assert!(text.ends_with(&snapshot.text));
                 assert!(thinking.ends_with(&snapshot.thinking));
+                // Each offset counts exactly the bytes its tail dropped.
+                assert_eq!(&text[snapshot.text_offset as usize..], snapshot.text);
+                assert_eq!(
+                    &thinking[snapshot.thinking_offset as usize..],
+                    snapshot.thinking
+                );
                 assert!(!snapshot.text.contains('\u{fffd}'));
                 assert!(!snapshot.thinking.contains('\u{fffd}'));
                 for tool in &snapshot.tools {
                     assert_eq!(tool.name, "write");
                     assert!(tool.arguments.len() <= PREVIEW_ARGUMENT_BYTES);
                     assert!(arguments.ends_with(&tool.arguments));
+                    assert_eq!(&arguments[tool.arguments_offset as usize..], tool.arguments);
                     assert!(!tool.arguments.contains('\u{fffd}'));
                     assert!(serde_json::from_str::<Value>(&tool.arguments).is_err());
                 }
