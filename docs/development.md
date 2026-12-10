@@ -154,7 +154,14 @@ quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
 `settings set PATH --unset` removes the key, which returns it to its default.
 Setting a key to a default the file leaves out, such as
 `settings set skills.builtin true`, removes it too, so a build that does not
-know the key still reads the file.
+know the key still reads the file. A table that this leaves empty, and that a
+whole-document save would not write, goes with its last key: removing
+`paused_root` from `[agents.mail]` removes the table, while an emptied
+`[agents]` or `[skills]` stays. Such a table that is already empty goes when
+`settings set` unsets one of its keys or sets one to its default, and whenever
+`/settings` or another save that merges its changes into the file finds it. A
+comment on the removed table's header moves to the end of the file.
+`settings edit` and `settings update --stdin` save the document they are given.
 It refuses a path that names a table, such as `mcp` or `agents`, so that a
 whole table and its comments are never removed by accident, and a path that
 names no setting, so that a misspelled key does not report success.
@@ -1524,10 +1531,12 @@ coordination** in `/settings`, or set `paused_root = "one_turn"` under
 `[agents.mail]` in `~/.quip/settings.toml`, to give such a root one answering
 turn instead. A running daemon applies the change to the next mail it
 decides on, without a restart. The settings file stays at schema 1, and the
-default is never written; a build from before agent mail settings refuses a
-file whose `[agents]` table has a `mail` table, so remove it before rolling
-back to one. What you type while it answers is queued, as for any paused chat,
-and is sent when you resume the chat with `/run-resume`; the answering turn
+default is never written: turning the setting off in `/settings`, or
+`settings set agents.mail.paused_root hold`, removes the table. A build from
+before agent mail settings refuses a file whose `[agents]` table has a `mail`
+table, even an empty one, so remove it before rolling back to one. What you
+type while it answers is queued, as for any paused chat, and is sent when you
+resume the chat with `/run-resume`; the answering turn
 leaves the chat paused. Mail to a root whose turn is blocked or
 interrupted is held, and the result names the reason. A root whose goal is
 blocked, other than by an unknown effect, gets one answering turn for mail, and

@@ -195,6 +195,7 @@ impl SettingsStore {
 
     /// Updates only changed leaves in the original document, retaining comments
     /// and formatting on unchanged values and decorations on changed values.
+    /// Empty tables that the settings would not write are removed.
     pub fn update(
         &self,
         expected: &SettingsStamp,
@@ -229,8 +230,10 @@ impl SettingsStore {
     /// `value` is `None`. `path` is a dotted TOML key, such as `ui.tui_mode`
     /// or `thinking.models."qwen3.5"`. `value` is read as a TOML literal when
     /// the settings accept it that way, and otherwise as text. A default the
-    /// serializer leaves out removes the key instead, as `None` does. An
-    /// unchanged document keeps its revision.
+    /// serializer leaves out removes the key instead, as `None` does, and a
+    /// removal also removes the tables above the key that it leaves empty
+    /// and that a whole-document save would not write. An unchanged document
+    /// keeps its revision.
     pub fn set(
         &self,
         expected: &SettingsStamp,
@@ -487,11 +490,104 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
         after.as_item(),
         &mut removed_comments,
     );
-    if !removed_comments.is_empty() {
-        removed_comments.push_str(document.trailing().as_str().unwrap_or_default());
-        document.set_trailing(removed_comments);
+    keep_removed_comments(&mut document, removed_comments);
+    // Neither side of the merge has an empty table that the settings leave
+    // out, such as an `[agents.mail]` whose last key went, so it is removed
+    // here rather than compared.
+    without_empty_tables(document.to_string(), None)
+}
+
+/// Removes the empty tables that a whole-document save of `document`'s
+/// settings would not write, such as `[agents.mail]` once its last key is
+/// gone, and keeps their comments at the end. A build without such a table
+/// refuses it even when it is empty. `along` limits this to the tables on
+/// that key path. A table the merge keeps, such as `[agents]` or `[skills]`,
+/// stays even when empty.
+fn without_empty_tables(
+    document: String,
+    along: Option<&[toml_edit::Key]>,
+) -> SettingsResult<String> {
+    let settings = Settings::from_toml(&document)?;
+    let written = settings_for_merge(&settings)?;
+    let mut pruned = parse_document(&document)?;
+    let mut comments = String::new();
+    drop_empty_tables(
+        pruned.as_table_mut(),
+        Some(written.as_table()),
+        along,
+        &mut comments,
+    );
+    keep_removed_comments(&mut pruned, comments);
+    let pruned = pruned.to_string();
+    // An empty table that is not written holds a default, so removing it
+    // changes no setting; if it ever did, the document stays as it was.
+    Ok(
+        if pruned != document && Settings::from_toml(&pruned).is_ok_and(|now| now == settings) {
+            pruned
+        } else {
+            document
+        },
+    )
+}
+
+/// Removes, deepest first, each table under `existing` that is empty and that
+/// `written` does not have, along `along` when it is given.
+fn drop_empty_tables(
+    existing: &mut dyn TableLike,
+    written: Option<&dyn TableLike>,
+    along: Option<&[toml_edit::Key]>,
+    comments: &mut String,
+) {
+    let names: Vec<String> = match along {
+        Some([]) => return,
+        Some([next, ..]) => vec![next.get().to_owned()],
+        None => existing.iter().map(|(name, _)| name.to_owned()).collect(),
+    };
+    for name in names {
+        let written = written.and_then(|written| written.get(&name));
+        let Some(table) = existing.get_mut(&name).and_then(Item::as_table_like_mut) else {
+            continue;
+        };
+        drop_empty_tables(
+            table,
+            written.and_then(Item::as_table_like),
+            along.map(|path| &path[1..]),
+            comments,
+        );
+        if table.is_empty() && written.is_none() {
+            if let Some((key, item)) = existing.get_key_value(&name) {
+                keep_comments(key, item, comments);
+            }
+            existing.remove(&name);
+        }
     }
-    Ok(document.to_string())
+}
+
+/// Collects the comments on an entry about to be removed.
+fn keep_comments(key: &toml_edit::Key, item: &Item, comments: &mut String) {
+    let decor = match item {
+        Item::Value(value) => value.decor(),
+        Item::Table(table) => table.decor(),
+        _ => return,
+    };
+    for comment in [key.leaf_decor().prefix(), decor.prefix(), decor.suffix()]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| raw.as_str())
+        .map(str::trim)
+        .filter(|text| text.starts_with('#'))
+    {
+        comments.push_str(comment);
+        comments.push('\n');
+    }
+}
+
+/// Puts the comments of removed entries at the end of the document.
+fn keep_removed_comments(document: &mut DocumentMut, mut comments: String) {
+    if !comments.is_empty() {
+        comments.push_str(document.trailing().as_str().unwrap_or_default());
+        document.set_trailing(comments);
+    }
 }
 
 /// The serializer omits tables equal to their defaults and empty nested maps.
@@ -609,7 +705,7 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
                 "the settings path names no setting this build knows",
             ));
         }
-        return Ok(removed);
+        return without_empty_tables(removed, Some(parents));
     };
     let text = || edit(Some(toml_edit::value(value)));
     let set = match value.parse::<toml_edit::Value>() {
@@ -622,12 +718,13 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
     }?;
     // A value the serializer leaves out is a default that an older build may
     // not know as a key, such as `skills.builtin = true`, so it is removed
-    // rather than written, as a whole-document save would.
+    // rather than written, as a whole-document save would. So is a table that
+    // this leaves empty, such as `[agents.mail]`.
     let settings = Settings::from_toml(&set)?;
     if omitted(&settings.to_toml()?, &keys)? {
         let removed = edit(None)?;
         if Settings::from_toml(&removed)? == settings {
-            return Ok(removed);
+            return without_empty_tables(removed, Some(parents));
         }
     }
     Ok(set)
@@ -714,18 +811,9 @@ fn merge_changes(existing: &mut Item, before: &Item, after: &Item, removed_comme
                 // Returning a scalar to its default can omit its key. Keep any
                 // user comments attached to that entry in the document.
                 if let Some((key, value)) = existing.get_key_value(name)
-                    && let Some(value) = value.as_value()
+                    && value.is_value()
                 {
-                    for comment in [key.leaf_decor().prefix(), value.decor().suffix()]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|raw| raw.as_str())
-                        .map(str::trim)
-                        .filter(|text| text.starts_with('#'))
-                    {
-                        removed_comments.push_str(comment);
-                        removed_comments.push('\n');
-                    }
+                    keep_comments(key, value, removed_comments);
                 }
                 existing.remove(name);
             }
@@ -1050,6 +1138,115 @@ mod cache_tests {
         assert!(cleared.contains("system_prompt = \"\"\n"), "{cleared}");
         let skills = set_leaf(base, "skills.codex", Some("true")).unwrap();
         assert!(skills.contains("codex = true"), "{skills}");
+    }
+
+    /// A table that `settings set` empties and that the settings leave out,
+    /// such as `[agents.mail]`, goes with its last key, because a build
+    /// without agent mail settings refuses it even when it is empty.
+    #[test]
+    fn set_removes_a_table_it_empties_that_the_settings_leave_out() {
+        let base = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n";
+        let on = set_leaf(base, "agents.mail.paused_root", Some("one_turn")).unwrap();
+        assert!(
+            on.ends_with("[agents.mail]\npaused_root = \"one_turn\"\n"),
+            "{on}"
+        );
+        assert_eq!(
+            set_leaf(&on, "agents.mail.paused_root", Some("hold")).unwrap(),
+            base
+        );
+        assert_eq!(
+            set_leaf(&on, "agents.mail.paused_root", None).unwrap(),
+            base
+        );
+
+        // An empty table already in the file goes when a key of it is unset
+        // or set to its default, and the comment on its header stays.
+        let left = format!("{base}\n# Mail policy\n[agents.mail]\n");
+        let unset = set_leaf(&left, "agents.mail.paused_root", None).unwrap();
+        assert_eq!(unset, format!("{base}# Mail policy\n"));
+        assert_eq!(
+            set_leaf(&left, "agents.mail.paused_root", Some("hold")).unwrap(),
+            unset
+        );
+        // A misspelled key is still refused, and the table is still not a
+        // path to unset.
+        assert!(matches!(
+            set_leaf(&left, "agents.mail.paused_rot", None),
+            Err(SettingsError::Invalid(message)) if message.contains("no setting")
+        ));
+        assert!(matches!(
+            set_leaf(&left, "agents.mail", None),
+            Err(SettingsError::Invalid(message)) if message.contains("names a table")
+        ));
+
+        // A table with other keys, or one a whole-document save keeps, stays.
+        let limits = format!(
+            "{base}\n# agent limits\n[agents]\nmax_depth = 3\n\n[agents.mail]\npaused_root = \"one_turn\"\n"
+        );
+        let held = set_leaf(&limits, "agents.mail.paused_root", Some("hold")).unwrap();
+        assert_eq!(
+            held,
+            format!("{base}\n# agent limits\n[agents]\nmax_depth = 3\n")
+        );
+        let emptied = set_leaf(&held, "agents.max_depth", None).unwrap();
+        assert!(emptied.ends_with("# agent limits\n[agents]\n"), "{emptied}");
+    }
+
+    /// A whole-document save removes an empty table that the settings leave
+    /// out, which neither side of its merge has, and keeps its comments.
+    #[test]
+    fn update_removes_an_empty_table_the_settings_leave_out() {
+        use quip_types::PausedRootMail;
+        let has_mail = |document: &str| {
+            parse_document(document)
+                .unwrap()
+                .get("agents")
+                .and_then(|agents| agents.get("mail"))
+                .is_some()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let created = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "{}\n# agent limits\n[agents]\nmax_depth = 3\n\n# Mail policy\n[agents.mail]\n",
+            created.toml
+        );
+        // An editor save keeps the document it is given.
+        let edited = store.update_document(&created.stamp, &document).unwrap();
+        assert!(has_mail(&edited.toml));
+
+        let mut settings = edited.settings.clone();
+        settings.system_prompt = "local prompt".into();
+        let saved = store.update(&edited.stamp, settings).unwrap();
+        assert!(!has_mail(&saved.toml), "{}", saved.toml);
+        assert!(
+            saved
+                .toml
+                .contains("# agent limits\n[agents]\nmax_depth = 3\n"),
+            "{}",
+            saved.toml
+        );
+        assert!(saved.toml.ends_with("# Mail policy\n"), "{}", saved.toml);
+        assert_eq!(saved.settings.agents, edited.settings.agents);
+        assert_eq!(saved.settings.system_prompt, "local prompt");
+
+        // One turn and back, by whole-document saves and by `set`.
+        let mut settings = saved.settings.clone();
+        settings.agents.mail.paused_root = PausedRootMail::OneTurn;
+        let on = store.update(&saved.stamp, settings).unwrap();
+        assert!(has_mail(&on.toml), "{}", on.toml);
+        let off = store.update(&on.stamp, saved.settings.clone()).unwrap();
+        assert!(!has_mail(&off.toml), "{}", off.toml);
+        let on = store
+            .set(&off.stamp, "agents.mail.paused_root", Some("one_turn"))
+            .unwrap();
+        assert_eq!(on.settings.agents.mail.paused_root, PausedRootMail::OneTurn);
+        let off = store
+            .set(&on.stamp, "agents.mail.paused_root", Some("hold"))
+            .unwrap();
+        assert!(!has_mail(&off.toml), "{}", off.toml);
+        assert_eq!(off.settings.agents, saved.settings.agents);
     }
 
     #[test]
