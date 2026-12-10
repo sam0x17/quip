@@ -260,6 +260,54 @@ fn a_larger_gpu_chooses_quality_where_it_fits() {
 }
 
 #[test]
+fn a_better_tier_must_keep_half_the_smallest_tiers_ceiling_after_the_margin() {
+    let choose = |free_mib: u64| {
+        let plan = plan_quantization(&pinned_ladder(), &inputs(free_mib * MIB));
+        let choice = plan.chosen.as_ref().unwrap();
+        (
+            choice.tier.clone(),
+            choice.context_tokens,
+            plan.candidates[0].reason.clone(),
+        )
+    };
+    // Q4_K_M keeps more than the 131,072-token floor after the margin, but
+    // less than half of Q3_K_M's 303,104: the smaller tier holds twice the
+    // context, so it wins.
+    assert_eq!(
+        choose(28_141),
+        (
+            "Q3_K_M".into(),
+            339_968,
+            Some(
+                "Q4_K_M fits 155,648 tokens, 139,264 after a 10% margin, below half of the \
+                 303,104 tokens the smallest tier keeps"
+                    .into()
+            )
+        )
+    );
+    // Without the margin Q4_K_M's 184,320 tokens would be half of Q3_K_M's
+    // 364,544; the 10% margin leaves 159,744, below half of 323,584.
+    assert_eq!(
+        choose(28_800),
+        (
+            "Q3_K_M".into(),
+            364_544,
+            Some(
+                "Q4_K_M fits 184,320 tokens, 159,744 after a 10% margin, below half of the \
+                 323,584 tokens the smallest tier keeps"
+                    .into()
+            )
+        )
+    );
+    let q4 = model("Q4_K_M", ProjectorPlacement::Pinned);
+    let available = available_vram(28_800 * MIB);
+    assert_eq!(q4.ceiling(available, 1_048_576), Some(184_320));
+    assert_eq!(q4.ceiling_with_margin(available, 1_048_576), Some(159_744));
+    // With exactly half after the margin, the better tier wins.
+    assert_eq!(choose(28_850), ("Q4_K_M".into(), 184_320, None));
+}
+
+#[test]
 fn too_little_vram_fails_with_the_exact_requirement_before_any_download() {
     let plan = plan_quantization(ladder(), &inputs(14_950 * MIB));
     assert_eq!(
