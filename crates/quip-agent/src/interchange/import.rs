@@ -24,8 +24,8 @@ use crate::{
     context::{
         IssueKind,
         notices::{
-            IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, import_start_notice, notice_file_name,
-            notice_hash, with_import_notices,
+            IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, import_start_notice, neutralize_notice_lines,
+            notice_file_name, notice_hash, with_import_notices,
         },
         project_native,
         stored::{admit_image, text_or_blob},
@@ -852,7 +852,10 @@ impl<'a> Builder<'a> {
             },
         );
         if let Some(prior) = &finish.prior {
-            let text = self.options.secrets.redact(&prior.text);
+            // The source's summary sits between the kept notices, so a line
+            // in it cannot pose as one.
+            let redacted = self.options.secrets.redact(&prior.text);
+            let text = neutralize_notice_lines(&redacted);
             let summary = with_import_notices(
                 std::slice::from_ref(&notice),
                 &format!("{}\n\n{text}", prior_label(prior)),

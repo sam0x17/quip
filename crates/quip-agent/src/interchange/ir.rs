@@ -112,9 +112,9 @@ impl Conversation {
                 ..
             } = &nodes[index].payload
         {
-            let (_, rest) = split_import_notices(summary);
+            let kept = split_import_notices(summary);
             conversation.prior_summary = Some(PriorSummaryIr {
-                text: rest.trim().to_owned(),
+                text: kept.body.trim().to_owned(),
                 at: Some(nodes[index].created_at),
                 author: "Quip".into(),
             });

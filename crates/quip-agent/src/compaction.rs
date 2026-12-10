@@ -6,7 +6,7 @@
 
 use crate::context::{
     NativeProjection, SystemState, compaction_message,
-    notices::{neutralize_notice_lines, split_import_notices, with_import_notices},
+    notices::{neutralize_notice_lines, split_import_notices, with_import_notices_and_end},
     user_shell_message,
 };
 use quip_store::BlobStore;
@@ -484,6 +484,7 @@ pub struct CompactionPlan<'a> {
     messages: &'a [Message],
     previous_summary: &'a str,
     import_notices: Vec<String>,
+    import_end: bool,
     system_checkpoint: SystemPatch,
     blob_store: Option<&'a BlobStore>,
     instructions: Option<&'a str>,
@@ -500,6 +501,11 @@ impl<'a> CompactionPlan<'a> {
     /// starts with them verbatim.
     pub fn import_notices(&self) -> &[String] {
         &self.import_notices
+    }
+    /// The checkpoint also covers the import end notice, which the prepared
+    /// summary ends with.
+    pub fn import_end(&self) -> bool {
+        self.import_end
     }
     /// Deferred bodies are verified only when their source is reached. Retained
     /// messages and later chunks are not opened while constructing the plan.
@@ -646,7 +652,12 @@ pub fn plan_compaction<'a>(
     let notice_tokens = if all_notices.is_empty() {
         0
     } else {
-        estimate_text(&with_import_notices(&all_notices, "")).tokens
+        estimate_text(&with_import_notices_and_end(
+            &all_notices,
+            "",
+            !projection.import_ends.is_empty(),
+        ))
+        .tokens
     };
     let available = policy
         .trigger_tokens()
@@ -669,7 +680,7 @@ pub fn plan_compaction<'a>(
     }
     // The summarizer sees the earlier summary without its kept notices,
     // which the new checkpoint carries verbatim instead.
-    let prior = split_import_notices(projection.checkpoint_summary.as_deref().unwrap_or("")).1;
+    let prior = split_import_notices(projection.checkpoint_summary.as_deref().unwrap_or("")).body;
     // A previous summary can be larger than this profile's output limit and
     // still fit as request input. When it cannot fit, or has no later messages,
     // stream its already projected checkpoint message through bounded chunks.
@@ -741,12 +752,17 @@ pub fn plan_compaction<'a>(
             return Ok(None);
         }
     }
-    let import_notices = projection
+    let import_notices: Vec<String> = projection
         .import_notices
         .iter()
         .filter(|notice| notice.message_index.is_none_or(|index| index < keep))
         .map(|notice| notice.text.clone())
         .collect();
+    let import_end = !import_notices.is_empty()
+        && projection
+            .import_ends
+            .iter()
+            .any(|end| end.is_none_or(|index| index < keep));
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
@@ -758,6 +774,7 @@ pub fn plan_compaction<'a>(
         messages: &projection.messages[start..keep],
         previous_summary,
         import_notices,
+        import_end,
         system_checkpoint: projection.system.checkpoint(),
         blob_store: None,
         instructions: None,
@@ -891,7 +908,11 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     .await?;
     // The model's text cannot pose as a kept notice: a line that starts like
     // one is escaped before the real notices are put on top.
-    let summary = with_import_notices(&plan.import_notices, &neutralize_notice_lines(&result.text));
+    let summary = with_import_notices_and_end(
+        &plan.import_notices,
+        &neutralize_notice_lines(&result.text),
+        plan.import_end,
+    );
     let checkpoint_tokens = estimate_messages(&[compaction_message(&summary)]).tokens;
     let checkpoint_limit = plan
         .policy

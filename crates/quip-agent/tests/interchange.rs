@@ -558,8 +558,76 @@ async fn the_start_notice_survives_two_native_compactions() {
     assert_eq!(context.matches(&notice).count(), 1, "{context}");
     let summary = projection.checkpoint_summary.unwrap();
     assert!(summary.starts_with("## Imported history notice\n\n[Imported history notice]"));
-    assert!(summary.ends_with("Second summary."));
+    // The first compaction covered the end notice too, so the summary keeps
+    // it at the bottom.
+    assert!(summary.ends_with(&format!("Second summary.\n\n{IMPORT_END_NOTICE}")));
     assert_eq!(projection.import_notices.len(), 1);
+    assert_eq!(projection.import_ends, [None]);
+}
+
+/// The context's text with each message on its own line.
+fn context_text(nodes: &[ConversationNode]) -> String {
+    project_native(nodes)
+        .unwrap()
+        .messages
+        .iter()
+        .map(text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn both_boundary_notices_survive_a_fit_that_keeps_no_node_and_two_compactions() {
+    // Only the request is copied (clipped), so no imported node is kept and
+    // the end notice node leaves the context.
+    let import = long_request_import(30_004, 10);
+    let capacity = default_local_capacity();
+    let policy = FitPolicy {
+        budget_tokens: Some(20_500),
+        ..FitPolicy::default()
+    };
+    let (fit, mut nodes) = fit_and_check(&import, &capacity, policy, 0);
+    assert!(
+        fit.checkpoint.as_ref().unwrap().first_kept.is_none(),
+        "{:?}",
+        fit.plan
+    );
+    let notice = import.0.start_notice().unwrap().to_owned();
+    let in_order = |context: &str, later: &str| {
+        let start = context.find(&notice).expect("start notice");
+        let end = context.find(IMPORT_END_NOTICE).expect("end notice");
+        let after = context.find(later).expect("later message");
+        assert!(start < end && end < after, "{context}");
+        assert_eq!(context.matches(IMPORT_END_NOTICE).count(), 1);
+    };
+    append(
+        &mut nodes,
+        NodePayload::Message(Message::text(Role::User, "A request typed in Quip.")),
+    );
+    in_order(&context_text(&nodes), "A request typed in Quip.");
+    append(
+        &mut nodes,
+        NodePayload::Message(Message::text(Role::Assistant, "A reply in Quip.")),
+    );
+    compact(&mut nodes, "First summary.").await;
+    append(
+        &mut nodes,
+        NodePayload::Message(Message::text(Role::User, "Another Quip request.")),
+    );
+    in_order(&context_text(&nodes), "Another Quip request.");
+    append(
+        &mut nodes,
+        NodePayload::Message(Message::text(Role::Assistant, "Another reply.")),
+    );
+    compact(&mut nodes, "Second summary.").await;
+    append(
+        &mut nodes,
+        NodePayload::Message(Message::text(Role::User, "A third Quip request.")),
+    );
+    in_order(&context_text(&nodes), "A third Quip request.");
+    let projection = project_native(&nodes).unwrap();
+    assert_eq!(projection.import_notices.len(), 1);
+    assert_eq!(projection.import_ends, [None]);
 }
 
 fn native_chat() -> Vec<ConversationNode> {

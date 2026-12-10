@@ -33,7 +33,10 @@ use crate::{
     context::{
         compaction_message,
         counters::{count_bytes, count_message, count_text},
-        notices::{IMPORT_END_NOTICE, notice_file_name, notice_hash, with_import_notices},
+        notices::{
+            IMPORT_END_NOTICE, notice_file_name, notice_hash, with_import_notices,
+            with_import_notices_and_end,
+        },
         project_native,
     },
     secrets::KnownSecrets,
@@ -291,6 +294,9 @@ pub fn fit_import(
                 nodes,
                 blobs,
                 budget,
+                // Keeping nothing drops the end notice node, so the
+                // checkpoint carries it after the imported material.
+                end: first_kept.is_none(),
                 conversation: &conversation,
                 plan: tiered,
                 prior: prior.as_deref(),
@@ -394,6 +400,7 @@ struct Render<'a> {
     nodes: &'a [ConversationNode],
     blobs: &'a BlobStore,
     budget: u64,
+    end: bool,
     conversation: &'a Conversation,
     plan: &'a TieredPlan,
     prior: Option<&'a str>,
@@ -512,7 +519,7 @@ fn render_checkpoint(render: &Render<'_>) -> String {
         );
     }
     let notices: Vec<&str> = prepared.start_notice().into_iter().collect();
-    with_import_notices(&notices, &body)
+    with_import_notices_and_end(&notices, &body, render.end)
 }
 
 /// The note after a copied request that had images.
