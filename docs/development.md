@@ -241,6 +241,42 @@ earlier releases:
   in the file as a pin, even when it equals the default. Earlier builds read
   both keys the same way, so a rollback needs no edit.
 
+`quip probe --plan` shows what the automatic probe would choose on this host.
+It starts no daemon or engine and writes no file. It prints the host facts,
+whether the host meets the managed backend's requirements, the capacity
+receipt with the reason it is missing or stale, the pins, and the predicted
+quantization tier, context and instance count with the reasons. It also prints
+the fallback for an automatic profile without a matching receipt and how long
+a probe would stop the model. `--json` prints the same plan as one
+`quip-probe-plan-v1` object. Without a saved managed backend, it plans the
+profile `quip setup` would install: managed oMLX on a Mac, managed llama.cpp on
+Linux. An external endpoint keeps its configured context and is not probed.
+This release does not measure capacity, so plain `quip probe` exits with
+status 1 and names `--plan`.
+
+The prediction comes from planning estimates, not measurements, and changes no
+limit:
+
+- On a Mac, one instance is estimated at 58.4 GiB resident plus 45 KiB per
+  context token, and the memory budget is total memory less 16 GiB and 5%.
+  Each instance's context is what the budget holds with every instance running
+  a request, up to the model limit. The instance count is the largest, within
+  the existing bound of one instance per 64 GiB above a 16 GiB reserve, at
+  which each instance still holds 262,144 tokens and half the context of one
+  instance. On a 128 GiB Mac that is one instance at up to 1,048,576 tokens.
+  The probe's budget also keeps 12% of memory free beside what other
+  applications use when it starts, which the plan cannot know, so the
+  measured ceiling is lower on a busy desktop.
+- On Linux, the plan predicts the worker's GPU memory with every layer on the
+  GPU and picks the best quantization tier that has download pins and fits
+  ([capacity planning](linux-feasibility.md#capacity-planning)). It always
+  plans one instance with one inference slot and says why.
+- The planned conservative fallback is 262,144 tokens on a Mac with 128 GiB
+  or more, 131,072 on a smaller Mac, 32,768 on Linux and the configured value
+  for an external endpoint. The plan shows it, but an automatic profile
+  without a matching receipt still falls back to the configured limit in this
+  release.
+
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
@@ -482,6 +518,13 @@ install the arm64 build. `quip doctor` prints the same requirements on one
 line, on a Mac and on x86_64 Linux. On Linux, facts that do not refuse the
 host, such as a GPU that drives a display, appear as notices in setup, in the
 doctor's `managed_backend_host` line and in the daemon's log.
+
+On Linux, setup also reads the header of each verified GGUF weights file, after
+hashing it and again when a rerun reuses it. It refuses weights whose
+GPU-resident bytes, under the placement rules of the pinned llama.cpp build,
+differ from the pinned value, because the file or those rules changed. The
+header read is bounded: at most 64 MiB, 65,536 tensors and 4,096 metadata
+entries ([capacity planning](linux-feasibility.md#capacity-planning)).
 
 To reduce unified memory use, run `quip settings edit` and set
 `qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the

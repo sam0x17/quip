@@ -51,7 +51,7 @@ Use the paired Bartowski families for the first comparison so both variants have
 | Standard | `bartowski/Qwen4-35B-A3B-GGUF` at `beca70cfdea28322e3ed11e224848936fb0ccfc6` | 29,715,747,104 | 37,308,182,816 | 899,283,168 |
 | Uncensored | `bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF` at `e5f9144f581c49e996fcd679039991ca77d894e1` | 29,715,747,712 | 37,308,183,424 | 899,283,680 |
 
-Both cards identify Apache-2.0. Setup downloads Q3_K_M, and on the RTX 4090 it fits with every layer on the GPU up to 184,320 context tokens. Q4_K_M was the quality candidate. Its GPU-resident tensors leave too little room on a 24 GiB card, so it was ruled out without being loaded ([Q4_K_M](#q4_k_m)). Keep MTP disabled and use one inference slot.
+Both cards identify Apache-2.0. Setup downloads Q3_K_M, and on the RTX 4090 it fits with every layer on the GPU up to 184,320 context tokens. Q4_K_M was the quality candidate. Its GPU-resident tensors leave too little room on a 24 GiB card, so it was ruled out without being loaded ([Q4_K_M](#q4_k_m)). The catalog lists both as one model's quantization ladder, Q4_K_M first. Q4_K_M has its file sizes and GPU-resident bytes for planning but no download pins, so nothing downloads it ([capacity planning](#capacity-planning)). Keep MTP disabled and use one inference slot.
 
 Publisher-owned alternatives exist: [ggml-org standard](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11) and [OpenUncensored GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/tree/81a0b3d826fcfb27cdc3a04ee91df94218a451d7). Their different PLE/projector quantization choices and resulting disk sizes must not be treated as equivalent solely because each says Q4_K_M.
 
@@ -97,7 +97,7 @@ The host probe found Ubuntu 26.04.1 LTS, NVIDIA driver `595.91.07`, Python 3.14.
 
 ## Managed candidate
 
-Setup checks for x86_64 Linux, at least 60 GiB of visible system RAM, and an RTX 4090 with compute capability 8.9, at least 24,000 MiB of VRAM and driver 570.124.06 or newer. Before any download it lists every requirement the machine misses, with the required and found values, for example `NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer); found NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver 560.35.03)`. A second, best-effort `nvidia-smi` query reads the compute mode, MIG mode and whether the GPU drives a display. A MIG-enabled GPU, or one whose compute mode allows no CUDA context, is refused; exclusive-process mode and an attached display are only noted. If that query fails, for example because an older `nvidia-smi` does not know a field, those checks are skipped and noted, and the GPU stays eligible. Setup prints these notes before downloads, `quip doctor` adds them to its `managed_backend_host` line, which on x86_64 Linux now runs the same requirement check, and the daemon logs them when it starts. Another process holding an exclusive-process GPU is not a refusal: like any other compute job, it makes dispatches wait. A GPU with compute capability 8.9 and enough memory and driver, but a model other than the RTX 4090, is reported as unqualified; the eligibility check can accept and mark it, the engine then selects the same GPU, and the setup flag that allows it comes later. On a host with several GPUs, the check covers the one the engine uses, the qualified GPU with the lowest UUID; both choose it through one function. It provisions the pinned server and CUDA libraries, then checks their dependencies with the host glibc loader before fetching weights. It verifies the Q3_K_M weights and F16 projector before activating the user service. `quip model download qwen4-standard` prepares the other variant. Both use the configured model directory and per-model overrides. The default directory is `~/.quip/models/<model>`.
+Setup checks for x86_64 Linux, at least 60 GiB of visible system RAM, and an RTX 4090 with compute capability 8.9, at least 24,000 MiB of VRAM and driver 570.124.06 or newer. Before any download it lists every requirement the machine misses, with the required and found values, for example `NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer); found NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver 560.35.03)`. A second, best-effort `nvidia-smi` query reads the compute mode, MIG mode and whether the GPU drives a display. A MIG-enabled GPU, or one whose compute mode allows no CUDA context, is refused; exclusive-process mode and an attached display are only noted. If that query fails, for example because an older `nvidia-smi` does not know a field, those checks are skipped and noted, and the GPU stays eligible. Setup prints these notes before downloads, `quip doctor` adds them to its `managed_backend_host` line, which on x86_64 Linux now runs the same requirement check, and the daemon logs them when it starts. Another process holding an exclusive-process GPU is not a refusal: like any other compute job, it makes dispatches wait. A GPU with compute capability 8.9 and enough memory and driver, but a model other than the RTX 4090, is reported as unqualified; the eligibility check can accept and mark it, the engine then selects the same GPU, and the setup flag that allows it comes later. On a host with several GPUs, the check covers the one the engine uses, the qualified GPU with the lowest UUID; both choose it through one function. It provisions the pinned server and CUDA libraries, then checks their dependencies with the host glibc loader before fetching weights. It verifies the Q3_K_M weights and F16 projector before activating the user service. After hashing the weights, and again when a rerun reuses them, it reads their GGUF header and refuses them when their GPU-resident bytes differ from the pin ([capacity planning](#capacity-planning)). `quip model download qwen4-standard` prepares the other variant. Both use the configured model directory and per-model overrides. The default directory is `~/.quip/models/<model>`.
 
 The daemon starts an authenticated loopback router with a single inference slot. Before the first request, Quip loads the model through the router and checks where its tensors went ([GPU placement](#gpu-placement)). Each start uses a new `managed-llama/generation-*` directory, and once the new router is healthy Quip removes the earlier ones; a removal failure is logged and does not stop the engine. The profile uses a 32,768-token context, 1,024 output tokens, lazy PLE and a 900-second idle timeout. At dispatch Quip requires at least 16 GiB of available system RAM, and waits while another compute process uses the selected GPU or the GPU lacks the free memory a load needs ([GPU admission and waiting](#gpu-admission-and-waiting)). Other applications can acquire the GPU after this check.
 
@@ -140,6 +140,52 @@ On December 9, 2026, the pinned `b13085` router accepted the keys on the RTX 409
 The compatibility template resolves a tool result only through the ID of a call in the preceding assistant message. The router's `/apply-template` returned HTTP 500 for an assistant tool call with a null ID. Quip does not synthesize IDs. Every call and result it stores carries a validated non-empty ID, and the request builder rejects a missing ID before contacting the server. Pairing results by position could attach a result to the wrong call.
 
 Quip sends the same chat body to the server's native input-token count and streaming completion routes. An x86_64 CPU fixture using the uncensored candidate's embedded template returned the same count through both routes for high, off, low and xhigh reasoning. It used a small model with a different vocabulary. On the RTX 4090, both Qwen4 GGUF variants then passed real inference, vision, streamed tool-call and reasoning checks. The native control-token differences are listed below.
+
+### Capacity planning
+
+`quip probe --plan` predicts the managed profile from host facts and the GGUF headers' facts without loading the model. The prediction chooses what setup would download and where a probe would start. It never sets a limit, and no probe exists yet.
+
+Quip reads a GGUF header itself, under the rules of `gguf.cpp` at the pinned `b13085`: versions 2 and 3, unique non-empty keys and tensor names, a power-of-two `general.alignment`, at most four dimensions, known tensor types whose rows are whole blocks, and aligned, contiguous tensor data that ends inside the file. It stops at 64 MiB of header, 65,536 tensors or 4,096 metadata entries; the Q3_K_M header takes 11.0 MB. The pinned build keeps `token_embd.weight` and `per_layer_token_embd.weight` on the host and puts every other tensor on the GPU. The last `nextn_predict_layers` blocks are the multi-token prediction block. Golden tests rebuild the tensor tables of the Q3_K_M, Q4_K_M and projector files and reproduce the qualification's accounting.
+
+Each tier's GPU-resident bytes are pinned with its files, like their sizes and digests:
+
+| File | GPU-resident bytes | Prediction block | Pinned for download |
+| --- | ---: | ---: | --- |
+| Q3_K_M weights | 17,644,137,984 (16,826.8 MiB) | 486,792,192 | Yes |
+| Q4_K_M weights | 22,676,516,352 (21,626.0 MiB) | 486,792,192 | No, planning facts only |
+| F16 projector | 899,263,424 (857.6 MiB) | none | Yes |
+
+Both variants' files have the same values. Setup reads each verified weights file's header and refuses it when the result differs from the pin. The error names the file, the GPU-resident and prediction-block bytes it read under the placement of llama.cpp `aa16847d7`, and the pinned values, and ends `the backend's placement rules or the file changed`.
+
+The planner predicts the worker's GPU memory with every layer on the GPU as three parts:
+
+- the weights the pinned server allocates: the GPU-resident tensors without the prediction block, 16,363 MiB for Q3_K_M and 21,162 MiB for Q4_K_M;
+- the projector, 858 MiB;
+- context memory, the KV cache, compute buffers and CUDA context. It depends on the architecture and backend build, not on the quantization. Fitted to the December 9 measurements, it is 1,136 MiB at 8,192 tokens, 1,359 MiB at 16,384 and 1,804 MiB at 32,768, and from 65,536 tokens 878 MiB plus 26.9 KiB per token, linear between those points.
+
+These coefficients are planning estimates labeled with the architecture and backend build. Another build has none, and its plan says Quip has no GPU memory estimate for it. The [Q4_K_M](#q4_k_m) section's 672 and 895 MiB counted the prediction block as weights; the totals are the same. The worker may use the free GPU memory less a 1,024 MiB reserve, llama.cpp's fit target, and 32 MiB for the one-time growth after a new request shape. The predicted ceiling is the largest multiple of 4,096 tokens whose prediction fits, up to the 1,048,576-token model limit. With the qualification's 24,066 MiB free, 23,010 MiB is available, and Q3_K_M's ceiling is 184,320 tokens with 22,944 MiB predicted, both as measured. At 188,416 it predicts 23,052 MiB, the measured worker that left 1,014 MiB free.
+
+The planner walks the ladder from the highest quality rank. It chooses the highest-ranked tier with download pins that fits a 32,768-token context and, after a 10% margin on the memory left beyond weights and projector, still holds 131,072 tokens and half the ceiling of the smallest tier that fits. Otherwise it chooses the pinned tier that fits the most context. A tier that would win without pins is reported, not chosen. On a hypothetical 32 GiB card with 32,000 MiB free, Q4_K_M would fit 303,104 tokens and Q3_K_M 487,424; the plan says Q4_K_M is not available for download in this release and chooses Q3_K_M. When no pinned tier fits, the plan names the requirement:
+
+```
+needs 20,081 MiB of free GPU memory for a 32,768-token context with Q3_K_M (weights 16,363 + projector 858 + context 1,804 + reserve 1,056); this GPU has 14,950 MiB free
+```
+
+Setup does not print this requirement before downloading yet. Linux always plans one instance with one inference slot. One router drives one GPU. A second resident copy of Q3_K_M needs 17,220 MiB for weights and projector alone, while one copy at 32,768 tokens leaves about 5,041 MiB on the RTX 4090. Several slots would share one KV cache, which breaks the one-request context window that compaction and capacity receipts assume. The plan also shows the planned 32,768-token fallback for an automatic profile without a matching receipt, the shipped default. On the qualification host with an idle GPU, the plan reads:
+
+```
+Predicted decision
+  Quantization: Q3_K_M
+  Context: 184,320 tokens, limited by predicted GPU memory at full offload
+  Instances: 1 with 1 inference slot each
+  Output: 1,024 tokens
+  GPU memory: 24,066 MiB free, 23,010 MiB available to the worker, 22,944 MiB predicted
+  Quantization ladder, best quality first:
+  - Q4_K_M (rank 2, planning data only): needs 24,880 MiB of free GPU memory for a 32,768-token context with Q4_K_M (weights 21,162 + projector 858 + context 1,804 + reserve 1,056); this GPU has 24,066 MiB free
+  - Q3_K_M (rank 1): chosen, 184,320 tokens
+```
+
+This output comes from a test with a fake GPU inventory; the plan has not run on the RTX 4090.
 
 ## RTX 4090 qualification
 
@@ -187,7 +233,7 @@ A cold load reads about 18 GB. On the shared host, each cold load of the uncenso
 
 ### Q4_K_M
 
-Q4_K_M was not loaded. Its GGUF headers put 21,626 MiB of tensors on the GPU, or 22,483 MiB with the F16 projector; the uncensored file is the same size. Apart from weights and projector, the Q3_K_M worker used about 672 MiB at an 8K context and about 895 MiB at 16K. That overhead does not depend on the quantization, so a Q4_K_M worker would need about 23,155 MiB at 8K and 23,380 MiB at 16K. Keeping 1,024 MiB free leaves room for about 23,042 MiB. At any context that holds Quip's 10,000-token agent prompt, llama.cpp would move expert tensors to the CPU. Q4_K_M would need a 32 GiB card, a smaller projector, or accepted CPU offload.
+Q4_K_M was not loaded. Its GGUF headers put 21,626 MiB of tensors on the GPU, or 22,483 MiB with the F16 projector; the uncensored file is the same size. Apart from weights and projector, the Q3_K_M worker used about 672 MiB at an 8K context and about 895 MiB at 16K. That overhead does not depend on the quantization, so a Q4_K_M worker would need about 23,155 MiB at 8K and 23,380 MiB at 16K. Keeping 1,024 MiB free leaves room for about 23,042 MiB. At any context that holds Quip's 10,000-token agent prompt, llama.cpp would move expert tensors to the CPU. Q4_K_M would need a 32 GiB card, a smaller projector, or accepted CPU offload. The planner reaches the same result: Q4_K_M needs 23,156 MiB at 8,192 tokens, where 23,010 MiB is available, and 24,880 MiB of free memory at the 32,768-token minimum. A Q8 projector of about 430 MiB would leave room for 16,384 tokens, and a projector on the CPU for 32,768, below the 131,072-token quality floor.
 
 ### Open findings
 
@@ -201,7 +247,7 @@ Q4_K_M was not loaded. Its GGUF headers put 21,626 MiB of tensors on the GPU, or
 The December 9 runs covered staging the server, verifying both variants on the host, resource measurements, reasoning, tool, rendering and image checks, cancellation, idle unload and reload, and Lightpanda with the managed service. What remains:
 
 1. Tensor placement is now visible: an oversized load fails and a degraded one is unloaded. Quip checks free VRAM against the last full load before loading and waits for GPU memory instead of blocking the run. Still open: confirming the wait, the worker VRAM records and the direct-client idle handling on the RTX 4090.
-2. Decide the shipped context: record a capacity receipt from a hardware probe, or keep 32,768 and document raising it to the measured 184,320 on an otherwise idle GPU.
+2. Decide the shipped context: record a capacity receipt from a hardware probe, or keep 32,768 and document raising it to the measured 184,320 on an otherwise idle GPU. `quip probe --plan` predicts 184,320 for an idle RTX 4090 but records nothing.
 3. Measure the idle unload delay after a real Quip turn. Report engine inhibition in setup and `quip doctor`.
 4. Mark the runtime catalog entry qualified only after these results exist. Q4_K_M stays out of scope for 24 GiB cards.
 
