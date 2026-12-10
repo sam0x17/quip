@@ -720,6 +720,14 @@ pub(in crate::agents) fn follow_up(
             child.reason = None;
             child.pause_cause = None;
             put_agent(c, &mut child, now)?;
+            notices::resumed(
+                c,
+                limits,
+                policy.max_pending_mail.get(),
+                &child,
+                notices::Resumer::Parent,
+                now,
+            )?;
             match mail {
                 Some(mail) => send(mail),
                 None => Ok((AgentCommandResult::Agent(Box::new(child)), None)),

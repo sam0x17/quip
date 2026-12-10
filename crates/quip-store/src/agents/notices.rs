@@ -23,6 +23,21 @@ pub(in crate::agents) fn send_status(
     key: &str,
     now: TimestampMs,
 ) -> Result<Option<MailId>> {
+    send_with_body(c, limits, cap, (from, to), event, key, None, now)
+}
+
+/// Like `send_status`, with `body` in place of the event's usual text.
+#[allow(clippy::too_many_arguments)]
+fn send_with_body(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    (from, to): (SessionId, SessionId),
+    event: MailEvent,
+    key: &str,
+    body_text: Option<String>,
+    now: TimestampMs,
+) -> Result<Option<MailId>> {
     let id = derived_id(from, to, key);
     if c.query_row(
         "SELECT EXISTS(SELECT 1 FROM mail WHERE id = ?1)",
@@ -48,7 +63,10 @@ pub(in crate::agents) fn send_status(
         to,
         reply_to: None,
         kind: MailKind::Status,
-        body: body(c, from, to, &event)?,
+        body: match body_text {
+            Some(text) => text,
+            None => body(c, from, to, &event)?,
+        },
         attachments: Vec::new(),
     };
     let mut context = AgentMailContext::new(id, id, AgentMailOrigin::System);
@@ -249,19 +267,74 @@ pub(in crate::agents) fn transition(
         },
         AgentState::Pending if actor == AgentActor::User => {
             send(MailEvent::Resumed { by_user: true }, "resumed")?;
-            send_status(
-                c,
-                limits,
-                cap,
-                (child.id, child.id),
-                MailEvent::Resumed { by_user: true },
-                &key("resumed"),
-                now,
-            )
-            .map(drop)
+            resumed(c, limits, cap, child, Resumer::User, now)
         }
         _ => Ok(()),
     }
+}
+
+/// Who ended an agent's pause, for the note that tells it so.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::agents) enum Resumer {
+    User,
+    Parent,
+    /// No chat above it is paused any longer.
+    Ancestor,
+    /// A resume whose own note an answer run read, or did not get.
+    Unknown,
+}
+
+/// Tell `agent` that its pause ended and its assignment continues, in a
+/// quiet note to itself that its resumed run reads before its first model
+/// request. An answer run that is executing does not read it: the run that
+/// resumes the assignment after it gets the note instead.
+pub(in crate::agents) fn resumed(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    agent: &AgentRecord,
+    by: Resumer,
+    now: TimestampMs,
+) -> Result<()> {
+    if let Some(run) = commands::live_run(c, agent.id)?
+        && matches!(run.state, RunState::Running | RunState::Waiting)
+        && answer_record(c, run.id)?.is_some()
+    {
+        return Ok(());
+    }
+    let text = match by {
+        Resumer::User => "The user resumed you. Continue your assignment.",
+        Resumer::Parent => "Your parent resumed you. Continue your assignment.",
+        Resumer::Ancestor => {
+            "The chat above you was resumed, so you are resumed too. Continue your assignment."
+        }
+        Resumer::Unknown => "Your pause ended. Continue your assignment.",
+    };
+    send_with_body(
+        c,
+        limits,
+        cap,
+        (agent.id, agent.id),
+        MailEvent::Resumed {
+            by_user: by == Resumer::User,
+        },
+        &format!("resumed:{}", agent.revision),
+        Some(text.into()),
+        now,
+    )
+    .map(drop)
+}
+
+/// Whether `id` has a note about its resume that it has not read yet.
+pub(in crate::agents) fn resume_unread(c: &Connection, id: SessionId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail m JOIN agent_mail a ON a.id = m.id
+             JOIN mailbox_cursors b ON b.session_id = m.recipient
+         WHERE m.recipient = ?1 AND m.sender = ?1 AND m.sequence > b.consumed
+           AND json_extract(a.record, '$.event.kind') = 'resumed')",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Tell `recipient`'s parent that it was cancelled, and the agents whose

@@ -358,13 +358,19 @@ async fn paused_child_answers_in_one_turn_and_stays_paused() {
         &tool("follow", "agent_follow_up", json!({"agent_id": child.id})),
     )
     .await;
-    let ((mut root_call, root_body), (mut child_call, _)) = parent_and_child(&listener).await;
+    let ((mut root_call, root_body), (mut child_call, child_body)) =
+        parent_and_child(&listener).await;
     assert!(
         text(&root_body).contains("it continues its assignment"),
         "{}",
         text(&root_body)
     );
     assert_model_mail(&root_body, ANSWER, AgentMailOrigin::Agent);
+    // The resumed run reads that its pause ended, after the answer run.
+    let resumed = text(&child_body);
+    let note = "Your parent resumed you. Continue your assignment.";
+    assert_eq!(resumed.matches(note).count(), 1, "{resumed}");
+    assert!(resumed.rfind(note) > resumed.rfind("Answered."), "{resumed}");
     say(&mut child_call, RESULT).await;
     say(&mut root_call, "Noted.").await;
     let completed = child_at(&mut client, child.id, AgentState::Complete).await;
@@ -557,7 +563,12 @@ async fn ancestor_pause_stops_descendants_at_their_boundary_and_resumes_them() {
     quiet(&listener).await;
 
     resume_run(&mut client, &run).await;
-    let ((mut root_call, _), (mut child_call, _)) = parent_and_child(&listener).await;
+    let ((mut root_call, _), (mut child_call, child_body)) = parent_and_child(&listener).await;
+    assert!(
+        text(&child_body).contains("The chat above you was resumed, so you are resumed too."),
+        "{}",
+        text(&child_body)
+    );
     say(&mut child_call, RESULT).await;
     say(&mut root_call, "Noted.").await;
     let completed = child_at(&mut client, child.id, AgentState::Complete).await;

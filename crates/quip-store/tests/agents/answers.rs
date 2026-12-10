@@ -827,3 +827,96 @@ fn question_staged_before_a_pause_gets_an_answer_run() {
         Some(PauseCause::User)
     );
 }
+
+/// The self-addressed notes about a resume that `child` has not read.
+fn resume_notes(fixture: &Fixture, child: AgentId) -> Vec<String> {
+    let cursor = fixture.store.mailbox_cursor(child).unwrap();
+    fixture
+        .store
+        .read_agent_inbox(child, cursor.consumed, 64)
+        .unwrap()
+        .into_iter()
+        .filter(|envelope| {
+            envelope.item.mail.from == child
+                && matches!(
+                    envelope.context.as_ref().and_then(|c| c.event.as_ref()),
+                    Some(MailEvent::Resumed { .. })
+                )
+        })
+        .map(|envelope| envelope.item.mail.body)
+        .collect()
+}
+
+/// Every resume tells the resumed run first that its pause ended, but not
+/// an answer run that executes when the resume comes: the run that resumes
+/// the assignment after it reads the note instead.
+#[test]
+fn every_resume_tells_the_resumed_run_after_any_answer_run() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, child_lease, _) = running(&mut fixture);
+    let parent = parent(&mut fixture);
+    fixture
+        .operation(parent, &change(&child, AgentState::Paused))
+        .unwrap();
+    stop_at_boundary(&mut fixture, child_lease);
+    fixture
+        .store
+        .settle_agent_turn(child_lease.run_id, 9)
+        .unwrap();
+    fixture
+        .operation(parent, &follow_up(child.id, None))
+        .unwrap();
+    assert_eq!(
+        resume_notes(&fixture, child.id),
+        ["Your parent resumed you. Continue your assignment."]
+    );
+    let work = claim(&mut fixture, child.id, 10).expect("the child resumes its work");
+    assert_eq!(work.run.id, child_lease.run_id);
+    assert_eq!(resume_notes(&fixture, child.id).len(), 1, "no second note");
+
+    stage(&mut fixture, &child, work.run.lease());
+
+    // The user's resume during an answer run is told to the run after it.
+    let running = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(AgentActor::User, &change(&running, AgentState::Paused))
+        .unwrap();
+    stop_at_boundary(&mut fixture, work.run.lease());
+    fixture.store.settle_agent_turn(work.run.id, 11).unwrap();
+    accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    let answer = claim(&mut fixture, child.id, 20_000).expect("an answer run");
+    assert!(answer.answer.is_some());
+    let paused = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(AgentActor::User, &change(&paused, AgentState::Pending))
+        .unwrap();
+    assert!(resume_notes(&fixture, child.id).is_empty());
+    let receipt = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::EndAnswerRun {
+                lease: answer.run.lease(),
+            }),
+            21_000,
+        )
+        .unwrap();
+    let CommandResult::Run(ended) = receipt.result else {
+        panic!("expected the ended run");
+    };
+    fixture.store.settle_agent_turn(ended.id, 21_000).unwrap();
+    let work = claim(&mut fixture, child.id, 30_000).expect("the child resumes its work");
+    assert_eq!(work.answer, None);
+    assert_eq!(work.run.id, child_lease.run_id);
+    assert_eq!(
+        resume_notes(&fixture, child.id),
+        ["Your pause ended. Continue your assignment."]
+    );
+}

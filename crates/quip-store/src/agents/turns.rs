@@ -662,6 +662,9 @@ fn work(
             }
         }
     };
+    // An agent whose pause ended continues the run it stopped, and reads
+    // first that it was resumed, unless a note it has not read says so.
+    let resumes = pending && !recovering && live.is_some();
     if let Some(child) = &mut agent
         && child.state != AgentState::Running
     {
@@ -669,6 +672,14 @@ fn work(
         child.reason = None;
         child.pause_cause = None;
         put_agent(c, child, now)?;
+        if resumes && !notices::resume_unread(c, id)? {
+            let by = if resumes_with_ancestor {
+                notices::Resumer::Ancestor
+            } else {
+                notices::Resumer::Unknown
+            };
+            notices::resumed(c, limits, DEFAULT_PENDING_MAIL, child, by, now)?;
+        }
     }
     let run = match live {
         Some(previous) => {
