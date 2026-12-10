@@ -7,7 +7,10 @@
 //! Classification branches on the status, `error.type` and `error.code`,
 //! as Codex 0.175 does (`codex-api/src/error.rs`, `api_bridge.rs`,
 //! `sse/responses_error.rs`). The messages it reads are the item-cap error,
-//! which has no code, and the rate limit's "try again in" delay. Messages
+//! which has no code, the rate limit's "try again in" delay and, in a 403's
+//! body, Cloudflare's block page. Codes Codex never retries, such as
+//! `budget_reached` and `inference_hook_denied`, are terminal whether an
+//! HTTP response or a failed stream carries them. Messages
 //! shown are scrubbed and at most 500 characters; codes are scrubbed too,
 //! and at most 64.
 
@@ -33,6 +36,26 @@ const POLICY_CODES: [&str; 5] = [
     "content_policy_violation",
 ];
 
+/// Codes Codex 0.175 never retries that say the request itself can't be
+/// served (`codex-api/src/error.rs`, `parse_terminal_provider_error`): an
+/// access program the model or account lacks, or audio Quip never sends.
+const TERMINAL_REQUEST_CODES: [&str; 9] = [
+    "access_program_not_enabled",
+    "invalid_access_program",
+    "unsupported_access_program",
+    "audio_too_large",
+    "audio_too_short",
+    "invalid_audio",
+    "invalid_audio_data",
+    "invalid_audio_format",
+    "missing_audio_sample_rate",
+];
+
+/// What Codex shows for a 403 from Cloudflare's block page
+/// (`api_bridge.rs`, `CLOUDFLARE_BLOCKED_MESSAGE`).
+pub const CLOUDFLARE_BLOCKED_MESSAGE: &str =
+    "Access blocked by Cloudflare. This usually happens when connecting from a restricted region";
+
 /// An error the API reported, reduced to what Quip reads. Its `Debug`
 /// leaves the unscrubbed message out.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -48,6 +71,9 @@ pub struct ApiError {
     message: String,
     /// When a plan's usage limit resets, in Unix milliseconds.
     pub resets_at: Option<TimestampMs>,
+    /// A 403 whose body names Cloudflare and says the request was blocked,
+    /// as Codex tests it.
+    pub cloudflare_blocked: bool,
 }
 
 impl fmt::Debug for ApiError {
@@ -58,6 +84,7 @@ impl fmt::Debug for ApiError {
             .field("error_code", &self.error_code)
             .field("message_chars", &self.message.chars().count())
             .field("resets_at", &self.resets_at)
+            .field("cloudflare_blocked", &self.cloudflare_blocked)
             .finish()
     }
 }
@@ -85,6 +112,11 @@ impl ApiError {
             None => Self::default(),
         };
         error.status = Some(status);
+        // Codex reads the whole body; Cloudflare's block page is HTML.
+        error.cloudflare_blocked = status == 403 && {
+            let text = String::from_utf8_lossy(body);
+            text.contains("Cloudflare") && text.contains("blocked")
+        };
         if error.message.is_empty() && error.error_type.is_none() && error.error_code.is_none() {
             // A gateway's plain-text error: kept for scrubbing and display.
             error.message = String::from_utf8_lossy(&body[..body.len().min(4 * 1024)])
@@ -130,6 +162,7 @@ impl ApiError {
             error_code: text("code").and_then(provider_code),
             message: text("message").unwrap_or_default().to_owned(),
             resets_at,
+            cloudflare_blocked: false,
         }
     }
 
@@ -209,18 +242,31 @@ impl ApiError {
         context: Option<&ErrorContext<'_>>,
     ) -> ModelError {
         let scrubbed = || bound_chars(&scrub(&self.message), MAX_ERROR_MESSAGE_CHARS);
-        let with_detail = |summary: &str| {
+        // The provider's message after `summary`, or `fallback` (Codex's
+        // text for the code) when it sent none.
+        let with_detail_or = |summary: &str, fallback: &str| {
             let detail = scrubbed();
+            let detail = if detail.trim().is_empty() {
+                fallback
+            } else {
+                detail.as_str()
+            };
             if detail.is_empty() {
                 summary.to_owned()
             } else {
                 format!("{summary}: {detail}")
             }
         };
+        let with_detail = |summary: &str| with_detail_or(summary, "");
         let host = context.map_or("the endpoint", |context| context.host);
         let model = context.map_or("", |context| context.model);
         let status = self.status;
         let mut retry_after_ms = signals.retry_after_ms;
+        // Codes Codex never retries, which `x-should-retry` can't make
+        // transient either.
+        let terminal = self.is_any(&["budget_reached", "inference_hook_denied"])
+            || self.is_any(&TERMINAL_REQUEST_CODES)
+            || self.cloudflare_blocked;
         let (kind, message, transient): (ErrorKind, String, Option<TransientCause>) = if self
             .is("usage_limit_reached")
         {
@@ -252,6 +298,40 @@ impl ApiError {
             (
                 ErrorKind::QuotaExhausted,
                 format!("Spend limit reached for this API {scope}."),
+                None,
+            )
+        } else if self.is("budget_reached") {
+            (
+                ErrorKind::QuotaExhausted,
+                with_detail("Codex budget reached"),
+                None,
+            )
+        } else if self.is("inference_hook_denied") {
+            (
+                ErrorKind::Refused,
+                with_detail_or(
+                    "Codex refused the request",
+                    "Your workspace inference hook blocked this request.",
+                ),
+                None,
+            )
+        } else if self.is_any(&TERMINAL_REQUEST_CODES) {
+            let fallback = if self.is("access_program_not_enabled") {
+                "The requested access program is not enabled."
+            } else if self.is_any(&["invalid_access_program", "unsupported_access_program"]) {
+                "The requested access program cannot be used with this model."
+            } else {
+                "Invalid audio input."
+            };
+            (
+                ErrorKind::InvalidRequest,
+                with_detail_or("Codex rejected the request", fallback),
+                None,
+            )
+        } else if self.cloudflare_blocked {
+            (
+                ErrorKind::Refused,
+                format!("{CLOUDFLARE_BLOCKED_MESSAGE} (HTTP 403 from {host})."),
                 None,
             )
         } else if self.is_any(&["server_is_overloaded", "policy_capacity_unavailable"]) {
@@ -350,8 +430,10 @@ impl ApiError {
             )
         };
         // `x-should-retry` overrides the row, except that quota,
-        // authentication and refusals are never transient (EP §9.2).
+        // authentication, refusals and Codex's terminal codes are never
+        // transient (EP §9.2).
         let transient = match signals.should_retry {
+            _ if terminal => None,
             Some(false) => None,
             Some(true)
                 if !matches!(

@@ -304,6 +304,141 @@ fn authentication_models_and_paths() {
     assert_eq!(large.kind, ErrorKind::LimitExceeded);
 }
 
+/// Codex 0.175 never retries these (`parse_terminal_provider_error`), in a
+/// failed stream or an HTTP error, and none of them is a credential problem.
+#[test]
+fn codex_terminal_codes_are_final_and_never_authentication() {
+    let retry = ResponseSignals {
+        should_retry: Some(true),
+        ..ResponseSignals::default()
+    };
+    let budget = failed("budget_reached", "");
+    assert_eq!(
+        (budget.kind, budget.transient, budget.message.as_str()),
+        (ErrorKind::QuotaExhausted, None, "Codex budget reached")
+    );
+    assert_eq!(
+        plain(400, "budget_reached", "Budget reached.").kind,
+        ErrorKind::QuotaExhausted
+    );
+
+    let message = "Your workspace inference hook blocked this request.";
+    let hook = classify(
+        403,
+        &body(
+            Some("invalid_request_error"),
+            Some("inference_hook_denied"),
+            message,
+        ),
+        &retry,
+    );
+    assert_eq!(
+        (hook.kind, hook.transient, hook.message.as_str()),
+        (
+            ErrorKind::Refused,
+            None,
+            "Codex refused the request: Your workspace inference hook blocked this request."
+        )
+    );
+    assert_eq!(hook.provider_code.as_deref(), Some("inference_hook_denied"));
+    let streamed = failed("inference_hook_denied", "");
+    assert_eq!(
+        (streamed.kind, streamed.transient, streamed.message),
+        (
+            ErrorKind::Refused,
+            None,
+            format!("Codex refused the request: {message}")
+        )
+    );
+
+    for (code, fallback) in [
+        (
+            "access_program_not_enabled",
+            "The requested access program is not enabled.",
+        ),
+        (
+            "invalid_access_program",
+            "The requested access program cannot be used with this model.",
+        ),
+        (
+            "unsupported_access_program",
+            "The requested access program cannot be used with this model.",
+        ),
+        ("audio_too_large", "Invalid audio input."),
+        ("audio_too_short", "Invalid audio input."),
+        ("invalid_audio", "Invalid audio input."),
+        ("invalid_audio_data", "Invalid audio input."),
+        ("invalid_audio_format", "Invalid audio input."),
+        ("missing_audio_sample_rate", "Invalid audio input."),
+    ] {
+        let streamed = failed(code, "");
+        assert_eq!(
+            (streamed.kind, streamed.transient, streamed.message),
+            (
+                ErrorKind::InvalidRequest,
+                None,
+                format!("Codex rejected the request: {fallback}")
+            ),
+            "{code}"
+        );
+        let http = classify(
+            403,
+            &body(None, Some(code), "Not for this account."),
+            &retry,
+        );
+        assert_eq!(
+            (http.kind, http.transient, http.message.as_str()),
+            (
+                ErrorKind::InvalidRequest,
+                None,
+                "Codex rejected the request: Not for this account."
+            ),
+            "{code}"
+        );
+    }
+}
+
+/// Codex shows its region message for Cloudflare's block page, wherever in
+/// the body the words fall, instead of blaming the credential.
+#[test]
+fn a_cloudflare_block_is_a_refusal_not_a_rejected_credential() {
+    let page = format!(
+        "<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title>\
+         <style>{}</style></head><body><h1>Sorry, you have been blocked</h1></body></html>",
+        "x".repeat(8 * 1024)
+    );
+    let blocked = classify(
+        403,
+        page.as_bytes(),
+        &ResponseSignals {
+            should_retry: Some(true),
+            ..ResponseSignals::default()
+        },
+    );
+    assert_eq!(
+        (blocked.kind, blocked.transient, blocked.message.as_str()),
+        (
+            ErrorKind::Refused,
+            None,
+            "Access blocked by Cloudflare. This usually happens when connecting from a \
+             restricted region (HTTP 403 from gateway.example.com)."
+        )
+    );
+    // Cloudflare's name alone, or a block on another status, is not that.
+    for (status, text) in [
+        (403, "Cloudflare: forbidden"),
+        (403, "Request blocked"),
+        (503, "Cloudflare blocked the origin"),
+    ] {
+        let error = classify(status, text.as_bytes(), &ResponseSignals::default());
+        assert_ne!(error.kind, ErrorKind::Refused, "{status} {text}");
+    }
+    assert_eq!(
+        classify(403, b"Request blocked", &ResponseSignals::default()).kind,
+        ErrorKind::Authentication
+    );
+}
+
 #[test]
 fn server_errors_retry_and_other_rejections_do_not() {
     for (status, cause) in [
