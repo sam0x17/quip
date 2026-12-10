@@ -1,0 +1,1260 @@
+//! The Anthropic Messages provider against the loopback fake: request
+//! goldens, stream mapping, the §9.1 error rows, strip-and-retry, the
+//! `?beta=true` fallback and the privacy sentinels (EP §5.2, §5.4, §9.1,
+//! §11).
+//!
+//! The request goldens live in `tests/fixtures/external/anthropic/`. Run
+//! the tests with `QUIP_UPDATE_GOLDENS=1` to rewrite them after an intended
+//! change, then review the diff.
+
+mod support;
+
+use quip_external_config::{
+    Secret,
+    claude::{
+        credentials::{
+            AuthPlan, BaseUrl, Billing, ClaudeEndpoint, Credential, CustomHeader, Origin,
+            TransportEnv,
+        },
+        env::EnvSource,
+        knobs::{CacheTtl, EffortKnob},
+        models::{ModelSource, ResolvedClaudeModel},
+    },
+};
+use quip_models::{
+    AssistantPart, BlockKind, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
+    ModelEvent, ModelProvider, RequestMessage, ToolCall, TransientCause, UserContent,
+    external::http::HttpPlan,
+    vision::{ImageTokenProfile, read_image_dimensions, resized_size},
+    wire::anthropic::{
+        AnthropicProvider, AnthropicSettings, AnthropicStream,
+        memory::BetaQuery,
+        model::{ModelTraits, ThinkingDisplay},
+    },
+};
+use quip_types::{ReasoningSeal, SealFamily, SealKind, ToolDefinition};
+use serde_json::{Map, Value, json};
+use std::{io::Cursor, path::PathBuf, time::Duration};
+use support::{
+    fake_providers::{Body, CapturedRequest, FakeAnthropic, Scripted, SseFrame, anthropic},
+    sentinel::Sentinel,
+};
+
+const OPUS: &str = "claude-opus-5-5";
+
+fn resolved(id: &str) -> ResolvedClaudeModel {
+    ResolvedClaudeModel {
+        id: id.into(),
+        alias_of: None,
+        one_m: false,
+        source: ModelSource::Requested,
+    }
+}
+
+fn settings(id: &str) -> AnthropicSettings {
+    AnthropicSettings::new(id, ModelTraits::from_table(&resolved(id)))
+}
+
+fn credential(variable: &'static str, value: &str) -> Credential {
+    Credential {
+        secret: Secret::new(value),
+        origin: Origin {
+            variable,
+            source: EnvSource::Shell,
+        },
+    }
+}
+
+fn api_key(value: &str) -> AuthPlan {
+    AuthPlan {
+        bearer: None,
+        api_key: Some(credential("ANTHROPIC_API_KEY", value)),
+    }
+}
+
+fn endpoint(base: &str, auth: AuthPlan, headers: Vec<CustomHeader>) -> ClaudeEndpoint {
+    ClaudeEndpoint {
+        base_url: BaseUrl::parse(base).unwrap(),
+        base_url_origin: None,
+        auth,
+        headers,
+        betas: Vec::new(),
+        transport: TransportEnv::default(),
+        billing: Billing::Metered,
+    }
+}
+
+fn provider_at(base: &str, settings: AnthropicSettings) -> AnthropicProvider {
+    AnthropicProvider::new(
+        endpoint(base, api_key("test-api-key-not-a-secret"), Vec::new()),
+        settings,
+    )
+    .unwrap()
+}
+
+fn provider(fake: &FakeAnthropic, settings: AnthropicSettings) -> AnthropicProvider {
+    provider_at(&fake.base_url(), settings)
+}
+
+fn request(messages: Vec<RequestMessage>) -> CompletionRequest {
+    CompletionRequest {
+        messages,
+        ..CompletionRequest::default()
+    }
+}
+
+fn simple() -> CompletionRequest {
+    request(vec![
+        RequestMessage::system("You are Quip."),
+        RequestMessage::user("hi"),
+    ])
+}
+
+fn tool(name: &str, description: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.into(),
+        description: description.into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        }),
+    }
+}
+
+fn seal(kind: SealKind, payload: &str, endpoint: &str) -> Option<Box<ReasoningSeal>> {
+    Some(Box::new(ReasoningSeal {
+        family: SealFamily::Anthropic,
+        model: OPUS.into(),
+        endpoint: endpoint.into(),
+        kind,
+        payload: payload.into(),
+        item_id: None,
+        summary: Vec::new(),
+    }))
+}
+
+/// A conversation whose assistant turn carries a seal bound to `endpoint`.
+fn sealed(endpoint: &str) -> CompletionRequest {
+    request(vec![
+        RequestMessage::system("You are Quip."),
+        RequestMessage::user("Read the file."),
+        RequestMessage::Assistant {
+            parts: vec![
+                AssistantPart::Thinking {
+                    text: "I should read it.".into(),
+                    seal: seal(SealKind::Signature, "sig-sealed-0001", endpoint),
+                },
+                AssistantPart::Text("Done.".into()),
+            ],
+        },
+        RequestMessage::user("Thanks. Now summarize it."),
+    ])
+}
+
+/// A PNG signature and IHDR declaring the given size. Nothing decodes
+/// pixels.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    bytes
+}
+
+async fn drain(stream: &mut AnthropicStream) -> (Vec<ModelEvent>, Option<ModelError>) {
+    let mut events = Vec::new();
+    loop {
+        match stream.next_event().await {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => return (events, None),
+            Err(error) => return (events, Some(error)),
+        }
+    }
+}
+
+/// The parts of a captured request a golden pins: the method, path, query,
+/// the protocol headers and the body. The credential, `host`,
+/// `content-length` and `user-agent` (which names the crate version) are
+/// checked elsewhere.
+fn wire(captured: &CapturedRequest) -> Value {
+    let mut headers = Map::new();
+    for name in [
+        "content-type",
+        "accept",
+        "anthropic-version",
+        "anthropic-beta",
+    ] {
+        if let Some(value) = captured.header(name) {
+            headers.insert(name.into(), json!(value));
+        }
+    }
+    json!({
+        "method": captured.method,
+        "path": captured.path(),
+        "query": captured.query(),
+        "headers": headers,
+        "body": captured.json(),
+    })
+}
+
+/// Compares `actual` with the golden `name`, or rewrites the golden under
+/// `QUIP_UPDATE_GOLDENS=1`. Key order counts: the body is what the prompt
+/// cache sees.
+fn golden(name: &str, actual: &Value) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/anthropic")
+        .join(format!("{name}.json"));
+    let rendered = format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
+    if std::env::var("QUIP_UPDATE_GOLDENS").as_deref() == Ok("1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, rendered).unwrap();
+        return;
+    }
+    let stored = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "{} is missing; run with QUIP_UPDATE_GOLDENS=1 to write it",
+            path.display()
+        )
+    });
+    let expected: Value = serde_json::from_str(&stored).unwrap();
+    let expected = format!("{}\n", serde_json::to_string_pretty(&expected).unwrap());
+    assert!(
+        expected == rendered,
+        "{name} differs from its golden; run with QUIP_UPDATE_GOLDENS=1 to accept the change.\n\
+         --- expected\n{expected}--- actual\n{rendered}"
+    );
+}
+
+/// Streams `request` to the end and returns what the fake captured for it.
+async fn capture_drained(
+    fake: &FakeAnthropic,
+    provider: &AnthropicProvider,
+    request: CompletionRequest,
+) -> CapturedRequest {
+    let before = fake.requests().len();
+    fake.push(anthropic::text(provider.model(), "ok"));
+    let mut stream = provider.stream(request).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert!(error.is_none(), "{error:?}");
+    fake.requests()[before].clone()
+}
+
+/// EP §5.2.2's synthetic request: system, tools, a sealed thinking block
+/// for this endpoint, one sealed for another, a tool call and its result,
+/// and an image, on a preserved-thinking model with a chat effort.
+#[tokio::test]
+async fn the_synthetic_conversation_matches_its_golden() {
+    let fake = FakeAnthropic::start().await;
+    let mut settings = settings(OPUS);
+    settings.effort = Some("high".into());
+    let provider = provider(&fake, settings);
+    let here = provider.endpoint_key().as_str().to_owned();
+    let mut conversation = request(vec![
+        RequestMessage::system("You are Quip, a coding agent."),
+        RequestMessage::system("The project is a Rust workspace."),
+        RequestMessage::user("Read src/lib.rs and fix the failing test."),
+        RequestMessage::Assistant {
+            parts: vec![
+                AssistantPart::Thinking {
+                    text: "I should read the file first.".into(),
+                    seal: seal(SealKind::Signature, "sig-here-0001", &here),
+                },
+                AssistantPart::Thinking {
+                    text: String::new(),
+                    seal: seal(SealKind::Redacted, "redacted-here-0002", &here),
+                },
+                AssistantPart::Thinking {
+                    text: "From another endpoint.".into(),
+                    seal: seal(SealKind::Signature, "sig-elsewhere", "0123456789abcdef"),
+                },
+                AssistantPart::Text("Reading the file.".into()),
+                AssistantPart::ToolCall(ToolCall {
+                    id: "toolu_01".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "src/lib.rs"}),
+                }),
+                AssistantPart::ToolCall(ToolCall {
+                    id: "call.with:dots".into(),
+                    name: "mcp.server/read".into(),
+                    arguments: json!({"path": "Cargo.toml"}),
+                }),
+            ],
+        },
+        RequestMessage::tool("toolu_01", "fn add(a: i32, b: i32) -> i32 { a - b }"),
+        RequestMessage::tool("call.with:dots", "[workspace]"),
+        RequestMessage::User {
+            content: vec![
+                UserContent::Text("Here is the failing output.".into()),
+                UserContent::Image(ImageSource::Inline {
+                    media_type: "image/png".into(),
+                    bytes: png(1920, 1080),
+                }),
+            ],
+        },
+    ]);
+    conversation.tools = vec![tool("read", "Read a file."), tool("edit", "Edit a file.")];
+    let captured = capture_drained(&fake, &provider, conversation).await;
+    golden("synthetic-conversation", &wire(&captured));
+}
+
+/// One request per EP §5.2.3 row through the provider: the `thinking`,
+/// `output_config`, `context_management`, `max_tokens` and betas each
+/// sends.
+#[tokio::test]
+async fn every_thinking_row_matches_its_golden() {
+    let fake = FakeAnthropic::start().await;
+    let level = |level: &str| Some(EffortKnob::Level(level.into()));
+    type Row = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<EffortKnob>,
+        Option<u64>,
+        ThinkingDisplay,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "adaptive, preserved set, chat effort",
+            "claude-opus-5-5",
+            Some("high"),
+            level("low"),
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "adaptive, knob unset: the model's default effort",
+            "claude-opus-5-5",
+            None,
+            None,
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "adaptive, knob at auto: no effort",
+            "claude-fable-5-2",
+            None,
+            Some(EffortKnob::Auto),
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "adaptive, outside the preserved set, knob effort",
+            "claude-opus-4-8",
+            None,
+            level("xhigh"),
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "adaptive, knob level not offered: the model's default",
+            "claude-sonnet-4-6",
+            None,
+            level("xhigh"),
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "adaptive, display omitted",
+            "claude-opus-5-5",
+            Some("max"),
+            None,
+            None,
+            ThinkingDisplay::Omitted,
+        ),
+        (
+            "unknown model: adaptive without effort",
+            "gateway-model",
+            Some("high"),
+            None,
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "budget, off",
+            "claude-haiku-4-5",
+            Some("off"),
+            None,
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "budget, low",
+            "claude-haiku-4-5",
+            Some("low"),
+            None,
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "budget, medium",
+            "claude-haiku-4-5",
+            Some("medium"),
+            None,
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "budget, high from the model's default",
+            "claude-haiku-4-5",
+            None,
+            None,
+            None,
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "budget, capped at max_tokens - 1",
+            "claude-haiku-4-5",
+            Some("high"),
+            None,
+            Some(8_000),
+            ThinkingDisplay::Summarized,
+        ),
+        (
+            "budget, dropped below 1,024 tokens",
+            "claude-haiku-4-5",
+            Some("high"),
+            None,
+            Some(1_000),
+            ThinkingDisplay::Summarized,
+        ),
+    ];
+    let mut table = Map::new();
+    for (name, model, effort, knob, cap, display) in rows {
+        let mut settings = settings(model);
+        settings.effort = effort.map(str::to_owned);
+        settings.effort_knob = knob;
+        settings.max_output_tokens = cap;
+        settings.display = display;
+        let provider = provider(&fake, settings);
+        let captured = capture_drained(&fake, &provider, simple()).await;
+        let body = captured.json();
+        let field = |name: &str| body.get(name).cloned().unwrap_or(Value::Null);
+        table.insert(
+            name.into(),
+            json!({
+                "model": model,
+                "max_tokens": field("max_tokens"),
+                "thinking": field("thinking"),
+                "output_config": field("output_config"),
+                "context_management": field("context_management"),
+                "anthropic-beta": captured.header("anthropic-beta"),
+            }),
+        );
+    }
+    golden("thinking-rows", &Value::Object(table));
+}
+
+/// The three cache settings: 5-minute breakpoints on the last tool, the
+/// system block and the request; 1-hour ones; none.
+#[tokio::test]
+async fn cache_breakpoints_match_their_golden() {
+    let fake = FakeAnthropic::start().await;
+    let mut conversation = request(vec![
+        RequestMessage::system("You are Quip."),
+        RequestMessage::user("hi"),
+        RequestMessage::assistant("Hello.", None, Vec::new()),
+        RequestMessage::user("List the files."),
+    ]);
+    conversation.tools = vec![tool("read", "Read a file."), tool("list", "List files.")];
+    let mut table = Map::new();
+    for (name, cache) in [
+        ("five minutes", Some(CacheTtl::FiveMinutes)),
+        ("one hour", Some(CacheTtl::OneHour)),
+        ("off", None),
+    ] {
+        // Haiku 4.5 at `off` sends no thinking, which keeps the body small.
+        let mut settings = settings("claude-haiku-4-5");
+        settings.effort = Some("off".into());
+        settings.cache = cache;
+        let provider = provider(&fake, settings);
+        let captured = capture_drained(&fake, &provider, conversation.clone()).await;
+        table.insert(name.into(), captured.json());
+    }
+    // The private-chat variant drops the breakpoints too.
+    let provider = provider(&fake, {
+        let mut settings = settings("claude-haiku-4-5");
+        settings.effort = Some("off".into());
+        settings
+    })
+    .without_cache_store();
+    let private = capture_drained(&fake, &provider, conversation.clone()).await;
+    assert_eq!(&private.json(), table.get("off").unwrap());
+    golden("cache-breakpoints", &Value::Object(table));
+}
+
+/// `max_tokens`: the model's maximum, the `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+/// cap, a request's own limit and a request above the cap; and
+/// `request_max_tokens` against the API window. `ANTHROPIC_BETAS` follow
+/// Quip's betas without duplicates.
+#[tokio::test]
+async fn max_tokens_and_extra_betas_match_their_golden() {
+    let fake = FakeAnthropic::start().await;
+    let mut table = Map::new();
+    for (name, cap, asked) in [
+        ("the model's maximum", None, None),
+        ("the knob's cap", Some(16_000), None),
+        ("the request's limit", Some(16_000), Some(2_048)),
+        ("a request above the cap", Some(16_000), Some(100_000)),
+    ] {
+        let mut settings = settings(OPUS);
+        settings.max_output_tokens = cap;
+        let provider = provider(&fake, settings);
+        let mut conversation = simple();
+        conversation.max_output_tokens = asked;
+        let captured = capture_drained(&fake, &provider, conversation).await;
+        table.insert(name.into(), captured.json()["max_tokens"].clone());
+    }
+    let opus = provider(&fake, settings(OPUS));
+    let haiku = provider(&fake, settings("claude-haiku-4-5"));
+    let unknown = provider(&fake, settings("gateway-model"));
+    table.insert(
+        "request_max_tokens".into(),
+        json!({
+            "opus-5-5, 10k input": opus.request_max_tokens(10_000),
+            "opus-5-5, 950k input": opus.request_max_tokens(950_000),
+            "haiku-4-5, 150k input": haiku.request_max_tokens(150_000),
+            "unknown, 190k input": unknown.request_max_tokens(190_000),
+            "unknown, past the window": unknown.request_max_tokens(500_000),
+        }),
+    );
+
+    let mut with_betas = endpoint(
+        &fake.base_url(),
+        api_key("test-api-key-not-a-secret"),
+        Vec::new(),
+    );
+    with_betas.betas = vec![
+        "custom-beta-2026-01-01".into(),
+        "context-management-2025-06-27".into(),
+        " ".into(),
+    ];
+    let provider = AnthropicProvider::new(with_betas, settings(OPUS)).unwrap();
+    let captured = capture_drained(&fake, &provider, simple()).await;
+    table.insert(
+        "anthropic-beta with ANTHROPIC_BETAS".into(),
+        json!(captured.header("anthropic-beta")),
+    );
+    golden("max-tokens-and-betas", &Value::Object(table));
+}
+
+/// Images per tier: the block sent, and the token estimate after the tier's
+/// resize fit, `ceil(w/28) * ceil(h/28)`.
+#[tokio::test]
+async fn images_per_tier_match_their_golden() {
+    let fake = FakeAnthropic::start().await;
+    let sizes = [(1920, 1080), (4000, 3000), (1075, 1520), (100, 100)];
+    let mut table = Map::new();
+    for (model, profile) in [
+        ("claude-opus-5-5", ImageTokenProfile::AnthropicHighRes),
+        ("claude-sonnet-4-6", ImageTokenProfile::AnthropicStandard),
+        ("claude-haiku-4-5", ImageTokenProfile::AnthropicStandard),
+        ("gateway-model", ImageTokenProfile::AnthropicHighRes),
+    ] {
+        let provider = provider(&fake, settings(model));
+        assert_eq!(provider.image_tokens(), profile, "{model}");
+        let (edge, budget) = match profile {
+            ImageTokenProfile::AnthropicHighRes => (2576, 4784),
+            _ => (1568, 1568),
+        };
+        let mut tokens = Map::new();
+        for (width, height) in sizes {
+            let dimensions = read_image_dimensions(Cursor::new(png(width, height)));
+            let counted = provider.image_tokens().image_tokens(dimensions);
+            let (fit_width, fit_height) = resized_size(width, height, edge, budget);
+            assert_eq!(
+                counted,
+                u64::from(fit_width.div_ceil(28)) * u64::from(fit_height.div_ceil(28)),
+                "{model} {width}x{height}"
+            );
+            tokens.insert(format!("{width}x{height}"), json!(counted));
+        }
+        tokens.insert(
+            "unknown size".into(),
+            json!(provider.image_tokens().image_tokens(None)),
+        );
+        let conversation = request(vec![RequestMessage::User {
+            content: vec![
+                UserContent::Text("What is this?".into()),
+                UserContent::Image(ImageSource::Inline {
+                    media_type: "image/png".into(),
+                    bytes: png(1920, 1080),
+                }),
+                UserContent::Image(ImageSource::DataUrl(
+                    "data:image/png;base64,iVBORw0KGgo=".into(),
+                )),
+            ],
+        }]);
+        let captured = capture_drained(&fake, &provider, conversation).await;
+        table.insert(
+            model.into(),
+            json!({
+                "tier": format!("{profile:?}"),
+                "tokens": tokens,
+                "content": captured.json()["messages"][0]["content"],
+            }),
+        );
+    }
+    golden("images-per-tier", &Value::Object(table));
+}
+
+/// Only the protocol headers, the credential and the user agent: nothing
+/// that identifies Claude Code.
+#[tokio::test]
+async fn requests_carry_no_claude_code_identity() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    let captured = capture_drained(&fake, &provider, simple()).await;
+    let mut names: Vec<&str> = captured
+        .headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "accept",
+            "anthropic-beta",
+            "anthropic-version",
+            "content-length",
+            "content-type",
+            "host",
+            "user-agent",
+            "x-api-key",
+        ]
+    );
+    let agent = captured.header("user-agent").unwrap();
+    assert!(agent.starts_with("quip/"), "{agent}");
+    let body = captured.json();
+    assert!(body.get("metadata").is_none());
+    let system = body["system"].to_string();
+    assert!(!system.contains("Claude Code"), "{system}");
+}
+
+#[tokio::test]
+async fn a_stream_maps_thinking_its_signature_text_and_usage() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(anthropic::thinking(
+        OPUS,
+        "Let me think.",
+        "sig-abc",
+        "The answer is 4.",
+    ));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert!(error.is_none(), "{error:?}");
+    let expected_seal = ReasoningSeal {
+        family: SealFamily::Anthropic,
+        model: OPUS.into(),
+        endpoint: provider.endpoint_key().as_str().into(),
+        kind: SealKind::Signature,
+        payload: "sig-abc".into(),
+        item_id: None,
+        summary: Vec::new(),
+    };
+    let visible: Vec<&ModelEvent> = events
+        .iter()
+        .filter(|event| !matches!(event, ModelEvent::Usage(_)))
+        .collect();
+    assert_eq!(visible[0], &ModelEvent::Boundary(BlockKind::Thinking));
+    assert_eq!(visible[1], &ModelEvent::Thinking("Let me think.".into()));
+    assert_eq!(
+        visible[2],
+        &ModelEvent::Seal(Box::new(expected_seal.clone()))
+    );
+    assert_eq!(visible[3], &ModelEvent::Boundary(BlockKind::Text));
+    assert_eq!(
+        visible.last().unwrap(),
+        &&ModelEvent::Finish(FinishReason::Stop)
+    );
+    assert!(stream.result().is_some());
+    assert_eq!(stream.served_model(), Some(OPUS));
+    assert!(!stream.seals_stripped());
+    let response = stream.into_result().unwrap();
+    assert_eq!(response.text, "The answer is 4.");
+    assert_eq!(response.thinking, "Let me think.");
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(response.usage.output, 9);
+    assert_eq!(
+        response.parts,
+        vec![
+            AssistantPart::Thinking {
+                text: "Let me think.".into(),
+                seal: Some(Box::new(expected_seal)),
+            },
+            AssistantPart::Text("The answer is 4.".into()),
+        ]
+    );
+    assert_eq!(response.refusal, None);
+}
+
+#[tokio::test]
+async fn redacted_thinking_becomes_a_sealed_block_without_text() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    let mut frames = anthropic::text(OPUS, "Done.").frames().to_vec();
+    // Insert a redacted block at index 0 and renumber the text block.
+    let start = frames.remove(0);
+    let mut renumbered: Vec<SseFrame> = frames
+        .into_iter()
+        .map(|frame| match frame.parsed() {
+            Some((name, mut data)) if data.get("index").is_some() => {
+                data["index"] = json!(1);
+                SseFrame::event(&name, data)
+            }
+            _ => frame,
+        })
+        .collect();
+    renumbered.splice(
+        0..0,
+        [
+            start,
+            SseFrame::event(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "redacted_thinking", "data": "opaque-redacted"}}),
+            ),
+            SseFrame::event(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+        ],
+    );
+    fake.push(Scripted::sse(renumbered));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ModelEvent::Seal(seal) if seal.kind == SealKind::Redacted && seal.payload == "opaque-redacted"
+    )));
+    let response = stream.into_result().unwrap();
+    assert_eq!(response.thinking, "");
+    assert!(matches!(
+        &response.parts[0],
+        AssistantPart::Thinking { text, seal: Some(seal) }
+            if text.is_empty() && seal.kind == SealKind::Redacted
+    ));
+    assert_eq!(response.parts[1], AssistantPart::Text("Done.".into()));
+}
+
+#[tokio::test]
+async fn a_tool_use_streams_its_arguments_and_finishes_with_tool_calls() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(anthropic::tool_use(
+        OPUS,
+        "toolu_9",
+        "read",
+        json!({"path": "src/main.rs", "limit": 40}),
+    ));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert!(error.is_none(), "{error:?}");
+    let fragments: Vec<&ModelEvent> = events
+        .iter()
+        .filter(|event| matches!(event, ModelEvent::ToolCallFragment { .. }))
+        .collect();
+    assert!(fragments.len() >= 2, "{fragments:?}");
+    assert!(matches!(
+        fragments[0],
+        ModelEvent::ToolCallFragment { index: 0, id: Some(id), name: Some(name), .. }
+            if id == "toolu_9" && name == "read"
+    ));
+    let response = stream.into_result().unwrap();
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(
+        response.tool_calls,
+        vec![ToolCall {
+            id: "toolu_9".into(),
+            name: "read".into(),
+            arguments: json!({"path": "src/main.rs", "limit": 40}),
+        }]
+    );
+}
+
+fn with_stop_reason(reason: &str) -> Scripted {
+    let frames = anthropic::text(OPUS, "Partial answer").frames().to_vec();
+    Scripted::sse(
+        frames
+            .into_iter()
+            .map(|frame| match frame.parsed() {
+                Some((name, mut data)) if name == "message_delta" => {
+                    data["delta"]["stop_reason"] = json!(reason);
+                    if reason == "refusal" {
+                        data["delta"]["stop_details"] = json!({"category": "cyber"});
+                    }
+                    SseFrame::event(&name, data)
+                }
+                _ => frame,
+            })
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn stop_reasons_end_the_turn_as_designed() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+
+    fake.push(with_stop_reason("stop_sequence"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    assert_eq!(
+        stream.into_result().unwrap().finish_reason,
+        FinishReason::Stop
+    );
+
+    fake.push(with_stop_reason("max_tokens"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert_eq!(error.unwrap().kind, ErrorKind::Truncated);
+    assert_eq!(stream.partial().text, "Partial answer");
+    assert_eq!(stream.partial().finish_reason, Some(FinishReason::Length));
+
+    fake.push(with_stop_reason("refusal"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    let response = stream.into_result().unwrap();
+    assert_eq!(response.finish_reason, FinishReason::ContentFilter);
+    assert_eq!(
+        response.refusal.as_deref(),
+        Some("Claude declined to continue (cyber)")
+    );
+
+    fake.push(with_stop_reason("pause_turn"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    assert_eq!(
+        stream.into_result().unwrap().finish_reason,
+        FinishReason::Other("pause_turn".into())
+    );
+
+    fake.push(with_stop_reason("model_context_window_exceeded"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert_eq!(error.unwrap().kind, ErrorKind::ContextOverflow);
+}
+
+#[tokio::test]
+async fn an_overloaded_error_mid_stream_keeps_the_partial_text() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(anthropic::overloaded_after_text(OPUS, "Half of the"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    let error = error.expect("the stream fails");
+    assert_eq!(error.kind, ErrorKind::Backend);
+    assert_eq!(error.transient, Some(TransientCause::Overloaded));
+    assert_eq!(error.provider_code.as_deref(), Some("overloaded_error"));
+    assert!(events.contains(&ModelEvent::Text("Half ".into())));
+    assert_eq!(stream.partial().text, "Half of the");
+    assert!(stream.result().is_none());
+    assert_eq!(stream.failure(), Some(&error));
+}
+
+async fn error_for(provider: &AnthropicProvider) -> ModelError {
+    provider.stream(simple()).await.unwrap_err()
+}
+
+/// EP §9.1's rows over HTTP.
+#[tokio::test]
+async fn http_errors_map_to_their_rows() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+
+    fake.push(anthropic::error(529, "overloaded_error", "Overloaded"));
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::Backend);
+    assert_eq!(error.status, Some(529));
+    assert_eq!(error.transient, Some(TransientCause::Overloaded));
+    assert_eq!(error.message, "Claude is overloaded");
+
+    fake.push(anthropic::rate_limited(7));
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::RateLimited);
+    assert_eq!(error.transient, Some(TransientCause::RateLimited));
+    assert_eq!(error.retry_after_ms, Some(7_000));
+    assert_eq!(error.provider_code.as_deref(), Some("rate_limit_error"));
+
+    let resets: quip_types::TimestampMs = 4_102_444_800_000;
+    fake.push(Scripted::json(
+        429,
+        json!({"type": "error", "error": {"type": "rate_limit_error",
+               "code": "usage_limit_reached", "message": "usage limit",
+               "resets_at": 4_102_444_800u64}}),
+    ));
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(error.transient, None);
+    assert_eq!(error.resets_at, Some(resets));
+    assert!(
+        error.message.starts_with("Usage limit reached; resets in"),
+        "{}",
+        error.message
+    );
+
+    fake.push(
+        anthropic::error(402, "billing_error", "Your credit balance is too low.")
+            .header("x-should-retry", "true"),
+    );
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(error.transient, None, "x-should-retry never retries quota");
+
+    for status in [401, 403] {
+        let kind = if status == 401 {
+            "authentication_error"
+        } else {
+            "permission_error"
+        };
+        fake.push(anthropic::error(status, kind, "invalid x-api-key"));
+        let error = error_for(&provider).await;
+        assert_eq!(error.kind, ErrorKind::Authentication);
+        assert_eq!(error.transient, None);
+        assert_eq!(
+            error.message,
+            format!(
+                "Claude rejected the API key from ANTHROPIC_API_KEY from the environment \
+                 at 127.0.0.1 (HTTP {status}). Check it with `claude auth status`."
+            )
+        );
+    }
+
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "messages.0.content: Input should be a valid list",
+    ));
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "Claude rejected the request: messages.0.content: Input should be a valid list"
+    );
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("invalid_request_error")
+    );
+
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "prompt is too long: 1012345 tokens > 1000000 maximum",
+    ));
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::ContextOverflow);
+
+    fake.push(anthropic::error(
+        404,
+        "not_found_error",
+        &format!("model: {OPUS}"),
+    ));
+    // The endpoint already answered without `?beta=true`, so a 404 is not
+    // retried with it.
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(
+        error.message,
+        format!("{OPUS} isn't available at 127.0.0.1.")
+    );
+
+    fake.push(anthropic::error(500, "api_error", "Internal server error"));
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::Backend);
+    assert_eq!(error.transient, Some(TransientCause::ServerError));
+
+    fake.push(
+        anthropic::error(500, "api_error", "Internal server error")
+            .header("x-should-retry", "false"),
+    );
+    let error = error_for(&provider).await;
+    assert_eq!(error.transient, None, "x-should-retry: false wins");
+
+    fake.push(Scripted::raw(200, "not an event stream").header("content-type", "text/plain"));
+    let error = error_for(&provider).await;
+    assert_eq!(error.kind, ErrorKind::Protocol);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn an_invalid_signature_is_retried_once_without_seals() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    let here = provider.endpoint_key().as_str().to_owned();
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "messages.1.content.0: Invalid `signature` in `thinking` block",
+    ));
+    fake.push(anthropic::text(OPUS, "Summary."));
+    // One `stream` call: the strip-and-retry happens inside it, so the
+    // executor sees one attempt and its retry budget is untouched.
+    let mut stream = provider.stream(sealed(&here)).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(stream.seals_stripped());
+    assert_eq!(stream.into_result().unwrap().text, "Summary.");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].json();
+    assert_eq!(first["messages"][1]["content"][0]["type"], "thinking");
+    assert_eq!(
+        first["messages"][1]["content"][0]["signature"],
+        "sig-sealed-0001"
+    );
+    let second = requests[1].json();
+    assert_eq!(
+        second["messages"][1]["content"],
+        json!([{"type": "text", "text": "Done."}])
+    );
+    assert!(!String::from_utf8_lossy(&requests[1].body).contains("sig-sealed-0001"));
+    // The rest of the request is unchanged.
+    assert_eq!(first["thinking"], second["thinking"]);
+    assert_eq!(first["system"], second["system"]);
+
+    // A second 400 is the error: no further retry.
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "Invalid `signature`",
+    ));
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "still invalid",
+    ));
+    let error = provider.stream(sealed(&here)).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(
+        error.message.ends_with("still invalid"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fake.requests().len(), 4);
+
+    // Without seals, or for a context overflow, nothing is retried.
+    fake.push(anthropic::error(400, "invalid_request_error", "bad"));
+    provider.stream(simple()).await.unwrap_err();
+    assert_eq!(fake.requests().len(), 5);
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "prompt is too long: 1012345 tokens > 1000000 maximum",
+    ));
+    let error = provider.stream(sealed(&here)).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ContextOverflow);
+    assert_eq!(fake.requests().len(), 6);
+
+    // A seal bound to another endpoint is never sent, so its 400 is final.
+    fake.push(anthropic::error(400, "invalid_request_error", "bad"));
+    provider
+        .stream(sealed("0123456789abcdef"))
+        .await
+        .unwrap_err();
+    assert_eq!(fake.requests().len(), 7);
+    assert!(!String::from_utf8_lossy(&fake.requests()[6].body).contains("sig-sealed-0001"));
+}
+
+#[tokio::test]
+async fn beta_query_is_retried_once_after_a_404_and_remembered() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider_at(&format!("{}/gw/", fake.base_url()), settings(OPUS));
+    assert_eq!(provider.memory().beta_query(), BetaQuery::Unknown);
+    fake.push(anthropic::error(404, "not_found_error", "Not Found"));
+    fake.push(anthropic::text(OPUS, "Hello."));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    assert_eq!(stream.into_result().unwrap().text, "Hello.");
+    assert_eq!(provider.memory().beta_query(), BetaQuery::Needed);
+    let targets: Vec<String> = fake
+        .requests()
+        .iter()
+        .map(|request| request.target.clone())
+        .collect();
+    assert_eq!(targets, ["/gw/v1/messages", "/gw/v1/messages?beta=true"]);
+
+    // Remembered: the next request, from a clone, sends the query at once.
+    let clone = provider.with_settings(settings("claude-haiku-4-5"));
+    fake.push(anthropic::text("claude-haiku-4-5", "Again."));
+    let mut stream = clone.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    assert_eq!(fake.requests()[2].target, "/gw/v1/messages?beta=true");
+
+    // A later 404 is an error, not another probe.
+    fake.push(anthropic::error(404, "not_found_error", "Not Found"));
+    provider.stream(simple()).await.unwrap_err();
+    assert_eq!(fake.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn beta_query_is_not_needed_when_both_requests_404_or_the_first_works() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(anthropic::error(404, "not_found_error", "Not Found"));
+    fake.push(anthropic::error(404, "not_found_error", "Not Found"));
+    let error = provider.stream(simple()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(provider.memory().beta_query(), BetaQuery::NotNeeded);
+    fake.push(anthropic::text(OPUS, "ok"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    let targets: Vec<String> = fake
+        .requests()
+        .iter()
+        .map(|request| request.target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        ["/v1/messages", "/v1/messages?beta=true", "/v1/messages"]
+    );
+
+    let fresh = FakeAnthropic::start().await;
+    let provider = provider_at(&fresh.base_url(), settings(OPUS));
+    fresh.push(anthropic::text(OPUS, "ok"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    assert_eq!(provider.memory().beta_query(), BetaQuery::NotNeeded);
+    fresh.push(anthropic::error(404, "not_found_error", "Not Found"));
+    provider.stream(simple()).await.unwrap_err();
+    assert_eq!(fresh.requests().len(), 2, "no probe once learned");
+}
+
+#[tokio::test]
+async fn an_oauth_shaped_token_sends_nothing_through_the_provider() {
+    let fake = FakeAnthropic::start().await;
+    let token = Sentinel::oauth_shaped();
+    let provider = AnthropicProvider::new(
+        endpoint(
+            &fake.base_url(),
+            AuthPlan {
+                bearer: Some(credential("ANTHROPIC_AUTH_TOKEN", token.as_str())),
+                api_key: None,
+            },
+            Vec::new(),
+        ),
+        settings(OPUS),
+    )
+    .unwrap();
+    fake.push(anthropic::text(OPUS, "never served"));
+    let error = provider.stream(simple()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Refused);
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("claude.oauth_shaped_token")
+    );
+    assert!(!error.is_transient());
+    token.assert_absent("the refusal", &error.message);
+    assert!(fake.requests().is_empty(), "the fake received a request");
+    assert_eq!(fake.remaining(), 1);
+}
+
+#[tokio::test]
+async fn credentials_appear_only_in_their_headers_and_never_in_errors() {
+    let fake = FakeAnthropic::start().await;
+    let key = Sentinel::new();
+    let gateway = Sentinel::new();
+    let provider = AnthropicProvider::new(
+        endpoint(
+            &fake.base_url(),
+            api_key(key.as_str()),
+            vec![CustomHeader {
+                name: "x-gateway-key".into(),
+                value: Secret::new(gateway.as_str()),
+            }],
+        ),
+        settings(OPUS),
+    )
+    .unwrap();
+    let captured = capture_drained(&fake, &provider, simple()).await;
+    assert_eq!(captured.header("x-api-key"), Some(key.as_str()));
+    assert_eq!(captured.header("x-gateway-key"), Some(gateway.as_str()));
+    for sentinel in [&key, &gateway] {
+        sentinel.assert_absent("the target", &captured.target);
+        sentinel.assert_absent("the body", &captured.body);
+    }
+
+    // A server that echoes the credentials back: the errors are scrubbed.
+    let echo = format!(
+        "invalid x-api-key {} (gateway {})",
+        key.as_str(),
+        gateway.as_str()
+    );
+    fake.push(anthropic::error(400, "invalid_request_error", &echo));
+    let error = provider.stream(simple()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    fake.push(anthropic::error(401, "authentication_error", &echo));
+    let auth = provider.stream(simple()).await.unwrap_err();
+    let mut frames = anthropic::text(OPUS, "x").frames().to_vec();
+    frames.truncate(1);
+    frames.push(SseFrame::event(
+        "error",
+        json!({"type": "error", "error": {"type": "api_error", "message": echo}}),
+    ));
+    fake.push(Scripted::sse(frames));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (_, streamed) = drain(&mut stream).await;
+    let streamed = streamed.expect("the stream fails");
+    for sentinel in [&key, &gateway] {
+        for (what, error) in [("400", &error), ("401", &auth), ("stream", &streamed)] {
+            sentinel.assert_absent(what, &error.message);
+            sentinel.assert_absent(what, format!("{error:?}"));
+        }
+        sentinel.assert_absent("the provider's Debug", format!("{provider:?}"));
+        sentinel.assert_absent("the stream's Debug", format!("{stream:?}"));
+    }
+}
+
+#[tokio::test]
+async fn a_silent_stream_fails_after_the_idle_timeout() {
+    let fake = FakeAnthropic::start().await;
+    let plan = HttpPlan::claude(
+        BaseUrl::parse(&fake.base_url()).unwrap(),
+        api_key("test-api-key-not-a-secret"),
+        Vec::new(),
+        TransportEnv::default(),
+    )
+    .with_idle_timeout(Duration::from_millis(200));
+    let provider = AnthropicProvider::from_plan(plan, Vec::new(), settings(OPUS)).unwrap();
+    fake.push(Scripted {
+        status: 200,
+        headers: Vec::new(),
+        body: Body::Idle,
+        delay: Duration::ZERO,
+    });
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let error = stream.next_event().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Transport);
+    assert_eq!(error.transient, Some(TransientCause::Timeout));
+}
+
+#[tokio::test]
+async fn the_model_provider_streams_and_sizes_claude_requests() {
+    let fake = FakeAnthropic::start().await;
+    let anthropic = provider(&fake, settings(OPUS));
+    let model = ModelProvider::from(anthropic);
+    assert_eq!(model.model(), OPUS);
+    assert_eq!(model.image_tokens(), ImageTokenProfile::AnthropicHighRes);
+    assert_eq!(model.request_output_tokens(0, 10_000), Some(128_000));
+    assert_eq!(model.summary_reasoning(), None);
+    fake.push(anthropic::text(OPUS, "Hello there."));
+    let mut stream = model.stream(simple()).await.unwrap();
+    let mut text = String::new();
+    while let Some(event) = stream.next_event().await.unwrap() {
+        if let ModelEvent::Text(piece) = event {
+            text.push_str(&piece);
+        }
+    }
+    assert_eq!(text, "Hello there.");
+    assert!(!stream.seals_stripped());
+    assert_eq!(stream.into_result().unwrap().text, "Hello there.");
+    fake.push(anthropic::text(OPUS, "Complete."));
+    assert_eq!(model.complete(simple()).await.unwrap().text, "Complete.");
+    let private = model.without_cache_store();
+    fake.push(anthropic::text(OPUS, "ok"));
+    private.complete(simple()).await.unwrap();
+    let body = fake.requests().last().unwrap().json();
+    assert!(body.get("cache_control").is_none());
+}

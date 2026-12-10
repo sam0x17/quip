@@ -72,16 +72,16 @@ impl ModelTraits {
     }
 
     /// The thinking a request asks for (EP §5.2.3): the chat's effort, then
-    /// the `CLAUDE_CODE_EFFORT_LEVEL` knob, then the model's default. With
-    /// the knob at `auto` and no chat choice, an adaptive model gets no
-    /// effort. Budget models take `off`, `low`, `medium` and `high`; a
-    /// higher level asks for `high`'s budget. A level the model doesn't offer
-    /// falls back to the next source.
-    pub fn thinking(&self, chosen: Option<&str>, knob: &EffortKnob) -> Thinking {
+    /// the `CLAUDE_CODE_EFFORT_LEVEL` knob (`None` when unset), then the
+    /// model's default. With the knob at `auto` and no chat choice, an
+    /// adaptive model gets no effort. Budget models take `off`, `low`,
+    /// `medium` and `high`; a higher level asks for `high`'s budget. A level
+    /// the model doesn't offer falls back to the next source.
+    pub fn thinking(&self, chosen: Option<&str>, knob: Option<&EffortKnob>) -> Thinking {
         let offered = |level: &str| self.efforts.iter().any(|effort| effort == level);
         let knob_level = match knob {
-            EffortKnob::Level(level) => Some(level.as_str()),
-            EffortKnob::Auto => None,
+            Some(EffortKnob::Level(level)) => Some(level.as_str()),
+            Some(EffortKnob::Auto) | None => None,
         };
         match self.thinking {
             ThinkingSupport::None => Thinking::Off,
@@ -94,7 +94,7 @@ impl ModelTraits {
                         effort: Some(level.to_owned()),
                     };
                 }
-                if chosen.is_none() && matches!(knob, EffortKnob::Auto) {
+                if chosen.is_none() && matches!(knob, Some(EffortKnob::Auto)) {
                     return Thinking::Adaptive { effort: None };
                 }
                 let effort = knob_level

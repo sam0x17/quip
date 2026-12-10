@@ -1,7 +1,14 @@
-//! The Anthropic Messages API (EP §5.2): the request builder, the SSE event
-//! mapper, the error classifier and what a model supports.
+//! The Anthropic Messages API (EP §5.2): the provider, its request builder,
+//! the SSE event mapper, the error classifier, what a model supports and
+//! what Quip remembers per endpoint.
 
 pub mod error;
+pub mod memory;
 pub mod model;
+mod provider;
 pub mod request;
 pub mod sse;
+mod stream;
+
+pub use provider::{AnthropicProvider, AnthropicSettings, UNKNOWN_API_WINDOW};
+pub use stream::AnthropicStream;

@@ -126,14 +126,14 @@ fn model(id: &str) -> ModelTraits {
 /// `context_management` and betas each sends.
 #[test]
 fn every_thinking_row_sends_its_exact_fields() {
-    let level = |level: &str| EffortKnob::Level(level.into());
+    let level = |level: &str| Some(EffortKnob::Level(level.into()));
     /// Name, model, chat effort, knob, `max_tokens`, `thinking`,
     /// `output_config` and betas.
     type Row = (
         &'static str,
         &'static str,
         Option<&'static str>,
-        EffortKnob,
+        Option<EffortKnob>,
         u64,
         Value,
         Value,
@@ -172,10 +172,21 @@ fn every_thinking_row_sends_its_exact_fields() {
             vec![CONTEXT_MANAGEMENT_BETA],
         ),
         (
+            "knob unset and no chat choice: the model's default effort",
+            "claude-opus-5-5",
+            None,
+            None,
+            32_000,
+            json!({"type": "adaptive", "display": "summarized",
+                   "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+            json!({"effort": "medium"}),
+            vec![CONTEXT_MANAGEMENT_BETA, BINDING_BETA],
+        ),
+        (
             "auto and no chat choice",
             "claude-fable-5-2",
             None,
-            EffortKnob::Auto,
+            Some(EffortKnob::Auto),
             32_000,
             json!({"type": "adaptive", "display": "summarized",
                    "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
@@ -196,7 +207,7 @@ fn every_thinking_row_sends_its_exact_fields() {
             "budget, off",
             "claude-haiku-4-5",
             Some("off"),
-            EffortKnob::Auto,
+            Some(EffortKnob::Auto),
             32_000,
             Value::Null,
             Value::Null,
@@ -206,7 +217,7 @@ fn every_thinking_row_sends_its_exact_fields() {
             "budget, low",
             "claude-haiku-4-5",
             Some("low"),
-            EffortKnob::Auto,
+            Some(EffortKnob::Auto),
             32_000,
             json!({"type": "enabled", "budget_tokens": 4096}),
             Value::Null,
@@ -216,7 +227,7 @@ fn every_thinking_row_sends_its_exact_fields() {
             "budget, medium",
             "claude-haiku-4-5",
             Some("medium"),
-            EffortKnob::Auto,
+            Some(EffortKnob::Auto),
             32_000,
             json!({"type": "enabled", "budget_tokens": 10000}),
             Value::Null,
@@ -226,7 +237,7 @@ fn every_thinking_row_sends_its_exact_fields() {
             "budget, high from the default",
             "claude-haiku-4-5",
             None,
-            EffortKnob::Auto,
+            Some(EffortKnob::Auto),
             32_000,
             json!({"type": "enabled", "budget_tokens": 20000}),
             Value::Null,
@@ -236,7 +247,7 @@ fn every_thinking_row_sends_its_exact_fields() {
             "budget, capped at max_tokens - 1",
             "claude-haiku-4-5",
             Some("high"),
-            EffortKnob::Auto,
+            Some(EffortKnob::Auto),
             8_000,
             json!({"type": "enabled", "budget_tokens": 7999}),
             Value::Null,
@@ -248,7 +259,7 @@ fn every_thinking_row_sends_its_exact_fields() {
         let built = build_with(
             &simple(),
             &Options {
-                thinking: traits.thinking(chosen, &knob),
+                thinking: traits.thinking(chosen, knob.as_ref()),
                 block_binding: traits.preserved_thinking,
                 context_management: traits.context_management,
                 max_tokens,

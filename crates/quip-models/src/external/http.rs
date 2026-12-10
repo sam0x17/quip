@@ -273,6 +273,26 @@ impl HttpPlan {
         self.idle_timeout
     }
 
+    /// Which credentials requests carry, for an authentication error: "the
+    /// Bearer token from ANTHROPIC_AUTH_TOKEN from the environment", or
+    /// `None` without any.
+    pub fn credential_label(&self) -> Option<String> {
+        let labels: Vec<String> = self
+            .headers
+            .iter()
+            .filter(|header| header.credential)
+            .map(|header| {
+                let what = if header.name == "authorization" {
+                    "the Bearer token"
+                } else {
+                    "the API key"
+                };
+                format!("{what} from {}", header.source)
+            })
+            .collect();
+        (!labels.is_empty()).then(|| labels.join(" and "))
+    }
+
     /// The plan's known secrets plus the credential-shape patterns. It
     /// borrows the plan, so it lives no longer than a request.
     pub fn scrubber(&self) -> Scrubber<'_> {

@@ -1,8 +1,9 @@
 //! The transport one model request uses.
 
 use crate::{
-    AssistantResponse, CompletionRequest, CompletionStream, OpenAiProvider, Result, TokenCount,
-    catalog::ReasoningLevel, vision::ImageTokenProfile,
+    AssistantResponse, CompletionRequest, CompletionStream, ErrorKind, ModelError, OpenAiProvider,
+    Result, TokenCount, catalog::ReasoningLevel, vision::ImageTokenProfile,
+    wire::anthropic::AnthropicProvider,
 };
 
 /// The provider behind a route. Each variant drives one wire protocol, so a
@@ -14,6 +15,8 @@ pub enum ModelProvider {
     /// A local engine, or another endpoint that speaks OpenAI Chat
     /// Completions.
     OpenAiChat(OpenAiProvider),
+    /// Claude over the Anthropic Messages API.
+    Anthropic(AnthropicProvider),
 }
 
 impl From<OpenAiProvider> for ModelProvider {
@@ -22,11 +25,18 @@ impl From<OpenAiProvider> for ModelProvider {
     }
 }
 
+impl From<AnthropicProvider> for ModelProvider {
+    fn from(provider: AnthropicProvider) -> Self {
+        Self::Anthropic(provider)
+    }
+}
+
 impl ModelProvider {
     /// The model id the provider sends on the wire.
     pub fn model(&self) -> &str {
         match self {
             Self::OpenAiChat(provider) => &provider.profile().model,
+            Self::Anthropic(provider) => provider.model(),
         }
     }
 
@@ -34,6 +44,7 @@ impl ModelProvider {
     pub fn image_tokens(&self) -> ImageTokenProfile {
         match self {
             Self::OpenAiChat(provider) => provider.profile().image_tokens,
+            Self::Anthropic(provider) => provider.image_tokens(),
         }
     }
 
@@ -41,6 +52,7 @@ impl ModelProvider {
     pub fn supports_token_counting(&self) -> bool {
         match self {
             Self::OpenAiChat(provider) => provider.supports_token_counting(),
+            Self::Anthropic(_) => false,
         }
     }
 
@@ -48,6 +60,10 @@ impl ModelProvider {
     pub async fn count_tokens(&self, request: &CompletionRequest) -> Result<TokenCount> {
         match self {
             Self::OpenAiChat(provider) => provider.count_tokens(request).await,
+            Self::Anthropic(_) => Err(ModelError::new(
+                ErrorKind::Unsupported,
+                "token counting is not available for this provider",
+            )),
         }
     }
 
@@ -55,12 +71,18 @@ impl ModelProvider {
     pub async fn stream(&self, request: CompletionRequest) -> Result<CompletionStream> {
         match self {
             Self::OpenAiChat(provider) => provider.stream(request).await,
+            Self::Anthropic(provider) => provider.stream(request).await.map(CompletionStream::from),
         }
     }
 
     pub async fn complete(&self, request: CompletionRequest) -> Result<AssistantResponse> {
         match self {
             Self::OpenAiChat(provider) => provider.complete(request).await,
+            Self::Anthropic(_) => {
+                let mut stream = self.stream(request).await?;
+                while stream.next_event().await?.is_some() {}
+                stream.into_result()
+            }
         }
     }
 
@@ -72,16 +94,19 @@ impl ModelProvider {
                 .profile()
                 .qwen_reasoning
                 .then_some(ReasoningLevel::Off),
+            // Effort is the provider's setting, not a reasoning level.
+            Self::Anthropic(_) => None,
         }
     }
 
     /// The output limit a request sends, given the policy's output reserve
     /// and the request's estimated input tokens, or `None` to send none.
     /// Chat Completions always sends the reserve, so local requests keep
-    /// their bytes; a hosted provider can size the limit from the input.
-    pub fn request_output_tokens(&self, output_reserve: u64, _input_tokens: u64) -> Option<u64> {
+    /// their bytes; Claude sizes `max_tokens` from the input (EP §5.7).
+    pub fn request_output_tokens(&self, output_reserve: u64, input_tokens: u64) -> Option<u64> {
         match self {
             Self::OpenAiChat(_) => Some(output_reserve),
+            Self::Anthropic(provider) => Some(provider.request_max_tokens(input_tokens)),
         }
     }
 
@@ -90,6 +115,8 @@ impl ModelProvider {
     pub fn without_cache_store(self) -> Self {
         match self {
             Self::OpenAiChat(provider) => Self::OpenAiChat(provider.without_cache_store()),
+            // Claude's prompt cache is the only reuse it offers: no breakpoints.
+            Self::Anthropic(provider) => Self::Anthropic(provider.without_cache_store()),
         }
     }
 }
