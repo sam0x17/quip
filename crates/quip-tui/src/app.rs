@@ -139,7 +139,7 @@ pub(crate) async fn run(
     if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
         && let Ok(snapshot) = source.open(paths)
     {
-        app.apply_appearance(snapshot.draft.appearance);
+        app.apply_appearance(&snapshot.draft.appearance);
     }
     let mut probe = Probe::query();
     app.truecolor = probe.truecolor();
@@ -610,7 +610,7 @@ impl App {
         self.transcript.set_theme(TranscriptTheme::current());
     }
 
-    fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
+    fn apply_appearance(&mut self, appearance: &quip_types::Appearance) {
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
@@ -637,7 +637,7 @@ impl App {
             let appearance = modal.changed_appearance();
             self.settings = None;
             if let Some(appearance) = appearance {
-                self.apply_appearance(appearance);
+                self.apply_appearance(&appearance);
             }
             self.notice(safe_text(&outcome.message));
         }

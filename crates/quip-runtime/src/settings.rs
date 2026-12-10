@@ -650,6 +650,7 @@ impl Settings {
                 "prompt paths must be bounded UTF-8 paths",
             ));
         }
+        self.appearance.validate().map_err(SettingsError::Invalid)?;
         self.model_storage.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;

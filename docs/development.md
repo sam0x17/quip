@@ -219,6 +219,15 @@ change is saved and the panel reports that its application is pending.
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.
 
+`theme` under `[appearance]` holds Pi's theme setting: a theme name such as
+`"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
+terminal and the second for a dark one. Leaving it out means Pi's generated
+`system` theme. Only its length is checked, at most 4096 bytes without NUL, so
+a misspelled or missing theme never makes the settings unreadable; the terminal
+will fall back to `system` for a name it cannot load, as Pi does. The terminal
+does not apply the setting yet. A build from before this key refuses a file
+that sets it, so remove it before rolling back to one.
+
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
 and sets the idle unload interval in seconds. Use `0` to keep models loaded

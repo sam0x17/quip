@@ -77,7 +77,7 @@ impl Source for SettingsSource {
             auto_update: original.auto_update,
             agents: original.agents,
             system_prompt: original.system_prompt.clone(),
-            appearance: original.appearance,
+            appearance: original.appearance.clone(),
             skills_enabled: original.skills.enabled,
             codex_skills: original.skills.codex,
             claude_skills: original.skills.claude,
@@ -377,7 +377,7 @@ impl EditSession {
         settings.system_prompt.clone_from(&draft.system_prompt);
         settings.auto_update = draft.auto_update;
         settings.agents = draft.agents;
-        settings.appearance = draft.appearance;
+        settings.appearance.clone_from(&draft.appearance);
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
         settings.skills.claude = draft.claude_skills;
@@ -576,6 +576,40 @@ mod tests {
         let saved = store.load().unwrap().settings;
         assert!(!saved.lightpanda);
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
+    }
+
+    #[tokio::test]
+    async fn an_appearance_save_keeps_the_theme_and_its_comment() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "{}\n[appearance]\ntheme = \"light/dark\" # follow the terminal\n",
+            initial.toml
+        );
+        store.update_document(&initial.stamp, &document).unwrap();
+        let Snapshot {
+            mut draft, session, ..
+        } = SettingsSource.open(&paths).unwrap();
+        assert_eq!(draft.appearance.theme.as_deref(), Some("light/dark"));
+        draft.appearance.hide_thinking = true;
+        let result = session.save(Some(draft)).await.unwrap();
+        assert_eq!(result.message, "Appearance saved.");
+        let saved = store.load().unwrap();
+        assert!(saved.settings.appearance.hide_thinking);
+        assert_eq!(
+            saved.settings.appearance.theme.as_deref(),
+            Some("light/dark")
+        );
+        assert!(
+            saved
+                .toml
+                .contains("theme = \"light/dark\" # follow the terminal"),
+            "{}",
+            saved.toml
+        );
     }
 
     #[tokio::test]

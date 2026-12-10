@@ -580,6 +580,112 @@ fn unknown_settings_are_named_only_by_a_plain_key() {
 }
 
 #[test]
+fn a_theme_setting_round_trips_with_its_comments() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    // A version-1 file without the key loads, and the default writes none.
+    assert_eq!(initial.settings.appearance.theme, None);
+    assert!(!initial.toml.contains("theme"), "{}", initial.toml);
+    let document = format!(
+        "{}\n# Presentation\n[appearance] # this terminal's look\n\
+         theme = \"light/dark\" # follow the terminal\n",
+        initial.toml
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(
+        edited.settings.appearance.theme.as_deref(),
+        Some("light/dark")
+    );
+
+    // An unrelated typed edit keeps the key and its comments.
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated.toml.contains(
+            "# Presentation\n[appearance] # this terminal's look\n\
+             theme = \"light/dark\" # follow the terminal\n"
+        ),
+        "{}",
+        unrelated.toml
+    );
+
+    // A typed edit of the theme changes only its value.
+    let mut settings = unrelated.settings.clone();
+    settings.appearance.theme = Some("solarized".into());
+    let renamed = store.update(&unrelated.stamp, settings).unwrap();
+    let revision = |snapshot: &quip_runtime::SettingsSnapshot| {
+        format!("revision = {}\n", snapshot.stamp.revision)
+    };
+    assert_eq!(
+        renamed.toml,
+        unrelated
+            .toml
+            .replace(&revision(&unrelated), &revision(&renamed))
+            .replace("\"light/dark\"", "\"solarized\"")
+    );
+    assert_eq!(
+        store.load().unwrap().settings.appearance.theme.as_deref(),
+        Some("solarized")
+    );
+
+    // Pi's `system` is stored as no theme, which removes the key.
+    let mut settings = renamed.settings.clone();
+    settings.appearance.theme = None;
+    let cleared = store.update(&renamed.stamp, settings).unwrap();
+    assert_eq!(cleared.settings.appearance.theme, None);
+    assert!(!cleared.toml.contains("theme ="), "{}", cleared.toml);
+    assert!(cleared.toml.contains("# Presentation"), "{}", cleared.toml);
+}
+
+#[test]
+fn a_theme_setting_is_checked_for_its_bounds_only() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let with_theme = |theme: &str| {
+        format!(
+            "{}\n[appearance]\ntheme = {}\n",
+            initial.toml,
+            toml_edit::Value::from(theme)
+        )
+    };
+
+    // The client decides what a name means: three parts, a name no file
+    // defines, and the longest accepted setting all load.
+    let longest = "é".repeat(quip_types::Appearance::MAX_THEME_BYTES / 2);
+    for accepted in ["a/b/c", "no such theme", " dark ", longest.as_str()] {
+        let settings = Settings::from_toml(&with_theme(accepted)).unwrap();
+        assert_eq!(settings.appearance.theme.as_deref(), Some(accepted));
+        settings.validate().unwrap();
+    }
+    let saved = store
+        .update_document(&initial.stamp, &with_theme("a/b/c"))
+        .unwrap();
+    assert_eq!(saved.settings.appearance.theme.as_deref(), Some("a/b/c"));
+
+    // A theme over 4096 bytes, or one with NUL, fails validation and leaves
+    // the file untouched, whether it comes as a document or a typed edit.
+    let before = fs::read(fixture.settings()).unwrap();
+    let message = "invalid settings: appearance theme must be at most 4096 bytes without NUL";
+    for refused in [
+        "x".repeat(quip_types::Appearance::MAX_THEME_BYTES + 1),
+        "dark\0".to_owned(),
+    ] {
+        let error = store
+            .update_document(&saved.stamp, &with_theme(&refused))
+            .unwrap_err();
+        assert_eq!(error.to_string(), message);
+        let mut settings = saved.settings.clone();
+        settings.appearance.theme = Some(refused);
+        let error = store.update(&saved.stamp, settings).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    }
+}
+
+#[test]
 fn unsafe_directory_permissions_are_rejected_without_chmod() {
     let fixture = Fixture::new();
     fs::DirBuilder::new()

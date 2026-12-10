@@ -158,7 +158,7 @@ impl Modal {
     }
 
     pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
-        (self.draft.appearance != self.original.appearance).then_some(self.draft.appearance)
+        (self.draft.appearance != self.original.appearance).then(|| self.draft.appearance.clone())
     }
 
     pub(super) fn pending(&self) -> bool {
