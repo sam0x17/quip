@@ -480,7 +480,7 @@ pub(super) fn pending_calls(
 /// updates, asks or answers. Everything else is refused as a result.
 pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Value) -> bool {
     match name {
-        "agent_list" | "agent_result" => true,
+        "agent_list" | "agent_result" | "agent_mail_read" => true,
         "agent_send" => matches!(
             arguments.get("kind").and_then(serde_json::Value::as_str),
             Some("update" | "question" | "answer")
@@ -493,10 +493,10 @@ pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Va
 fn answer_refusal(tools: AnswerTools) -> String {
     let allowed = match tools {
         AnswerTools::ReadAndMail => {
-            "read, grep, find, ls, load_skill, agent_list, agent_result and agent_send (update, question, answer)"
+            "read, grep, find, ls, load_skill, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
         }
         AnswerTools::MailOnly => {
-            "agent_send (update, question, answer), agent_list and agent_result"
+            "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read"
         }
     };
     format!(
@@ -508,9 +508,8 @@ fn answer_refusal(tools: AnswerTools) -> String {
 /// executor does not know are `Unknown`.
 pub fn tool_effect(name: &str) -> EffectKind {
     match name {
-        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result" => {
-            EffectKind::ReadOnly
-        }
+        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result"
+        | "agent_mail_read" => EffectKind::ReadOnly,
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
         | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,

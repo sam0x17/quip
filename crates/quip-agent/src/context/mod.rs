@@ -12,7 +12,10 @@ pub mod pi;
 mod system;
 
 pub use groups::MessageGroup;
-pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
+pub use mail::whole_mail;
+pub use native::{
+    NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
+};
 pub use system::SystemState;
 
 use quip_types::{Message, Role, UserShellResult};

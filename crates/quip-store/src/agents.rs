@@ -429,6 +429,13 @@ impl Store {
         obligations::envelope(&self.connection, id, items, now)
     }
 
+    /// The whole messages `mail`, for `agent_mail_read`: each one `id` sent,
+    /// or received and has already been shown. Anything else is refused,
+    /// naming it, and nothing is read.
+    pub fn read_agent_mail(&self, id: SessionId, mail: &[MailId]) -> Result<Vec<AgentInboxItem>> {
+        mail::read_whole(&self.connection, id, mail)
+    }
+
     /// Send the notices due at `now`: each live wait whose timeout passed
     /// ends with a notice that wakes its waiter; the idle recipient of a
     /// question whose asker waits gets cycle notices when each waits for the

@@ -798,6 +798,90 @@ async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
     .expect("direct-child refusals must not hang");
 }
 
+/// agent_mail_read returns whole messages the session sent or received and
+/// refuses any other, through the daemon's own handler.
+#[tokio::test]
+async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
+    use quip_agent::executor::{AgentMailReadArgs, CoordinatedCall};
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let lease = run.lease();
+        let child = coordinated_child(&fixture, &run).await;
+        let session = fixture.journal.get_session(run.session_id).await.unwrap();
+        let prepared = fixture.supervisor.prepare_execution(session).unwrap();
+        let tools = fixture
+            .supervisor
+            .agent_tools(run.session_id, &prepared.tool_context);
+        let live = Cancellation::new();
+        let body = format!("{}The end of the objective.", "Use fixture A. ".repeat(300));
+        let invocation = ToolInvocationId::new();
+        tools
+            .call(
+                lease,
+                invocation,
+                CoordinatedCall::Send(AgentSendArgs {
+                    recipient: Some(child),
+                    kind: MailKind::Update,
+                    body: body.clone(),
+                    reply_to: None,
+                    attachments: Vec::new(),
+                }),
+                &live,
+            )
+            .await
+            .unwrap();
+        let sent = MailId(invocation.0);
+        let read = tools
+            .call(
+                lease,
+                ToolInvocationId::new(),
+                CoordinatedCall::MailRead(AgentMailReadArgs { mail: vec![sent] }),
+                &live,
+            )
+            .await
+            .unwrap();
+        let text = read
+            .result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(text.contains(&format!(
+            "update {sent} from you to {child}, sent by an agent"
+        )));
+        assert!(text.contains("The end of the objective."));
+        assert_eq!(read.result.structured_content["mail"][0], sent.to_string());
+        let stranger = MailId::new();
+        match tools
+            .call(
+                lease,
+                ToolInvocationId::new(),
+                CoordinatedCall::MailRead(AgentMailReadArgs {
+                    mail: vec![sent, stranger],
+                }),
+                &live,
+            )
+            .await
+        {
+            Err(ToolError::Refused(text)) => assert_eq!(
+                text,
+                format!(
+                    "Not read: {} is not a message you sent or received. Nothing was read.",
+                    &stranger.to_string()[..8]
+                )
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        fixture.stop().await;
+    })
+    .await
+    .expect("reading mail must not hang");
+}
+
 /// A call that a stopped turn has not run yet is refused as not run, whether
 /// the turn stopped before dispatch or while a spawn waited for its turn.
 #[tokio::test]

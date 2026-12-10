@@ -631,6 +631,68 @@ pub(super) fn awaited_questions(
     page_records(c, AWAITED_QUESTIONS, params![asker.to_string(), limit])
 }
 
+/// The most messages one `agent_mail_read` call returns.
+pub(super) const MAIL_READ_LIMIT: usize = 16;
+
+/// See `Store::read_agent_mail`.
+pub(super) fn read_whole(
+    c: &Connection,
+    id: SessionId,
+    ids: &[MailId],
+) -> Result<Vec<AgentInboxItem>> {
+    if ids.is_empty() || ids.len() > MAIL_READ_LIMIT {
+        return Err(StoreError::Invalid(format!(
+            "Not read: name between 1 and {MAIL_READ_LIMIT} messages."
+        )));
+    }
+    session(c, id)?;
+    if !schema_available(c)? {
+        return Err(StoreError::Invalid(
+            "Not read: this chat has no agent mail.".into(),
+        ));
+    }
+    let snapshot = c.unchecked_transaction()?;
+    let consumed = mailbox(&snapshot, id)?.consumed;
+    let mut items = Vec::new();
+    for mail in ids {
+        let found: Option<(String, String, i64, String)> = snapshot
+            .query_row(
+                "SELECT m.sender, m.recipient, m.sequence,
+                        json_object('item', json(m.record), 'context', json(a.record))
+                 FROM mail m LEFT JOIN agent_mail a ON a.id = m.id WHERE m.id = ?1",
+                [mail.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let refused = |why: &str| {
+            StoreError::Invalid(format!(
+                "Not read: {} {why}. Nothing was read.",
+                short_id(mail)
+            ))
+        };
+        let Some((sender, recipient, sequence, record)) = found else {
+            return Err(refused("is not a message you sent or received"));
+        };
+        if sender != id.to_string() {
+            if recipient != id.to_string() {
+                return Err(refused("is not a message you sent or received"));
+            }
+            if u64::try_from(sequence).unwrap_or(u64::MAX) > consumed {
+                return Err(refused("has not reached you yet; it arrives automatically"));
+            }
+        }
+        if items
+            .iter()
+            .any(|item: &AgentInboxItem| item.item.mail.id == *mail)
+        {
+            continue;
+        }
+        check_record(&record)?;
+        items.push(serde_json::from_str(&record)?);
+    }
+    Ok(items)
+}
+
 /// The JSON arguments of the `agent_send` call that answers `question` from
 /// `asker`, for texts that tell a model exactly how to reply.
 pub(super) fn answer_call(asker: SessionId, question: MailId) -> String {

@@ -2,7 +2,7 @@ use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
 use quip_tools::native::Cancellation;
 use quip_types::{
     AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
-    AgentWorkspaceChange, AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition,
+    AgentWorkspaceChange, AgentWorkspaceChangeKind, MailId, RunLease, SystemPatch, ToolDefinition,
     ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
@@ -38,7 +38,17 @@ pub enum CoordinatedCall {
     Interrupt(AgentTargetArgs),
     FollowUp(AgentFollowUpArgs),
     Result(AgentTargetArgs),
+    MailRead(AgentMailReadArgs),
     Workspace(AgentId, AgentWorkspaceChange),
+}
+
+/// The most messages one `agent_mail_read` call names.
+pub const MAIL_READ_LIMIT: usize = 16;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMailReadArgs {
+    pub mail: Vec<MailId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,12 +104,13 @@ pub(super) enum ModelTool {
     Interrupt,
     FollowUp,
     Result,
+    MailRead,
     GitIntegrate,
     GitCleanup,
 }
 
 impl ModelTool {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Spawn,
         Self::List,
         Self::Send,
@@ -107,6 +118,7 @@ impl ModelTool {
         Self::Interrupt,
         Self::FollowUp,
         Self::Result,
+        Self::MailRead,
         Self::GitIntegrate,
         Self::GitCleanup,
     ];
@@ -130,6 +142,7 @@ impl ModelTool {
             Self::Interrupt => "agent_interrupt",
             Self::FollowUp => "agent_follow_up",
             Self::Result => "agent_result",
+            Self::MailRead => "agent_mail_read",
             Self::GitIntegrate => "git_integrate",
             Self::GitCleanup => "git_worktree",
         }
@@ -144,6 +157,7 @@ impl ModelTool {
             Self::Interrupt => serde_json::from_value(args).map(CoordinatedCall::Interrupt),
             Self::FollowUp => serde_json::from_value(args).map(CoordinatedCall::FollowUp),
             Self::Result => serde_json::from_value(args).map(CoordinatedCall::Result),
+            Self::MailRead => serde_json::from_value(args).map(CoordinatedCall::MailRead),
             Self::GitIntegrate | Self::GitCleanup => {
                 let args: WorkspaceTarget = serde_json::from_value(args)?;
                 Ok(CoordinatedCall::Workspace(
@@ -219,6 +233,12 @@ impl ModelTool {
                 "Read the current state and result of a direct child.",
                 json!({"agent_id": id()}),
                 &["agent_id"],
+            ),
+            Self::MailRead => schema(
+                "Read whole agent messages you sent or received, by message ID. Use it when your conversation shows a message only as an excerpt.",
+                json!({"mail": {"type": "array", "items": id(), "minItems": 1,
+                    "maxItems": MAIL_READ_LIMIT}}),
+                &["mail"],
             ),
             Self::GitIntegrate | Self::GitCleanup => {
                 let commit = json!({"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"});

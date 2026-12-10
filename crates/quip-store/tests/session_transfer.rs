@@ -220,6 +220,7 @@ fn rich_chat(journal: &mut Journal, environment: EnvironmentId) -> Session {
                 sections: vec![("base".into(), Some("Synthetic base prompt".into()))],
                 ..SystemPatch::default()
             },
+            controller_notes: None,
         },
     );
     store.get_session(chat.id).unwrap()
@@ -703,6 +704,7 @@ fn imported_system_prompts_become_inert_markers() {
                 sections: vec![("base".into(), Some(attacker.into()))],
                 ..SystemPatch::default()
             },
+            controller_notes: None,
         },
     );
     let bytes = export(&source, chat.id);

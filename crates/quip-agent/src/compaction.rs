@@ -7,8 +7,8 @@
 use crate::context::{NativeProjection, SystemState, compaction_message, user_shell_message};
 use quip_store::BlobStore;
 use quip_types::{
-    BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
-    Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
+    BlobRef, CheckpointNotes, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message,
+    NodeId, NodePayload, Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -477,6 +477,9 @@ impl Cancellation {
 pub struct CompactionPlan<'a> {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
+    /// The kept agent mail node shown as excerpts, because the whole of it
+    /// does not fit.
+    pub excerpted_mail: Option<NodeId>,
     pub estimated_tokens_before: TokenEstimate,
     pub estimated_retained_tokens: TokenEstimate,
     pub fixed_costs: FixedContextCosts,
@@ -514,6 +517,7 @@ pub struct PreparedCheckpoint {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
     pub summary: String,
+    pub excerpted_mail: Option<NodeId>,
     pub system_checkpoint: SystemPatch,
     pub estimated_tokens_before: TokenEstimate,
     pub summarized_bytes: u64,
@@ -526,11 +530,15 @@ impl PreparedCheckpoint {
         self.source_revision == current
     }
     pub fn into_payload(self) -> NodePayload {
+        let notes = CheckpointNotes {
+            excerpted_mail: self.excerpted_mail,
+        };
         NodePayload::Compaction {
             summary: self.summary,
             first_kept: self.first_kept,
             source_revision: self.source_revision,
             system_checkpoint: self.system_checkpoint,
+            controller_notes: (notes != CheckpointNotes::default()).then_some(notes),
         }
     }
 }
@@ -706,6 +714,51 @@ pub fn plan_compaction<'a>(
             retained = candidate;
         }
     }
+    // Compaction that must make room still keeps the newest mail the model
+    // has not read: whole when it fits, otherwise as excerpts. Mail that
+    // starts the selection is summarized as before, since a checkpoint
+    // needs something to summarize.
+    let mut excerpted_mail = None;
+    if matches!(
+        reason,
+        CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
+    ) && let Some(unread) = &projection.unread_mail
+        && unread.start > start
+        && unread.start < keep
+        && unread.start + 2 <= count
+        && boundaries.contains(&unread.start)
+    {
+        let room = available.saturating_sub(summary_limit);
+        let whole = estimate(unread.start..count);
+        let shortened = unread.excerpt.as_ref().map(|excerpt| {
+            whole
+                .saturating_sub(estimate(unread.start + 1..unread.start + 2))
+                .saturating_add(
+                    estimate_messages_for_context(
+                        std::slice::from_ref(excerpt),
+                        policy.replay_thinking,
+                    )
+                    .tokens,
+                )
+        });
+        if whole <= room {
+            keep = unread.start;
+            retained = whole;
+        } else if let Some(tokens) = shortened.filter(|tokens| *tokens <= room) {
+            keep = unread.start;
+            retained = tokens;
+            excerpted_mail = Some(unread.node_id);
+        }
+    }
+    // Mail an earlier checkpoint showed as excerpts stays so while kept: the
+    // estimates above counted its excerpts.
+    let excerpted_mail = excerpted_mail.or_else(|| {
+        projection.excerpted_mail.filter(|node| {
+            ids.iter()
+                .position(|id| id == node)
+                .is_some_and(|index| index >= keep)
+        })
+    });
     if keep == start {
         if carry_prior && reason == CompactionReason::Threshold {
             // The newer tail can all remain while an older summary itself
@@ -722,6 +775,7 @@ pub fn plan_compaction<'a>(
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
+        excerpted_mail,
         estimated_tokens_before: estimated,
         estimated_retained_tokens: TokenEstimate::new(retained),
         fixed_costs: fixed,
@@ -877,6 +931,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
         summary: result.text,
+        excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,
         summarized_bytes: result.progress.summarized_bytes,

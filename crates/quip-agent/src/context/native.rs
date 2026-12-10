@@ -27,6 +27,27 @@ pub struct NativeProjection {
     /// An empty list means this context's semantics are supported, not that a run
     /// has permissions, an environment binding, or sufficient model capacity.
     pub issues: Vec<ProjectionIssue>,
+    /// The newest agent mail no model response followed yet, which
+    /// compaction that must make room keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_mail: Option<UnreadMail>,
+    /// The mail node the checkpoint shows as excerpts, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpted_mail: Option<NodeId>,
+}
+
+/// Staged agent mail that no model response has followed yet: the model has
+/// not read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnreadMail {
+    pub node_id: NodeId,
+    /// The index of its first message in `NativeProjection::messages`. Its
+    /// two messages are the synthetic call and the tool result that carries
+    /// the mail.
+    pub start: usize,
+    /// The tool result with each message cut to an excerpt, when that is
+    /// shorter than the whole.
+    pub excerpt: Option<Message>,
 }
 
 impl NativeProjection {
@@ -90,7 +111,20 @@ impl ProjectionBuilder {
             system: SystemState::default(),
             tool_groups: Vec::new(),
             issues: Vec::new(),
+            unread_mail: None,
+            excerpted_mail: None,
         };
+        // A checkpoint that kept a mail node too large to keep whole shows
+        // its messages as excerpts.
+        let excerpted = match self.nodes.first().map(|node| &node.payload) {
+            Some(NodePayload::Compaction {
+                controller_notes: Some(notes),
+                ..
+            }) => notes.excerpted_mail,
+            _ => None,
+        };
+        result.excerpted_mail = excerpted;
+        let mut unread = None;
         let mut system = SystemAccumulator::default();
         for (index, node) in self.nodes.iter().enumerate() {
             let mut message = match &node.payload {
@@ -161,11 +195,18 @@ impl ProjectionBuilder {
                     framing,
                     envelope,
                 } => {
-                    result.messages.extend(mailbox_messages(
+                    let shown = if excerpted == Some(node.id) {
+                        Shown::Excerpts
+                    } else {
+                        Shown::Whole
+                    };
+                    unread = Some((result.messages.len(), node));
+                    result.messages.extend(mailbox_messages_as(
                         node.id,
                         items,
                         framing.as_deref(),
                         envelope.as_deref(),
+                        shown,
                     )?);
                     result.sources.push(NodeContribution {
                         node_id: node.id,
@@ -198,12 +239,36 @@ impl ProjectionBuilder {
             }
             if let Some(message) = &message {
                 validate_native_message(message, node.id, &mut result.issues);
+                // A model response reads all the mail before it.
+                if message.role == Role::Assistant {
+                    unread = None;
+                }
             }
             let message_count = usize::from(message.is_some());
             result.messages.extend(message);
             result.sources.push(NodeContribution {
                 node_id: node.id,
                 message_count,
+            });
+        }
+        if let Some((start, node)) = unread
+            && let NodePayload::AgentMail {
+                items,
+                framing,
+                envelope,
+            } = &node.payload
+        {
+            let [_, excerpt] = mailbox_messages_as(
+                node.id,
+                items,
+                framing.as_deref(),
+                envelope.as_deref(),
+                Shown::Excerpts,
+            )?;
+            result.unread_mail = Some(UnreadMail {
+                node_id: node.id,
+                start,
+                excerpt: (excerpt != result.messages[start + 1]).then_some(excerpt),
             });
         }
         result.system = system.finish();
@@ -241,11 +306,31 @@ impl ProjectionBuilder {
     }
 }
 
+/// How a mail node shows its messages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    Whole,
+    /// The first bytes of each body, with how to read the rest, and
+    /// attachments only by reference.
+    Excerpts,
+}
+
+#[cfg(test)]
 fn mailbox_messages(
     id: NodeId,
     items: &[AgentInboxItem],
     framing: Option<&str>,
     envelope: Option<&MailEnvelope>,
+) -> Result<[Message; 2], ProjectionError> {
+    mailbox_messages_as(id, items, framing, envelope, Shown::Whole)
+}
+
+fn mailbox_messages_as(
+    id: NodeId,
+    items: &[AgentInboxItem],
+    framing: Option<&str>,
+    envelope: Option<&MailEnvelope>,
+    shown: Shown,
 ) -> Result<[Message; 2], ProjectionError> {
     // This completed pair exists only in provider history. Giving the batch a
     // tool-result role keeps delegated content separate from human prompts.
@@ -260,9 +345,17 @@ fn mailbox_messages(
     // An answer run's mail opens with why the agent is stopped and what its
     // one turn may do.
     let text = match envelope {
-        Some(envelope) => super::mail::render(items, envelope, framing).map_err(invalid)?,
+        Some(envelope) => super::mail::render(items, envelope, framing, shown).map_err(invalid)?,
         // Format 1 nodes render exactly as they always did.
         None => {
+            let excerpts;
+            let items = match shown {
+                Shown::Whole => items,
+                Shown::Excerpts => {
+                    excerpts = super::mail::excerpt_items(items);
+                    &excerpts
+                }
+            };
             let data = serde_json::to_string(items).map_err(invalid)?;
             let framing = framing.map_or_else(String::new, |text| format!("{text}\n\n"));
             format!(
@@ -275,10 +368,11 @@ fn mailbox_messages(
     };
     let mut response = Message::text(Role::Tool, text);
     for item in items {
-        if item
-            .context
-            .as_ref()
-            .is_none_or(|ctx| ctx.origin != quip_types::AgentMailOrigin::User)
+        if shown == Shown::Excerpts
+            || item
+                .context
+                .as_ref()
+                .is_none_or(|ctx| ctx.origin != quip_types::AgentMailOrigin::User)
         {
             continue;
         }

@@ -149,12 +149,14 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
             summary,
             first_kept,
             source_revision,
+            controller_notes,
             ..
         } => NodePayload::Compaction {
             summary,
             first_kept,
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes,
         },
         payload => payload,
     }

@@ -327,6 +327,7 @@ fn immutable_branch_paths_survive_selection_edits_and_compaction() {
             first_kept: Some(third.id),
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         },
         lease: None,
         consume_mail: None,

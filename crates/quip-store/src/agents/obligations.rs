@@ -524,7 +524,7 @@ pub(super) fn capture(
         return Ok(None);
     };
     let asker = question.asker;
-    let read = reply.read.iter().any(|id| *id == question.id)
+    let read = reply.read.contains(&question.id)
         || reply.read.iter().try_fold(false, |found, id| {
             Ok::<_, StoreError>(
                 found

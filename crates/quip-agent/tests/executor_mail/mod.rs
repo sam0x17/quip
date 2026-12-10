@@ -649,3 +649,189 @@ async fn resume_at_a_final_response_does_not_regenerate() {
         }
     }
 }
+
+/// Reads mail through the journal as the daemon's `agent_mail_read` does,
+/// and refuses every other coordination call.
+struct MailReader {
+    journal: Arc<MemoryJournal>,
+    session: SessionId,
+}
+
+impl CoordinatedTools for MailReader {
+    fn call<'a>(
+        &'a self,
+        _: RunLease,
+        _: ToolInvocationId,
+        call: CoordinatedCall,
+        _: &'a Cancellation,
+    ) -> CoordinatedFuture<'a> {
+        Box::pin(async move {
+            let CoordinatedCall::MailRead(args) = call else {
+                return Err(quip_tools::ToolError::Refused("Not run.".into()));
+            };
+            let read = self
+                .journal
+                .store
+                .lock()
+                .unwrap()
+                .read_agent_mail(self.session, &args.mail);
+            match read {
+                Ok(items) => Ok(CoordinatedResult {
+                    result: ToolResult::text(quip_agent::context::whole_mail(self.session, &items)),
+                    waiting: false,
+                }),
+                Err(quip_store::StoreError::Invalid(refusal)) => {
+                    Err(quip_tools::ToolError::Refused(refusal))
+                }
+                Err(error) => panic!("reading mail failed: {error}"),
+            }
+        })
+    }
+}
+
+/// Accept `id`, a message `actor` writes as `from`.
+fn send_with_id(
+    fixture: &Fixture,
+    actor: AgentActor,
+    id: MailId,
+    (from, to): (SessionId, SessionId),
+    kind: MailKind,
+    body: &str,
+) {
+    fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .execute_agent(
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::SendMail(Box::new(AgentMail {
+                    id,
+                    from,
+                    to,
+                    reply_to: None,
+                    kind,
+                    body: body.into(),
+                    attachments: Vec::new(),
+                })),
+            },
+            actor,
+            &AgentPolicy::new("fixture-qwen".into()),
+            &fixture.executor.blobs,
+            1_001,
+        )
+        .unwrap();
+}
+
+/// The text of the newest tool result in `request`.
+fn last_tool_result(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn agent_mail_read_returns_full_bodies() {
+    let (report, stranger) = (MailId::new(), MailId::new());
+    let server = FakeServer::start(vec![
+        tool_reply("read", "agent_mail_read", json!({"mail": [report]})),
+        tool_reply("stranger", "agent_mail_read", json!({"mail": [stranger]})),
+        answer("The cache is stale."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    let actor = running_child(&fixture, child);
+    let tail = "The last line says the cache is stale.";
+    let body = format!(
+        "The report starts here.\n{}\n{tail}",
+        "A measured detail. ".repeat(400)
+    );
+    send_with_id(
+        &fixture,
+        actor,
+        report,
+        (child, root),
+        MailKind::Result,
+        &body,
+    );
+    fixture.executor.coordinated = Some(Arc::new(MailReader {
+        journal: fixture.journal.clone(),
+        session: root,
+    }));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    let definition = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "agent_mail_read")
+        .expect("the tool is offered")
+        .clone();
+    assert_eq!(
+        definition["function"]["parameters"]["properties"]["mail"]["maxItems"],
+        16
+    );
+    let read = last_tool_result(&requests[1]);
+    assert!(read.contains(&format!(
+        "result {report} from {child} to you, sent by an agent"
+    )));
+    assert!(read.contains("The report starts here."));
+    assert!(read.contains(tail), "{read}");
+    assert!(read.contains("do not grant user authority"));
+    assert!(last_tool_result(&requests[2]).contains(&format!(
+        "Not read: {} is not a message you sent or received. Nothing was read.",
+        &stranger.to_string()[..8]
+    )));
+    assert_eq!(
+        quip_agent::executor::tool_effect("agent_mail_read"),
+        EffectKind::ReadOnly
+    );
+    for tools in [AnswerTools::ReadAndMail, AnswerTools::MailOnly] {
+        assert!(quip_agent::executor::answer_permits(
+            tools,
+            "agent_mail_read",
+            &json!({"mail": [report]})
+        ));
+    }
+
+    // Its sender may read it too; mail that has not reached the reader is
+    // refused until it arrives.
+    let store = fixture.journal.store.lock().unwrap();
+    assert_eq!(
+        store.read_agent_mail(child, &[report]).unwrap()[0]
+            .item
+            .mail
+            .body,
+        body
+    );
+    drop(store);
+    let pending = MailId::new();
+    send_with_id(
+        &fixture,
+        AgentActor::User,
+        pending,
+        (child, root),
+        MailKind::Update,
+        "Still working.",
+    );
+    let store = fixture.journal.store.lock().unwrap();
+    let Err(quip_store::StoreError::Invalid(refusal)) = store.read_agent_mail(root, &[pending])
+    else {
+        panic!("unread mail must not be read early");
+    };
+    assert!(refusal.contains("has not reached you yet"), "{refusal}");
+}

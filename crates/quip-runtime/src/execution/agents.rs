@@ -569,6 +569,22 @@ impl CoordinatedTools for ModelCoordination {
                         .map_err(|error| refused(Act::Read, &error))?;
                     output(&(result.id, result.state, result.reason, result.result))?
                 }
+                CoordinatedCall::MailRead(args) => {
+                    let items = coordination
+                        .journal
+                        .call(move |store| store.read_agent_mail(session, &args.mail))
+                        .await
+                        .map_err(|error| refused(Act::Read, &error))?;
+                    let mut result =
+                        ToolResult::text(quip_agent::context::whole_mail(session, &items));
+                    // The text carries the bodies; the record names what was read.
+                    let read = items
+                        .iter()
+                        .map(|item| item.item.mail.id)
+                        .collect::<Vec<_>>();
+                    result.structured_content = serde_json::json!({ "mail": read });
+                    result
+                }
                 CoordinatedCall::Interrupt(args) => {
                     let child = coordination
                         .journal

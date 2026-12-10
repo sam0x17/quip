@@ -1888,6 +1888,7 @@ mod tests {
                 first_kept: None,
                 source_revision: 1,
                 system_checkpoint: SystemPatch::default(),
+                controller_notes: None,
             }),
         ]);
         let output = lines(&mut transcript, 120);

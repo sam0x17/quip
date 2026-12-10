@@ -183,6 +183,7 @@ mod tests {
             first_kept: None,
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         };
         assert!(matches!(
             store.commit_compaction(&stale, Some(checkpoint(0)), 3),

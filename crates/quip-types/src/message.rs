@@ -171,6 +171,15 @@ pub enum ImportedMetadata {
     EmptyBranchSummary,
 }
 
+/// What Quip adds to a compaction checkpoint beside the model's summary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointNotes {
+    /// A kept agent mail node too large to keep whole, which is shown as
+    /// excerpts. `agent_mail_read` returns its messages in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpted_mail: Option<NodeId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum NodePayload {
@@ -198,6 +207,10 @@ pub enum NodePayload {
         first_kept: Option<NodeId>,
         source_revision: Revision,
         system_checkpoint: SystemPatch,
+        /// What Quip adds beside the model's summary. Checkpoints written
+        /// before it existed have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_notes: Option<CheckpointNotes>,
     },
     BranchSummary {
         from: NodeId,
