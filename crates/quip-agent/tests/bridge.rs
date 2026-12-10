@@ -549,7 +549,28 @@ fn response_parts_that_disagree_with_its_output_are_refused() {
         response.parts[2] = AssistantPart::Text("It hides ".into());
         response
     };
-    for response in [without_call, extra_call, other_text] {
+    let without_sealed_thinking = {
+        let mut response = sealed_response();
+        response.parts.remove(0);
+        response
+    };
+    let other_thinking = {
+        let mut response = sealed_response();
+        response.parts[1] = AssistantPart::thinking("Unstreamed.");
+        response
+    };
+    let thinking_left_out = AssistantResponse {
+        thinking: "The parser module is re-exported. Also the lexer.".into(),
+        ..sealed_response()
+    };
+    for response in [
+        without_call,
+        extra_call,
+        other_text,
+        without_sealed_thinking,
+        other_thinking,
+        thinking_left_out,
+    ] {
         assert!(matches!(
             assistant_message(response, "claude/claude-opus-5-5".into()),
             Err(BridgeError::Invalid(
@@ -564,6 +585,7 @@ fn response_parts_that_disagree_with_its_output_are_refused() {
             AssistantPart::ToolCall(read_call("toolu_1")),
         ],
         text: String::new(),
+        thinking: String::new(),
         ..sealed_response()
     };
     assert!(matches!(

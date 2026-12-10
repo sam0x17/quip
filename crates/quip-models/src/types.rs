@@ -276,7 +276,9 @@ pub struct AssistantResponse {
     pub finish_reason: FinishReason,
     /// The response's blocks in stream order, with any seals, from a provider
     /// whose wire format has separate blocks. They hold the same text, thinking
-    /// and tool calls as the fields above, which stay filled. Empty for Chat
+    /// and tool calls as the fields above, which stay filled: `text` is the
+    /// text parts concatenated and `thinking` the thinking parts, sealed or
+    /// not, concatenated, as their stream events were. Empty for Chat
     /// Completions, whose message is its thinking, its text and then its tool
     /// calls.
     pub parts: Vec<AssistantPart>,

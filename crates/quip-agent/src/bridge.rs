@@ -300,9 +300,9 @@ pub fn prepare_request(
 }
 
 /// Only complete provider output can become an executable assistant message.
-/// A response with parts keeps their order and seals; its tool calls and text
-/// must agree with the response's fields, which decide whether the turn
-/// continues.
+/// A response with parts keeps their order and seals; its tool calls, its
+/// text and its thinking must agree with the response's fields, which decide
+/// whether the turn continues and what the live preview showed.
 pub fn assistant_message(
     response: AssistantResponse,
     model: String,
@@ -344,7 +344,19 @@ pub fn assistant_message(
                 _ => None,
             })
             .collect::<String>();
-        if !calls.eq(response.tool_calls.iter()) || text != response.text {
+        // Sealed or not, thinking streams into one field, as text does.
+        let thinking = response
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::Thinking { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        if !calls.eq(response.tool_calls.iter())
+            || text != response.text
+            || thinking != response.thinking
+        {
             return Err(BridgeError::Invalid(
                 "provider response parts disagree with its output",
             ));
