@@ -60,7 +60,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let services = ConnectionServices {
         resources: crate::resources::SessionResources::new(&paths),
         ephemeral_chats: EphemeralChats::default(),
-        journal: JournalHandle(sender, None),
+        journal: JournalHandle(sender, None, Default::default()),
         display_profile: None,
         control: None,
         previews: None,
@@ -72,7 +72,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         transfer: TransferServices {
             database: guard.paths.database(),
             staging: guard.paths.state.clone(),
-            journal: JournalHandle(mpsc::channel(1).0, None),
+            journal: JournalHandle(mpsc::channel(1).0, None, Default::default()),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -130,7 +130,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let services = ConnectionServices {
         resources: crate::resources::SessionResources::new(&paths),
         ephemeral_chats: EphemeralChats::default(),
-        journal: JournalHandle(sender, None),
+        journal: JournalHandle(sender, None, Default::default()),
         display_profile: None,
         control: Some(control),
         previews: None,
@@ -142,7 +142,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         transfer: TransferServices {
             database: guard.paths.database(),
             staging: guard.paths.state.clone(),
-            journal: JournalHandle(mpsc::channel(1).0, None),
+            journal: JournalHandle(mpsc::channel(1).0, None, Default::default()),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),

@@ -1000,6 +1000,9 @@ error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
 separately from the daemon's local protocol. Unlike Pi, which repeats any `id`
 and runs the command, it refuses an `id` that is not a string of at most 256
 bytes with an `invalid_request` failure that names the command but has no `id`.
+For that RPC's long-poll, the daemon's journal worker publishes after every job
+which chats the job committed events for, and each ephemeral chat's journal
+publishes its own. Nothing waits on these yet; clients still poll.
 
 | Print exit code | Meaning |
 | --- | --- |

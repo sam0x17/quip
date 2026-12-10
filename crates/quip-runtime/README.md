@@ -39,9 +39,11 @@ applies these settings at startup. A child may request narrower permissions.
 
 Live previews carry bounded text, reasoning, and partial tool arguments for one
 execution lease. They are temporary display data; durable journal events remain
-authoritative. Full text and tool artifacts use content-addressed blob storage.
-The client protocol supports UTF-8 text uploads up to 4 MiB and verified blob
-reads in chunks up to 64 KiB.
+authoritative. After every journal job, the daemon tells in-process watchers
+which chats the job committed events for; each ephemeral chat's journal does
+the same for its own events. Full text and tool artifacts use content-addressed
+blob storage. The client protocol supports UTF-8 text uploads up to 4 MiB and
+verified blob reads in chunks up to 64 KiB.
 
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,
