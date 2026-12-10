@@ -166,7 +166,8 @@ struct Listing<'a> {
     extension_issues: &'a [String],
     client: &'a ClientResources,
     /// The chat's working directory: `[Context]` shows paths relative to it,
-    /// and templates under its `.quip/prompts` or `.pi/prompts` are `project`.
+    /// and from a daemon that sends no template groups, templates under its
+    /// `.quip/prompts` or `.pi/prompts` are `project`.
     cwd: Option<&'a Path>,
     /// Paths under it show as `~/…`, as Pi's `shortenHomePath` shows them.
     home: Option<&'a Path>,
