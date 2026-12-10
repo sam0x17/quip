@@ -1,7 +1,8 @@
 //! Discovery of the executable resources a chat's folder defines.
 //!
 //! A scan reads fixed paths below the discovery root, never recursing:
-//! `.quip/mcp.json`, then `.pi/mcp.json`. It resolves each valid definition
+//! `.quip/mcp.json`, then `.pi/mcp.json`, then the executables directly in
+//! `.quip/extensions/`. It resolves each valid definition
 //! to the files its launch would open, with the chat's captured environment
 //! and never the daemon's, and records their identities. It starts nothing
 //! and writes nothing.
@@ -11,9 +12,12 @@ use super::{
     identity::{self, Definition, EntryParts},
     mcp_config::{self, Stdio},
 };
-use quip_tools::native::{
-    launch_check::LaunchFile,
-    mcp::{McpEndpoint, McpSession},
+use quip_tools::{
+    extension::validate_extension_name,
+    native::{
+        launch_check::LaunchFile,
+        mcp::{McpEndpoint, McpSession},
+    },
 };
 use std::{
     collections::BTreeSet,
@@ -34,6 +38,10 @@ pub(super) const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const MAX_REFERENCED_FILES: usize = 8;
 /// Largest project file an argument may name.
 pub(super) const MAX_REFERENCED_BYTES: u64 = 64 * 1024 * 1024;
+/// Most extensions a folder may define.
+pub(super) const MAX_EXTENSIONS: usize = 32;
+/// Most entries read from `.quip/extensions/`.
+const MAX_DIRECTORY_ENTRIES: usize = 4096;
 /// Levels the search for a project base climbs, the discovery root included.
 const MAX_BASE_LEVELS: usize = 64;
 const MAX_DIAGNOSTICS: usize = 64;
@@ -42,6 +50,8 @@ const MAX_REASON_BYTES: usize = 512;
 const MAX_SUMMARY_BYTES: usize = 128;
 
 const MCP_SOURCES: [&str; 2] = [".quip/mcp.json", ".pi/mcp.json"];
+const EXTENSIONS: &str = ".quip/extensions";
+const EXTENSION_NAME_REASON: &str = "extension file names use 1 to 32 lowercase letters, digits, or hyphens and start with a letter or digit";
 
 /// What a scan reads besides the files.
 pub struct ScanInput<'a> {
@@ -51,7 +61,8 @@ pub struct ScanInput<'a> {
     /// expands `~`, and `env` templates read from it.
     pub environment: &'a [(OsString, OsString)],
     /// Quip's configuration directory. A folder whose `.quip` is that
-    /// directory, such as the home directory, has no `.quip` resources.
+    /// directory, such as the home directory, has no `.quip` resources:
+    /// neither `.quip/mcp.json` nor `.quip/extensions/`.
     pub config_dir: &'a Path,
 }
 
@@ -100,14 +111,15 @@ fn manifest(entries: &[ProjectEntry]) -> impl Iterator<Item = (&str, &str)> {
 /// One project executable resource.
 #[derive(Clone, Debug)]
 pub struct ProjectEntry {
-    /// `mcp/<name>`.
+    /// `mcp/<name>` or `extension/<name>`.
     pub id: String,
     pub kind: ResourceKind,
     pub name: String,
     /// The file that defines it, relative to the discovery root.
     pub source: String,
     /// The definition in one display-safe line of at most 128 bytes, such
-    /// as `./server.sh --stdio` or `https://host/mcp`.
+    /// as `./server.sh --stdio`, `https://host/mcp` or
+    /// `.quip/extensions/lint`.
     pub summary: String,
     pub state: EntryState,
 }
@@ -155,6 +167,9 @@ pub enum ProjectLaunch {
     /// referenced files to verify before each spawn; an HTTP endpoint has no
     /// credentials.
     Mcp(McpEndpoint),
+    /// An extension executable, started with no arguments in the chat's
+    /// working directory and environment, and verified before each start.
+    Extension(LaunchFile),
 }
 
 impl fmt::Debug for ProjectLaunch {
@@ -178,6 +193,10 @@ impl fmt::Debug for ProjectLaunch {
                 .debug_struct("McpHttp")
                 .field("url", url)
                 .finish_non_exhaustive(),
+            Self::Extension(executable) => formatter
+                .debug_tuple("Extension")
+                .field(executable)
+                .finish(),
         }
     }
 }
@@ -244,7 +263,8 @@ pub fn project_base(root: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// Scans the folder `input.cwd` for project MCP servers. Files that are
+/// Scans the folder `input.cwd` for project MCP servers and extensions.
+/// Files that are
 /// missing, unreadable or malformed give diagnostics or invalid entries,
 /// never an error; only a working directory that cannot be opened is one.
 /// Executables and referenced files are hashed unless `cache` holds them.
@@ -264,6 +284,9 @@ pub fn scan_directory(
     };
     let quip = !same_file(&discovery_root.join(".quip"), input.config_dir);
     scanner.mcp(quip);
+    if quip {
+        scanner.extensions();
+    }
     scanner.pi_notes();
     let Scanner {
         mut entries,
@@ -542,6 +565,108 @@ impl Scanner<'_> {
             );
         }
         Ok(files)
+    }
+
+    /// Executable regular files directly in `.quip/extensions/`, symlinks
+    /// resolved. Hidden files, directories and files without an execute bit
+    /// are passed over. Each name becomes the `ext__NAME__` tool prefix, so
+    /// it must be a valid extension name. A directory with more than 4096
+    /// entries or 32 executables defines no extension.
+    fn extensions(&mut self) {
+        let directory = self.root.join(EXTENSIONS);
+        let read = match fs::read_dir(&directory) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return self.diagnose(EXTENSIONS, "is not a directory");
+            }
+            Err(error) => {
+                return self.diagnose(EXTENSIONS, format_args!("cannot be read: {}", error.kind()));
+            }
+        };
+        let mut names = Vec::new();
+        for (index, item) in read.enumerate() {
+            if index == MAX_DIRECTORY_ENTRIES {
+                return self.diagnose(
+                    EXTENSIONS,
+                    format_args!(
+                        "holds more than {MAX_DIRECTORY_ENTRIES} entries; no project extension is used"
+                    ),
+                );
+            }
+            let name = match item {
+                Ok(item) => item.file_name(),
+                Err(error) => {
+                    return self
+                        .diagnose(EXTENSIONS, format_args!("cannot be read: {}", error.kind()));
+                }
+            };
+            if name.as_encoded_bytes().starts_with(b".") || !executable_file(&directory.join(&name))
+            {
+                continue;
+            }
+            match name.into_string() {
+                Ok(name) => names.push(name),
+                Err(_) => self.diagnose(EXTENSIONS, "an executable's file name is not valid UTF-8"),
+            }
+        }
+        if names.len() > MAX_EXTENSIONS {
+            return self.diagnose(
+                EXTENSIONS,
+                format_args!(
+                    "holds more than {MAX_EXTENSIONS} executables; no project extension is used"
+                ),
+            );
+        }
+        names.sort();
+        for name in names {
+            let entry = self.extension_entry(&directory, name);
+            self.entries.push(entry);
+        }
+    }
+
+    fn extension_entry(&self, directory: &Path, name: String) -> ProjectEntry {
+        let id = format!("extension/{name}");
+        let source = format!("{EXTENSIONS}/{name}");
+        let state = validate_extension_name(&name)
+            .map_err(|_| EXTENSION_NAME_REASON.to_owned())
+            .and_then(|()| {
+                let executable = self
+                    .cache
+                    .file(&directory.join(&name), MAX_EXECUTABLE_BYTES)
+                    .map_err(|error| error.to_string())?;
+                let record =
+                    FileRef::new(&executable, self.base).map_err(|error| error.to_string())?;
+                Ok(resolved(
+                    &id,
+                    Definition {
+                        kind: ResourceKind::Extension,
+                        name: &name,
+                        source: &source,
+                        command: None,
+                        args: &[],
+                        cwd: None,
+                        env: &Default::default(),
+                        url: None,
+                    },
+                    Some(record),
+                    Vec::new(),
+                    ProjectLaunch::Extension(executable),
+                ))
+            });
+        ProjectEntry {
+            id,
+            kind: ResourceKind::Extension,
+            name,
+            summary: display_text(&source, MAX_SUMMARY_BYTES),
+            source,
+            state: match state {
+                Ok(resolved) => EntryState::Valid(Box::new(resolved)),
+                Err(reason) => EntryState::Invalid {
+                    reason: display_text(&reason, MAX_REASON_BYTES),
+                },
+            },
+        }
     }
 
     /// Notes for Pi project files that Quip does not use.

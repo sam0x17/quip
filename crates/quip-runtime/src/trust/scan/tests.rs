@@ -237,7 +237,9 @@ fn a_stdio_server_resolves_its_executable_and_referenced_files() {
     );
     // The host accepts the launch: the first file is the executable and the
     // other is an argument joined to the working directory.
-    let ProjectLaunch::Mcp(endpoint) = &resolved.launch;
+    let ProjectLaunch::Mcp(endpoint) = &resolved.launch else {
+        panic!("not an MCP launch");
+    };
     McpSession::new("notes".into(), endpoint.clone()).unwrap();
     // The environment never reaches debug output.
     assert!(!format!("{resolved:?}").contains("secret"));
@@ -763,4 +765,183 @@ fn the_discovery_root_is_canonical() {
     if fs::metadata(&other_case).is_ok() {
         assert_eq!(discovery_root(&other_case).unwrap(), project);
     }
+}
+
+fn extension(fixture: &Fixture, name: &str) -> PathBuf {
+    executable(&fixture.root.join(".quip/extensions").join(name), SCRIPT)
+}
+
+#[test]
+fn executables_in_the_extensions_directory_are_extensions() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let lint = extension(&fixture, "lint");
+    let outside = executable(&fixture.top.join("tools/fmt"), "#!/bin/sh\nexit 3\n");
+    symlink(&outside, root.join(".quip/extensions/fmt")).unwrap();
+    extension(&fixture, ".hidden");
+    extension(&fixture, "My_Tool");
+    extension(&fixture, "-dash");
+    write(&root.join(".quip/extensions/README.md"), "not executable");
+    fs::create_dir_all(root.join(".quip/extensions/support")).unwrap();
+    symlink(root.join("missing"), root.join(".quip/extensions/broken")).unwrap();
+    let scan = fixture.scan();
+    assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
+    assert_eq!(
+        scan.entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.resolved().is_some()))
+            .collect::<Vec<_>>(),
+        [
+            ("extension/-dash", false),
+            ("extension/My_Tool", false),
+            ("extension/fmt", true),
+            ("extension/lint", true),
+        ]
+    );
+    let reason_text = "extension file names use 1 to 32 lowercase letters, digits, or hyphens and start with a letter or digit";
+    assert_eq!(reason(&scan, "extension/My_Tool"), reason_text);
+    assert_eq!(reason(&scan, "extension/-dash"), reason_text);
+
+    let entry = scan.entry("extension/lint").unwrap();
+    assert_eq!(
+        (
+            entry.kind,
+            entry.name.as_str(),
+            entry.source.as_str(),
+            entry.summary.as_str()
+        ),
+        (
+            ResourceKind::Extension,
+            "lint",
+            ".quip/extensions/lint",
+            ".quip/extensions/lint"
+        )
+    );
+    let lint_entry = entry.resolved().unwrap();
+    assert_eq!(
+        lint_entry.executable,
+        Some(FileRef {
+            launch: PathRef::Project(".quip/extensions/lint".into()),
+            path: PathRef::Project(".quip/extensions/lint".into()),
+            sha256: sha256(SCRIPT),
+            size: SCRIPT.len() as u64,
+        })
+    );
+    assert!(lint_entry.referenced.is_empty());
+    assert!(matches!(
+        &lint_entry.launch,
+        ProjectLaunch::Extension(file) if file.path == lint && file.identity.path == lint
+    ));
+    // A symlinked extension starts by its own path and is verified against
+    // the file it leads to.
+    let fmt = resolved(&scan, "extension/fmt");
+    assert_eq!(
+        fmt.executable
+            .as_ref()
+            .map(|file| (&file.launch, &file.path)),
+        Some((
+            &PathRef::Project(".quip/extensions/fmt".into()),
+            &PathRef::Absolute(outside.to_str().unwrap().into())
+        ))
+    );
+    assert_eq!(
+        scan.manifest().map(|(id, _)| id).collect::<Vec<_>>(),
+        ["extension/fmt", "extension/lint"]
+    );
+}
+
+#[test]
+fn an_extension_digest_follows_its_executable_and_not_its_checkout() {
+    let fixture = Fixture::new();
+    let path = extension(&fixture, "lint");
+    let before = resolved(&fixture.scan(), "extension/lint").clone();
+    executable(&path, "#!/bin/sh\nexit 9\n");
+    let scan = fixture.scan();
+    let after = resolved(&scan, "extension/lint");
+    assert_eq!(after.definition_digest, before.definition_digest);
+    assert_ne!(after.entry_digest, before.entry_digest);
+
+    let checkout = fixture.top.join("worktrees/child");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    executable(
+        &checkout.join(".quip/extensions/lint"),
+        "#!/bin/sh\nexit 9\n",
+    );
+    assert_eq!(
+        resolved(&fixture.scan_at(&checkout), "extension/lint").entry_digest,
+        after.entry_digest
+    );
+}
+
+#[test]
+fn an_extensions_directory_has_limits() {
+    let fixture = Fixture::new();
+    let directory = fixture.root.join(".quip/extensions");
+    for index in 0..MAX_EXTENSIONS {
+        extension(&fixture, &format!("e{index:02}"));
+    }
+    executable(&fixture.root.join("server.sh"), SCRIPT);
+    fixture.mcp(
+        ".quip/mcp.json",
+        json!({ "s": { "command": "./server.sh" } }),
+    );
+    let scan = fixture.scan();
+    assert_eq!(scan.entries.len(), MAX_EXTENSIONS + 1);
+    assert_eq!(scan.manifest().count(), MAX_EXTENSIONS + 1);
+
+    extension(&fixture, "e32");
+    let scan = fixture.scan();
+    assert_eq!(
+        scan.entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["mcp/s"]
+    );
+    assert_eq!(
+        scan.diagnostics,
+        [".quip/extensions: holds more than 32 executables; no project extension is used"]
+    );
+
+    for index in 0..=MAX_EXTENSIONS {
+        fs::remove_file(directory.join(format!("e{index:02}"))).unwrap();
+    }
+    extension(&fixture, "kept");
+    for index in 0..MAX_DIRECTORY_ENTRIES {
+        fs::File::create(directory.join(format!("plain{index}"))).unwrap();
+    }
+    assert_eq!(
+        fixture.scan().diagnostics,
+        [".quip/extensions: holds more than 4096 entries; no project extension is used"]
+    );
+
+    fs::remove_dir_all(&directory).unwrap();
+    write(&directory, "a file");
+    assert_eq!(
+        fixture.scan().diagnostics,
+        [".quip/extensions: is not a directory"]
+    );
+
+    let huge = fixture.root.join(".quip/huge");
+    fs::remove_file(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    let file = fs::File::create(&huge).unwrap();
+    file.set_len(MAX_EXECUTABLE_BYTES + 1).unwrap();
+    fs::set_permissions(&huge, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&huge, directory.join("huge")).unwrap();
+    assert_eq!(
+        reason(&fixture.scan(), "extension/huge"),
+        format!("{} is too large to verify", huge.display())
+    );
+}
+
+#[test]
+fn quips_configuration_directory_defines_no_extensions() {
+    let mut fixture = Fixture::new();
+    let home = fixture.home.clone();
+    fixture.config = home.join(".quip");
+    executable(&home.join(".quip/extensions/lint"), SCRIPT);
+    assert!(fixture.scan_at(&home).entries.is_empty());
+    fixture.config = fixture.top.join("config");
+    assert_eq!(fixture.scan_at(&home).entries[0].id, "extension/lint");
 }
