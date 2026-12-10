@@ -262,10 +262,10 @@ the measured share, the rest (`other_cpu_cores`), the worst memory pressure
 and the highest PSI values. Its `unqualified_reasons()` applies the
 in-scenario rules: other CPU at most `MAX_OTHER_CPU_CORES` (0.5), memory
 pressure normal, PSI `cpu some avg10` below 10. Host CPU comes from
-`/proc/stat` on Linux and from `iostat -n 0 -w 1` on macOS, which offers no
-unprivileged system call for it; that child is measured as part of the
-harness, and a window shorter than a second waits for its first row. A
-process that exits during the window loses at most one interval of its CPU
+`/proc/stat` on Linux and from `/usr/sbin/iostat -n 0 -w 1` on macOS, which
+offers no unprivileged system call for it; that child is measured as part
+of the harness, and a window shorter than a second waits for its first row.
+A process that exits during the window loses at most one interval of its CPU
 time to "other". `neighbor_processes(measured)` lists the engines, the
 browser and other Quip processes running beside a run (`omlx`, `llama`,
 `mlx`, `vllm`, `ollama`, `lightpanda` and `quip` command prefixes) with their

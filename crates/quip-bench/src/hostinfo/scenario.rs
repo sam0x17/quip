@@ -404,6 +404,9 @@ mod macos {
 
     /// How long after the window's start to wait for iostat's first row.
     const FIRST_ROW: Duration = Duration::from_millis(2_500);
+    /// By path, like the rest of the host's tools: what runs decides
+    /// whether a window passes the CPU rule.
+    const IOSTAT: &str = "/usr/sbin/iostat";
 
     pub(super) struct Iostat {
         child: Child,
@@ -417,7 +420,7 @@ mod macos {
         pub(super) fn start() -> Option<Self> {
             let cpus = super::super::sysctl_number("hw.logicalcpu")? as f64;
             let started = Instant::now();
-            let mut child = Command::new("iostat")
+            let mut child = Command::new(IOSTAT)
                 .args(["-n", "0", "-w", "1"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
