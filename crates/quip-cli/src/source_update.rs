@@ -35,15 +35,9 @@ pub(crate) struct Candidate {
 
 impl Installation {
     pub(crate) fn detect(launcher: &Path, config: &Path) -> io::Result<Option<Self>> {
-        if !launcher.ends_with("bin/quip") {
+        let Some(root) = cargo_install::root_of(launcher) else {
             return Ok(None);
-        }
-        let root = launcher.parent().and_then(Path::parent).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the launcher has no Cargo root",
-            )
-        })?;
+        };
         let Some((source, cargo)) = cargo_install(root)? else {
             return Ok(None);
         };
@@ -171,11 +165,7 @@ fn cargo_install(root: &Path) -> io::Result<Option<(String, CargoInstall)>> {
 /// official main branch. This is the part of [`Installation::detect`] that
 /// reads only the tracker, so it never hashes the launcher.
 pub(crate) fn follows_main(launcher: &Path) -> io::Result<bool> {
-    let Some(root) = launcher
-        .ends_with("bin/quip")
-        .then(|| launcher.parent().and_then(Path::parent))
-        .flatten()
-    else {
+    let Some(root) = cargo_install::root_of(launcher) else {
         return Ok(false);
     };
     Ok(cargo_install(root)?.is_some_and(|(source, cargo)| {

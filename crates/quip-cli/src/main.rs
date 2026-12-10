@@ -84,6 +84,11 @@ struct Arguments {
     export: Option<Vec<PathBuf>>,
     #[command(flatten)]
     chat: ChatFlags,
+    /// The version whose **Update now** started this process, which then
+    /// does not offer an update. Every release must accept it, because the
+    /// release before it passes it.
+    #[arg(long, hide = true, value_name = "VERSION")]
+    updated_from: Option<String>,
     #[command(subcommand)]
     command: Option<Action>,
 }
@@ -595,6 +600,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             arguments.print,
             arguments.json,
             arguments.tui_mode.into(),
+            arguments.updated_from.is_some(),
         )
         .await;
     }
@@ -731,6 +737,7 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
@@ -739,6 +746,7 @@ async fn run_chat(
     print_requested: bool,
     json: bool,
     terminal_mode: quip_tui::TerminalMode,
+    updated: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The model flags resolve before any file, piped input or chat is read,
     // so a bad --model stops with Pi's error before the terminal changes.
@@ -830,7 +838,7 @@ async fn run_chat(
         }
     };
     update_cli::on_launch(&paths);
-    release_update::before_chat(&paths).await;
+    release_update::before_chat(&paths, updated).await;
     quip_tui::run_with_settings(
         paths,
         quip_tui::Launch {
@@ -1418,6 +1426,36 @@ mod tests {
         ] {
             assert!(Arguments::try_parse_from(&invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    /// **Update now** re-executes the chat with the marker first, whatever
+    /// the original arguments were.
+    #[test]
+    fn the_update_marker_precedes_any_chat_arguments() {
+        for (rest, expected) in [
+            (vec![], ChatTarget::New),
+            (vec!["resume"], ChatTarget::Resume(None)),
+            (vec!["continue", "--model", "m"], ChatTarget::Continue),
+            (
+                vec![
+                    "--tui-mode",
+                    "regular",
+                    "--thinking",
+                    "high",
+                    "fix the tests",
+                ],
+                ChatTarget::New,
+            ),
+            (vec!["--", "--updated-from"], ChatTarget::New),
+        ] {
+            let argv = ["quip", "--updated-from", "0.1.0"].into_iter().chain(rest);
+            let argv = argv::normalize(argv.map(std::ffi::OsString::from), Arguments::command());
+            let arguments = Arguments::try_parse_from(&argv).unwrap();
+            assert_eq!(arguments.updated_from.as_deref(), Some("0.1.0"), "{argv:?}");
+            assert_eq!(chat_target(&arguments).unwrap(), Some(expected), "{argv:?}");
+        }
+        let arguments = Arguments::try_parse_from(["quip"]).unwrap();
+        assert_eq!(arguments.updated_from, None);
     }
 
     #[test]

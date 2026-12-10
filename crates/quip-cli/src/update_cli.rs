@@ -95,15 +95,21 @@ fn auto_enabled(paths: &RuntimePaths) -> bool {
         .is_ok_and(|snapshot| snapshot.settings.auto_update)
 }
 
-pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
-    // A crates.io install updates through Cargo, and only when asked: the
-    // hourly launch process never builds one. A queued update applies first.
-    if !options.automatic
+/// Whether `quip update` may install a crates.io release. A crates.io install
+/// updates through Cargo, and only when asked: the hourly launch process
+/// never builds one, a staged binary goes through the queue, and a queued
+/// update, or a queue this cannot read, applies first.
+fn may_install_release(paths: &RuntimePaths, options: &UpdateArgs) -> bool {
+    !options.automatic
         && options.from_binary.is_none()
-        && !UpdateQueue::open(&paths)
+        && !UpdateQueue::open(paths)
             .ok()
             .flatten()
             .is_some_and(|queue| queue.has_pending().unwrap_or(true))
+}
+
+pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
+    if may_install_release(&paths, &options)
         && let Some(result) = release_update::update_command(&paths).await
     {
         return result;
@@ -412,6 +418,67 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn options(automatic: bool, from_binary: Option<&str>) -> UpdateArgs {
+        UpdateArgs {
+            from_binary: from_binary.map(PathBuf::from),
+            sha256: from_binary.map(|_| "0".repeat(64)),
+            install_path: None,
+            wait: true,
+            automatic,
+        }
+    }
+
+    #[test]
+    fn only_a_manual_update_with_nothing_queued_installs_a_release() {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(base.join("state"), base.join("config")).unwrap();
+        assert!(may_install_release(&paths, &options(false, None)));
+        for directory in [&paths.state, &paths.config] {
+            fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
+        }
+        let manual = options(false, None);
+        assert!(may_install_release(&paths, &manual));
+        // The hourly launch process and a staged binary never build one.
+        assert!(!may_install_release(&paths, &options(true, None)));
+        assert!(!may_install_release(
+            &paths,
+            &options(false, Some("/build/quip"))
+        ));
+        let queue = |contents: &[u8]| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(paths.config.join("pending-update.json"))
+                .unwrap()
+                .write_all(contents)
+                .unwrap();
+        };
+        let record = |pending: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "state": paths.state,
+                "config": paths.config,
+                "latest": { "id": quip_types::CommandId::new(), "sha256": "0".repeat(64) },
+                "pending": pending,
+            }))
+            .unwrap()
+        };
+        queue(&record(false));
+        assert!(may_install_release(&paths, &manual));
+        // A queued update applies first, and so may one this cannot read.
+        queue(&record(true));
+        assert!(!may_install_release(&paths, &manual));
+        queue(b"{not json");
+        assert!(!may_install_release(&paths, &manual));
+    }
 
     #[test]
     fn cli_publication_refuses_a_path_replaced_during_service_activation() {

@@ -2,6 +2,7 @@
 //! package that installed `quip` there and rebuild it with the flags Cargo
 //! recorded for it.
 
+use semver::Version;
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs::File, io, path::Path};
 
@@ -61,6 +62,15 @@ pub(crate) struct Tracked {
     pub(crate) install: CargoInstall,
 }
 
+impl Tracked {
+    /// Whether this records `quip-cli` at `version` from crates.io.
+    pub(crate) fn is_crates_io_release(&self, version: &Version) -> bool {
+        self.name == PACKAGE
+            && Origin::of(&self.source) == Origin::CratesIo
+            && Version::parse(&self.version).is_ok_and(|tracked| tracked == *version)
+    }
+}
+
 /// Where a package came from, read from the source in its package ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
@@ -80,6 +90,14 @@ impl Origin {
             _ => Self::Other,
         }
     }
+}
+
+/// The Cargo root of a launcher at `<root>/bin/quip`.
+pub(crate) fn root_of(launcher: &Path) -> Option<&Path> {
+    launcher
+        .ends_with("bin/quip")
+        .then(|| launcher.parent()?.parent())
+        .flatten()
 }
 
 /// `None` without a tracker, or unless exactly one package installed `quip`.
@@ -173,6 +191,50 @@ pub(crate) mod tests {
             );
             assert_eq!(tracked.source, source);
             assert_eq!(Origin::of(&tracked.source), origin, "{source}");
+        }
+    }
+
+    #[test]
+    fn finds_the_root_of_a_bin_quip_launcher() {
+        assert_eq!(
+            root_of(Path::new("/home/user/.cargo/bin/quip")),
+            Some(Path::new("/home/user/.cargo"))
+        );
+        assert_eq!(root_of(Path::new("/bin/quip")), Some(Path::new("/")));
+        for other in [
+            "/home/user/.cargo/bin/quip-dev",
+            "/home/user/.cargo/quip",
+            "/config/service/bin/0123/quip",
+            "quip",
+        ] {
+            assert_eq!(root_of(Path::new(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_crates_io_release_matches_name_source_and_version() {
+        let tracked = |id: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            write_tracker(temp.path(), &[(id, quip())]);
+            quip_owner(temp.path()).unwrap().unwrap()
+        };
+        let version = Version::parse("0.1.2").unwrap();
+        for source in [
+            "sparse+https://index.crates.io/",
+            "registry+https://github.com/rust-lang/crates.io-index",
+        ] {
+            let id = format!("quip-cli 0.1.2 ({source})");
+            assert!(tracked(&id).is_crates_io_release(&version), "{id}");
+        }
+        for id in [
+            "quip-cli 0.1.1 (sparse+https://index.crates.io/)",
+            "quip-cli 0.1.2+local (sparse+https://index.crates.io/)",
+            "quip-cli 0.1.2 (git+https://github.com/sam0x17/quip#0123)",
+            "quip-cli 0.1.2 (path+file:///home/user/quip/crates/quip-cli)",
+            "quip 0.1.2 (sparse+https://index.crates.io/)",
+            "quip-cli latest (sparse+https://index.crates.io/)",
+        ] {
+            assert!(!tracked(id).is_crates_io_release(&version), "{id}");
         }
     }
 

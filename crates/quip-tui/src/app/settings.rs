@@ -603,7 +603,7 @@ impl Modal {
             ),
             "Appearance".into(),
             agents::Page::Permissions.title().into(),
-            checkbox("Check for Quip updates", self.draft.auto_update),
+            checkbox("Automatic Quip updates", self.draft.auto_update),
             if dirty {
                 "Save and apply changes"
             } else {
@@ -1293,9 +1293,9 @@ mod tests {
         modal.draft.auto_update = true;
         modal.original.auto_update = true;
         select(&mut modal, 11);
-        assert_eq!(modal.main_options()[11], "[ ]  Check for Quip updates");
+        assert_eq!(modal.main_options()[11], "[ ]  Automatic Quip updates");
         modal.key(key(KeyCode::Char(' ')));
-        assert_eq!(modal.main_options()[11], "[✔]  Check for Quip updates");
+        assert_eq!(modal.main_options()[11], "[✔]  Automatic Quip updates");
 
         modal.rows(40, 18, Style::default(), Style::default());
         let &(row, _) = modal

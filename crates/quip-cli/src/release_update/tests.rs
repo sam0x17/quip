@@ -28,6 +28,7 @@ struct Fixture {
     temp: tempfile::TempDir,
     paths: RuntimePaths,
     executable: PathBuf,
+    current: Version,
 }
 
 impl Fixture {
@@ -45,6 +46,7 @@ impl Fixture {
             temp,
             paths,
             executable,
+            current: current(),
         };
         fixture.track(source, version);
         fixture
@@ -88,7 +90,6 @@ impl Fixture {
 fn a_crates_io_install_of_the_running_version_checks_and_asks() {
     let fixture = Fixture::new(CRATES_IO, &current());
     let launch = fixture.gate(&[]).unwrap();
-    assert!(launch.prompt);
     assert_eq!(launch.install.root, fixture.root());
     assert_eq!(launch.install.launcher, fixture.executable);
     assert_eq!(launch.install.cargo.profile.as_deref(), Some("release"));
@@ -110,13 +111,6 @@ fn opt_outs_turn_off_the_check_and_the_prompt() {
             assert!(fixture.gate(&[(name, value)]).is_some(), "{name}={value}");
         }
     }
-}
-
-#[test]
-fn the_process_update_now_started_checks_without_asking() {
-    let fixture = Fixture::new(CRATES_IO, &current());
-    let launch = fixture.gate(&[(UPDATED_FROM, "0.0.1")]).unwrap();
-    assert!(!launch.prompt);
 }
 
 #[test]
@@ -309,17 +303,161 @@ async fn a_failed_refresh_waits_an_hour_and_a_held_lock_skips() {
 /// once even when the index stalls, and the check times out on its own.
 #[test]
 fn the_background_check_does_not_hold_up_the_launch() {
-    let (temp, store) = bound_store();
+    let (_temp, store) = bound_store();
     let (url, _heads) = serve(vec![Vec::new()]);
-    let url: &'static str = Box::leak(url.into_boxed_str());
     let started = Instant::now();
-    let thread = spawn_refresh(store.clone(), temp.path().to_owned(), local(url)).unwrap();
+    let thread = spawn_refresh(store.clone(), local(&url), async { None }).unwrap();
     assert!(started.elapsed() < Duration::from_millis(250));
-    thread.join().unwrap();
+    assert!(thread.join().unwrap().unwrap().unwrap());
     assert_eq!(
         store.load().last_error.as_deref(),
         Some("the index request timed out")
     );
+}
+
+impl Fixture {
+    /// What **Update now** and `quip update` work on, asking `url`.
+    fn request<'a>(&'a self, launch: &'a Launch, url: &str) -> install::Request<'a> {
+        install::Request {
+            paths: &self.paths,
+            store: &launch.store,
+            install: &launch.install,
+            current: &self.current,
+            endpoint: local(url),
+        }
+    }
+}
+
+fn ok(body: &[u8]) -> Vec<u8> {
+    response("200 OK", "", body)
+}
+
+fn listing(versions: &[&Version]) -> Vec<u8> {
+    let versions: Vec<_> = versions.iter().map(ToString::to_string).collect();
+    index_body(&versions.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The confirmation request: the offered release is built while it is
+/// listed, or when the index cannot be reached, since Cargo will ask again.
+#[tokio::test]
+async fn update_now_builds_the_offer_while_the_index_lists_it() {
+    let fixture = Fixture::new(CRATES_IO, &current());
+    let launch = fixture.gate(&[]).unwrap();
+    let listed = listing(&[&current(), &next()]);
+    let (url, heads) = serve(vec![
+        ok(&listed),
+        response("503 Service Unavailable", "", b""),
+    ]);
+    let request = fixture.request(&launch, &url);
+    let Ok(install::Prepared::Build(installing, version)) = request.prepare(Some(&next())).await
+    else {
+        panic!("the listed release is built");
+    };
+    assert_eq!(version, next());
+    assert_eq!(launch.store.load().releases.len(), 2);
+    // The lock is held until the update ends.
+    assert!(launch.store.try_install_lock().unwrap().is_none());
+    drop(installing);
+    assert!(heads.recv().unwrap().starts_with("get /qu/ip/quip-cli"));
+    let Ok(install::Prepared::Build(_, version)) = request.prepare(Some(&next())).await else {
+        panic!("a failed request leaves the question to Cargo");
+    };
+    assert_eq!(version, next());
+    assert_eq!(
+        launch.store.load().last_error.as_deref(),
+        Some("the index answered HTTP 503")
+    );
+}
+
+#[tokio::test]
+async fn update_now_stops_when_the_offer_was_yanked_or_removed() {
+    let fixture = Fixture::new(CRATES_IO, &current());
+    let launch = fixture.gate(&[]).unwrap();
+    let yanked = [
+        line(PACKAGE, &current().to_string(), false, None),
+        line(PACKAGE, &next().to_string(), true, None),
+    ]
+    .join("\n");
+    let (url, _heads) = serve(vec![
+        ok(yanked.as_bytes()),
+        response("404 Not Found", "", b""),
+    ]);
+    let request = fixture.request(&launch, &url);
+    for _ in 0..2 {
+        assert!(matches!(
+            request.prepare(Some(&next())).await,
+            Ok(install::Prepared::Unavailable)
+        ));
+        assert!(!launch.store.load().lists(&next()));
+        assert!(launch.store.try_install_lock().unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn an_update_another_process_holds_or_finished_is_not_repeated() {
+    let fixture = Fixture::new(CRATES_IO, &current());
+    let launch = fixture.gate(&[]).unwrap();
+    // Neither case reaches the index.
+    let request = fixture.request(&launch, "http://127.0.0.1:9/qu/ip/quip-cli");
+    let held = launch.store.try_install_lock().unwrap().unwrap();
+    assert!(matches!(
+        request.prepare(Some(&next())).await,
+        Ok(install::Prepared::Busy)
+    ));
+    let error = install::command(&request).await.unwrap_err();
+    assert_eq!(error.to_string(), "another Quip is installing an update");
+    drop(held);
+    fixture.track(CRATES_IO, &next());
+    let Ok(install::Prepared::Replaced(version)) = request.prepare(Some(&next())).await else {
+        panic!("another terminal installed the release");
+    };
+    assert_eq!(version, next().to_string());
+    let error = install::command(&request).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("installed from another terminal")
+    );
+    assert_eq!(launch.store.load(), cache::Cache::default());
+}
+
+/// `quip update` needs an answer, and installs the newest release even
+/// when the prompt's skip covers it.
+#[tokio::test]
+async fn quip_update_needs_an_answer_and_ignores_a_skip() {
+    let fixture = Fixture::new(CRATES_IO, &current());
+    let launch = fixture.gate(&[]).unwrap();
+    let after = Version::new(next().major, next().minor + 1, 0);
+    let newer = listing(&[&current(), &next(), &after]);
+    let older = listing(&[&current()]);
+    let (url, _heads) = serve(vec![
+        response("500 Internal Server Error", "", b""),
+        ok(&older),
+        response("404 Not Found", "", b""),
+        ok(&newer),
+    ]);
+    let request = fixture.request(&launch, &url);
+    let error = install::command(&request).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "could not check crates.io for a newer Quip: the index answered HTTP 500"
+    );
+    assert!(launch.store.load().last_error.is_some());
+    for _ in 0..2 {
+        assert!(matches!(
+            install::command(&request).await,
+            Ok(install::Done::UpToDate)
+        ));
+        assert!(launch.store.load().last_error.is_none());
+    }
+    launch
+        .store
+        .update(|cache| cache.skipped = Some(after.to_string()))
+        .unwrap();
+    let Ok(install::Prepared::Build(_, version)) = request.prepare(None).await else {
+        panic!("a newer release is built");
+    };
+    assert_eq!(version, after);
 }
 
 /// Run by hand once against crates.io: `QUIP_LIVE_INDEX=1 cargo test -p

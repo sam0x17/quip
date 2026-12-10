@@ -1,6 +1,7 @@
 //! The release check's private files under `<state>/release-update/`:
 //! `check.json` (the cached index and the skipped version), its write lock,
-//! and the locks that keep one refresh and one install at a time.
+//! the locks that keep one refresh and one install at a time, and the
+//! install's `build-*` directories.
 
 use super::index::{self, Answer, Release};
 use semver::Version;
@@ -11,6 +12,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+use tempfile::TempDir;
 
 const FORMAT: u32 = 1;
 const CACHE: &str = "check.json";
@@ -18,6 +20,7 @@ const CACHE_LIMIT: u64 = 256 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const RETRY_MS: u64 = 60 * 60 * 1000;
 const ERROR_LIMIT: usize = 200;
+const BUILD: &str = "build-";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Cache {
@@ -105,6 +108,11 @@ impl Cache {
     }
 }
 
+/// Proof that this process holds `install.lock`, until it is dropped.
+pub(super) struct InstallLock {
+    _file: File,
+}
+
 /// The release check's directory. It exists only once the state directory
 /// is bound: an unbound one must stay empty for `quip setup` or the daemon.
 #[derive(Clone, Debug)]
@@ -183,8 +191,29 @@ impl Store {
     }
 
     /// Held from **Update now** until the process exits or re-executes.
-    pub(super) fn try_install_lock(&self) -> io::Result<Option<File>> {
-        self.try_lock("install.lock")
+    pub(super) fn try_install_lock(&self) -> io::Result<Option<InstallLock>> {
+        Ok(self
+            .try_lock("install.lock")?
+            .map(|file| InstallLock { _file: file }))
+    }
+
+    /// A new, empty build directory. Holding the install lock means no build
+    /// is running, so every other `build-*` directory was left by an install
+    /// that was killed (SIGHUP, SIGTERM, a crash), and is removed first.
+    pub(super) fn build_directory(&self, _installing: &InstallLock) -> io::Result<TempDir> {
+        let directory = self.directory()?;
+        for entry in fs::read_dir(directory)?.flatten() {
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(BUILD.as_bytes())
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                // A directory that cannot be removed does not stop the build.
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        tempfile::Builder::new().prefix(BUILD).tempdir_in(directory)
     }
 
     fn try_lock(&self, name: &str) -> io::Result<Option<File>> {
@@ -371,6 +400,31 @@ mod tests {
             .unwrap();
         assert_eq!(merged.skipped.as_deref(), Some("0.1.2"));
         assert_eq!(merged.checked_at_ms, Some(NOW));
+    }
+
+    #[test]
+    fn a_new_build_removes_those_a_killed_install_left() {
+        let (_temp, store) = bound();
+        let directory = store.directory().unwrap().to_owned();
+        let left = directory.join("build-kdheYg");
+        fs::create_dir_all(left.join("target/release")).unwrap();
+        fs::write(left.join("target/release/quip"), b"partial").unwrap();
+        fs::write(directory.join("build-file"), b"not a build").unwrap();
+        store
+            .update(|cache| cache.skipped = Some("0.2.0".into()))
+            .unwrap();
+        let installing = store.try_install_lock().unwrap().unwrap();
+        let build = store.build_directory(&installing).unwrap();
+        assert!(!left.exists());
+        assert_eq!(build.path().parent(), Some(directory.as_path()));
+        let name = build.path().file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("build-"), "{name}");
+        assert!(directory.join("build-file").exists());
+        assert_eq!(store.load().skipped.as_deref(), Some("0.2.0"));
+        // An update that ends normally removes its own.
+        let path = build.path().to_owned();
+        drop(build);
+        assert!(!path.exists());
     }
 
     #[test]

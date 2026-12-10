@@ -7,7 +7,7 @@ mod cache;
 mod index;
 mod install;
 
-use crate::cargo_install::{self, CargoInstall, Origin, PACKAGE};
+use crate::cargo_install::{self, CargoInstall, PACKAGE};
 use cache::Store;
 use quip_runtime::{RuntimePaths, SettingsError, settings::SettingsStore};
 use quip_tui::update_prompt::{self, Choice, Offer};
@@ -18,8 +18,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Set by **Update now** on the process it re-executes, which then never asks.
-const UPDATED_FROM: &str = "QUIP_UPDATED_FROM";
 const OPT_OUT: &str = "QUIP_NO_UPDATE_CHECK";
 
 /// A crates.io install of the running version whose launcher this user can
@@ -41,11 +39,7 @@ fn detect(executable: &Path, current: &Version) -> io::Result<Option<Install>> {
     // both: a launcher symlinked into the service's generation store has no
     // tracker beside it, so it is not a crates.io install.
     let launcher = executable.canonicalize()?;
-    let Some(root) = launcher
-        .ends_with("bin/quip")
-        .then(|| launcher.parent().and_then(Path::parent))
-        .flatten()
-    else {
+    let Some(root) = cargo_install::root_of(&launcher) else {
         return Ok(None);
     };
     let Some(tracked) = cargo_install::quip_owner(root)? else {
@@ -53,10 +47,7 @@ fn detect(executable: &Path, current: &Version) -> io::Result<Option<Install>> {
     };
     // Another version in the tracker is a development build copied over the
     // launcher, or a launcher replaced while this process ran.
-    if tracked.name != PACKAGE
-        || Origin::of(&tracked.source) != Origin::CratesIo
-        || Version::parse(&tracked.version).ok().as_ref() != Some(current)
-    {
+    if !tracked.is_crates_io_release(current) {
         return Ok(None);
     }
     // A root that needs sudo would only produce a failing update.
@@ -92,8 +83,6 @@ fn setting_enabled(paths: &RuntimePaths) -> bool {
 struct Launch {
     store: Store,
     install: Install,
-    /// `false` after **Update now** re-executed this process.
-    prompt: bool,
 }
 
 /// Each input is read only when the cheaper ones before it allow a check.
@@ -111,33 +100,35 @@ fn gate(
     if !setting_enabled(paths) {
         return None;
     }
-    Some(Launch {
-        store,
-        install,
-        prompt: environment(UPDATED_FROM).is_none(),
-    })
+    Some(Launch { store, install })
 }
 
 /// Run before an interactive chat opens, after the Git updater's launch
-/// hook. It cannot fail: an error or a panic here opens the chat.
-pub(crate) async fn before_chat(paths: &RuntimePaths) {
+/// hook. `updated` is set when **Update now** re-executed this process,
+/// which then checks but does not ask. It cannot fail: an error or a panic
+/// here opens the chat.
+pub(crate) async fn before_chat(paths: &RuntimePaths, updated: bool) {
     let paths = paths.clone();
-    if let Ok(Some(code)) = tokio::spawn(async move { launch(&paths).await }).await {
+    if let Ok(Some(code)) = tokio::spawn(async move { launch(&paths, updated).await }).await {
         std::process::exit(code);
     }
 }
 
 /// `Some(code)` when Quip should exit instead of opening the chat. A
 /// successful update re-executes and does not return.
-async fn launch(paths: &RuntimePaths) -> Option<i32> {
+async fn launch(paths: &RuntimePaths, updated: bool) -> Option<i32> {
     let current = running_version()?;
     let executable = std::env::current_exe().ok()?;
     let launch = gate(paths, &|name| std::env::var_os(name), &executable, &current)?;
     let cache = launch.store.load();
     if cache.due(quip_runtime::now_ms()) {
-        spawn_refresh(launch.store.clone(), paths.state.clone(), index::CRATES_IO);
+        spawn_refresh(
+            launch.store.clone(),
+            index::CRATES_IO,
+            index::probe_rustc(paths.state.clone()),
+        );
     }
-    if !launch.prompt {
+    if updated {
         return None;
     }
     let latest = cache.offer(&current)?;
@@ -157,31 +148,67 @@ async fn launch(paths: &RuntimePaths) -> Option<i32> {
         }
         Choice::Quit => Some(130),
         Choice::UpdateNow => {
-            install::interactive(paths, &launch.store, &launch.install, &current, &latest).await
+            let request = install::Request {
+                paths,
+                store: &launch.store,
+                install: &launch.install,
+                current: &current,
+                endpoint: index::CRATES_IO,
+            };
+            install::interactive(&request, &latest).await
         }
     }
 }
 
-/// The check runs on its own thread and runtime, which the process never
-/// joins: quitting must not wait for a slow DNS lookup or the request.
-fn spawn_refresh(
-    store: Store,
-    state: PathBuf,
-    endpoint: index::Endpoint<'static>,
-) -> Option<std::thread::JoinHandle<()>> {
+/// Run `task` on its own thread and current-thread runtime, which the
+/// process never joins. `reqwest` resolves names with `getaddrinfo` on a
+/// blocking thread that no timeout cancels, and dropping a runtime waits
+/// for its blocking threads, so a request on the chat's runtime could hold
+/// up quitting on a network with slow DNS.
+fn detached<T: Send + 'static>(
+    name: &str,
+    task: impl Future<Output = T> + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<Option<T>>> {
     std::thread::Builder::new()
-        .name("quip-release-check".into())
+        .name(name.into())
         .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-            else {
-                return;
-            };
-            let _ = runtime.block_on(refresh(&store, &endpoint, index::probe_rustc(&state)));
+                .ok()?;
+            let output = runtime.block_on(task);
             runtime.shutdown_background();
+            Some(output)
         })
-        .ok()
+}
+
+/// The daily check, on a detached thread: quitting must not wait for a
+/// slow DNS lookup or the request.
+fn spawn_refresh(
+    store: Store,
+    endpoint: index::Endpoint,
+    rustc: impl Future<Output = Option<String>> + Send + 'static,
+) -> Option<std::thread::JoinHandle<Option<io::Result<bool>>>> {
+    detached("quip-release-check", async move {
+        refresh(&store, &endpoint, rustc).await
+    })
+    .ok()
+}
+
+/// One index request on a detached thread, awaited from the caller's
+/// runtime, so a slow DNS lookup cannot hold up its exit either.
+async fn fetch_detached(
+    endpoint: index::Endpoint,
+    etag: Option<String>,
+) -> Result<index::Answer, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    detached("quip-release-confirm", async move {
+        let _ = sender.send(index::fetch(&endpoint, etag.as_deref()).await);
+    })
+    .map_err(|_| "could not start the index request".to_owned())?;
+    receiver
+        .await
+        .unwrap_or_else(|_| Err("the index request failed".into()))
 }
 
 /// Fetch the index entry once, unless another process is fetching or just
@@ -190,7 +217,7 @@ fn spawn_refresh(
 /// this call made the request.
 async fn refresh(
     store: &Store,
-    endpoint: &index::Endpoint<'_>,
+    endpoint: &index::Endpoint,
     rustc: impl Future<Output = Option<String>>,
 ) -> io::Result<bool> {
     let Some(_refreshing) = store.try_refresh_lock()? else {
@@ -216,16 +243,27 @@ async fn refresh(
 }
 
 /// `quip update` on a crates.io install: check now and install the newest
-/// release without asking, whatever was skipped. `None` for any other
-/// install, or a state directory no daemon has bound, so the caller keeps
-/// its Git and queue behaviour.
+/// release without asking, whatever was skipped. Progress goes to stderr
+/// and the result to stdout as JSON. `None` for any other install, or a
+/// state directory no daemon has bound, so the caller keeps its Git and
+/// queue behaviour.
 pub(crate) async fn update_command(
     paths: &RuntimePaths,
 ) -> Option<Result<(), Box<dyn std::error::Error>>> {
     let current = running_version()?;
     let install = detect(&std::env::current_exe().ok()?, &current).ok()??;
     let store = Store::open(&paths.state)?;
-    Some(install::command(paths, &store, &install, &current).await)
+    let request = install::Request {
+        paths,
+        store: &store,
+        install: &install,
+        current: &current,
+        endpoint: index::CRATES_IO,
+    };
+    Some(install::command(&request).await.and_then(|done| {
+        println!("{}", done.json()?);
+        Ok(())
+    }))
 }
 
 #[cfg(test)]

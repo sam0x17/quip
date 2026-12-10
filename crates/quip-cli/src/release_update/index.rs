@@ -5,7 +5,7 @@ use crate::cargo_install::PACKAGE;
 use reqwest::{StatusCode, header};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, path::Path, time::Duration};
+use std::{borrow::Cow, cmp::Ordering, path::PathBuf, time::Duration};
 
 /// The sparse index places a name of four or more characters at
 /// `<first two>/<next two>/<name>`.
@@ -111,10 +111,14 @@ pub(super) fn parse_rustc(output: &str) -> Option<String> {
 }
 
 /// The compiler `cargo install` would use from `directory`, which has no
-/// `rust-toolchain.toml` of its own.
-pub(super) async fn probe_rustc(directory: &Path) -> Option<String> {
+/// `rust-toolchain.toml` of its own. If one above it names a toolchain that
+/// is not installed, rustup reports an error instead of downloading it.
+pub(super) async fn probe_rustc(directory: PathBuf) -> Option<String> {
     let mut command = tokio::process::Command::new("rustc");
-    command.current_dir(directory).arg("--version");
+    command
+        .current_dir(directory)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .arg("--version");
     let output =
         crate::source_update::run(command, "rustc --version", Some(Duration::from_secs(5)))
             .await
@@ -136,14 +140,15 @@ pub(super) enum Answer {
 
 /// Where and how to ask. Tests point it at a fake server on loopback,
 /// without the environment's proxy.
-pub(super) struct Endpoint<'a> {
-    pub(super) url: &'a str,
+#[derive(Clone, Debug)]
+pub(super) struct Endpoint {
+    pub(super) url: Cow<'static, str>,
     pub(super) environment_proxy: bool,
     pub(super) timeout: Duration,
 }
 
-pub(super) const CRATES_IO: Endpoint<'static> = Endpoint {
-    url: URL,
+pub(super) const CRATES_IO: Endpoint = Endpoint {
+    url: Cow::Borrowed(URL),
     environment_proxy: true,
     timeout: Duration::from_secs(5),
 };
@@ -151,7 +156,7 @@ pub(super) const CRATES_IO: Endpoint<'static> = Endpoint {
 /// One GET of the index entry. It sends only a `User-Agent` naming Quip and
 /// its version, and `If-None-Match` when a previous answer had an `ETag`.
 /// Errors are short, fixed descriptions.
-pub(super) async fn fetch(endpoint: &Endpoint<'_>, etag: Option<&str>) -> Result<Answer, String> {
+pub(super) async fn fetch(endpoint: &Endpoint, etag: Option<&str>) -> Result<Answer, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("quip/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(endpoint.timeout.min(Duration::from_secs(3)))
@@ -164,7 +169,7 @@ pub(super) async fn fetch(endpoint: &Endpoint<'_>, etag: Option<&str>) -> Result
     let client = builder
         .build()
         .map_err(|_| "could not start an HTTP client")?;
-    let mut get = client.get(endpoint.url);
+    let mut get = client.get(endpoint.url.as_ref());
     if let Some(etag) = etag {
         get = get.header(header::IF_NONE_MATCH, etag);
     }
@@ -417,9 +422,9 @@ pub(super) mod tests {
         response
     }
 
-    pub(in crate::release_update) fn local(url: &str) -> Endpoint<'_> {
+    pub(in crate::release_update) fn local(url: &str) -> Endpoint {
         Endpoint {
-            url,
+            url: url.to_owned().into(),
             environment_proxy: false,
             timeout: Duration::from_millis(500),
         }
