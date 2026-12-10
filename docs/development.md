@@ -146,7 +146,10 @@ configuration can also use `kind = "environment"` and a variable `name`.
 `settings show --json` displays the saved revision and the last applied record.
 `settings edit` opens a private copy in the configured editor. Use
 `settings update --stdin` for a complete TOML document or
-`settings update --system-prompt-stdin` for just the custom prompt. CLI edits
+`settings update --system-prompt-stdin` for just the custom prompt. `settings
+set KEY VALUE` changes one setting and keeps the rest; it accepts
+`execution.qwen4_ple_ssd_offload` (`true` or `false`, managed oMLX only) and
+names that key when refusing any other. CLI edits
 reject concurrent changes to the underlying file. Saved settings apply when the
 daemon next starts. The custom prompt is limited to 64 KiB and is applied to
 existing chats when their next execution begins.
@@ -196,6 +199,29 @@ daemons apply saved changes on restart. External inference uses its own model
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
+With a managed engine, **Model memory** sets how the engine holds the Qwen4
+per-layer embeddings, and **Hardware probe** shows the measurement, such as
+`Hardware probe: measured 2026-12-09, 589,824 tokens · Re-run`, `stale:
+measured for another host or profile` or `not measured`. Enter on it runs
+`/probe instances` and opens its progress. Model memory offers **Resident**,
+the default, and **SSD-backed** embeddings with what each costs. A matching
+report gives its numbers: `Resident: 58.4 GiB, 589,824 tokens measured` and
+`SSD-backed: 36.9 GiB, 1,048,576 measured, ~10% slower` after a probe with
+`--include-offload`. Without one, the row uses the benchmark below and says so:
+`36.9 GiB, ~10% slower (benchmark)`. The instance picker lists the counts
+the report gives for the chosen mode. Saving uses the settings transaction of
+the instance picker. When the last probe validated the new mode at the
+instance count that will run, saving applies that measurement as a receipt
+without probing again. Otherwise choosing the mode asks first, as a count
+does: `SSD-backed embeddings has no measurement at this instance count. Quip
+uses 262,144 until it is measured (about 8 minutes, usually under 20, at
+most 45).` with **Apply and probe**, **Apply** and **Cancel**. The probe
+never turns SSD-backed embeddings on by itself. On Linux the row reads
+`SSD-backed embeddings (always on with llama.cpp)` and cannot be changed,
+since llama.cpp maps the embeddings from the GGUF file. The row and the
+instance picker edit the same draft, which may later give each instance its
+own mode.
+
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, service and socket status, and the
 readiness of the configured model and tools. Its read-only checks include
@@ -234,6 +260,14 @@ check is then a notice that names `quip probe`, as it is for a stale
 measurement, with the facts that changed, one below the minimum, an
 unreadable one, or a last probe that was deferred, failed, cancelled or
 interrupted. A context pin or an external endpoint uses its configured limit.
+The check ends with the memory mode, such as `Model memory: Resident.` With
+managed oMLX in resident mode, it suggests SSD-backed embeddings when memory
+limits the resident ceiling, or when another instance fits only with them,
+and gives the numbers the report measured or the benchmark's, labelled as
+such: `Memory limits the resident ceiling of 589,824 tokens; SSD-backed
+embeddings keep 36.9 GiB per instance resident instead of 58.4 GiB and allow
+1,048,576 tokens (measured), about 10% slower: choose Model memory in
+/settings or run `quip settings set execution.qwen4_ple_ssd_offload true`.`
 `--json` adds a `data` object to the check with the effective limits, the
 receipt's state, size, date and method, the pins, the fallback and whether it
 applies, the stale fields, the last run, and `health`, the limits the last
@@ -241,8 +275,8 @@ engine launch recorded in `applied.json` and whether it used this receipt.
 GPU UUIDs in the check, in text and JSON, keep only their last four
 characters, such as `…6789`, because doctor output gets pasted into bug
 reports. `quip status` adds the same summary as `data.capacity`, such as
-`Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · no probe
-running` or `Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42`,
+`Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory:
+Resident · no probe running` or `Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42`,
 and prints it at a terminal; it asks the daemon and reads the files when the
 daemon does not answer. Measurements are receipts in the private state
 directory under `capacity/`, one per backend and model. Each records the
@@ -381,7 +415,12 @@ run until it ends and prints the context and instances before and after:
   compares the plan's recommendation with the running count, reports a
   pinned count with `quip probe --unpin`, and runs a full probe only when an
   automatic count would change. `--include-offload` also validates PLE SSD
-  offload on a Mac.
+  offload on a Mac. The report then lists SSD-backed embeddings at every
+  instance count, the measured one validated and the others planned from
+  its measured footprint, each with the reason it fits or does not. A
+  validated offload alternative is kept as candidate `RUN-ssd-ple`, which
+  applies once the settings switch to SSD-backed embeddings, through
+  `/settings` or `quip probe --apply RUN-ssd-ple`.
 - Start. `--at-turn-boundary` is the default; `--when-idle` and
   `--at-request-boundary` choose the other policies, and `--wait 90s`, `10m`
   or `1h` bounds the drain (10 minutes by default, at most an hour).
@@ -1122,11 +1161,13 @@ differ from the pinned value, because the file or those rules changed. The
 header read is bounded: at most 64 MiB, 65,536 tensors and 4,096 metadata
 entries ([capacity planning](linux-feasibility.md#capacity-planning)).
 
-To reduce unified memory use, run `quip settings edit` and set
-`qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
-daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
-files. This keeps the 8-bit weights and can slow generation. The memory guard
-still checks each request.
+To reduce unified memory use with managed oMLX, choose **SSD-backed** in
+the **Model memory** row of `/settings`, or run `quip settings set
+execution.qwen4_ple_ssd_offload true`, which saves the setting for the next
+daemon start and names a measured candidate to apply with `quip probe
+--apply`, if there is one. oMLX then reads the Qwen4 PLE embedding rows from
+the existing model files. This keeps the 8-bit weights and can slow
+generation. The memory guard still checks each request.
 
 Resident PLE is the default. A paired benchmark on a 128 GiB M5 Max used the
 same 8-bit abliterated weights in two fresh oMLX processes per mode. The four
@@ -1575,7 +1616,7 @@ installed version and source revision with a link to the commit history.
 fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
 addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
-Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
+Available commands also include `/settings`, `/model`, `/effort`, `/probe`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
@@ -1625,7 +1666,32 @@ new capacity measurement, either one for an automatic limit that was never
 measured, or nothing when it is the model's own limit. A managed engine applies
 a new measurement when it next starts, such as after `quip engine restart`. A
 settings change, or an external endpoint's measurement, applies when the
-daemon restarts.
+daemon restarts. With the slider focused, the hint reads `←/→ ceiling · Home
+automatic · p re-probe hardware`, and `p` starts `/probe instances`. An
+unmeasured backend ceiling is marked `(not measured)` after the slider, and a
+stale one `(stale: host changed)` with the facts that changed. While a probe
+runs, the row reads `probing…` and cannot change; once the probe applies, the
+panel reads the new limits. The panel also shows the memory mode, such as
+`Model memory: Resident. Change it in /settings.`
+
+`/probe` measures this host through the daemon, as `quip probe` does. It opens
+a dialog built from the settings components: what the probe measures and how
+long it takes, how it interrupts work, the capacity now, and the chats running
+and waiting, followed by **Start probe**, a **Start at the next request
+boundary** checkbox (`r` toggles it), on a Mac an **Include SSD-backed
+embeddings** checkbox, and **Cancel**. Running turns finish first by default.
+During the probe it shows the step, percentage, ETA and phase, and `c`
+cancels. Esc hides the dialog while the footer keeps `probe 50%`, and
+`/probe status` brings it back. The result shows the context and instances
+before and after, the reason, and whether this chat compacts at its next turn
+because its context exceeds the new ceiling. `/probe context`, `/probe
+instances` and `/probe dry-run` start `quip probe --context-only`, the
+default and `--dry-run`; `/probe status` and `/probe cancel` match `--status`
+and `--cancel`. Once per daemon start, a chat on a managed engine whose
+automatic context is not measured shows `This host's capacity is not measured: chats use a conservative
+262,144-token context. /probe measures it (about 8 minutes, usually under 20,
+at most 45).` above the editor. Esc on an empty editor dismisses it for that
+daemon, also in terminals opened later.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
