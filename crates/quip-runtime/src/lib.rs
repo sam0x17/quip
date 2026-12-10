@@ -14,6 +14,8 @@ mod browser;
 #[cfg(feature = "server")]
 pub mod capacity;
 #[cfg(feature = "client")]
+pub mod chat_setup;
+#[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
 pub mod engine;
@@ -33,6 +35,8 @@ mod live;
 mod mcp;
 #[cfg(feature = "server")]
 pub mod migration;
+#[cfg(feature = "client")]
+pub mod model_select;
 #[cfg(feature = "server")]
 mod preparation;
 #[cfg(feature = "client")]
@@ -58,7 +62,7 @@ pub mod update_queue;
 pub use browser::LightpandaConfig;
 #[cfg(feature = "client")]
 pub use client::{Client, proxy_rpc};
-pub use environment::EnvironmentStore;
+pub use environment::{EnvironmentStore, SessionCreation};
 #[cfg(feature = "server")]
 pub use execution::ExecutionConfig;
 pub use lifecycle::read_shutdown_receipt;

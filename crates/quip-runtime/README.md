@@ -54,6 +54,23 @@ daemon's models without a chat, each with the effective context ceiling, the
 request output limit and image support, and the model a chat without a saved
 model uses. A daemon without an inference backend returns an empty catalog.
 
+Clients resolve model flags with `model_select`, a port of Pi 1.8's
+`resolveCliModel` over the daemon's catalog: an exact id without case, then a
+`provider/id` hint for a known provider, longest first, then a substring of an
+id or name preferring aliases and the greatest id, with a strict `:<level>`
+suffix. It differs from Pi in three messages: a model the catalog lacks is
+not found even under a known provider, since the daemon routes only the
+models it configured; an ambiguity omits Pi's sentence about authenticated
+providers; and an empty catalog points to `quip setup`. `locale_compare`
+orders ids as JavaScript's `localeCompare` does, exactly for ASCII. Tests
+compare both with outputs captured from Pi 1.8. `chat_setup` resolves
+`--provider`, `--model` and `--thinking` once per process, before any chat
+exists, then gives each chat one change for what differs from its saved
+preferences, with the level clamped to the resulting model, and names the
+first chat. A write that loses to another client's change is reread and
+retried once. `EnvironmentStore::create_session_with` creates a chat with a
+reserved ID or a name in the creating command.
+
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,
 settings persistence, and launchd and systemd user-service adapters. The service

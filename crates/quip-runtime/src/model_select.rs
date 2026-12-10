@@ -1,0 +1,463 @@
+//! Pi 1.8's model resolution for `--model` and `--provider`, ported from
+//! `model-resolver.js` over a daemon's [`ChatModel`] catalog.
+//!
+//! A reference resolves in Pi's order: an exact id (case-insensitive), then a
+//! `provider/id` hint for a known provider, longest first, then a substring of
+//! an id or name, preferring aliases and then the greatest id. A trailing
+//! `:<level>` names a thinking level. Every configured model counts as usable,
+//! so the daemon's catalog never needs credentials to choose between
+//! providers.
+//!
+//! Quip differs from Pi in three messages. A reference that matches no model
+//! is an error even for a known provider, because the daemon routes only the
+//! models it configured; Pi would build a custom model with that id. An
+//! ambiguity names the candidates without Pi's sentence about which providers
+//! are authenticated. An empty catalog points to `quip setup`.
+
+use quip_types::{ChatModel, PiThinkingLevel, fuzzy::is_js_whitespace};
+use std::cmp::Ordering;
+
+/// How a trailing `:<suffix>` is read when the whole text is not a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suffix {
+    /// No suffix is split off.
+    None,
+    /// An invalid level is dropped with a warning, as `--models` does.
+    Lenient,
+    /// An invalid level stays part of the id, so the lookup fails, as
+    /// `--model` does.
+    Strict,
+}
+
+/// One lookup, as Pi's `resolveModelReference` request.
+#[derive(Clone, Copy, Debug)]
+pub struct Reference<'a> {
+    pub text: &'a str,
+    /// Searches only this provider's models. Compared case-insensitively.
+    pub provider: Option<&'a str>,
+    pub suffix: Suffix,
+    pub fuzzy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status<'m> {
+    Resolved(&'m ChatModel),
+    /// The same text names models of more than one provider.
+    Ambiguous(Vec<&'m ChatModel>),
+    NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolution<'m> {
+    pub status: Status<'m>,
+    /// The level from a valid `:<level>` suffix.
+    pub thinking: Option<PiThinkingLevel>,
+    /// Set when a lenient suffix was not a level.
+    pub warning: Option<String>,
+}
+
+impl Resolution<'_> {
+    fn not_found() -> Self {
+        Self {
+            status: Status::NotFound,
+            thinking: None,
+            warning: None,
+        }
+    }
+}
+
+/// A model chosen by `--model`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliModel<'m> {
+    pub model: &'m ChatModel,
+    /// The level from a `--model <pattern>:<level>` suffix, which an explicit
+    /// `--thinking` overrides.
+    pub thinking: Option<PiThinkingLevel>,
+    pub warning: Option<String>,
+}
+
+/// Quip's replacement for Pi's empty-catalog guidance.
+pub const NO_MODELS: &str = "No models available. Run quip setup to configure a model.";
+
+/// Resolves `--provider` and `--model`, as Pi's `resolveCliModel`. Without a
+/// model, or with an empty one, nothing is chosen. Errors are Pi's
+/// diagnostics without the `Error: ` prefix.
+pub fn resolve_cli_model<'m>(
+    provider: Option<&str>,
+    model: Option<&str>,
+    models: &'m [ChatModel],
+) -> Result<Option<CliModel<'m>>, String> {
+    let Some(text) = model.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    if models.is_empty() {
+        return Err(NO_MODELS.into());
+    }
+    let provider = match provider.filter(|provider| !provider.is_empty()) {
+        None => None,
+        Some(requested) => {
+            let requested_lower = requested.to_lowercase();
+            let Some(found) = models
+                .iter()
+                .find(|model| model.provider.to_lowercase() == requested_lower)
+            else {
+                return Err(format!(
+                    "Unknown provider \"{requested}\". Use --list-models to see available providers/models."
+                ));
+            };
+            Some(found.provider.as_str())
+        }
+    };
+    let resolution = resolve_model_reference(
+        Reference {
+            text,
+            provider,
+            suffix: Suffix::Strict,
+            fuzzy: true,
+        },
+        models,
+    );
+    match resolution.status {
+        Status::Resolved(model) => Ok(Some(CliModel {
+            model,
+            thinking: resolution.thinking,
+            warning: resolution.warning,
+        })),
+        Status::Ambiguous(candidates) => {
+            let mut names: Vec<String> = candidates
+                .iter()
+                .map(|model| format!("{}/{}", model.provider, model.id))
+                .collect();
+            names.sort_by(|a, b| locale_compare(a, b));
+            Err(format!(
+                "Model \"{text}\" is ambiguous across providers: {}. Use --provider or provider/model.",
+                names.join(", ")
+            ))
+        }
+        Status::NotFound => Err(format!(
+            "Model \"{text}\" not found. Use --list-models to see available models."
+        )),
+    }
+}
+
+/// Resolves one reference, as Pi's `resolveModelReference` without its
+/// custom-model target.
+pub fn resolve_model_reference<'m>(
+    reference: Reference<'_>,
+    models: &'m [ChatModel],
+) -> Resolution<'m> {
+    let text = reference.text.trim_matches(is_js_whitespace);
+    if text.is_empty() {
+        return Resolution::not_found();
+    }
+    let constraint = reference.provider.map(str::to_lowercase);
+    let pool: Vec<&ChatModel> = models
+        .iter()
+        .filter(|model| {
+            constraint
+                .as_ref()
+                .is_none_or(|provider| model.provider.to_lowercase() == *provider)
+        })
+        .collect();
+    resolve_text(text, reference, &pool)
+}
+
+fn resolve_text<'m>(text: &str, request: Reference<'_>, pool: &[&'m ChatModel]) -> Resolution<'m> {
+    if let Some(status) = select_reference(text, pool, request.fuzzy) {
+        return Resolution {
+            status,
+            thinking: None,
+            warning: None,
+        };
+    }
+    if request.fuzzy
+        && let Some(status) = select_fuzzy(fuzzy_matches(text, pool))
+    {
+        return Resolution {
+            status,
+            thinking: None,
+            warning: None,
+        };
+    }
+    if request.suffix == Suffix::None {
+        return Resolution::not_found();
+    }
+    if let Some((base, level)) = split_thinking_suffix(text) {
+        let inner = resolve_text(base, request, pool);
+        if inner.status == Status::NotFound {
+            return inner;
+        }
+        // A warning from deeper inside means the level there was invalid.
+        let thinking = inner.warning.is_none().then_some(level);
+        return Resolution { thinking, ..inner };
+    }
+    // A strict suffix stays part of the id, so the lookup fails rather than
+    // resolving a different model.
+    if request.suffix == Suffix::Strict {
+        return Resolution::not_found();
+    }
+    let Some(colon) = text.rfind(':') else {
+        return Resolution::not_found();
+    };
+    let inner = resolve_text(&text[..colon], request, pool);
+    if inner.status == Status::NotFound {
+        return inner;
+    }
+    Resolution {
+        thinking: None,
+        warning: Some(format!(
+            "Invalid thinking level \"{}\" in pattern \"{text}\". Using default instead.",
+            &text[colon + 1..]
+        )),
+        ..inner
+    }
+}
+
+fn split_thinking_suffix(text: &str) -> Option<(&str, PiThinkingLevel)> {
+    let colon = text.rfind(':')?;
+    let level = PiThinkingLevel::parse(&text[colon + 1..])?;
+    Some((&text[..colon], level))
+}
+
+/// The longest known provider that prefixes `text` before a `/`, with the
+/// trimmed rest. Provider names may contain `/` themselves. Offsets are
+/// UTF-16 code units, as in Pi.
+fn split_provider_prefix<'m>(text: &str, pool: &[&'m ChatModel]) -> Option<(&'m str, String)> {
+    let lower: Vec<u16> = text.to_lowercase().encode_utf16().collect();
+    let original: Vec<u16> = text.encode_utf16().collect();
+    let mut best: Option<(&'m str, String)> = None;
+    for model in pool {
+        let provider = model.provider.as_str();
+        let prefix: Vec<u16> = provider
+            .trim_matches(is_js_whitespace)
+            .to_lowercase()
+            .encode_utf16()
+            .collect();
+        let length = provider.encode_utf16().count();
+        if prefix.is_empty()
+            || best
+                .as_ref()
+                .is_some_and(|(best, _)| best.encode_utf16().count() >= length)
+        {
+            continue;
+        }
+        let Some(slash) = lower
+            .get(prefix.len()..)
+            .and_then(|rest| rest.iter().position(|&unit| unit == u16::from(b'/')))
+            .map(|offset| prefix.len() + offset)
+        else {
+            continue;
+        };
+        if js_trim_units(&lower[..slash]) != prefix.as_slice() {
+            continue;
+        }
+        let rest = original.get(slash + 1..).unwrap_or_default();
+        let model_text = String::from_utf16_lossy(js_trim_units(rest));
+        if !model_text.is_empty() {
+            best = Some((provider, model_text));
+        }
+    }
+    best
+}
+
+fn js_trim_units(units: &[u16]) -> &[u16] {
+    let space = |unit: &u16| char::from_u32(u32::from(*unit)).is_some_and(is_js_whitespace);
+    let start = units
+        .iter()
+        .position(|unit| !space(unit))
+        .unwrap_or(units.len());
+    let end = units
+        .iter()
+        .rposition(|unit| !space(unit))
+        .map_or(start, |end| end + 1);
+    &units[start..end]
+}
+
+/// An exact id, or a `provider/rest` hint. The rest may also be a whole id
+/// on another provider, such as a gateway's `zai/glm-5`; with every provider
+/// usable, the named provider wins.
+fn select_reference<'m>(text: &str, pool: &[&'m ChatModel], fuzzy: bool) -> Option<Status<'m>> {
+    let lower = text.to_lowercase();
+    let raw: Vec<&'m ChatModel> = pool
+        .iter()
+        .copied()
+        .filter(|model| model.id.to_lowercase() == lower)
+        .collect();
+    let named = split_provider_prefix(text, pool).and_then(|(provider, model_text)| {
+        let provider_models: Vec<&'m ChatModel> = pool
+            .iter()
+            .copied()
+            .filter(|model| model.provider == provider)
+            .collect();
+        let lower_model_text = model_text.to_lowercase();
+        // The provider's own literal id beats its fuzzy matches.
+        provider_models
+            .iter()
+            .copied()
+            .find(|model| model.id.to_lowercase() == lower_model_text)
+            .or_else(|| raw.iter().copied().find(|model| model.provider == provider))
+            .or_else(|| {
+                fuzzy
+                    .then(|| best_fuzzy_match(&fuzzy_matches(&model_text, &provider_models)))
+                    .flatten()
+            })
+    });
+    let others: Vec<&'m ChatModel> = raw
+        .iter()
+        .copied()
+        .filter(|model| !named.is_some_and(|named| std::ptr::eq(named, *model)))
+        .collect();
+    let candidates: Vec<&'m ChatModel> = named.into_iter().chain(others.iter().copied()).collect();
+    let first = *candidates.first()?;
+    if single_provider(&candidates) {
+        return Some(Status::Resolved(first));
+    }
+    if let Some(named) = named {
+        return Some(Status::Resolved(named));
+    }
+    if let [only] = others[..] {
+        return Some(Status::Resolved(only));
+    }
+    Some(Status::Ambiguous(candidates))
+}
+
+fn fuzzy_matches<'m>(text: &str, models: &[&'m ChatModel]) -> Vec<&'m ChatModel> {
+    let lower = text.to_lowercase();
+    models
+        .iter()
+        .copied()
+        .filter(|model| {
+            model.id.to_lowercase().contains(&lower) || model.name.to_lowercase().contains(&lower)
+        })
+        .collect()
+}
+
+fn select_fuzzy(matches: Vec<&ChatModel>) -> Option<Status<'_>> {
+    let best = best_fuzzy_match(&matches)?;
+    // The same id on several providers would otherwise be decided by
+    // catalog order.
+    let tied: Vec<&ChatModel> = matches
+        .into_iter()
+        .filter(|model| model.id == best.id)
+        .collect();
+    Some(if single_provider(&tied) {
+        Status::Resolved(best)
+    } else {
+        Status::Ambiguous(tied)
+    })
+}
+
+/// Aliases first, such as `claude-sonnet-5-5` over
+/// `claude-sonnet-5-5-20261001`, then the greatest id, the earliest on ties.
+fn best_fuzzy_match<'m>(matches: &[&'m ChatModel]) -> Option<&'m ChatModel> {
+    let aliases: Vec<&'m ChatModel> = matches
+        .iter()
+        .copied()
+        .filter(|model| is_alias(&model.id))
+        .collect();
+    let pool = if aliases.is_empty() {
+        matches
+    } else {
+        &aliases[..]
+    };
+    pool.iter().copied().reduce(|best, model| {
+        if locale_compare(&model.id, &best.id) == Ordering::Greater {
+            model
+        } else {
+            best
+        }
+    })
+}
+
+/// Pi's `id.endsWith("-latest") || !/-\d{8}$/.test(id)`.
+fn is_alias(id: &str) -> bool {
+    if id.ends_with("-latest") {
+        return true;
+    }
+    let bytes = id.as_bytes();
+    !(bytes.len() >= 9
+        && bytes[bytes.len() - 9] == b'-'
+        && bytes[bytes.len() - 8..].iter().all(u8::is_ascii_digit))
+}
+
+fn single_provider(models: &[&ChatModel]) -> bool {
+    models
+        .windows(2)
+        .all(|pair| pair[0].provider == pair[1].provider)
+}
+
+/// JavaScript's `a.localeCompare(b)` under the root collation, which Pi uses
+/// to order ids and providers. It is exact for ASCII: letters compare
+/// without case first, and punctuation sorts before digits in ICU's order
+/// (` _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$`), so `a_b` precedes `a-b` and both
+/// precede `ab`. Only then does lowercase precede uppercase, position by
+/// position. Control characters are ignored. Other characters sort after
+/// ASCII by code point, which approximates ICU's order.
+pub fn locale_compare(a: &str, b: &str) -> Ordering {
+    let keys = |text: &str| -> Vec<(u32, bool)> {
+        text.chars()
+            .filter(|c| !c.is_control())
+            .map(|c| (primary_weight(c), c.is_ascii_uppercase()))
+            .collect()
+    };
+    let (a, b) = (keys(a), keys(b));
+    a.iter()
+        .map(|key| key.0)
+        .cmp(b.iter().map(|key| key.0))
+        .then_with(|| a.iter().map(|key| key.1).cmp(b.iter().map(|key| key.1)))
+}
+
+fn primary_weight(c: char) -> u32 {
+    const PUNCTUATION: &str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
+    if let Some(index) = PUNCTUATION.find(c) {
+        return index as u32;
+    }
+    let base = PUNCTUATION.len() as u32;
+    match c {
+        '0'..='9' => base + (c as u32 - '0' as u32),
+        'a'..='z' | 'A'..='Z' => base + 10 + (c.to_ascii_lowercase() as u32 - 'a' as u32),
+        _ => 0x100 + c as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(provider: &str, id: &str) -> ChatModel {
+        ChatModel {
+            id: id.into(),
+            name: id.into(),
+            provider: provider.into(),
+            ..ChatModel::default()
+        }
+    }
+
+    #[test]
+    fn aliases_are_ids_without_an_eight_digit_date() {
+        assert!(is_alias("claude-sonnet-5-5"));
+        assert!(is_alias("claude-haiku-5-5-latest"));
+        assert!(is_alias("model-2026101"));
+        assert!(is_alias("model20261001"));
+        assert!(!is_alias("claude-sonnet-5-5-20261001"));
+        assert!(!is_alias("-20261001"));
+    }
+
+    #[test]
+    fn provider_prefixes_prefer_the_longest_known_provider() {
+        let models = [model("gateway/eu", "x"), model("gateway", "x")];
+        let pool: Vec<&ChatModel> = models.iter().collect();
+        assert_eq!(
+            split_provider_prefix("Gateway/EU / model ", &pool),
+            Some(("gateway/eu", "model".into()))
+        );
+        assert_eq!(
+            split_provider_prefix("gateway/model", &pool),
+            Some(("gateway", "model".into()))
+        );
+        assert_eq!(split_provider_prefix("gateway/ ", &pool), None);
+        assert_eq!(split_provider_prefix("other/model", &pool), None);
+        // Lowercasing that changes the length never slices inside a character.
+        assert_eq!(split_provider_prefix("\u{130}/x", &pool), None);
+    }
+}

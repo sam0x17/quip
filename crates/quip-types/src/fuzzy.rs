@@ -159,7 +159,7 @@ fn is_boundary(unit: u16) -> bool {
 
 /// JavaScript's `\s`, which `String.prototype.trim` also uses. It differs
 /// from Unicode `White_Space`: it includes U+FEFF and excludes U+0085.
-fn is_js_whitespace(c: char) -> bool {
+pub fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
         '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
