@@ -58,8 +58,11 @@ pub struct CodexListed {
 pub struct CodexListing {
     /// Newest first.
     pub sessions: Vec<CodexListed>,
-    /// More rollouts matched than were returned, or a walk limit was hit.
+    /// At least one more thread would have been listed past the limit.
     pub truncated: bool,
+    /// A [`DiscoveryLimits`] bound stopped the listing, so older threads may
+    /// be missing.
+    pub bounded: bool,
     /// Files that could not be read.
     pub unreadable: u32,
     /// Compressed rollouts left out of a folder-scoped listing because their
@@ -240,9 +243,9 @@ pub fn list(
     limit: usize,
     limits: DiscoveryLimits,
 ) -> io::Result<CodexListing> {
-    let (files, truncated) = rollout_files(home, include_archived, limits)?;
+    let (files, bounded) = rollout_files(home, include_archived, limits)?;
     let mut listing = CodexListing {
-        truncated,
+        bounded,
         searched: roots(home, include_archived)
             .into_iter()
             .map(|(root, _)| root)
@@ -281,18 +284,21 @@ pub fn list(
     let mut cwd_matches = HashMap::new();
     let mut scans = 0;
     for file in files {
-        if listing.sessions.len() >= limit {
-            listing.truncated = true;
-            break;
-        }
-        let name_title = index
-            .name(&file.name.thread_id)
-            .map(|name| (name.to_owned(), CodexTitleSource::ThreadName));
+        // Past the limit, files are read only to learn whether another
+        // thread would have been listed.
+        let full = listing.sessions.len() >= limit;
         if file.name.compressed {
             if canonical.is_some() {
                 listing.unmatched_compressed += 1;
                 continue;
             }
+            if full {
+                listing.truncated = true;
+                break;
+            }
+            let name_title = index
+                .name(&file.name.thread_id)
+                .map(|name| (name.to_owned(), CodexTitleSource::ThreadName));
             listing.sessions.push(CodexListed {
                 file,
                 summary: summary::RolloutSummary::default(),
@@ -320,8 +326,12 @@ pub fn list(
                 continue;
             }
         }
-        if scans >= limits.max_scans {
+        if full {
             listing.truncated = true;
+            break;
+        }
+        if scans >= limits.max_scans {
+            listing.bounded = true;
             break;
         }
         scans += 1;
@@ -330,6 +340,9 @@ pub fn list(
             continue;
         };
         let rollout = scanned.summary;
+        let name_title = index
+            .name(&file.name.thread_id)
+            .map(|name| (name.to_owned(), CodexTitleSource::ThreadName));
         let title = name_title.or_else(|| {
             rollout
                 .first_prompt

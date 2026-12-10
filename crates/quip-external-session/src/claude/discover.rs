@@ -38,8 +38,11 @@ pub struct ClaudeListed {
 pub struct ClaudeListing {
     /// Newest first.
     pub sessions: Vec<ClaudeListed>,
-    /// More sessions matched than were returned, or a walk limit was hit.
+    /// At least one more session would have been listed past the limit.
     pub truncated: bool,
+    /// A [`DiscoveryLimits`] bound stopped the listing, so older sessions
+    /// may be missing.
+    pub bounded: bool,
     /// Files that could not be read (permissions, races with a writer).
     pub unreadable: u32,
     /// The projects directories that were searched.
@@ -143,8 +146,8 @@ pub fn list(
     let mut listing = ClaudeListing::default();
     let (directories, cwd_filter) = match scope {
         Scope::All => {
-            let (directories, truncated) = project_dirs(&root, limits)?;
-            listing.truncated |= truncated;
+            let (directories, bounded) = project_dirs(&root, limits)?;
+            listing.bounded |= bounded;
             (directories, None)
         }
         Scope::Cwd(cwd) => {
@@ -158,12 +161,12 @@ pub fn list(
     let mut files = Vec::new();
     for directory in &directories {
         if files.len() >= limits.max_files {
-            listing.truncated = true;
+            listing.bounded = true;
             break;
         }
         match session_files(directory, limits.max_files - files.len()) {
-            Ok((found, truncated)) => {
-                listing.truncated |= truncated;
+            Ok((found, bounded)) => {
+                listing.bounded |= bounded;
                 files.extend(found);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -173,8 +176,8 @@ pub fn list(
     listing.searched = directories;
     sort_newest_first(&mut files);
     for (scans, file) in files.into_iter().enumerate() {
-        if listing.sessions.len() >= limit || scans >= limits.max_scans {
-            listing.truncated = true;
+        if scans >= limits.max_scans {
+            listing.bounded = true;
             break;
         }
         let Ok(scanned) = summary::summarize(&file.path) else {
@@ -189,6 +192,12 @@ pub fn list(
             && !recorded_cwd_matches(lines.cwd.as_deref(), canonical)
         {
             continue;
+        }
+        // Past the limit, scanning goes on only to learn whether another
+        // session would have been listed.
+        if listing.sessions.len() >= limit {
+            listing.truncated = true;
+            break;
         }
         listing.sessions.push(ClaudeListed {
             file: ClaudeSessionFile {

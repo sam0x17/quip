@@ -316,7 +316,7 @@ fn discovery_covers_dated_archived_and_compressed_rollouts() {
 
     let limited = discover::list(&home, &Scope::All, false, 1, limits).unwrap();
     assert_eq!(limited.sessions.len(), 1);
-    assert!(limited.truncated);
+    assert!(limited.truncated && !limited.bounded);
 
     let empty = discover::list(&root.join("none"), &Scope::All, true, 10, limits).unwrap();
     assert!(empty.sessions.is_empty());
@@ -424,4 +424,46 @@ fn a_listed_thread_is_the_file_an_import_by_id_reads() {
             Some(("rewritten".into(), CodexTitleSource::FirstPrompt))
         );
     }
+}
+
+#[test]
+fn truncated_means_another_thread_would_have_been_listed() {
+    let (_dir, root) = temp();
+    let home = root.join("codex");
+    let work = root.join("work");
+    let other = root.join("other");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&other).unwrap();
+    let shown = rollout(&home, "2026/12/09", "2026-12-09T12-00-00", THREAD_A);
+    write_lines(&shown, &[meta(THREAD_A, &work), user_item("shown")]);
+    let mut sub_meta = meta(THREAD_B, &work);
+    sub_meta["payload"]["source"] = json!({"subagent":"review"});
+    let sub = rollout(&home, "2026/12/09", "2026-12-09T11-00-00", THREAD_B);
+    write_lines(&sub, &[sub_meta, user_item("subagent")]);
+    let elsewhere = rollout(&home, "2026/12/09", "2026-12-09T10-00-00", THREAD_C);
+    write_lines(
+        &elsewhere,
+        &[meta(THREAD_C, &other), user_item("elsewhere")],
+    );
+    set_mtime(&shown, 3_000);
+    set_mtime(&sub, 2_000);
+    set_mtime(&elsewhere, 1_000);
+    let limits = DiscoveryLimits::default();
+
+    let listing = discover::list(&home, &Scope::Cwd(work.clone()), false, 1, limits).unwrap();
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(!listing.truncated && !listing.bounded);
+    // The whole store shows the other folder's thread, so there is more.
+    let all = discover::list(&home, &Scope::All, false, 1, limits).unwrap();
+    assert!(all.truncated);
+    let all = discover::list(&home, &Scope::All, false, 2, limits).unwrap();
+    assert_eq!(all.sessions.len(), 2);
+    assert!(!all.truncated);
+
+    let older = rollout(&home, "2026/12/08", "2026-12-08T09-00-00", THREAD_D);
+    write_lines(&older, &[meta(THREAD_D, &work), user_item("older")]);
+    set_mtime(&older, 500);
+    let listing = discover::list(&home, &Scope::Cwd(work), false, 1, limits).unwrap();
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(listing.truncated && !listing.bounded);
 }

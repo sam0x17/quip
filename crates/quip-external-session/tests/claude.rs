@@ -325,12 +325,50 @@ fn scan_limits_bound_the_listing() {
     };
     let listing = discover::list(&config, &Scope::All, 10, limits).unwrap();
     assert_eq!(listing.sessions.len(), 2);
-    assert!(listing.truncated);
+    assert!(listing.bounded && !listing.truncated);
     let limits = DiscoveryLimits {
         max_files: 1,
         ..DiscoveryLimits::default()
     };
     let listing = discover::list(&config, &Scope::All, 10, limits).unwrap();
     assert_eq!(listing.sessions.len(), 1);
-    assert!(listing.truncated);
+    assert!(listing.bounded && !listing.truncated);
+}
+
+#[test]
+fn truncated_means_another_session_would_have_been_listed() {
+    let (_dir, root) = temp();
+    let config = root.join("config");
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let dir = projects_root(&config).join(slug(&work).unwrap());
+    let shown = dir.join(format!("{ID_A}.jsonl"));
+    write_lines(&shown, &[user(ID_A, &work, "shown")]);
+    // An older subagent file and an older file with no conversation: neither
+    // would be listed.
+    let side = dir.join(format!("{ID_B}.jsonl"));
+    write_lines(
+        &side,
+        &[
+            json!({"type":"user","uuid":"s","isSidechain":true,"cwd":work,
+                  "message":{"role":"user","content":"subagent"}}),
+        ],
+    );
+    let empty = dir.join(format!("{ID_C}.jsonl"));
+    write_lines(&empty, &[json!({"type":"file-history-snapshot"})]);
+    set_mtime(&shown, 3_000);
+    set_mtime(&side, 2_000);
+    set_mtime(&empty, 1_000);
+    let limits = DiscoveryLimits::default();
+    for scope in [Scope::Cwd(work.clone()), Scope::All] {
+        let listing = discover::list(&config, &scope, 1, limits).unwrap();
+        assert_eq!(listing.sessions.len(), 1);
+        assert!(!listing.truncated && !listing.bounded, "{scope:?}");
+    }
+    let older = dir.join(format!("{ID_D}.jsonl"));
+    write_lines(&older, &[user(ID_D, &work, "older")]);
+    set_mtime(&older, 500);
+    let listing = discover::list(&config, &Scope::Cwd(work), 1, limits).unwrap();
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(listing.truncated && !listing.bounded);
 }

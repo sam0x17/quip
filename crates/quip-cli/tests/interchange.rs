@@ -186,6 +186,7 @@ fn claude_sessions_list_as_json_for_the_current_folder() {
     assert_eq!(listing["cwd"], fixture.work().to_str().unwrap());
     assert_eq!(listing["include_archived"], false);
     assert_eq!(listing["truncated"], false);
+    assert_eq!(listing["bounded"], false);
     assert_eq!(listing["notices"], json!([]));
     assert_eq!(listing["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(row["session_id"], CLAUDE_ID);

@@ -710,7 +710,10 @@ names another folder and `--all` lists the whole store. `--limit` caps the rows
 `archived_sessions/`. `--json` prints one `external_session_list` object whose
 rows give the session or thread ID, title and its source, recorded folder, git
 branch, absolute path, size, modification time, whether the file is archived
-or compressed, the Codex source and provider, and the writing version.
+or compressed, the Codex source and provider, and the writing version. Its
+`truncated` field says another session would have been listed past `--limit`;
+`bounded` says Quip's bound on how much of the store one listing reads stopped
+it, so older sessions may be missing whatever the limit.
 
 The stores are `$CLAUDE_CONFIG_DIR` or `~/.claude`, and `$CODEX_HOME` or
 `~/.codex`. A missing store exits 7, as does a `CODEX_HOME` that names no

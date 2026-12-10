@@ -132,8 +132,13 @@ pub fn render_listing(listing: &ExternalSessionListing, now_ms: u64) -> String {
         Some(cwd) => format!("recorded in {}", one_line_safe(&cwd.to_string_lossy())),
         None => format!("in {}", one_line_safe(listing.store.as_str())),
     };
+    let bounded = "Quip stopped at its bound on how much of the store one listing reads; older sessions may not be shown.\n";
     if listing.sessions.is_empty() {
-        return format!("No {noun} {place}.\n");
+        let mut out = format!("No {noun} {place}.\n");
+        if listing.bounded {
+            out.push_str(bounded);
+        }
+        return out;
     }
     let mut out = format!("{noun} {place}, newest first:\n");
     for row in &listing.sessions {
@@ -161,6 +166,9 @@ pub fn render_listing(listing: &ExternalSessionListing, now_ms: u64) -> String {
     }
     if listing.truncated {
         out.push_str("More sessions are not shown; raise --limit to see them.\n");
+    }
+    if listing.bounded {
+        out.push_str(bounded);
     }
     out
 }
@@ -203,6 +211,29 @@ mod tests {
         assert_eq!(relative_age(now, now - 61_000), "1m ago");
         assert_eq!(relative_age(now, now - 2 * 3_600_000), "2h ago");
         assert_eq!(relative_age(now, now - 3 * 86_400_000), "3d ago");
+    }
+
+    #[test]
+    fn the_footer_says_whether_the_limit_or_the_scan_bound_hid_sessions() {
+        use quip_runtime::interchange_client::{DirSource, PathLabel};
+        let mut listing = ExternalSessionListing {
+            kind: "external_session_list",
+            from: ExternalAgent::Codex,
+            store: PathLabel::new(std::path::Path::new("/s"), None),
+            store_source: DirSource::Variable,
+            cwd: None,
+            include_archived: false,
+            sessions: Vec::new(),
+            truncated: false,
+            bounded: true,
+            notices: Vec::new(),
+        };
+        assert_eq!(
+            render_listing(&listing, 0),
+            "No Codex threads in /s.\nQuip stopped at its bound on how much of the store one listing reads; older sessions may not be shown.\n"
+        );
+        listing.bounded = false;
+        assert_eq!(render_listing(&listing, 0), "No Codex threads in /s.\n");
     }
 
     #[test]

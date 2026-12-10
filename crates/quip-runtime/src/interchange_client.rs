@@ -90,8 +90,11 @@ pub struct ExternalSessionListing {
     pub cwd: Option<PathBuf>,
     pub include_archived: bool,
     pub sessions: Vec<ExternalSessionRow>,
-    /// More sessions matched than the limit, or a walk bound was reached.
+    /// At least one more session would have been listed past the limit.
     pub truncated: bool,
+    /// Quip's bound on how much of the store one listing reads stopped it,
+    /// so older sessions may be missing whatever the limit.
+    pub bounded: bool,
     pub notices: Vec<Notice>,
 }
 
@@ -209,7 +212,7 @@ pub fn list_external_sessions(
         kind,
     };
     let mut notices = Vec::new();
-    let (sessions, truncated) = match options.agent {
+    let (sessions, truncated, bounded) = match options.agent {
         ExternalAgent::ClaudeCode => {
             let listing = claude_discover::list(&store, &scope, limit, limits).map_err(
                 |error| match error {
@@ -222,7 +225,7 @@ pub fn list_external_sessions(
             )?;
             unreadable_notice(&mut notices, listing.unreadable);
             let rows = listing.sessions.into_iter().map(claude_row).collect();
-            (rows, listing.truncated)
+            (rows, listing.truncated, listing.bounded)
         }
         ExternalAgent::Codex => {
             let listing =
@@ -246,7 +249,7 @@ pub fn list_external_sessions(
             }
             unreadable_notice(&mut notices, listing.unreadable);
             let rows = listing.sessions.into_iter().map(codex_row).collect();
-            (rows, listing.truncated)
+            (rows, listing.truncated, listing.bounded)
         }
     };
     Ok(ExternalSessionListing {
@@ -258,6 +261,7 @@ pub fn list_external_sessions(
         include_archived: options.include_archived,
         sessions,
         truncated,
+        bounded,
         notices,
     })
 }
