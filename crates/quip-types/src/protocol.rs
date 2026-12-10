@@ -1,10 +1,7 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
-mod environments;
 mod prompt_text;
-
-pub use environments::*;
 
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -740,3 +737,7 @@ pub enum EnvironmentProblem {
     #[serde(other)]
     Unknown,
 }
+
+// env-robustness
+mod environments;
+pub use environments::*;
