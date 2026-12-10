@@ -123,7 +123,10 @@ impl SettingsStore {
 
     /// `load` for readers that run on every use. While the file's device,
     /// inode, size and timestamps are unchanged it reuses the last parse, so
-    /// a call costs one open and `fstat`. It fails the same way `load` does.
+    /// a call costs an `fstat` and `lstat` that check the pinned directory,
+    /// then one `openat` and `fstat`. A file modified less than two seconds
+    /// earlier is read and hashed again, and a changed one is parsed again,
+    /// up to `MAX_SETTINGS_BYTES`. It fails the same way `load` does.
     pub fn load_cached(&self) -> SettingsResult<Arc<SettingsSnapshot>> {
         let directory = self.directory(false)?;
         let mut cache = self
