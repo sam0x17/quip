@@ -2008,6 +2008,69 @@ daemon's message, which says when `quip restart` helps. The command refuses to
 run where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it
 will mark the processes a chat's tools start.
 
+The terminal client asks before it shows a chat whose stored directory no
+longer exists, as Pi does: for `quip resume ID` and `--session ID`, a chat
+chosen in the launch picker or in `/resume`, and a chat opened with `/agents
+open ID` or `/agents parent`. The question is Pi's, "Session cwd does not
+exist: DIR", with "Continue in CWD (asks again next time)", "Fork into CWD
+(new session ID, original kept)" and Cancel. At launch CWD is the terminal's
+directory and the question is all the screen shows. In a chat it is the
+directory the chat shown runs in, or the terminal's when that is gone too, and
+the question takes the editor's place. Up or `k` and Down or `j` move, Enter
+selects, and Escape or Ctrl+C cancels; in a chat Ctrl+O still toggles tool
+output and Ctrl+C twice still detaches. As in Pi, only a missing path asks: a
+stored path that is a regular file opens, and its first turn is refused.
+Ephemeral and deleted chats are never asked about.
+
+- Continue sets the chat's directory override to CWD, also for its agent chats
+  that work in its directory, and opens it. The stored directory stays, so the
+  next client that opens the chat asks again. In a chat the status is
+  `Resumed session in CWD`.
+- Fork captures this terminal's environment and copies the chat's active path
+  into a new chat in CWD bound to it, so it also works for an imported chat
+  that was never bound. A chat with nothing to copy becomes a new empty chat
+  with its name. In a chat the status is `Forked into new session ID in CWD`.
+  Pi copies every branch of the session file; Quip copies the active path, as
+  `/clone` does, and the other branches stay in the original chat.
+- Cancel exits 0 at launch and leaves nothing on the screen. In a chat it
+  shows `Resume cancelled`, and the chat shown stays.
+
+A fork the daemon refuses, because a response is being generated or the path
+holds unresolved read-only Pi history, deletes the snapshot captured for it.
+At launch the client then prints the refusal as Pi's red `Error:` line and
+exits 1; in a chat the refusal is the status. A chat that another client
+changed meanwhile is read again and the choice tried once more. When the
+terminal's own directory is gone too, there is nothing to offer: at launch the
+client prints Pi's error for a removed working directory and exits 1, and in a
+chat that error is the status. Opening a chat whose stored directory exists
+again clears its override, and the override of the agent chats that share it,
+without a question or a status.
+
+If a prompt, `/run-resume`, a `!` command or an extension command is refused
+because the chat's directory disappeared meanwhile, the same question opens
+with the terminal's directory, and the command goes back to the editor. After
+Continue it is sent again in the same chat, after Fork in the fork, except
+`/run-resume`, since a fork has no run to resume. Cancel leaves it in the
+editor with `Session cwd does not exist: DIR` as the status. A command refused
+because the chat's snapshot cannot be used shows the daemon's message, which
+names the recovery, and also stays in the editor. Opening a chat that has no
+environment, such as an imported chat never bound, shows `This chat has no
+captured environment. Use /env refresh to bind this terminal's environment.`,
+and opening one whose snapshot file is gone shows `This chat's environment
+snapshot is missing. Use /env refresh to capture this terminal's
+environment.` Until `/env refresh` arrives, use `quip session refresh-env`.
+
+The footer path and its Git branch, `/session`'s Directory, path completion
+and the directory `/new` starts in follow the directory the chat runs in,
+including an override another client sets. The picker, its grouping by
+directory, and `--continue` keep the stored directory. At launch, the question
+is drawn in place below the shell prompt in both modes, as the launch picker
+is, and fullscreen starts once a chat is shown.
+`.local/verification/env-missing-cwd-startup.py` and
+`env-missing-cwd-resume.py` compare the question, its choices and their
+statuses with Pi 1.8.0 at 80 and 50 columns, in both modes, with temporary
+directories and a journal-only daemon.
+
 The first refresh or override takes the environment-binding schema step and
 saves a verified backup of the previous schema; a refused change takes no step
 and writes no backup. A build from before environment bindings refuses the
