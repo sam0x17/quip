@@ -1102,7 +1102,9 @@ when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
 an already loaded body. Configure discovery in the `[skills]` table using
 `enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
-`disabled_skills`. Changes apply at the next daemon start.
+`disabled_skills`. Changes apply at the next daemon start. The terminal's
+startup listing shows the same skills under `[Skills]`, and a skill whose
+name an earlier source took under `[Skill warnings]`.
 
 ### Project instructions and prompt templates
 
@@ -1148,16 +1150,30 @@ directory.
 Use `/reload` to refresh slash completion after adding or removing templates.
 Below the startup header, the terminal lists the chat's resources as Pi
 does. `[Context]` names the instruction files in the order they are read,
-relative to the working directory when they are inside it, and `[Prompts]`
-the template commands in sorted order. Ctrl+O expands `[Context]` to one
-path per line, with `~` for the home directory, and groups the commands
-under `project`, for the working directory's `.quip/prompts` and
-`.pi/prompts`, and `user`, for the others. Warnings about unreadable,
-malformed, or duplicate resources appear under `[Resource diagnostics]`
-without Ctrl+O.
-The listing will also show Pi's `[Skills]` and `[Extensions]` sections,
-with `[Skill warnings]` and `[Prompt conflicts]`, once the daemon reports
-skills, extensions and structured warnings; it does not yet.
+relative to the working directory when they are inside it. `[Skills]` names
+the skills the chat's next turn offers the model, `[Prompts]` the template
+commands, and `[Extensions]` the enabled extensions, each in sorted order.
+An extension is labelled by the shortest end of its executable's path that
+no other extension's path shares, as Pi labels its extension files, so two
+extensions that run the same interpreter both show its whole path. Ctrl+O
+expands `[Context]` to one path per line, with `~` for the home directory,
+and groups the other sections under `project`, for the working directory's
+`.quip/prompts` and `.pi/prompts`, and `user`, for everything else, with a
+Claude plugin's skills under `plugin:<name>`. A `prompt_paths` template is a
+`user` template even inside the project's prompt directories.
+
+Problems show without Ctrl+O. `[Skill warnings]` lists skills that could not
+be read, and `[Prompt conflicts]` templates that could not be read or whose
+name an earlier template took, with the copy that loaded marked `✓` and each
+skipped copy `✗`. Unreadable context files appear under `[Resource
+diagnostics]`, and so does an invalid `settings.toml`: the listing then
+leaves out the `prompt_paths` templates and the extensions, while a daemon
+with inference still lists the skills its turns use. Each list keeps at most
+64 prompt and context warnings together and 128 skill warnings, and ends with
+how many more it left out. If the listing would pass 6 MiB, which takes
+thousands of long or escaped paths, skill descriptions and long messages are
+cut first, then warnings from the longest list, then skills, each counted
+the same way.
 Missing default directories are skipped. A submitted or queued template
 keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs
