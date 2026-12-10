@@ -2,7 +2,7 @@ use quip_runtime::{RuntimePaths, StateGuard};
 use serde_json::Value;
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
@@ -54,6 +54,15 @@ impl Moved {
 
     fn binding(&self) -> Vec<u8> {
         fs::read(self.state.join("binding.json")).unwrap()
+    }
+
+    fn rebind_command(&self) -> String {
+        format!(
+            "If you moved it, stop Quip and run: quip --state-dir {} --config-dir {} daemon \
+             rebind --offline",
+            self.state.display(),
+            self.config.display()
+        )
     }
 }
 
@@ -110,4 +119,57 @@ fn rebind_needs_offline_and_a_confirmation_then_reports_the_change() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         serde_json::json!({"rebound": false})
     );
+}
+
+#[test]
+fn a_daemon_print_mode_and_the_doctor_name_the_rebind_command() {
+    let moved = Moved::new();
+    let first = format!(
+        "state directory {} was bound as {} with config {} (this command uses {}).",
+        moved.state.display(),
+        moved.old.display(),
+        moved.config.display(),
+        moved.config.display()
+    );
+    let expected = format!("{first} {}", moved.rebind_command());
+
+    let output = moved.quip(&["daemon", "run"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stderr(&output), format!("quip: {expected}\n"));
+    assert!(!moved.state.join("daemon.sock").exists());
+
+    let output = moved.quip(&["-p", "hello"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stderr(&output), format!("quip: {expected}\n"));
+
+    let output = moved.quip(&["doctor", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let service = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "service")
+        .unwrap();
+    assert_eq!(service["status"], "failed");
+    assert_eq!(service["detail"], format!("S{}", &expected[1..]));
+
+    // Service commands stop at the binding before reaching the manager.
+    let output = moved.quip(&["daemon", "status"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        stderr(&output),
+        format!("quip: service ownership check failed: {expected}\n")
+    );
+
+    // After the rebind the same commands get past the binding.
+    let output = moved.quip(&["daemon", "rebind", "--offline", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    let output = moved.quip(&["-p", "hello"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr(&output).contains("quip daemon is unavailable"),
+        "{output:?}"
+    );
+    assert!(!Path::new(&moved.old).exists());
 }

@@ -1,7 +1,10 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
 use quip_runtime::prompt::UserPrompt;
-use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
+use quip_runtime::{
+    Client, EnvironmentStore, RuntimeError, RuntimePaths,
+    binding::{self, BindingCheck},
+};
 use quip_types::*;
 use std::{
     error::Error,
@@ -219,6 +222,11 @@ fn observation_error(error: Box<dyn Error>, user_interrupt: bool) -> Box<dyn Err
 async fn connect(paths: &RuntimePaths) -> Result<Client> {
     Client::connect(paths).await.map_err(|error| match error {
         RuntimeError::Io(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            // A daemon would refuse a state directory bound elsewhere, so
+            // name the rebind command rather than suggesting a start.
+            if let BindingCheck::Mismatch(mismatch) = binding::check(paths) {
+                return mismatch.to_string().into();
+            }
             "quip daemon is unavailable; start `quip daemon run --endpoint <chat-completions-url>` first".into()
         }
         error => Box::new(error) as Box<dyn Error>,

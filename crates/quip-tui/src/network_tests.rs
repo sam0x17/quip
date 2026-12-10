@@ -1981,3 +1981,43 @@ async fn a_remote_delete_discards_a_staged_import() {
     .await
     .unwrap();
 }
+
+#[test]
+fn an_unreachable_daemon_on_a_state_directory_bound_elsewhere_names_the_rebind_command() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let state = root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    let paths = RuntimePaths::new(&state, root.join("config")).unwrap();
+    let message = |problem: &str| match daemon_unavailable(&paths, problem) {
+        TuiError::Message(message) => message,
+        other => panic!("unexpected error {other}"),
+    };
+    assert_eq!(
+        message("connection refused"),
+        "connection refused; start quip daemon run --endpoint URL in another terminal"
+    );
+
+    // binding.json written by a daemon whose state directory was elsewhere.
+    std::fs::write(
+        state.join("binding.json"),
+        serde_json::json!({
+            "application": "quip",
+            "version": 1,
+            "state": root.join("old-state"),
+            "config": root.join("config"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let text = message("connection refused");
+    assert!(
+        text.ends_with(&format!(
+            "If you moved it, stop Quip and run: quip --state-dir {} --config-dir {} daemon \
+             rebind --offline",
+            state.display(),
+            root.join("config").display()
+        )),
+        "{text}"
+    );
+}

@@ -115,9 +115,12 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
         &state.join(BINDING_FILE),
         MAX_BINDING_BYTES as usize,
     )?)?;
-    let name = binding
-        .installation_name(&state, &config)
-        .ok_or_else(|| ServiceError::Ownership("canonical state/config binding differs".into()))?;
+    let name = binding.installation_name(&state, &config).ok_or_else(|| {
+        ServiceError::Ownership(binding.mismatch(&state, &config).map_or_else(
+            || "canonical state/config binding differs".into(),
+            |mismatch| mismatch.to_string(),
+        ))
+    })?;
     let service_id = service_id(name, spec.uid, &state);
     let unit_directory = unit_directory(spec.platform, &home);
     let unit_directory = if initialize {
