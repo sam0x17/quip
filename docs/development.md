@@ -754,7 +754,9 @@ Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
 stand-ins that answer only `claude --version`, `codex --version` and
 `codex debug models --bundled`, the only commands Quip may spawn. They log
 their arguments and home to `$FAKE_CLI_LOG` and fail unless the home is a
-fresh, empty directory.
+fresh, empty directory. Like the real one, the fake `codex` prints a catalog
+larger than 64 KiB, which is why the bundled query may print up to 16 MiB while
+a version query may print 64 KiB.
 
 ### Persistent goals
 
