@@ -1,16 +1,163 @@
-//! Removal of previous engine generation directories.
+//! Engine generation directories: removal of previous production
+//! generations, and the directories of a capacity probe's engines.
 //!
 //! Each managed engine start creates `<lease dir>/generation-<id>`. Once the
 //! new engine holds the lease and is healthy, no other generation in that
 //! directory can belong to a running engine, so previous ones can go.
+//!
+//! A capacity probe takes the same lease and starts its engines in
+//! `<lease dir>/probe-<run>/generation-<id>`, so a probe engine never runs
+//! beside a production one. Production pruning only looks at the lease
+//! directory's own `generation-*` entries and never enters a probe directory.
 
 use std::{
-    fs, io,
+    fs::{self, DirBuilder, File},
+    io,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 const PREFIX: &str = "generation-";
+const PROBE_PREFIX: &str = "probe-";
+const MAX_RUN_ID_BYTES: usize = 64;
+
+/// The generation directories of one capacity probe's engines,
+/// `<lease dir>/probe-<run>`, which exist only while the probe holds the
+/// engine lease of that lease directory.
+///
+/// Each probe engine stages its own generation inside and inherits a clone of
+/// the lease, as a production engine does. [`Self::finish`] removes the
+/// directory and then releases the lease; dropping the value does the same
+/// on a best-effort basis, so a cancelled or failed probe leaves nothing
+/// behind. Stop every probe engine first: an engine that still runs holds
+/// the lease and its files.
+#[derive(Debug)]
+pub struct ProbeGenerations {
+    directory: PathBuf,
+    lease: Option<File>,
+}
+
+impl ProbeGenerations {
+    /// Create `probe-<run>` in `lease_directory`, whose engine lease `lease`
+    /// holds. Probe directories that an interrupted probe left are removed
+    /// first: with the lease held, no engine can still be using them.
+    pub fn create(lease_directory: &Path, lease: File, run: &str) -> io::Result<Self> {
+        if run.is_empty()
+            || run.len() > MAX_RUN_ID_BYTES
+            || !run
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a probe run ID must be 1 to 64 ASCII letters, digits, hyphens or underscores",
+            ));
+        }
+        if let Some((path, error)) = remove_probe_directories(lease_directory).pop() {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "could not remove the earlier probe directory {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+        let directory = lease_directory.join(format!("{PROBE_PREFIX}{run}"));
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        File::open(lease_directory)?.sync_all()?;
+        Ok(Self {
+            directory,
+            lease: Some(lease),
+        })
+    }
+
+    /// The probe's directory.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// A path for the next probe engine's generation, which does not exist
+    /// yet.
+    pub fn next_generation(&self) -> PathBuf {
+        self.directory
+            .join(format!("{PREFIX}{}", quip_types::CommandId::new()))
+    }
+
+    /// A descriptor of the engine lease for a probe engine to inherit, so the
+    /// lease stays held while the engine runs even if Quip exits.
+    pub fn lease(&self) -> io::Result<File> {
+        self.lease
+            .as_ref()
+            .expect("the lease is held until the probe directory is gone")
+            .try_clone()
+    }
+
+    /// Remove the probe's directory, then release the engine lease.
+    pub fn finish(mut self) -> io::Result<()> {
+        let removed = self.remove();
+        // The lease outlives the removal even when it failed: the next probe
+        // or production start removes what is left under the same lease.
+        drop(self.lease.take());
+        removed
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        match fs::remove_dir_all(&self.directory) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for ProbeGenerations {
+    fn drop(&mut self) {
+        if self.lease.is_some()
+            && let Err(error) = self.remove()
+        {
+            eprintln!(
+                "quip: could not remove the probe directory {}: {error}",
+                self.directory.display()
+            );
+        }
+    }
+}
+
+/// Remove every real `probe-*` directory in `parent`, without following
+/// symlinks. Returns the paths that could not be removed.
+fn remove_probe_directories(parent: &Path) -> Vec<(PathBuf, io::Error)> {
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) => return vec![(parent.to_owned(), error)],
+    };
+    let mut failures = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failures.push((parent.to_owned(), error));
+                continue;
+            }
+        };
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(PROBE_PREFIX))
+        {
+            continue;
+        }
+        match entry.metadata() {
+            Ok(meta) if meta.is_dir() => {
+                if let Err(error) = fs::remove_dir_all(entry.path()) {
+                    failures.push((entry.path(), error));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => failures.push((entry.path(), error)),
+        }
+    }
+    failures
+}
 
 /// Remove previous generation directories in `parent`, keeping `current` and
 /// the `keep_previous` most recently modified others. Call only while the new
@@ -82,8 +229,8 @@ fn prune_with(
 mod tests {
     use super::*;
     use std::{
-        fs::{File, FileTimes},
-        os::unix::fs::symlink,
+        fs::FileTimes,
+        os::unix::fs::{PermissionsExt, symlink},
         time::Duration,
     };
 
@@ -189,5 +336,120 @@ mod tests {
         assert!(!other.exists());
         // The logging wrapper never fails the start that called it.
         prune_previous(&parent.join("missing"), &current, 0, "llama.cpp");
+    }
+
+    /// The engine lease of `parent`, taken as the managed engines take it.
+    fn take_lease(parent: &Path) -> io::Result<File> {
+        use fs2::FileExt;
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(parent.join("engine.lock"))?;
+        lease.try_lock_exclusive()?;
+        Ok(lease)
+    }
+
+    fn private(path: &Path) -> PathBuf {
+        DirBuilder::new().mode(0o700).create(path).unwrap();
+        path.to_owned()
+    }
+
+    #[test]
+    fn probe_generations_live_under_the_lease_and_go_when_the_probe_ends() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = private(&root.path().join("managed omlx"));
+        let production = generation(&parent, "generation-production", 60);
+        let probe =
+            ProbeGenerations::create(&parent, take_lease(&parent).unwrap(), "run-1").unwrap();
+        assert_eq!(probe.directory(), parent.join("probe-run-1"));
+        assert_eq!(
+            probe.directory().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let first = probe.next_generation();
+        let second = probe.next_generation();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(probe.directory()));
+        assert!(
+            first
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("generation-")
+        );
+        assert!(!first.exists());
+        fs::create_dir(&first).unwrap();
+        fs::write(first.join("settings.json"), b"{}").unwrap();
+
+        // A production start finds the lease held, and production pruning
+        // never enters the probe's directory.
+        assert_eq!(
+            take_lease(&parent).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let next_production = generation(&parent, "generation-next", 0);
+        assert!(
+            prune_with(&parent, &next_production, 0, |path| fs::remove_dir_all(
+                path
+            ))
+            .is_empty()
+        );
+        assert!(!production.exists());
+        assert!(first.join("settings.json").exists());
+
+        // An engine inherits a descriptor of the same lease.
+        let inherited = probe.lease().unwrap();
+        probe.finish().unwrap();
+        assert!(!parent.join("probe-run-1").exists());
+        assert_eq!(
+            take_lease(&parent).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(inherited);
+        drop(take_lease(&parent).unwrap());
+        assert!(next_production.exists());
+    }
+
+    #[test]
+    fn a_new_probe_removes_what_an_interrupted_one_left_and_a_dropped_one_cleans_up() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = private(&root.path().join("managed-llama"));
+        let weights = private(&root.path().join("weights"));
+        fs::write(weights.join("model.gguf"), b"weights").unwrap();
+        let stale = private(&parent.join("probe-crashed"));
+        let stale_generation = generation(&stale, "generation-old", 0);
+        symlink(&weights, stale_generation.join("weights")).unwrap();
+        symlink(&weights, parent.join("probe-link")).unwrap();
+        fs::write(parent.join("probe-file"), b"not a directory").unwrap();
+        let current = generation(&parent, "generation-current", 0);
+
+        let lease = take_lease(&parent).unwrap();
+        let probe = ProbeGenerations::create(&parent, lease, "next").unwrap();
+        assert!(!stale.exists());
+        assert!(weights.join("model.gguf").exists());
+        assert!(fs::symlink_metadata(parent.join("probe-link")).is_ok());
+        assert!(parent.join("probe-file").exists());
+        assert!(current.exists());
+
+        let directory = probe.directory().to_owned();
+        fs::create_dir(probe.next_generation()).unwrap();
+        drop(probe);
+        assert!(!directory.exists());
+        drop(take_lease(&parent).unwrap());
+    }
+
+    #[test]
+    fn probe_run_ids_must_be_plain_names() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = private(&root.path().join("state"));
+        for run in ["", "../escape", "a/b", "run id", &"x".repeat(65)] {
+            let error =
+                ProbeGenerations::create(&parent, take_lease(&parent).unwrap(), run).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{run:?}");
+        }
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
     }
 }
