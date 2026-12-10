@@ -537,6 +537,122 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
     daemon.stop().await;
 }
 
+/// The inventory's skills must be exactly the ones the chat's next turn
+/// offers, from every source turns search. A source that turns gain and the
+/// inventory does not, such as Quip's built-in skills on `main`, fails here.
+#[tokio::test]
+async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model() {
+    let (listener, endpoint) = listener().await;
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, request) = request(&listener).await;
+        reply(
+            &mut stream,
+            &(delta(json!({"content":"Fixture complete."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![request]
+    })));
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    skill(
+        &home,
+        ".codex/skills/edit",
+        "name: edit\ndescription: Edit prose",
+    );
+    skill(
+        &home,
+        ".claude/skills/edit",
+        "name: edit\ndescription: Shadowed",
+    );
+    skill(
+        &home,
+        ".claude/skills/review",
+        "name: review\ndescription: Review",
+    );
+    skill(
+        &home,
+        ".claude/skills/manual",
+        "name: manual\ndescription: By hand\ndisable-model-invocation: true",
+    );
+    skill(
+        &home,
+        "plugin/skills/docs",
+        "name: docs\ndescription: Write docs",
+    );
+    write(
+        &home.join(".claude/settings.json"),
+        &json!({"enabledPlugins": {"docs@example": true}}).to_string(),
+    );
+    write(
+        &home.join(".claude/plugins/installed_plugins.json"),
+        &json!({"version": 2, "plugins": {"docs@example": [
+            {"scope": "user", "installPath": home.join("plugin")}
+        ]}})
+        .to_string(),
+    );
+    let (daemon, mut client) = f.start(&endpoint).await;
+    let session = f
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("HOME".into(), home.into()),
+                ("SHELL".into(), "/bin/sh".into()),
+            ],
+        )
+        .await;
+    let listed = inventory(&mut client, session.id).await;
+    let run = user_turn(&mut client, &session, "hello").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let index = history(&mut client, session.active_branch)
+        .await
+        .into_iter()
+        .filter_map(|node| match node.payload {
+            NodePayload::SystemPatch(patch) => patch
+                .sections
+                .into_iter()
+                .find(|(name, _)| name == "skills")
+                .and_then(|(_, text)| text),
+            _ => None,
+        })
+        .next_back()
+        .expect("the turn checkpoints its skill index");
+    let offered: Vec<Value> = serde_json::from_str(index.rsplit("\n\n").next().unwrap()).unwrap();
+    let offered: Vec<_> = offered
+        .iter()
+        .map(|skill| {
+            (
+                skill["name"].as_str().unwrap().to_owned(),
+                PathBuf::from(skill["path"].as_str().unwrap()),
+            )
+        })
+        .collect();
+    let invocable: Vec<_> = listed
+        .skills
+        .iter()
+        .filter(|skill| skill.model_invocable)
+        .map(|skill| (skill.name.clone(), fs::canonicalize(&skill.path).unwrap()))
+        .collect();
+    assert_eq!(invocable, offered);
+    // Each user source is offered, in discovery's order, ahead of any source
+    // that turns search last.
+    let names: Vec<_> = offered.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names[..3], ["edit", "review", "docs"]);
+    // A skill the model may not invoke is loaded only by hand, and the
+    // inventory lists it for the `skill:` commands.
+    assert!(
+        listed
+            .skills
+            .iter()
+            .any(|skill| skill.name == "manual" && !skill.model_invocable)
+    );
+    provider.finish().await;
+    drop(client);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn extensions_are_listed_only_in_chats_where_they_may_launch() {
     let f = Fixture::new();
