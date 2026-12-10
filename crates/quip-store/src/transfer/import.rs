@@ -163,35 +163,7 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
 /// Content rules that native appends enforce, applied to imported records.
 pub(super) fn validate_payload(payload: &NodePayload) -> Result<()> {
     validate_record_size(payload)?;
-    let content = match payload {
-        NodePayload::Message(message) => Some(message.content.as_slice()),
-        NodePayload::InterruptedAssistant { content, .. }
-        | NodePayload::CustomMessage { content, .. } => Some(content.as_slice()),
-        NodePayload::ContextEdit { replacement, .. } => replacement.as_deref(),
-        _ => None,
-    };
-    for block in content.unwrap_or_default() {
-        match block {
-            ContentBlock::TextBlob {
-                source, preview, ..
-            } if source.media_type != "text/plain"
-                || preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
-            {
-                return Err(invalid(
-                    "an imported text attachment needs text/plain and a bounded preview",
-                ));
-            }
-            ContentBlock::Skill { source, .. }
-                if source.media_type != "text/markdown"
-                    || source.byte_length > MAX_SKILL_BODY_BYTES as u64 =>
-            {
-                return Err(invalid(
-                    "an imported skill needs text/markdown and at most 2 MiB",
-                ));
-            }
-            _ => {}
-        }
-    }
+    crate::commands::validate_content(payload)?;
     if let NodePayload::InterruptedAssistant {
         failure: Some(failure),
         ..

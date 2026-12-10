@@ -973,47 +973,61 @@ pub(super) fn append_node(
     Ok(())
 }
 
-fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
+/// Rules every journaled content block obeys. Native appends and imported
+/// records both apply them, so an import accepts only content that could
+/// have been appended.
+pub(crate) fn validate_content(payload: &NodePayload) -> Result<()> {
     let content = match payload {
-        NodePayload::Message(message) => Some(message.content.as_slice()),
+        NodePayload::Message(message) => message.content.as_slice(),
         NodePayload::InterruptedAssistant { content, .. }
-        | NodePayload::CustomMessage { content, .. } => Some(content.as_slice()),
-        NodePayload::ContextEdit { replacement, .. } => replacement.as_deref(),
-        _ => None,
+        | NodePayload::CustomMessage { content, .. } => content.as_slice(),
+        NodePayload::ContextEdit { replacement, .. } => replacement.as_deref().unwrap_or_default(),
+        _ => &[],
     };
-    if let Some(content) = content {
-        for block in content {
-            match block {
-                ContentBlock::TextBlob {
-                    source, preview, ..
-                } if source.media_type != "text/plain"
-                    || preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
-                {
-                    return Err(StoreError::Invalid(
-                        "text blob requires text/plain and a bounded display preview".into(),
-                    ));
-                }
-                ContentBlock::TextBlob {
-                    kind: TextBlobKind::Text,
-                    seal: Some(_),
-                    ..
-                } => {
-                    return Err(StoreError::Invalid(
-                        "a reasoning seal belongs to a thinking block".into(),
-                    ));
-                }
-                ContentBlock::Skill { source, .. }
-                    if source.media_type != "text/markdown"
-                        || source.byte_length > MAX_SKILL_BODY_BYTES as u64 =>
-                {
-                    return Err(StoreError::Invalid(
-                        "loaded skill requires text/markdown and at most 2MiB".into(),
-                    ));
-                }
-                _ => {}
+    for block in content {
+        let invalid = |message: &str| Err(StoreError::Invalid(message.into()));
+        match block {
+            ContentBlock::TextBlob {
+                source, preview, ..
+            } if source.media_type != "text/plain"
+                || preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
+            {
+                return invalid("text blob requires text/plain and a bounded display preview");
+            }
+            ContentBlock::TextBlob {
+                kind: TextBlobKind::Text,
+                seal: Some(_),
+                ..
+            } => return invalid("a reasoning seal belongs to a thinking block"),
+            ContentBlock::Skill { source, .. }
+                if source.media_type != "text/markdown"
+                    || source.byte_length > MAX_SKILL_BODY_BYTES as u64 =>
+            {
+                return invalid("loaded skill requires text/markdown and at most 2MiB");
+            }
+            _ => {}
+        }
+        if let Some(seal) = block.seal() {
+            if seal.byte_length() > MAX_SEAL_PAYLOAD_BYTES {
+                return invalid("a reasoning seal exceeds its size limit");
+            }
+            // An unreadable seal keeps nothing, not even its endpoint key.
+            if seal.is_readable()
+                && !(seal.endpoint.len() == 16
+                    && seal
+                        .endpoint
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return invalid("a reasoning seal needs a 16-digit lowercase hex endpoint key");
             }
         }
     }
+    Ok(())
+}
+
+fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
+    validate_content(payload)?;
     match payload {
         NodePayload::InterruptedAssistant {
             run_id,

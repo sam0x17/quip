@@ -1596,41 +1596,152 @@ fn sealed_reasoning_round_trips_through_the_journal_and_stays_out_of_html() {
     }
 }
 
+/// Each way a seal can break the journal's rules, with the error it gives.
+fn broken_seals(text: BlobRef) -> Vec<(ContentBlock, &'static str)> {
+    let thinking = |edit: fn(&mut ReasoningSeal)| {
+        let mut seal = sentinel_seal(SealKind::Encrypted).unwrap();
+        edit(&mut seal);
+        ContentBlock::Thinking {
+            text: "reasoning".into(),
+            seal: Some(seal),
+        }
+    };
+    vec![
+        (
+            ContentBlock::TextBlob {
+                source: text,
+                preview: "text".into(),
+                kind: TextBlobKind::Text,
+                seal: sentinel_seal(SealKind::Signature),
+            },
+            "a reasoning seal belongs to a thinking block",
+        ),
+        (
+            thinking(|seal| seal.endpoint = "https://gateway.invalid/v1".into()),
+            "a reasoning seal needs a 16-digit lowercase hex endpoint key",
+        ),
+        (
+            thinking(|seal| seal.endpoint = "5EA15EA15EA15EA1".into()),
+            "a reasoning seal needs a 16-digit lowercase hex endpoint key",
+        ),
+        (
+            thinking(|seal| seal.payload = "x".repeat(MAX_SEAL_PAYLOAD_BYTES)),
+            "a reasoning seal exceeds its size limit",
+        ),
+    ]
+}
+
 #[test]
-fn a_seal_on_a_text_blob_that_is_not_reasoning_is_refused() {
+fn seals_that_break_the_journal_rules_are_refused() {
     let mut source = journal();
     let chat = create(&mut source.store, "Sealed text", EnvironmentId::new());
     let text = source.blobs.put(&b"text"[..], "text/plain", 4).unwrap();
-    let session = source.store.get_session(chat.id).unwrap();
-    let branch = source.store.get_branch(session.active_branch).unwrap();
-    let error = source
+    for (block, expected) in broken_seals(text) {
+        let session = source.store.get_session(chat.id).unwrap();
+        let branch = source.store.get_branch(session.active_branch).unwrap();
+        let error = source
+            .store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: chat.id,
+                    branch_id: branch.id,
+                    expected_revision: branch.context_revision,
+                    id: NodeId::new(),
+                    payload: message(Role::Assistant, vec![block]),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                1_000,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    // A seal this build cannot read has no endpoint key to check.
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::Assistant,
+            vec![ContentBlock::Thinking {
+                text: "reasoning".into(),
+                seal: Some(Box::new(ReasoningSeal::unreadable())),
+            }],
+        ),
+    );
+}
+
+#[test]
+fn imports_apply_the_seal_rules_of_native_appends() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Sealed", EnvironmentId::new());
+    // The file carries the text blob that a crafted block refers to.
+    let text = source.blobs.put(&b"text"[..], "text/plain", 4).unwrap();
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::TextBlob {
+                source: text.clone(),
+                preview: "text".into(),
+                kind: TextBlobKind::Text,
+                seal: None,
+            }],
+        ),
+    );
+    let sealed = ContentBlock::Thinking {
+        text: "visible reasoning".into(),
+        seal: sentinel_seal(SealKind::Encrypted),
+    };
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::Assistant,
+            vec![sealed.clone(), ContentBlock::text("the answer")],
+        ),
+    );
+    let bytes = export(&source, chat.id);
+    // Replace the sealed block of the exported file with `block`.
+    let with = |block: &Value| {
+        rewrite(&bytes, |_, record| {
+            if record["type"] == "node" && record["payload"]["data"]["role"] == "assistant" {
+                record["payload"]["data"]["content"][0] = block.clone();
+            }
+        })
+    };
+    for (block, expected) in broken_seals(text) {
+        let crafted = with(&serde_json::to_value(&block).unwrap());
+        let mut target = journal();
+        let before = state(&target);
+        let error = import(&mut target, &crafted, EnvironmentId::new()).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(state(&target), before);
+    }
+    // A seal of a family this build does not know imports as unreadable.
+    let mut foreign = serde_json::to_value(&sealed).unwrap();
+    foreign["seal"]["family"] = json!("gemini");
+    let mut target = journal();
+    let (imported, _) = import(&mut target, &with(&foreign), EnvironmentId::new()).unwrap();
+    let nodes = target
         .store
-        .execute(
-            &CommandRequest::new(Command::AppendNode {
-                session_id: chat.id,
-                branch_id: branch.id,
-                expected_revision: branch.context_revision,
-                id: NodeId::new(),
-                payload: message(
-                    Role::Assistant,
-                    vec![ContentBlock::TextBlob {
-                        source: text,
-                        preview: "text".into(),
-                        kind: TextBlobKind::Text,
-                        seal: sentinel_seal(SealKind::Signature),
-                    }],
-                ),
-                lease: None,
-                consume_mail: None,
-            }),
-            1_000,
-        )
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a reasoning seal belongs to a thinking block"),
-        "{error}"
+        .read_branch(imported.active_branch, None, 10)
+        .unwrap();
+    let kept = nodes
+        .iter()
+        .find_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => {
+                Some(message.content[0].clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        kept,
+        ContentBlock::Thinking {
+            text: "visible reasoning".into(),
+            seal: Some(Box::new(ReasoningSeal::unreadable())),
+        }
     );
 }
 
