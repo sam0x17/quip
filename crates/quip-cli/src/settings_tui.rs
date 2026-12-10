@@ -1795,14 +1795,18 @@ mod tests {
         );
         assert_eq!(measured_alternative(&paths, &offloaded), None);
         // A save that switches anyway says the new mode runs at the
-        // fallback; one that keeps the mode, or reaches a measurement,
-        // says nothing.
+        // fallback, which follows this host's memory; one that keeps the
+        // mode, or reaches a measurement, says nothing.
+        let fallback = CapacityTarget::for_installation(&offloaded, &paths.config)
+            .unwrap()
+            .fallback;
         assert_eq!(
-            unmeasured_mode_note(&resident, &offloaded, &paths).as_deref(),
-            Some(
-                "SSD-backed embeddings has no measurement that applies, so Quip uses 262,144 \
-                 tokens until a probe measures it."
-            )
+            unmeasured_mode_note(&resident, &offloaded, &paths),
+            Some(format!(
+                "SSD-backed embeddings has no measurement that applies, so Quip uses {} tokens \
+                 until a probe measures it.",
+                grouped(fallback)
+            ))
         );
         assert_eq!(unmeasured_mode_note(&resident, &resident, &paths), None);
         assert_eq!(unmeasured_mode_note(&offloaded, &resident, &paths), None);
