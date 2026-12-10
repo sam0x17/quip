@@ -543,9 +543,73 @@ that failed the same way as the last one. After a timeout and then two DNS
 failures, it says the DNS lookup "failed twice", while the error itself says
 "3 attempts".
 
-Nothing calls the Pirate Face lookup yet. The `mirror` feature of
-`quip-models`, which `quip-cli` enables, holds its client, planner and
-torrent checks.
+Nothing calls the Pirate Face lookup or the swarm transfer yet. The `mirror`
+feature of `quip-models`, which `quip-cli` enables, holds its client, planner,
+torrent checks and the swarm transfer below.
+
+#### Pirate Face swarm transfer
+
+`mirror::swarm::transfer` fetches the pins of a plan from the BitTorrent
+swarm with `librqbit` 9.1.0 (no default features, `rust-tls`). It runs one
+session for the whole plan, rooted in the destination's staging directory and
+holding its cache lock:
+
+- The DHT keeps its routing table in memory. There is no session persistence
+  and no fast resume, so nothing is written outside the destination.
+- Local service discovery and UPnP are off. The TCP listener takes an
+  ephemeral port on every interface and closes when the session stops.
+- Only the trackers the plan kept are announced to, and trackers and peers see
+  librqbit's own client name, `rqbit 9.1.0`.
+- Each torrent may connect to `max(8, 64 / torrents)` peers, so a plan of up
+  to eight torrents stays within 64 peer sockets.
+- Peers at loopback, unspecified, RFC 1918, shared (CGNAT), link-local,
+  multicast or reserved IPv4 addresses, their IPv4-mapped forms, and IPv6
+  loopback, unique local, link-local and multicast addresses are refused. The
+  list is written to `mirror-blocklist.txt` in staging for each session and
+  loaded from its `file://` URL. librqbit stores each range up to one past its
+  end with a saturating add, so `255.255.255.255`, which TCP cannot reach,
+  is the one address outside it.
+
+Each torrent fetches only its assigned files, and only into the same
+`<path key>.part` slot the HTTP path uses, through `PinnedStorage`. Torrent
+paths never reach the disk, and pad and unselected files have no storage. A
+read of an unselected file fails, which librqbit's initial check treats as a
+missing file. A write to an unselected file, past a pin's size or to a
+verified file, and any other length than the pin's, make the torrent
+untrustworthy: the transfer drops it and adds it to the reject list. Bytes
+already in a slot stay whatever wrote them, an HTTP prefix included, and the
+initial check keeps the pieces whose hashes match.
+
+A file is published once librqbit has every piece of it. The slot is sealed
+against writes, re-hashed from disk and checked against the pin's size and
+SHA-256, then renamed into place as on the HTTP path. A file that matches its
+torrent but not its pin is deleted with its sidecar, and the torrent's
+infohash goes into `mirror-rejected.json` in staging, which keeps the newest
+256 entries and is passed to the planner as `rejected` on later runs. Each
+torrent is deleted from the session as soon as its files are published, so it
+stops serving them, and the session stops after the last one. Nothing is
+seeded after the download.
+
+Two timers count only payload in pieces that passed their hash, starting when
+the existing partial files have been checked. With no such byte after
+120 seconds, the run ends with `SwarmError::NoPeers`, whose message says
+whether peers were found, connected or sent anything, and how many seeders
+the listing claimed. After 600 seconds without a new one it ends with
+`SwarmError::Stalled`. Both keep the partial files for the next run. Progress
+uses `DownloadProgress` with its `swarm` field set: the phase (checking,
+looking for peers with the time left, downloading), live and seen peers, and
+every byte received, bad pieces included.
+
+`librqbit`'s HTTP client uses rustls with aws-lc-rs, so the CLI links both
+ring and aws-lc-rs. `quip` installs ring as the process-default rustls
+provider at start; without a default, a `ClientConfig::builder()` call in any
+dependency would panic. Quip's own clients still name ring explicitly.
+
+The swarm tests run in-process seeders on `127.0.0.1` with the DHT, trackers
+and blocklist off unless a test turns one on, and never leave the machine.
+They take about a minute and run one at a time. One of them re-runs the test
+binary with empty `HOME`, `XDG_*` and `TMPDIR` directories and checks that a
+transfer with the DHT on writes nothing into them.
 
 #### Manual `.torrent` layout check
 
@@ -1981,6 +2045,20 @@ there reports the full file system and leaves nothing behind
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
+
+The Pirate Face swarm client (`librqbit` with `rust-tls`) brings `aws-lc-rs`,
+whose `aws-lc-sys` 0.47.0 compiles AWS-LC from C. It picks its `cc` builder
+on macOS and on Linux x86_64 and aarch64 (gnu), so a build needs a C compiler
+but not CMake. `rust:1.100.0-slim` and `rust:1.89.0-slim`, which have `gcc`
+and no `cmake`, built it on Linux arm64 and on emulated x86_64 when it
+arrived. It added 131 packages to `Cargo.lock` (363 to 494). A release `quip`
+on macOS arm64 grew from 34,134,320 to 36,051,296 bytes while nothing calls
+the transfer, and to 39,724,096 bytes (5.3 MiB more than before) in a probe
+build that calls it. A cold
+`cargo test --workspace --all-targets --all-features --locked --no-run` in
+`rust:1.100.0-slim` on Linux arm64, limited to four CPUs, took 179 s instead
+of 132 s, and the `quip-models` tests run about 75 s longer, mostly the swarm
+tests one after another.
 
 Every package, including the example under `examples/`, inherits `publish = false`. CI inspects resolved package metadata,
 checks version requirements on local path dependencies, and lists each package's

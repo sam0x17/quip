@@ -8,12 +8,15 @@
 //! checked against the same pinned size and SHA-256 as an HTTP download before
 //! it is installed.
 //!
-//! This module finds and checks the torrents ([`plan`]). It does not join a
-//! swarm.
+//! [`plan`] finds and checks the torrents; [`swarm`] fetches their files into
+//! the destination's partial slots through [`storage`] and publishes each file
+//! once it matches its pin.
 
 pub mod api;
 pub mod bencode;
 pub mod plan;
+pub mod storage;
+pub mod swarm;
 pub mod torrent;
 
 #[cfg(test)]

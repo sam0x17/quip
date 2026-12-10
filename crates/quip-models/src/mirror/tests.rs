@@ -1,9 +1,12 @@
 //! Fixtures for the mirror tests: a small bencoder and torrent builder (F3),
-//! a scripted Pirate Face site (F2) and a seeded generator for property tests.
+//! a scripted Pirate Face site (F2), an in-process BitTorrent seeder (F4) and
+//! a seeded generator for property tests.
 
 mod api;
 mod bencode;
 mod plan;
+mod storage;
+mod swarm;
 mod torrent;
 
 use super::{api::PirateFace, plan::Pin};
@@ -574,4 +577,164 @@ fn route(site: &Mutex<Site>, served: &Mutex<HashMap<String, usize>>, request: &R
         );
     }
     Action::status(404)
+}
+
+/// An in-process librqbit session serving torrents on 127.0.0.1 from a
+/// temporary directory (F4). DHT, trackers and local service discovery are
+/// off; leechers are given its address directly.
+pub(super) struct Seeder {
+    pub session: Arc<librqbit::Session>,
+    pub handles: Vec<Arc<librqbit::ManagedTorrent>>,
+    pub addr: std::net::SocketAddr,
+    pub dir: std::path::PathBuf,
+    _temporary: Option<tempfile::TempDir>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Seeding {
+    /// Every file in place.
+    Complete,
+    /// Every file in place, uploads limited to this many bytes per second
+    /// (at least one 16 KiB chunk).
+    RateLimited(u32),
+    /// The torrent added over an empty directory: a live peer with no pieces.
+    Empty,
+}
+
+impl Seeder {
+    pub(super) async fn start(torrent: &TorrentBuilder, seeding: Seeding) -> Self {
+        Self::serving(&[torrent], seeding).await
+    }
+
+    /// One session serving every torrent in `torrents`.
+    pub(super) async fn serving(torrents: &[&TorrentBuilder], seeding: Seeding) -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path().to_path_buf();
+        let mut seeder = Self::serving_in(&dir, torrents, seeding).await;
+        seeder._temporary = Some(temporary);
+        seeder
+    }
+
+    /// Like [`Self::serving`], in a directory the caller owns.
+    pub(super) async fn serving_in(
+        dir: &std::path::Path,
+        torrents: &[&TorrentBuilder],
+        seeding: Seeding,
+    ) -> Self {
+        use librqbit::{
+            AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
+            limits::LimitsConfig,
+        };
+        let upload_bps = match seeding {
+            Seeding::RateLimited(bps) => std::num::NonZeroU32::new(bps),
+            _ => None,
+        };
+        let session = Session::new_with_opts(
+            dir.to_path_buf(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                persistence: None,
+                fastresume: false,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                    ipv4_only: true,
+                    ..ListenerOptions::default()
+                }),
+                ratelimits: LimitsConfig {
+                    upload_bps,
+                    download_bps: None,
+                },
+                ..SessionOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut handles = Vec::new();
+        for (index, torrent) in torrents.iter().enumerate() {
+            let folder = dir.join(format!("torrent-{index}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            if seeding != Seeding::Empty {
+                for entry in torrent
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.attr.is_none())
+                {
+                    let path = entry
+                        .path
+                        .iter()
+                        .fold(folder.clone(), |path, part| path.join(part));
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, &entry.data).unwrap();
+                }
+            }
+            let handle = session
+                .add_torrent(
+                    AddTorrent::from_bytes(torrent.build()),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        output_folder: Some(folder.to_string_lossy().into_owned()),
+                        ..AddTorrentOptions::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .into_handle()
+                .unwrap();
+            handles.push(handle);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for handle in &handles {
+            loop {
+                let stats = handle.stats();
+                let ready = match seeding {
+                    Seeding::Empty => matches!(stats.state, librqbit::TorrentStatsState::Live),
+                    _ => stats.finished,
+                };
+                if ready {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "seeder never became ready"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        let addr = session.listen_addr().unwrap();
+        Self {
+            session,
+            handles,
+            addr,
+            dir: dir.to_path_buf(),
+            _temporary: None,
+        }
+    }
+
+    /// Peers connected to every torrent of this seeder now.
+    pub(super) fn live_peers(&self) -> u32 {
+        self.handles
+            .iter()
+            .filter_map(|handle| handle.stats().live)
+            .map(|live| live.snapshot.peer_stats.live)
+            .sum()
+    }
+
+    /// Overwrite a served file on disk after the seeder's own check, so it
+    /// serves pieces that fail their hash.
+    pub(super) fn corrupt(&self, torrent: usize, path: &str) {
+        let path = self.dir.join(format!("torrent-{torrent}")).join(path);
+        let bytes: Vec<u8> = std::fs::read(&path)
+            .unwrap()
+            .iter()
+            .map(|byte| !byte)
+            .collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    pub(super) async fn stop(&self) {
+        self.session.stop().await;
+    }
 }

@@ -31,10 +31,18 @@ tokio-util = { version = "0.7.18", features = ["rt"] }
 # provider stays reqwest's choice, so this enables no features.
 rustls = { version = "0.23.48", default-features = false }
 sha1 = { version = "0.11.0", default-features = false, optional = true }
+# BitTorrent for the Pirate Face fallback. `rust-tls` keeps OpenSSL out of the
+# Linux build; it brings aws-lc-rs, so quip-cli installs ring as the process
+# default rustls provider.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"], optional = true }
+# Only to name the piece index in librqbit's storage trait.
+librqbit-core = { version = "=9.1.0", default-features = false, optional = true }
+# The error type of librqbit's storage trait.
+anyhow = { version = "1.0.100", optional = true }
 
 [features]
-# The Pirate Face lookup and torrent checks for model downloads.
-mirror = ["dep:sha1"]
+# The Pirate Face lookup, torrent checks and swarm transfer for model downloads.
+mirror = ["dep:sha1", "dep:librqbit", "dep:librqbit-core", "dep:anyhow"]
 
 [dev-dependencies]
 tempfile.workspace = true

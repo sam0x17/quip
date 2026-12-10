@@ -282,6 +282,8 @@ async fn serve(stream: TcpStream, handler: Arc<Handler>, recorded: Arc<Mutex<Vec
 pub(crate) struct UntrustedTls {
     pub addr: SocketAddr,
     connections: Arc<Mutex<usize>>,
+    /// Why each handshake ended, as the server saw it.
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl UntrustedTls {
@@ -308,7 +310,9 @@ impl UntrustedTls {
         let listener = StdListener::bind("127.0.0.1:0").expect("bind TLS fixture");
         let addr = listener.local_addr().expect("TLS fixture address");
         let connections = Arc::new(Mutex::new(0));
+        let errors = Arc::new(Mutex::new(Vec::new()));
         let counted = Arc::clone(&connections);
+        let recorded = Arc::clone(&errors);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
@@ -316,6 +320,7 @@ impl UntrustedTls {
                 };
                 *counted.lock().expect("TLS connections") += 1;
                 let config = Arc::clone(&config);
+                let recorded = Arc::clone(&recorded);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let Ok(mut connection) = rustls::ServerConnection::new(config) else {
@@ -323,15 +328,28 @@ impl UntrustedTls {
                     };
                     let mut tls = rustls::Stream::new(&mut connection, &mut stream);
                     let mut buffer = [0; 64];
-                    let _ = tls.read(&mut buffer);
+                    if let Err(error) = tls.read(&mut buffer) {
+                        recorded.lock().expect("TLS errors").push(error.to_string());
+                    }
                     let _ = tls.flush();
                 });
             }
         });
-        Self { addr, connections }
+        Self {
+            addr,
+            connections,
+            errors,
+        }
     }
 
     pub(crate) fn connections(&self) -> usize {
         *self.connections.lock().expect("TLS connections")
+    }
+
+    /// The handshake errors the server saw, such as the alert a client sends
+    /// when it rejects the certificate.
+    #[cfg_attr(not(feature = "mirror"), allow(dead_code))]
+    pub(crate) fn errors(&self) -> Vec<String> {
+        self.errors.lock().expect("TLS errors").clone()
     }
 }

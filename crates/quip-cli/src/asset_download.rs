@@ -181,6 +181,7 @@ mod tests {
             verified_files: 0,
             bytes_per_second: f64::INFINITY,
             eta: None,
+            swarm: None,
         }
     }
 

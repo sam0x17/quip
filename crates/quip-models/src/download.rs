@@ -10,6 +10,10 @@ mod tests;
 
 use crate::ProxyPolicy;
 pub(crate) use cache::Cache;
+#[cfg(all(test, feature = "mirror"))]
+pub(crate) use cache::MAX_REJECTED;
+#[cfg(feature = "mirror")]
+pub(crate) use cache::{RejectedTorrent, SwarmSlot};
 use http::Network;
 #[cfg(feature = "mirror")]
 pub(crate) use http::{classify_body_error, classify_request_error};
@@ -413,6 +417,43 @@ pub struct DownloadProgress {
     pub verified_files: usize,
     pub bytes_per_second: f64,
     pub eta: Option<Duration>,
+    /// Set while the files come from a BitTorrent swarm instead of HTTP.
+    pub swarm: Option<SwarmProgress>,
+}
+
+/// The state of a swarm transfer, for progress lines.
+///
+/// In a swarm, `DownloadProgress::available_bytes` counts the bytes of the
+/// pinned files whose pieces passed their torrent hash (including pieces found
+/// in existing partial files), `transferred_bytes` the payload of pieces that
+/// arrived and passed their hash in this run, and `bytes_per_second` every
+/// byte received, including pieces that later fail their hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwarmProgress {
+    pub phase: SwarmPhase,
+    /// Peers connected now, across every torrent.
+    pub peers_live: u32,
+    /// Connected peers that have every piece.
+    pub seeders_live: u32,
+    /// Peer addresses found during the run, from trackers, the DHT and other
+    /// peers, including any the peer blocklist refused.
+    pub peers_seen_max: u32,
+    /// The most peers connected at once during the run.
+    pub peers_connected_max: u32,
+    /// Seeders the mirror's listings reported. Informational only.
+    pub listed_seeders: u32,
+    /// Every payload byte received, including pieces that failed their hash.
+    pub fetched_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwarmPhase {
+    /// Existing partial files are checked against the torrents' piece hashes.
+    Checking,
+    /// No verified byte has arrived yet; the run gives up after `remaining`.
+    LookingForPeers { remaining: Duration },
+    /// Verified data has arrived.
+    Downloading,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1069,7 +1110,7 @@ impl Worker {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, DownloadError> + Send + 'static,
 ) -> Result<T, DownloadError> {
     spawn_blocking(operation)
@@ -1077,7 +1118,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| DownloadError::WorkerStopped)?
 }
 
-fn check_cancelled(token: &DownloadCancellation) -> Result<(), DownloadError> {
+pub(crate) fn check_cancelled(token: &DownloadCancellation) -> Result<(), DownloadError> {
     if token.is_cancelled() {
         Err(DownloadError::Cancelled)
     } else {
@@ -1158,6 +1199,7 @@ impl Statistics {
             verified_files,
             bytes_per_second,
             eta,
+            swarm: None,
         }
     }
     fn summary(&self) -> DownloadSummary {

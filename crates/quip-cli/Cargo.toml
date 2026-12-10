@@ -23,6 +23,9 @@ quip-types.workspace = true
 quip-runtime = { workspace = true, features = ["client", "server"] }
 quip-tools = { workspace = true, features = ["native"] }
 quip-models = { workspace = true, features = ["mirror"] }
+# Installs ring as the process-default TLS provider. The mirror's BitTorrent
+# client also compiles aws-lc-rs, and with two providers rustls cannot pick one.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 quip-tui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -101,6 +101,9 @@ fn verify_source_directory(directory: &File) -> Result<(), DownloadError> {
 
 /// The staging directory of one destination, held under its exclusive lock.
 pub(crate) struct Cache {
+    /// The destination as opened, for the few consumers that need a path.
+    #[cfg_attr(not(feature = "mirror"), allow(dead_code))]
+    path: PathBuf,
     root: File,
     staging: File,
     // A blocking writer retains the cache Arc, including this lock, even if
@@ -159,6 +162,7 @@ impl Cache {
         })?;
         verify_name(&staging, "lock", &lock)?;
         Ok(Self {
+            path,
             root,
             staging,
             _lock: lock,
@@ -422,6 +426,232 @@ impl Partial {
     }
 }
 
+/// The record of torrents whose files failed Quip's pins.
+#[cfg(feature = "mirror")]
+const REJECT_LIST: &str = "mirror-rejected.json";
+/// A full list of the longest entries still fits.
+#[cfg(feature = "mirror")]
+const REJECT_LIST_LIMIT: usize = 2 * 1024 * 1024;
+/// Entries kept in the reject list; the oldest are dropped first.
+#[cfg(feature = "mirror")]
+pub(crate) const MAX_REJECTED: usize = 256;
+
+/// A torrent that delivered a file failing its pin, or that wrote outside its
+/// pinned files. Its infohash is never planned again for this destination.
+#[cfg(feature = "mirror")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RejectedTorrent {
+    pub infohash: String,
+    pub repository: String,
+    /// The pinned file it was fetched for.
+    pub path: String,
+    pub sha256: String,
+}
+
+#[cfg(feature = "mirror")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectList {
+    version: u32,
+    rejected: Vec<RejectedTorrent>,
+}
+
+#[cfg(feature = "mirror")]
+impl Cache {
+    /// The staging directory as an absolute path, for a consumer that can
+    /// only open files by name. Fails if the path no longer leads to the
+    /// directory this cache holds.
+    pub(crate) fn staging_path(&self) -> Result<PathBuf, DownloadError> {
+        let staging = fs::canonicalize(&self.path)?.join(STAGING_DIR);
+        let named = fs::symlink_metadata(&staging)?;
+        let held = self.staging.metadata()?;
+        if !named.is_dir() || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+            return Err(DownloadError::UnsafeDestination(
+                "staging directory moved during the download",
+            ));
+        }
+        Ok(staging)
+    }
+
+    /// Write a private file into the staging directory atomically and return
+    /// its absolute path.
+    pub(crate) fn write_staging_file(
+        &self,
+        name: &str,
+        contents: &[u8],
+    ) -> Result<PathBuf, DownloadError> {
+        write_atomic(&self.staging, name, contents)?;
+        Ok(self.staging_path()?.join(name))
+    }
+
+    /// The torrents in the reject list, oldest first. A list that cannot be
+    /// read counts as empty, like a partial's sidecar.
+    pub(crate) fn rejected(&self) -> Result<Vec<RejectedTorrent>, DownloadError> {
+        Ok(
+            read_json::<RejectList>(&self.staging, REJECT_LIST, REJECT_LIST_LIMIT)?
+                .filter(|list| list.version == 1)
+                .map(|list| list.rejected)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Add a torrent to the reject list as its newest entry, keeping at most
+    /// [`MAX_REJECTED`].
+    pub(crate) fn reject(&self, entry: RejectedTorrent) -> Result<(), DownloadError> {
+        let mut rejected = self.rejected()?;
+        rejected.retain(|known| known.infohash != entry.infohash);
+        rejected.push(entry);
+        let excess = rejected.len().saturating_sub(MAX_REJECTED);
+        rejected.drain(..excess);
+        loop {
+            let list = RejectList {
+                version: 1,
+                rejected,
+            };
+            let encoded = serde_json::to_vec(&list).map_err(|_| DownloadError::WorkerStopped)?;
+            if encoded.len() <= REJECT_LIST_LIMIT || list.rejected.len() <= 1 {
+                return write_atomic(&self.staging, REJECT_LIST, &encoded);
+            }
+            rejected = list.rejected;
+            rejected.remove(0);
+        }
+    }
+
+    /// Open the partial slot of `artifact` for a swarm transfer: the same
+    /// `<path_key>.part` the HTTP path uses, bound to the pin's content
+    /// (path, size and SHA-256) instead of a revision and URL. Bytes already
+    /// in the part file stay, whatever wrote them: the torrent's piece check
+    /// keeps only pieces whose hash matches. The caller has already found the
+    /// final file missing or wrong.
+    pub(crate) fn swarm_slot(
+        self: &Arc<Self>,
+        artifact: &Artifact,
+    ) -> Result<SwarmSlot, DownloadError> {
+        let mut parent = self.root.try_clone()?;
+        let (directories, final_name) = artifact
+            .path
+            .rsplit_once('/')
+            .unwrap_or(("", &artifact.path));
+        for component in directories.split('/').filter(|part| !part.is_empty()) {
+            parent = directory(&parent, component)?;
+        }
+        let path_key = identity(&[b"quip-artifact-path-v1", artifact.path.as_bytes()]);
+        let expected_identity = swarm_identity(artifact);
+        let part_name = format!("{path_key}.part");
+        let record_name = format!("{path_key}.json");
+        let current = read_record(&self.staging, &record_name)?;
+        if current.is_none_or(|record| record.identity != expected_identity) {
+            write_record(
+                &self.staging,
+                &record_name,
+                &PartialRecord {
+                    identity: expected_identity,
+                    etag: None,
+                },
+            )?;
+        }
+        let file = open_file(&self.staging, &part_name, OFlags::RDWR | OFlags::CREATE)?
+            .expect("create a partial file");
+        Ok(SwarmSlot {
+            cache: Arc::clone(self),
+            parent,
+            final_name: final_name.into(),
+            part_name,
+            record_name,
+            file: Arc::new(file),
+        })
+    }
+}
+
+#[cfg(feature = "mirror")]
+fn swarm_identity(artifact: &Artifact) -> String {
+    identity(&[
+        b"quip-artifact-swarm-v1",
+        artifact.path.as_bytes(),
+        &artifact.size.to_be_bytes(),
+        artifact.sha256.as_bytes(),
+    ])
+}
+
+/// One pinned file's partial slot during a swarm transfer. Pieces arrive out
+/// of order and are written at their offsets, so the file is checked by
+/// re-hashing it from disk before it is published.
+#[cfg(feature = "mirror")]
+pub(crate) struct SwarmSlot {
+    cache: Arc<Cache>,
+    parent: File,
+    final_name: String,
+    part_name: String,
+    record_name: String,
+    file: Arc<File>,
+}
+
+#[cfg(feature = "mirror")]
+impl SwarmSlot {
+    /// The open part file, for positional reads and writes.
+    pub(crate) fn file(&self) -> &Arc<File> {
+        &self.file
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), DownloadError> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Re-hash the part file from disk and, when it matches the pin, move it
+    /// to its final name as [`Partial::publish`] does. On a SHA-256 mismatch
+    /// the part file and its sidecar are removed. The caller must stop every
+    /// writer first: a change during hashing fails the stamp check.
+    pub(crate) fn publish(
+        &self,
+        artifact: &Artifact,
+        token: &DownloadCancellation,
+    ) -> Result<(), DownloadError> {
+        let staging = &self.cache.staging;
+        self.file.sync_all()?;
+        check_cancelled(token)?;
+        let actual = self.file.metadata()?.len();
+        if actual != artifact.size {
+            return Err(DownloadError::Length {
+                expected: artifact.size,
+                actual,
+            });
+        }
+        let Some(mut reader) = open_file(staging, &self.part_name, OFlags::RDONLY)? else {
+            return Err(DownloadError::UnsafeDestination(
+                "download file disappeared",
+            ));
+        };
+        if stamp(&reader.metadata()?) != stamp(&self.file.metadata()?) {
+            return Err(DownloadError::UnsafeDestination(
+                "download file changed identity",
+            ));
+        }
+        let digest = digest_hex(hash_prefix(&mut reader, artifact.size, token)?);
+        verify_name(staging, &self.part_name, &reader)?;
+        if digest != artifact.sha256 {
+            remove(staging, &self.part_name)?;
+            remove(staging, &self.record_name)?;
+            staging.sync_all()?;
+            return Err(DownloadError::DigestMismatch);
+        }
+        let _ = open_file(&self.parent, &self.final_name, OFlags::RDONLY)?;
+        check_cancelled(token)?;
+        rustix::fs::renameat(
+            staging,
+            self.part_name.as_str(),
+            &self.parent,
+            self.final_name.as_str(),
+        )
+        .map_err(io::Error::from)?;
+        self.parent.sync_all()?;
+        remove(staging, &self.record_name)?;
+        staging.sync_all()?;
+        Ok(())
+    }
+}
+
 fn ensure_directory(directory: &File) -> Result<(), DownloadError> {
     let metadata = directory.metadata()?;
     if metadata.is_dir()
@@ -543,13 +773,22 @@ fn hash_prefix(
 }
 
 fn read_record(parent: &File, name: &str) -> Result<Option<PartialRecord>, DownloadError> {
+    read_json(parent, name, METADATA_LIMIT)
+}
+
+/// A JSON file read with the safe-open rules. A file that is too large or
+/// does not parse counts as absent.
+fn read_json<T: serde::de::DeserializeOwned>(
+    parent: &File,
+    name: &str,
+    limit: usize,
+) -> Result<Option<T>, DownloadError> {
     let Some(file) = open_file(parent, name, OFlags::RDONLY)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.take((METADATA_LIMIT + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > METADATA_LIMIT {
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Ok(None);
     }
     Ok(serde_json::from_slice(&bytes).ok())
@@ -562,6 +801,11 @@ fn write_record(parent: &File, name: &str, record: &PartialRecord) -> Result<(),
             "partial validator exceeds storage limit",
         ));
     }
+    write_atomic(parent, name, &encoded)
+}
+
+/// Replace `name` with `encoded` through a synced temporary file and a rename.
+fn write_atomic(parent: &File, name: &str, encoded: &[u8]) -> Result<(), DownloadError> {
     let temporary = format!("{}.tmp", quip_types::CommandId::new());
     let mut file = open_file(
         parent,
@@ -570,7 +814,7 @@ fn write_record(parent: &File, name: &str, record: &PartialRecord) -> Result<(),
     )?
     .expect("create an exclusive metadata file");
     let result = (|| {
-        file.write_all(&encoded)?;
+        file.write_all(encoded)?;
         file.sync_all()?;
         let _ = open_file(parent, name, OFlags::RDONLY)?;
         rustix::fs::renameat(parent, temporary.as_str(), parent, name).map_err(io::Error::from)?;
