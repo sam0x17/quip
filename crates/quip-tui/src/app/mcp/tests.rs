@@ -755,20 +755,35 @@ fn server_messages_outlive_the_manager_but_not_the_chat() {
 }
 
 #[test]
-fn mcp_opens_during_a_turn_in_place_of_the_editor_and_keeps_the_draft() {
+fn mcp_entered_during_a_turn_takes_the_editors_place_and_leaves_the_turn_alone() {
     let mut app = attached();
     let (actions, mut messages) = mpsc::channel(8);
-    assert!(!app.command("/mcp", &actions));
-    app.editor.set_text("draft kept").unwrap();
     let run = running(&app);
     app.update(Update::Run(Some(run)));
+    // The turn's receipt has arrived; Enter on `/mcp` runs the command
+    // instead of steering the turn.
+    assert!(!app.pending);
+    app.editor.set_text("/mcp").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(app.mcp.panel.is_some());
+    assert!(app.editor.is_empty());
     let session_id = app.session.as_ref().unwrap().id;
+    let Ok(Action::McpPanel {
+        session_id: id,
+        mut closed,
+    }) = messages.try_recv()
+    else {
+        panic!("the manager did not open");
+    };
+    assert_eq!(id, session_id);
+    assert!(messages.try_recv().is_err(), "nothing reached the turn");
     let rows = |app: &mut App| -> Vec<String> {
         app.inline_document(60, 40)
             .iter()
             .map(|line| line.to_string().trim_end().to_owned())
             .collect()
     };
+    // Pi replaces the editor and keeps the loader above it.
     let screen = rows(&mut app);
     let dock = &screen[screen.len() - 11..];
     assert_eq!(
@@ -786,21 +801,13 @@ fn mcp_opens_during_a_turn_in_place_of_the_editor_and_keeps_the_draft() {
         ]
     );
     assert!(dock[1].ends_with("Working"), "{dock:#?}");
-    assert!(!screen.iter().any(|row| row.contains("draft kept")));
-    // Typing and pasting reach neither the editor nor the turn.
+    // Typing and pasting reach neither the editor nor the turn, and Escape
+    // closes the manager without pausing the turn.
     app.key(key(KeyCode::Char('x'), KeyModifiers::NONE), &actions);
     app.event(Event::Paste("pasted".into()), &actions);
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
-    assert_eq!(app.editor.text(), "draft kept");
+    assert!(app.editor.is_empty());
     assert!(app.mcp.panel.is_none());
-    let Ok(Action::McpPanel {
-        session_id: id,
-        mut closed,
-    }) = messages.try_recv()
-    else {
-        panic!("the manager did not open");
-    };
-    assert_eq!(id, session_id);
     assert_eq!(
         closed.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed),
@@ -811,6 +818,9 @@ fn mcp_opens_during_a_turn_in_place_of_the_editor_and_keeps_the_draft() {
         "Escape did not pause the turn"
     );
     assert_eq!(app.run.as_ref().unwrap().state, RunState::Running);
+    // A draft typed after the manager closed is the editor's again.
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &actions);
+    assert_eq!(app.editor.text(), "y");
 }
 
 #[test]
