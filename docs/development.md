@@ -308,34 +308,36 @@ connection whose server has exited stops counting as connected.
 `quip mcp disable notes` applies at the next dispatch check. A request already
 admitted can finish within its deadline.
 
-The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
+The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review is planned separately.
 
-Local protocol 4 adds a per-chat MCP request for the `/mcp` manager, which the
+The local protocol has a per-chat MCP request for the `/mcp` manager, which the
 terminal does not send yet. Each answer is the chat's view after the request:
 every configured server with its state (disabled, starting, connecting,
 connected, disconnected, failed with its error, or unavailable with the
 reason), its command line, or its URL without userinfo and with each query
-value shown as `…`, a connect attempt number, and the tools it offers under
-the names its server gave. A view can connect the chat's enabled servers. Such
-a connect runs in the background for up to 30 seconds and holds no lock a turn
-waits on: a turn waits at most 3 seconds for it, once, and otherwise leaves
-the server out of its model requests until it finishes. A view never retries a
-server whose connection failed. Reconnect closes the chat's session and
-connects again; a retried Reconnect that names an earlier attempt does
-nothing. Applying the saved enabled flag connects an enabled server, or closes
-a disabled one at once, after which its advertised tools are refused. A view
-can also mark the chat's sessions used, which keeps them open and their
-failures recorded; when a server announced that its tools changed, it lists
-them again. Child chats, and root chats without full agent permissions, see
-every server as unavailable with the reason; widened permissions apply at the
-next view. A stopping daemon answers only views that connect nothing. A daemon
-refuses every request from a client of another protocol version except
-lifecycle requests, so run `quip restart` after updating. A daemon started
-without an inference endpoint answers with an empty view that says it runs no
-MCP servers. Both refuse an unknown chat, and a deleted chat as binding it
-does. A connection must bind an ephemeral chat before sending it this request,
-as for other commands, and an ephemeral chat's failures show without their
-text.
+value shown as `…`, a connect attempt number that only the chat's own connects
+advance, and the tools it offers under the names its server gave. A view can
+connect the chat's enabled servers. Such a connect runs in the background for
+up to 30 seconds and holds no lock a turn waits on: a turn waits at most 3
+seconds for it, once, and otherwise leaves the server out of its model requests
+until it finishes. A view never retries a server whose connection failed.
+Reconnect closes the chat's session and connects again; a retried Reconnect
+that names an earlier attempt does nothing. When a newer connect starts before
+an older one ends, only the newer one decides the server's state, and the older
+one closes what it opened. Applying the saved enabled flag connects an enabled
+server, or closes a disabled one at once, after which its advertised tools are
+refused. A view can also mark the chat's sessions used, which keeps them open
+and their failures recorded; when a server announced that its tools changed, it
+lists them again under the same attempt number. Child chats, and root chats
+without full agent permissions, see every server as unavailable with the
+reason; widened permissions apply at the next view. A stopping daemon answers
+only views that connect nothing. A daemon refuses every request from a client
+of another protocol version except lifecycle requests, so run `quip restart`
+after updating. A daemon started without an inference endpoint answers with an
+empty view that says it runs no MCP servers. Both refuse an unknown chat, and a
+deleted chat as binding it does. A connection must bind an ephemeral chat
+before sending it this request, as for other commands, and an ephemeral chat's
+failures show without their text.
 
 ### Native extensions
 
