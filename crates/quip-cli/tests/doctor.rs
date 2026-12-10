@@ -410,3 +410,43 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
         io::ErrorKind::WouldBlock
     );
 }
+
+/// `quip --version` and the doctor name the build's commit the same way:
+/// the release, then the Git commit shortened to 12 characters, a
+/// packager's `QUIP_BUILD_COMMIT`, or `unknown` for a build outside a Git
+/// checkout (`build_identity`'s tests cover that case).
+#[test]
+fn version_and_doctor_name_the_same_build_commit() {
+    let build = quip_runtime::build_identity();
+    let expected = format!("{} ({})", env!("CARGO_PKG_VERSION"), build.short_commit());
+    let output = Command::new(env!("CARGO_BIN_EXE_quip"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("quip {expected}\n")
+    );
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let output = doctor(&paths);
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["commit"], build.short_commit());
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "version")
+        .unwrap();
+    assert_eq!(check["status"], "ok");
+    assert_eq!(check["detail"], format!("quip {expected}"));
+    let text = command(&paths).arg("doctor").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains(&format!("[ok] version  quip {expected}\n")),
+        "{text:?}"
+    );
+}

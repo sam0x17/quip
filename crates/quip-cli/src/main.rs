@@ -1,7 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
 use quip_types::*;
-use std::{io::IsTerminal, path::PathBuf, sync::Arc};
+use std::{
+    io::IsTerminal,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 
 mod agent_cli;
 mod asset_download;
@@ -24,10 +28,15 @@ mod update_cli;
 use daemon_cli::DaemonAction;
 use settings_cli::SettingsAction;
 
+/// `<version> (<commit>)`: the release and the source commit this build
+/// names, or `unknown` when it was built outside a Git checkout without
+/// `QUIP_BUILD_COMMIT`. The doctor's `version` check prints the same.
+static VERSION: LazyLock<String> = LazyLock::new(|| quip_runtime::build_identity().version_text());
+
 #[derive(Parser)]
 #[command(
     name = "quip",
-    version,
+    version = VERSION.as_str(),
     about = "Local agent runtime (development build)",
     long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. On x86_64 Linux, quip setup --linux-candidate installs the experimental RTX 4090 profile. Use quip doctor to check the installation.",
     subcommand_precedence_over_arg = true

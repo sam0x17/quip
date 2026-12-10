@@ -29,10 +29,13 @@ pub fn build_identity() -> BuildIdentity {
 
 impl BuildIdentity {
     fn new(version: &'static str, commit: &'static str) -> Self {
-        Self {
-            version,
-            commit: (!commit.is_empty()).then_some(commit),
-        }
+        Self::from_parts(version, (!commit.is_empty()).then_some(commit))
+    }
+
+    /// An identity with this version and commit, such as one a test needs
+    /// for a build without Git metadata.
+    pub const fn from_parts(version: &'static str, commit: Option<&'static str>) -> Self {
+        Self { version, commit }
     }
 
     pub fn version(&self) -> &'static str {
@@ -43,20 +46,31 @@ impl BuildIdentity {
     pub fn commit(&self) -> Option<&'static str> {
         self.commit
     }
+
+    /// The commit as people read it: a Git commit ID shortened to 12
+    /// characters, a packager's name as given, or `unknown`.
+    pub fn short_commit(&self) -> &'static str {
+        match self.commit {
+            Some(commit) if commit.len() > 12 && commit.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                &commit[..12]
+            }
+            Some(commit) => commit,
+            None => "unknown",
+        }
+    }
+
+    /// `<version> (<commit>)`, which `quip --version` prints after the
+    /// program name.
+    pub fn version_text(&self) -> String {
+        format!("{} ({})", self.version, self.short_commit())
+    }
 }
 
 /// `quip <version> (<commit>)`, with a Git commit ID shortened to 12
 /// characters, or `quip <version> (unknown)`.
 impl fmt::Display for BuildIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let commit = match self.commit {
-            Some(commit) if commit.len() > 12 && commit.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                &commit[..12]
-            }
-            Some(commit) => commit,
-            None => "unknown",
-        };
-        write!(formatter, "quip {} ({commit})", self.version)
+        write!(formatter, "quip {}", self.version_text())
     }
 }
 
@@ -176,6 +190,10 @@ mod tests {
         assert_eq!(
             identity(source.commit).to_string(),
             "quip 0.1.0-test (unknown)"
+        );
+        assert_eq!(
+            BuildIdentity::from_parts("0.1.0-test", None).version_text(),
+            "0.1.0-test (unknown)"
         );
 
         // Unreadable or malformed metadata is unknown too, never an error.

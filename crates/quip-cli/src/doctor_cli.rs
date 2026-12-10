@@ -58,6 +58,8 @@ struct Check {
 #[derive(Serialize)]
 struct Report {
     version: &'static str,
+    /// The source commit `quip --version` names, or `unknown`.
+    commit: &'static str,
     os: &'static str,
     architecture: &'static str,
     checks: Vec<Check>,
@@ -101,12 +103,15 @@ pub(crate) async fn run(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let executable = env::current_exe()?;
+    let build = quip_runtime::build_identity();
     let mut report = Report {
-        version: env!("CARGO_PKG_VERSION"),
+        version: build.version(),
+        commit: build.short_commit(),
         os: env::consts::OS,
         architecture: env::consts::ARCH,
         checks: Vec::new(),
     };
+    report.record("version", Status::Ok, build.to_string());
     let (status, detail) = tokio::task::spawn_blocking(host_check).await?;
     report.record("managed_backend_host", status, detail);
     check_tools(&mut report, &executable);
@@ -813,6 +818,7 @@ mod tests {
         };
         let mut report = Report {
             version: "test",
+            commit: "unknown",
             os: "linux",
             architecture: "x86_64",
             checks: Vec::new(),
@@ -937,6 +943,7 @@ mod tests {
     fn the_doctor_explains_a_saved_previous_default_output_pin() {
         let mut report = Report {
             version: "test",
+            commit: "unknown",
             os: "linux",
             architecture: "x86_64",
             checks: Vec::new(),
