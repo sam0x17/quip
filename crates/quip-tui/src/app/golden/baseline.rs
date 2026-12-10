@@ -223,6 +223,8 @@ fn run(session: &Session, state: RunState) -> Run {
         reason: None,
         pause_requested: false,
         pause_reason: None,
+        final_response: None,
+        model_retry: None,
     }
 }
 
@@ -423,9 +425,12 @@ fn walk(
             call_id: BUILD_CALL.into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": BUILD }).to_string(),
+            arguments_offset: 0,
         }],
         usage: TokenUsage::default(),
         truncated: false,
+        text_offset: 0,
+        thinking_offset: 0,
     }));
     walk.check("01b-bash-running");
 

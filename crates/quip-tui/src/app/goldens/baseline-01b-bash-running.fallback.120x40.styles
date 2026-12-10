@@ -1,10 +1,10 @@
 cursor hidden
-0 1..23 fg=red
-0 23..24 fg=red reversed
-0 24..25 fg=red
-1 1..23 fg=green
-1 23..28 fg=green reversed
-1 28..29 fg=green
+0 1..23 fg=i1
+0 23..24 fg=i1 reversed
+0 24..25 fg=i1
+1 1..23 fg=i2
+1 23..28 fg=i2 reversed
+1 28..29 fg=i2
 2 1..5 dim
 3 1..28 dim
 4 1..25 dim
@@ -12,7 +12,7 @@ cursor hidden
 6 1..8 dim
 9 0..120 dim italic
 12 1..6 bold
-12 7..15 fg=magenta
+12 7..15 fg=i5
 14 1..38 dim
 15 1..38 dim
 16 1..38 dim

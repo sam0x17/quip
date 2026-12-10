@@ -447,17 +447,19 @@ cursor hidden
 178 1..53 fg=#9d9d9d bg=#1b3119
 178 53..120 bg=#1b3119
 179 0..120 bg=#1b3119
-181 0..120 fg=#9d9d9d bg=#3f1a3e
-182 0..1 fg=#9d9d9d bg=#3f1a3e
+181 0..120 bg=#3f1a3e
+182 0..1 bg=#3f1a3e
 182 1..15 fg=#e45be2 bg=#3f1a3e bold
-182 15..120 fg=#9d9d9d bg=#3f1a3e
-183 0..120 fg=#9d9d9d bg=#3f1a3e
-184 0..1 fg=#9d9d9d bg=#3f1a3e
+182 15..120 bg=#3f1a3e
+183 0..120 bg=#3f1a3e
+184 0..1 bg=#3f1a3e
 184 1..38 fg=#e45be2 bg=#3f1a3e bold
-184 38..120 fg=#9d9d9d bg=#3f1a3e
-185 0..120 fg=#9d9d9d bg=#3f1a3e
-186 0..120 fg=#9d9d9d bg=#3f1a3e
-187 0..120 fg=#9d9d9d bg=#3f1a3e
+184 38..120 bg=#3f1a3e
+185 0..120 bg=#3f1a3e
+186 0..1 bg=#3f1a3e
+186 1..32 fg=#9d9d9d bg=#3f1a3e
+186 32..120 bg=#3f1a3e
+187 0..120 bg=#3f1a3e
 189 1..12 fg=#969696 italic
 191 47..55 bold
 193 1..24 fg=#7f7f7f

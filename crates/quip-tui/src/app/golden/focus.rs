@@ -11,11 +11,16 @@
 use super::{super::*, Goldens, compact::*};
 use crate::{
     app::focus::NOTHING_TO_INSPECT,
-    palette::{TestPalette, role},
+    palette::{InstalledPalette, TestPalette, role},
     terminal::{InlinePlan, model::Replay},
 };
 use crossterm::event::KeyEvent;
-use ratatui::{Terminal, backend::TestBackend, style::Modifier, text::Line};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    style::{Color, Modifier, Style},
+    text::Line,
+};
 
 const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
 
@@ -28,6 +33,14 @@ fn alt_o(app: &mut App, actions: &mpsc::Sender<Action>) {
         KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT),
         actions,
     );
+}
+
+/// The dark palette with a `selectedBg` of its own. Its system theme gives
+/// `selectedBg` the user message's background, which no item focus lands
+/// on, and these tests find the focus by its background, so a prompt on
+/// screen would otherwise count as focused.
+fn distinct_selection() -> InstalledPalette {
+    TestPalette::Dark.install_with("selectedBg", Style::new().bg(Color::Rgb(0x50, 0x2a, 0x2a)))
 }
 
 /// The text of the screen rows the focus highlights, trimmed, without the
@@ -286,7 +299,7 @@ fn item_focus_opens_a_group_and_moves_into_its_boxes() {
 /// Pi's abort. A live row opens into Pi's pending box and returns.
 #[test]
 fn esc_leaves_item_focus_without_aborting_a_running_turn() {
-    let _palette = TestPalette::Dark.install();
+    let _palette = distinct_selection();
     let (width, height) = (120, 40);
     let (actions, mut sent) = mpsc::channel(16);
     let mut app = attached(COUNT + 1);
@@ -468,7 +481,7 @@ fn selected_rows(lines: &[Line<'static>]) -> Vec<String> {
 /// draw the terminal shows exactly the document.
 #[test]
 fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
-    let _palette = TestPalette::Dark.install();
+    let _palette = distinct_selection();
     let (width, height) = (120, 40);
     let mut app = attached(TURN);
     app.fullscreen = false;
@@ -663,7 +676,7 @@ impl Regular {
 /// Ctrl+O, draws them without it, and quitting rewrites none of them.
 #[test]
 fn regular_mode_leaving_an_item_in_scrollback_takes_no_reprint() {
-    let _palette = TestPalette::Dark.install();
+    let _palette = distinct_selection();
     let (actions, mut asked) = mpsc::channel(16);
 
     for leave in [KeyCode::Esc, KeyCode::Char('x')] {

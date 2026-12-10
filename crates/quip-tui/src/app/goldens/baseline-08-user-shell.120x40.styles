@@ -1,6 +1,8 @@
 cursor hidden
-0 0..120 fg=#9d9d9d bg=#3f1a3e
-1 0..120 fg=#9d9d9d bg=#3f1a3e
+0 0..1 bg=#3f1a3e
+0 1..32 fg=#9d9d9d bg=#3f1a3e
+0 32..120 bg=#3f1a3e
+1 0..120 bg=#3f1a3e
 3 0..120 fg=#969696 italic
 5 47..55 bold
 7 1..23 fg=#7f7f7f

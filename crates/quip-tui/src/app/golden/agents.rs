@@ -136,8 +136,8 @@ impl Chat {
     ) -> &mut Self {
         self.mails += 1;
         let id: MailId = self.own(4, self.mails);
-        let item = AgentInboxItem {
-            item: MailItem {
+        let item = AgentInboxItem::new(
+            MailItem {
                 sequence: self.mails,
                 mail: AgentMail {
                     id,
@@ -149,13 +149,13 @@ impl Chat {
                     attachments: Vec::new(),
                 },
             },
-            context: origin.map(|origin| AgentMailContext {
-                id,
-                correlation_id: id,
-                origin,
-            }),
-        };
-        self.push(NodePayload::AgentMail { items: vec![item] })
+            origin.map(|origin| AgentMailContext::new(id, id, origin)),
+        );
+        self.push(NodePayload::AgentMail {
+            items: vec![item],
+            framing: None,
+            envelope: None,
+        })
     }
 
     /// An app attached to the chat, with `names` from the worker and the

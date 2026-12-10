@@ -303,6 +303,9 @@ fn click(app: &mut App, actions: &mpsc::Sender<Action>, width: u16, height: u16,
         found = shown(&mut terminal, app);
     }
     let row = found.unwrap_or_else(|| panic!("no screen row shows {on:?}"));
+    // A click a while after the last one: two on the same word within Pi's
+    // click interval are a double-click, which selects the word instead.
+    app.selection.reset();
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),
@@ -522,6 +525,8 @@ pub(super) fn run_count(app: &mut App) {
         reason: None,
         pause_requested: false,
         pause_reason: None,
+        final_response: None,
+        model_retry: None,
     };
     app.update(Update::Run(Some(run.clone())));
     app.update(Update::Preview(TurnPreview {
@@ -536,9 +541,12 @@ pub(super) fn run_count(app: &mut App) {
             call_id: call_id.clone(),
             name: name.clone(),
             arguments: arguments.to_string(),
+            arguments_offset: 0,
         }],
         usage: TokenUsage::default(),
         truncated: false,
+        text_offset: 0,
+        thinking_offset: 0,
     }));
 }
 
@@ -648,6 +656,8 @@ fn queued(reads: usize) -> App {
         reason: None,
         pause_requested: false,
         pause_reason: None,
+        final_response: None,
+        model_retry: None,
     };
     app.update(Update::Run(Some(run.clone())));
     app.update(Update::Preview(TurnPreview {
@@ -662,9 +672,12 @@ fn queued(reads: usize) -> App {
             call_id: "call_test".into(),
             name: "bash".into(),
             arguments: r#"{"command":"cargo test"}"#.into(),
+            arguments_offset: 0,
         }],
         usage: TokenUsage::default(),
         truncated: false,
+        text_offset: 0,
+        thinking_offset: 0,
     }));
     app
 }
@@ -714,6 +727,7 @@ fn only_the_executing_call_counts_its_time() {
         call_id: "call_read_0".into(),
         name: "read".into(),
         arguments: r#"{"path":"src/file_0.rs"}"#.into(),
+        arguments_offset: 0,
     }];
     app.update(Update::Preview(preview));
     screen_text(&mut app, 80, 24);

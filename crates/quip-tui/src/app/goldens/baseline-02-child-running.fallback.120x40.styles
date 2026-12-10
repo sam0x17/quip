@@ -22,7 +22,7 @@ cursor hidden
 25 1..51 dim
 27 0..120 dim italic
 30 1..11 bold
-30 12..20 fg=magenta
+30 12..20 fg=i5
 32 1..29 dim
 35 0..120 fg=i5
 36 0..1 reversed
