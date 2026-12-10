@@ -604,6 +604,12 @@ struct LinuxProbe {
 }
 
 fn linux_probe(script: LinuxScript) -> LinuxProbe {
+    linux_probe_on(script, true)
+}
+
+/// [`linux_probe`] on a qualified GPU, or on one that
+/// `allow_unqualified_gpu` accepted.
+fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
     let clock = Arc::new(ManualClock::at(Duration::from_secs(1_000)));
     let world = Arc::new(Mutex::new(LinuxWorld {
         script: script.clone(),
@@ -627,6 +633,7 @@ fn linux_probe(script: LinuxScript) -> LinuxProbe {
             quantizations: Vec::new(),
             prediction: script.prediction,
             last_swap_out_bytes: None,
+            qualified_gpu,
         },
     );
     LinuxProbe { world, measurement }
@@ -1388,6 +1395,31 @@ async fn a_linux_probe_on_the_qualification_coefficients_loads_once_at_184_320()
     let load = &report.steps[0];
     assert_eq!(load.load.as_ref().unwrap().cold, None);
     assert_eq!(load.decode_tokens_per_second, Some(120));
+}
+
+#[tokio::test]
+async fn a_linux_probe_on_an_unqualified_gpu_says_so_in_the_receipt() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe_on(LinuxScript::default(), false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-unqualified", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 184_320);
+    assert!(
+        receipt
+            .method
+            .starts_with("quip-probe v1 llama Q3_K_M on an unqualified GPU k=1: validated 184320"),
+        "{}",
+        receipt.method
+    );
 }
 
 #[tokio::test]

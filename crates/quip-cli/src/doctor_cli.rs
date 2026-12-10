@@ -126,7 +126,14 @@ pub(crate) async fn run(
         checks: Vec::new(),
     };
     report.record("version", Status::Ok, build.to_string());
-    let (status, detail) = tokio::task::spawn_blocking(host_check).await?;
+    // The GPU options of the configured profile, so doctor checks the GPU
+    // the engine would select; settings doctor cannot read check the default.
+    let gpu = SettingsStore::open(&paths.config)
+        .ok()
+        .and_then(|store| store.load().ok())
+        .map(|snapshot| snapshot.settings.execution.gpu_options())
+        .unwrap_or_default();
+    let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu)).await?;
     report.record("managed_backend_host", status, detail);
     check_tools(&mut report, &executable);
     let (daemon, service) = tokio::join!(
@@ -188,7 +195,7 @@ pub(crate) async fn run(
 
 /// Whether this host meets the managed backend's requirements. On Linux it
 /// runs the bounded `nvidia-smi` queries, so it runs off the async runtime.
-fn host_check() -> (Status, String) {
+fn host_check(gpu: quip_runtime::capacity::host::EligibilityOptions) -> (Status, String) {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         match provision::probe_host() {
             Ok(host) => (
@@ -207,7 +214,7 @@ fn host_check() -> (Status, String) {
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         (
             Status::Notice,
-            candidate_host_detail(&quip_runtime::engine::candidate_host()),
+            candidate_host_detail(&quip_runtime::engine::candidate_host(gpu)),
         )
     } else {
         (

@@ -156,8 +156,10 @@ pub(crate) async fn preflight(args: &SetupArgs) -> Result<()> {
         if !args.linux_candidate {
             return Err("managed Linux inference is in hardware qualification; use quip setup --linux-candidate to install the RTX 4090 candidate".into());
         }
-        let host =
-            tokio::task::spawn_blocking(quip_runtime::engine::check_candidate_host).await??;
+        let host = tokio::task::spawn_blocking(|| {
+            quip_runtime::engine::check_candidate_host(Default::default())
+        })
+        .await??;
         for notice in &host.notices {
             eprintln!("Notice: {notice}");
         }

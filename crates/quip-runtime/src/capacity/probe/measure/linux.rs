@@ -43,6 +43,9 @@ pub struct LinuxProbeInputs {
     pub prediction: LoadPrediction,
     /// The swap the last cold load caused, from the previous report.
     pub last_swap_out_bytes: Option<u64>,
+    /// The GPU is a qualified model. A measurement on a GPU that
+    /// `allow_unqualified_gpu` accepted says so in its receipt's method.
+    pub qualified_gpu: bool,
 }
 
 /// Measures a GPU's ceiling with probe llama.cpp routers, one load each.
@@ -587,7 +590,11 @@ where
                 overhead_points,
                 bytes_per_token: search.bytes_per_token(),
             }),
-            method_label: format!("llama {}", self.inputs.quantization),
+            method_label: if self.inputs.qualified_gpu {
+                format!("llama {}", self.inputs.quantization)
+            } else {
+                format!("llama {} on an unqualified GPU", self.inputs.quantization)
+            },
             method_summary,
         })
     }

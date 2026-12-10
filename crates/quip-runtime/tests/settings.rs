@@ -562,6 +562,42 @@ fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
 }
 
 #[test]
+fn the_unqualified_gpu_choice_is_saved_only_when_set() {
+    use quip_runtime::settings::ManagedLlamaSettings;
+    let encode = |allow_unqualified_gpu| {
+        Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+                allow_unqualified_gpu,
+                ..ManagedLlamaSettings::default()
+            }),
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap()
+    };
+    // Files without the choice stay readable by builds that predate it.
+    let qualified = encode(false);
+    assert!(!qualified.contains("allow_unqualified_gpu"), "{qualified}");
+    let decoded = Settings::from_toml(&qualified).unwrap();
+    assert!(!decoded.execution.gpu_options().allow_unqualified_gpu);
+
+    let unqualified = encode(true);
+    assert!(
+        unqualified.contains("allow_unqualified_gpu = true"),
+        "{unqualified}"
+    );
+    let decoded = Settings::from_toml(&unqualified).unwrap();
+    assert!(decoded.execution.gpu_options().allow_unqualified_gpu);
+    // Other backends always select only a qualified GPU.
+    assert!(
+        !Settings::default()
+            .execution
+            .gpu_options()
+            .allow_unqualified_gpu
+    );
+}
+
+#[test]
 fn malformed_or_unsupported_documents_leave_the_previous_file_unchanged() {
     let fixture = Fixture::new();
     let store = fixture.store();

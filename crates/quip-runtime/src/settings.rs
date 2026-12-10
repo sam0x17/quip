@@ -179,6 +179,10 @@ pub enum ExecutionSettings {
 /// default, including later measured changes. An explicit value stays in the
 /// file and is a pin, even when it equals the default. Builds from before
 /// pins read both keys the same way, so a binary rollback needs no edit.
+///
+/// `allow_unqualified_gpu`, which `quip setup --allow-unqualified-gpu`
+/// saves, is written only when set. Builds before it refuse a file that sets
+/// it, so remove the line before rolling back to one.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ManagedLlamaSettings {
@@ -195,6 +199,11 @@ pub struct ManagedLlamaSettings {
     pub output_tokens: Option<u32>,
     pub max_active_runs: usize,
     pub replay_thinking: bool,
+    /// Run on an NVIDIA GPU that meets every requirement but is not a
+    /// qualified model. Setup, the engine and the probe then select the GPU
+    /// the same way, and a measurement on it says it is unqualified.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unqualified_gpu: bool,
 }
 
 impl Default for ManagedLlamaSettings {
@@ -206,6 +215,7 @@ impl Default for ManagedLlamaSettings {
             output_tokens: None,
             max_active_runs: default_active_runs(),
             replay_thinking: true,
+            allow_unqualified_gpu: false,
         }
     }
 }
@@ -223,6 +233,13 @@ impl ManagedLlamaSettings {
     /// 32,768-token default saved it explicitly beside the context, and it
     /// is kept and explained the same way.
     pub const PREVIOUS_DEFAULT_OUTPUT_TOKENS: u32 = 1_024;
+
+    /// How setup, the engine and the probe choose this profile's GPU.
+    pub fn gpu_options(&self) -> crate::capacity::host::EligibilityOptions {
+        crate::capacity::host::EligibilityOptions {
+            allow_unqualified_gpu: self.allow_unqualified_gpu,
+        }
+    }
 
     /// The context pin, or the shipped default that an automatic context
     /// falls back to without a matching capacity receipt.
@@ -944,6 +961,15 @@ impl ExecutionSettings {
             Self::ManagedOmlx(managed) => Some(&managed.model),
             Self::ManagedLlamaCpp(managed) => Some(&managed.model),
             _ => None,
+        }
+    }
+
+    /// How the managed llama.cpp profile chooses its GPU, or the default
+    /// options, which allow only a qualified GPU, for any other backend.
+    pub fn gpu_options(&self) -> crate::capacity::host::EligibilityOptions {
+        match self {
+            Self::ManagedLlamaCpp(managed) => managed.gpu_options(),
+            _ => Default::default(),
         }
     }
 }

@@ -14,7 +14,7 @@ use quip_runtime::{
     Client, RuntimeError, RuntimePaths, Settings, SettingsError, SettingsStore,
     capacity::{
         CapacityTarget, ProbeMeasurements, ReceiptLookup, grouped,
-        host::{EligibilityOptions, HostFacts, NvidiaSmi},
+        host::{HostFacts, NvidiaSmi},
         plan::{PlanContext, ProbePlan},
         read_probe_run,
     },
@@ -363,7 +363,7 @@ fn build_plan(paths: &RuntimePaths, settings: &Settings) -> ProbePlan {
         config_dir: &paths.config,
         facts: &facts,
         gpus: &gpus,
-        options: EligibilityOptions::default(),
+        options: settings.execution.gpu_options(),
         quip_process: &|pid| runs_managed_llama(&paths.state, pid),
     })
 }

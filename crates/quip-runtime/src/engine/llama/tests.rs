@@ -38,6 +38,7 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
         overhead: Some(crate::capacity::plan::QWEN4_B13085_OVERHEAD),
         backend: "fixture-backend".into(),
         working_directory: directory(&state.join("generation-1")),
+        gpu: Default::default(),
     }
 }
 
@@ -45,6 +46,7 @@ pub(super) fn device(read: GpuRead) -> GpuDevice {
     GpuDevice {
         uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
         driver: "580.95.05".into(),
+        qualified: true,
         read,
     }
 }

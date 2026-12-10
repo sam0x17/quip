@@ -70,7 +70,7 @@ impl ManagedLlamaPlan {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return Ok(None);
         };
-        let host = check_candidate_host()
+        let host = check_candidate_host(managed.gpu_options())
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
         settings.validate()?;
         if !exec_helper.is_absolute() || !exec_helper.is_file() {
@@ -146,6 +146,11 @@ impl ManagedLlamaPlan {
     /// preflight.
     pub(crate) fn installed(&self) -> (&'static CatalogEntry, GgufTier) {
         (self.catalog, self.tier)
+    }
+
+    /// How the profile's routers choose their GPU.
+    pub(crate) fn gpu_options(&self) -> EligibilityOptions {
+        self.managed.gpu_options()
     }
 
     /// The weights and projector files a probe load reads.
@@ -225,6 +230,7 @@ impl ManagedLlamaPlan {
             ),
             backend: linux_provision::environment_identity(),
             working_directory: work,
+            gpu: self.managed.gpu_options(),
         }
     }
 
@@ -376,21 +382,18 @@ pub fn runs_managed_llama(state_dir: &Path, pid: u32) -> bool {
 }
 
 /// This host against the RTX 4090 qualification profile: x86_64 Linux,
-/// 60 GiB of system RAM and a qualified GPU, with every unmet requirement and
-/// every notice, such as a GPU that drives a display.
-pub fn candidate_host() -> Eligibility {
-    Eligibility::llama(
-        &HostFacts::detect(),
-        &NvidiaSmi::system(),
-        EligibilityOptions::default(),
-    )
+/// 60 GiB of system RAM and a qualified GPU, or with `options` any GPU that
+/// meets the requirements, with every unmet requirement and every notice,
+/// such as a GPU that drives a display.
+pub fn candidate_host(options: EligibilityOptions) -> Eligibility {
+    Eligibility::llama(&HostFacts::detect(), &NvidiaSmi::system(), options)
 }
 
 /// Check the RTX 4090 qualification profile before downloads. The eligible
 /// outcome carries the notices for the caller to show; the error lists every
 /// unmet requirement with the required and found values.
-pub fn check_candidate_host() -> std::io::Result<Eligibility> {
-    candidate_host()
+pub fn check_candidate_host(options: EligibilityOptions) -> std::io::Result<Eligibility> {
+    candidate_host(options)
         .into_result()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::Unsupported, error))
 }

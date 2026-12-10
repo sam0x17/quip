@@ -17,6 +17,9 @@ pub(super) struct NvidiaGpu {
     uuid: String,
     driver: String,
     total_mib: Option<u64>,
+    /// A qualified model, rather than one the
+    /// [`EligibilityOptions::allow_unqualified_gpu`] setting accepts.
+    qualified: bool,
     inventory: Arc<dyn GpuInventory>,
 }
 
@@ -56,11 +59,10 @@ impl GpuState {
 }
 
 impl NvidiaGpu {
-    /// The qualified GPU with the lowest UUID, from the system's
-    /// `nvidia-smi`. No setting allows an unqualified GPU yet, so the engine
-    /// selects with the default options, as setup's eligibility check does.
-    pub(super) fn select() -> Result<Self, LlamaError> {
-        Self::select_from(Arc::new(NvidiaSmi::system()), EligibilityOptions::default())
+    /// The GPU the system's `nvidia-smi` reports that `options` select, the
+    /// same options setup's eligibility check used.
+    pub(super) fn select(options: EligibilityOptions) -> Result<Self, LlamaError> {
+        Self::select_from(Arc::new(NvidiaSmi::system()), options)
     }
 
     /// The GPU [`GpuRequirements::select`](crate::capacity::host::GpuRequirements::select)
@@ -80,8 +82,13 @@ impl NvidiaGpu {
             uuid: device.uuid.clone(),
             driver: device.driver.clone().ok_or(LlamaError::GpuUnavailable)?,
             total_mib: device.memory_total_mib,
+            qualified: LLAMA_GPU.is_qualified_model(&device.name),
             inventory,
         })
+    }
+
+    pub(super) fn qualified(&self) -> bool {
+        self.qualified
     }
 
     pub(super) fn uuid(&self) -> &str {
@@ -359,6 +366,28 @@ mod tests {
         };
         let gpu = NvidiaGpu::select_from(Arc::new(gpus), EligibilityOptions::default()).unwrap();
         assert_eq!((gpu.uuid(), gpu.driver()), (SELECTED, "580.95.05"));
+        assert!(gpu.qualified());
+        let ada = FakeGpus {
+            devices: vec![device(
+                OTHER,
+                "NVIDIA RTX 6000 Ada Generation",
+                "8.9",
+                49_140,
+                "595.91.07",
+            )],
+            ..FakeGpus::default()
+        };
+        let ada = Arc::new(ada);
+        assert!(matches!(
+            NvidiaGpu::select_from(ada.clone(), EligibilityOptions::default()),
+            Err(LlamaError::GpuUnavailable)
+        ));
+        let allowed = EligibilityOptions {
+            allow_unqualified_gpu: true,
+        };
+        let gpu = NvidiaGpu::select_from(ada, allowed).unwrap();
+        assert_eq!(gpu.uuid(), OTHER);
+        assert!(!gpu.qualified());
         let none = FakeGpus {
             devices: vec![device(
                 OTHER,

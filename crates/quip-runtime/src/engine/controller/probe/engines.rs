@@ -135,7 +135,7 @@ impl DaemonMeasurement {
                         VramModel::for_tier(quant, ProjectorPlacement::Pinned, overhead)
                     })
                     .ok_or("the installed quantization has no GPU memory model")?;
-                let gpu = crate::engine::llama::probe_gpu_uuid()
+                let (gpu, qualified_gpu) = crate::engine::llama::probe_gpu(llama.gpu_options())
                     .await
                     .map_err(|error| error.to_string())?;
                 let model_limit = target.model_limit.unwrap_or(target.configured);
@@ -192,6 +192,7 @@ impl DaemonMeasurement {
                     quantizations,
                     prediction,
                     last_swap_out_bytes,
+                    qualified_gpu,
                 };
                 let engines = LlamaProbeEngines {
                     plan: plan.clone(),

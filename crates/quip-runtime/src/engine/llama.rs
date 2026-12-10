@@ -18,7 +18,10 @@ pub use probe::{
     ProbeRouter, RouterMemory,
 };
 
-use crate::capacity::plan::{OverheadEstimate, VramModel};
+use crate::capacity::{
+    host::EligibilityOptions,
+    plan::{OverheadEstimate, VramModel},
+};
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
 use quip_models::EndpointConfig;
@@ -77,6 +80,8 @@ pub struct LlamaConfig {
     pub backend: String,
     /// An existing, empty, owner-only directory for this generation.
     pub working_directory: PathBuf,
+    /// Which GPU the router may load on, from the profile's settings.
+    pub gpu: EligibilityOptions,
 }
 
 type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -88,6 +93,8 @@ type GpuRead = Arc<dyn Fn(u32) -> Result<gpu::GpuState, String> + Send + Sync>;
 struct GpuDevice {
     uuid: String,
     driver: String,
+    /// A qualified model, not one the settings accept as unqualified.
+    qualified: bool,
     read: GpuRead,
 }
 
@@ -101,12 +108,12 @@ enum Launch {
 }
 
 impl GpuDevice {
-    /// The supported GPU of this host, which full offload uses.
-    async fn select() -> Result<Self, LlamaError> {
+    /// The GPU of this host that `options` select, which full offload uses.
+    async fn select(options: EligibilityOptions) -> Result<Self, LlamaError> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(LlamaError::UnsupportedPlatform);
         }
-        let gpu = tokio::task::spawn_blocking(gpu::NvidiaGpu::select)
+        let gpu = tokio::task::spawn_blocking(move || gpu::NvidiaGpu::select(options))
             .await
             .map_err(|_| LlamaError::GpuUnavailable)??;
         let gpu = Arc::new(gpu);
@@ -114,15 +121,18 @@ impl GpuDevice {
         Ok(Self {
             uuid: gpu.uuid().to_owned(),
             driver: gpu.driver().to_owned(),
+            qualified: gpu.qualified(),
             read: Arc::new(move |pid| reader.state(pid)),
         })
     }
 }
 
-/// The UUID of the GPU a probe router loads on, which the probe's sampler
-/// watches.
-pub(crate) async fn probe_gpu_uuid() -> Result<String, LlamaError> {
-    Ok(GpuDevice::select().await?.uuid)
+/// The GPU a probe router loads on with `options`: its UUID, which the
+/// probe's sampler watches, and whether it is a qualified model, which the
+/// receipt's method records.
+pub(crate) async fn probe_gpu(options: EligibilityOptions) -> Result<(String, bool), LlamaError> {
+    let device = GpuDevice::select(options).await?;
+    Ok((device.uuid, device.qualified))
 }
 
 /// A staged generation, ready to start.
@@ -270,7 +280,8 @@ impl Router {
 
 impl LlamaEngine {
     pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
-        Self::launch(config, Some(GpuDevice::select().await?)).await
+        let device = GpuDevice::select(config.gpu).await?;
+        Self::launch(config, Some(device)).await
     }
 
     async fn launch(config: LlamaConfig, device: Option<GpuDevice>) -> Result<Self, LlamaError> {
