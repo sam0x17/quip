@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod actions;
+pub(crate) mod conflicts;
 pub(crate) mod file;
 pub(crate) mod key;
 #[cfg(test)]

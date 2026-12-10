@@ -153,6 +153,20 @@ impl KeyId {
         (self.mods, self.base) == (other.mods, other.base)
     }
 
+    /// Whether some key press matches both keys: the same key in another spelling, a shifted
+    /// symbol with and without `shift`, or two keys a legacy terminal sends as the same bytes.
+    pub(crate) fn overlaps(&self, other: &Self, platform: &Platform) -> bool {
+        // Matching depends only on an event's modifiers and key, so an event both keys match
+        // reads as one of the keys or as one of the legacy keys.
+        let both =
+            |event: KeyEvent| self.matches(&event, platform) && other.matches(&event, platform);
+        both(press(self.mods, self.base))
+            || both(press(other.mods, other.base))
+            || LEGACY_ALIASES
+                .iter()
+                .any(|((mods, base), _)| both(press(*mods, *base)))
+    }
+
     /// Whether a key event is this key. Pi's legacy rules also apply: a legacy terminal sends
     /// some keys as bytes that crossterm reads as a different key, and Pi accepts both.
     pub(crate) fn matches(&self, event: &KeyEvent, platform: &Platform) -> bool {
@@ -229,45 +243,100 @@ fn identity(event: &KeyEvent) -> Option<(Mods, BaseKey)> {
     Some((mods, base))
 }
 
+/// A key with its modifiers.
+type Press = (Mods, BaseKey);
+
 /// The other keys Pi matches for the legacy bytes that crossterm reads as this key.
+fn legacy_aliases(mods: Mods, base: BaseKey, platform: &Platform) -> &'static [Press] {
+    if (mods, base) == (Mods::CTRL, BaseKey::Char('h')) && platform.windows_terminal {
+        return &[(Mods::CTRL, BaseKey::Backspace)];
+    }
+    LEGACY_ALIASES
+        .iter()
+        .find(|(read, _)| *read == (mods, base))
+        .map_or(&[], |(_, aliases)| aliases)
+}
+
+/// Each key crossterm reads from legacy bytes, and the other keys Pi matches for those bytes.
 ///
 /// - Control bytes: Pi's `rawCtrlChar` gives Ctrl+letter and Ctrl+`[ \ ] _ -` their control
 ///   bytes, so Tab (0x09) is also Ctrl+I, Enter (0x0D) Ctrl+M, Esc (0x1B) Ctrl+[, and
 ///   crossterm's Ctrl+4, Ctrl+5 and Ctrl+7 (0x1C, 0x1D, 0x1F) are Ctrl+\, Ctrl+] and
 ///   Ctrl+_ or Ctrl+-. A legacy line feed (0x0A, crossterm's Ctrl+J) is also Enter.
-/// - Backspace: 0x08 (crossterm's Ctrl+H) is Backspace, or Ctrl+Backspace in Windows Terminal,
-///   and ESC 0x08 (Ctrl+Alt+H) is Alt+Backspace.
+/// - Backspace: 0x08 (crossterm's Ctrl+H) is Backspace, or Ctrl+Backspace in Windows Terminal
+///   ([`legacy_aliases`]), and ESC 0x08 (Ctrl+Alt+H) is Alt+Backspace.
 /// - Alt: an ESC prefix adds Alt to each of these. ESC b, f, p and n are also Alt+Left, Right, Up
 ///   and Down, and ESC B and F Alt+Left and Right.
 ///
 /// crossterm cannot tell these bytes from the CSI-u reports of the keys it reads them as, so the
 /// aliases also apply to CSI-u terminals.
-fn legacy_aliases(mods: Mods, base: BaseKey, platform: &Platform) -> &'static [(Mods, BaseKey)] {
+const LEGACY_ALIASES: &[(Press, &[Press])] = {
     use BaseKey::*;
-    const BACKSPACE: &[(Mods, BaseKey)] = &[(Mods::NONE, Backspace)];
-    const CTRL_BACKSPACE: &[(Mods, BaseKey)] = &[(Mods::CTRL, Backspace)];
-    match (mods, base) {
-        (Mods::CTRL, Char('h')) if platform.windows_terminal => CTRL_BACKSPACE,
-        (Mods::CTRL, Char('h')) => BACKSPACE,
-        (Mods::CTRL_ALT, Char('h')) => &[(Mods::ALT, Backspace)],
-        (Mods::CTRL, Char('4')) => &[(Mods::CTRL, Char('\\'))],
-        (Mods::CTRL, Char('5')) => &[(Mods::CTRL, Char(']'))],
-        (Mods::CTRL, Char('7')) => &[(Mods::CTRL, Char('_')), (Mods::CTRL, Char('-'))],
-        (Mods::CTRL_ALT, Char('4')) => &[(Mods::CTRL_ALT, Char('\\'))],
-        (Mods::CTRL_ALT, Char('5')) => &[(Mods::CTRL_ALT, Char(']'))],
-        (Mods::CTRL_ALT, Char('7')) => &[(Mods::CTRL_ALT, Char('_')), (Mods::CTRL_ALT, Char('-'))],
-        (Mods::NONE, Tab) => &[(Mods::CTRL, Char('i'))],
-        (Mods::ALT, Tab) => &[(Mods::CTRL_ALT, Char('i'))],
-        (Mods::NONE, Enter) => &[(Mods::CTRL, Char('m'))],
-        (Mods::ALT, Enter) => &[(Mods::CTRL_ALT, Char('m'))],
-        (Mods::CTRL, Char('j')) => &[(Mods::NONE, Enter)],
-        (Mods::NONE, Escape) => &[(Mods::CTRL, Char('['))],
-        (Mods::ALT, Char('b')) | (Mods::ALT_SHIFT, Char('b')) => &[(Mods::ALT, Left)],
-        (Mods::ALT, Char('f')) | (Mods::ALT_SHIFT, Char('f')) => &[(Mods::ALT, Right)],
-        (Mods::ALT, Char('p')) => &[(Mods::ALT, Up)],
-        (Mods::ALT, Char('n')) => &[(Mods::ALT, Down)],
-        _ => &[],
+    use Mods as M;
+    &[
+        ((M::CTRL, Char('h')), &[(M::NONE, Backspace)]),
+        ((M::CTRL_ALT, Char('h')), &[(M::ALT, Backspace)]),
+        ((M::CTRL, Char('4')), &[(M::CTRL, Char('\\'))]),
+        ((M::CTRL, Char('5')), &[(M::CTRL, Char(']'))]),
+        (
+            (M::CTRL, Char('7')),
+            &[(M::CTRL, Char('_')), (M::CTRL, Char('-'))],
+        ),
+        ((M::CTRL_ALT, Char('4')), &[(M::CTRL_ALT, Char('\\'))]),
+        ((M::CTRL_ALT, Char('5')), &[(M::CTRL_ALT, Char(']'))]),
+        (
+            (M::CTRL_ALT, Char('7')),
+            &[(M::CTRL_ALT, Char('_')), (M::CTRL_ALT, Char('-'))],
+        ),
+        ((M::NONE, Tab), &[(M::CTRL, Char('i'))]),
+        ((M::ALT, Tab), &[(M::CTRL_ALT, Char('i'))]),
+        ((M::NONE, Enter), &[(M::CTRL, Char('m'))]),
+        ((M::ALT, Enter), &[(M::CTRL_ALT, Char('m'))]),
+        ((M::CTRL, Char('j')), &[(M::NONE, Enter)]),
+        ((M::NONE, Escape), &[(M::CTRL, Char('['))]),
+        ((M::ALT, Char('b')), &[(M::ALT, Left)]),
+        ((M::ALT_SHIFT, Char('b')), &[(M::ALT, Left)]),
+        ((M::ALT, Char('f')), &[(M::ALT, Right)]),
+        ((M::ALT_SHIFT, Char('f')), &[(M::ALT, Right)]),
+        ((M::ALT, Char('p')), &[(M::ALT, Up)]),
+        ((M::ALT, Char('n')), &[(M::ALT, Down)]),
+    ]
+};
+
+/// The key event a terminal that reports every key (CSI-u) sends for this modifier set and key.
+fn press(mods: Mods, base: BaseKey) -> KeyEvent {
+    let mut modifiers = KeyModifiers::NONE;
+    for (modifier, flag) in [
+        (Mods::SHIFT, KeyModifiers::SHIFT),
+        (Mods::ALT, KeyModifiers::ALT),
+        (Mods::CTRL, KeyModifiers::CONTROL),
+        (Mods::SUPER, KeyModifiers::SUPER),
+    ] {
+        if mods.contains(modifier) {
+            modifiers |= flag;
+        }
     }
+    let code = match base {
+        BaseKey::Char(ch) => KeyCode::Char(ch),
+        BaseKey::Space => KeyCode::Char(' '),
+        BaseKey::Escape => KeyCode::Esc,
+        BaseKey::Enter => KeyCode::Enter,
+        BaseKey::Tab => KeyCode::Tab,
+        BaseKey::Backspace => KeyCode::Backspace,
+        BaseKey::Delete => KeyCode::Delete,
+        BaseKey::Insert => KeyCode::Insert,
+        BaseKey::Clear => KeyCode::KeypadBegin,
+        BaseKey::Home => KeyCode::Home,
+        BaseKey::End => KeyCode::End,
+        BaseKey::PageUp => KeyCode::PageUp,
+        BaseKey::PageDown => KeyCode::PageDown,
+        BaseKey::Up => KeyCode::Up,
+        BaseKey::Down => KeyCode::Down,
+        BaseKey::Left => KeyCode::Left,
+        BaseKey::Right => KeyCode::Right,
+        BaseKey::F(n) => KeyCode::F(n),
+    };
+    KeyEvent::new(code, modifiers)
 }
 
 /// Pi's `formatKeyText`: each `/`-separated key and each `+`-separated part of it is shown as
@@ -386,6 +455,79 @@ mod tests {
         assert!(!key("shift+!").matches(&plain, &platform));
         // `-` is not a shifted symbol.
         assert!(!key("-").matches(&event(KeyCode::Char('-'), KeyModifiers::SHIFT), &platform));
+    }
+
+    #[test]
+    fn keys_overlap_when_one_press_matches_both() {
+        let plain = Platform::default();
+        let windows_terminal = Platform {
+            windows_terminal: true,
+            ..Platform::default()
+        };
+        for (a, b) in [
+            ("esc", "escape"),
+            ("ctrl+shift+p", "shift+ctrl+p"),
+            ("!", "shift+!"),
+            ("tab", "ctrl+i"),
+            ("enter", "ctrl+m"),
+            ("enter", "ctrl+j"),
+            ("escape", "ctrl+["),
+            ("alt+left", "alt+b"),
+            ("alt+left", "alt+shift+b"),
+            ("alt+up", "alt+p"),
+            // Neither is the key crossterm reads: both are the legacy byte 0x1F.
+            ("ctrl+_", "ctrl+-"),
+            ("ctrl+alt+_", "ctrl+alt+-"),
+        ] {
+            assert!(key(a).overlaps(&key(b), &plain), "{a} {b}");
+            assert!(key(b).overlaps(&key(a), &plain), "{b} {a}");
+        }
+        for (a, b) in [
+            ("ctrl+p", "ctrl+shift+p"),
+            ("-", "shift+-"),
+            ("tab", "shift+tab"),
+            ("alt+right", "alt+b"),
+            ("k", "super+k"),
+            ("ctrl+backspace", "backspace"),
+        ] {
+            assert!(!key(a).overlaps(&key(b), &plain), "{a} {b}");
+        }
+        assert!(key("ctrl+h").overlaps(&key("backspace"), &plain));
+        assert!(!key("ctrl+h").overlaps(&key("ctrl+backspace"), &plain));
+        assert!(!key("ctrl+h").overlaps(&key("backspace"), &windows_terminal));
+        assert!(key("ctrl+h").overlaps(&key("ctrl+backspace"), &windows_terminal));
+    }
+
+    #[test]
+    fn a_key_matches_its_own_press() {
+        let platform = Platform::default();
+        for text in [
+            "a",
+            "shift+a",
+            "ctrl+alt+shift+super+z",
+            "!",
+            "shift+!",
+            "`",
+            "ctrl++",
+            "space",
+            "shift+space",
+            "esc",
+            "return",
+            "shift+tab",
+            "clear",
+            "pageUp",
+            "ctrl+end",
+            "f1",
+            "alt+f12",
+        ] {
+            let key = key(text);
+            assert!(key.matches(&press(key.mods, key.base), &platform), "{text}");
+        }
+        for ((mods, base), aliases) in LEGACY_ALIASES {
+            let read = press(*mods, *base);
+            assert_eq!(identity(&read), Some((*mods, *base)));
+            assert!(!aliases.is_empty());
+        }
     }
 
     #[test]
