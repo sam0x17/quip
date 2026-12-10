@@ -630,6 +630,47 @@ async fn a_refresh_lets_a_goal_blocked_on_its_snapshot_run_again() {
 }
 
 #[tokio::test]
+async fn a_binding_change_returns_its_receipt_when_its_goals_cannot_be_re_evaluated() {
+    let (_provider, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let chat = chat_in(&fixture, &mut client, &gone).await;
+    fs::remove_dir(&gone).unwrap();
+    let goal = blocked_goal(&mut client, &chat).await;
+    // The goal's state can no longer be read, so re-evaluating it fails
+    // after the override has committed.
+    let state = goal_view(&mut client, chat.id, goal)
+        .await
+        .record
+        .checkpoint
+        .state;
+    fs::remove_file(fixture.paths.state.join("blobs").join(&state.sha256)).unwrap();
+    let before = current(&mut client, &chat).await;
+    let outcome = change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision: before.metadata_revision,
+            cwd: Some(fixture.cwd.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    let CommandResult::EnvironmentBound { session, .. } = &outcome.result else {
+        panic!("expected a binding receipt, got {:?}", outcome.result);
+    };
+    assert_eq!(session.metadata_revision, before.metadata_revision + 1);
+    assert_eq!(
+        current(&mut client, &chat).await.effective_cwd(),
+        fixture.cwd.to_str().unwrap()
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_temporary_chat_has_no_binding_to_change() {
     let (_provider, endpoint) = listener().await;
     let fixture = Fixture::new();

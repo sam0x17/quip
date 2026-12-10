@@ -189,7 +189,9 @@ impl Supervisor {
     /// Commit a checked refresh or override, then let what it fixed run
     /// again: goals of the chat and of each descendant it changed that were
     /// blocked on a missing directory or unusable snapshot are re-evaluated,
-    /// and the agent scheduler looks again at chats it skipped.
+    /// and the agent scheduler looks again at chats it skipped. Once the
+    /// change has committed, the reply is its receipt: a goal that cannot be
+    /// re-evaluated is logged and never turns the reply into a refusal.
     pub(super) async fn change_binding(
         &mut self,
         request: CommandRequest,
@@ -208,9 +210,7 @@ impl Supervisor {
         {
             let mut changed = descendants.clone();
             changed.push(session.id);
-            self.reevaluate_binding_blocks(changed)
-                .await
-                .map_err(store_error)?;
+            self.reevaluate_binding_blocks(changed).await;
             self.notify_agent_scheduler();
         }
         Ok(ServerResult::Command(Box::new(execution.outcome)))

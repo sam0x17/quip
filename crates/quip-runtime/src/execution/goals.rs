@@ -259,86 +259,46 @@ impl Supervisor {
     /// Make work items of `sessions`' goals that a missing directory or an
     /// unusable snapshot blocked ready again, with the controller's
     /// authority, after the chats' binding changed. An item that still
-    /// cannot run blocks again at its next admission.
-    pub(super) async fn reevaluate_binding_blocks(
-        &mut self,
-        sessions: Vec<SessionId>,
-    ) -> StoreResult<()> {
+    /// cannot run blocks again at its next admission. This never undoes the
+    /// change that led here: a goal that cannot be re-evaluated is logged by
+    /// its chat and the error's kind, and keeps its block.
+    pub(super) async fn reevaluate_binding_blocks(&mut self, sessions: Vec<SessionId>) {
         let blobs = self.blobs.clone();
-        let changed = self
+        let lookup = sessions.clone();
+        let result = self
             .journal
             .call(move |store| {
                 let mut changed = false;
-                for session in sessions {
-                    let Some(record) = store.active_goal(session)? else {
-                        continue;
-                    };
-                    if record.checkpoint.attempt.is_some() {
-                        continue;
-                    }
-                    let mut goal = read_goal(&blobs, &record)?;
-                    let blocked: Vec<_> = goal
-                        .work()
-                        .values()
-                        .filter(|item| {
-                            matches!(
-                                &item.availability,
-                                WorkAvailability::Blocked {
-                                    reason: BlockReason::Dependency { dependency, .. },
-                                } if *dependency == DependencyId::WORKING_DIRECTORY
-                                    || *dependency == DependencyId::ENVIRONMENT
-                            )
-                        })
-                        .map(|item| (item.id, item.progress.clone()))
-                        .collect();
-                    if blocked.is_empty() {
-                        continue;
-                    }
-                    let now = crate::now_ms();
-                    let result = store.execute_goal_operation(
-                        &blobs,
-                        CommandId::new(),
-                        &(record.id, record.revision, "binding_changed"),
-                        now,
-                        |tx| {
-                            let mut current = tx.get_goal(record.id)?;
-                            if current.revision != record.revision {
-                                return Err(StoreError::Conflict(
-                                    "goal changed before re-evaluation".into(),
-                                ));
-                            }
-                            for (item, progress) in blocked {
-                                current = mutate(
-                                    tx,
-                                    &blobs,
-                                    &current,
-                                    &mut goal,
-                                    Authority::Controller,
-                                    GoalCommand::Observe {
-                                        item,
-                                        progress,
-                                        availability: WorkAvailability::Ready,
-                                    },
-                                    now,
-                                )?;
-                            }
-                            Ok(())
-                        },
-                    );
-                    match result {
-                        Ok(_) => changed = true,
-                        // A goal that changed meanwhile is admitted afresh.
-                        Err(StoreError::Conflict(_)) => {}
-                        Err(error) => return Err(error),
+                let mut failed = Vec::new();
+                for session in lookup {
+                    match release_binding_blocks(store, &blobs, session) {
+                        Ok(released) => changed |= released,
+                        Err(error) => failed.push((session, error.code())),
                     }
                 }
-                Ok(changed)
+                Ok((changed, failed))
             })
-            .await?;
-        if changed {
-            self.refresh_goal_wake().await?;
+            .await;
+        let changed = match result {
+            Ok((changed, failed)) => {
+                for (session, code) in failed {
+                    binding_reevaluation_failed(session, code);
+                }
+                changed
+            }
+            Err(error) => {
+                for session in sessions {
+                    binding_reevaluation_failed(session, error.code());
+                }
+                return;
+            }
+        };
+        if changed && let Err(error) = self.refresh_goal_wake().await {
+            eprintln!(
+                "quip: the next goal wake was not read after a binding change ({:?})",
+                error.code()
+            );
         }
-        Ok(())
     }
 
     pub(super) async fn refresh_goal_wake(&mut self) -> StoreResult<()> {
@@ -711,6 +671,87 @@ fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -
         |tx| release_engine_waiters(tx, blobs, record.clone(), &mut goal, now),
     )?;
     Ok(())
+}
+
+/// Makes the work items of `session`'s goal that its directory or snapshot
+/// blocked ready again. A goal that changed meanwhile is admitted afresh.
+/// Returns whether anything changed.
+fn release_binding_blocks(
+    store: &mut Store,
+    blobs: &BlobStore,
+    session: SessionId,
+) -> StoreResult<bool> {
+    let Some(record) = store.active_goal(session)? else {
+        return Ok(false);
+    };
+    if record.checkpoint.attempt.is_some() {
+        return Ok(false);
+    }
+    let mut goal = read_goal(blobs, &record)?;
+    let blocked: Vec<_> = goal
+        .work()
+        .values()
+        .filter(|item| blocked_by_binding(&item.availability))
+        .map(|item| (item.id, item.progress.clone()))
+        .collect();
+    if blocked.is_empty() {
+        return Ok(false);
+    }
+    let now = crate::now_ms();
+    let result = store.execute_goal_operation(
+        blobs,
+        CommandId::new(),
+        &(record.id, record.revision, "binding_changed"),
+        now,
+        |tx| {
+            let mut current = tx.get_goal(record.id)?;
+            if current.revision != record.revision {
+                return Err(StoreError::Conflict(
+                    "goal changed before re-evaluation".into(),
+                ));
+            }
+            for (item, progress) in blocked {
+                current = mutate(
+                    tx,
+                    blobs,
+                    &current,
+                    &mut goal,
+                    Authority::Controller,
+                    GoalCommand::Observe {
+                        item,
+                        progress,
+                        availability: WorkAvailability::Ready,
+                    },
+                    now,
+                )?;
+            }
+            Ok(())
+        },
+    );
+    match result {
+        Ok(_) => Ok(true),
+        Err(StoreError::Conflict(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a work item waits for its chat's directory or snapshot.
+fn blocked_by_binding(availability: &WorkAvailability) -> bool {
+    matches!(
+        availability,
+        WorkAvailability::Blocked {
+            reason: BlockReason::Dependency { dependency, .. },
+        } if *dependency == DependencyId::WORKING_DIRECTORY
+            || *dependency == DependencyId::ENVIRONMENT
+    )
+}
+
+/// Logs a goal that a binding change could not re-evaluate, by its chat and
+/// the error's kind only.
+fn binding_reevaluation_failed(session: SessionId, code: ErrorCode) {
+    eprintln!(
+        "quip: the goal of chat {session} was not re-evaluated after its binding changed ({code:?})"
+    );
 }
 
 fn waits_for_engine(availability: &WorkAvailability) -> bool {
