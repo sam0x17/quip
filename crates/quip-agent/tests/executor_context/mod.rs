@@ -1,8 +1,20 @@
-//! The executor under the user's `[context]` overrides: configured budgets
-//! kept when the backend reports a smaller window.
+//! The executor under the user's `[context]` overrides: automatic compaction
+//! off, and configured budgets kept when the backend reports a smaller window.
 
 use super::*;
-use quip_agent::compaction::ContextOverrides;
+use quip_agent::{compaction::ContextOverrides, executor::AUTO_COMPACTION_OFF_REASON};
+
+fn auto_compaction_off(fixture: &mut Fixture) {
+    fixture.executor.policy = CompactionPolicy::for_capacity_with(
+        1_048_576,
+        32_768,
+        ContextOverrides {
+            automatic: false,
+            ..ContextOverrides::default()
+        },
+    )
+    .unwrap();
+}
 
 fn checkpoints(fixture: &Fixture) -> usize {
     fixture
@@ -22,6 +34,118 @@ async fn run(fixture: &Fixture) -> TurnOutcome {
     .await
     .unwrap()
     .unwrap()
+}
+
+fn blocked_without_compaction(fixture: &Fixture, outcome: TurnOutcome) {
+    assert_eq!(
+        outcome,
+        TurnOutcome::Blocked {
+            reason: AUTO_COMPACTION_OFF_REASON.into()
+        }
+    );
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Blocked);
+    assert_eq!(run.reason.as_deref(), Some(AUTO_COMPACTION_OFF_REASON));
+    assert_eq!(checkpoints(fixture), 0, "nothing may compact on its own");
+}
+
+#[tokio::test]
+async fn with_auto_compaction_off_a_request_over_the_trigger_is_sent_uncompacted() {
+    // A 64K chat ceiling compacts above 49,152 tokens. About 52,600
+    // estimated tokens are above that and, with the 8,192-token output
+    // reserve, still inside the window; about 63,400 are not.
+    for (padding, fits) in [(2_700, true), (3_300, false)] {
+        let server = FakeServer::start(if fits {
+            vec![answer("Sent without compaction.")]
+        } else {
+            Vec::new()
+        })
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        auto_compaction_off(&mut fixture);
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "ceiling-padding|".repeat(padding),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            "Continue the report.",
+        )));
+        fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            provider: fixture.executor.provider.clone(),
+            ceiling: Some(65_536),
+        }));
+        let outcome = run(&fixture).await;
+        let requests = server.finish().await;
+        if fits {
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(checkpoints(&fixture), 0);
+            assert_eq!(requests.len(), 1, "no summary request");
+            assert!(requests[0].get("tools").is_some(), "the turn's own request");
+            assert!(
+                requests[0]["messages"]
+                    .to_string()
+                    .contains(&"ceiling-padding|".repeat(padding))
+            );
+        } else {
+            blocked_without_compaction(&fixture, outcome);
+            assert!(requests.is_empty(), "no model request is sent");
+        }
+    }
+}
+
+#[tokio::test]
+async fn with_auto_compaction_off_a_counted_capacity_error_blocks() {
+    let server = FakeServer::start(vec![capacity_error()]).await;
+    let endpoint = server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap();
+    let mut fixture = Fixture::new(endpoint);
+    auto_compaction_off(&mut fixture);
+    let outcome = run(&fixture).await;
+    blocked_without_compaction(&fixture, outcome);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1, "only the count is sent");
+    assert!(requests[0].get("add_generation_prompt").is_some());
+}
+
+#[tokio::test]
+async fn with_auto_compaction_off_a_request_limit_blocks() {
+    let server = FakeServer::start(Vec::new()).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    auto_compaction_off(&mut fixture);
+    // Two images in a request that allows one: compaction would otherwise
+    // summarize everything before the newest message.
+    let mut message = Message::text(Role::User, "Compare these screenshots.");
+    for seed in 0..2_u8 {
+        let source = fixture
+            .executor
+            .blobs
+            .put(&[0x89, b'P', b'N', b'G', seed][..], "image/png", 1_024)
+            .unwrap();
+        message.content.push(ContentBlock::Image { source });
+    }
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "Send the screenshots.",
+    )));
+    fixture.append(NodePayload::Message(message));
+    fixture.executor.request_options.max_images = 1;
+    let outcome = run(&fixture).await;
+    blocked_without_compaction(&fixture, outcome);
+    assert!(server.finish().await.is_empty(), "no model request is sent");
+}
+
+#[tokio::test]
+async fn with_auto_compaction_off_a_generation_capacity_error_blocks() {
+    let server = FakeServer::start(vec![capacity_error()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    auto_compaction_off(&mut fixture);
+    let outcome = run(&fixture).await;
+    blocked_without_compaction(&fixture, outcome);
+    assert_eq!(server.finish().await.len(), 1, "no summary request");
 }
 
 /// Counts every request as `count` tokens in a `window`-token backend,

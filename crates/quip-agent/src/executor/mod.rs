@@ -58,6 +58,10 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// The reason a run blocks when its context needs compaction and automatic
+/// compaction is off, as Pi stops with `compaction.enabled = false`.
+pub const AUTO_COMPACTION_OFF_REASON: &str = "Context exceeds the model's capacity and auto-compaction is off. Run /compact, or turn on Auto-compact in /pi-settings.";
+
 pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T>> + Send + 'a>>;
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
@@ -530,7 +534,9 @@ impl Executor {
                     drop(permit);
                     return self.block(lease, reason).await;
                 }
-                if retry.compact_first && !retry.recovered_capacity {
+                // Only a compaction started this; without automatic
+                // compaction an overflow blocks before one begins.
+                if retry.compact_first && !retry.recovered_capacity && policy.automatic() {
                     retry.compact_first = false;
                     progress.phase(TurnPhase::Compacting);
                     match self
@@ -575,6 +581,10 @@ impl Executor {
                             if matches!(error, bridge::BridgeError::Limit(_))
                                 && !retry.recovered_capacity
                             {
+                                if !policy.automatic() {
+                                    drop(permit);
+                                    return self.block(lease, AUTO_COMPACTION_OFF_REASON).await;
+                                }
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
@@ -638,6 +648,10 @@ impl Executor {
                         }
                         Err(error) if error.kind == ErrorKind::Unsupported => {}
                         Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
+                            if !policy.automatic() {
+                                drop(permit);
+                                return self.block(lease, AUTO_COMPACTION_OFF_REASON).await;
+                            }
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
@@ -680,7 +694,10 @@ impl Executor {
                         }
                     }
                 }
-                if input_tokens > policy.trigger_tokens() && !retry.recovered_capacity {
+                if input_tokens > policy.trigger_tokens()
+                    && !retry.recovered_capacity
+                    && policy.automatic()
+                {
                     let reason = if fallback > policy.trigger_tokens() {
                         CompactionReason::Threshold
                     } else {
@@ -706,12 +723,12 @@ impl Executor {
                 }
                 if input_tokens.saturating_add(policy.output_tokens) > policy.context_window {
                     drop(permit);
-                    return self
-                        .block(
-                            lease,
-                            "context still exceeds model capacity after compaction",
-                        )
-                        .await;
+                    let reason = if policy.automatic() {
+                        "context still exceeds model capacity after compaction"
+                    } else {
+                        AUTO_COMPACTION_OFF_REASON
+                    };
+                    return self.block(lease, reason).await;
                 }
                 let mut request = request;
                 request.max_output_tokens =
@@ -732,6 +749,10 @@ impl Executor {
                             Some(attempt_failure(error, None)),
                         )
                         .await?;
+                    }
+                    if !policy.automatic() {
+                        drop(permit);
+                        return self.block(lease, AUTO_COMPACTION_OFF_REASON).await;
                     }
                     progress.phase(TurnPhase::Compacting);
                     match self

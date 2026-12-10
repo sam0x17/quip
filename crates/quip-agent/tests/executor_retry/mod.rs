@@ -954,6 +954,53 @@ async fn a_transient_summary_failure_at_the_threshold_compacts_once_after_the_re
 }
 
 #[tokio::test]
+async fn with_auto_compaction_off_an_overflow_blocks_without_a_summary_or_retry() {
+    use quip_agent::{compaction::ContextOverrides, executor::AUTO_COMPACTION_OFF_REASON};
+    // An overflow before any output and after streamed text. With automatic
+    // compaction off no summary is requested, so none can fail and be retried.
+    for streamed in [false, true] {
+        let overflow = if streamed {
+            overflow_after("Text before the overflow")
+        } else {
+            capacity_error()
+        };
+        let server = FakeServer::start(vec![overflow]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        fixture.executor.policy = CompactionPolicy::for_capacity_with(
+            1_048_576,
+            32_768,
+            ContextOverrides {
+                automatic: false,
+                ..ContextOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Blocked {
+                reason: AUTO_COMPACTION_OFF_REASON.into()
+            }
+        );
+        assert!(clock.delays().is_empty(), "an overflow is not retried");
+        assert_eq!(checkpoints(&fixture), 0);
+        assert_eq!(fixture.saved_run().model_retry, None);
+        let attempts = attempts(&fixture);
+        if streamed {
+            assert_eq!(attempts.len(), 1, "the overflow is kept once");
+            let (content, _, failure) = &attempts[0];
+            assert_eq!(content, &[ContentBlock::text("Text before the overflow")]);
+            let failure = failure.as_ref().unwrap();
+            assert_eq!((failure.cause, failure.retry_attempt), (None, None));
+        } else {
+            assert!(attempts.is_empty());
+        }
+        assert_eq!(server.finish().await.len(), 1, "no summary request");
+    }
+}
+
+#[tokio::test]
 async fn a_retry_does_not_renew_the_compaction_budget() {
     let server = FakeServer::start(vec![
         capacity_error(),
