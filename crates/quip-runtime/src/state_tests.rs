@@ -559,6 +559,35 @@ fn a_copied_state_directory_becomes_separate_only_when_asked() {
 }
 
 #[test]
+fn a_special_file_at_the_previous_binding_is_never_opened() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&old.state)
+        .unwrap();
+    let fifo = old.state.join(BINDING_FILE);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let paths = installations.paths("new-state", "config");
+    let options = installations.options();
+
+    // Reading a FIFO would wait for a writer forever.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(rebind(&paths, &options)).unwrap());
+    let report = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("rebind must not wait on a FIFO")
+        .unwrap();
+    // Not a copy: the previous directory holds no binding file.
+    assert!(report.change.unwrap().warnings.is_empty());
+}
+
+#[test]
 fn an_interrupted_rebind_keeps_the_old_binding_and_the_next_one_cleans_up() {
     let installations = Installations::new();
     let old = installations.bound("state", "config-a");

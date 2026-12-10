@@ -190,9 +190,10 @@ pub fn check(paths: &RuntimePaths) -> BindingCheck {
 pub(crate) const NEWER_BINDING: &str =
     "this state directory's binding was written by a newer Quip; use that version";
 
-/// The binding in a state directory, if there is one. Errors are fixed
-/// sentences, so a damaged file's bytes never reach a message.
-fn read(state: &Path) -> Result<Option<Binding>, &'static str> {
+/// The binding in a state directory, if there is one. Only a regular file
+/// within the size limit is read. Errors are fixed sentences, so a damaged
+/// file's bytes never reach a message.
+pub(crate) fn read(state: &Path) -> Result<Option<Binding>, &'static str> {
     let path = state.join(BINDING_FILE);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if !metadata.is_file() => return Err("binding.json is not a regular file"),

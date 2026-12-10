@@ -1,6 +1,8 @@
 use crate::{
     Result, RuntimeError, RuntimePaths,
-    binding::{BINDING_FILE, Binding, BoundPaths, InstallationName, NEWER_BINDING, shell_word},
+    binding::{
+        self, BINDING_FILE, Binding, BoundPaths, InstallationName, NEWER_BINDING, shell_word,
+    },
     service::{self, ServicePlatform},
 };
 use serde::Serialize;
@@ -293,13 +295,14 @@ fn refusal(message: String) -> RuntimeError {
 }
 
 /// Whether `old` is another directory whose own binding still names it.
+/// Only a regular binding file is read; anything else is not a copy.
 fn bound_to_itself(old: &Path, new: &Path) -> bool {
     if fs::canonicalize(old).is_ok_and(|old| old == new) {
         return false;
     }
-    fs::read(old.join(BINDING_FILE))
+    binding::read(old)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok())
+        .flatten()
         .is_some_and(|binding| binding.state == old)
 }
 
