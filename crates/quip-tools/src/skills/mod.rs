@@ -4,6 +4,7 @@
 //! still consumes model context when advertised. Loading does not execute hooks,
 //! expand permissions, or promote skill text above the user's instructions.
 
+mod command;
 mod discovery;
 mod files;
 mod metadata;
@@ -16,6 +17,7 @@ pub use prompt::load_skill_definition;
 #[cfg(feature = "native")]
 pub use tool::ActiveSkill;
 
+pub use command::{body, invocation_text};
 pub use discovery::{discover, discover_with_cancellation};
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
@@ -183,6 +185,15 @@ pub struct SkillDescriptor {
     fingerprint: Fingerprint,
     #[serde(skip)]
     header_digest: String,
+}
+
+impl SkillDescriptor {
+    /// The SKILL.md path as discovery found it, before symlinks were resolved:
+    /// what Pi calls the skill's `filePath`. A `/skill:` block names this path
+    /// and its parent, while loading checks the canonical [`path`](Self::path).
+    pub fn origin(&self) -> &std::path::Path {
+        &self.origin
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

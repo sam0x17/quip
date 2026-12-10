@@ -2,7 +2,7 @@
 
 use quip_tools::skills::{
     DiscoveryLimits, Invocation, SkillCatalog, SkillError, SkillPaths, SkillSettings, SkillSource,
-    discover,
+    body, discover, invocation_text,
 };
 use std::{
     fs,
@@ -183,6 +183,48 @@ fn symlinks_hardlinks_and_cycles_do_not_duplicate_skills() {
     let catalog = fixture.catalog();
     assert_eq!(catalog.skills.len(), 1);
     assert!(catalog.diagnostics.is_empty());
+}
+
+#[test]
+fn skill_blocks_name_the_discovered_path_through_a_symlinked_directory() {
+    let fixture = Fixture::new();
+    let target = fixture.raw(
+        "shared/fixture",
+        "---\r\nname: fixture\r\ndescription: Fixture skill\r\n---\r\n\r\n# Fixture\r\n",
+    );
+    let skills = fixture.paths.claude.join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    symlink(target.parent().unwrap(), skills.join("linked-skill-dir")).unwrap();
+    let catalog = fixture.catalog();
+    let origin = skills.join("linked-skill-dir/SKILL.md");
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(catalog.skills[0].origin(), origin);
+    assert_eq!(catalog.skills[0].path, fs::canonicalize(&target).unwrap());
+    assert!(
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("linked-skill-dir")
+    );
+
+    // As Pi uses the path it found and its parent, not the link's target.
+    let loaded = catalog.load("fixture", Invocation::User).unwrap();
+    let skill = &loaded.skill;
+    let text = invocation_text(
+        &skill.name,
+        skill.origin(),
+        skill.origin().parent().unwrap(),
+        &body(&loaded.markdown),
+        " go ",
+    )
+    .unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "<skill name=\"fixture\" location=\"{}\">\nReferences are relative to {}.\n\n# Fixture\n</skill>\n\ngo",
+            origin.display(),
+            skills.join("linked-skill-dir").display()
+        )
+    );
 }
 
 #[test]

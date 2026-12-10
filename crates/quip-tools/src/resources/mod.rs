@@ -183,14 +183,14 @@ impl ProjectResources {
             return Err(ResourceError("prompt exceeds its byte limit"));
         }
         let (name, args) = command
-            .split_once(template::js_whitespace)
+            .split_once(crate::js_whitespace)
             .unwrap_or((command, ""));
         self.bodies
             .get(name)
             .map(|body| {
                 template::expand(
                     body,
-                    args.trim_start_matches(template::js_whitespace),
+                    args.trim_start_matches(crate::js_whitespace),
                     MAX_STORED_TEXT_BYTES,
                 )
                 .map_err(ResourceError)

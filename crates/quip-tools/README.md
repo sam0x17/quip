@@ -295,6 +295,14 @@ references resolve against the canonical `SKILL.md` directory. The runtime owns
 instruction precedence and must record the exact loaded source before adding it
 to context. This module executes no scripts or resource hooks.
 
+For a user's `/skill:name` command, `body` strips a loaded skill's frontmatter
+and trims the rest as Pi 1.8.0 does, and `invocation_text` builds Pi's
+`<skill name="…" location="…">` block around it, with the command's arguments
+after a blank line. The block names the path discovery found,
+`SkillDescriptor::origin`, and its parent rather than the canonical path, so a
+skill reached through a symlinked directory gives Pi's bytes.
+`quip_types::skill_block` parses the block back for display.
+
 `prompt_index` renders the model-visible metadata as escaped JSON with selection
 instructions. With `native` enabled, `load_skill_definition` and `load_tool`
 provide the agent-facing tool. Successful loads store exact UTF-8 Markdown as a
