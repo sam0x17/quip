@@ -1245,7 +1245,10 @@ document. Clearing the document before a suspend only rewinds over the rows on
 screen. A randomized test applies appends, edits, insertions, removals,
 truncations and resizes to a document printed below a shell prompt. The logo
 animates in regular mode only while all of it is on screen, since a frame that
-changed a row in scrollback would take a full render.
+changed a row in scrollback would take a full render. The draw that moves it
+off the screen also returns it to its front face, so no turned frame freezes
+into scrollback, and quitting rewrites no row there. Pi does not draw on exit,
+and a full render on exit would clear the terminal's scrollback.
 
 The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
 model and are kept out of Git in `.local/verification/transcript-ui/`. The

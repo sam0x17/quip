@@ -579,3 +579,86 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     walk.type_text("!");
     assert!(matches!(*last.borrow(), Some(InlinePlan::InPlace(_))));
 }
+
+/// Regular mode turns the logo only while the whole document is on screen.
+/// When the chat outgrows the screen mid-turn, the same draw takes the logo
+/// back to its front face, while its rows can still be rewritten, so no
+/// turned frame freezes into scrollback. Quitting then rewrites no row in
+/// scrollback and takes no full render, which would clear the terminal's
+/// scrollback; Pi does not draw on exit at all.
+#[test]
+fn regular_mode_rests_the_logo_before_it_leaves_the_screen_and_quits_without_a_full_render() {
+    let (width, height) = (100, 30);
+    let replay = RefCell::new(Replay::new(width, height));
+    let last = RefCell::new(None);
+    let (fixture, root, _child, mut walk) = start(TestPalette::Dark, false, |visit, app| {
+        let Visit::Step = visit else {
+            return;
+        };
+        let lines = app.inline_document(width, height);
+        let mut replay = replay.borrow_mut();
+        let plan = replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        if let Err(problem) = replay.check(&lines) {
+            panic!("{plan:?}: {problem}");
+        }
+        last.replace(Some(plan));
+    });
+    walk.attach(&root, &[]);
+    let front = walk.app.inline_document(width, height)[..5].to_vec();
+    assert!(walk.app.logo_visible);
+    // The run loop turns the logo while it is on screen.
+    let turned = render::LOGO_FRAMES / 2;
+    walk.app.logo_frame = turned;
+    walk.step();
+    assert_ne!(walk.app.inline_document(width, height)[..5], front[..]);
+
+    // The chat outgrows the screen.
+    walk.history(&root, &fixture.root);
+    assert!(!walk.app.logo_visible);
+    assert_eq!(walk.app.logo_frame, 0);
+    assert_ne!(*last.borrow(), Some(InlinePlan::Full));
+    let lines = walk.app.inline_document(width, height);
+    assert!(replay.borrow().rows_on_screen() < lines.len());
+    assert_eq!(lines[..5], front[..]);
+
+    // Ctrl+C twice.
+    let lines = walk.app.exit_document(width, height);
+    let plan = replay.borrow_mut().draw(lines.clone());
+    assert_ne!(plan, InlinePlan::Full);
+    replay.borrow().assert_shows(&lines);
+
+    // Exit leaves a frame it cannot rewrite in place where it is.
+    walk.app.logo_frame = turned;
+    walk.app.exit_document(width, height);
+    assert_eq!(walk.app.logo_frame, turned);
+}
+
+/// While the whole document is on screen, exit turns the logo back to its
+/// front face in place.
+#[test]
+fn regular_mode_rests_a_turning_logo_on_exit_in_place() {
+    let (width, height) = (100, 30);
+    let replay = RefCell::new(Replay::new(width, height));
+    let (_fixture, root, _child, mut walk) = start(TestPalette::Dark, false, |visit, app| {
+        let Visit::Step = visit else {
+            return;
+        };
+        let lines = app.inline_document(width, height);
+        let mut replay = replay.borrow_mut();
+        replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+    });
+    walk.attach(&root, &[]);
+    walk.app.logo_frame = render::LOGO_FRAMES / 2;
+    walk.step();
+    assert!(walk.app.logo_visible);
+    let lines = walk.app.exit_document(width, height);
+    assert_eq!(walk.app.logo_frame, 0);
+    let plan = replay.borrow_mut().draw(lines.clone());
+    assert!(
+        !matches!(plan, InlinePlan::Full | InlinePlan::Unchanged),
+        "{plan:?}"
+    );
+    replay.borrow().assert_shows(&lines);
+}

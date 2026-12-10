@@ -294,7 +294,6 @@ pub(crate) async fn run(
             dirty = true;
         }
     }
-    app.logo_frame = 0;
     let size = terminal.terminal.size()?;
     let finished = terminal.finish(
         size.width,

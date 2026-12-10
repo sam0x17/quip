@@ -463,11 +463,29 @@ impl App {
     /// [`App::inline_drawn`] says otherwise, it assumes the screen will show
     /// its last `height - 1` rows.
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let top_on_screen = self.inline_top_on_screen();
         let mut surface = self.surface(width, height);
         let first_visible = (surface.document.len() + surface.dock.len())
             .saturating_sub(usize::from(height.saturating_sub(1)));
         self.view.shown = first_visible.min(surface.document.len())..surface.document.len();
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
+        // A logo that stops turning goes back to its front face while its
+        // rows can still be rewritten. Otherwise a turned frame would freeze
+        // into scrollback, where only Pi's full reprint, which also clears
+        // the terminal's scrollback, could change it.
+        if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
+            self.logo_frame = 0;
+            let rows = header(
+                width,
+                self.tools,
+                0,
+                &self.resources,
+                &self.extension_issues,
+            );
+            for (line, row) in surface.document.iter_mut().zip(rows) {
+                *line = row;
+            }
+        }
         if let Some((column, row)) = surface.cursor
             && let Some(line) = surface.dock.get_mut(usize::from(row))
         {
@@ -489,7 +507,23 @@ impl App {
         self.logo_visible &= self.logo_in_view(width, first_visible);
     }
 
+    /// Whether the last regular-mode draw left the document's first row,
+    /// and so the whole logo, on the screen, where the next draw can still
+    /// rewrite it.
+    fn inline_top_on_screen(&self) -> bool {
+        self.view.shown.start == 0
+    }
+
+    /// The document the terminal is left with on exit, with the logo on its
+    /// front face. Regular mode turns it back only while its rows are on the
+    /// screen: Pi does not draw on exit, and a logo row in scrollback could
+    /// change only through a full reprint, which would also clear the
+    /// terminal's scrollback. A logo that left the screen is already on its
+    /// front face ([`App::inline_document`]).
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        if self.fullscreen || self.inline_top_on_screen() {
+            self.logo_frame = 0;
+        }
         if self.session.is_none() {
             return Vec::new();
         }
