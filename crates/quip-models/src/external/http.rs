@@ -368,7 +368,8 @@ pub struct HttpRequest {
     /// Appended to the base URL's path, such as `/v1/messages`.
     pub path: &'static str,
     pub query: Option<String>,
-    /// Non-secret headers, sent before the credential and custom headers.
+    /// Non-secret protocol headers. A custom header of the same name is
+    /// not sent with this request.
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Option<Vec<u8>>,
     /// The wait for response headers; the plan's idle timeout when `None`.
@@ -655,6 +656,13 @@ impl HttpClient {
             headers.insert(name, value);
         }
         for header in &plan.headers {
+            // The request's protocol headers (`accept`, `anthropic-version`,
+            // `anthropic-beta`) win over a custom header of the same name,
+            // as a per-request header wins over a default one in Claude
+            // Code's client: the body is built for them.
+            if !header.credential && headers.contains_key(&header.name) {
+                continue;
+            }
             let value = if header.prefix.is_empty() {
                 HeaderValue::from_str(reveal(&header.value))
             } else {

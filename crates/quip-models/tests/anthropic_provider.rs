@@ -1303,6 +1303,60 @@ async fn credentials_appear_only_in_their_headers_and_never_in_errors() {
     }
 }
 
+/// `ANTHROPIC_CUSTOM_HEADERS` can't replace the protocol headers a request
+/// sets: the body carries fields that need Quip's betas. A custom
+/// `anthropic-beta` still goes with a request that sets none.
+#[tokio::test]
+async fn custom_headers_never_replace_the_requests_protocol_headers() {
+    let fake = FakeAnthropic::start().await;
+    let custom = |name: &str, value: &str| CustomHeader {
+        name: name.into(),
+        value: Secret::new(value),
+    };
+    let provider = AnthropicProvider::new(
+        endpoint(
+            &fake.base_url(),
+            api_key("test-api-key-not-a-secret"),
+            vec![
+                custom("anthropic-beta", "gateway-routing-beta"),
+                custom("accept", "application/json"),
+                custom("anthropic-version", "2099-01-01"),
+                custom("x-gateway-route", "claude"),
+            ],
+        ),
+        settings(OPUS),
+    )
+    .unwrap();
+    let captured = capture_drained(&fake, &provider, simple()).await;
+    let body = captured.json();
+    assert!(body["context_management"].is_object());
+    assert!(body["thinking"]["block_binding"].is_object());
+    assert_eq!(
+        captured.header("anthropic-beta"),
+        Some("context-management-2025-06-27,thinking-binding-controls-2026-08-01")
+    );
+    assert_eq!(captured.header("accept"), Some("text/event-stream"));
+    assert_eq!(captured.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(captured.header("x-gateway-route"), Some("claude"));
+    for name in ["anthropic-beta", "accept", "anthropic-version"] {
+        let count = captured
+            .headers
+            .iter()
+            .filter(|(header, _)| header == name)
+            .count();
+        assert_eq!(count, 1, "{name}");
+    }
+    // Discovery sends no beta of its own, so the custom one goes with it.
+    fake.push(Scripted::json(200, listing()));
+    provider.discover().await.unwrap();
+    let listed = fake.requests().last().unwrap().clone();
+    assert_eq!(
+        listed.header("anthropic-beta"),
+        Some("gateway-routing-beta")
+    );
+    assert_eq!(listed.header("anthropic-version"), Some("2023-06-01"));
+}
+
 /// A gateway secret that straddles the 500-character cut of a provider
 /// message is scrubbed before the cut, in an HTTP error body and in an SSE
 /// `error` event alike.
