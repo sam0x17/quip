@@ -5,10 +5,9 @@
 
 use crate::{
     EnvironmentStore, RuntimeError,
-    execution::{Supervisor, protocol, store_error},
+    execution::{Supervisor, goals, protocol, store_error},
     journal::JournalHandle,
 };
-use quip_store::CommandDisposition;
 use quip_types::*;
 use std::path::{Path, PathBuf};
 
@@ -194,9 +193,11 @@ impl Supervisor {
     /// Commit a checked refresh or override, then let what it fixed run
     /// again: goals of the chat and of each descendant it changed that were
     /// blocked on a missing directory or unusable snapshot are re-evaluated,
-    /// and the agent scheduler looks again at chats it skipped. Once the
-    /// change has committed, the reply is its receipt: a goal that cannot be
-    /// re-evaluated is logged and never turns the reply into a refusal.
+    /// and the agent scheduler looks again at chats it skipped. A repeated
+    /// request does the same, since a lost reply or a crash may have kept the
+    /// first one from finishing this. Once the change has committed, the
+    /// reply is its receipt: a goal that cannot be re-evaluated is logged and
+    /// never turns the reply into a refusal.
     pub(super) async fn change_binding(
         &mut self,
         request: CommandRequest,
@@ -206,12 +207,11 @@ impl Supervisor {
             .call(move |store| store.execute_with_disposition(&request, crate::now_ms()))
             .await
             .map_err(store_error)?;
-        if execution.disposition == CommandDisposition::Applied
-            && let CommandResult::EnvironmentBound {
-                session,
-                descendants,
-                ..
-            } = &execution.outcome.result
+        if let CommandResult::EnvironmentBound {
+            session,
+            descendants,
+            ..
+        } = &execution.outcome.result
         {
             let mut changed = descendants.clone();
             changed.push(session.id);
@@ -220,7 +220,85 @@ impl Supervisor {
         }
         Ok(ServerResult::Command(Box::new(execution.outcome)))
     }
+
+    /// Let goals blocked on their chat's directory or snapshot run again once
+    /// the chat could run: the directory or snapshot came back, as on a
+    /// remounted volume, or a change bound the chat while no executing daemon
+    /// saw it, such as one committed by a daemon without a model, an import
+    /// or a migration. This runs when the daemon starts and then every
+    /// [`BINDING_RECHECK_MS`] while such a goal stays blocked. It makes the
+    /// check a goal's admission makes, so a chat that still cannot run keeps
+    /// its block and nothing is written for it.
+    pub(super) async fn recheck_binding_blocks(&mut self) {
+        self.binding_recheck_at = None;
+        let blobs = self.blobs.clone();
+        let blocked = match self
+            .journal
+            .call(move |store| goals::binding_blocked(store, &blobs))
+            .await
+        {
+            Ok(found) => {
+                for (session, code) in found.unreadable {
+                    eprintln!(
+                        "quip: the goal of chat {session} could not be read to check its directory and snapshot ({code:?})"
+                    );
+                }
+                found.sessions
+            }
+            Err(error) => {
+                eprintln!(
+                    "quip: goals blocked on a directory or snapshot could not be listed ({:?})",
+                    error.code()
+                );
+                self.arm_binding_recheck();
+                return;
+            }
+        };
+        let mut fixed = Vec::new();
+        for session_id in blocked {
+            let session = match self
+                .journal
+                .call(move |store| store.get_session(session_id))
+                .await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!(
+                        "quip: chat {session_id} could not be read to check its directory and snapshot ({:?})",
+                        error.code()
+                    );
+                    continue;
+                }
+            };
+            match self.prepare_execution(session) {
+                Err(ProtocolError {
+                    detail:
+                        Some(
+                            ErrorDetail::MissingWorkingDirectory { .. }
+                            | ErrorDetail::EnvironmentUnavailable { .. },
+                        ),
+                    ..
+                }) => self.arm_binding_recheck(),
+                // Another refusal blocks the goal again by its own reason.
+                _ => fixed.push(session_id),
+            }
+        }
+        if !fixed.is_empty() {
+            self.reevaluate_binding_blocks(fixed).await;
+        }
+    }
+
+    /// Check goals blocked on their chat's directory or snapshot again in
+    /// [`BINDING_RECHECK_MS`], unless a check is due sooner.
+    pub(super) fn arm_binding_recheck(&mut self) {
+        self.binding_recheck_at
+            .get_or_insert(crate::now_ms().saturating_add(BINDING_RECHECK_MS));
+    }
 }
+
+/// How long a goal blocked on its chat's directory or snapshot waits before
+/// the daemon checks again whether the chat could run.
+pub(super) const BINDING_RECHECK_MS: TimestampMs = 30_000;
 
 /// The refusal for a chat whose snapshot cannot be used. It names the
 /// recovery and never a variable or value.
@@ -284,3 +362,6 @@ pub(crate) fn problem(error: &RuntimeError) -> EnvironmentProblem {
 fn canonical_directory(cwd: &str) -> bool {
     std::fs::canonicalize(cwd).is_ok_and(|path| path == Path::new(cwd) && path.is_dir())
 }
+
+#[cfg(test)]
+mod tests;

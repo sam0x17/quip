@@ -630,6 +630,99 @@ async fn a_refresh_lets_a_goal_blocked_on_its_snapshot_run_again() {
 }
 
 #[tokio::test]
+async fn a_repeated_binding_change_lets_a_goal_blocked_since_it_committed_run_again() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let chat = fixture.session(&mut client).await;
+    let moved = fixture.cwd.join("moved");
+    fs::create_dir(&moved).unwrap();
+    let request = ClientAction::SessionEnvironment(Box::new(CommandRequest::new(
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            cwd: Some(moved.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )));
+    let first = command(ask(&mut client, request.clone()).await);
+    // The goal blocks after the change committed, as when a lost reply or a
+    // crash kept the change from re-evaluating it.
+    fs::remove_dir(&moved).unwrap();
+    let goal = blocked_goal(&mut client, &chat).await;
+    fs::create_dir(&moved).unwrap();
+    // The client's retry gets the receipt and re-evaluates the goal.
+    assert_eq!(command(ask(&mut client, request).await), first);
+    let call = admitted(&listener, &mut client, &chat, goal).await;
+    drop(call);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_goal_runs_again_at_start_after_its_chat_was_fixed_while_no_executing_daemon_ran() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let overridden = chat_in(&fixture, &mut client, &gone).await;
+    fs::remove_dir(&gone).unwrap();
+    let goal = blocked_goal(&mut client, &overridden).await;
+    drop(client);
+    daemon.stop().await;
+
+    // A daemon without a model commits the override, so no goal is
+    // re-evaluated then.
+    let (daemon, mut client) = fixture.start_config(None).await;
+    let chat = current(&mut client, &overridden).await;
+    change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            cwd: Some(fixture.cwd.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    let view = goal_view(&mut client, chat.id, goal).await;
+    assert!(view.reason.unwrap().contains("DependencyId(2)"));
+    drop(client);
+    daemon.stop().await;
+
+    // The next executing daemon finds the chat can run when it starts.
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let call = admitted(&listener, &mut client, &chat, goal).await;
+    drop(call);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_goal_runs_again_at_start_once_its_missing_directory_is_back() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let unmounted = fixture.cwd.join("unmounted");
+    fs::create_dir(&unmounted).unwrap();
+    let chat = chat_in(&fixture, &mut client, &unmounted).await;
+    fs::remove_dir(&unmounted).unwrap();
+    let goal = blocked_goal(&mut client, &chat).await;
+    drop(client);
+    daemon.stop().await;
+
+    // The directory comes back with no change to the chat, as a volume
+    // that is mounted again.
+    fs::create_dir(&unmounted).unwrap();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let call = admitted(&listener, &mut client, &chat, goal).await;
+    drop(call);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_repeated_refresh_returns_its_receipt_after_its_snapshot_was_deleted() {
     let (_provider, endpoint) = listener().await;
     let fixture = Fixture::new();

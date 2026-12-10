@@ -44,18 +44,28 @@ impl Supervisor {
                 self.settle_goal(goal.id, attempt.lease).await?;
             }
         }
+        self.recheck_binding_blocks().await;
         self.wake_engine_goals().await
     }
 
     pub fn goal_deadline(&self) -> Option<TimestampMs> {
         if !self.engine_available() || !self.at_active_work_limit() {
             self.goal_wake_at
+                .into_iter()
+                .chain(self.binding_recheck_at)
+                .min()
         } else {
             None
         }
     }
 
     pub async fn schedule_goals(&mut self) -> Result<()> {
+        if self
+            .binding_recheck_at
+            .is_some_and(|at| at <= crate::now_ms())
+        {
+            self.recheck_binding_blocks().await;
+        }
         let page = self
             .journal
             .call(|store| store.ready_goals(crate::now_ms(), None, 1))
@@ -83,7 +93,11 @@ impl Supervisor {
         let prepared = match self.prepare_execution(session) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.block_before_claim(record, preparation_block(error))
+                let reason = preparation_block(error);
+                if binding_dependency(&reason) {
+                    self.arm_binding_recheck();
+                }
+                self.block_before_claim(record, reason)
                     .await
                     .map_err(runtime_error)?;
                 return self.refresh_goal_wake().await.map_err(runtime_error);
@@ -735,14 +749,67 @@ fn release_binding_blocks(
     }
 }
 
+/// Active goals with work blocked on their chat's directory or snapshot.
+#[derive(Default)]
+pub(super) struct BindingBlocked {
+    /// The chats whose goal is blocked this way.
+    pub(super) sessions: Vec<SessionId>,
+    /// The chats whose goal could not be read, with the error's kind.
+    pub(super) unreadable: Vec<(SessionId, ErrorCode)>,
+}
+
+/// Finds the active goals with work blocked on their chat's directory or
+/// snapshot. A running goal or one with an attempt is skipped: its next
+/// admission checks the chat anyway.
+pub(super) fn binding_blocked(store: &Store, blobs: &BlobStore) -> StoreResult<BindingBlocked> {
+    let mut found = BindingBlocked::default();
+    let mut cursor = None;
+    loop {
+        let page = store.active_goals(cursor, 64)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        cursor = Some(last.id);
+        for record in page {
+            let status = record.checkpoint.status;
+            if status.is_terminal()
+                || status == GoalStatusKind::Running
+                || record.checkpoint.attempt.is_some()
+            {
+                continue;
+            }
+            match read_goal(blobs, &record) {
+                Ok(goal)
+                    if goal
+                        .work()
+                        .values()
+                        .any(|item| blocked_by_binding(&item.availability)) =>
+                {
+                    found.sessions.push(record.session_id);
+                }
+                Ok(_) => {}
+                Err(error) => found.unreadable.push((record.session_id, error.code())),
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Whether a work item waits for its chat's directory or snapshot.
 fn blocked_by_binding(availability: &WorkAvailability) -> bool {
     matches!(
         availability,
-        WorkAvailability::Blocked {
-            reason: BlockReason::Dependency { dependency, .. },
-        } if *dependency == DependencyId::WORKING_DIRECTORY
-            || *dependency == DependencyId::ENVIRONMENT
+        WorkAvailability::Blocked { reason } if binding_dependency(reason)
+    )
+}
+
+/// Whether a block names the chat's directory or snapshot.
+fn binding_dependency(reason: &BlockReason) -> bool {
+    matches!(
+        reason,
+        BlockReason::Dependency { dependency, .. }
+            if *dependency == DependencyId::WORKING_DIRECTORY
+                || *dependency == DependencyId::ENVIRONMENT
     )
 }
 

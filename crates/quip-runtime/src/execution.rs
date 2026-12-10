@@ -325,6 +325,9 @@ pub(crate) struct Supervisor {
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
+    /// When goals blocked on their chat's directory or snapshot next check
+    /// whether it came back; `None` while no such goal is known.
+    binding_recheck_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -400,6 +403,7 @@ impl Supervisor {
             journal,
             active: HashMap::new(),
             goal_wake_at: None,
+            binding_recheck_at: None,
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),
