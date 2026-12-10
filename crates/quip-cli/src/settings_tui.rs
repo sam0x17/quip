@@ -1,20 +1,31 @@
 //! Settings persistence and service activation for the terminal settings editor.
 
+mod live;
+#[cfg(test)]
+mod live_tests;
+mod machine;
+
+use live::{Rest, Unapplied};
+use machine::Machine;
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
-    ApplyClass, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths, Settings,
-    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
+    Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths, Settings, SettingsError,
+    SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
     engine::omlx::maximum_instances,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
-    settings::apply::changes,
 };
 use quip_tui::settings::{
     Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
     Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 pub(crate) struct SettingsSource;
 
@@ -63,42 +74,12 @@ impl Source for SettingsSource {
             Err(SettingsError::Missing) => (None, Settings::default()),
             Err(error) => return Err(error.to_string()),
         };
-        let (model_alias, managed_omlx, max_instances) = match &original.execution {
-            ExecutionSettings::ExternalQwen(external) => (Some(external.model.clone()), None, None),
-            ExecutionSettings::ManagedOmlx(managed) => (
-                Some(managed.model.clone()),
-                Some(ManagedOmlxDraft {
-                    instances: managed.instances,
-                    idle_timeout_seconds: managed.idle_timeout_seconds,
-                }),
-                maximum_instances().ok(),
-            ),
-            ExecutionSettings::ManagedLlamaCpp(managed) => (
-                Some(managed.model.clone()),
-                Some(ManagedOmlxDraft {
-                    instances: std::num::NonZeroU32::MIN,
-                    idle_timeout_seconds: managed.idle_timeout_seconds,
-                }),
-                Some(1),
-            ),
-            ExecutionSettings::JournalOnly => (None, None, None),
+        let max_instances = match &original.execution {
+            ExecutionSettings::ManagedOmlx(_) => maximum_instances().ok(),
+            ExecutionSettings::ManagedLlamaCpp(_) => Some(1),
+            ExecutionSettings::ExternalQwen(_) | ExecutionSettings::JournalOnly => None,
         };
-        let draft = Draft {
-            model_alias,
-            managed_omlx,
-            lightpanda: original
-                .lightpanda_executable
-                .as_ref()
-                .map(|_| original.lightpanda),
-            auto_update: original.auto_update,
-            agents: original.agents,
-            system_prompt: original.system_prompt.clone(),
-            appearance: original.appearance,
-            skills_enabled: original.skills.enabled,
-            codex_skills: original.skills.codex,
-            claude_skills: original.skills.claude,
-            additional_skill_dirs: original.skills.additional_dirs.clone(),
-        };
+        let draft = draft(&original);
         let models = MODEL_CATALOG
             .iter()
             .map(|entry| ModelSummary {
@@ -110,23 +91,64 @@ impl Source for SettingsSource {
             draft,
             models,
             max_instances,
-            session: Arc::new(EditSession {
-                paths: paths.clone(),
+            session: Arc::new(EditSession::new(
+                paths.clone(),
                 store,
                 stamp,
                 original,
                 max_instances,
-            }),
+            )),
         })
+    }
+}
+
+/// The editor's view of saved settings.
+fn draft(settings: &Settings) -> Draft {
+    let (model_alias, managed_omlx) = match &settings.execution {
+        ExecutionSettings::ExternalQwen(external) => (Some(external.model.clone()), None),
+        ExecutionSettings::ManagedOmlx(managed) => (
+            Some(managed.model.clone()),
+            Some(ManagedOmlxDraft {
+                instances: managed.instances,
+                idle_timeout_seconds: managed.idle_timeout_seconds,
+            }),
+        ),
+        ExecutionSettings::ManagedLlamaCpp(managed) => (
+            Some(managed.model.clone()),
+            Some(ManagedOmlxDraft {
+                instances: std::num::NonZeroU32::MIN,
+                idle_timeout_seconds: managed.idle_timeout_seconds,
+            }),
+        ),
+        ExecutionSettings::JournalOnly => (None, None),
+    };
+    Draft {
+        model_alias,
+        managed_omlx,
+        lightpanda: settings
+            .lightpanda_executable
+            .as_ref()
+            .map(|_| settings.lightpanda),
+        auto_update: settings.auto_update,
+        agents: settings.agents,
+        system_prompt: settings.system_prompt.clone(),
+        appearance: settings.appearance,
+        skills_enabled: settings.skills.enabled,
+        codex_skills: settings.skills.codex,
+        claude_skills: settings.skills.claude,
+        additional_skill_dirs: settings.skills.additional_dirs.clone(),
     }
 }
 
 struct EditSession {
     paths: RuntimePaths,
     store: SettingsStore,
-    stamp: Option<SettingsStamp>,
-    original: Settings,
+    /// The saved revision this session edits and the settings it holds. A
+    /// save that writes its live part first moves it there, so a retry
+    /// compares only what is still unsaved.
+    baseline: Mutex<(Option<SettingsStamp>, Settings)>,
     max_instances: Option<u32>,
+    machine: Arc<dyn Machine>,
 }
 
 impl Session for EditSession {
@@ -148,68 +170,63 @@ impl Session for EditSession {
                 .as_ref()
                 .map(|draft| self.candidate(draft))
                 .transpose()?;
-            // Changes the daemon reads after it starts are saved without a
-            // restart. A daemon that predates live settings reads the prompt
-            // and skills only at startup, so those still go through apply.
-            let slowest = settings
-                .as_ref()
-                .map(|candidate| changes(&self.original, candidate))
-                .transpose()
-                .map_err(|error| error.to_string())?
-                .and_then(|changes| changes.iter().map(|change| change.class).max());
-            if let (Some(candidate), Some(slowest)) = (&settings, slowest)
-                && slowest < ApplyClass::DaemonStart
-            {
-                let reads_turn_settings = if slowest < ApplyClass::NextTurn {
-                    Ok(true)
-                } else {
-                    self.daemon_reads_turn_settings().await
-                };
-                let message = match (
-                    slowest == ApplyClass::NextTurn,
-                    candidate.auto_update != self.original.auto_update,
-                    candidate.agents != self.original.agents,
-                    candidate.appearance != self.original.appearance,
-                    candidate.lightpanda != self.original.lightpanda,
-                ) {
-                    (true, ..) => "Settings saved. New turns use them.".to_owned(),
-                    (false, false, false, true, false) => "Appearance saved.".to_owned(),
-                    (false, false, false, false, true) => "Lightpanda setting saved.".to_owned(),
-                    (false, false, true, false, false) => "Agent settings saved.".to_owned(),
-                    _ => "Settings saved.".to_owned(),
-                };
-                // A daemon that could not be inspected may predate live
-                // settings, so the save cannot say the prompt is in effect.
-                let message = match reads_turn_settings {
-                    Ok(true) => Some(message),
-                    Ok(false) => None,
-                    Err(error) => Some(format!("Settings saved. Application pending. {error}")),
-                };
-                if let Some(message) = message {
-                    control.begin_apply()?;
-                    self.persist(settings).await?;
-                    return Ok(Applied {
-                        message,
-                        profile: None,
-                        retry: None,
-                    });
-                }
-            }
-            if self.original.execution.managed_model().is_some() {
-                return self.save_managed(settings, &control).await;
-            }
-            control.begin_apply()?;
-            let snapshot = self.persist(settings).await?;
-            Ok(self.apply(&snapshot).await)
+            self.save_candidate(settings, &control, |session, settings, control| {
+                Box::pin(session.save_rest(settings, control))
+            })
+            .await
         })
     }
 }
 
 impl EditSession {
+    fn new(
+        paths: RuntimePaths,
+        store: SettingsStore,
+        stamp: Option<SettingsStamp>,
+        original: Settings,
+        max_instances: Option<u32>,
+    ) -> Self {
+        Self {
+            paths,
+            store,
+            baseline: Mutex::new((stamp, original)),
+            max_instances,
+            machine: Arc::new(machine::System),
+        }
+    }
+
+    fn baseline(&self) -> (Option<SettingsStamp>, Settings) {
+        self.baseline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn move_baseline(&self, saved: &SettingsSnapshot) {
+        *self.baseline.lock().unwrap_or_else(PoisonError::into_inner) =
+            (Some(saved.stamp.clone()), saved.settings.clone());
+    }
+
+    /// Saves and applies the changes a live write does not cover, or with
+    /// `None` applies the saved revision.
+    async fn save_rest(
+        &self,
+        settings: Option<Settings>,
+        control: &SaveControl,
+    ) -> Result<Rest, Unapplied> {
+        if self.baseline().1.execution.managed_model().is_some() {
+            return self.save_managed(settings, control).await;
+        }
+        control.begin_apply()?;
+        let snapshot = self.persist(settings).await?;
+        Ok(self.apply(&snapshot).await)
+    }
+
     async fn persist(&self, settings: Option<Settings>) -> Result<SettingsSnapshot, String> {
         let store = self.store.clone();
-        let stamp = self.stamp.clone();
-        tokio::task::spawn_blocking(move || match (stamp, settings) {
+        let (stamp, _) = self.baseline();
+        let edited = settings.is_some();
+        let snapshot = tokio::task::spawn_blocking(move || match (stamp, settings) {
             (Some(stamp), Some(settings)) => store.update(&stamp, settings),
             (None, Some(settings)) => store.initialize(settings),
             (Some(stamp), None) => {
@@ -223,121 +240,54 @@ impl EditSession {
         })
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        if edited {
+            self.move_baseline(&snapshot);
+        }
+        Ok(snapshot)
     }
 
     async fn save_managed(
         &self,
         settings: Option<Settings>,
         control: &SaveControl,
-    ) -> Result<Applied, String> {
+    ) -> Result<Rest, Unapplied> {
         let current = self.persist(None).await?;
         let edited = settings.is_some();
         let desired = settings.unwrap_or_else(|| current.settings.clone());
-        let model = local_managed_model(&desired.execution)?;
+        let model = local_managed_model(&desired.execution)?.to_owned();
         let (mut client, status) = connect(&self.paths).await?;
         if !edited && self.is_applied(&status, &current.stamp)? {
-            return Ok(settings_applied(display_profile(&mut client).await));
+            return Ok(Rest::Applied(display_profile(&mut client).await));
         }
 
         // Use the setup lock order and keep the model pinned through startup.
         let _setup = self.store.lock_setup().map_err(staging_error)?;
         let _model = self
             .store
-            .lock_model_download(model)
+            .lock_model_download(&model)
             .map_err(staging_error)?;
-        let directory = desired
-            .model_storage
-            .destination(&self.paths.config, model)
-            .map_err(|error| error.to_string())?;
-        crate::model_cli::check_model_destination(&desired, &self.paths.config, model, &directory)
-            .map_err(|error| error.to_string())?;
-        let verification = crate::model_cli::platform_weights::verified_model_path(
-            &self.paths.config,
-            model,
-            &directory,
-        );
-        let desired = match verification {
-            Ok(_) => desired,
-            Err(error) => {
-                let verify_message = format!(
-                    "Model files need verification. Run `quip model download {model}` and retry. {error}"
-                );
-                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                return Err(verify_message);
-
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                {
-                    if current.settings.execution.managed_model() == Some(model) {
-                        return Err(verify_message);
-                    }
-                    let progress = control.clone();
-                    let staged = crate::model_cli::stage_settings_model(
-                        &self.paths.config,
-                        &desired,
-                        model,
-                        control.cancellation(),
-                        move |phase, sample| {
-                            let (percent, detail) = crate::asset_download::progress_summary(sample);
-                            progress.transfer(phase, percent, detail);
-                        },
-                    )
-                    .await?;
-                    // A concurrent edit or daemon replacement invalidates the reviewed operation.
-                    self.persist(None).await?;
-                    if connect(&self.paths).await?.1.identity != status.identity {
-                        return Err(
-                            "The daemon changed during the download. Retry Save and apply changes."
-                                .into(),
-                        );
-                    }
-                    let model = model.to_owned();
-                    let mut staged_settings = desired;
-                    if directory.canonicalize().ok().as_ref() != Some(&staged) {
-                        staged_settings
-                            .model_storage
-                            .locations
-                            .insert(model, staged);
-                    }
-                    staged_settings
-                }
-            }
-        };
-        let mode = if status.identity.service_id.is_some() {
-            CredentialMode::Service
-        } else {
-            CredentialMode::Foreground
-        };
-        crate::daemon_cli::prepare_execution(
-            &self.paths,
-            &desired,
-            status.identity.executable.clone(),
-            mode,
-        )
-        .map_err(|error| error.to_string())?;
+        let desired = self
+            .machine
+            .ready(self, &current, desired, &model, &status, control)
+            .await?;
 
         control.begin_apply()?;
         if status.identity.service_id.is_none() {
             self.persist(edited.then_some(desired)).await?;
-            return Ok(Applied {
-                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
-                profile: None,
-                retry: None,
-            });
+            return Ok(Rest::ForegroundRestart);
         }
 
-        let manager = self.service(status.identity.executable.clone())?;
-        let activated = manager
-            .activate_settings(&current.stamp, desired, &status.identity)
-            .await
+        let activated = self
+            .machine
+            .activate(self, &current.stamp, desired, &status.identity)
+            .await?
             .map_err(|error| match error {
-                ServiceError::Busy(_) => {
-                    "Settings application deferred. Retry after the current work finishes.".into()
-                }
+                ServiceError::Busy(_) => Unapplied::Busy,
                 ServiceError::SettingsRestored(_) => {
-                    format!("{error}. Reopen /settings before retrying.")
+                    format!("{error}. Reopen /settings before retrying.").into()
                 }
-                _ => error.to_string(),
+                _ => error.to_string().into(),
             })?;
         // The transaction checked the exact saved revision before committing.
         // A reconnect is only needed to refresh the terminal's display profile.
@@ -348,11 +298,11 @@ impl EditSession {
         } else {
             None
         };
-        Ok(settings_applied(profile))
+        Ok(Rest::Applied(profile))
     }
 
     fn candidate(&self, draft: &Draft) -> Result<Settings, String> {
-        let mut settings = self.original.clone();
+        let (_, mut settings) = self.baseline();
         match (
             &mut settings.execution,
             &draft.model_alias,
@@ -407,22 +357,11 @@ impl EditSession {
         Ok(settings)
     }
 
-    async fn apply(&self, snapshot: &SettingsSnapshot) -> Applied {
-        let (message, profile) = match self.activate(snapshot).await {
-            Ok(Activation::Applied(profile)) => return settings_applied(profile),
-            Ok(Activation::ForegroundRestartRequired) => (
-                "Settings saved. Restart the foreground daemon to apply them.".into(),
-                None,
-            ),
-            Err(error) => (
-                format!("Settings saved. Application pending. {error}"),
-                None,
-            ),
-        };
-        Applied {
-            message,
-            profile,
-            retry: None,
+    async fn apply(&self, snapshot: &SettingsSnapshot) -> Rest {
+        match self.activate(snapshot).await {
+            Ok(Activation::Applied(profile)) => Rest::Applied(profile),
+            Ok(Activation::ForegroundRestartRequired) => Rest::ForegroundRestart,
+            Err(error) => Rest::Pending(error),
         }
     }
 
@@ -529,13 +468,10 @@ fn local_managed_model(execution: &ExecutionSettings) -> Result<&str, String> {
     }
 }
 
-fn staging_error(error: SettingsError) -> String {
+fn staging_error(error: SettingsError) -> Unapplied {
     match error {
-        SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            "Settings application deferred. Wait for the running setup or model download, then retry."
-                .into()
-        }
-        _ => error.to_string(),
+        SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => Unapplied::Staging,
+        _ => error.to_string().into(),
     }
 }
 
@@ -697,7 +633,7 @@ mod tests {
         let desired = panel.draft.agents;
         assert_eq!(
             panel.session.save(Some(panel.draft)).await.unwrap().message,
-            "Agent settings saved."
+            "Agent settings saved. Permissions apply at the next tool call. Commands already running are not stopped."
         );
         let saved = store.load().unwrap();
         assert_eq!(saved.settings.agents, desired);
@@ -761,13 +697,7 @@ mod tests {
             ..Settings::default()
         };
         let store = SettingsStore::open(&paths.config).unwrap();
-        let session = EditSession {
-            paths,
-            store,
-            original,
-            stamp: None,
-            max_instances: Some(2),
-        };
+        let session = EditSession::new(paths, store, None, original, Some(2));
         let mut draft = Draft {
             model_alias: Some("qwen4-standard".into()),
             managed_omlx: Some(ManagedOmlxDraft {
@@ -851,13 +781,7 @@ mod tests {
         draft.managed_omlx.as_mut().unwrap().instances = NonZeroU32::MIN;
         draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 15;
         draft.model_alias = Some("qwen4-standard".into());
-        let edit = EditSession {
-            paths,
-            store,
-            stamp: Some(stamp),
-            original,
-            max_instances: Some(1),
-        };
+        let edit = EditSession::new(paths, store, Some(stamp), original, Some(1));
         let updated = edit.candidate(&draft).unwrap();
         assert_eq!(
             updated.execution,
