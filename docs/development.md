@@ -755,10 +755,13 @@ Current limits:
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
   local protocol 2, and those from before the chat model catalog and Claude
-  Code and Codex transfers use protocol 3; this build uses protocol 4. An
-  older daemon answers most requests from this client with a protocol
-  mismatch and closes the connection on the new ones, which the client
-  reports with a hint. Run `quip restart` after updating.
+  Code and Codex transfers use protocol 3; this build uses protocol 4. A
+  protocol 3 daemon answers every request from this client, new actions
+  included, with a version mismatch, which the client reports with a hint to
+  run `quip restart`. Only daemons from before protocol 3 close the connection
+  on a request they cannot read; the client reports that with the same hint. A
+  terminal still open from an older build gets a mismatch from an updated
+  daemon; open it again. Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip migration bind-session` while the daemon is
   stopped.
