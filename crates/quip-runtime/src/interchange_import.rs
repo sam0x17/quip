@@ -252,12 +252,16 @@ fn locate(
         }
         (ForeignSource::Path(_), _) => unreachable!("paths are handled above"),
     };
-    found.ok_or_else(|| {
+    let found = found.ok_or_else(|| {
         ForeignImportError::NotFound(match &options.source {
             ForeignSource::SessionId(id) => format!("No {name} session {id} in {store_label}."),
             _ => format!("No {name} session is recorded in {}.", client_cwd.display()),
         })
-    })
+    })?;
+    // The ledger knows a source by its canonical path's digest, so a store
+    // reached through a link names the same file as the file's real path.
+    std::fs::canonicalize(&found)
+        .map_err(|error| refused(format!("cannot read {} ({error})", found.display())))
 }
 
 /// The external id a transcript file stands for.

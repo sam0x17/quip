@@ -330,6 +330,63 @@ async fn a_claude_session_imports_once_and_a_grown_one_makes_a_new_chat() {
 }
 
 #[tokio::test]
+async fn a_store_reached_through_a_link_names_the_same_source() {
+    let fixture = Fixture::new();
+    let work = fixture.work.to_str().unwrap().to_owned();
+    let path = fixture.claude_session(&fixture.work, &claude(&work, &conversation()));
+    let link = fixture.root().join("claude-link");
+    std::os::unix::fs::symlink(fixture.root().join("claude"), &link).unwrap();
+    let env = EnvView::from_vars([
+        (
+            OsString::from("HOME"),
+            fixture.root().join("home").into_os_string(),
+        ),
+        (OsString::from("CLAUDE_CONFIG_DIR"), link.into_os_string()),
+    ]);
+    let (daemon, mut client) = fixture.start().await;
+    let environment = fixture.environment(&[("PATH", "/usr/bin")]);
+    let by_id = options(
+        ExternalAgent::ClaudeCode,
+        ForeignSource::SessionId(SESSION.into()),
+    );
+    let upload = prepare_foreign_import(&env, &by_id, &fixture.work).unwrap();
+    assert_eq!(upload.path, path, "the located file is canonical");
+    let preview = bounded(stage_foreign_import(
+        &mut client,
+        &upload,
+        Some(environment),
+    ))
+    .await
+    .unwrap();
+    let receipt = bounded(commit_foreign_import(
+        &mut client,
+        &preview,
+        Some(environment),
+    ))
+    .await
+    .unwrap();
+    assert!(receipt.applied);
+
+    // The same file by its real path is the same source.
+    let (_, again, repeat) = fixture
+        .import(
+            &mut client,
+            &options(ExternalAgent::ClaudeCode, ForeignSource::Path(path)),
+            environment,
+        )
+        .await;
+    assert_eq!(
+        again.status,
+        ReimportStatus::Unchanged {
+            session: receipt.session.id
+        }
+    );
+    assert!(!repeat.applied);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn the_folder_follows_the_flag_the_recording_or_this_folder() {
     let fixture = Fixture::new();
     let other = fixture.other.to_str().unwrap().to_owned();
