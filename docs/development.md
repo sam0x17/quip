@@ -1228,7 +1228,8 @@ role:point[/qualifier]=action[@hit][~scope]
   point. Without one, the entry matches every qualifier.
 - `action` is `pause` (create `<QUIP_FAULT_MARKERS>/<point>.<pid>.reached`
   and park the thread until the test kills the process), `exit[:code]` (exit
-  at once, code 86 by default, without running destructors), one of
+  at once, without running destructors, with a code from 1 to 255 that
+  defaults to 86), one of
   `error:ENOSPC`, `error:EIO`, `error:EDQUOT` and `error:EACCES`,
   `delay:<ms>`, `hang` (create the marker and never finish an asynchronous
   step) or `param:<n>`.

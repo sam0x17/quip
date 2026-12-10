@@ -289,7 +289,19 @@ mod with_the_feature {
             ),
             (
                 "cli:tool.dispatch.after_start=exit:x",
-                "the exit code must be an integer",
+                "the exit code must be a whole number from 1 to 255",
+            ),
+            (
+                "cli:tool.dispatch.after_start=exit:0",
+                "the exit code must be a whole number from 1 to 255",
+            ),
+            (
+                "cli:tool.dispatch.after_start=exit:256",
+                "the exit code must be a whole number from 1 to 255",
+            ),
+            (
+                "cli:tool.dispatch.after_start=exit:-1",
+                "the exit code must be a whole number from 1 to 255",
             ),
             ("cli:blob.write.data=delay:-1", "the delay must be"),
             (
@@ -441,6 +453,25 @@ mod with_the_feature {
     #[should_panic(expected = "fault point compaction.after_checkpoint takes no qualifier")]
     fn builders_panic_on_a_qualifier_for_an_unqualified_point() {
         let _ = FaultPlan::new().at("compaction.after_checkpoint/x", Action::Pause);
+    }
+
+    #[test]
+    fn exit_codes_run_from_1_to_255() {
+        for code in [1, 86, 255] {
+            assert_eq!(
+                FaultPlan::parse(&format!("cli:tool.dispatch.after_start=exit:{code}")).unwrap(),
+                FaultPlan::new().cli("tool.dispatch.after_start", Action::Exit(code))
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "invalid fault entry \"tool.dispatch.after_start\": the exit code must be a \
+                    whole number from 1 to 255"
+    )]
+    fn builders_panic_on_an_exit_code_that_would_read_as_success() {
+        let _ = FaultPlan::new().cli("tool.dispatch.after_start", Action::Exit(256));
     }
 
     #[test]

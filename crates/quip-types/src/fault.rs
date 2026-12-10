@@ -39,7 +39,8 @@
 //! - `pause` creates `<markers>/<point>.<pid>.reached` and parks the thread
 //!   until the test kills the process;
 //! - `exit[:code]` exits at once, with code [`DEFAULT_EXIT_CODE`] unless one is
-//!   given, without running destructors;
+//!   given, without running destructors. A code is 1 to 255, so the exit
+//!   never looks like success;
 //! - `error:ENOSPC|EIO|EDQUOT|EACCES` makes an I/O site return that error;
 //! - `delay:<ms>` waits;
 //! - `hang` creates the marker and never completes an asynchronous site;
@@ -76,6 +77,12 @@ pub const MARKERS_VARIABLE: &str = "QUIP_FAULT_MARKERS";
 
 /// The exit code of `exit` without an explicit code.
 pub const DEFAULT_EXIT_CODE: i32 = 86;
+
+/// The codes `exit` accepts. The system keeps only the low eight bits of an
+/// exit code, so 256 would exit with 0 and -1 with 255, and 0 is success.
+const EXIT_CODES: std::ops::RangeInclusive<i32> = 1..=255;
+
+const EXIT_CODE_RANGE: &str = "the exit code must be a whole number from 1 to 255";
 
 const PAUSE: u8 = 1;
 const EXIT: u8 = 1 << 1;
@@ -286,7 +293,8 @@ impl Errno {
 pub enum Action {
     /// Create the marker and park the thread until the process is killed.
     Pause,
-    /// Exit at once with this code, without running destructors.
+    /// Exit at once with this code, from 1 to 255, without running
+    /// destructors.
     Exit(i32),
     /// Return this error from an I/O site.
     Error(Errno),
@@ -338,8 +346,10 @@ impl FromStr for Action {
             ("exit", None) => Ok(Self::Exit(DEFAULT_EXIT_CODE)),
             ("exit", Some(code)) => code
                 .parse()
+                .ok()
+                .filter(|code| EXIT_CODES.contains(code))
                 .map(Self::Exit)
-                .map_err(|_| "the exit code must be an integer"),
+                .ok_or(EXIT_CODE_RANGE),
             ("error", Some(name)) => Errno::from_name(name)
                 .map(Self::Error)
                 .ok_or("the error must be ENOSPC, EIO, EDQUOT or EACCES"),
@@ -428,6 +438,11 @@ impl Fault {
             entry: target.to_owned(),
             reason,
         };
+        if let Action::Exit(code) = action
+            && !EXIT_CODES.contains(&code)
+        {
+            return Err(invalid(EXIT_CODE_RANGE));
+        }
         if let Some(qualifier) = qualifier {
             if qualifier.is_empty() || qualifier.contains([';', '=']) {
                 return Err(invalid(
