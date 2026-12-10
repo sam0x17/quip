@@ -363,6 +363,161 @@ async fn a_boundary_pause_ends_a_held_turn() {
     assert_eq!(fixture.saved_run().state, RunState::Paused);
 }
 
+/// A boundary pause ends the hold of a call later in a response than one
+/// that ran: the held call stays prepared and unstarted, as calls after a
+/// user's pause do, and nothing reaches the model.
+#[tokio::test]
+async fn a_boundary_pause_ends_the_hold_of_a_call_after_one_that_ran() {
+    let mut model = ScriptedModel::start(false).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    let observer = recorder(&mut fixture);
+    // The settings break once the first call has settled.
+    let (journal, run) = (fixture.journal.clone(), fixture.run.id);
+    let holds = Arc::new(AtomicUsize::new(0));
+    let counted = holds.clone();
+    fixture.executor.permission_ceiling = Some(Arc::new(move || {
+        let tools = journal
+            .store
+            .lock()
+            .unwrap()
+            .list_run_tools(run, None, 10)
+            .unwrap();
+        if tools.iter().any(|tool| tool.state == ToolState::Settled) {
+            counted.fetch_add(1, Ordering::SeqCst);
+            executor::Ceiling::Held { keys: KEYS.into() }
+        } else {
+            executor::Ceiling::Ready(AgentPermissions::FULL)
+        }
+    }));
+    let output = fixture.root.path().join("held.txt");
+    let cancellation = Cancellation::new();
+    let generation_stop = cancellation.child_token();
+    let script = async {
+        let (stream, _) = model.next().await;
+        let calls = [
+            ("first", "ls", json!({})),
+            (
+                "second",
+                "write",
+                json!({"path": "held.txt", "content": "never written\n"}),
+            ),
+        ];
+        respond(stream, "text/event-stream", &calls_reply(None, &calls)).await;
+        until_held(&observer).await;
+        generation_stop.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture.executor.execute_with(
+                fixture.run.lease(),
+                cancellation.clone(),
+                RunOptions {
+                    generation_stop: Some(generation_stop.clone()),
+                    ..RunOptions::default()
+                },
+            ),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "paused at its boundary".into()
+        }
+    );
+    assert!(!cancellation.is_cancelled());
+    assert!(holds.load(Ordering::SeqCst) > 0);
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0].state, ToolState::Settled, "the first call ran");
+    assert!(!tools[0].outcome.as_ref().unwrap().is_error);
+    assert_eq!(
+        tools[1].state,
+        ToolState::Prepared,
+        "the held call never started"
+    );
+    assert!(!output.exists());
+    assert!(
+        model.incoming.try_recv().is_err(),
+        "no request after the pause"
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+}
+
+/// A request held under its slot, here while it was counted, gives the slot
+/// up. Once the settings read again it queues for the slot again, and a
+/// boundary pause while it waits there ends the turn: the engine lease goes
+/// with it and the request is never sent.
+#[tokio::test]
+async fn a_boundary_pause_ends_a_held_request_waiting_to_be_admitted_again() {
+    let mut model = ScriptedModel::start(true).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    let gate = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(gate.clone());
+    let observer = recorder(&mut fixture);
+    let ceiling = Ceiling::install(&mut fixture, AgentPermissions::FULL);
+    let admission = fixture.executor.admission.clone();
+    let cancellation = Cancellation::new();
+    let generation_stop = cancellation.child_token();
+    let script = async {
+        let (stream, first) = model.next().await;
+        assert!(is_count(&first));
+        ceiling.hold(KEYS);
+        count(stream).await;
+        until_held(&observer).await;
+        assert_eq!(gate.active.load(Ordering::SeqCst), 0, "no engine lease");
+        // The slot the request gave up is taken, so it queues again.
+        let slot = admission.clone().try_acquire_owned().unwrap();
+        ceiling.set(AgentPermissions::FULL);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gate.calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request queues again");
+        generation_stop.cancel();
+        slot
+    };
+    let (outcome, slot) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture.executor.execute_with(
+                fixture.run.lease(),
+                cancellation.clone(),
+                RunOptions {
+                    generation_stop: Some(generation_stop.clone()),
+                    ..RunOptions::default()
+                },
+            ),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "paused at its boundary".into()
+        }
+    );
+    assert!(!cancellation.is_cancelled());
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2, "it queued again");
+    assert_eq!(
+        gate.active.load(Ordering::SeqCst),
+        0,
+        "the lease went with it"
+    );
+    drop(slot);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+    assert!(
+        model.incoming.try_recv().is_err(),
+        "the request was never sent"
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+}
+
 /// Settings that break while the turn reads its loaded skills again keep
 /// what it read out of the context until they read: the turn waits, then
 /// reads the skills again against what the fixed settings allow.

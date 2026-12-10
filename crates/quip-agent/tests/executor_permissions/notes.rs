@@ -390,27 +390,6 @@ const WIDENED: &str = "[Quip] Agent permissions changed. Now allowed: file write
 /// The note of a narrowing from full access to settings without the shell.
 const NARROWED: &str = "[Quip] Agent permissions changed. No longer allowed: shell commands.";
 
-/// A streamed response with `thinking`, when given, and `calls`.
-fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8> {
-    let calls: Vec<_> = calls
-        .iter()
-        .enumerate()
-        .map(|(index, (id, name, arguments))| {
-            json!({"index": index, "id": id, "type": "function",
-                "function": {"name": name, "arguments": arguments.to_string()}})
-        })
-        .collect();
-    let mut value = json!({ "tool_calls": calls });
-    if let Some(thinking) = thinking {
-        value["reasoning_content"] = json!(thinking);
-    }
-    [
-        delta(value, json!("tool_calls")),
-        b"data: [DONE]\n\n".to_vec(),
-    ]
-    .concat()
-}
-
 fn messages(request: &Value) -> &[Value] {
     request["messages"].as_array().unwrap()
 }
