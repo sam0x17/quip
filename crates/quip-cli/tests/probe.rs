@@ -72,13 +72,18 @@ fn probe_plan_reports_this_host_without_a_daemon_or_engine() {
     assert_eq!(plan["schema"], "quip-probe-plan-v1");
     assert_eq!(plan["host"]["os"], std::env::consts::OS);
     assert_eq!(plan["host"]["arch"], std::env::consts::ARCH);
+    // Only the first 8 digits of the fingerprint, and facts as people read
+    // them.
+    let fingerprint = plan["host"]["fingerprint"].as_str().unwrap();
     assert!(
-        plan["host"]["fingerprint"]
-            .as_str()
-            .unwrap()
-            .starts_with("sha256:")
+        fingerprint.starts_with("sha256:") && fingerprint.ends_with('…'),
+        "{fingerprint}"
     );
-    assert!(plan["host"]["facts"].as_array().unwrap().len() >= 2);
+    assert_eq!(fingerprint.chars().count(), "sha256:".len() + 8 + 1);
+    let facts = plan["host"]["facts"].as_array().unwrap();
+    assert!(facts.len() >= 2);
+    assert_eq!(facts[0]["label"], "operating system");
+    assert_eq!(facts[0]["value"], std::env::consts::OS);
     assert_eq!(
         keys(&plan["eligibility"]),
         ["eligible", "gpu", "notices", "unmet"]

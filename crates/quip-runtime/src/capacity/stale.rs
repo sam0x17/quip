@@ -165,7 +165,7 @@ fn fact_changes(measured: &[HostFact], current: &[HostFact]) -> Vec<StaleChange>
 }
 
 /// `sha256:0123abcd…` for a fingerprint without its facts.
-fn short(digest: &str) -> String {
+pub(super) fn short(digest: &str) -> String {
     match digest.get(..15) {
         Some(prefix) if digest.len() > 15 => format!("{prefix}…"),
         _ => digest.to_owned(),

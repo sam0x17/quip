@@ -1,13 +1,14 @@
 use super::*;
 use crate::{
     capacity::{
-        CapacityProfile, CapacityReceipt, CapacityTarget,
+        CapacityProfile, CapacityReceipt, CapacityTarget, fingerprint,
         host::{
             EligibilityOptions, HostFacts, LinuxFacts, MacFacts, PlatformFacts,
             gpu::{
                 GpuComputeApp, GpuFreeMemory,
                 tests::{FIRST, FakeGpus, device},
             },
+            linux::KernelGpu,
         },
         write_receipt,
     },
@@ -537,6 +538,21 @@ fn linux_facts() -> HostFacts {
     }
 }
 
+/// The qualification host's facts with its GPU's whole UUID, as the NVIDIA
+/// kernel module lists it.
+const KERNEL_UUID: &str = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+
+fn linux_facts_with_gpu() -> HostFacts {
+    let mut facts = linux_facts();
+    if let PlatformFacts::Linux(linux) = &mut facts.platform {
+        linux.gpus = vec![KernelGpu {
+            model: "NVIDIA GeForce RTX 4090".into(),
+            uuid: Some(KERNEL_UUID.into()),
+        }];
+    }
+    facts
+}
+
 fn qualified_gpu(free_mib: u64) -> FakeGpus {
     FakeGpus {
         devices: vec![device(
@@ -840,6 +856,39 @@ fn mac_external_and_unsupported_plans() {
 }
 
 #[test]
+fn the_plan_never_shows_a_whole_gpu_uuid_or_host_fingerprint() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let facts = linux_facts_with_gpu();
+    let whole = fingerprint(&facts.fingerprint_facts());
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.host.fingerprint, format!("{}…", &whole[..15]));
+    let uuid = plan
+        .host
+        .facts
+        .iter()
+        .find(|fact| fact.name == "gpu.0.uuid")
+        .unwrap();
+    assert_eq!(
+        (uuid.label.as_str(), uuid.value.as_str()),
+        ("GPU UUID", "GPU-0b3c56a1…")
+    );
+    let json = serde_json::to_string(&plan).unwrap();
+    let text = plan.render();
+    for output in [&json, &text] {
+        assert!(!output.contains(KERNEL_UUID), "{output}");
+        assert!(!output.contains(&whole), "{output}");
+        assert!(!output.contains(&whole["sha256:".len()..]), "{output}");
+    }
+    assert!(json.contains(r#""value":"GPU-0b3c56a1…""#), "{json}");
+    assert!(text.contains("\n  GPU UUID: GPU-0b3c56a1…\n"), "{text}");
+    assert!(text.contains("\n  memory: 64 GiB\n"), "{text}");
+}
+
+#[test]
 fn the_json_plan_has_a_stable_shape() {
     let directory = tempfile::tempdir().unwrap();
     let settings = Settings {
@@ -907,6 +956,11 @@ fn the_json_plan_has_a_stable_shape() {
         ]
     );
     assert_eq!(keys(&json["host"]), ["arch", "facts", "fingerprint", "os"]);
+    assert_eq!(keys(&json["host"]["facts"][0]), ["label", "name", "value"]);
+    assert_eq!(
+        json["host"]["facts"][0],
+        serde_json::json!({"name": "os", "label": "operating system", "value": "linux"})
+    );
     assert_eq!(
         keys(&json["eligibility"]),
         ["eligible", "gpu", "notices", "unmet"]

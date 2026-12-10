@@ -12,7 +12,9 @@ use crate::{
         CapacityProbeReport, CapacityTarget, HostFact, ProbeAlternative, QuantizationCandidate,
         ReceiptLookup, VramFit, fingerprint, grouped,
         host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts},
-        read_report, staleness, utc_date,
+        read_report,
+        stale::short,
+        staleness, utc_date,
     },
     engine::{llama_weights::GgufTier, omlx::maximum_instances_for_memory},
     settings::{
@@ -73,9 +75,25 @@ pub struct ProbePlan {
 pub struct PlanHost {
     pub os: String,
     pub arch: String,
-    /// The digest a receipt's profile must match.
+    /// The first 8 hexadecimal digits of the host fingerprint a receipt's
+    /// profile must match, such as `sha256:0123abcd…`. Only the receipt files
+    /// keep the whole digest, so a pasted plan carries no stable host
+    /// identifier.
     pub fingerprint: String,
-    pub facts: Vec<HostFact>,
+    pub facts: Vec<PlanFact>,
+}
+
+/// One host fact as people read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanFact {
+    /// The fact's name in the fingerprint, such as `gpu.0.uuid`.
+    pub name: String,
+    /// Its name for people, such as `GPU UUID`.
+    pub label: String,
+    /// Its value for people: byte counts in GiB, and GPU UUIDs cut to their
+    /// first 8 hexadecimal digits, such as `GPU-0b3c56a1…`, so the plan never
+    /// carries a whole hardware ID.
+    pub value: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -191,8 +209,15 @@ impl ProbePlan {
         let host = PlanHost {
             os: facts.os.clone(),
             arch: facts.arch.clone(),
-            fingerprint: fingerprint(&fingerprint_facts),
-            facts: fingerprint_facts,
+            fingerprint: short(&fingerprint(&fingerprint_facts)),
+            facts: fingerprint_facts
+                .iter()
+                .map(|fact| PlanFact {
+                    name: fact.name.clone(),
+                    label: HostFact::label(&fact.name),
+                    value: HostFact::display_value(&fact.name, &fact.value),
+                })
+                .collect(),
         };
         let (profile, source) = match &context.settings.execution {
             ExecutionSettings::ManagedOmlx(managed) => (Profile::Omlx(managed.clone()), "saved"),
@@ -245,11 +270,7 @@ impl ProbePlan {
         line(String::new());
         line("Host".into());
         for fact in &self.host.facts {
-            line(format!(
-                "  {}: {}",
-                HostFact::label(&fact.name),
-                HostFact::display_value(&fact.name, &fact.value)
-            ));
+            line(format!("  {}: {}", fact.label, fact.value));
         }
         line(String::new());
         match (&self.backend, &self.model) {
