@@ -776,12 +776,12 @@ replay and print output.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O shows every tool call in Pi's expanded box, rows included. Ctrl-T's choice is saved as the default |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into Pi's expanded boxes, a group under its row, while reads and fetched pages stay at Pi's collapsed header as long as the `reads` switch is on, and clears what clicks opened. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
-| Click | Fullscreen only: expand or collapse one settled tool box, thinking block, or skill, compaction or branch-summary card, as Pi's click does. A click is a left press and release on one cell without a drag; a box or card is clickable inside its padding. Compact rows do not respond to clicks yet. Ctrl-O resets the boxes and cards, and Ctrl-T the thinking blocks |
+| Click | Fullscreen only: show one more level of one item. A row of several calls opens into Pi's collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A settled tool box, thinking block, or skill, compaction or branch-summary card toggles as Pi's click does. A click is a left press and release on one cell without a drag; a box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
@@ -840,8 +840,8 @@ then the time and the line count are dropped, then the verb phrase is cut, and
 the diff counts and failure marks go last. These stay in Pi's boxes whatever
 the switches say: failed calls other than a shell command's exit, including
 refusals and cancellations; a command whose exit is not known; a call that is
-still running; agent tools and `propose_plan`, until their rows are built
-(batch T4); and every call while Ctrl-O is on. A call whose outcome is unknown
+still running; and agent tools and `propose_plan`, until their rows are built
+(batch T4). A call whose outcome is unknown
 is an error box followed by a dim line. In an ephemeral chat whose call is
 still unknown, that line names the command that settles it, `quip run
 reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
@@ -850,6 +850,28 @@ call recorded as settled whose result still reports an unknown effect has
 nothing left to settle, so for those the line says to check the effect before
 you continue. With every switch off, as in the `Pi 1.8` preset, the call is
 Pi's box as Pi draws it, with no line.
+
+Ctrl-O shows everything a row folds, as Claude Code's show-all view does,
+but in place, as Pi's Ctrl-O does. A row of one call becomes the call's box at
+Pi's expanded level. A row of several calls stays as a header, and each call's
+box follows it, with the `Thinking...` rows the row absorbed between them, as
+Pi draws each message. A read or a fetched page stays at Pi's collapsed level,
+its `read <path>` header without the file, while the `reads` switch is on, so
+Ctrl-O never prints a whole file; with `reads` off it shows the file, as Pi
+does. An edit's box shows its diff. A second Ctrl-O folds every row again, and
+each Ctrl-O clears what clicks opened, as Pi's does. With every switch off, as
+in the `Pi 1.8` preset, there are no rows, and Ctrl-O is Pi's.
+
+A click shows one more level of one item, as a click on a folded row does in
+Claude Code, and then Pi's click takes over. A row of several calls opens into
+each call's box at Pi's collapsed level: a command's last five lines, a
+search's first fifteen, a read's header without the file. A click on one of
+those boxes toggles it as Pi's click does, so a second click on a read shows
+the file. A click on the row closes the group. A row of one call becomes its
+box at Pi's collapsed level, a second click shows Pi's expanded level, and a
+third returns the row. An edit's diff is the same at both levels, so its row
+and its diff box simply toggle. Under Ctrl-O a click on an open group's row
+closes it, and a click on a single call's expanded box returns its row.
 
 The rows are drawn from pieces. A grouping pass, which reads no Markdown and
 wraps nothing, turns the window's entries into pieces: an entry's text, a
@@ -1336,7 +1358,11 @@ The `compact-calc-*` goldens draw `goldens/compact.json`, the chat of the local
 whose messages hold only hidden thinking. They check the turn at 120x40, 80x24,
 40x20 and 20x12, where rows are cut in the documented order, the whole turn on
 a tall screen, which is 30 rows from the prompt to the answer where Pi 1.8 with
-thinking hidden takes 112, and the second turn before and after Ctrl-T. Unit
+thinking hidden takes 112, and the second turn before and after Ctrl-T. The
+`compact-ctrl-o-*` goldens draw the turn after Ctrl-O, before and after the
+edit's patch arrives, at 120x40, 80x24 and a tall 120x260 (TX-02),
+and the `compact-click-*` goldens draw the clicks of TX-03: the group opened
+into its boxes, a read opened, a command's last lines and an edit's diff. Unit
 tests in `crates/quip-tui/src/transcript/group_tests.rs` cover each switch,
 failed commands, rows without facts, the boxes that stay, narrow widths, and
 the piece cache: rows drawn piece by piece as nodes, facts, switches and

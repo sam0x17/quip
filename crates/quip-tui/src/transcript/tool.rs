@@ -15,19 +15,32 @@ const LOADING: &str = "Loading diff…";
 const UNAVAILABLE: &str = "Diff unavailable from this daemon; quip restart to update";
 const FAILED: &str = "Diff unavailable: the daemon could not send it";
 
+/// How a call's box is drawn besides the call itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct BoxState {
+    /// Pi's expanded level rather than its collapsed one.
+    pub(super) expanded: bool,
+    /// What a settled edit's box shows below its title.
+    pub(super) diff: Option<EditDiff>,
+    /// The call's outcome is unknown and the chat is ephemeral, which
+    /// changes how the box says to settle it.
+    pub(super) ephemeral: bool,
+    /// The single call's row the box was opened from. A click on the box at
+    /// its last level returns to that row (design 3.1).
+    pub(super) row: Option<Item>,
+}
+
 /// A Pi tool box: a separator row, then a padded box of the title and body.
 /// A settled edit's body is its diff, as in Pi, whatever `expanded` says. A
 /// call whose outcome is unknown, which only a call with facts can be, is an
-/// error box followed by a line on settling it; `ephemeral` says whether the
-/// chat is.
-pub(super) fn render_tool(
-    rows: &mut Rows,
-    width: u16,
-    view: &CallView<'_>,
-    expanded: bool,
-    diff: Option<&EditDiff>,
-    ephemeral: bool,
-) {
+/// error box followed by a line on settling it.
+pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, state: &BoxState) {
+    let BoxState {
+        expanded,
+        ref diff,
+        ephemeral,
+        ref row,
+    } = *state;
     let CallView {
         name,
         preview: call,
@@ -132,7 +145,16 @@ pub(super) fn render_tool(
     if let Some(id) = &call.id
         && result.is_some()
     {
-        rows.region(start + 2..rows.pushed - 1, true, Item::Tool(id.clone()));
+        // An edit shows the same diff at both levels, so its box returns to
+        // its row at once.
+        let closes = row.clone().filter(|_| expanded || name == "edit");
+        rows.closing_region(
+            start + 2..rows.pushed - 1,
+            true,
+            Item::Tool(id.clone()),
+            expanded,
+            closes,
+        );
     }
     if let Some(summary) = summary.filter(|_| unknown) {
         rows.padded(

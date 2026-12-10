@@ -25,7 +25,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use tool::{call_details, render_tool, tool_argument_preview};
+use tool::{BoxState, call_details, render_tool, tool_argument_preview};
 
 pub(crate) use diff::{DiffView, EditFile};
 use unicode_segmentation::UnicodeSegmentation;
@@ -121,13 +121,24 @@ pub(crate) struct Region {
     /// the inside of a Pi box.
     pub(crate) inner: bool,
     pub(crate) item: Item,
+    /// Whether the item is drawn open: a box expanded, a row opened into
+    /// its boxes, thinking shown or a card's body shown.
+    pub(crate) open: bool,
+    /// The row a box stands for when a click on it returns to that row
+    /// instead of toggling the box: a single call's row opened into its
+    /// box, which is at its most detailed level (design 3.1).
+    pub(crate) closes: Option<Item>,
 }
 
 /// What a click toggles, as Pi's `MouseRegion`s do.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Item {
-    /// A settled tool call's box, by call ID.
+    /// A settled tool call's box, by call ID: Pi's collapsed or expanded
+    /// level.
     Tool(String),
+    /// An activity or change row, by its first call's message and section:
+    /// folded, or opened into Pi's boxes.
+    Row { node: NodeId, section: usize },
     /// The `run`th thinking run of an assistant message.
     Thinking { node: NodeId, run: usize },
     /// A skill card: its message and section.
@@ -140,9 +151,10 @@ impl Item {
     fn node(&self) -> Option<NodeId> {
         match self {
             Self::Tool(_) => None,
-            Self::Thinking { node, .. } | Self::Skill { node, .. } | Self::Card(node) => {
-                Some(*node)
-            }
+            Self::Row { node, .. }
+            | Self::Thinking { node, .. }
+            | Self::Skill { node, .. }
+            | Self::Card(node) => Some(*node),
         }
     }
 }
@@ -353,8 +365,12 @@ impl Transcript {
         }
     }
 
-    /// Toggle the item drawn at `column` of transcript row `row`, as the last
-    /// `rows` call drew it `width` columns wide. Returns whether one was
+    /// Show one more level of the item drawn at `column` of transcript row
+    /// `row`, as the last `rows` call drew it `width` columns wide, or the
+    /// least once it shows everything (design 3.1). A row opens into Pi's
+    /// collapsed boxes and an open group's row closes it; a box, thinking
+    /// run or card toggles as Pi's click does, except that a single call's
+    /// box at its last level returns to its row. Returns whether an item was
     /// there. Inside a box or card, the padding columns are not part of it.
     pub(crate) fn click(&mut self, row: usize, column: u16, width: u16) -> bool {
         let Some(region) = self.cached_regions.iter().find(|region| {
@@ -363,9 +379,16 @@ impl Transcript {
         }) else {
             return false;
         };
-        let item = region.item.clone();
-        let expanded = self.display().expanded(&item);
-        self.overrides.insert(item, !expanded);
+        let (item, open) = (region.item.clone(), region.open);
+        match region.closes.clone() {
+            Some(row) => {
+                self.overrides.remove(&item);
+                self.overrides.insert(row, false);
+            }
+            None => {
+                self.overrides.insert(item, !open);
+            }
+        }
         self.cached_width = None;
         true
     }
@@ -508,7 +531,11 @@ impl Transcript {
             result: None,
             summary: None,
         };
-        render_tool(&mut rows, width, &call, self.tools, None, false);
+        let state = BoxState {
+            expanded: self.tools,
+            ..BoxState::default()
+        };
+        render_tool(&mut rows, width, &call, &state);
         rows.finish(width)
     }
 
@@ -781,7 +808,8 @@ impl Entry {
                             let item = Item::Thinking { node: self.id, run };
                             run += 1;
                             let start = rows.pushed;
-                            if display.expanded(&item) {
+                            let open = display.expanded(&item);
+                            if open {
                                 rows.markdown(
                                     &paragraphs.join("\n\n"),
                                     width,
@@ -791,7 +819,7 @@ impl Entry {
                             } else {
                                 rows.padded("Thinking...", width, rows.theme.thinking, base, false);
                             }
-                            rows.region(start..rows.pushed, false, item);
+                            rows.region(start..rows.pushed, false, item, open);
                             needs_spacer = true;
                         }
                         Kind::Skill => {
@@ -818,7 +846,7 @@ impl Entry {
                             if expanded {
                                 rows.padded(&section.body, width, style, style, true);
                             }
-                            rows.region(start..rows.pushed, true, item);
+                            rows.region(start..rows.pushed, true, item, expanded);
                             rows.blank(style);
                             needs_spacer = true;
                         }
@@ -890,7 +918,7 @@ impl Entry {
                     rows.markdown(&section.body, width, style, false);
                 }
                 if collapsed.is_some() {
-                    rows.region(start..rows.pushed, true, item);
+                    rows.region(start..rows.pushed, true, item, expanded);
                 }
                 rows.blank(style);
             }
@@ -908,7 +936,11 @@ impl Entry {
                     result: Some(self),
                     summary: None,
                 };
-                render_tool(rows, width, &call, display.tools, None, false);
+                let state = BoxState {
+                    expanded: display.tools,
+                    ..BoxState::default()
+                };
+                render_tool(rows, width, &call, &state);
             }
             EntryKind::Shell(card) => card.render(rows, width, display.tools, ' '),
         }
@@ -1126,10 +1158,28 @@ impl Rows {
         }
     }
 
-    /// Record an item over `rows`, values of `pushed`.
-    fn region(&mut self, rows: Range<usize>, inner: bool, item: Item) {
+    /// Record an item over `rows`, values of `pushed`, drawn `open` or not.
+    fn region(&mut self, rows: Range<usize>, inner: bool, item: Item, open: bool) {
+        self.closing_region(rows, inner, item, open, None);
+    }
+
+    /// Record an item whose click may return it to the row `closes`.
+    fn closing_region(
+        &mut self,
+        rows: Range<usize>,
+        inner: bool,
+        item: Item,
+        open: bool,
+        closes: Option<Item>,
+    ) {
         if rows.start < rows.end && rows.end <= self.pushed {
-            self.regions.push(Region { rows, inner, item });
+            self.regions.push(Region {
+                rows,
+                inner,
+                item,
+                open,
+                closes,
+            });
         }
     }
 

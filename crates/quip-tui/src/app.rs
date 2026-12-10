@@ -819,9 +819,10 @@ impl App {
         true
     }
 
-    /// Toggle the transcript item at a fullscreen cell: a settled tool box,
-    /// a thinking run, or a skill, compaction or branch-summary card, as
-    /// Pi's click does. Returns whether one was there.
+    /// Show one more level of the transcript item at a fullscreen cell: a
+    /// row opens into its boxes, and a settled tool box, thinking run, or
+    /// skill, compaction or branch-summary card toggles as Pi's click does.
+    /// Returns whether one was there.
     fn click(&mut self, column: u16, row: u16) -> bool {
         let clickable = self.view.width - u16::from(self.view.scrollbar);
         if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {

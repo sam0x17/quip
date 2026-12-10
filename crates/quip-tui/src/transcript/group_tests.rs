@@ -272,7 +272,7 @@ fn a_compact_turn_draws_each_call_as_one_row_with_its_facts() {
             " Fixed both bugs in src/calc.py.",
         ]
     );
-    // Rows are not boxes, and nothing on them is clickable in this batch.
+    // Rows are not boxes; a click opens them (below).
     assert!(
         transcript
             .regions()
@@ -973,21 +973,235 @@ fn change_rows_without_a_target_name_the_path_or_count_the_file() {
     );
 }
 
-/// Ctrl+O shows every call in Pi's expanded box, as it did before rows.
+/// Click the item drawn on the first row that contains `on`.
+fn click(transcript: &mut Transcript, width: u16, on: &str) {
+    let rows = text(transcript, width);
+    let row = rows
+        .iter()
+        .position(|row| row.contains(on))
+        .unwrap_or_else(|| panic!("no row shows {on:?}:\n{}", rows.join("\n")));
+    assert!(
+        transcript.click(row, 3, width),
+        "nothing to click on {on:?}:\n{}",
+        rows.join("\n")
+    );
+}
+
+/// TX-02 (D9): Ctrl+O opens every row into Pi's boxes at Pi's expanded
+/// level, a group under its row; reads stay at Pi's collapsed header while
+/// `reads` is on. A second Ctrl+O returns the rows exactly.
 #[test]
-fn ctrl_o_shows_every_call_as_a_box() {
+fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
     let chat = calc();
-    let mut compact = chat.transcript(Appearance {
+    let mut transcript = chat.transcript(Appearance::default());
+    let compact = text(&mut transcript, 120);
+    transcript.set_visibility(false, true);
+    let rows = shown(&mut transcript, 120, "I'll look around");
+    let at = |row: &str| rows.iter().position(|shown| shown == row);
+    // The group keeps its row as a header over its calls' boxes.
+    let header = at(" Ran 1 command, read 2 files").expect("the group's header");
+    assert_eq!(rows[header + 1], " $ ls -la");
+    assert_eq!(rows[header + 2..header + 5], [" total 8", " src", " tests"]);
+    // Reads show their header and not the file.
+    assert_eq!(rows[header + 5], " read src/calc.py");
+    assert_eq!(rows[header + 6], " read README.md");
+    assert!(!rows.iter().any(|row| row.contains("def mean")));
+    // A failed command is Pi's expanded error box, every line of it.
+    assert!(at(" $ python3 tests/run_tests.py").is_some());
+    assert!(at(" [001] check 1").is_some() && at(" 56 checks, 4 failed").is_some());
+    // The edit and write are Pi's boxes; the write shows every line.
+    assert!(at(" edit src/calc.py").is_some() && at(" write tests/test_edge.py").is_some());
+    assert!(at(" Ran 1 command, read 2 files").is_some());
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.starts_with(" Edited") || row.starts_with(" Created"))
+    );
+    assert_eq!(transcript.edits(), ["c5"]);
+    transcript.set_visibility(false, false);
+    assert_eq!(text(&mut transcript, 120), compact);
+
+    // With `reads` off, Ctrl+O shows a read's whole file, as Pi does.
+    let mut transcript = chat.transcript(Appearance {
         expand_tool_output: true,
+        collapse: Collapse {
+            reads: false,
+            ..Collapse::default()
+        },
         ..Appearance::default()
     });
-    let mut pi = chat.transcript(Appearance {
+    let rows = text(&mut transcript, 120);
+    assert!(rows.contains(&" def mean(values):".into()), "{rows:#?}");
+
+    // The Pi 1.8 preset's Ctrl+O is Pi's: every box expanded, no rows.
+    let mut transcript = chat.transcript(Appearance {
         expand_tool_output: true,
-        hide_thinking: true,
-        collapse: Collapse::none(),
+        ..Appearance::pi()
     });
-    assert_eq!(text(&mut compact, 100), text(&mut pi, 100));
-    assert!(text(&mut compact, 100).contains(&" $ ls -la".into()));
+    let rows = text(&mut transcript, 120);
+    assert!(rows.contains(&" def mean(values):".into()));
+    assert!(!rows.iter().any(|row| row.starts_with(" Ran ")));
+}
+
+/// TX-03 (D10): a click shows one more level. A group row opens into Pi's
+/// collapsed boxes under it, and a click on its row closes it again; a box
+/// in it toggles as Pi's does. A single call's row goes to its collapsed
+/// box, then its expanded box, then back to the row; an edit's row toggles
+/// with its diff box. Ctrl+O clears every click.
+#[test]
+fn a_click_shows_one_more_level_of_a_row() {
+    let mut chat = calc();
+    let long: String = (1..=2000)
+        .map(|line| format!("source line {line}\n"))
+        .collect();
+    chat.nodes.retain(|node| {
+        !matches!(&node.payload, NodePayload::Message(message)
+            if message.tool_call_id.as_deref() == Some("c2"))
+    });
+    // The read of src/calc.py returns 2000 lines; the history keeps 16 KiB.
+    let index = chat
+        .nodes
+        .iter()
+        .position(|node| {
+            matches!(&node.payload, NodePayload::Message(message)
+            if message.tool_call_id.as_deref() == Some("c1"))
+        })
+        .expect("the listing's result");
+    let mut result = Message::text(Role::Tool, &long);
+    result.tool_call_id = Some("c2".into());
+    chat.nodes.insert(
+        index + 1,
+        ConversationNode {
+            id: NodeId::new(),
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent: None,
+            payload: NodePayload::Message(result),
+            created_at: 1,
+        },
+    );
+    let mut transcript = chat.transcript(Appearance::default());
+    let compact = text(&mut transcript, 120);
+
+    // The group opens into Pi's collapsed boxes: the command's last lines
+    // and the reads' headers, no file line.
+    click(&mut transcript, 120, "Ran 1 command, read 2 files");
+    let rows = shown(&mut transcript, 120, "Ran 1 command, read 2 files");
+    assert_eq!(
+        rows[..6],
+        [
+            " Ran 1 command, read 2 files",
+            " $ ls -la",
+            " total 8",
+            " src",
+            " tests",
+            " read src/calc.py",
+        ]
+    );
+    assert_eq!(rows[6], " read README.md");
+    assert!(!rows.iter().any(|row| row.contains("source line")));
+    // A click on the read's box shows the file; another hides it.
+    click(&mut transcript, 120, "read src/calc.py");
+    assert!(text(&mut transcript, 120).contains(&" source line 1".into()));
+    click(&mut transcript, 120, "read src/calc.py");
+    assert!(!text(&mut transcript, 120).contains(&" source line 1".into()));
+    // The row closes the group.
+    click(&mut transcript, 120, "Ran 1 command, read 2 files");
+    assert_eq!(text(&mut transcript, 120), compact);
+
+    // A single command: its last 5 lines, then all of them, then its row.
+    let rerun = "Ran sleep 3; python3";
+    click(&mut transcript, 120, rerun);
+    let rows = shown(&mut transcript, 120, "Re-running the suite.");
+    assert_eq!(rows[1], format!(" $ {RERUN}"));
+    assert!(!rows.iter().any(|row| row.contains(rerun)));
+    click(&mut transcript, 120, "$ sleep 3");
+    assert!(shown(&mut transcript, 120, "Re-running").contains(&" edge cases passed".into()));
+    click(&mut transcript, 120, "$ sleep 3");
+    assert_eq!(text(&mut transcript, 120), compact);
+
+    // A failed command's row opens into Pi's collapsed error box: its last
+    // 10 lines.
+    click(&mut transcript, 120, "Ran python3 tests/run_tests.py");
+    let rows = shown(&mut transcript, 120, "$ python3 tests/run_tests.py");
+    assert!(rows.contains(&" 56 checks, 4 failed".into()));
+    assert!(!rows.contains(&" [001] check 1".into()));
+    click(&mut transcript, 120, "$ python3 tests/run_tests.py");
+    assert!(text(&mut transcript, 120).contains(&" [001] check 1".into()));
+    click(&mut transcript, 120, "$ python3 tests/run_tests.py");
+    assert_eq!(text(&mut transcript, 120), compact);
+
+    // An edit's row and its diff box toggle.
+    click(&mut transcript, 120, "Edited src/calc.py");
+    assert!(text(&mut transcript, 120).contains(&" edit src/calc.py".into()));
+    assert_eq!(transcript.edits(), ["c5"]);
+    click(&mut transcript, 120, "edit src/calc.py");
+    assert_eq!(text(&mut transcript, 120), compact);
+    assert!(transcript.edits().is_empty());
+
+    // Ctrl+O clears clicks: after it, the rows are the default again.
+    click(&mut transcript, 120, "Ran 1 command, read 2 files");
+    click(&mut transcript, 120, "Edited src/calc.py");
+    assert_ne!(text(&mut transcript, 120), compact);
+    transcript.set_visibility(false, true);
+    transcript.set_visibility(false, false);
+    assert_eq!(text(&mut transcript, 120), compact);
+    assert!(transcript.overrides.is_empty());
+
+    // Under Ctrl+O a click closes an open group, and opening it again by a
+    // click starts its boxes at Pi's collapsed level.
+    transcript.set_visibility(false, true);
+    click(&mut transcript, 120, "Ran 1 command, read 2 files");
+    let rows = shown(&mut transcript, 120, "Ran 1 command, read 2 files");
+    assert_eq!(rows[1], " Thinking...");
+    click(&mut transcript, 120, "Ran 1 command, read 2 files");
+    let rows = shown(&mut transcript, 120, "Ran 1 command, read 2 files");
+    assert_eq!(rows[1], " $ ls -la");
+    // A single row's expanded box returns to its row under Ctrl+O too.
+    click(&mut transcript, 120, "$ sleep 3");
+    assert!(
+        text(&mut transcript, 120)
+            .iter()
+            .any(|row| row.contains(rerun))
+    );
+}
+
+/// Opening a group shows the hidden thinking it absorbed, between the boxes,
+/// as Pi draws each message; closing it absorbs the thinking again.
+#[test]
+fn an_open_group_shows_the_thinking_it_absorbed() {
+    let mut chat = Chat::default();
+    chat.user("Look around.")
+        .assistant(vec![thinking("First the notes."), read("r1", "notes.txt")])
+        .result("r1", "one", false)
+        .assistant(vec![thinking("Then the list."), bash("b1", "ls")])
+        .result("b1", "notes.txt", false)
+        .assistant(vec![said("Done.")]);
+    let mut transcript = chat.transcript(Appearance::default());
+    let closed = shown(&mut transcript, 80, "Look around.");
+    assert_eq!(
+        closed,
+        [" Look around.", " Read 1 file, ran 1 command", " Done."]
+    );
+    click(&mut transcript, 80, "Read 1 file, ran 1 command");
+    assert_eq!(
+        shown(&mut transcript, 80, "Look around."),
+        [
+            " Look around.",
+            " Read 1 file, ran 1 command",
+            " Thinking...",
+            " read notes.txt",
+            " Thinking...",
+            " $ ls",
+            " notes.txt",
+            " Done.",
+        ]
+    );
+    // A click on one run shows it inside the open group.
+    click(&mut transcript, 80, "Thinking...");
+    assert!(shown(&mut transcript, 80, "Look around.").contains(&" First the notes.".into()));
+    click(&mut transcript, 80, "Read 1 file, ran 1 command");
+    assert_eq!(shown(&mut transcript, 80, "Look around."), closed);
 }
 
 /// TX-15: a row never wraps. Parts go in 3.3's order: the target is cut,

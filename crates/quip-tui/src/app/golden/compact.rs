@@ -1,4 +1,5 @@
-//! The compact transcript of design 3.12 (TX-01, TX-05, TX-15).
+//! The compact transcript of design 3.12 (TX-01, TX-05, TX-15), opened by
+//! Ctrl+O (TX-02) and by clicks (TX-03).
 //! `goldens/compact.json` holds the chat the local PTY `compact` scenario
 //! recorded (`.local/verification/transcript-ui`): the calc fix turn, whose
 //! root lists the project and reads two files in parallel, runs a failing test
@@ -9,12 +10,19 @@
 //! The facts the daemon sends with the history are rebuilt from the calls and
 //! their results, as the tools recorded them in that run: line counts of the
 //! output, the suite's exit status, the re-run's three seconds, the edit's
-//! counts and the created file.
+//! counts and the created file. `goldens/compact-calc.patch` is the patch
+//! the edit recorded, which the Ctrl+O screens fetch.
 
 use super::{super::*, Goldens};
-use crate::{app::render::Clock, palette::TestPalette};
-use crossterm::event::KeyEvent;
+use crate::{
+    app::render::Clock,
+    palette::TestPalette,
+    transcript::{DiffView, EditFile},
+};
+use crossterm::event::{KeyEvent, MouseButton, MouseEvent};
 use quip_types::Appearance;
+use ratatui::{Terminal, backend::TestBackend};
+use std::sync::Arc;
 
 const PROJECT: &str = "/work/fixture/project";
 /// The first turn's nodes, through its answer.
@@ -219,4 +227,176 @@ fn compact_turn_screens_match_their_goldens() {
     );
     goldens.check("compact-calc-04-thinking-shown", &mut app, 120, 40);
     goldens.finish("compact-calc-");
+}
+
+/// `src/calc.py` after the edit.
+const CALC_FILE: EditFile = EditFile {
+    lines: 39,
+    final_newline: true,
+    added: 6,
+    removed: 4,
+};
+
+fn control(app: &mut App, actions: &mpsc::Sender<Action>, character: char) {
+    app.key(
+        KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL),
+        actions,
+    );
+}
+
+/// Ask for the patches the screen needs, as the run loop does after a
+/// draw, and answer them with the edit's recorded patch.
+fn serve_patches(
+    app: &mut App,
+    actions: &mpsc::Sender<Action>,
+    asked: &mut mpsc::Receiver<Action>,
+) {
+    app.sync_patches(actions);
+    let mut serial = 0;
+    while let Ok(action) = asked.try_recv() {
+        if let Action::ToolPatches { tool_ids, .. } = action {
+            for tool_id in tool_ids {
+                serial += 1;
+                app.update(Update::ToolPatch {
+                    tool_id,
+                    view: Some(Arc::new(DiffView::new(
+                        include_str!("../goldens/compact-calc.patch"),
+                        false,
+                        None,
+                        Some(CALC_FILE),
+                    ))),
+                    serial,
+                });
+            }
+        }
+    }
+    app.sync_patches(actions);
+}
+
+/// Left-click the first screen row of a `width` x `height` terminal that
+/// shows `on`, a press and release on one cell, as a mouse does. A row
+/// off the screen is scrolled to the top of the view first, as the wheel
+/// would.
+fn click(app: &mut App, actions: &mpsc::Sender<Action>, width: u16, height: u16, on: &str) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    let shown = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+        terminal.draw(|frame| app.draw(frame)).expect("test draw");
+        let buffer = terminal.backend().buffer();
+        (0..height).find(|&y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .contains(on)
+        })
+    };
+    let mut found = shown(&mut terminal, app);
+    if found.is_none() {
+        let row = transcript_text(app, width)
+            .iter()
+            .position(|row| row.contains(on))
+            .unwrap_or_else(|| panic!("no transcript row shows {on:?}"));
+        app.scroll.scroll_to(app.view.transcript.start + row, true);
+        found = shown(&mut terminal, app);
+    }
+    let row = found.unwrap_or_else(|| panic!("no screen row shows {on:?}"));
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.event(
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 3,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            actions,
+        );
+    }
+}
+
+fn transcript_text(app: &mut App, width: u16) -> Vec<String> {
+    app.transcript
+        .rows(width)
+        .iter()
+        .map(|row| row.to_string().trim_end().to_owned())
+        .collect()
+}
+
+/// TX-02 (D9): Ctrl+O on the calc turn opens its rows into Pi's expanded
+/// boxes, the group under its row, the reads at their `read <path>` header,
+/// and the edit's box with Pi's diff once its patch arrives. A second Ctrl+O
+/// returns the rows exactly, with its status line.
+#[test]
+fn ctrl_o_screens_match_their_goldens() {
+    let _palette = TestPalette::Dark.install();
+    let mut goldens = Goldens::new();
+    for (width, height) in [(120, 40), (80, 24), (120, 260)] {
+        let (actions, mut asked) = mpsc::channel(16);
+        let mut app = attached(TURN);
+        let compact = transcript_text(&mut app, width);
+        control(&mut app, &actions, 'o');
+        goldens.check("compact-ctrl-o-01-loading", &mut app, width, height);
+        serve_patches(&mut app, &actions, &mut asked);
+        goldens.check("compact-ctrl-o-02-expanded", &mut app, width, height);
+        let rows = transcript_text(&mut app, width);
+        assert!(rows.contains(&" Ran 1 command, read 2 files".into()));
+        assert!(rows.contains(&" read src/calc.py".into()));
+        assert!(!rows.iter().any(|row| row.contains("def add(a, b)")));
+        assert!(rows.iter().any(|row| row.starts_with(" -23     # BUG")));
+        assert!(rows.contains(&" Tool output: expanded".into()));
+        control(&mut app, &actions, 'o');
+        let rows = transcript_text(&mut app, width);
+        assert_eq!(rows[..compact.len()], compact);
+        assert_eq!(
+            rows[compact.len()..],
+            ["", " Tool output: collapsed"],
+            "only the status line follows"
+        );
+    }
+    goldens.finish("compact-ctrl-o-");
+}
+
+/// TX-03 (D10): clicks show one more level. The group row opens into Pi's
+/// collapsed boxes, with no line of a file; the read's box then shows the
+/// file, and the group's row closes the group. The re-run's row goes to its
+/// last 5 lines, then all of them, then back to its row; the edit's row
+/// opens into its diff box. Ctrl+O then Ctrl+O clears every click.
+#[test]
+fn click_screens_match_their_goldens() {
+    let _palette = TestPalette::Dark.install();
+    let mut goldens = Goldens::new();
+    for (width, height) in [(120, 40), (80, 24)] {
+        let (actions, mut asked) = mpsc::channel(16);
+        let mut app = attached(TURN);
+        let compact = transcript_text(&mut app, width);
+        let group = "Ran 1 command, read 2 files";
+        click(&mut app, &actions, width, height, group);
+        goldens.check("compact-click-01-group-open", &mut app, width, height);
+        let rows = transcript_text(&mut app, width);
+        assert!(rows.contains(&" read src/calc.py".into()));
+        assert!(!rows.iter().any(|row| row.contains("def add(a, b)")));
+        click(&mut app, &actions, width, height, "read src/calc.py");
+        goldens.check("compact-click-02-read-open", &mut app, width, height);
+        assert!(transcript_text(&mut app, width).contains(&" def add(a, b):".into()));
+        click(&mut app, &actions, width, height, group);
+        assert_eq!(transcript_text(&mut app, width), compact);
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL), &actions);
+
+        click(&mut app, &actions, width, height, "Ran sleep 3;");
+        goldens.check("compact-click-03-command-tail", &mut app, width, height);
+        click(&mut app, &actions, width, height, "$ sleep 3;");
+        assert!(transcript_text(&mut app, width).contains(&" 56 checks, 0 failed".into()));
+        click(&mut app, &actions, width, height, "$ sleep 3;");
+        assert_eq!(transcript_text(&mut app, width), compact);
+
+        click(&mut app, &actions, width, height, "Edited src/calc.py");
+        serve_patches(&mut app, &actions, &mut asked);
+        goldens.check("compact-click-04-edit-diff", &mut app, width, height);
+        control(&mut app, &actions, 'o');
+        control(&mut app, &actions, 'o');
+        let rows = transcript_text(&mut app, width);
+        assert_eq!(rows[..compact.len()], compact);
+    }
+    goldens.finish("compact-click-");
 }

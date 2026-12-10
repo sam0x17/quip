@@ -11,8 +11,9 @@
 //! pieces it changes, and a fact arriving draws only the rows that show it.
 
 use super::{
-    Display, EditDiff, Entry, EntryKind, Item, Kind, MAX_ROWS, Region, Rows, Section, ToolPreview,
-    Transcript, TranscriptTheme, compact, tool::render_tool,
+    Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Region, Rows, Section, ToolPreview,
+    Transcript, TranscriptTheme, compact,
+    tool::{BoxState, render_tool},
 };
 use quip_types::{Collapse, NodeId, ToolSummary};
 use ratatui::text::Line;
@@ -25,7 +26,7 @@ pub(super) struct Call {
     pub(super) node: NodeId,
     pub(super) section: usize,
     pub(super) result: Option<NodeId>,
-    pub(super) summary: Option<ToolSummary>,
+    pub(super) summary: Option<Box<ToolSummary>>,
 }
 
 /// Something the transcript draws, with what its rows depend on.
@@ -39,21 +40,23 @@ pub(super) enum Piece {
         absorb: bool,
         levels: Vec<bool>,
     },
-    /// One call in Pi's tool box. `ephemeral`: the call's outcome is
-    /// unknown and the chat is ephemeral, which changes how the box says to
-    /// settle it.
-    Box {
-        call: Call,
-        expanded: bool,
-        diff: Option<EditDiff>,
-        ephemeral: bool,
-    },
+    /// One call in Pi's tool box.
+    Box { call: Call, state: BoxState },
     /// Consecutive read, search, list, web, shell and other calls on one row.
-    /// `spaced`: a blank row separates it from what is above.
-    Activity { calls: Vec<Call>, spaced: bool },
+    /// `spaced`: a blank row separates it from what is above. `open`: the
+    /// row heads the boxes of its calls, which follow it.
+    Activity {
+        calls: Vec<Call>,
+        spaced: bool,
+        open: bool,
+    },
     /// An edit or write on a row of its own. Consecutive edits of one path
     /// share it.
-    Change { calls: Vec<Call>, spaced: bool },
+    Change {
+        calls: Vec<Call>,
+        spaced: bool,
+        open: bool,
+    },
     /// The notices after an entry. They change often and are cheap to draw,
     /// so they are drawn on every assembly.
     Notices(NodeId),
@@ -63,11 +66,12 @@ pub(super) enum Piece {
 enum Key {
     Entry(NodeId),
     Call(NodeId, usize),
+    Row(NodeId, usize),
 }
 
 impl Piece {
     fn key(&self) -> Option<Key> {
-        let first = |calls: &[Call]| calls.first().map(|call| Key::Call(call.node, call.section));
+        let first = |calls: &[Call]| calls.first().map(|call| Key::Row(call.node, call.section));
         match self {
             Self::Entry { node, .. } => Some(Key::Entry(*node)),
             Self::Box { call, .. } => Some(Key::Call(call.node, call.section)),
@@ -129,6 +133,13 @@ impl ToolKind {
         }
     }
 
+    /// Whether Ctrl+O shows the kind's folded calls at Pi's expanded level.
+    /// Reads and fetched pages stay at Pi's collapsed header, as Claude
+    /// Code's show-all view shows `Read 55 lines` and not the file (D9).
+    fn expands_under_ctrl_o(self) -> bool {
+        !matches!(self, Self::Read | Self::WebFetch)
+    }
+
     /// The switch that folds this kind, if one does.
     fn switch(self, collapse: Collapse) -> Option<bool> {
         match self {
@@ -182,10 +193,12 @@ impl CallView<'_> {
         self.summary.is_some_and(|summary| summary.uncertain)
     }
 
-    fn shape(&self, collapse: Collapse, tools: bool) -> Shape {
+    /// How the call is drawn while folded. Ctrl+O and clicks open rows
+    /// into boxes later, keeping the rows' grouping.
+    fn shape(&self, collapse: Collapse) -> Shape {
         let kind = self.kind();
         let folds = kind.switch(collapse) == Some(true);
-        if tools || !folds || self.unknown() || self.result.is_none() {
+        if !folds || self.unknown() || self.result.is_none() {
             return Shape::Box;
         }
         if self.failed() {
@@ -290,12 +303,6 @@ impl Entry {
         runs
     }
 
-    /// Whether any thinking run of the entry is shown.
-    fn thinking_open(&self, display: &Display<'_>) -> bool {
-        (0..self.thinking_runs())
-            .any(|run| display.expanded(&Item::Thinking { node: self.id, run }))
-    }
-
     /// Whether each item a click toggles is open: an assistant message's
     /// thinking runs, then its skill cards; a compaction or branch card; a
     /// shell card or unmatched result.
@@ -355,33 +362,166 @@ impl Entry {
     }
 }
 
-/// Builds the pieces in order, closing a run of folded calls wherever
-/// something else is drawn.
-struct Grouping {
-    pieces: Vec<Piece>,
-    run: Vec<Call>,
-    /// Whether the last piece that draws rows is a row.
-    after_row: bool,
-    /// The path the last piece edits, when it is a change row of edits.
-    edited: Option<String>,
+/// A folded call of a group, or the hidden thinking of a message whose
+/// calls all fold, which the group shows only while it is open (design 3.7).
+enum Member {
+    Call {
+        call: Call,
+        id: Option<String>,
+        kind: ToolKind,
+        /// The path of an edit, which later edits of it join.
+        path: Option<String>,
+    },
+    Thinking(NodeId),
 }
 
-impl Grouping {
-    fn close_run(&mut self) {
-        if !self.run.is_empty() {
-            self.pieces.push(Piece::Activity {
-                calls: std::mem::take(&mut self.run),
-                spaced: !self.after_row,
+/// Consecutive folded calls waiting to be drawn as one row.
+struct Group {
+    change: bool,
+    members: Vec<Member>,
+    spaced: bool,
+}
+
+impl Group {
+    fn calls(&self) -> impl Iterator<Item = &Call> {
+        self.members.iter().filter_map(|member| match member {
+            Member::Call { call, .. } => Some(call),
+            Member::Thinking(_) => None,
+        })
+    }
+
+    /// Whether `call` of `kind` joins the group: any activity call joins an
+    /// activity row, and an edit joins a row of edits of its path.
+    fn takes(&self, change: bool, kind: ToolKind, path: Option<&String>) -> bool {
+        if !change {
+            return !self.change;
+        }
+        let last = self.members.iter().rev().find_map(|member| match member {
+            Member::Call { kind, path, .. } => Some((*kind, path.as_ref())),
+            Member::Thinking(_) => None,
+        });
+        self.change
+            && kind == ToolKind::Edit
+            && path.is_some()
+            && last == Some((ToolKind::Edit, path))
+    }
+}
+
+/// Builds the pieces in order, closing a group of folded calls wherever
+/// something else is drawn.
+struct Grouping<'a> {
+    transcript: &'a Transcript,
+    display: &'a Display<'a>,
+    pieces: Vec<Piece>,
+    group: Option<Group>,
+    /// Whether the last piece that draws rows is a row.
+    after_row: bool,
+}
+
+impl Grouping<'_> {
+    /// Draw the waiting group: its row, which a click or Ctrl+O opens into
+    /// Pi's boxes. A group of one call opens into its box alone; a larger
+    /// one keeps its row as a header over the boxes, with the thinking it
+    /// absorbed between them as Pi draws it. Opened by a click, boxes start
+    /// at Pi's collapsed level; opened by Ctrl+O, at Ctrl+O's level (D9).
+    fn flush(&mut self) {
+        let Some(group) = self.group.take() else {
+            return;
+        };
+        let Some(first) = group.calls().next() else {
+            return;
+        };
+        let row = Item::Row {
+            node: first.node,
+            section: first.section,
+        };
+        let open = self.display.expanded(&row);
+        let clicked = self.display.overrides.contains_key(&row);
+        let single = group.calls().count() == 1;
+        if !(open && single) {
+            let calls: Vec<Call> = group.calls().cloned().collect();
+            let (spaced, open) = (group.spaced, open);
+            self.pieces.push(if group.change {
+                Piece::Change {
+                    calls,
+                    spaced,
+                    open,
+                }
+            } else {
+                Piece::Activity {
+                    calls,
+                    spaced,
+                    open,
+                }
             });
-            self.after_row = true;
-            self.edited = None;
+        }
+        self.after_row = !open;
+        if !open {
+            return;
+        }
+        for member in group.members {
+            match member {
+                Member::Thinking(node) => {
+                    if let Some(entry) = self.transcript.entry(node) {
+                        self.pieces.push(Piece::Entry {
+                            node,
+                            absorb: false,
+                            levels: entry.levels(self.display),
+                        });
+                    }
+                }
+                Member::Call { call, id, kind, .. } => {
+                    let expanded = id
+                        .as_ref()
+                        .and_then(|id| self.display.overrides.get(&Item::Tool(id.clone())))
+                        .copied()
+                        .unwrap_or(!clicked && self.display.tools && kind.expands_under_ctrl_o());
+                    let diff = id
+                        .as_ref()
+                        .and_then(|id| self.transcript.diffs.get(id))
+                        .cloned();
+                    self.pieces.push(Piece::Box {
+                        call: Call {
+                            summary: None,
+                            ..call
+                        },
+                        state: BoxState {
+                            expanded,
+                            diff,
+                            ephemeral: false,
+                            row: single.then(|| row.clone()),
+                        },
+                    });
+                }
+            }
         }
     }
 
+    /// Add a folded call, after the hidden thinking its message absorbed.
+    fn fold(&mut self, member: Member, change: bool, thinking: Option<NodeId>) {
+        let Member::Call { kind, ref path, .. } = member else {
+            return;
+        };
+        if !self
+            .group
+            .as_ref()
+            .is_some_and(|group| group.takes(change, kind, path.as_ref()))
+        {
+            self.flush();
+            self.group = Some(Group {
+                change,
+                members: Vec::new(),
+                spaced: !self.after_row,
+            });
+        }
+        let group = self.group.as_mut().expect("a group");
+        group.members.extend(thinking.map(Member::Thinking));
+        group.members.push(member);
+    }
+
     fn push(&mut self, piece: Piece) {
-        self.close_run();
+        self.flush();
         self.after_row = piece.is_row();
-        self.edited = None;
         self.pieces.push(piece);
     }
 }
@@ -403,6 +543,10 @@ impl Transcript {
             .collect()
     }
 
+    fn entry(&self, node: NodeId) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.id == node)
+    }
+
     /// The window's pieces, in the order they are drawn after the notices
     /// that precede every entry.
     pub(super) fn group(&self) -> Vec<Piece> {
@@ -414,15 +558,16 @@ impl Transcript {
             .filter_map(|notice| notice.after)
             .collect();
         let mut grouping = Grouping {
+            transcript: self,
+            display: &display,
             pieces: Vec::new(),
-            run: Vec::new(),
+            group: None,
             after_row: false,
-            edited: None,
         };
         for (entry_index, entry) in self.entries.iter().enumerate() {
             if !consumed.contains(&entry_index) {
                 if matches!(entry.kind, EntryKind::Assistant | EntryKind::Diagnostic) {
-                    self.group_message(&mut grouping, entry_index, &results, &display);
+                    self.group_message(&mut grouping, entry_index, &results);
                 } else if entry.draws_text(false) {
                     grouping.push(Piece::Entry {
                         node: entry.id,
@@ -435,20 +580,21 @@ impl Transcript {
                 grouping.push(Piece::Notices(entry.id));
             }
         }
-        grouping.close_run();
+        grouping.flush();
         grouping.pieces
     }
 
     /// An assistant message: its text, then each call as Pi orders them.
     /// Hidden thinking is absorbed when the message has no other text and
-    /// every call it makes is drawn as a row.
+    /// every call it makes folds into a row; it shows again when that row
+    /// opens.
     fn group_message(
         &self,
-        grouping: &mut Grouping,
+        grouping: &mut Grouping<'_>,
         entry_index: usize,
         results: &HashMap<(usize, usize), usize>,
-        display: &Display<'_>,
     ) {
+        let display = grouping.display;
         let entry = &self.entries[entry_index];
         let mut calls = Vec::new();
         for (section_index, section) in entry.sections.iter().enumerate() {
@@ -466,7 +612,7 @@ impl Transcript {
                 result,
                 summary,
             };
-            let shape = view.shape(self.collapse, self.tools);
+            let shape = view.shape(self.collapse);
             // A box shows facts only for an unknown outcome, so a fact
             // arriving draws no box again. With every switch off the box is
             // Pi's, which has no such outcome.
@@ -476,12 +622,13 @@ impl Transcript {
                 node: entry.id,
                 section: section_index,
                 result: result.map(|entry| entry.id),
-                summary: summary.cloned(),
+                summary: summary.cloned().map(Box::new),
             };
             calls.push((call, shape, view.kind(), preview, unknown));
         }
-        let levels = entry.levels(display);
-        let absorb = !entry.thinking_open(display)
+        // Absorption follows Ctrl+T, not a click on one run, so a click on
+        // the thinking of an open row keeps the row together.
+        let absorb = !display.thinking
             && !calls.is_empty()
             && !entry.has_text()
             && calls.iter().all(|(_, shape, ..)| *shape != Shape::Box);
@@ -489,29 +636,22 @@ impl Transcript {
             grouping.push(Piece::Entry {
                 node: entry.id,
                 absorb,
-                levels,
+                levels: entry.levels(display),
             });
         }
+        let mut thinking = (absorb && entry.thinking_runs() > 0).then_some(entry.id);
         for (call, shape, kind, preview, unknown) in calls {
             match shape {
-                Shape::Activity => grouping.run.push(call),
-                Shape::Change => {
-                    grouping.close_run();
+                Shape::Activity | Shape::Change => {
                     let path = (kind == ToolKind::Edit && !preview.detail.is_empty())
                         .then(|| preview.detail.clone());
-                    if path.is_some()
-                        && grouping.edited == path
-                        && let Some(Piece::Change { calls, .. }) = grouping.pieces.last_mut()
-                    {
-                        calls.push(call);
-                    } else {
-                        let spaced = !grouping.after_row;
-                        grouping.push(Piece::Change {
-                            calls: vec![call],
-                            spaced,
-                        });
-                        grouping.edited = path;
-                    }
+                    let member = Member::Call {
+                        call,
+                        id: preview.id.clone(),
+                        kind,
+                        path,
+                    };
+                    grouping.fold(member, shape == Shape::Change, thinking.take());
                 }
                 Shape::Box => {
                     let expanded = match &preview.id {
@@ -525,9 +665,12 @@ impl Transcript {
                         .cloned();
                     grouping.push(Piece::Box {
                         call,
-                        expanded,
-                        diff,
-                        ephemeral: unknown && self.ephemeral,
+                        state: BoxState {
+                            expanded,
+                            diff,
+                            ephemeral: unknown && self.ephemeral,
+                            row: None,
+                        },
                     });
                 }
             }
@@ -615,7 +758,7 @@ impl Transcript {
             preview,
             args: &section.body,
             result,
-            summary: call.summary.as_ref(),
+            summary: call.summary.as_deref(),
         })
     }
 
@@ -628,24 +771,21 @@ impl Transcript {
                     entry.render_text(&mut rows, width, &display, *absorb);
                 }
             }
-            Piece::Box {
-                call,
-                expanded,
-                diff,
-                ephemeral,
-            } => {
+            Piece::Box { call, state } => {
                 if let Some(view) = self.call_view(call, index) {
-                    render_tool(
-                        &mut rows,
-                        width,
-                        &view,
-                        *expanded,
-                        diff.as_ref(),
-                        *ephemeral,
-                    );
+                    render_tool(&mut rows, width, &view, state);
                 }
             }
-            Piece::Activity { calls, spaced } | Piece::Change { calls, spaced } => {
+            Piece::Activity {
+                calls,
+                spaced,
+                open,
+            }
+            | Piece::Change {
+                calls,
+                spaced,
+                open,
+            } => {
                 let views: Vec<_> = calls
                     .iter()
                     .filter_map(|call| self.call_view(call, index))
@@ -653,10 +793,19 @@ impl Transcript {
                 if *spaced {
                     rows.blank(ratatui::style::Style::default());
                 }
+                let start = rows.pushed;
                 if matches!(piece, Piece::Change { .. }) {
                     compact::change(&mut rows, width, &views);
                 } else {
                     compact::activity(&mut rows, width, &views);
+                }
+                // A click opens the row, or closes the group it heads.
+                if let Some(first) = calls.first() {
+                    let item = Item::Row {
+                        node: first.node,
+                        section: first.section,
+                    };
+                    rows.region(start..rows.pushed, false, item, *open);
                 }
             }
             Piece::Notices(_) => {}
