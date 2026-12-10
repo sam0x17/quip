@@ -3,7 +3,7 @@ use crate::journal::{CommitBus, Job};
 use quip_store::{BlobStore, Store, StoreError};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
@@ -17,6 +17,8 @@ struct Fixture {
     journal: JournalHandle,
     jobs: Arc<AtomicUsize>,
     previews: LivePreviews,
+    /// Set by a job whose commits the worker must not publish.
+    unpublished: Arc<AtomicBool>,
 }
 
 impl Fixture {
@@ -30,6 +32,8 @@ impl Fixture {
         let commits = journal.2.clone();
         let jobs = Arc::new(AtomicUsize::new(0));
         let counted = jobs.clone();
+        let unpublished = Arc::new(AtomicBool::new(false));
+        let skip = unpublished.clone();
         let (ready, started) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // As `run_jobs` does, close the bus however the loop ends.
@@ -45,7 +49,9 @@ impl Fixture {
             while let Some(job) = receiver.blocking_recv() {
                 counted.fetch_add(1, Ordering::SeqCst);
                 job(&mut store);
-                commits.0.publish(&store);
+                if !skip.swap(false, Ordering::SeqCst) {
+                    commits.0.publish(&store);
+                }
             }
         });
         started.recv().unwrap();
@@ -53,12 +59,27 @@ impl Fixture {
             journal,
             jobs,
             previews: LivePreviews::default(),
+            unpublished,
         }
     }
 
     async fn execute(&self, request: CommandRequest) -> CommandOutcome {
         self.journal
             .call(move |store| store.execute(&request, 1000))
+            .await
+            .unwrap()
+    }
+
+    /// Commits `request` without publishing it, as when the executor stores
+    /// a snapshot before the worker has published the commit ahead of it.
+    /// The next job publishes it.
+    async fn execute_unpublished(&self, request: CommandRequest) -> CommandOutcome {
+        let unpublished = self.unpublished.clone();
+        self.journal
+            .call(move |store| {
+                unpublished.store(true, Ordering::SeqCst);
+                store.execute(&request, 1000)
+            })
             .await
             .unwrap()
     }
@@ -365,8 +386,8 @@ async fn a_snapshot_of_the_followed_stream_answers_without_reading_the_journal()
     assert!(answered.events.is_empty() && !answered.timed_out);
     assert_eq!(fixture.jobs(), jobs + 1);
 
-    // Growth of the stream the client follows wakes the wait, which answers
-    // from its first read.
+    // Growth of the generating stream the client follows wakes the wait,
+    // which answers from its first read.
     let jobs = fixture.jobs();
     let waiting = fixture.spawn(watching(Some(cursor(&first))));
     parked(&fixture, jobs + 1).await;
@@ -390,6 +411,58 @@ async fn a_snapshot_of_the_followed_stream_answers_without_reading_the_journal()
     let woken = timeout(WAKE, waiting).await.unwrap().unwrap().unwrap();
     assert_eq!(woken.preview, Some(next));
     assert_eq!(fixture.jobs(), jobs + 2);
+}
+
+#[tokio::test]
+async fn a_later_phase_of_the_followed_stream_is_answered_with_the_commits_before_it() {
+    let fixture = Arc::new(Fixture::new());
+    let id = fixture.create().await;
+    fixture.settle().await;
+    let lease = RunLease {
+        run_id: RunId::new(),
+        epoch: 1,
+    };
+    let observer = fixture.previews.begin(lease);
+    let mut followed = preview(lease, "one", 1);
+    observer.observe(&followed);
+    let mut head = fixture.head(id).await;
+    // The executor publishes each of these phases in the stream it was
+    // generating, after it commits: the stream's message and the tool's
+    // start, the tool's result, compaction, the run's end.
+    for phase in [
+        TurnPhase::ExecutingTool,
+        TurnPhase::WaitingForModel,
+        TurnPhase::CountingTokens,
+        TurnPhase::Compacting,
+        TurnPhase::Paused,
+        TurnPhase::Blocked,
+        TurnPhase::Completed,
+    ] {
+        let jobs = fixture.jobs();
+        let waiting = fixture.spawn(WaitEvents {
+            preview: Some(PreviewWatch {
+                run_id: lease.run_id,
+                after: Some(cursor(&followed)),
+            }),
+            ..after(id, head)
+        });
+        parked(&fixture, jobs + 1).await;
+        // The worker has not published the commit yet, so only the snapshot
+        // stored after it wakes the wait.
+        let request = fixture.renaming(id, &format!("before {phase:?}")).await;
+        let committed = fixture.execute_unpublished(request).await;
+        let snapshot = TurnPreview {
+            revision: followed.revision + 1,
+            phase,
+            ..followed.clone()
+        };
+        observer.observe(&snapshot);
+        let woken = timeout(WAKE, waiting).await.unwrap().unwrap().unwrap();
+        assert_eq!(sequences(&woken), vec![committed.last_event], "{phase:?}");
+        assert_eq!(woken.session_head, committed.last_event, "{phase:?}");
+        assert_eq!(woken.preview, Some(snapshot.clone()), "{phase:?}");
+        (followed, head) = (snapshot, committed.last_event);
+    }
 }
 
 #[tokio::test]

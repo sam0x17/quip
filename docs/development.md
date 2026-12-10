@@ -1008,14 +1008,15 @@ The daemon already serves that RPC's long-poll as the local action
 of a watched run, answered as soon as either has something new and otherwise
 after at most 25 s. It wakes on the chat's own commits, which the journal worker
 publishes after every job (each ephemeral chat's journal publishes its own), and
-on newer preview snapshots. Growth of the stream a client already follows is
-answered without reading the journal. A preview of a new stream is taken before
-the journal read, and any preview is withheld while the page stops short of the
-chat's newest event, so a client that applies events before previews never sees
-a stream before the message committed ahead of it. `limit: 0` reads only the
-heads. The action is additive, so the local protocol version is unchanged; a
-daemon from before it answers with a `quip restart` hint. The TUI, print mode and
-`quip rpc` still poll.
+on newer preview snapshots. Growth of the stream a client already follows, while
+that stream is generating, is answered without reading the journal. Any other
+preview, of a new stream or of a later phase such as a running tool, is taken
+before the journal read, and any preview is withheld while the page stops short
+of the chat's newest event, so a client that applies events before previews
+never sees a preview before what the executor committed ahead of it.
+`limit: 0` reads only the heads. The action is additive, so the local protocol
+version is unchanged; a daemon from before it answers with a `quip restart`
+hint. The TUI, print mode and `quip rpc` still poll.
 
 | Print exit code | Meaning |
 | --- | --- |

@@ -707,10 +707,10 @@ pub struct EventWait {
     pub head: EventSequence,
     /// The chat's newest event at the read, or 0 if it has none.
     pub session_head: EventSequence,
-    /// The watched run's newest snapshot past the watch's cursor. When its
-    /// stream differs from the cursor's, it was taken before the read, so
-    /// every message the executor committed before that stream began is in
-    /// `events` or at or before the request's cursor. Withheld while
+    /// The watched run's newest snapshot past the watch's cursor. Unless it
+    /// only grew the generating stream the cursor names, it was taken before
+    /// the read, so everything the executor committed before storing it is
+    /// in `events` or at or before the request's cursor. Withheld while
     /// `events` stops short of `session_head`.
     pub preview: Option<TurnPreview>,
     /// The wait ran out with nothing new.

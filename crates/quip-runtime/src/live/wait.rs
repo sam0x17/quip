@@ -3,9 +3,9 @@
 //!
 //! A wait subscribes to the chat's commit watch and the run's preview watch
 //! before it first reads, so nothing that lands after the read is missed.
-//! It reads the journal only on entry, after a commit to the chat, and when
-//! the preview has moved to a new stream; a snapshot that only grew the
-//! stream the client already follows is answered without a read.
+//! It reads the journal on entry, after a commit to the chat, and for every
+//! new snapshot except one that only grew the stream the client already
+//! follows while it generates: that one is answered without a read.
 
 use super::LivePreviews;
 use crate::{execution::store_error, journal::JournalHandle};
@@ -56,21 +56,15 @@ pub(crate) async fn wait_events(
     let mut page = None;
     let mut committed = false;
     loop {
-        // Snapshot before reading. The executor commits a stream's message
-        // before the next stream begins, so when this snapshot is of a new
-        // stream, the read that follows holds the message before it.
+        // Snapshot before reading, so the read that follows holds whatever
+        // the executor committed before it stored this snapshot.
         let snapshot =
             watched.and_then(|(watch, previews)| previews.get(watch.run_id, watch.after.as_ref()));
-        let new_stream = snapshot
+        let after_commits = snapshot
             .as_ref()
             .zip(watched)
-            .is_some_and(|(snapshot, (watch, _))| {
-                watch
-                    .after
-                    .as_ref()
-                    .is_none_or(|after| after.stream_id != snapshot.stream_id)
-            });
-        if page.is_none() || committed || new_stream {
+            .is_some_and(|(snapshot, (watch, _))| !only_growth(snapshot, watch));
+        if page.is_none() || committed || after_commits {
             page = Some(read(journal, session_id, after, limit).await?);
         }
         let read_events = &page.as_ref().expect("the journal was read above").events;
@@ -112,6 +106,22 @@ pub(crate) async fn wait_events(
             () = tokio::time::sleep_until(deadline) => {}
         }
     }
+}
+
+/// Whether `snapshot` only grew the stream the client follows while it
+/// generates. Only the executor's `generation()` enters
+/// [`TurnPhase::Generating`], and it always begins a new stream. The client
+/// learned of the stream after it began, and the executor commits nothing
+/// while it generates, so the wait's first read holds every commit such
+/// growth follows. The executor publishes every other phase in the stream it
+/// was generating, after commits: the stream's message and the tool's start,
+/// a tool's result, compaction, the run's end.
+fn only_growth(snapshot: &TurnPreview, watch: &PreviewWatch) -> bool {
+    snapshot.phase == TurnPhase::Generating
+        && watch
+            .after
+            .as_ref()
+            .is_some_and(|after| after.stream_id == snapshot.stream_id)
 }
 
 /// The chat's events after `after` and both heads, in one journal job so no
