@@ -54,9 +54,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("external_editor", ApplyClass::Client),
     ("appearance", ApplyClass::Client),
     ("lightpanda", ApplyClass::Immediate),
-    // Fan-out, depth and the default workspace.
-    ("agents", ApplyClass::NextUse),
+    // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
+    ("agents", ApplyClass::NextUse),
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
@@ -370,14 +370,14 @@ hide_thinking = true
 [skills]
 codex = false
 
-[agents]
-max_depth = 5
-
 [agents.permissions]
 files = "read_write"
 shell = false
 browser = true
 spawn = true
+
+[agents]
+max_depth = 5
 
 [model_storage.locations]
 qwen4-standard = "/models/qwen"
@@ -535,22 +535,7 @@ command = "/bin/true"
             ApplyClass::DaemonStart
         );
         assert_eq!(class_of(&path("lightpanda")), ApplyClass::Immediate);
-        assert_eq!(class_of(&path("providers.x")), ApplyClass::DaemonStart);
-        // The entries match whole keys, so `agents.permissions` covers its
-        // leaves and no other `[agents]` key.
-        assert_eq!(
-            class_of(&path("agents.permissions.shell")),
-            ApplyClass::Immediate
-        );
-        assert_eq!(class_of(&path("agents.permissions")), ApplyClass::Immediate);
-        for other in [
-            "agents.max_depth",
-            "agents.max_fan_out",
-            "agents.default_workspace",
-        ] {
-            assert_eq!(class_of(&path(other)), ApplyClass::NextUse, "{other}");
-        }
-        assert_eq!(class_of(&path("agents.permissionsx")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("unknown_table.x")), ApplyClass::DaemonStart);
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
         assert!(ApplyClass::NextUse > ApplyClass::Immediate);
@@ -585,6 +570,26 @@ command = "/bin/true"
         );
         assert!(changes(&after, &after).unwrap().is_empty());
         assert_eq!(activation(&[]), "none");
+    }
+
+    /// The entries match whole keys, so `agents.permissions` covers its
+    /// leaves and no other `[agents]` key.
+    #[test]
+    fn agent_permissions_have_their_own_class_within_agents() {
+        let path = |text: &str| -> Vec<String> { text.split('.').map(str::to_owned).collect() };
+        assert_eq!(
+            class_of(&path("agents.permissions.shell")),
+            ApplyClass::Immediate
+        );
+        assert_eq!(class_of(&path("agents.permissions")), ApplyClass::Immediate);
+        for other in [
+            "agents.max_depth",
+            "agents.max_fan_out",
+            "agents.default_workspace",
+            "agents.permissionsx",
+        ] {
+            assert_eq!(class_of(&path(other)), ApplyClass::NextUse, "{other}");
+        }
     }
 
     /// T29. One save changes leaves of every live class and one read at
