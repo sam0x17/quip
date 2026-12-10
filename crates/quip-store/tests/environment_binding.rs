@@ -1164,6 +1164,7 @@ fn a_turn_cannot_replace_a_paused_run_yet() {
     );
     assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
     assert_eq!(fixture.store.get_run(run.id).unwrap(), paused);
+    assert!(fixture.version() < BINDING_SCHEMA);
 }
 
 #[test]

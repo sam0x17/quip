@@ -621,10 +621,11 @@ mod tests {
     }
 
     /// A journal at the schema chat deletion ships (11) stays there through a
-    /// fork into another directory and snapshot. It takes the binding step on
-    /// the first directory override, with one backup, and a schema 11 build
-    /// then refuses it instead of dropping the binding from session records
-    /// it rewrites.
+    /// fork into another directory and snapshot, a count of snapshot
+    /// references and a refused supersede. It takes the binding step on the
+    /// first directory override, with one backup, and a schema 11 build then
+    /// refuses it, without changing the file, instead of dropping the binding
+    /// from session records it rewrites.
     #[test]
     fn the_first_binding_change_upgrades_a_schema_11_journal_once() {
         use std::os::unix::fs::PermissionsExt;
@@ -685,6 +686,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        // Neither counting references nor a supersede that the store refuses
+        // takes a step.
+        assert_eq!(store.environment_references().unwrap().len(), 2);
+        let CommandResult::Run(run) = store
+            .execute(
+                &CommandRequest::new(Command::BeginRun {
+                    id: RunId::new(),
+                    session_id: id,
+                    branch_id: branch,
+                }),
+                1,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected a run");
+        };
+        store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease: run.lease(),
+                    state: RunState::Paused,
+                    reason: None,
+                }),
+                1,
+            )
+            .unwrap();
+        let supersede = CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: id,
+            branch_id: branch,
+            expected_revision: 1,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "start over"),
+            supersede: Some(run.lease()),
+        });
+        assert!(matches!(
+            store.execute(&supersede, 1),
+            Err(StoreError::Invalid(message)) if message.contains("/run-resume")
+        ));
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
         let index = |store: &Store| -> bool {
             store
                 .connection
@@ -730,13 +772,23 @@ mod tests {
         );
         let backup = read_only(&directory.path().join(&saved[0])).unwrap();
         assert_eq!(version(&backup).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        drop(backup);
+
+        // A schema 11 build checks the version through a read-only connection
+        // before it writes anything, so its refusal leaves the file as it was.
+        drop(store);
+        let bytes = std::fs::read(&path).unwrap();
+        let old_reader = read_only(&path).unwrap();
         assert!(matches!(
-            validate(&store.connection, ARCHIVE_SCHEMA_VERSION),
+            validate(&old_reader, ARCHIVE_SCHEMA_VERSION),
             Err(StoreError::UnsupportedSchema {
                 found: ENVIRONMENT_BINDING_SCHEMA_VERSION,
                 supported: ARCHIVE_SCHEMA_VERSION,
             })
         ));
+        drop(old_reader);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(backups(), saved);
     }
 
     /// A refused deletion leaves the journal at its schema and writes no
