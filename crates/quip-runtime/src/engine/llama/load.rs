@@ -496,7 +496,8 @@ impl Loader {
     /// The free GPU memory a load needs, or nothing without GPU offload.
     fn need(&self) -> Option<LoadNeed> {
         let offload = self.offload.as_ref()?;
-        let mib = match offload.expected.last() {
+        let last = offload.expected.last();
+        let mib = match last {
             // A load that fit with less than the reserve free does not wait
             // for more.
             Some(last) => last.worker_mib + RESERVE_MIB.min(last.free_after_mib),
@@ -505,6 +506,7 @@ impl Loader {
         Some(LoadNeed {
             context_tokens: self.context_tokens,
             mib,
+            measured: last.is_some(),
         })
     }
 

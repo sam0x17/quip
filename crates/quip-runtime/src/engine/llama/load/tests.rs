@@ -1153,8 +1153,8 @@ async fn without_a_recorded_load_the_weights_projector_and_overhead_must_fit() {
             assert_eq!(
                 harness.waiting().unwrap(),
                 format!(
-                    "GPU has 18,756 MiB free; the 184,320-token context needs 18,757 MiB. \
-                     {NON_COMPUTE}"
+                    "GPU has 18,756 MiB free; the weights and projector need at least 18,757 \
+                     MiB before the 184,320-token context. {NON_COMPUTE}"
                 )
             );
             harness.fake.with(|state| state.gpu.non_compute_mib -= 1);

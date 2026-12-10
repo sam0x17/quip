@@ -138,6 +138,10 @@ pub(super) enum Admission {
 pub(super) struct LoadNeed {
     pub context_tokens: u32,
     pub mib: u64,
+    /// The need comes from a measured full load. Without one it covers only
+    /// the weights, the projector, an overhead and the reserve, a lower bound
+    /// that leaves out the KV cache.
+    pub measured: bool,
 }
 
 /// At most this many foreign compute processes are named in a message.
@@ -155,11 +159,18 @@ pub(super) fn admission(state: &GpuState, need: Option<LoadNeed>) -> Admission {
         return Admission::Admit;
     }
     let mut message = match short {
-        Some(need) => format!(
+        Some(need) if need.measured => format!(
             "GPU has {} MiB free; the {}-token context needs {} MiB.",
             grouped(state.free_mib),
             grouped(u64::from(need.context_tokens)),
             grouped(need.mib)
+        ),
+        Some(need) => format!(
+            "GPU has {} MiB free; the weights and projector need at least {} MiB before the \
+             {}-token context.",
+            grouped(state.free_mib),
+            grouped(need.mib),
+            grouped(u64::from(need.context_tokens))
         ),
         None => String::from("Another compute job is using the GPU."),
     };
@@ -405,6 +416,7 @@ mod tests {
     const NEED: LoadNeed = LoadNeed {
         context_tokens: 184_320,
         mib: 23_968,
+        measured: true,
     };
 
     #[test]
@@ -421,6 +433,21 @@ mod tests {
                 "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. No compute \
                  process accounts for the memory in use: it is non-compute GPU memory use \
                  (display or graphics)."
+                    .into()
+            )
+        );
+        // Without a measured load the need is only a lower bound.
+        let weights = LoadNeed {
+            mib: 18_757,
+            measured: false,
+            ..NEED
+        };
+        assert_eq!(
+            admission(&reading(18_756, vec![]), Some(weights)),
+            Admission::Wait(
+                "GPU has 18,756 MiB free; the weights and projector need at least 18,757 MiB \
+                 before the 184,320-token context. No compute process accounts for the memory \
+                 in use: it is non-compute GPU memory use (display or graphics)."
                     .into()
             )
         );
