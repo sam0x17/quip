@@ -2,6 +2,16 @@ use super::super::tests::{attached, chat_model_update, key, model_state, panel_t
 use super::*;
 use std::collections::BTreeMap;
 
+/// Each palette role as a color of its own, which the model controls draw
+/// with in unit tests.
+pub(super) fn role(name: &str) -> ratatui::style::Style {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let [red, green, blue, ..] = hasher.finish().to_le_bytes();
+    ratatui::style::Style::new().fg(ratatui::style::Color::Rgb(red, green, blue))
+}
+
 /// A model switch without a level takes the level saved for the new model,
 /// so a level the user chose travels with the switch even when the chat
 /// already has it.
@@ -166,6 +176,8 @@ fn the_thinking_selector_names_pi_keys_and_marks_the_saved_default() {
         hint.to_string(),
         "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"
     );
+    // Pi draws the hint with theme.fg("dim"), which is fainter than muted.
+    assert_ne!(role("dim"), role("muted"));
     assert_eq!(hint.style, role("dim"));
     let marked: Vec<_> = text
         .iter()

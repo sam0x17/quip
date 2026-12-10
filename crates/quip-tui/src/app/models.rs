@@ -7,7 +7,7 @@
 //! level as the default for new chats.
 
 use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
-use crate::{editor::Editor, network::Action, palette::role, transcript::safe_text};
+use crate::{editor::Editor, network::Action, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile, ReasoningLevel,
@@ -19,6 +19,14 @@ use ratatui::{
 };
 use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthStr;
+
+// Without a probed terminal, the fallback styles give `dim`, `muted` and
+// every other neutral role the same DIM style, so unit tests resolve each
+// role to a color of its own to tell which role a line uses.
+#[cfg(not(test))]
+use crate::palette::role;
+#[cfg(test)]
+use tests::role;
 
 const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
