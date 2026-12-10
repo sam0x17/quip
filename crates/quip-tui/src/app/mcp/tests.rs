@@ -1440,6 +1440,45 @@ fn a_question_that_arrives_under_a_dialog_waits_and_takes_none_of_its_keys() {
 }
 
 #[test]
+fn a_picked_reconnect_leaves_a_delete_confirmation_open() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    let all = view(session_id);
+    let pick = |app: &mut App, actions: &mpsc::Sender<Action>| {
+        app.update(command(
+            session_id,
+            McpCommand::Reconnect(Some("notes".into())),
+            all.clone(),
+        ));
+        app.send_mcp_reconnects(actions);
+    };
+    app.command("/delete", &actions);
+    pick(&mut app, &actions);
+    match messages.try_recv() {
+        Ok(Action::McpReconnect(request)) => assert_eq!(request, target(&all, "notes")),
+        _ => panic!("nothing reconnected"),
+    }
+    assert!(app.delete_dialog.is_some());
+    assert!(docked(&mut app, "y delete"));
+    // The picker's confirmation too, also when the queue is full.
+    app.delete_dialog = None;
+    app.screen = crate::app::Screen::Picker;
+    let mut other = app.session.clone().unwrap();
+    other.id = SessionId::new();
+    other.root_id = other.id;
+    app.picker_delete = Some((other, false));
+    pick(&mut app, &actions);
+    assert!(matches!(messages.try_recv(), Ok(Action::McpReconnect(_))));
+    assert!(app.picker_delete.is_some());
+    let (full, _held) = mpsc::channel(1);
+    full.try_send(Action::Picker).unwrap();
+    pick(&mut app, &full);
+    assert_eq!(app.status, "Client queue is busy; try again shortly.");
+    assert!(app.picker_delete.is_some());
+}
+
+#[test]
 fn views_for_another_chat_are_dropped_and_attaching_another_chat_closes_the_manager() {
     let mut app = attached();
     let (actions, _messages) = mpsc::channel(8);

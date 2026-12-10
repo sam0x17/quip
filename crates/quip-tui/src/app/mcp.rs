@@ -56,6 +56,8 @@ const NO_SIGN_IN: &str =
 const NONE_TO_RECONNECT: &str = "No enabled MCP server to reconnect.";
 /// Pi's title for `/mcp reconnect`'s question.
 const CHOOSE: &str = "MCP server";
+/// [`App::send`]'s status when the worker's queue is full.
+const QUEUE_BUSY: &str = "Client queue is busy; try again shortly.";
 
 /// The first line of an error, as Pi's `firstLine`.
 fn first_line(text: &str) -> &str {
@@ -757,9 +759,13 @@ impl App {
     }
 
     /// Sends the reconnects that subcommands picked while updates arrived.
+    /// These go out with no key from the user, so unlike [`App::send`] they
+    /// leave a delete confirmation on screen open.
     pub(super) fn send_mcp_reconnects(&mut self, actions: &mpsc::Sender<Action>) {
         for request in std::mem::take(&mut self.mcp.reconnects) {
-            self.send(actions, Action::McpReconnect(request));
+            if actions.try_send(Action::McpReconnect(request)).is_err() {
+                self.status = QUEUE_BUSY.into();
+            }
         }
     }
 
