@@ -73,6 +73,10 @@ pub fn decide(
     measured_at_ms: TimestampMs,
     duration_ms: u64,
 ) -> Decision {
+    debug_assert_eq!(
+        result.ple_ssd_offload, target.profile.ple_ssd_offload,
+        "a probe measures the profile's own PLE SSD offload"
+    );
     let mut profile = target.profile.clone();
     profile.instances = result.instances;
     let receipt = CapacityReceipt::new(

@@ -42,7 +42,8 @@ pub struct MacProbeInputs {
     pub instances: InstancePolicy,
     /// `R` and `s` before the probe measures them.
     pub estimate: InstanceCost,
-    /// Also validate PLE SSD offload as an alternative.
+    /// Also validate PLE SSD offload as an alternative, when the profile
+    /// does not pin it already.
     pub include_offload: bool,
 }
 
@@ -535,8 +536,10 @@ where
             InstancePolicy::Pinned(count) => count.max(1),
             InstancePolicy::Automatic { max } => recommended.clamp(1, max.max(1)),
         };
+        // The profile's PLE SSD offload, off unless pinned.
+        let offload = cx.profile.ple_ssd_offload;
         let first = choose(planned(inputs.estimate).recommended);
-        self.launch(stepper, cx, first, false).await?;
+        self.launch(stepper, cx, first, offload).await?;
         let unloaded = stepper
             .sample()
             .await
@@ -590,7 +593,7 @@ where
         let plan = planned(measured(resident_one));
         let instances = choose(plan.recommended);
         if instances != self.instances {
-            self.launch(stepper, cx, instances, false).await?;
+            self.launch(stepper, cx, instances, offload).await?;
             self.ensure_loaded(stepper, cx).await?;
         }
         let resident_bytes = self.resident_bytes.unwrap_or_default();
@@ -643,7 +646,19 @@ where
 
         let mut alternatives =
             planned(measured(resident_bytes / u64::from(instances))).alternatives;
-        alternatives.push(
+        alternatives.push(if offload {
+            // Pinned offload: the resident profile is the alternative, which
+            // would load more than the pin set out to save.
+            ProbeAlternative {
+                instances: None,
+                ple_ssd_offload: Some(false),
+                quantization: None,
+                available: true,
+                measured: false,
+                context_tokens: None,
+                reason: Some("not measured: PLE SSD offload is pinned".into()),
+            }
+        } else {
             self.offload_alternative(
                 stepper,
                 cx,
@@ -652,8 +667,8 @@ where
                 calibrated,
                 result.context_tokens,
             )
-            .await?,
-        );
+            .await?
+        });
         let plan = planned(measured(resident_bytes / u64::from(instances)));
         Ok(self.result(
             result,
@@ -663,12 +678,13 @@ where
             alternatives,
             resident_bytes / u64::from(instances),
             bytes_per_token,
+            offload,
         ))
     }
 
-    /// PLE SSD offload as an alternative: validated once when the run asked
-    /// for it and the soft budget allows a load and a validation the size
-    /// of the `validated` one, else listed unmeasured.
+    /// PLE SSD offload as an alternative to the resident profile: validated
+    /// once when the run asked for it and the soft budget allows a load and
+    /// a validation the size of the `validated` one, else listed unmeasured.
     async fn offload_alternative(
         &mut self,
         stepper: &Stepper<S>,
@@ -768,6 +784,7 @@ where
         alternatives: Vec<ProbeAlternative>,
         resident_bytes: u64,
         bytes_per_token: u64,
+        offload: bool,
     ) -> ProbeResult {
         let passed = self.steps.iter().rev().find(|step| {
             step.kind == ProbeStepKind::Validate
@@ -800,7 +817,7 @@ where
             output_tokens: MAC_OUTPUT_TOKENS,
             instances,
             recommended_instances,
-            ple_ssd_offload: false,
+            ple_ssd_offload: offload,
             quantization: None,
             validated: result.validated,
             limited_by: result.limited_by,
@@ -815,7 +832,12 @@ where
                 guard_bytes_per_token: self.guard_bytes_per_token,
             }),
             vram_model: None,
-            method_label: "omlx resident".into(),
+            method_label: if offload {
+                "omlx offload"
+            } else {
+                "omlx resident"
+            }
+            .into(),
             method_summary,
         }
     }

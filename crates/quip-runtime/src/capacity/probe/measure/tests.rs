@@ -1168,6 +1168,63 @@ async fn a_mac_offload_alternative_is_validated_only_when_asked() {
     assert!(!report.decision.ple_ssd_offload);
 }
 
+/// A pinned PLE SSD offload is the profile the probe measures: every
+/// engine runs with it, and the receipt, the report and the method agree.
+#[tokio::test]
+async fn a_pinned_mac_offload_is_measured_and_the_resident_profile_is_the_alternative() {
+    let (_root, state) = state();
+    let mut target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    target.profile.ple_ssd_offload = true;
+    for include_offload in [false, true] {
+        let mut probe = mac_probe(
+            MacScript::default(),
+            InstancePolicy::Automatic { max: 1 },
+            include_offload,
+        );
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("mac-offload-pinned", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        let starts = lock(&probe.world).starts.clone();
+        assert_eq!(starts.len(), 1);
+        assert!(starts.iter().all(|spec| spec.ple_ssd_offload), "{starts:?}");
+        // With offload, R is half the resident engine's, so the context
+        // reaches the model limit rather than 581,632.
+        assert_eq!(validations(&probe.world), [MODEL_LIMIT]);
+        let receipt = applied_receipt(&state, &target, 1);
+        assert!(receipt.profile.ple_ssd_offload);
+        assert_eq!(receipt.context_tokens, MODEL_LIMIT);
+        assert!(
+            receipt
+                .method
+                .starts_with("quip-probe v1 omlx offload k=1: validated 1048576"),
+            "{}",
+            receipt.method
+        );
+        let report = read_report(&state, "omlx", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        assert!(report.profile.ple_ssd_offload);
+        assert!(report.decision.ple_ssd_offload);
+        assert_eq!(
+            report.memory_model.unwrap().resident_bytes,
+            256 * MIB + (58 * GIB - 256 * MIB) / 2
+        );
+        let resident = report
+            .alternatives
+            .iter()
+            .find(|alternative| alternative.ple_ssd_offload.is_some())
+            .unwrap();
+        assert_eq!(resident.ple_ssd_offload, Some(false));
+        assert!(!resident.measured);
+    }
+}
+
 #[tokio::test]
 async fn a_pinned_mac_instance_count_is_measured_and_its_recommendation_proposed() {
     let (_root, state) = state();
