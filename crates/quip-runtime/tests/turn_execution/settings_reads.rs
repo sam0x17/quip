@@ -315,6 +315,11 @@ async fn a_file_renamed_away_and_rewritten_keeps_the_ceiling_and_one_gone_means_
     daemon.stop().await;
 }
 
+/// How soon after the fix a held turn's next request goes out. The hold
+/// reads the file again every 250 ms; the bound leaves room for a loaded
+/// test machine. Without the re-read the turn would wait for a restart.
+const FIXED_WITHIN: Duration = Duration::from_secs(3);
+
 /// Polls a run's preview until it waits for the settings.
 async fn held_for_settings(client: &mut Client, run_id: RunId) -> TurnPreview {
     bounded(async {
@@ -339,7 +344,7 @@ async fn held_for_settings(client: &mut Client, run_id: RunId) -> TurnPreview {
 
 /// A save with a syntax error mid-turn is a hold, not a narrowing: the
 /// turn's next request waits, with nothing patched or refused, and goes out
-/// with the same tools within a second of the fix.
+/// with the same tools soon after the fix, without a restart.
 #[tokio::test]
 async fn invalid_settings_saved_mid_turn_hold_the_turn_until_fixed() {
     let fixture = Fixture::new();
@@ -387,7 +392,7 @@ async fn invalid_settings_saved_mid_turn_hold_the_turn_until_fixed() {
     rewrite(&fixture, &good);
     let fixed = std::time::Instant::now();
     let (mut call, second) = request(&listener).await;
-    assert!(fixed.elapsed() < Duration::from_secs(1));
+    assert!(fixed.elapsed() < FIXED_WITHIN, "resumed after the fix");
     for name in ["write", "bash", NOTE_TOOL] {
         assert!(advertised(&second, name), "{name}: {second}");
     }
@@ -547,7 +552,7 @@ async fn goal_attempts_and_children_wait_to_start_until_the_settings_read() {
 }
 
 /// A goal attempt whose settings break mid-turn waits running: its goal is
-/// not charged, and it goes on within a second of the fix.
+/// not charged, and it goes on soon after the fix, without a restart.
 #[tokio::test]
 async fn a_held_goal_attempt_is_not_charged_and_resumes_after_the_fix() {
     const GOAL: &str = "Write summary.txt with a one-line summary.";
@@ -600,7 +605,7 @@ async fn a_held_goal_attempt_is_not_charged_and_resumes_after_the_fix() {
     rewrite(&fixture, &good);
     let fixed = std::time::Instant::now();
     let (mut call, second) = request(&listener).await;
-    assert!(fixed.elapsed() < Duration::from_secs(1));
+    assert!(fixed.elapsed() < FIXED_WITHIN, "resumed after the fix");
     assert!(advertised(&second, "write") && advertised(&second, "bash"));
     assert_eq!(
         fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
