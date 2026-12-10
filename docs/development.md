@@ -76,9 +76,10 @@ user input and tool results. Consecutive copies in one message become one, as
 in Pi. The images are not read, so the image count and size limits do not
 apply to them, and the chat keeps them: turning the setting off sends them
 again. The daemon reads the setting before each model request, so a change
-also applies to the next request of a running turn. A turn's token estimates
-and its automatic compaction then charge each image's placeholder text instead
-of its vision tokens.
+also applies to the next request of a running turn. A turn's token estimates,
+its automatic compaction and `/compact` then charge each image's placeholder
+text instead of its vision tokens, so a manual compaction keeps as much of the
+recent tail as the next request can hold.
 
 Compaction charges each image to the message that carries it. Summarizing older
 turns therefore frees their images, and only images in retained messages count

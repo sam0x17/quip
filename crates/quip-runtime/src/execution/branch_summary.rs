@@ -2,7 +2,10 @@ use super::*;
 use quip_agent::{
     bridge::OpenAiSummarizer,
     compaction::{self, CompactionReason, FixedContextCosts},
-    executor::{ImageSizes, InferenceRouter, LoadedContext, context_costs, load_context},
+    executor::{
+        ImageSizes, InferenceRouter, LoadedContext, blocked_image_costs, context_costs,
+        load_context,
+    },
 };
 use quip_store::Store;
 use std::collections::VecDeque;
@@ -337,6 +340,8 @@ impl Supervisor {
         let turn = self.turn_settings();
         let mut policy = turn.policy;
         policy.replay_thinking = options.replay_thinking;
+        // It also charges images as the next request would send them.
+        let block_images = self.images_blocked();
         let inference = self.chat_inference_for(&journal, &turn);
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
@@ -402,6 +407,7 @@ impl Supervisor {
                 candidate.instructions().0,
                 &mut summarizer,
                 &summarization_cancel,
+                block_images,
             );
             tokio::pin!(summary);
             let result = tokio::select! {
@@ -516,6 +522,7 @@ async fn summarize_source(
     instructions: Option<&str>,
     provider: &mut OpenAiSummarizer<'_>,
     cancellation: &compaction::Cancellation,
+    block_images: bool,
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
         SummarySource::Branch(entries) => {
@@ -536,12 +543,17 @@ async fn summarize_source(
             Ok(PreparedSummary::Branch(result))
         }
         SummarySource::Compaction(loaded) => {
-            let costs = context_costs(
-                &loaded.projection,
-                blobs,
-                provider.0.profile().image_tokens,
-                &mut ImageSizes::default(),
-            );
+            // Blocked images cost the placeholder text that replaces them.
+            let costs = if block_images {
+                blocked_image_costs(&loaded.projection)
+            } else {
+                context_costs(
+                    &loaded.projection,
+                    blobs,
+                    provider.0.profile().image_tokens,
+                    &mut ImageSizes::default(),
+                )
+            };
             // As a turn's request does, a configured reserve that crowds out
             // the fixed costs gives way to the automatic one.
             let Some(plan) = compaction::plan_compaction(

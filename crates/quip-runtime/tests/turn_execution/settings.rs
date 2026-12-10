@@ -959,12 +959,17 @@ fn save_images(store: &SettingsStore, block_images: bool) {
 /// Stores a PNG whose header declares 64 x 64 pixels. `seed` keeps copies
 /// distinct.
 async fn store_png(client: &mut Client, seed: u8) -> BlobRef {
+    store_png_of(client, (64, 64), seed).await
+}
+
+/// Stores a PNG whose header declares `width` x `height` pixels.
+async fn store_png_of(client: &mut Client, (width, height): (u32, u32), seed: u8) -> BlobRef {
     use base64::Engine as _;
     let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
     bytes.extend_from_slice(&13_u32.to_be_bytes());
     bytes.extend_from_slice(b"IHDR");
-    bytes.extend_from_slice(&64_u32.to_be_bytes());
-    bytes.extend_from_slice(&64_u32.to_be_bytes());
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
     bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, seed]);
     let ServerResult::StoredBlob(reference) = ask(
         client,
@@ -1080,6 +1085,70 @@ async fn a_saved_image_block_applies_at_the_next_model_request() {
         finished_run(&mut client, second.id).await.state,
         RunState::Completed
     );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `/compact` charges images as the next request would send them. Four
+/// screenshots cost about 8,000 tokens of vision input, more than a saved
+/// 1,000-token recent tail, so their prompt is summarized. While images are
+/// blocked they cost one placeholder, and the prompt stays in the tail.
+#[tokio::test]
+async fn compact_charges_blocked_images_as_their_placeholder() {
+    use super::chat_models::{compact, finish_turn_with};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    save_context(
+        &store,
+        ContextPreferences {
+            keep_recent_tokens: Some(1_000),
+            ..ContextPreferences::default()
+        },
+    );
+    let mut chats = Vec::new();
+    for chat in 0..2_u8 {
+        let session = fixture.session(&mut client).await;
+        let padding = "older-turn-padding|".repeat(95);
+        finish_turn_with(&mut client, &listener, &session, &padding).await;
+        let mut message = Message::text(Role::User, "image-turn-marker");
+        for seed in 0..4 {
+            let source = store_png_of(&mut client, (1920, 1080), chat * 4 + seed).await;
+            message.content.push(ContentBlock::Image { source });
+        }
+        let run = begin(&mut client, &session, message).await;
+        let (mut stream, body) = request(&listener).await;
+        assert_eq!(image_parts(&body), 4);
+        reply(&mut stream, &stop()).await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+        finish_turn_with(&mut client, &listener, &session, "newest-turn-marker").await;
+        chats.push(session);
+    }
+
+    save_images(&store, true);
+    let blocked = compact(&mut client, &listener, &chats[0], true)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(blocked.contains("older-turn-padding|"), "{blocked}");
+    assert!(
+        !blocked.contains("image-turn-marker"),
+        "the blocked images' prompt stays: {blocked}"
+    );
+
+    save_images(&store, false);
+    let sent = compact(&mut client, &listener, &chats[1], true)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        sent.contains("image-turn-marker"),
+        "the images' prompt is summarized: {sent}"
+    );
+    assert!(!sent.contains("newest-turn-marker"), "{sent}");
     drop(client);
     daemon.stop().await;
 }

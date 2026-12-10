@@ -838,6 +838,16 @@ impl Supervisor {
         Some(Arc::new(move || live.current().images.block_images))
     }
 
+    /// Whether a model request sent now blocks images: the saved setting, or
+    /// without live settings the value the daemon started with.
+    fn images_blocked(&self) -> bool {
+        self.live_settings
+            .as_ref()
+            .map_or(self.config.request_options.block_images, |live| {
+                live.current().images.block_images
+            })
+    }
+
     /// The root of the skills shipped with Quip when `turn` offers them.
     /// They are written at most once per daemon, so a turn that turns them
     /// on after a start without them writes them first.
