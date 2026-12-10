@@ -965,13 +965,18 @@ fn mac_external_and_unsupported_plans() {
     assert!(plan.eligibility.eligible);
     assert_eq!(plan.prediction.instances, 1);
     assert_eq!(plan.prediction.output_tokens, Some(32_768));
-    // The model limit at the estimates, which the probe's own budget lowers
-    // by what other applications use.
+    // The model limit at the estimates, an upper bound that the probe's own
+    // budget lowers by what other applications use.
     assert_eq!(plan.prediction.context_tokens, Some(1_048_576));
     assert_eq!(
         plan.prediction.limited_by.as_deref(),
-        Some("the model limit")
+        Some("the model limit; the probe's 12% host reserve can lower it")
     );
+    assert!(plan.prediction.upper_bound);
+    assert!(plan.render().contains(
+        "\n  Context: at most 1,048,576 tokens, limited by the model limit; the probe's 12% \
+         host reserve can lower it\n"
+    ));
     assert!(
         plan.prediction
             .reasons
@@ -1012,6 +1017,32 @@ fn mac_external_and_unsupported_plans() {
         plan.prediction.limited_by.as_deref(),
         Some("the context pin")
     );
+    assert!(!plan.prediction.upper_bound);
+    assert!(
+        plan.render()
+            .contains("\n  Context: 65,536 tokens, limited by the context pin\n")
+    );
+
+    // Below the model limit at the estimated cost per token the context is
+    // an estimate, which a measured cost can raise.
+    let smaller = HostFacts {
+        platform: PlatformFacts::Mac(MacFacts {
+            memory_bytes: Some(96 * GIB),
+            ..mac_facts.mac().unwrap().clone()
+        }),
+        ..mac_facts.clone()
+    };
+    let plan = build(&Settings::default(), &smaller, &gpus, directory.path());
+    let tokens = plan.prediction.context_tokens.unwrap();
+    assert!((380_000..400_000).contains(&tokens), "{tokens}");
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some(
+            "the memory budget at the estimated cost per token; the probe's 12% host reserve \
+             can lower it"
+        )
+    );
+    assert!(!plan.prediction.upper_bound);
 
     // External endpoints are not probed.
     let external = ExternalQwenSettings {
@@ -1146,6 +1177,7 @@ fn the_json_plan_has_a_stable_shape() {
             "quantization",
             "quantizations",
             "reasons",
+            "upper_bound",
             "vram"
         ]
     );

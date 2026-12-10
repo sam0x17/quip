@@ -159,6 +159,13 @@ pub struct PlanPrediction {
     /// Concurrent requests within one instance.
     pub parallel: u32,
     pub limited_by: Option<String>,
+    /// The probe measures at most this context. A Mac plan's budget leaves
+    /// out the 12% of memory the probe keeps free beside what other
+    /// applications use when it starts, so at the model limit or a measured
+    /// cost per token its context is an upper bound. At an estimated cost
+    /// below the model limit it is an estimate, which the measured cost can
+    /// raise or lower.
+    pub upper_bound: bool,
     /// Why nothing can run, such as the exact GPU memory requirement setup
     /// prints before any download.
     pub error: Option<String>,
@@ -371,7 +378,12 @@ impl ProbePlan {
         }
         if let Some(tokens) = prediction.context_tokens {
             line(format!(
-                "  Context: {} tokens{}",
+                "  Context: {}{} tokens{}",
+                if prediction.upper_bound {
+                    "at most "
+                } else {
+                    ""
+                },
                 grouped(tokens),
                 prediction
                     .limited_by
@@ -604,6 +616,7 @@ fn empty_prediction() -> PlanPrediction {
         instances: 1,
         parallel: 1,
         limited_by: None,
+        upper_bound: false,
         error: None,
         quantizations: Vec::new(),
         instance_options: Vec::new(),
@@ -664,13 +677,20 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
     prediction.reasons = instances.reasons;
     let budget = instances.budget_bytes.unwrap_or(0);
     match instance_context(instances.instances, budget, cost, model_limit) {
-        Some(tokens) => {
+        Some(predicted) => {
             let predicted_by = if cost.measured {
                 "the memory budget at the measured cost per token"
             } else {
                 "the memory budget at the estimated cost per token"
             };
-            let (tokens, limited_by) = limit(tokens, pin, model_limit, predicted_by);
+            let (tokens, mut limited_by) = limit(predicted, pin, model_limit, predicted_by);
+            if pin.is_none_or(|pin| pin >= predicted) {
+                // The probe's own budget is at most the plan's. Only the
+                // cost per token can still raise its ceiling, and only while
+                // it is an estimate below the model limit.
+                limited_by.push_str("; the probe's 12% host reserve can lower it");
+                prediction.upper_bound = tokens == model_limit || cost.measured;
+            }
             prediction.context_tokens = Some(tokens);
             prediction.limited_by = Some(limited_by);
             prediction.reasons.push(
