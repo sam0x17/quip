@@ -45,6 +45,10 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
 /// flags' name, as in [`chat_setup::apply`]. Print mode opens one chat, its
 /// first; a client that later switches to another chat passes `false`, so
 /// the chat it switches to keeps its own name.
+///
+/// The flags write to the chat only after it is found. A chat that cannot be
+/// found is left as it was, and so is one a check refuses between the two
+/// steps.
 pub async fn select_session(
     client: &mut Client,
     paths: &RuntimePaths,
@@ -53,6 +57,11 @@ pub async fn select_session(
     first: bool,
 ) -> Result<(Session, bool)> {
     let (session, ephemeral) = find_session(client, paths, selection).await?;
+    // A check that refuses the chat itself, as Pi refuses a chat whose
+    // stored working directory is gone, goes here: before the flags change
+    // the chat's model or name, and in the one place every client that
+    // selects a chat shares. It returns a typed error for each client to
+    // word as Pi does.
     tokio::time::timeout(
         REQUEST_TIMEOUT,
         chat_setup::apply(client, session.id, setup, first),

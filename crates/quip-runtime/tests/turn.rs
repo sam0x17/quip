@@ -5,7 +5,7 @@
 
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
-    chat_setup::PreparedSetup,
+    chat_setup::{ModelChoice, PreparedSetup},
     prompt::UserPrompt,
     turn::{self, SessionSelection},
 };
@@ -344,6 +344,50 @@ async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
         &rename.command,
         Command::RenameSession { session_id, expected_revision: 1, name }
             if *session_id == chat.id && name == "Foo"
+    ));
+}
+
+#[tokio::test]
+async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
+    let missing = SessionId::new();
+    let setup = PreparedSetup {
+        models: ModelChoice {
+            model: Some("local/model".into()),
+            thinking: Some(PiThinkingLevel::High),
+        },
+        name: Some("Foo".into()),
+    };
+    let refused = Err(ProtocolError {
+        code: ErrorCode::NotFound,
+        message: "This chat was deleted.".into(),
+    });
+    let mut error = None;
+    let seen = scripted(vec![refused], async |client| {
+        let paths = RuntimePaths::new(Path::new("/tmp"), Path::new("/tmp/config")).unwrap();
+        error = turn::select_session(
+            client,
+            &paths,
+            SessionSelection::Existing(missing),
+            &setup,
+            true,
+        )
+        .await
+        .err();
+    })
+    .await;
+    assert!(
+        matches!(
+            &error,
+            Some(RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::NotFound,
+                ..
+            }))
+        ),
+        "{error:?}"
+    );
+    assert!(matches!(
+        &seen[..],
+        [ClientAction::BindSession { session_id }] if *session_id == missing
     ));
 }
 
