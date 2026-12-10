@@ -125,3 +125,30 @@ fn a_listing_request_and_its_page_carry_ids_sizes_times_and_counts_only() {
     };
     assert_eq!(decoded, page);
 }
+
+#[test]
+fn missing_snapshots_sort_by_snapshot_then_chat_as_a_page_lists_them() {
+    let mut snapshots = [EnvironmentId::new(), EnvironmentId::new()];
+    snapshots.sort();
+    let mut chats = [SessionId::new(), SessionId::new(), SessionId::new()];
+    chats.sort();
+    // The later snapshot's chat sorts first by chat ID.
+    let listed = vec![
+        MissingSnapshot {
+            environment: snapshots[0],
+            session_id: chats[1],
+        },
+        MissingSnapshot {
+            environment: snapshots[0],
+            session_id: chats[2],
+        },
+        MissingSnapshot {
+            environment: snapshots[1],
+            session_id: chats[0],
+        },
+    ];
+    let mut sorted = listed.clone();
+    sorted.reverse();
+    sorted.sort();
+    assert_eq!(sorted, listed);
+}

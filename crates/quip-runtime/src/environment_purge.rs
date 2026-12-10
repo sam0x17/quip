@@ -160,8 +160,8 @@ impl Listing {
             missing: holders
                 .into_iter()
                 .map(|(environment, session_id)| MissingSnapshot {
-                    session_id,
                     environment,
+                    session_id,
                 })
                 .collect(),
         }

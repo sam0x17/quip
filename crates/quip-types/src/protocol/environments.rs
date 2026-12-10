@@ -91,9 +91,10 @@ pub struct EnvironmentSummary {
     pub archived_sessions: u32,
 }
 
-/// A chat whose environment snapshot file is gone.
+/// A chat whose environment snapshot file is gone. Ordered by snapshot,
+/// then chat, as a page lists them.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MissingSnapshot {
-    pub session_id: SessionId,
     pub environment: EnvironmentId,
+    pub session_id: SessionId,
 }
