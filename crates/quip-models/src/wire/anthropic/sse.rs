@@ -32,9 +32,7 @@ use quip_types::{ReasoningSeal, SealFamily, SealKind, TokenUsage};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 
-/// The longest seal kept; a longer signature leaves its thinking unsealed
-/// (EP §5.4.2).
-pub const MAX_SEAL_BYTES: usize = 1024 * 1024;
+pub use crate::wire::seals::MAX_SEAL_BYTES;
 
 /// Why the model stopped, as the API said.
 #[derive(Clone, Debug, PartialEq, Eq)]

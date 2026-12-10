@@ -398,7 +398,7 @@ fn reasoning_item(seal: &ReasoningSeal) -> Value {
 }
 
 /// An item id as the API issues them, such as `rs_68ad…`.
-fn plain_item_id(id: &str) -> bool {
+pub(crate) fn plain_item_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ITEM_ID_CHARS
         && id

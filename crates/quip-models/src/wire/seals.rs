@@ -7,6 +7,10 @@ use std::{
     sync::Mutex,
 };
 
+/// The longest seal kept; a longer one leaves its thinking unsealed (EP
+/// §5.4.2).
+pub const MAX_SEAL_BYTES: usize = 1024 * 1024;
+
 /// The seals one chat's endpoint rejected (EP §5.4.3), for either family. After a
 /// strip-and-retry, later requests of the chat leave out every seal the
 /// rejected request carried and keep newer ones, and the epoch advances so
