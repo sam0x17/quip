@@ -442,10 +442,13 @@ async fn a_refused_endpoint_refuses_until_a_server_takes_its_port() {
         let endpoint = refused_endpoint();
         assert!(endpoint.ends_with("/v1/chat/completions"), "{endpoint}");
         let address = url_address(&endpoint);
-        assert_eq!(
-            TcpStream::connect(address).await.unwrap_err().kind(),
-            ErrorKind::ConnectionRefused
-        );
+        match TcpStream::connect(address).await {
+            Err(error) => assert_eq!(error.kind(), ErrorKind::ConnectionRefused),
+            // A parallel test or another process bound the released port
+            // before the probe; try a new one.
+            Ok(_) if attempt < 3 => continue,
+            Ok(stream) => panic!("{address} accepted a connection: {stream:?}"),
+        }
         let server = match FakeHttp::start_on(
             address,
             vec![Exchange::any(Reply::json(200, json!("back")))],
