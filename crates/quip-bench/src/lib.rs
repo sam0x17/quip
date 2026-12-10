@@ -3,12 +3,14 @@
 //! [`synth`] generates deterministic synthetic histories from a profile and a
 //! seed, [`fixtures`] builds them into cached journals through the real
 //! command path, and [`guard`] keeps every path the harness touches away from
-//! live installations. The fake backend, scenario runner and reports build on
+//! live installations. [`stats`] summarizes samples and compares them with
+//! accepted baselines. The fake backend, scenario runner and reports build on
 //! them. This crate is a workspace harness: it is never published, and
 //! product crates may use it only as a path-only development dependency.
 
 pub mod fixtures;
 pub mod guard;
+pub mod stats;
 pub mod synth;
 
 use std::fmt;
