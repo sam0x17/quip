@@ -408,6 +408,13 @@ impl SelectList {
     }
 
     /// One wheel step. Returns whether the selection changed.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Pi's MCP manager leaves the wheel to the transcript; dialogs that forward it come later"
+        )
+    )]
     pub(crate) fn wheel(&mut self, down: bool) -> bool {
         let previous = self.selected;
         self.selected = if down {

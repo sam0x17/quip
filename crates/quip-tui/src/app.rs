@@ -760,18 +760,6 @@ impl App {
             }
             return true;
         }
-        if let Some(panel) = self
-            .mcp
-            .panel
-            .as_mut()
-            .filter(|_| self.screen != Screen::Picker)
-        {
-            match mouse.kind {
-                MouseEventKind::ScrollUp => return panel.wheel(false),
-                MouseEventKind::ScrollDown => return panel.wheel(true),
-                _ => {}
-            }
-        }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some((row, columns)) = &self.view.jump_button
             && mouse.row == *row

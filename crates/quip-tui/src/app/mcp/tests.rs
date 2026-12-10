@@ -702,7 +702,7 @@ fn mcp_opens_during_a_turn_in_place_of_the_editor_and_keeps_the_draft() {
 }
 
 #[test]
-fn the_dock_leaves_the_transcript_five_rows_and_the_wheel_moves_the_selection() {
+fn the_dock_leaves_the_transcript_five_rows_and_the_wheel_scrolls_the_transcript() {
     let mut app = attached();
     let (actions, _messages) = mpsc::channel(8);
     app.command("/mcp", &actions);
@@ -737,22 +737,28 @@ fn the_dock_leaves_the_transcript_five_rows_and_the_wheel_moves_the_selection() 
             &rule(40),
         ]
     );
-    let wheel = |kind| {
+    // Pi's manager has no mouse handler, so the wheel scrolls the transcript
+    // wherever the pointer is, over the transcript or over the list, and the
+    // selection stays.
+    app.scroll = super::super::scroll::Scroll::laid_out(100, 10);
+    let wheel = |kind, row| {
         Event::Mouse(MouseEvent {
             kind,
-            column: 0,
-            row: 0,
+            column: 2,
+            row,
             modifiers: KeyModifiers::NONE,
         })
     };
-    let (_, redraw) = app.event(wheel(MouseEventKind::ScrollDown), &actions);
-    assert!(redraw);
+    for row in [0, 9] {
+        let top = app.scroll.top();
+        let (_, redraw) = app.event(wheel(MouseEventKind::ScrollUp, row), &actions);
+        assert!(redraw);
+        assert_eq!(app.scroll.top(), top - 3);
+    }
+    app.event(wheel(MouseEventKind::ScrollDown, 9), &actions);
+    assert_eq!(app.scroll.top(), 87);
     let panel = app.mcp.panel.as_ref().unwrap();
-    assert_eq!(panel.list.selected_item().unwrap().value, "Zed_1");
-    let (_, redraw) = app.event(wheel(MouseEventKind::ScrollUp), &actions);
-    assert!(redraw);
-    let (_, redraw) = app.event(wheel(MouseEventKind::ScrollUp), &actions);
-    assert!(!redraw, "the wheel stops at the first server");
+    assert_eq!(panel.list.selected_item().unwrap().value, "broken");
 }
 
 #[test]

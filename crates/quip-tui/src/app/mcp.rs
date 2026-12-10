@@ -327,10 +327,6 @@ impl Panel {
         }
     }
 
-    pub(super) fn wheel(&mut self, down: bool) -> bool {
-        self.list.wheel(down)
-    }
-
     fn back(&mut self) -> Effect {
         match std::mem::replace(&mut self.screen, Screen::List) {
             Screen::List => return Effect::Close,
