@@ -237,6 +237,9 @@ pub(crate) enum Update {
         state: SummaryUpdate,
     },
     Accepted,
+    /// Why the run's model dispatch waits for the GPU, or `None` once it
+    /// does not.
+    GpuWait(Option<String>),
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
@@ -410,6 +413,7 @@ pub(crate) async fn work(
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        gpu_wait: GpuWaitPoll::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -483,6 +487,20 @@ struct Worker {
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
+    gpu_wait: GpuWaitPoll,
+}
+
+/// How often the engine is asked why a run waiting for its model is held.
+/// Engine status reads the router, so it is polled slower than the run.
+const GPU_WAIT_POLL: Duration = Duration::from_secs(2);
+
+/// What the engine last said about a run that waits for its model.
+#[derive(Default)]
+struct GpuWaitPoll {
+    /// The phase of the run's latest preview.
+    phase: Option<TurnPhase>,
+    message: Option<String>,
+    checked: Option<Instant>,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -1825,9 +1843,13 @@ impl Worker {
                     stream_id: preview.stream_id.clone(),
                     revision: preview.revision,
                 });
+                self.gpu_wait.phase = Some(preview.phase);
                 self.emit(Update::Preview(preview)).await;
             }
+        } else {
+            self.gpu_wait.phase = None;
         }
+        self.refresh_gpu_wait().await;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
@@ -1836,6 +1858,33 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// While the run waits for its model, ask the engine whether the model
+    /// dispatch waits for the GPU. A daemon that cannot say, such as one
+    /// from before the GPU wait, shows nothing.
+    async fn refresh_gpu_wait(&mut self) {
+        let message = if self.gpu_wait.phase == Some(TurnPhase::WaitingForModel) {
+            if self
+                .gpu_wait
+                .checked
+                .is_some_and(|at| at.elapsed() < GPU_WAIT_POLL)
+            {
+                return;
+            }
+            self.gpu_wait.checked = Some(Instant::now());
+            match self.ask(ClientAction::Engine(EngineCommand::Status)).await {
+                Ok(ServerResult::Engine(status)) => status.gpu_wait,
+                _ => None,
+            }
+        } else {
+            self.gpu_wait.checked = None;
+            None
+        };
+        if message != self.gpu_wait.message {
+            self.gpu_wait.message = message.clone();
+            self.emit(Update::GpuWait(message)).await;
+        }
     }
 
     async fn refresh_input_queue(

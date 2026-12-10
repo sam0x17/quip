@@ -458,6 +458,11 @@ impl App {
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
         }
+        if let Some(wait) = &self.gpu_wait
+            && self.is_working()
+        {
+            cwd.push_str(&format!(" • waiting for GPU: {wait}"));
+        }
 
         let mut parts = Vec::new();
         if self.totals.input > 0 {

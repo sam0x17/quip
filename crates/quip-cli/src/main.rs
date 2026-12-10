@@ -571,6 +571,18 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 }))?
             );
         }
+        Action::Status => {
+            let mut client = Client::connect(&paths).await?;
+            let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
+            if let Some(wait) = engine_gpu_wait(&mut client).await
+                && let Some(data) = status
+                    .get_mut("data")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                data.insert("gpu_wait".into(), wait.into());
+            }
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
         Action::Session {
             command: SessionAction::Import { path, cwd },
         } => {
@@ -584,7 +596,6 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             let request = match action {
                 #[cfg(target_os = "macos")]
                 Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
-                Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,
                 Action::Run { command } => run_action(command, &mut client).await?,
@@ -598,6 +609,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Status
                 | Action::Start
                 | Action::Stop { .. }
                 | Action::Restart { .. }
@@ -625,6 +637,20 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// How long `quip status` waits for the engine's status.
+const ENGINE_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Why a model dispatch waits for the GPU. The daemon answers its own status
+/// from the journal, so this asks the engine. A transition in progress, an
+/// external backend or a daemon from before the GPU wait shows nothing.
+async fn engine_gpu_wait(client: &mut Client) -> Option<String> {
+    let status = client.request(ClientAction::Engine(EngineCommand::Status));
+    match tokio::time::timeout(ENGINE_STATUS_TIMEOUT, status).await {
+        Ok(Ok(ServerResult::Engine(status))) => status.gpu_wait,
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

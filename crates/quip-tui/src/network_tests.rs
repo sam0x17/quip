@@ -61,6 +61,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        gpu_wait: GpuWaitPoll::default(),
     }
 }
 
@@ -1976,6 +1977,91 @@ async fn a_remote_delete_discards_a_staged_import() {
         assert!(worker.attached.is_none());
         assert_eq!(closed.recv().await, Some(()));
         server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+fn engine_status(gpu_wait: Option<&str>) -> ServerResult {
+    ServerResult::Engine(EngineStatus {
+        backend: EngineBackend::LlamaCpp,
+        inhibited: false,
+        process_id: Some(4242),
+        activity: None,
+        affected_runs: Vec::new(),
+        gpu_wait: gpu_wait.map(str::to_owned),
+    })
+}
+
+#[tokio::test]
+async fn a_run_waiting_for_its_model_shows_why_the_engine_waits_for_the_gpu() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let message = "GPU has 22,018 MiB free; the 184,320-token context needs 23,968 MiB.";
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for answer in [
+                Ok(engine_status(Some(message))),
+                Ok(engine_status(None)),
+                // A busy engine shows nothing rather than failing the view.
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "an engine transition is in progress".into(),
+                }),
+            ] {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(
+                    request.action,
+                    ClientAction::Engine(EngineCommand::Status)
+                ));
+                reply_result(&mut stream, &request, answer).await;
+            }
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+
+        // Only a run waiting for its model asks the engine.
+        worker.gpu_wait.phase = Some(TurnPhase::Generating);
+        worker.refresh_gpu_wait().await;
+        assert!(received.try_recv().is_err());
+
+        worker.gpu_wait.phase = Some(TurnPhase::WaitingForModel);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(Some(wait)) if wait == message
+        ));
+        // The engine is asked at most every two seconds.
+        worker.refresh_gpu_wait().await;
+        assert!(received.try_recv().is_err());
+        worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(None)
+        ));
+
+        worker.gpu_wait.message = Some(message.into());
+        worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(None)
+        ));
+        assert!(worker.client.is_some(), "a refusal keeps the connection");
+        server.await.unwrap();
+
+        // Leaving the wait clears it without asking.
+        worker.gpu_wait.message = Some(message.into());
+        worker.gpu_wait.phase = Some(TurnPhase::Generating);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(None)
+        ));
+        assert_eq!(worker.gpu_wait.checked, None);
     })
     .await
     .unwrap();

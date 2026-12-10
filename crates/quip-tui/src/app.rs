@@ -386,6 +386,8 @@ struct App {
     goal: Option<GoalCard>,
     agent: Option<AgentCard>,
     preview: Option<TurnPreview>,
+    /// Why the run's model dispatch waits for the GPU.
+    gpu_wait: Option<String>,
     rows: Vec<PickerRow>,
     selected: usize,
     screen: Screen,
@@ -460,6 +462,7 @@ impl Default for App {
             goal: None,
             agent: None,
             preview: None,
+            gpu_wait: None,
             rows: Vec::new(),
             selected: 0,
             screen: Screen::Chat,
@@ -944,9 +947,11 @@ impl App {
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
                 {
                     self.preview = None;
+                    self.gpu_wait = None;
                 }
                 self.run = run;
             }
+            Update::GpuWait(message) => self.gpu_wait = message,
             Update::Preview(preview) => {
                 if self.run.as_ref().is_some_and(|run| {
                     run.lease() == preview.lease
@@ -2028,6 +2033,37 @@ mod tests {
             change,
             error: None,
         });
+    }
+
+    #[test]
+    fn the_footer_shows_why_a_working_run_waits_for_the_gpu() {
+        let mut app = attached();
+        let location = |app: &mut App| {
+            let output = app.inline_document(240, 32);
+            output[output.len() - 2].to_string()
+        };
+        let message = "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. \
+                       Process 48213 (python3) uses 2,600 MiB.";
+        app.update(Update::Run(Some(running(&app))));
+        app.update(Update::GpuWait(Some(message.into())));
+        assert!(
+            location(&mut app).ends_with(&format!(" • waiting for GPU: {message}")),
+            "{}",
+            location(&mut app)
+        );
+        // The segment is truncated with the rest of the line.
+        let narrow = app.inline_document(60, 32);
+        let narrow = narrow[narrow.len() - 2].to_string();
+        assert!(narrow.ends_with("..."), "{narrow}");
+
+        app.update(Update::GpuWait(None));
+        assert!(!location(&mut app).contains("waiting for GPU"));
+        app.update(Update::GpuWait(Some(message.into())));
+        let mut paused = running(&app);
+        paused.state = RunState::Paused;
+        app.update(Update::Run(Some(paused)));
+        assert_eq!(app.gpu_wait, None);
+        assert!(!location(&mut app).contains("waiting for GPU"));
     }
 
     #[test]
