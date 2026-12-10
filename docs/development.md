@@ -193,8 +193,12 @@ when building; a build outside a Git checkout without it says `unknown`. The
 JSON report carries the same value in `commit`. With a managed backend, the
 `engine` check reads the `inference-engine` intent file with the parser the
 daemon uses when it starts, so the two cannot disagree: `inhibited-v1`, which
-`quip engine stop` writes, is a warning that names `quip engine start`, and a
-file the daemon would refuse fails with the daemon's own error.
+`quip engine stop` writes, is a warning (`warn`) that names `quip engine
+start`, and a file the daemon would refuse fails with the daemon's own error.
+Only a value this build does not know comes with the advice to remove the
+file. When the state directory or the file is not private to you, or cannot
+be read, the check says to fix its ownership and permissions and to keep the
+file, which may hold an inhibition that keeps a shared GPU released.
 
 The doctor's `capacity` check, which replaces the earlier `context` check,
 reports the context ceiling, where it comes from and the instance count, such
@@ -287,12 +291,20 @@ automatic:
   which a 128 GiB Mac cannot hold; after this change a chat above the
   fallback compacts at its next turn until `quip probe` measures the Mac.
   `quip update` says so after it activates a build whose daemon runs such a
-  context, and offers the probe at a terminal. A pin keeps the old limit.
-  Each launch writes the ceiling as every alias's
+  context, and offers the probe at a terminal unless `quip engine stop`
+  stopped the engine. The automatic update that a terminal chat starts runs
+  in the background and says nothing, and an update from an earlier build
+  runs that build's update code, so the terminal chat says it instead: once
+  for each such ceiling, when it attaches a chat or finds the relaunched
+  daemon at its next refresh, it names the ceiling, the compaction of longer
+  chats and `quip probe`. Other clients, such as print mode, do not. A pin
+  keeps the old limit. Each launch writes the ceiling as every alias's
   `max_context_window` and the sampling default, with an output limit of an
-  eighth of it, at most the model's 32,768 tokens. Builds before this one
-  refuse a managed oMLX file that sets it, so remove the line before rolling
-  back to one.
+  eighth of it, at most the model's 32,768 tokens; chat requests use the
+  same limit for the chat's ceiling. The 131,072-token fallback below 128 GiB
+  therefore allows 16,384 output tokens rather than 32,768, as any ceiling
+  below 262,144 does. Builds before this one refuse a managed oMLX file that
+  sets it, so remove the line before rolling back to one.
 - Managed llama.cpp `context_tokens`: without it, a matching receipt sets the
   router's `ctx-size`, up to the model limit, and without one the shipped
   default of 32,768 tokens applies.
@@ -347,12 +359,17 @@ run until it ends and prints the context and instances before and after:
   under 7 days old and matches the host and profile; it still drains, stops
   and relaunches production, and a failed launch restores the previous
   receipt.
-- `--resume` requires the last run's load and calibration of this profile
-  from the last 7 days and fails without them; any run reuses them anyway.
+- `--resume` checks before the start that the last run kept a load and
+  calibration of this profile from the last 7 days, and fails without them;
+  any run reuses them anyway, so the flag sends nothing to the daemon.
 - `--status` prints the capacity in use and the latest run. `--cancel`
   cancels the running probe, follows it to its end and exits 0; with no run
   it says so. A second `quip probe` while one runs follows that run instead
-  of starting another.
+  of starting another, with or without a start policy or `--wait`. With
+  `--apply`, `--dry-run`, `--context-only` or `--include-offload`, which the
+  running probe would not honor, it starts nothing and exits 3, naming the
+  run, including when another client's probe starts between its status
+  request and its start.
 - `--unpin` removes pins earlier setups wrote, through the settings
   transaction, so a service daemon applies the change without a restart:
   managed llama.cpp's explicit `context_tokens` of 8,192 or 32,768, or one
@@ -362,16 +379,24 @@ run until it ends and prints the context and instances before and after:
   pin prints the proposal. When an earlier setup wrote that pin, it offers
   the removal at a terminal or applies it with `--yes`; a pin you chose stays
   for `quip settings edit`.
-- Output. At a terminal a spinner shows the step and ETA and keeps each
-  finished step as a line. Elsewhere each step prints a `probe:` line when it
-  starts and again every 30 seconds while it runs with an ETA. `--json`
-  prints one `{"event":"run","run":…}` line each time the run changes and the
-  final `CapacityStatus` as the last line. Ctrl-C cancels the probe once and
-  waits for production to come back.
+- Output. At a terminal a spinner shows the step and ETA and keeps each step
+  the run moved on from as a line. The progress does not say how a step
+  ended, so the line has no outcome: a size the backend rejected is followed
+  by a smaller one, and a failed load by the failure. Elsewhere each step
+  prints a `probe:` line when it starts and again every 30 seconds while it
+  runs with an ETA. `--json` prints one `{"event":"run","run":…}` line each
+  time the run changes and the final `CapacityStatus` as the last line.
+  Ctrl-C cancels the probe and waits for production to come back; a second
+  Ctrl-C, or the first after `--cancel`, stops waiting while the daemon
+  finishes the cancel. A run in a phase this quip does not know, from a
+  newer daemon, may have ended, so it is not followed: the command says so
+  and exits 1.
 - Exit status: 0 for an applied run, a dry run or a proposal left alone, 3
-  for a deferred run (busy, GPU busy, memory pressure), 4 for a cancelled run
-  and 1 for a failure, an interrupted run, a missing daemon or a refused
-  request. `--allow-partial-offload` does not exist yet.
+  for a deferred run (busy, GPU busy, memory pressure) or a request another
+  client's running probe would not honor, 4 for a cancelled run, 130 when a
+  second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
+  unknown phase, a missing daemon or a refused request.
+  `--allow-partial-offload` does not exist yet.
 
 The prediction comes from planning estimates, not measurements, and changes no
 limit:
@@ -616,7 +641,11 @@ to validate PLE SSD offload, and the trigger (`explicit`, `setup` or
 at the turn boundary. Each answer is a `CapacityStatus`: the backend, the
 limits production uses, and the running or last run with its phase,
 progress, deferral reason, the limits before and after it, and any proposal.
-A second start while a probe runs answers with that run. A daemon without a
+A second start or an apply while a probe runs is refused as `Busy` with a
+message that names the running run, which a status reports; the earlier
+answer, that run's status, let a client take another probe for its own. A
+run whose record still holds a running phase while no probe runs, because
+its end could not be written, is reported as `interrupted`. A daemon without a
 managed engine refuses a start as an invalid request, and an engine stopped
 by `quip engine stop` refuses setup's and automatic probes with a conflict.
 
@@ -828,6 +857,15 @@ switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
+
+When the activated daemon runs an automatic context without a measurement,
+`quip update` prints the conservative ceiling and the compaction it causes on
+standard error after the JSON status. At a terminal it then offers `quip
+probe`, whose lines go to standard error unless standard output is a
+terminal, so a redirected status stays JSON. The update's exit status stays
+0 whatever the probe does. While `quip engine stop` keeps the engine stopped,
+it offers no probe and says why. Automatic updates print nothing; the
+terminal chat names the ceiling instead.
 
 ### Lightpanda browser tools
 
@@ -1717,9 +1755,11 @@ temporary local registry. It then runs Cargo offline with a fresh build
 directory and Cargo home. Cargo packages and builds each workspace member in
 dependency order. The script checks each archive's lockfile against the staged
 digests before adding the archive to the registry. Finally it installs
-`quip-cli` from the registry, checks its version and verifies that `quip path`
-reports the supplied state and config directories. The script removes the
-temporary directory on exit.
+`quip-cli` from the registry, checks that `quip --version` names the release
+and the commit as `unknown`, or as the `QUIP_BUILD_COMMIT` a packager set,
+since a crate from the registry has no Git checkout, and verifies that `quip
+path` reports the supplied state and config directories. The script removes
+the temporary directory on exit.
 Tests that read repository-level Pi fixtures run in the workspace CI.
 
 ## Fixtures and live qualification

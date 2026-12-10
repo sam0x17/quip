@@ -20,6 +20,12 @@ pub enum FallbackHost {
 /// 70 GiB; 131,072 below that; 32,768 on Linux, the measured lower bound of
 /// the RTX 4090 profile; and the configured value for an external endpoint,
 /// whose server the user manages.
+///
+/// The Mac values hold for the catalog's 8-bit entries, about 58 GiB
+/// resident, at one instance. They do not scale with the model's resident
+/// size or a pinned instance count, so a larger entry, a tier added to the
+/// quantization ladder or more than one instance needs a fallback scaled by
+/// its estimated resident memory first.
 pub fn conservative_fallback(host: FallbackHost, configured: u64) -> u64 {
     match host {
         FallbackHost::Mac {
