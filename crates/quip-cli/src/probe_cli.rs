@@ -24,7 +24,7 @@ use quip_runtime::{
 use quip_types::{
     CapacityApplyRequest, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun,
     CapacityScope, CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, ClientAction,
-    ErrorCode, ServerResult,
+    ServerResult,
 };
 use std::{
     collections::HashSet,
@@ -222,7 +222,14 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         && !args.json
     {
         output.line(&proposal)?;
-        if args.yes || (terminal && confirm("Remove the pin now?")?) {
+        // Only pins an earlier setup wrote are removed for the user; one
+        // they chose stays theirs to edit.
+        let settings = load_settings(paths)?;
+        let lookup = CapacityTarget::for_installation(&settings, &paths.config)
+            .map_or(ReceiptLookup::Missing, |target| target.lookup(&paths.state));
+        if historical_pins(&settings, &lookup).is_empty() {
+            output.line("Change the pin with `quip settings edit` to use the measurement.")?;
+        } else if args.yes || (terminal && confirm("Remove the pin now?")?) {
             unpin(
                 paths,
                 &ProbeArgs {
@@ -408,9 +415,8 @@ impl CapacityClient for DaemonCapacity {
         {
             Ok(ServerResult::Capacity(status)) => Ok(*status),
             Ok(_) => Err("the daemon answered a capacity request with something else".into()),
-            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::NotFound => {
-                Err(error.message.into())
-            }
+            // The daemon's refusal says what to do.
+            Err(RuntimeError::Remote(error)) => Err(error.message.into()),
             Err(error) => Err(error.into()),
         }
     }
@@ -811,7 +817,7 @@ impl Output {
     }
 }
 
-/// `step 5/5 validating 589,824 tokens (ETA 102 s)`, or the phase.
+/// `step 5/5 validating 589,824 tokens (ETA 1:42)`, or the phase.
 fn step_text(run: &CapacityRun) -> String {
     let Some(progress) = run
         .progress
