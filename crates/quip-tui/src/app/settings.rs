@@ -1532,6 +1532,9 @@ mod tests {
     use crate::settings::{Applied, InstanceRow, ManagedOmlxDraft, SaveFuture};
     use std::sync::Mutex;
 
+    /// How long the CLI says a Mac probe takes.
+    const MAC_PROBE: &str = "about 8 minutes, usually under 20, at most 45";
+
     pub(super) struct Host {
         initial: Draft,
         max_instances: Option<u32>,
@@ -1961,7 +1964,7 @@ mod tests {
                 ),
             ],
             fallback_tokens: 262_144,
-            probe_duration: "about 10 minutes".into(),
+            probe_duration: MAC_PROBE.into(),
             memory: MemoryMode::Resident,
         });
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
@@ -2036,7 +2039,8 @@ mod tests {
             assert!(
                 text.contains(
                     "Changing instances invalidates the capacity measurement. Quip uses 262,144 \
-                     until it is measured again (about 10 minutes)."
+                     until it is measured again (about 8 minutes, usually under 20, at most \
+                     45)."
                 ),
                 "{text}"
             );
@@ -2137,7 +2141,7 @@ mod tests {
             assert!(
                 text.contains(
                     "Automatic runs 1 instance, the measured count, until a probe measures the \
-                     recommended 2 (about 10 minutes)."
+                     recommended 2 (about 8 minutes, usually under 20, at most 45)."
                 ),
                 "{text}"
             );
@@ -2264,7 +2268,7 @@ mod tests {
                 },
             ],
             fallback_tokens: 262_144,
-            probe_duration: "about 10 minutes".into(),
+            probe_duration: MAC_PROBE.into(),
         });
         host.hardware_probe = Some("measured 2026-12-09, 589,824 tokens".into());
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
@@ -2347,7 +2351,8 @@ mod tests {
             assert!(
                 shown.contains(
                     "SSD-backed embeddings has no measurement at this instance count. Quip uses \
-                     262,144 until it is measured (about 10 minutes)."
+                     262,144 until it is measured (about 8 minutes, usually under 20, at most \
+                     45)."
                 ),
                 "{shown}"
             );

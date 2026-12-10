@@ -52,7 +52,8 @@ pub struct MemoryChoices {
     pub options: Vec<MemoryOption>,
     /// The context a mode without a measurement runs at, such as 262,144.
     pub fallback_tokens: u64,
-    /// How long measuring takes, such as `about 10 minutes`.
+    /// How long measuring takes, such as `about 8 minutes, usually under 20,
+    /// at most 45`.
     pub probe_duration: String,
 }
 
@@ -88,7 +89,8 @@ pub struct InstanceReport {
     pub rows: Vec<InstanceRow>,
     /// The context a count without a measurement runs at, such as 262,144.
     pub fallback_tokens: u64,
-    /// How long measuring the context takes, such as `about 10 minutes`.
+    /// How long measuring the context takes, such as `about 8 minutes,
+    /// usually under 20, at most 45`.
     pub probe_duration: String,
 }
 
