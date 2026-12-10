@@ -6,8 +6,8 @@ use super::{
     rate,
 };
 use crate::capacity::{
-    OverheadPoint, ProbeConditions, ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome,
-    QuantizationCandidate, VramFit, grouped,
+    OverheadPoint, PlacementFacts, PlacementVerdict, ProbeConditions, ProbeMeasurements, ProbeStep,
+    ProbeStepKind, ProbeStepOutcome, QuantizationCandidate, VramFit, grouped,
     plan::{GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances},
     probe::{
         Abort, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts, LoadMeter,
@@ -146,12 +146,16 @@ where
 
     /// Start a router at `context`, load the model and measure the
     /// worker's VRAM and the GPU's free memory after the short request.
+    /// A load passes only when its placement was verified entirely on the
+    /// GPU (design section 5.5a); `expected_vram` is what the search
+    /// predicted for it.
     async fn load(
         &mut self,
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
         context: u64,
         purpose: LoadPurpose,
+        expected_vram: u64,
     ) -> Result<LinuxLoad, End> {
         self.stop_engine(cx).await;
         let prediction = self.prediction();
@@ -200,25 +204,54 @@ where
                 cost.record(&mut step);
                 self.state.costs.record(&cost);
                 let gpu = after.gpu.as_ref();
-                let Some(free_mib) = gpu.and_then(|gpu| gpu.free_mib) else {
+                let free = gpu
+                    .and_then(|gpu| gpu.free_mib)
+                    .map(|mib| mib.saturating_mul(MIB));
+                let vram = free.map(|free| {
+                    gpu.and_then(|gpu| gpu.owned_mib())
+                        .filter(|mib| *mib > 0)
+                        .map_or(self.state.free_idle.saturating_sub(free), |mib| {
+                            mib.saturating_mul(MIB)
+                        })
+                });
+                // A session that verified no placement is unknown.
+                let mut placement = loaded.placement.unwrap_or(PlacementFacts {
+                    verdict: PlacementVerdict::Unknown,
+                    signals: Vec::new(),
+                    worker_vram_bytes: None,
+                    expected_vram_bytes: None,
+                    rss_file_bytes: None,
+                    gpu_free_bytes: None,
+                });
+                if let Some(vram) = vram {
+                    placement.worker_vram_bytes.get_or_insert(vram);
+                }
+                placement.expected_vram_bytes.get_or_insert(expected_vram);
+                placement.gpu_free_bytes = free.or(placement.gpu_free_bytes);
+                let verdict = placement.verdict;
+                step.placement = Some(placement);
+                if verdict != PlacementVerdict::Full {
+                    // In the probe, anything other than a load verified
+                    // entirely on the GPU fails the load.
+                    step.outcome = ProbeStepOutcome::Spilled;
+                    step.detail = Some(
+                        if verdict == PlacementVerdict::Spilled {
+                            "llama.cpp loaded part of the model on the CPU"
+                        } else {
+                            "Quip could not confirm that the model loaded entirely on the GPU"
+                        }
+                        .into(),
+                    );
+                    self.state.steps.push(step);
+                    self.stop_engine(cx).await;
+                    return Ok(LinuxLoad::Failed);
+                }
+                let (Some(free), Some(vram)) = (free, vram) else {
                     self.state.steps.push(step);
                     return Err(End::Failed(
                         "the GPU's free memory could not be read after the load".into(),
                     ));
                 };
-                let free = free_mib.saturating_mul(MIB);
-                let vram = gpu
-                    .and_then(|gpu| gpu.owned_mib())
-                    .filter(|mib| *mib > 0)
-                    .map_or(self.state.free_idle.saturating_sub(free), |mib| {
-                        mib.saturating_mul(MIB)
-                    });
-                let mut placement = loaded.placement;
-                if let Some(placement) = &mut placement {
-                    placement.worker_vram_bytes.get_or_insert(vram);
-                    placement.gpu_free_bytes = Some(free);
-                }
-                step.placement = placement;
                 step.first_token_ms = loaded.warmup.first_token.map(millis);
                 step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
                 if free < GPU_RESERVE_BYTES + GPU_CREEP_BYTES {
@@ -242,7 +275,9 @@ where
                     )),
                     OracleError::Placement { facts, .. } => {
                         step.outcome = ProbeStepOutcome::Spilled;
-                        step.placement = Some(facts.clone());
+                        let mut facts = facts.clone();
+                        facts.expected_vram_bytes.get_or_insert(expected_vram);
+                        step.placement = Some(facts);
                         None
                     }
                     OracleError::LoadFailed { .. }
@@ -442,7 +477,8 @@ where
         let mut out_of_time = false;
         let searched = async {
             while let Some((context, purpose)) = search.next_load() {
-                let load = self.load(stepper, cx, context, purpose).await?;
+                let expected = search.predict(context);
+                let load = self.load(stepper, cx, context, purpose, expected).await?;
                 search.record_load(load);
                 self.record_points(cx, &search, measured_at_ms)?;
                 let keep = search.next_load().is_none()
@@ -454,8 +490,9 @@ where
             }
             while let Some(context) = search.validation() {
                 if self.state.loaded_at != Some(context) {
+                    let expected = search.predict(context);
                     let load = self
-                        .load(stepper, cx, context, LoadPurpose::Validation)
+                        .load(stepper, cx, context, LoadPurpose::Validation, expected)
                         .await?;
                     if !search.record_validation_load(context, load) {
                         self.stop_engine(cx).await;

@@ -4,9 +4,9 @@
 use super::*;
 use crate::capacity::{
     AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, CapacityProfile, CapacityReceipt,
-    CapacityTarget, HostFact, InstancePolicy, ProbeAlternative, ProbeConditions, ProbePhase,
-    ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome, ReceiptLookup, current_receipt,
-    fingerprint,
+    CapacityTarget, HostFact, InstancePolicy, PlacementFacts, PlacementVerdict, ProbeAlternative,
+    ProbeConditions, ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    ReceiptLookup, current_receipt, fingerprint,
     host::{
         linux::{MemInfo, VmStat},
         mac::ProcessFootprint,
@@ -375,8 +375,32 @@ struct LinuxScript {
     /// Another compute process appears at this load.
     foreign_at_load: Option<usize>,
     prediction: LoadPrediction,
+    /// How a load's placement is reported, by load: full by default.
+    placements: Vec<(usize, Placed)>,
     load_twists: Vec<(usize, Twist)>,
     ask_twists: Vec<(usize, Twist)>,
+}
+
+/// How a simulated router reports a load's placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// The load succeeds with this verdict.
+    Reported(PlacementVerdict),
+    /// The load succeeds without placement facts.
+    Missing,
+    /// The oracle unloads the model and fails the load as spilled.
+    Refused,
+}
+
+fn placement(verdict: PlacementVerdict) -> PlacementFacts {
+    PlacementFacts {
+        verdict,
+        signals: Vec::new(),
+        worker_vram_bytes: None,
+        expected_vram_bytes: None,
+        rss_file_bytes: Some(512 * MIB),
+        gpu_free_bytes: None,
+    }
 }
 
 impl Default for LinuxScript {
@@ -392,6 +416,7 @@ impl Default for LinuxScript {
                 resident_bytes: Some(18_500_000_000),
                 unknown: None,
             },
+            placements: Vec::new(),
             load_twists: Vec::new(),
             ask_twists: Vec::new(),
         }
@@ -523,10 +548,28 @@ impl ProbeSession for Router {
         world.clock.advance(Duration::from_secs(3));
         let vram = q3().predict(context) / 100 * world.script.truth_percent;
         let fits = vram <= world.script.idle_free_mib * MIB;
+        let placed = world
+            .script
+            .placements
+            .iter()
+            .find(|(at, _)| *at == world.loads.len())
+            .map_or(Placed::Reported(PlacementVerdict::Full), |(_, placed)| {
+                *placed
+            });
         world.loads.push((context, fits));
         if !fits {
             return Err(OracleError::LoadFailed { exit_code: 1 });
         }
+        let placement = match placed {
+            Placed::Reported(verdict) => Some(placement(verdict)),
+            Placed::Missing => None,
+            Placed::Refused => {
+                return Err(OracleError::Placement {
+                    facts: placement(PlacementVerdict::Spilled),
+                    message: "llama.cpp loaded the model with part of it on the CPU".into(),
+                });
+            }
+        };
         world.worker_vram = Some(vram);
         let shallow = world.script.shallow_decode;
         Ok(Loaded {
@@ -534,7 +577,7 @@ impl ProbeSession for Router {
             warmup: answer(11_264, true, 7_000.0, shallow),
             guard_ceiling_bytes: None,
             worker_pid: Some(WORKER_PID),
-            placement: None,
+            placement,
         })
     }
 
@@ -1528,6 +1571,83 @@ async fn deep_decode_must_keep_three_quarters_of_shallow_decode() {
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
     assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 184_320);
+}
+
+/// Only a load verified entirely on the GPU counts. A spilled load, one
+/// whose placement is unknown or unreported, and one the oracle refused
+/// as spilled all fail, and the search goes on below them.
+#[tokio::test]
+async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
+    let target = linux_target();
+    for placed in [
+        Placed::Reported(PlacementVerdict::Spilled),
+        Placed::Reported(PlacementVerdict::Unknown),
+        Placed::Missing,
+        Placed::Refused,
+    ] {
+        let (_root, state) = state();
+        let mut probe = linux_probe(LinuxScript {
+            placements: vec![(0, placed)],
+            ..LinuxScript::default()
+        });
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-placement", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(
+            run.outcome.phase,
+            ProbePhase::Applied,
+            "{placed:?} {:?}",
+            run.outcome
+        );
+        let loads = loads(&probe.world);
+        assert_eq!(loads[0], (184_320, true), "{placed:?}");
+        assert!(loads.len() > 1, "{placed:?} {loads:?}");
+        // No validation ran on the load that failed.
+        assert!(
+            !lock(&probe.world)
+                .asks
+                .contains(&(184_320 - VALIDATION_MARGIN_TOKENS)),
+            "{placed:?}"
+        );
+        let context = applied_receipt(&state, &target, 1).context_tokens;
+        assert!(context < 184_320, "{placed:?} {context}");
+        let report = read_report(&state, "llama", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        let first = &report.steps[0];
+        assert_eq!(first.outcome, ProbeStepOutcome::Spilled, "{placed:?}");
+        let facts = first.placement.as_ref().unwrap();
+        assert_eq!(
+            facts.verdict,
+            match placed {
+                Placed::Reported(verdict) => verdict,
+                Placed::Missing => PlacementVerdict::Unknown,
+                Placed::Refused => PlacementVerdict::Spilled,
+            }
+        );
+        assert_eq!(facts.expected_vram_bytes, Some(q3().predict(184_320)));
+        if placed != Placed::Refused {
+            // The worker's VRAM and free memory of the failed load are kept.
+            assert_eq!(
+                facts.worker_vram_bytes,
+                Some(q3().predict(184_320).div_ceil(MIB) * MIB)
+            );
+            assert!(facts.gpu_free_bytes.is_some());
+        }
+        // Every later load was full.
+        assert!(
+            report.steps[1..]
+                .iter()
+                .filter(|step| step.kind == ProbeStepKind::Load)
+                .all(|step| step.placement.as_ref().unwrap().verdict == PlacementVerdict::Full)
+        );
+        assert_eq!(lock(&probe.world).running, None);
+    }
 }
 
 #[tokio::test]
