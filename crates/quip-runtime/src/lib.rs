@@ -21,6 +21,8 @@ mod client;
 #[cfg(feature = "server")]
 pub mod engine;
 #[cfg(feature = "server")]
+mod environment_purge;
+#[cfg(feature = "server")]
 mod ephemeral;
 #[cfg(feature = "server")]
 mod execution;

@@ -3,6 +3,7 @@ use crate::{
     engine::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
+    environment_purge,
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, environment, goals, protocol, store_error},
     journal::{Job, JournalHandle},
@@ -516,6 +517,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::SetChatModels(_)
                 | ClientAction::RunExtensionCommand(_)
                 | ClientAction::SessionEnvironment(_)
+                | ClientAction::Environments(EnvironmentAction::Purge { dry_run: false, .. })
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -541,6 +543,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             // connection bound to an ephemeral chat.
             let activity = activity.as_mut().ok().and_then(Option::take);
             transfer.handle(&transfer_services, *action, activity).await
+        } else if let ClientAction::Environments(action) = request.action {
+            // Snapshot files belong to the persistent store, even on a
+            // connection bound to an ephemeral chat.
+            let activity = activity.as_mut().ok().and_then(Option::take);
+            environment_purge::serve(&durable, &state, action, activity).await
         } else if let ClientAction::OpenEphemeral {
             request,
             environment,
@@ -1170,6 +1177,11 @@ fn dispatch(
         ClientAction::SessionTransfer(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "session transfers belong to a connection".into(),
+            ));
+        }
+        ClientAction::Environments(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "environment snapshot requests belong to a connection".into(),
             ));
         }
         ClientAction::ListRuns {

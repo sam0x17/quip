@@ -1,7 +1,8 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
 //! Environment bindings over IPC: the requests that change a chat's snapshot
-//! or directory are checked by the daemon before they reach the journal.
+//! or directory are checked by the daemon before they reach the journal, and
+//! a purge deletes only the snapshots no chat names.
 
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, serve};
 use quip_types::*;
@@ -559,4 +560,135 @@ async fn a_new_chat_whose_snapshot_disappeared_is_refused_until_it_has_committed
     let first = execute_request(&mut client, &request).await.unwrap();
     fs::remove_file(snapshot(kept)).unwrap();
     assert_eq!(execute_request(&mut client, &request).await.unwrap(), first);
+}
+
+async fn purge(
+    client: &mut Client,
+    grace_ms: u64,
+    dry_run: bool,
+) -> std::result::Result<PurgeReport, ProtocolError> {
+    match bounded(
+        client.request(ClientAction::Environments(EnvironmentAction::Purge {
+            grace_ms,
+            dry_run,
+        })),
+    )
+    .await
+    {
+        Ok(ServerResult::EnvironmentPurge(report)) => Ok(report),
+        Ok(other) => panic!("expected a purge report, got {other:?}"),
+        Err(RuntimeError::Remote(error)) => Err(error),
+        Err(error) => panic!("request failed: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn a_purge_deletes_only_old_snapshots_that_no_chat_names() {
+    let fixture = Fixture::new();
+    let (_daemon, mut client) = fixture.start().await;
+    let store = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let directory = fixture.paths.state.join("environments");
+    let snapshot = |id: EnvironmentId| directory.join(format!("{id}.json"));
+    let age = |id: EnvironmentId| {
+        fs::File::options()
+            .write(true)
+            .open(snapshot(id))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+            .unwrap();
+    };
+    let save = || {
+        store
+            .save([(OsString::from("PATH"), OsString::from("/bin"))])
+            .unwrap()
+    };
+    let cwd = fixture.cwd();
+    let live = create(&fixture, &mut client, &cwd).await;
+    let deleted = create(&fixture, &mut client, &cwd).await;
+    execute(
+        &mut client,
+        Command::ArchiveSession {
+            session_id: deleted.id,
+            expected_revision: deleted.metadata_revision,
+        },
+    )
+    .await
+    .unwrap();
+    // A refresh leaves the chat's previous snapshot named by no chat.
+    let refreshed = create(&fixture, &mut client, &cwd).await;
+    let previous = refreshed.environment.unwrap();
+    let current = save();
+    change(&mut client, &refresh(&refreshed, current, None))
+        .await
+        .unwrap();
+    // Captured and never named, as after a declined import or a lost reply.
+    let stray = save();
+    let fresh = save();
+    let named = [live, deleted]
+        .iter()
+        .map(|chat| chat.environment.unwrap())
+        .chain([current])
+        .collect::<Vec<_>>();
+    for id in named.iter().copied().chain([previous, stray]) {
+        age(id);
+    }
+    let before = last_event(&mut client).await;
+
+    // Less than five minutes of grace is refused before anything is read.
+    let error = purge(&mut client, MIN_PURGE_GRACE_MS - 1, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "a purge keeps snapshots modified within the last 5 minutes at least"
+    );
+
+    let mut stale = vec![previous, stray];
+    stale.sort();
+    let expected = |dry_run| PurgeReport {
+        dry_run,
+        deleted: stale.clone(),
+        temporaries_removed: 0,
+        kept_referenced: 3,
+        kept_recent: 1,
+        skipped: 0,
+    };
+    assert_eq!(
+        purge(&mut client, DEFAULT_PURGE_GRACE_MS, true)
+            .await
+            .unwrap(),
+        expected(true)
+    );
+    assert!(snapshot(previous).exists() && snapshot(stray).exists());
+    assert_eq!(
+        purge(&mut client, DEFAULT_PURGE_GRACE_MS, false)
+            .await
+            .unwrap(),
+        expected(false)
+    );
+    for id in &stale {
+        assert!(!snapshot(*id).exists());
+    }
+    for id in named.iter().chain([&fresh]) {
+        assert!(snapshot(*id).exists());
+    }
+    // A purge writes nothing to the journal.
+    assert_eq!(last_event(&mut client).await, before);
+
+    // A connection bound to an ephemeral chat reaches the same store.
+    let open =
+        EnvironmentStore::create_session(&fixture.paths.state, fixture.directory.path(), true)
+            .unwrap();
+    let mut ephemeral = Client::connect(&fixture.paths).await.unwrap();
+    bounded(ephemeral.request(open)).await.unwrap();
+    assert_eq!(
+        purge(&mut ephemeral, DEFAULT_PURGE_GRACE_MS, false)
+            .await
+            .unwrap(),
+        PurgeReport {
+            deleted: Vec::new(),
+            ..expected(false)
+        }
+    );
 }

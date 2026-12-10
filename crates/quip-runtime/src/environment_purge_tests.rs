@@ -1,0 +1,274 @@
+use super::*;
+use std::{
+    ffi::OsString,
+    os::unix::fs::{DirBuilderExt, symlink},
+    path::PathBuf,
+};
+
+const HOUR: Duration = Duration::from_secs(3600);
+const GRACE_MS: u64 = 3_600_000;
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    state: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(state.join("environments"))
+            .unwrap();
+        Self {
+            _directory: directory,
+            state,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.state.join("environments").join(name)
+    }
+
+    /// A private file named `name`, last modified at `modified`.
+    fn file(&self, name: &str, modified: SystemTime) -> PathBuf {
+        let path = self.path(name);
+        fs::write(&path, b"{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        touch(&path, modified);
+        path
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.state.join("environments"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn touch(path: &Path, modified: SystemTime) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+fn referenced(ids: &[EnvironmentId]) -> BTreeMap<EnvironmentId, EnvironmentReferences> {
+    ids.iter()
+        .map(|id| {
+            (
+                *id,
+                EnvironmentReferences {
+                    sessions: 1,
+                    archived_sessions: 0,
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn only_old_snapshots_no_chat_names_and_old_temporary_files_go() {
+    let fixture = Fixture::new();
+    let now = SystemTime::now();
+    let old = now - 2 * HOUR;
+    let recent = now - HOUR / 2;
+    let named_old = EnvironmentId::new();
+    let named_recent = EnvironmentId::new();
+    let mut stale = vec![EnvironmentId::new(), EnvironmentId::new()];
+    stale.sort();
+    let unnamed_recent = EnvironmentId::new();
+    let future = EnvironmentId::new();
+    fixture.file(&format!("{named_old}.json"), old);
+    fixture.file(&format!("{named_recent}.json"), recent);
+    for id in &stale {
+        fixture.file(&format!("{id}.json"), old);
+    }
+    fixture.file(&format!("{unnamed_recent}.json"), recent);
+    fixture.file(&format!("{future}.json"), now + HOUR);
+    fixture.file(&format!("{}.tmp", EnvironmentId::new()), old);
+    fixture.file(&format!("{}.tmp", EnvironmentId::new()), recent);
+    // Never deleted, whatever their age: other names, the ID spelled another
+    // way, a link, a directory and a file others can read.
+    fixture.file("notes.txt", old);
+    fixture.file(&format!("{}.json.bak", EnvironmentId::new()), old);
+    fixture.file(
+        &format!("{}.json", EnvironmentId::new().to_string().to_uppercase()),
+        old,
+    );
+    let target = fixture.file(&format!("{}.json", EnvironmentId::new()), recent);
+    let link = fixture.path(&format!("{}.json", EnvironmentId::new()));
+    symlink(&target, &link).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.path(&format!("{}.json", EnvironmentId::new())))
+        .unwrap();
+    let shared = fixture.file(&format!("{}.json", EnvironmentId::new()), old);
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+    let references = referenced(&[named_old, named_recent, EnvironmentId::new()]);
+    let before = fixture.names();
+
+    let expected = |dry_run| PurgeReport {
+        dry_run,
+        deleted: stale.clone(),
+        temporaries_removed: 1,
+        kept_referenced: 2,
+        // The recent snapshot, the link's target, the snapshot dated in the
+        // future and the recent temporary file.
+        kept_recent: 4,
+        skipped: 6,
+    };
+    let report = purge(&fixture.state, &references, GRACE_MS, true, now).unwrap();
+    assert_eq!(report, expected(true));
+    assert_eq!(fixture.names(), before);
+
+    let report = purge(&fixture.state, &references, GRACE_MS, false, now).unwrap();
+    assert_eq!(report, expected(false));
+    let gone: Vec<String> = before
+        .iter()
+        .filter(|name| !fixture.names().contains(name))
+        .cloned()
+        .collect();
+    assert_eq!(gone.len(), 3);
+    for id in &stale {
+        assert!(gone.contains(&format!("{id}.json")));
+    }
+    assert!(gone.iter().any(|name| name.ends_with(".tmp")));
+    assert!(target.exists() && fs::symlink_metadata(&link).is_ok());
+
+    // Nothing more goes on a second run.
+    let report = purge(&fixture.state, &references, GRACE_MS, false, now).unwrap();
+    assert_eq!(
+        report,
+        PurgeReport {
+            deleted: Vec::new(),
+            temporaries_removed: 0,
+            ..expected(false)
+        }
+    );
+}
+
+#[test]
+fn a_file_is_checked_again_just_before_it_goes() {
+    let fixture = Fixture::new();
+    let now = SystemTime::now();
+    let id = EnvironmentId::new();
+    let path = fixture.file(&format!("{id}.json"), now - 2 * HOUR);
+    let name = OsString::from(format!("{id}.json"));
+    let directory = fixture.state.join("environments");
+    let cutoff = now.checked_sub(HOUR);
+    let none = BTreeMap::new();
+    assert_eq!(
+        classify(&directory, &name, &none, cutoff).unwrap(),
+        Entry::Stale(Stale::Snapshot(id))
+    );
+    // Named by a chat, touched or replaced by a link since it was read.
+    assert_eq!(
+        classify(&directory, &name, &referenced(&[id]), cutoff).unwrap(),
+        Entry::Referenced
+    );
+    touch(&path, now);
+    assert_eq!(
+        classify(&directory, &name, &none, cutoff).unwrap(),
+        Entry::Recent
+    );
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        classify(&directory, &name, &none, cutoff).unwrap(),
+        Entry::Gone
+    );
+    symlink("/etc/hosts", &path).unwrap();
+    assert_eq!(
+        classify(&directory, &name, &none, cutoff).unwrap(),
+        Entry::Skipped
+    );
+}
+
+#[test]
+fn a_grace_period_older_than_the_clock_keeps_every_file() {
+    let fixture = Fixture::new();
+    let now = SystemTime::UNIX_EPOCH + HOUR;
+    fixture.file(
+        &format!("{}.json", EnvironmentId::new()),
+        SystemTime::UNIX_EPOCH,
+    );
+    let report = purge(&fixture.state, &BTreeMap::new(), 2 * GRACE_MS, false, now).unwrap();
+    assert_eq!(report.kept_recent, 1);
+    assert!(report.deleted.is_empty());
+}
+
+#[test]
+fn a_missing_store_has_nothing_to_purge_and_a_shared_one_is_refused() {
+    let fixture = Fixture::new();
+    let directory = fixture.state.join("environments");
+    fs::remove_dir(&directory).unwrap();
+    let report = purge(
+        &fixture.state,
+        &BTreeMap::new(),
+        GRACE_MS,
+        false,
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(report, PurgeReport::default());
+    assert!(!directory.exists());
+
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&directory)
+        .unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let stale = directory.join(format!("{}.json", EnvironmentId::new()));
+    fs::write(&stale, b"{}").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    touch(&stale, SystemTime::now() - 2 * HOUR);
+    let error = purge(
+        &fixture.state,
+        &BTreeMap::new(),
+        GRACE_MS,
+        false,
+        SystemTime::now(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "environment storage must be private and owned by this user"
+    );
+    assert!(stale.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_utf8_are_skipped() {
+    use std::os::unix::ffi::OsStringExt;
+    let fixture = Fixture::new();
+    let name = OsString::from_vec(b"\xff.json".to_vec());
+    let path = fixture.state.join("environments").join(&name);
+    fs::write(&path, b"{}").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    touch(&path, SystemTime::now() - 2 * HOUR);
+    let report = purge(
+        &fixture.state,
+        &BTreeMap::new(),
+        GRACE_MS,
+        false,
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped, 1);
+    assert!(path.exists());
+}
+
+#[test]
+fn the_grace_period_has_a_floor_of_five_minutes() {
+    assert!(grace_problem(MIN_PURGE_GRACE_MS - 1).is_some());
+    assert_eq!(grace_problem(MIN_PURGE_GRACE_MS), None);
+    assert_eq!(grace_problem(DEFAULT_PURGE_GRACE_MS), None);
+}

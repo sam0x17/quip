@@ -46,9 +46,10 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// `ForeignImportPublished` event), `ListChatModels` and the `ScopedThinking`
 /// chat model change. Version 5 adds environment bindings: the
 /// `SessionDirectoryChanged` journal event, which an offline rebind writes
-/// when it moves chats (env-robustness ER11), and the `SessionEnvironment`
-/// refresh and override action with typed error details (ER2). Its number is
-/// provisional until the branch merges.
+/// when it moves chats (env-robustness ER11), the `SessionEnvironment`
+/// refresh and override action with typed error details (ER2), and the
+/// `Environments` snapshot purge (ER8). Its number is provisional until the
+/// branch merges.
 pub const PROTOCOL_VERSION: u32 = 5;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
