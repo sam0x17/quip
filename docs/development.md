@@ -2586,7 +2586,8 @@ writes the dated Markdown page and JSON sidecar and refreshes the index.
 `--force`; commit the new baseline in a reviewed change. `report --check` fails on a publication
 that is renamed, edited, unredacted or missing from the index. `fixtures`
 builds or verifies cached fixture stores. The measuring commands (`smoke`,
-`run` and `live`) come with the terminal scenarios.
+`run` and `live`) come with the terminal scenarios; `quip-perf help __daemon`
+and `quip-perf help __alloc-probe` describe the internal commands below.
 
 Their parts are in `quip-bench`. `fake_backend::FakeBackend` streams scripted
 chat completions at a set time to first token and token rate, answers
@@ -2602,16 +2603,52 @@ processes and the memory pressure during each gated scenario, and
 without stopping them. Their tests use loopback fakes, captured `/proc` text
 and the test process itself, never a live installation or a real model.
 
+Scenarios start two internal commands as processes of their own, so a
+measured client is not mixed with its daemon. `quip-perf __daemon --state-dir
+<DIR> --config-dir <DIR>` serves a fixture copy's journal with no model
+endpoint, as `quip_runtime::serve` does; a daemon binds only an empty state
+directory, so it binds the copy first (`daemon::adopt`: the copy moves aside,
+a daemon binds the empty directory, and the copy moves back beside its
+`binding.json`). It refuses live directories, prints `ready` once it accepts
+clients, and with `--until-stdin-closes` stops when its standard input closes.
+`daemon::DaemonProcess` starts it on a copy under `/tmp`, without the
+environment's `QUIP_*`, `STRAPON_*` and `QWEN*` variables. The client is
+`quip-tui`'s hidden `bench` feature: `quip_tui::bench::HeadlessChat` is the
+terminal client's own state and drawing over ratatui's `TestBackend`, and
+`attach_headless` runs the client's real network worker against a daemon,
+drawing a frame for each update and calling hooks just before the worker
+binds the chat and after each frame. The feature adds no dependency, so the
+TUI boundary is unchanged; only `quip-bench` turns it on.
+
+`quip-perf __alloc-probe <SCENARIO> --state-dir <DIR> --config-dir <DIR>
+--session <ID>` counts its own allocations with `cap`'s allocator (the
+binary's `#[global_allocator]`) and runs one scenario with the headless client:
+`attach`, `render_append`, `render_resize`, `render_preview`, `tree_open`,
+`picker_open`, `export_html` and `load_context`. It prints the window's
+counters as JSON. The allocator's peak cannot be reset, so a window that does
+not raise the peak that setup reached prints `"masked": true` and exits 1.
+`tests/alloc_scaling.rs` runs each probe against a `__daemon` of its own:
+`attach`, `render_append` and `render_resize` on `small` may peak at most
+1 MiB above `tail` (budgets B4 and B4a), with the totals printed, and the
+other scenarios must each raise the peak on `tail`:
+
+```sh
+cargo test -p quip-bench --test alloc_scaling --locked -- --nocapture
+```
+
 ### Microbenchmarks
 
 `quip-bench`'s criterion target `micro` (`src/benches/micro.rs`) measures the
-`projection`, `stream`, `mail`, `ipc` and `store` groups of
+`projection`, `stream`, `search`, `mail`, `ipc`, `store` and `tui` groups of
 [Performance](performance/README.md#microbenchmarks). It reaches private
 stages through hidden, unstable modules behind features that only the harness
 turns on: `quip-runtime`'s `bench` (`bench::journal`, the daemon's journal
-worker on its own thread) and `quip-models`' `bench` (`decode_sse`,
+worker on its own thread), `quip-models`' `bench` (`decode_sse`,
 `assemble` and `request_body`, the provider's stream and request stages; a
-test checks them against `OpenAiProvider::stream` on a recorded stream).
+test checks them against `OpenAiProvider::stream` on a recorded stream) and
+`quip-tui`'s `bench` (the headless client, its transcript search, picker and
+`/tree`). `poll_load_daemon_cpu` starts `quip-perf __daemon`, which the target
+finds through `CARGO_BIN_EXE_quip-perf`.
 `cargo test` runs every case once on the `tail` fixture in a temporary cache,
 so the workspace tests cover the target; `cargo bench` measures on the cached
 full fixtures:

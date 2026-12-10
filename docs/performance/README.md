@@ -6,12 +6,14 @@ workspace package `crates/quip-bench`; its `quip-perf` binary renders,
 compares, checks and publishes reports. Raw runs stay in `.local/perf/`, which
 Git ignores.
 
-Status: nothing has been measured yet. `quip-perf` has the `report`,
-`baseline` and `fixtures` commands, and the harness has the fake backend, the
-recording proxy, process metrics and the qualification sampling. The
-measuring commands (`smoke`, `run` and `live`) come with the terminal
-scenarios, and the first qualified baselines fill the calibration table and
-the hardware requirements below.
+Status: nothing has been measured on a qualified host yet. `quip-perf` has
+the `report`, `baseline` and `fixtures` commands and the internal `__daemon`
+and `__alloc-probe`, and the harness has the fake backend, the recording
+proxy, process metrics, the qualification sampling, the microbenchmarks and
+the allocation gates B4 and B4a, which every test run checks. The measuring
+commands (`smoke`, `run` and `live`) come with the terminal scenarios, and the
+first qualified baselines fill the calibration table and the hardware
+requirements below.
 
 ## Budgets
 
@@ -118,6 +120,39 @@ latencies and frame times, the median for footprints, idle CPU and criterion
 results, and the maximum for allocation peaks and deterministic counts.
 Reported values are rounded to six decimal places (whole numbers from 10^9
 up), so a report's JSON reads back identically.
+
+**Allocations.** B4, B4a and B4t count the client's own heap. `quip-perf
+__alloc-probe <SCENARIO>` installs `cap`'s counting allocator (0.1.2, with
+`stats`) as its global allocator and runs one scenario with `quip-tui`'s
+headless client, the real client state, drawing and network worker over
+ratatui's `TestBackend`, at 120x40 on a current-thread runtime. The daemon is
+`quip-perf __daemon` in another process, so it is never counted. A window
+reads the bytes allocated now, the most ever allocated at once and the total
+ever allocated at both of its ends. Its peak is the process's peak at its end
+when the window raised it. The allocator cannot reset its peak, so a window
+that stays below the peak its setup reached is reported as `masked`, and the
+probe fails rather than pass. Its total is the difference of the totals (a
+reallocation counts its whole new size). SQLite's page cache uses its own
+allocator and is not counted.
+
+| Scenario | Window |
+| --- | --- |
+| `attach` | From just before the client's worker binds the chat until the first frame that shows the tail marker |
+| `render_append` | After the attach settles, a 12 KiB answer is committed through the daemon; until the frame that shows it |
+| `render_resize` | After the attach settles, the frame after the terminal narrows to 80 columns |
+| `render_preview` | After the attach settles, 2,000 previews of a streamed answer (16 KiB tails of reasoning, then text), each drawn |
+| `tree_open` | After the attach settles, `/tree` until its first page is drawn |
+| `picker_open` | `quip resume` with no chat, until the picker lists the chats |
+| `export_html` | `render_session_file` (`quip --export`) on the chat's JSONL export, exported before the probe starts (peak only) |
+| `load_context` | The executor's context load over the daemon's journal worker in the probe's process, on a copy no daemon serves (peak only, judged against the baseline: its work grows with the active context by design) |
+
+`tests/alloc_scaling.rs` runs `attach`, `render_append` and `render_resize`
+on `tail` and `small`, which end with the same tail, and fails when `small`
+peaks more than 1 MiB above `tail` (B4, B4a) or when a window is masked. It
+prints each window's peak, total and retained bytes, and runs the other
+scenarios once on `tail` to check that each raises the peak it measures.
+Full mode, with the scenario runner, adds `medium`, `long` and `xl`, the
+other scenarios and the B4t ratio.
 
 **Tracing.** Gated passes run with tracing off. Frame causes, IPC and the
 timing breakdown come from a separate traced pass.
@@ -230,7 +265,7 @@ target/perf/release/quip-perf report --ingest-criterion target/perf/criterion \
 `quip_bench::micro`. Each case times its own operations (criterion's
 `iter_custom`), so fixtures, state copies, connections and the daemon are set
 up outside every timing. Under `cargo test` the target runs each case once on
-the `tail` fixture and small inputs, in about two seconds, with fixtures in a
+the `tail` fixture and small inputs, in a few seconds, with fixtures in a
 temporary cache; under `cargo bench` it uses the fixtures below from the
 default cache. Case IDs are the same at both scales.
 
@@ -241,6 +276,8 @@ default cache. Case IDs are the same at both scales.
 | `mail` | `store_send/1kib` (`Command::SendMail`); `store_read_consume` (1,000 messages, pages of 100); `daemon_send_rtt` (`SendMail` over the socket) | `long` |
 | `ipc` | `rtt/{display_profile,get_session}/{1,4,16}` clients at once; `read_branch_page_2mib` (the newest page of 100 nodes); `poll_load/{1,4,16}_tuis` (one 250 ms tick of each idle TUI, as `quip-tui`'s `Worker::refresh` sends it: the chat, its branch, its active run and its mail summary); `poll_load/{1,4,16}_tuis_working` (the same tick while a turn runs, which adds the queued input and the turn preview); `attach_sequence` (`Worker::attach` on a new connection: bind, the branch, one 100-node page, the active run, chat models, resources and queued input, with the extension commands listed on a second connection); `transfer_chunk_1mib` (`SessionTransfer` reads of a staged export) | `long` |
 | `store` | `session_card/{small,long}`; `session_stats/long`; `read_session_tree/long_deep_page` (the last page); `append_node` (one user message committed) | `small`, `long` |
+| `search` | `transcript_index/{build,search}/{80,120,200}` (Ctrl+Shift+F over the chat's rendered transcript at that width: a new index and its first match, then a changed query against the built index); `picker_filter/4096` (the picker's query over 4,096 chats); `tree_filter/20k` (a `/tree` query key over 20,000 entries); `native_grep/synthetic_repo_20k_files` (the model's `grep` tool over 20,000 files of about 2 KiB) | `tail` |
+| `tui` | `frame/idle_key` (a key typed or deleted in an idle chat, and its frame); `frame/append_commit` (the worker's history window after a commit, and its frame); `frame/preview_stream` (a streamed preview and its frame); `frame/resize` (between 120 and 100 columns); `attach_replace/100_nodes` (another chat's 100 nodes replace the window); `editor/type_at_end_1mib` (a key at the end of a 1 MiB draft); `inline_document/compare` (regular mode's document built and compared with the previous one) | `tail` |
 
 The `ipc` and `mail` daemons are `quip_runtime::serve` in the benchmark
 process, on a copy of the fixture's state in a short `/tmp` root, with no model
@@ -251,15 +288,26 @@ executor and holds no turn preview, so those round trips cost less than on a
 daemon that runs turns, and the working poll's run and preview come back
 empty. Neither poll includes the goal, agent and chat model cards that a TUI
 refreshes every 2 s, and a test checks each case's requests against the
-TUI's. Not yet measured:
-`poll_load`'s daemon CPU and `GetSession` p95, which need the out-of-process
-daemon of the `tui` group; `poll_load` while a turn streams;
-`preview_append_tail`, whose code is private to the executor;
-`check_record` counter overhead, which comes with the counter; the
-`AgentCommand` send of a coordinated agent, which wakes its recipient into a
-model turn and is measured with the turn it starts (`mail.wake_claim`, once
-agent-comms lands); and the `search` and `tui` groups, which come with the
-headless TUI.
+TUI's. `poll_load_daemon_cpu/{1,4,16}_tuis` sends the idle rounds to
+`quip-perf __daemon` in a process of its own and reports that process's CPU
+time in place of wall time, so its "time" per iteration is daemon CPU per
+round.
+
+The `search` and `tui` groups drive `quip-tui`'s headless client (its `bench`
+feature) at 120x40 with no terminal and no daemon. Their history is the
+newest page an attach reads, 100 nodes of the shared tail, so it is the same
+for every profile; the picker entries, tree entries, draft and repository are
+generated. At test scale the picker has 256 chats, the tree 1,000 entries,
+the draft 64 KiB and the repository 500 files.
+
+Not yet measured: `GetSession` p95 under `poll_load`, which is a latency
+percentile inside a run rather than a criterion time and comes with the
+scenario runner; `poll_load` while a turn streams, which needs a daemon with
+an executor and the fake backend; `preview_append_tail`, whose code is
+private to the executor; `check_record` counter overhead, which comes with
+the counter; and the `AgentCommand` send of a coordinated agent, which wakes
+its recipient into a model turn and is measured with the turn it starts
+(`mail.wake_claim`, once agent-comms lands).
 
 Fixtures that turn scenarios run on (`tail`, `small`, `long`, `long-active`,
 `active@N`) pass an admission check when they are built: the daemon's
