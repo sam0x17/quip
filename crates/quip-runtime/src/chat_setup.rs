@@ -126,21 +126,18 @@ impl ModelChoice {
     /// model without levels takes none.
     pub fn change(&self, state: &ChatModelState) -> Option<ChatModelChange> {
         let mut changes = Vec::new();
-        let model = self.model.as_deref().unwrap_or(&state.display.model);
         if let Some(id) = &self.model
             && state.preferences.model.as_ref() != Some(id)
         {
             changes.push(ChatModelChange::Model(id.clone()));
         }
-        let offered = state
-            .models
-            .iter()
-            .find(|candidate| candidate.id == model)
-            .map_or(&[][..], |model| &model.thinking_levels[..]);
-        if let Some(level) = self.thinking.and_then(|level| level.clamp(offered))
-            && state.preferences.thinking != Some(level)
+        let id = self.model.as_deref().unwrap_or(&state.display.model);
+        let model = state.models.iter().find(|candidate| candidate.id == id);
+        if let Some(change) = self
+            .thinking
+            .and_then(|level| thinking_change(level, model, state))
         {
-            changes.push(ChatModelChange::Thinking(level));
+            changes.push(change);
         }
         match changes.len() {
             0 => None,
@@ -148,6 +145,21 @@ impl ModelChoice {
             _ => Some(ChatModelChange::Batch(changes)),
         }
     }
+}
+
+/// The change that applies Pi's `level` to the chat once `model` is
+/// selected, clamped to the levels that model offers, or `None` when it
+/// offers none or the chat already has the clamped level.
+fn thinking_change(
+    level: PiThinkingLevel,
+    model: Option<&ChatModel>,
+    state: &ChatModelState,
+) -> Option<ChatModelChange> {
+    let offered = model.map_or(&[][..], |model| &model.thinking_levels[..]);
+    level
+        .clamp(offered)
+        .filter(|level| state.preferences.thinking != Some(*level))
+        .map(ChatModelChange::Thinking)
 }
 
 /// A setup resolved once for the process.
@@ -298,6 +310,7 @@ mod tests {
             model("oMLX", "qwen4-abliterated", &QWEN),
             model("oMLX", "qwen4-standard", &QWEN),
             model("OpenAI-compatible", "plain", &[]),
+            model("OpenAI-compatible", "off-only", &[ReasoningLevel::Off]),
         ]
     }
 
@@ -429,6 +442,41 @@ mod tests {
         assert_eq!(
             choice(Some("plain"), Some(PiThinkingLevel::High)).change(&state(saved.clone())),
             Some(ChatModelChange::Model("plain".into()))
+        );
+        // The level is clamped to the chosen model, not the chat's current
+        // one: `low` exists on qwen4-standard, but plain takes no level.
+        assert_eq!(
+            choice(Some("plain"), Some(PiThinkingLevel::Low)).change(&state(saved.clone())),
+            Some(ChatModelChange::Model("plain".into()))
+        );
+        // `max` would be `xhigh` on qwen4-standard but is `off` on off-only.
+        assert_eq!(
+            choice(Some("off-only"), Some(PiThinkingLevel::Max)).change(&state(saved.clone())),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("off-only".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Off),
+            ]))
+        );
+        // Leaving a model that offers only `off` reaches the full Qwen set:
+        // against off-only, `high` would clamp to the saved `off`.
+        let off_only = ChatModelPreferences {
+            revision: 4,
+            model: Some("off-only".into()),
+            thinking: Some(ReasoningLevel::Off),
+            ..ChatModelPreferences::default()
+        };
+        assert_eq!(
+            choice(Some("qwen4-standard"), Some(PiThinkingLevel::High))
+                .change(&state(off_only.clone())),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-standard".into()),
+                ChatModelChange::Thinking(ReasoningLevel::High),
+            ]))
+        );
+        // Without a chosen model, the chat's current one decides.
+        assert_eq!(
+            choice(None, Some(PiThinkingLevel::High)).change(&state(off_only)),
+            None
         );
         // A chat following the daemon default still saves an explicit choice.
         assert_eq!(
