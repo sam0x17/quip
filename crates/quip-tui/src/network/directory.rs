@@ -29,10 +29,85 @@ pub(crate) struct DirectoryQuestion {
     /// No chat is shown yet. Cancel exits, and a refused choice ends the
     /// client with Pi's error.
     pub(crate) startup: bool,
+    /// The command the daemon refused because the shown chat's directory is
+    /// missing. The UI sends it again once the chosen chat is shown.
+    pub(crate) refused: Option<Refused>,
     session_id: SessionId,
 }
 
+/// A command refused because its chat's directory is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// A prompt, as the user typed it.
+    Turn(String),
+    /// `/run-resume`, which a fork has no run for.
+    RunResume,
+    Shell(UserShellRequest),
+    Extension(ExtensionCommandRequest),
+}
+
+impl Refused {
+    /// The text the user sent, which Cancel leaves in the editor.
+    pub(crate) fn draft(&self) -> String {
+        match self {
+            Self::Turn(draft) => draft.clone(),
+            Self::RunResume => "/run-resume".into(),
+            Self::Shell(request) => format!(
+                "{}{}",
+                if request.exclude_from_context {
+                    "!!"
+                } else {
+                    "!"
+                },
+                request.command
+            ),
+            Self::Extension(request) if request.arguments.is_empty() => {
+                format!("/{}", request.command)
+            }
+            Self::Extension(request) => format!("/{} {}", request.command, request.arguments),
+        }
+    }
+}
+
+/// The question for a command the daemon refused because the chat's
+/// directory is missing, offering this process's directory as Pi offers its
+/// own. `None` for any other refusal, for an ephemeral chat, whose directory
+/// cannot change, and when this process's directory is gone too: the
+/// refusal is then shown as before.
+pub(super) fn refused_question(
+    error: &ProtocolError,
+    private: bool,
+    refused: Refused,
+) -> Option<DirectoryQuestion> {
+    let Some(ErrorDetail::MissingWorkingDirectory {
+        session_id,
+        cwd,
+        cwd_override,
+    }) = &error.detail
+    else {
+        return None;
+    };
+    if private {
+        return None;
+    }
+    Some(DirectoryQuestion {
+        title: format!(
+            "Session cwd does not exist: {}",
+            cwd_override.as_deref().unwrap_or(cwd)
+        ),
+        fallback: fallback_directory(None, std::env::current_dir().ok())?,
+        startup: false,
+        refused: Some(refused),
+        session_id: *session_id,
+    })
+}
+
 impl DirectoryQuestion {
+    /// The chat whose directory is missing.
+    pub(crate) fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
     /// Pi's three options, in its order and words.
     pub(crate) fn options(&self) -> Vec<String> {
         vec![
@@ -58,6 +133,17 @@ impl DirectoryQuestion {
             title: format!("Session cwd does not exist: {cwd}"),
             fallback: fallback.into(),
             startup,
+            refused: None,
+            session_id,
+        }
+    }
+
+    pub(crate) fn refused_for_tests(session_id: SessionId, refused: Refused) -> Self {
+        Self {
+            title: "Session cwd does not exist: /gone/project".into(),
+            fallback: "/here".into(),
+            startup: false,
+            refused: Some(refused),
             session_id,
         }
     }
@@ -136,11 +222,18 @@ impl Worker {
     /// the user is asked instead, and the attach stops here. A chat the user
     /// just chose to continue is shown without asking.
     pub(super) async fn directory_ready(&mut self, session: &mut Session) -> bool {
-        if Path::new(&session.cwd).exists() {
-            self.clear_stale_override(session).await;
+        // Shown in the directory just chosen, even when the stored one is
+        // back or is a file.
+        if self.directory.checked == Some(session.id) {
             return true;
         }
-        if self.directory.checked == Some(session.id) {
+        let stored = Path::new(&session.cwd);
+        if stored.exists() {
+            // A stored path that is a file keeps the override that lets the
+            // chat run at all.
+            if stored.is_dir() {
+                self.clear_stale_override(session).await;
+            }
             return true;
         }
         let startup = self.attached.is_none();
@@ -150,6 +243,7 @@ impl Worker {
                 title: format!("Session cwd does not exist: {}", session.cwd),
                 fallback,
                 startup,
+                refused: None,
                 session_id: session.id,
             })),
             None => Update::DirectoryFailed {

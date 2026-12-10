@@ -80,6 +80,7 @@ impl Worker {
                 let updates = self.updates.clone();
                 self.extensions.running = Some((session_id, command.clone()));
                 self.extensions.runs.spawn(async move {
+                    let refused = Refused::Extension(request.clone());
                     let result = match self::request(
                         &paths,
                         session_id,
@@ -90,6 +91,17 @@ impl Worker {
                     {
                         Ok(ServerResult::ExtensionCommand(outcome)) => Ok(*outcome),
                         Ok(_) => Err("unexpected extension command response".to_owned()),
+                        Err(TuiError::Runtime(RuntimeError::Remote(error))) => {
+                            match super::directory::refused_question(&error, private, refused) {
+                                Some(question) => {
+                                    let _ = updates
+                                        .send(Update::DirectoryMissing(Box::new(question)))
+                                        .await;
+                                    return;
+                                }
+                                None => Err(error.to_string()),
+                            }
+                        }
                         Err(error) => Err(error.to_string()),
                     };
                     let _ = updates

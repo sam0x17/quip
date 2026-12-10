@@ -117,6 +117,19 @@ impl Worker {
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if starting || error.code != ErrorCode::Busy =>
             {
+                if starting
+                    && let Some(job) = &self.shell
+                    && let Some(question) = super::directory::refused_question(
+                        &error,
+                        self.private_scope.is_some(),
+                        Refused::Shell(job.request.clone()),
+                    )
+                {
+                    self.shell = None;
+                    self.emit(Update::DirectoryMissing(Box::new(question)))
+                        .await;
+                    return Ok(());
+                }
                 if !discovering {
                     self.shell_problem(error.to_string()).await;
                 }

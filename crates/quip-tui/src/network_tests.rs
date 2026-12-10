@@ -2488,6 +2488,12 @@ impl DirectoryDaemon {
                     },
                 ))
             }
+            ClientAction::StartTurn(_)
+            | ClientAction::ResumeTurn(_)
+            | ClientAction::UserShell(_)
+            | ClientAction::RunExtensionCommand(_) => {
+                Err(self.refusals.pop_front().unwrap_or_else(missing))
+            }
             ClientAction::Execute(command) => {
                 if let Some(refusal) = self.refusals.pop_front() {
                     return Err(refusal);
@@ -3094,4 +3100,210 @@ async fn a_chat_whose_directory_is_back_drops_its_override_before_it_is_shown() 
     })
     .await
     .unwrap();
+}
+
+/// The daemon's refusal of a command in a chat whose directory is missing.
+fn cwd_refusal(session: &Session) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        format!("Session cwd does not exist: {}", session.effective_cwd()),
+    )
+    .with_detail(ErrorDetail::MissingWorkingDirectory {
+        session_id: session.id,
+        cwd: session.cwd.clone(),
+        cwd_override: session
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.cwd_override.clone()),
+    })
+}
+
+#[tokio::test]
+async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let process = canonical(&std::env::current_dir().unwrap());
+        let mut case = directory_case(false).await;
+        let shown_chat = case.worker.attached.clone().unwrap();
+        let branch = case.daemon.lock().unwrap().chats[1].1.clone();
+        case.worker.branch = Some(branch.clone());
+        let mut moved = shown_chat.clone();
+        moved.binding = Some(SessionBinding {
+            environment_revision: 1,
+            environment_bound_at: 1,
+            environment_source: EnvironmentSource::Created,
+            cwd_override: Some("/moved/away".into()),
+        });
+        let ask = |case: &mut DirectoryCase| {
+            let updates = drain(&mut case.updates);
+            assert!(
+                !updates
+                    .iter()
+                    .any(|update| matches!(update, Update::Error { .. })),
+                "the refusal becomes the question"
+            );
+            let Some(Update::DirectoryMissing(question)) = updates
+                .into_iter()
+                .find(|update| matches!(update, Update::DirectoryMissing(_)))
+            else {
+                panic!("expected a directory question");
+            };
+            question
+        };
+
+        // A prompt, whose override is the missing directory.
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(cwd_refusal(&moved));
+        case.worker
+            .handle(Action::Submit {
+                session: shown_chat.clone(),
+                branch: branch.clone(),
+                text: "draft text".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let asked = ask(&mut case);
+        assert_eq!(asked.title, "Session cwd does not exist: /moved/away");
+        assert_eq!(asked.fallback, process);
+        assert!(!asked.startup);
+        assert_eq!(asked.session_id(), shown_chat.id);
+        assert_eq!(asked.refused, Some(Refused::Turn("draft text".into())));
+        assert!(case.worker.pending.is_none());
+
+        // /run-resume.
+        let run = Run {
+            id: RunId::new(),
+            session_id: shown_chat.id,
+            branch_id: branch.id,
+            epoch: 1,
+            state: RunState::Paused,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+            model_retry: None,
+        };
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(cwd_refusal(&shown_chat));
+        case.worker.handle(Action::Resume(run)).await.unwrap();
+        assert_eq!(ask(&mut case).refused, Some(Refused::RunResume));
+
+        // `!`, without a provisional job left behind.
+        let request = UserShellRequest {
+            id: CommandId::new(),
+            session_id: shown_chat.id,
+            branch_id: branch.id,
+            command: "ls".into(),
+            exclude_from_context: true,
+        };
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(cwd_refusal(&shown_chat));
+        case.worker
+            .handle(Action::RunShell(request.clone()))
+            .await
+            .unwrap();
+        assert_eq!(ask(&mut case).refused, Some(Refused::Shell(request)));
+        assert!(case.worker.shell.is_none());
+
+        // An extension command, answered on its own connection.
+        let request = ExtensionCommandRequest {
+            session_id: shown_chat.id,
+            extension: "hello".into(),
+            command: "hello".into(),
+            arguments: "Ada".into(),
+        };
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(cwd_refusal(&shown_chat));
+        case.worker
+            .handle(Action::RunExtensionCommand(request.clone()))
+            .await
+            .unwrap();
+        let Some(Update::DirectoryMissing(asked)) = case.updates.recv().await else {
+            panic!("expected a directory question");
+        };
+        assert_eq!(asked.refused, Some(Refused::Extension(request)));
+
+        // Any other refusal, and an ephemeral chat, keep the error.
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "Session cwd does not exist: /x",
+            ));
+        case.worker
+            .handle(Action::Submit {
+                session: shown_chat.clone(),
+                branch: branch.clone(),
+                text: "again".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(question(&updates).is_none());
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::Error { draft: Some(draft), .. } if draft == "again")));
+        case.worker.private_scope = Some(shown_chat.id);
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(cwd_refusal(&shown_chat));
+        case.worker
+            .handle(Action::Submit {
+                session: shown_chat.clone(),
+                branch: branch.clone(),
+                text: "private".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(question(&updates).is_none());
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::Error { draft: Some(draft), .. } if draft == "private")));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn a_refused_command_returns_as_the_text_the_user_typed() {
+    let (session, branch) = session();
+    let shell = |exclude_from_context| {
+        Refused::Shell(UserShellRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            command: "git status".into(),
+            exclude_from_context,
+        })
+    };
+    let extension = |arguments: &str| {
+        Refused::Extension(ExtensionCommandRequest {
+            session_id: session.id,
+            extension: "tools".into(),
+            command: "hello".into(),
+            arguments: arguments.into(),
+        })
+    };
+    assert_eq!(Refused::Turn("a prompt".into()).draft(), "a prompt");
+    assert_eq!(Refused::RunResume.draft(), "/run-resume");
+    assert_eq!(shell(false).draft(), "!git status");
+    assert_eq!(shell(true).draft(), "!!git status");
+    assert_eq!(extension("").draft(), "/hello");
+    assert_eq!(extension(" Ada ").draft(), "/hello  Ada ");
 }

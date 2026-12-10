@@ -9,7 +9,7 @@ mod picker;
 mod shell;
 mod tree;
 
-pub(crate) use directory::{DirectoryChoice, DirectoryQuestion};
+pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
@@ -1376,6 +1376,19 @@ impl Worker {
                 if let After::Directory(step) = pending.after {
                     // A retry commits again through this function.
                     return Box::pin(self.directory_refused(*step, error)).await;
+                }
+                let refused = match (&pending.after, &pending.action) {
+                    (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
+                    (After::RunControl, ClientAction::ResumeTurn(_)) => Some(Refused::RunResume),
+                    _ => None,
+                };
+                if let Some(refused) = refused
+                    && let Some(question) =
+                        directory::refused_question(&error, self.private_scope.is_some(), refused)
+                {
+                    self.emit(Update::DirectoryMissing(Box::new(question)))
+                        .await;
+                    return Ok(());
                 }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a

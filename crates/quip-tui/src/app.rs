@@ -196,6 +196,7 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     if app.failure.is_some() { break; }
+                    app.resend_after_directory(&actions);
                     app.apply_requested_chat_model(&actions);
                     dirty = true;
                 },
@@ -391,6 +392,9 @@ struct App {
     directory_startup: bool,
     /// Pi's error for a launch that cannot continue. The client exits 1.
     failure: Option<String>,
+    /// A command refused for a missing directory, sent again once the
+    /// chat chosen for it is shown.
+    directory_resend: Option<directory::Resend>,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -468,6 +472,7 @@ impl Default for App {
             directory_prompt: None,
             directory_startup: false,
             failure: None,
+            directory_resend: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
             session: None,
@@ -868,7 +873,7 @@ impl App {
                 self.pending = false;
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
                 self.switching = false;
-                self.directory_startup = false;
+                self.directory_attached();
             }
             Update::History {
                 branch,

@@ -8,11 +8,12 @@ use super::{
     dialog::{Selector, SelectorKey},
 };
 use crate::{
-    network::{Action, DirectoryChoice, DirectoryQuestion},
+    network::{Action, DirectoryChoice, DirectoryQuestion, Refused},
     palette::role,
     transcript::safe_text,
 };
 use crossterm::event::KeyEvent;
+use quip_types::{QueuedInputKind, SessionId};
 use ratatui::text::Line;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -20,6 +21,13 @@ use tokio::sync::mpsc;
 pub(super) struct Prompt {
     question: Box<DirectoryQuestion>,
     selector: Selector,
+}
+
+/// A refused command waiting for the chat a choice opens.
+pub(super) struct Resend {
+    source: SessionId,
+    refused: Refused,
+    shown: bool,
 }
 
 impl Prompt {
@@ -50,6 +58,17 @@ impl App {
     /// The worker found the chat's directory missing. A question asked from
     /// the session picker returns to the chat shown, with its draft.
     pub(super) fn ask_directory(&mut self, question: Box<DirectoryQuestion>) {
+        if let Some(refused) = &question.refused {
+            // A refusal from a chat no longer shown has nothing to resend.
+            if self
+                .session
+                .as_ref()
+                .is_none_or(|session| session.id != question.session_id())
+            {
+                return;
+            }
+            self.take_back(refused);
+        }
         self.leave_picker_for_question();
         self.directory_startup = question.startup;
         let selector = Selector::new(question.title.clone(), question.options());
@@ -65,6 +84,31 @@ impl App {
         }
         self.leave_picker_for_question();
         self.status = safe_text(&message);
+    }
+
+    /// The refused command no longer runs: its text returns to the editor,
+    /// behind the question, with a prompt's files.
+    fn take_back(&mut self, refused: &Refused) {
+        match refused {
+            Refused::Turn(_) => {
+                if let Some((id, files)) = self.attachments.submitted.take() {
+                    self.attachments.restore(id, files);
+                }
+            }
+            Refused::RunResume => {}
+            Refused::Shell(request) => self.shells.retain(|shell| shell.request.id != request.id),
+            Refused::Extension(request) => {
+                if self.extension_running.as_deref() == Some(request.command.as_str()) {
+                    self.extension_running = None;
+                }
+            }
+        }
+        let draft = refused.draft();
+        if self.editor.is_empty() {
+            let _ = self.editor.set_text(&draft);
+        } else {
+            self.editor.record_history(&draft);
+        }
     }
 
     fn leave_picker_for_question(&mut self) {
@@ -122,6 +166,11 @@ impl App {
             return;
         };
         self.status.clear();
+        let resend = prompt.question.refused.clone().map(|refused| Resend {
+            source: prompt.question.session_id(),
+            refused,
+            shown: false,
+        });
         self.pending = self.send(
             actions,
             Action::AnswerDirectory {
@@ -129,6 +178,7 @@ impl App {
                 choice,
             },
         );
+        self.directory_resend = resend.filter(|_| self.pending);
     }
 
     /// Pi exits 0 at launch and keeps the chat shown otherwise.
@@ -139,10 +189,63 @@ impl App {
         if prompt.question.startup {
             return true;
         }
+        // A refused command stays in the editor, with the refusal.
+        if prompt.question.refused.is_some() {
+            self.status = safe_text(&prompt.question.title);
+            return false;
+        }
         self.status.clear();
         self.transcript.add_notice("Resume cancelled".into(), true);
         self.scroll.scroll_to_end();
         false
+    }
+
+    /// A chat was shown: the launch surface is over, and a refused command
+    /// waiting for this chat can be sent.
+    pub(super) fn directory_attached(&mut self) {
+        self.directory_startup = false;
+        if let Some(resend) = &mut self.directory_resend {
+            resend.shown = true;
+        }
+    }
+
+    /// Sends a refused command again once the chat chosen for it is shown:
+    /// the same chat after Continue, the fork after Fork, where a prompt's
+    /// files move with it. A fork has no run for `/run-resume`. A choice
+    /// that failed leaves the command in the editor.
+    pub(super) fn resend_after_directory(&mut self, actions: &mpsc::Sender<Action>) {
+        let Some(resend) = &self.directory_resend else {
+            return;
+        };
+        if !resend.shown {
+            if !self.switching {
+                self.directory_resend = None;
+            }
+            return;
+        }
+        let Some(Resend {
+            source, refused, ..
+        }) = self.directory_resend.take()
+        else {
+            return;
+        };
+        let Some(target) = self.session.as_ref().map(|session| session.id) else {
+            return;
+        };
+        let draft = refused.draft();
+        if target != source {
+            let files = self.attachments.selected(source, &draft);
+            self.attachments.forget(source);
+            if !files.is_empty() {
+                self.attachments.restore(target, files);
+            }
+            self.drafts.remove(&source);
+            if refused == Refused::RunResume {
+                return;
+            }
+        }
+        let _ = self.editor.set_text(&draft);
+        self.submit(actions, QueuedInputKind::Steering);
     }
 
     /// Pi's status after the chosen chat is shown.
@@ -159,7 +262,7 @@ mod tests {
     use super::*;
     use crate::network::Update;
     use crossterm::event::{Event, KeyCode, KeyModifiers};
-    use quip_types::SessionId;
+    use quip_types::*;
 
     fn question(startup: bool) -> Box<DirectoryQuestion> {
         Box::new(DirectoryQuestion::for_tests(
@@ -378,5 +481,227 @@ mod tests {
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &full);
         assert!(app.directory_prompt.is_some());
         assert_eq!(app.status, "Client queue is busy; try again shortly.");
+    }
+
+    /// The worker showing `session` after a choice.
+    fn show(app: &mut App, session: Session, run: Option<Run>) {
+        let branch = Branch {
+            id: session.active_branch,
+            session_id: session.id,
+            head: None,
+            context_revision: 1,
+        };
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(session),
+            branch,
+            nodes: Vec::new(),
+            run,
+        });
+    }
+
+    fn refused(app: &App, refused: Refused) -> Box<DirectoryQuestion> {
+        Box::new(DirectoryQuestion::refused_for_tests(
+            app.session.as_ref().unwrap().id,
+            refused,
+        ))
+    }
+
+    fn forked(app: &App) -> Session {
+        let mut fork = app.session.clone().unwrap();
+        fork.id = SessionId::new();
+        fork.root_id = fork.id;
+        fork.active_branch = BranchId::new();
+        fork
+    }
+
+    #[test]
+    fn a_refused_prompt_waits_in_the_editor_and_cancel_shows_the_refusal() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(8);
+        app.editor.set_text("my prompt").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Submit { .. }));
+        assert!(app.pending && app.editor.is_empty());
+        app.update(Update::DirectoryMissing(refused(
+            &app,
+            Refused::Turn("my prompt".into()),
+        )));
+        assert!(!app.pending);
+        assert_eq!(app.editor.text(), "my prompt");
+        assert!(app.directory_prompt.is_some());
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert_eq!(app.status, "Session cwd does not exist: /gone/project");
+        assert_eq!(app.editor.text(), "my prompt");
+        assert!(!drawn_screen(&mut app, 70, 24).contains("Resume cancelled"));
+        assert!(rx.try_recv().is_err());
+
+        // A refusal from a chat no longer shown asks nothing.
+        let stale = DirectoryQuestion::refused_for_tests(SessionId::new(), Refused::RunResume);
+        app.update(Update::DirectoryMissing(Box::new(stale)));
+        assert!(app.directory_prompt.is_none());
+    }
+
+    #[test]
+    fn after_continue_the_refused_prompt_is_sent_again_in_the_same_chat() {
+        let mut app = attached();
+        let session = app.session.clone().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        app.update(Update::DirectoryMissing(refused(
+            &app,
+            Refused::Turn("my prompt".into()),
+        )));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::AnswerDirectory {
+                choice: DirectoryChoice::Continue,
+                ..
+            }
+        ));
+        assert!(app.switching);
+        app.resend_after_directory(&tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing is sent before the chat is shown"
+        );
+        show(&mut app, session.clone(), None);
+        app.resend_after_directory(&tx);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::Submit { session: target, text, .. }
+                if target.id == session.id && text == "my prompt"
+        ));
+        assert!(app.directory_resend.is_none());
+        app.resend_after_directory(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn after_fork_the_refused_command_runs_in_the_fork() {
+        for (refusal, expected) in [
+            (Refused::Turn("my prompt".into()), "prompt"),
+            (Refused::RunResume, "nothing"),
+            (
+                Refused::Shell(UserShellRequest {
+                    id: CommandId::new(),
+                    session_id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    command: "ls".into(),
+                    exclude_from_context: false,
+                }),
+                "shell",
+            ),
+        ] {
+            let mut app = attached();
+            let source = app.session.as_ref().unwrap().id;
+            let (tx, mut rx) = mpsc::channel(8);
+            app.update(Update::DirectoryMissing(refused(&app, refusal)));
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Action::AnswerDirectory {
+                    choice: DirectoryChoice::Fork,
+                    ..
+                }
+            ));
+            let fork = forked(&app);
+            show(&mut app, fork.clone(), None);
+            app.resend_after_directory(&tx);
+            assert!(
+                !app.drafts.contains_key(&source),
+                "the draft moved to the fork"
+            );
+            match (expected, rx.try_recv()) {
+                ("prompt", Ok(Action::Submit { session, text, .. })) => {
+                    assert_eq!(session.id, fork.id);
+                    assert_eq!(text, "my prompt");
+                }
+                ("nothing", Err(_)) => assert!(app.editor.is_empty()),
+                ("shell", Ok(Action::RunShell(request))) => {
+                    assert_eq!(request.session_id, fork.id);
+                    assert_eq!(request.command, "ls");
+                }
+                (expected, _) => panic!("expected {expected}"),
+            }
+        }
+    }
+
+    #[test]
+    fn continue_resumes_the_refused_run_and_a_failed_choice_keeps_the_command() {
+        let mut app = attached();
+        let session = app.session.clone().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let run = Run {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: session.active_branch,
+            epoch: 2,
+            state: RunState::Paused,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+            model_retry: None,
+        };
+        app.update(Update::DirectoryMissing(refused(&app, Refused::RunResume)));
+        assert_eq!(app.editor.text(), "/run-resume");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        rx.try_recv().unwrap();
+        show(&mut app, session.clone(), Some(run.clone()));
+        app.resend_after_directory(&tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Resume(resumed) if resumed == run));
+
+        // A refused choice drops the resend and leaves the command.
+        app.update(Update::Accepted);
+        app.update(Update::DirectoryMissing(refused(
+            &app,
+            Refused::Turn("again".into()),
+        )));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        rx.try_recv().unwrap();
+        app.update(Update::DirectoryFailed {
+            message: "Session cwd does not exist: /gone/project".into(),
+            startup: false,
+        });
+        app.resend_after_directory(&tx);
+        assert!(app.directory_resend.is_none());
+        show(&mut app, session, None);
+        app.resend_after_directory(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_refused_shell_or_extension_command_drops_its_running_state() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(8);
+        app.editor.set_text("!ls").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let Ok(Action::RunShell(request)) = rx.try_recv() else {
+            panic!("expected a shell command");
+        };
+        assert!(app.running_shell().is_some());
+        app.update(Update::DirectoryMissing(refused(
+            &app,
+            Refused::Shell(request),
+        )));
+        assert!(app.running_shell().is_none());
+        assert_eq!(app.editor.text(), "!ls");
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+
+        let session_id = app.session.as_ref().unwrap().id;
+        app.extension_running = Some("hello".into());
+        app.editor.clear();
+        app.update(Update::DirectoryMissing(refused(
+            &app,
+            Refused::Extension(ExtensionCommandRequest {
+                session_id,
+                extension: "hello".into(),
+                command: "hello".into(),
+                arguments: "Ada".into(),
+            }),
+        )));
+        assert!(app.extension_running.is_none());
+        assert_eq!(app.editor.text(), "/hello Ada");
     }
 }
