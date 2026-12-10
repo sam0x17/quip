@@ -760,7 +760,7 @@ and code in their Markdown do not. The Q logo keeps its own colors.
 | Alt-Enter | Queue a follow-up during a turn |
 | Ctrl-G | Edit the draft in your external editor |
 | Ctrl-Z | Suspend the terminal client. Use `fg` to return to the same draft while the daemon continues working |
-| Ctrl-X | Copy the last assistant reply on the active branch |
+| Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice |
 | Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |

@@ -291,14 +291,14 @@ impl Worker {
     }
 
     pub(super) async fn copy_text(&self, text: Option<String>, copied: &str, empty: &str) {
-        let notice = match text {
+        let (message, copied) = match text {
             Some(text) => match crate::terminal::copy_to_clipboard(&text).await {
-                Ok(()) => copied.to_owned(),
-                Err(error) => format!("Clipboard write failed: {error}"),
+                Ok(()) => (copied.to_owned(), true),
+                Err(error) => (format!("Clipboard write failed: {error}"), false),
             },
-            None => empty.to_owned(),
+            None => (empty.to_owned(), false),
         };
-        self.emit(Update::Clipboard(notice)).await;
+        self.emit(Update::Clipboard { message, copied }).await;
     }
 
     pub(super) async fn last_assistant_text(

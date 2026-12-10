@@ -516,3 +516,70 @@ fn flashes_beyond_the_height_show_the_newest_and_cut_wide_characters_cleanly() {
     app.before_terminal_stop();
     assert!(app.flashes.is_empty() && app.pointer_deadline().is_none());
 }
+
+fn transcript_text(app: &mut App) -> String {
+    app.transcript
+        .rows(80)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn flash_texts(app: &App) -> Vec<&str> {
+    app.flashes
+        .iter()
+        .map(|flash| flash.text.as_str())
+        .collect()
+}
+
+#[test]
+fn ctrl_x_flashes_copied_in_fullscreen_while_copy_and_regular_mode_add_a_notice() {
+    const NOTICE: &str = "Copied last agent message to clipboard";
+    let ctrl_x = key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let clipboard = |message: &str, copied| Update::Clipboard {
+        message: message.into(),
+        copied,
+    };
+    let (mut app, _terminal) = fullscreen_chat(1, 60, 20);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(ctrl_x, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(_))));
+    app.update(clipboard(NOTICE, true));
+    assert_eq!(flash_texts(&app), ["Copied!"]);
+    assert!(!transcript_text(&mut app).contains(NOTICE));
+    // Failures and an empty chat keep Pi's error lines.
+    app.key(ctrl_x, &tx);
+    app.update(clipboard("Clipboard write failed: denied", false));
+    app.key(ctrl_x, &tx);
+    app.update(clipboard("No agent messages to copy yet.", false));
+    assert_eq!(flash_texts(&app), ["Copied!"]);
+    let text = transcript_text(&mut app);
+    assert!(text.contains("Clipboard write failed: denied"));
+    assert!(text.contains("No agent messages to copy yet."));
+    // `/copy` reports in the transcript even in fullscreen, as Pi's command does.
+    while rx.try_recv().is_ok() {}
+    app.editor.set_text("/copy").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(_))));
+    app.update(clipboard(NOTICE, true));
+    assert_eq!(flash_texts(&app), ["Copied!"]);
+    assert!(transcript_text(&mut app).contains(NOTICE));
+    // A copy that ends in an error does not turn a later tree copy into a flash.
+    app.key(ctrl_x, &tx);
+    app.update(Update::Error {
+        message: "chat is gone".into(),
+        draft: None,
+    });
+    app.update(clipboard("Copied entry text", true));
+    assert!(transcript_text(&mut app).contains("Copied entry text"));
+    assert_eq!(flash_texts(&app), ["Copied!"]);
+
+    // Regular mode keeps the notice.
+    let (mut app, _terminal) = fullscreen_chat(1, 60, 20);
+    app.fullscreen = false;
+    app.key(ctrl_x, &tx);
+    app.update(clipboard(NOTICE, true));
+    assert!(app.flashes.is_empty());
+    assert!(transcript_text(&mut app).contains(NOTICE));
+}

@@ -463,6 +463,9 @@ struct App {
     selection: selection::Selection,
     /// Fullscreen flashes at the top right, oldest first.
     flashes: Vec<selection::Flash>,
+    /// The pending copy of the last reply came from Ctrl+X in fullscreen,
+    /// which Pi confirms with a flash.
+    copy_flash: bool,
     /// The colors the terminal reported, which the system theme is solved from.
     reports: palette::Reports,
     /// Whether the terminal renders 24-bit color.
@@ -549,6 +552,7 @@ impl Default for App {
             view: render::TranscriptView::default(),
             selection: selection::Selection::default(),
             flashes: Vec::new(),
+            copy_flash: false,
             reports: palette::Reports::default(),
             truecolor: false,
             // `run` replaces this with the detected platform's keymap before the first frame.
@@ -1181,9 +1185,15 @@ impl App {
             Update::TreeApplied { .. } => {}
             Update::Shell(record) => self.update_shell(*record),
             Update::ShellProblem { request, message } => self.shell_problem(request, message),
-            Update::Clipboard(message) => {
+            Update::Clipboard { message, copied } => {
                 self.pending = false;
-                self.notice(safe_text(&message));
+                // Pi confirms Ctrl+X in fullscreen with a flash; `/copy`, the
+                // tree and every failure keep the transcript notice.
+                if std::mem::take(&mut self.copy_flash) && copied {
+                    self.screen_flash("Copied!", selection::FLASH_DURATION);
+                } else {
+                    self.notice(safe_text(&message));
+                }
             }
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
@@ -1274,6 +1284,7 @@ impl App {
             Update::Error { message, draft } => {
                 self.compaction = None;
                 self.delete_dialog = None;
+                self.copy_flash = false;
                 if self.picker_delete.take().is_some() && self.screen == Screen::Picker {
                     // Pi shows a failed picker delete in red in the header.
                     self.pending = false;
@@ -1335,12 +1346,15 @@ impl App {
         }
     }
 
-    fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+    /// Copy the last assistant reply. With `flash`, a successful copy flashes
+    /// `Copied!` instead of adding a notice, as Pi's Ctrl+X does in fullscreen.
+    fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>, flash: bool) -> bool {
         if self.pending {
             return false;
         }
         if let Some(session) = &self.session {
             self.pending = self.send(actions, Action::CopyLastAssistant(session.id));
+            self.copy_flash = self.pending && flash;
             self.pending
         } else {
             self.notice("No agent messages to copy yet.".into());
@@ -1837,7 +1851,7 @@ impl App {
                 self.transcript.show_hotkeys(self.fullscreen);
             }
             "/copy" if argument.is_empty() => {
-                if !self.copy_last_assistant(actions) {
+                if !self.copy_last_assistant(actions, false) {
                     return false;
                 }
             }
@@ -3414,9 +3428,10 @@ mod tests {
         );
         app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
         assert!(rx.try_recv().is_err());
-        app.update(Update::Clipboard(
-            "Copied last agent message to clipboard".into(),
-        ));
+        app.update(Update::Clipboard {
+            message: "Copied last agent message to clipboard".into(),
+            copied: true,
+        });
         assert!(!app.pending);
         assert_eq!(app.editor.text(), "λ unfinished");
     }

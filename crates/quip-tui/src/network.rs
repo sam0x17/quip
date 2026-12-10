@@ -220,7 +220,12 @@ pub(crate) enum Update {
         mutation: TreeMutation,
         draft: Option<String>,
     },
-    Clipboard(String),
+    /// A copy of chat text finished. `copied` is set when the text reached
+    /// the clipboard; `message` reports the outcome either way.
+    Clipboard {
+        message: String,
+        copied: bool,
+    },
     Shell(Box<UserShellRecord>),
     ShellProblem {
         request: UserShellRequest,
