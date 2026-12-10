@@ -14,6 +14,11 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 [lints]
 workspace = true
 
+[features]
+# Test-only fault points (src/fault.rs). Enable it only from a development
+# dependency, so that no ordinary build of a product crate contains it.
+fault-injection = []
+
 [dependencies]
 base64 = "0.22.1"
 serde.workspace = true
