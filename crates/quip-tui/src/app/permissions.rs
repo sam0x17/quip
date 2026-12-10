@@ -431,15 +431,27 @@ impl App {
         self.permissions.pending = None;
         self.status = match result {
             Ok(saved) => {
-                self.relist_extension_commands(actions, AgentPermissions::preset(&name));
-                let notes = AgentPermissions::preset(&name)
-                    .filter(|_| saved.changed)
-                    .map(|permissions| permissions.change_notes(saved.previous))
-                    .unwrap_or_default();
+                let permissions = AgentPermissions::preset(&name);
+                self.relist_extension_commands(actions, permissions);
+                let notes = permissions
+                    .into_iter()
+                    .flat_map(|permissions| {
+                        let changed = saved
+                            .changed
+                            .then(|| permissions.change_notes(saved.previous));
+                        let unread = saved
+                            .unread
+                            .as_deref()
+                            .and_then(|problem| permissions.unread_note(saved.previous, problem));
+                        [changed, unread]
+                    })
+                    .flatten()
+                    .filter(|note| !note.is_empty())
+                    .collect::<Vec<_>>();
                 if notes.is_empty() {
                     format!("Agent permissions: {name}")
                 } else {
-                    format!("Agent permissions: {name}. {notes}")
+                    format!("Agent permissions: {name}. {}", notes.join(" "))
                 }
             }
             Err(error) => safe_text(&error),

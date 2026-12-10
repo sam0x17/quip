@@ -16,7 +16,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 const RETRIES: usize = 3;
 
 /// What [`SettingsStore::set_agent_permissions`] found and did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentPermissionsWrite {
     /// What `[agents.permissions]` allowed before: the defaults, full
     /// access, when there was no such table or no file, or `None` when the
@@ -25,6 +25,10 @@ pub struct AgentPermissionsWrite {
     /// Whether the file changed. It does not when it already held the
     /// permissions.
     pub changed: bool,
+    /// What stops this build reading the file whole, by key, such as
+    /// `misspelled is unknown`. Until that is fixed, a daemon lets the file
+    /// allow no more than the last file it read whole, so a widening waits.
+    pub unread: Option<String>,
 }
 
 /// Why [`SettingsStore::set_agent_permissions`] wrote nothing. The messages
@@ -74,14 +78,15 @@ impl SettingsStore {
             return Err(AgentPermissionsError::ShellWithoutWrites);
         }
         let defaults = AgentSettings::default().permissions;
-        let unchanged = |previous| AgentPermissionsWrite {
+        let written = |previous, changed, text: Option<&[u8]>| AgentPermissionsWrite {
             previous,
-            changed: false,
+            changed,
+            unread: text.and_then(|text| super::read_whole(std::str::from_utf8(text).ok()?).err()),
         };
         let directory = match self.directory(false) {
             Ok(directory) => directory,
             Err(SettingsError::Missing) if permissions == defaults => {
-                return Ok(unchanged(Some(defaults)));
+                return Ok(written(Some(defaults), false, None));
             }
             Err(SettingsError::Missing) => self.directory(true)?,
             Err(error) => return Err(error.into()),
@@ -99,24 +104,19 @@ impl SettingsStore {
                 }
             };
             let Some(document) = document else {
-                return Ok(unchanged(previous));
+                return Ok(written(previous, false, read.as_deref()));
             };
             // An editor that ignores the lock can save between the read and
             // the rename; its save is kept and this one tried again on it.
-            let written = directory.write(SETTINGS_FILE, document.as_bytes(), || {
+            let saved = directory.write(SETTINGS_FILE, document.as_bytes(), || {
                 racing();
                 if directory.read(SETTINGS_FILE, MAX_SETTINGS_BYTES)? != read {
                     return Err(SettingsError::Conflict);
                 }
                 Ok(())
             });
-            match written {
-                Ok(()) => {
-                    return Ok(AgentPermissionsWrite {
-                        previous,
-                        changed: true,
-                    });
-                }
+            match saved {
+                Ok(()) => return Ok(written(previous, true, Some(document.as_bytes()))),
                 Err(SettingsError::Conflict) if attempt < RETRIES => {}
                 Err(SettingsError::Conflict) => break,
                 Err(error) => return Err(error.into()),

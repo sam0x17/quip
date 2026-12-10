@@ -55,6 +55,7 @@ impl Source for SettingsSource {
         Ok(PermissionsSaved {
             previous: written.previous,
             changed: written.changed,
+            unread: written.unread,
         })
     }
 
@@ -609,6 +610,7 @@ mod tests {
             PermissionsSaved {
                 previous: Some(AgentPermissions::FULL),
                 changed: true,
+                unread: Some("misspelled is unknown".into()),
             }
         );
         let text = std::fs::read_to_string(&file).unwrap();

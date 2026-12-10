@@ -70,13 +70,16 @@ pub trait Source: Send + Sync {
 }
 
 /// What a write of the agent permissions found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionsSaved {
     /// What the settings allowed before, or `None` when that could not be
     /// read.
     pub previous: Option<AgentPermissions>,
     /// Whether the settings file changed.
     pub changed: bool,
+    /// What stops the daemon reading the file whole, which keeps a widening
+    /// waiting until it is fixed.
+    pub unread: Option<String>,
 }
 
 pub struct Snapshot {

@@ -232,3 +232,34 @@ fn change_notes_name_a_narrowing_and_files_without_the_shell() {
         "Commands already running are not stopped."
     );
 }
+
+/// While settings.toml cannot be read whole, anything but a narrowing waits
+/// for the fix, and the note names what to fix.
+#[test]
+fn unread_note_names_the_problem_unless_the_change_narrows() {
+    let full = AgentPermissions::FULL;
+    let read_only = AgentPermissions::RESEARCH;
+    let note = "Until settings.toml is fixed (misspelled is unknown; quip doctor shows where), \
+                Quip allows no more than the last valid file did.";
+    for (permissions, previous) in [
+        (full, Some(read_only)),
+        (full, Some(full)),
+        (read_only, None),
+        (NO_SHELL, Some(read_only)),
+    ] {
+        assert_eq!(
+            permissions
+                .unread_note(previous, "misspelled is unknown")
+                .as_deref(),
+            Some(note)
+        );
+    }
+    assert_eq!(
+        read_only.unread_note(Some(full), "misspelled is unknown"),
+        None
+    );
+    assert_eq!(
+        NO_SHELL.unread_note(Some(full), "misspelled is unknown"),
+        None
+    );
+}

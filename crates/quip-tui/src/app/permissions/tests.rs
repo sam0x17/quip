@@ -16,6 +16,8 @@ pub(in crate::app) struct Host {
     pub(in crate::app) saved: Mutex<Option<AgentPermissions>>,
     pub(in crate::app) writes: Mutex<Vec<AgentPermissions>>,
     pub(in crate::app) refusal: Mutex<Option<String>>,
+    /// What stops the daemon reading the saved file whole.
+    pub(in crate::app) unread: Mutex<Option<String>>,
 }
 
 impl Host {
@@ -49,6 +51,7 @@ impl Source for Host {
         Ok(PermissionsSaved {
             previous,
             changed: previous != Some(permissions),
+            unread: self.unread.lock().unwrap().clone(),
         })
     }
 }
@@ -216,6 +219,31 @@ async fn a_preset_argument_writes_without_the_selector_and_sets_the_status() {
             AgentPermissions::RESEARCH,
         ]
     );
+
+    // While the file cannot be read whole, a widening says it waits for the
+    // fix, even when the file already held it; a narrowing does not.
+    *host.unread.lock().unwrap() = Some("misspelled is unknown".into());
+    for (preset, status) in [
+        (
+            "full",
+            "Agent permissions: full. Until settings.toml is fixed (misspelled is unknown; quip \
+             doctor shows where), Quip allows no more than the last valid file did.",
+        ),
+        (
+            "full",
+            "Agent permissions: full. Until settings.toml is fixed (misspelled is unknown; quip \
+             doctor shows where), Quip allows no more than the last valid file did.",
+        ),
+        (
+            "read-only",
+            "Agent permissions: read-only. Commands already running are not stopped.",
+        ),
+    ] {
+        app.command(&format!("/permissions {preset}"), &actions);
+        settle(&mut app, &actions).await;
+        assert_eq!(app.status, status);
+    }
+    *host.unread.lock().unwrap() = None;
 
     // A refusal is the status line.
     *host.refusal.lock().unwrap() =

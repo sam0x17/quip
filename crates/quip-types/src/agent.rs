@@ -125,6 +125,20 @@ impl AgentPermissions {
         }
         notes.join(" ")
     }
+
+    /// What the user should know after setting these permissions in place
+    /// of `previous` in a settings file this build cannot read whole, for
+    /// the reason `problem`: until it is fixed, Quip allows no more than the
+    /// last file it read whole. `None` for a narrowing, which applies at
+    /// once.
+    pub fn unread_note(self, previous: Option<Self>, problem: &str) -> Option<String> {
+        let narrowed = previous.is_some_and(|previous| previous != self && previous.allows(self));
+        (!narrowed).then(|| {
+            format!(
+                "Until settings.toml is fixed ({problem}; quip doctor shows where), Quip allows no more than the last valid file did."
+            )
+        })
+    }
 }
 
 /// The permissions a spawn asks for. A field left out keeps the spawner's

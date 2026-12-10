@@ -63,6 +63,7 @@ fn writes_only_the_permissions_of_a_file_with_keys_this_build_does_not_know() {
         AgentPermissionsWrite {
             previous: Some(AgentPermissions::RESEARCH),
             changed: true,
+            unread: Some("future_switch is unknown".into()),
         }
     );
     let text = saved.text();
@@ -85,9 +86,44 @@ fn writes_only_the_permissions_of_a_file_with_keys_this_build_does_not_know() {
         AgentPermissionsWrite {
             previous: Some(AgentPermissions::FULL),
             changed: false,
+            unread: Some("future_switch is unknown".into()),
         }
     );
     assert_eq!(saved.text(), text);
+}
+
+/// A daemon that last read the file whole under read-only permissions lets
+/// a file it reads only in part allow no more, so the writer names what
+/// stops the whole read; a narrowing applies at once.
+#[test]
+fn names_what_keeps_a_widening_waiting() {
+    let whole = |text: &str| {
+        text.replace("future_switch = true\n", "")
+            .replace("\n[agents.child_models]\nallow = \"ask\"\n", "")
+    };
+    let saved = Saved::new(&whole(UNKNOWN));
+    assert_eq!(saved.in_force(), AgentPermissions::RESEARCH);
+    std::fs::write(&saved.file, UNKNOWN).unwrap();
+    let written = saved
+        .store
+        .set_agent_permissions(AgentPermissions::FULL)
+        .unwrap();
+    assert_eq!(written.unread.as_deref(), Some("future_switch is unknown"));
+    assert_eq!(saved.in_force(), AgentPermissions::RESEARCH);
+    let narrower = AgentPermissions {
+        browser: false,
+        ..AgentPermissions::RESEARCH
+    };
+    saved.store.set_agent_permissions(narrower).unwrap();
+    assert_eq!(saved.in_force(), narrower);
+    // Fixed, the file reads whole and its permissions apply.
+    std::fs::write(&saved.file, whole(&saved.text())).unwrap();
+    let fixed = saved
+        .store
+        .set_agent_permissions(AgentPermissions::FULL)
+        .unwrap();
+    assert_eq!(fixed.unread, None);
+    assert_eq!(saved.in_force(), AgentPermissions::FULL);
 }
 
 /// A file without `[agents.permissions]`, or without `[agents]`, gets the
@@ -213,6 +249,7 @@ fn a_missing_file_is_written_only_for_permissions_other_than_the_defaults() {
         AgentPermissionsWrite {
             previous: Some(AgentPermissions::FULL),
             changed: false,
+            unread: None,
         }
     );
     assert!(!config.exists());

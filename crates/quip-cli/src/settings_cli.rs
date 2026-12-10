@@ -363,15 +363,21 @@ fn permissions(
         .set_agent_permissions(permissions)
         .map_err(|error| CliExit::new(ExitCode::Blocked, error.to_string()))?;
     let mut line = format!("Agent permissions: {preset}.");
-    if !written.changed {
+    let notes = if written.changed {
+        line.push_str(" They apply at the next tool call.");
+        permissions.change_notes(written.previous)
+    } else {
         line.push_str(" They were already set.");
-        return Ok(line);
-    }
-    line.push_str(" They apply at the next tool call.");
-    let notes = permissions.change_notes(written.previous);
-    if !notes.is_empty() {
-        line.push(' ');
-        line.push_str(&notes);
+        String::new()
+    };
+    let unread = written
+        .unread
+        .and_then(|problem| permissions.unread_note(written.previous, &problem));
+    for note in [Some(notes), unread].into_iter().flatten() {
+        if !note.is_empty() {
+            line.push(' ');
+            line.push_str(&note);
+        }
     }
     Ok(line)
 }
@@ -533,7 +539,9 @@ mod tests {
         );
         assert_eq!(
             line(Some("full")),
-            "Agent permissions: full. They apply at the next tool call."
+            "Agent permissions: full. They apply at the next tool call. Until settings.toml is \
+             fixed (future_switch is unknown; quip doctor shows where), Quip allows no more than \
+             the last valid file did."
         );
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.starts_with("future_switch = true\n"), "{text}");
