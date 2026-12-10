@@ -251,7 +251,8 @@ fn bless_or_compare(name: &str, actual: &str) {
         .unwrap_or_else(|error| panic!("{}: {error}; set {BLESS}=1", path.display()));
     assert!(
         actual == expected,
-        "{name} changed; set {BLESS}=1 to accept:\n{actual}"
+        "{name} changed; set {BLESS}=1 to accept, and if the Markdown rendering \
+         changed, bump MARKDOWN_VERSION:\n{actual}"
     );
 }
 
@@ -354,6 +355,7 @@ fn values_that_are_not_finite_read_back_as_null() {
 #[test]
 fn markdown_matches_the_snapshot() {
     let markdown = render_markdown(&sample());
+    assert_eq!(markdown_version(&markdown), Some(MARKDOWN_VERSION));
     assert!(markdown.ends_with(".\n"), "{markdown}");
     assert!(!markdown.contains("\n\n\n"));
     bless_or_compare("report.md", &markdown);
@@ -373,7 +375,8 @@ fn markdown_of_a_bare_report_has_only_its_header_and_hardware() {
     );
     assert_eq!(
         render_markdown(&report),
-        "# Performance report 2026-12-15T18-02-11Z-ci-linux-nogit\n\n\
+        "<!-- quip-perf-markdown/1 -->\n\
+         # Performance report 2026-12-15T18-02-11Z-ci-linux-nogit\n\n\
          | Field | Value |\n| --- | --- |\n| Mode | smoke |\n| Qualified | yes |\n\n\
          ## Hardware\n\n| Field | Value |\n| --- | --- |\n| Profile | `ci-linux` |\n"
     );
@@ -737,6 +740,79 @@ fn written_files_keep_their_mode_or_get_the_usual_one() {
     assert_eq!(mode(&readme), 0o644);
     assert_eq!(mode(&published.sidecar), mode(&usual));
     assert_eq!(mode(&published.markdown), mode(&usual));
+}
+
+#[test]
+fn publications_are_checked_by_value_and_by_their_renderer() {
+    let root = tempfile::tempdir().unwrap();
+    let reports = root.path().join("reports");
+    let published = publish(&sample(), &redactor(), &reports, false).unwrap();
+    let sidecar = fs::read_to_string(&published.sidecar).unwrap();
+    let page = fs::read_to_string(&published.markdown).unwrap();
+    let check = |sidecar_text: &str, page_text: &str| {
+        fs::write(&published.sidecar, sidecar_text).unwrap();
+        fs::write(&published.markdown, page_text).unwrap();
+        check_published(&published.sidecar, &redactor())
+    };
+    assert!(check(&sidecar, &page).is_empty());
+
+    // An older writer that had no `quip_build_identity`, a newer one with a
+    // field this build does not know, and other spellings of a number.
+    let older = sidecar.replace("    \"quip_build_identity\": null,\n", "");
+    assert_ne!(older, sidecar);
+    assert!(
+        check(&older, &page).is_empty(),
+        "{:?}",
+        check(&older, &page)
+    );
+    let newer = sidecar.replace(
+        "  \"notes\":",
+        "  \"future\": {\"anything\": [1, 2]},\n  \"notes\":",
+    );
+    assert_ne!(newer, sidecar);
+    assert!(
+        check(&newer, &page).is_empty(),
+        "{:?}",
+        check(&newer, &page)
+    );
+    let compact =
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(&sidecar).unwrap())
+            .unwrap()
+            .replace("\"p95\":162.0", "\"p95\":162")
+            .replace("\"p95\":31.5", "\"p95\":3.15e1");
+    assert!(compact.contains("\"p95\":162,"), "{compact}");
+    assert!(
+        check(&compact, &page).is_empty(),
+        "{:?}",
+        check(&compact, &page)
+    );
+
+    // A value past report precision is not as quip-perf writes it.
+    let edited = sidecar.replace("\"p95\": 162.0", "\"p95\": 162.0000001");
+    assert_ne!(edited, sidecar);
+    let problems = check(&edited, &page);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("--keep-verdicts"), "{problems:?}");
+
+    // A page from another renderer version is not compared; one without the
+    // marker is not a quip-perf page.
+    for version in [0, MARKDOWN_VERSION + 1] {
+        let other = page.replacen(
+            &format!("quip-perf-markdown/{MARKDOWN_VERSION} "),
+            &format!("quip-perf-markdown/{version} "),
+            1,
+        ) + "\nRendered differently.\n";
+        assert_eq!(markdown_version(&other), Some(version));
+        assert!(check(&sidecar, &other).is_empty());
+    }
+    let unmarked = page.lines().skip(1).collect::<Vec<_>>().join("\n") + "\n";
+    assert_eq!(markdown_version(&unmarked), None);
+    let problems = check(&sidecar, &unmarked);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("not a quip-perf rendering"),
+        "{problems:?}"
+    );
 }
 
 #[test]

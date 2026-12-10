@@ -47,17 +47,22 @@ Usage: quip-perf report [OPTIONS] <RUN>
        quip-perf report [OPTIONS] --publish <RUN> <DESTINATION>
        quip-perf report --check <PATH>...
 
-Reads <RUN>/report.json (or <RUN> itself when it is a file), settles each
-result's status, compares it with the baseline for its hardware profile,
-redacts it, and writes report.json and report.md back. With --publish it
-also writes <DESTINATION>/<date>-<profile-id>-<git short>.md and its .json
-sidecar, and refreshes the report index in the README beside <DESTINATION>.
+Reads <RUN>/report.json (or <RUN> itself when it is a file, such as a
+published sidecar), settles each result's status, compares it with the
+baseline for its hardware profile, redacts it, and writes it and its .md page
+back. With --publish it also writes
+<DESTINATION>/<date>-<profile-id>-<git short>.md and its .json sidecar, and
+refreshes the report index in the README beside <DESTINATION>.
 
 Options:
       --ingest-criterion <DIR>  Replace the microbenchmark results with
                                 criterion's output in <DIR>
       --baselines <DIR>         Baselines to compare with [default:
                                 docs/performance/baselines in the checkout]
+      --keep-verdicts           Keep the recorded statuses and regressions
+                                instead of settling and comparing again, to
+                                rewrite a published report as this build
+                                writes it
       --publish                 Publish the run into <DESTINATION>
       --replace                 Overwrite a different publication with the
                                 same date, profile and commit
@@ -257,7 +262,7 @@ fn baselines(options: &Options) -> Option<PathBuf> {
 fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
     let options = Options::parse(
         args,
-        &["--publish", "--replace", "--check"],
+        &["--publish", "--replace", "--check", "--keep-verdicts"],
         &["--ingest-criterion", "--baselines"],
         REPORT_USAGE,
     )?;
@@ -295,6 +300,15 @@ fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
             REPORT_USAGE,
         ));
     }
+    let keep_verdicts = options.flag("--keep-verdicts");
+    if keep_verdicts && !options.values.is_empty() {
+        return Err(Failure::Usage(
+            "--keep-verdicts keeps the results as recorded; it takes no \
+             --ingest-criterion or --baselines"
+                .into(),
+            REPORT_USAGE,
+        ));
+    }
     let path = report::run_report_path(&run);
     let mut report = Report::load(&path)?;
     if let Some(directory) = options.path("--ingest-criterion") {
@@ -306,16 +320,18 @@ fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
         );
         report.replace_micro(results);
     }
-    report.settle();
-    match baselines(&options) {
-        Some(directory) => {
-            if let Some(reason) = baseline::apply(&mut report, &directory)? {
-                println!("not compared: {reason}");
+    if !keep_verdicts {
+        report.settle();
+        match baselines(&options) {
+            Some(directory) => {
+                if let Some(reason) = baseline::apply(&mut report, &directory)? {
+                    println!("not compared: {reason}");
+                }
             }
-        }
-        None => {
-            report.regressions.clear();
-            println!("not compared: no baselines directory; pass --baselines");
+            None => {
+                report.regressions.clear();
+                println!("not compared: no baselines directory; pass --baselines");
+            }
         }
     }
     let report = redactor.report(&report);

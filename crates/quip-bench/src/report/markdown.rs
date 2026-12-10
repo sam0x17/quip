@@ -6,9 +6,33 @@ use super::{Hardware, IdleFootprint, Measurement, ProcessMemory, Report, Status,
 use crate::stats::MetricClass;
 use std::fmt::Write as _;
 
+/// The version of this rendering, named on a page's first line. A published
+/// page is compared with its sidecar only by a `quip-perf` that renders the
+/// same version, so bump it whenever the rendering changes.
+pub const MARKDOWN_VERSION: u32 = 1;
+
+/// The first line of a page: an HTML comment, which Markdown does not show.
+const MARKER_PREFIX: &str = "<!-- quip-perf-markdown/";
+const MARKER_SUFFIX: &str = " -->";
+
+/// The rendering version a page names on its first line, if it is a
+/// `quip-perf` page.
+pub fn version(page: &str) -> Option<u32> {
+    page.lines()
+        .next()?
+        .strip_prefix(MARKER_PREFIX)?
+        .strip_suffix(MARKER_SUFFIX)?
+        .parse()
+        .ok()
+}
+
 /// Renders `report` as Markdown.
 pub fn render(report: &Report) -> String {
     let mut out = String::new();
+    line(
+        &mut out,
+        &format!("{MARKER_PREFIX}{MARKDOWN_VERSION}{MARKER_SUFFIX}"),
+    );
     line(&mut out, &format!("# Performance report {}", report.id));
     blank(&mut out);
     summary(&mut out, report);

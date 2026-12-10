@@ -149,6 +149,8 @@ fn help_version_and_usage_errors() {
         &["report"],
         &["report", "--publish", "only-one"],
         &["report", "--replace", "run"],
+        &["report", "--keep-verdicts", "--baselines", "x", "run"],
+        &["report", "--check", "--keep-verdicts", "x"],
         &["report", "--check", "--baselines", "x", "y"],
         &["baseline", "run"],
         &["baseline", "--accept"],
@@ -309,7 +311,8 @@ fn a_run_is_ingested_compared_published_and_checked() {
 
     // An edited page and a stale index are found, then a stray sidecar.
     let markdown = docs.join("reports").join(format!("{stem}.md"));
-    fs::write(&markdown, "edited\n").unwrap();
+    let page = fs::read_to_string(&markdown).unwrap();
+    fs::write(&markdown, page.replace("pass", "PASS")).unwrap();
     fs::write(
         docs.join("README.md"),
         format!("# Performance\n\n{INDEX_START}\nNo reports yet.\n{INDEX_END}\n"),
@@ -322,8 +325,28 @@ fn a_run_is_ingested_compared_published_and_checked() {
         problems.contains("does not match its sidecar"),
         "{problems}"
     );
+    assert!(problems.contains("--keep-verdicts"), "{problems}");
     assert!(problems.contains("index does not list"), "{problems}");
     assert!(stdout(&check).contains("checked 2 files, 2 problems"));
+
+    // --keep-verdicts rewrites the page as recorded: it neither settles the
+    // statuses again nor compares with the baseline, which is gone.
+    let recorded = Report::load(&sidecar).unwrap();
+    assert_eq!(recorded.regressions.len(), 8);
+    fs::remove_file(baselines.join("mac-m5max-128g.json")).unwrap();
+    let rewrite = sandbox.quip_perf(&["report", "--keep-verdicts", sidecar.to_str().unwrap()]);
+    assert!(rewrite.status.success(), "{}", text(&rewrite));
+    assert!(
+        !stdout(&rewrite).contains("not compared"),
+        "{}",
+        text(&rewrite)
+    );
+    assert_eq!(Report::load(&sidecar).unwrap(), recorded);
+    assert_eq!(fs::read_to_string(&markdown).unwrap(), page);
+    let check = sandbox.quip_perf(&["report", "--check", docs.to_str().unwrap()]);
+    let problems = String::from_utf8_lossy(&check.stderr);
+    assert!(!problems.contains("does not match"), "{problems}");
+    assert!(stdout(&check).contains("checked 1 files, 1 problems"));
 
     fs::write(docs.join("reports/stray.json"), "{\"schema\": \"x\"}").unwrap();
     let check = sandbox.quip_perf(&["report", "--check", docs.to_str().unwrap()]);

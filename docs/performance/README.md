@@ -150,6 +150,10 @@ and every failure and exits 0; the measuring commands are the gate.
   declared throughput.
 - `--baselines <DIR>` names the baselines directory (default
   `docs/performance/baselines` in the checkout).
+- `--keep-verdicts` keeps the recorded statuses and regressions instead of
+  settling and comparing again. `quip-perf report --keep-verdicts <SIDECAR>`
+  rewrites a published report and its page as this build writes them, without
+  judging a past run by today's baseline.
 - `--publish <RUN> <DESTINATION>` also writes
   `<DESTINATION>/<YYYY-MM-DD>-<profile-id>-<git short>.md` and its `.json`
   sidecar and regenerates the index at the end of this file. A different report
@@ -157,9 +161,20 @@ and every failure and exits 0; the measuring commands are the gate.
 - `--check <PATH>...` checks published reports and baselines, and this file's
   index when given `docs/performance`, and exits 1 on any problem. A
   publication must be named after its sidecar, at most 256 KiB (a full run
-  with every result compared is about 80 KB), byte for byte
-  what `quip-perf` writes, already redacted, and its Markdown must be the
-  sidecar's rendering.
+  with every result compared is about 80 KB), hold the values `quip-perf`
+  writes (numbers at report precision), be already redacted, and its Markdown
+  must be the sidecar's rendering.
+
+**Compatibility.** Sidecars and baselines are checked by their values, not
+their formatting. A field that a sidecar leaves out reads as its default, so
+reports published before a field was added stay valid, and a field this build
+does not know, written by a newer `quip-perf`, is ignored. A page names the
+version of the renderer that wrote it on its first line (an HTML comment), and
+`--check` compares only pages of its own version with their sidecars. The
+limit: an older `quip-perf` refuses a sidecar holding a value it does not know
+(a new status, say), and rewriting a report with `--keep-verdicts` drops the
+fields the rewriting build does not know. Rewrite published reports only with
+a `quip-perf` at least as new as the one that published them.
 
 `quip-perf baseline --accept <REPORT>` writes `<baselines>/<profile-id>.json`
 from a qualified full run (`--force` accepts an unqualified one, leaves out

@@ -13,7 +13,7 @@ pub mod criterion;
 mod markdown;
 pub mod redact;
 
-pub use markdown::render as render_markdown;
+pub use markdown::{MARKDOWN_VERSION, render as render_markdown, version as markdown_version};
 
 use crate::{
     Error,
@@ -894,10 +894,49 @@ pub fn refresh_index(readme: &Path, reports: &Path) -> Result<String, Error> {
     Ok(format!("{}{index}{}", &text[..start], &text[end..]))
 }
 
+/// How `--check` says to rewrite a publication as this build writes it,
+/// keeping its statuses and regressions.
+const REWRITE: &str = "rewrite it with `quip-perf report --keep-verdicts <sidecar>`";
+
+/// Whether `file`, a sidecar as its file holds it, says what `expected`,
+/// the same report as this build writes it, does. A member the file leaves
+/// out read as its default, and a member this build does not know (written
+/// by a newer `quip-perf`) is ignored; numbers compare by value, not
+/// spelling.
+fn json_agrees(file: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (file, expected) {
+        (Value::Object(file), Value::Object(expected)) => expected
+            .iter()
+            .all(|(key, value)| file.get(key).is_none_or(|item| json_agrees(item, value))),
+        (Value::Array(file), Value::Array(expected)) => {
+            file.len() == expected.len()
+                && file
+                    .iter()
+                    .zip(expected)
+                    .all(|(item, value)| json_agrees(item, value))
+        }
+        (Value::Number(file), Value::Number(expected)) => {
+            if let (Some(file), Some(expected)) = (file.as_u64(), expected.as_u64()) {
+                file == expected
+            } else if let (Some(file), Some(expected)) = (file.as_i64(), expected.as_i64()) {
+                file == expected
+            } else {
+                file.as_f64() == expected.as_f64()
+            }
+        }
+        (file, expected) => file == expected,
+    }
+}
+
 /// Checks published reports: each sidecar parses at [`SCHEMA`], its file
-/// name is its stem, it is no larger than [`MAX_SIDECAR_BYTES`], redaction
-/// leaves it unchanged and its Markdown matches the rendering. Returns one
-/// line per problem.
+/// name is its stem, it is no larger than [`MAX_SIDECAR_BYTES`], its values
+/// are as `quip-perf` writes them, redaction leaves it unchanged, and its
+/// Markdown is its rendering. A page rendered by another version of the
+/// renderer ([`MARKDOWN_VERSION`]) is not compared, and a sidecar is
+/// compared by its values, so one that an older `quip-perf` wrote without a
+/// later field, or a newer one wrote with a field this build does not know,
+/// stays valid. Returns one line per problem.
 pub fn check_published(sidecar: &Path, redactor: &redact::Redactor) -> Vec<String> {
     let name = sidecar.display();
     let report = match Report::load(sidecar) {
@@ -916,28 +955,44 @@ pub fn check_published(sidecar: &Path, redactor: &redact::Redactor) -> Vec<Strin
         }
         Err(error) => problems.push(format!("{name}: {error}")),
     }
-    let json = match report.to_json() {
-        Ok(json) => json,
+    let written = match fs::read_to_string(sidecar) {
+        Ok(text) => text,
         Err(error) => return vec![format!("{name}: {error}")],
     };
-    if json.len() as u64 > MAX_SIDECAR_BYTES {
+    if written.len() as u64 > MAX_SIDECAR_BYTES {
         problems.push(format!("{name}: larger than {MAX_SIDECAR_BYTES} bytes"));
     }
-    if fs::read_to_string(sidecar).is_ok_and(|text| text != json) {
-        problems.push(format!(
-            "{name}: not as quip-perf writes it; publish it again"
-        ));
+    let expected = report
+        .to_json()
+        .and_then(|json| Ok(serde_json::from_str::<serde_json::Value>(&json)?));
+    let file = serde_json::from_str::<serde_json::Value>(&written);
+    match (file, expected) {
+        (Ok(file), Ok(expected)) if json_agrees(&file, &expected) => {}
+        (Ok(_), Ok(_)) => problems.push(format!(
+            "{name}: holds values quip-perf writes differently, such as numbers \
+             past report precision; {REWRITE}"
+        )),
+        (Err(error), _) => problems.push(format!("{name}: {error}")),
+        (_, Err(error)) => problems.push(format!("{name}: {error}")),
     }
     if redactor.report(&report) != report {
         problems.push(format!("{name}: holds unredacted host or path details"));
     }
     let markdown = sidecar.with_extension("md");
     match fs::read_to_string(&markdown) {
-        Ok(text) if text == render_markdown(&report) => {}
-        Ok(_) => problems.push(format!(
-            "{}: does not match its sidecar's rendering",
-            markdown.display()
-        )),
+        Ok(text) => match markdown_version(&text) {
+            Some(MARKDOWN_VERSION) if text == render_markdown(&report) => {}
+            Some(MARKDOWN_VERSION) => problems.push(format!(
+                "{}: does not match its sidecar's rendering; {REWRITE}",
+                markdown.display()
+            )),
+            // Rendered by another quip-perf; this build cannot say how.
+            Some(_) => {}
+            None => problems.push(format!(
+                "{}: is not a quip-perf rendering; {REWRITE}",
+                markdown.display()
+            )),
+        },
         Err(error) => problems.push(format!("{}: {error}", markdown.display())),
     }
     problems

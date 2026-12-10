@@ -1,3 +1,4 @@
+<!-- quip-perf-markdown/1 -->
 # Performance report 2026-12-15T18-02-11Z-mac-m5max-128g-b34ec43
 
 | Field | Value |

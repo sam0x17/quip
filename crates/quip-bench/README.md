@@ -230,11 +230,13 @@ values rounded to six decimal places so that a report reads back identically.
   baseline when the profile ID and host fingerprint match.
 - `publish` writes `<date>-<profile-id>-<git short>.{md,json}` and refreshes the
   index between the `quip-perf:reports` markers of the README beside the
-  destination; `check_published` verifies a publication.
+  destination; `check_published` verifies a publication by its values, and
+  its page only when the page names this build's `MARKDOWN_VERSION`.
 
 `tests/data/report.json` and `report.md` pin the format with a sample that
 fills every section. `QUIP_PERF_BLESS=1 cargo test -p quip-bench --lib`
-rewrites them after an intended change.
+rewrites them after an intended change; a change to the Markdown also bumps
+`MARKDOWN_VERSION`, so pages published before it still pass `--check`.
 
 ## Host information (`hostinfo`)
 

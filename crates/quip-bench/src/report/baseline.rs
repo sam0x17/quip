@@ -156,7 +156,9 @@ impl Baseline {
         Ok(path)
     }
 
-    /// Problems with a baseline file: its schema, name and values.
+    /// Problems with a baseline file: its schema, name and values. Only its
+    /// values count, not how it is formatted, so a baseline written by an
+    /// older or newer `quip-perf` stays valid.
     pub fn check(path: &Path) -> Vec<String> {
         let name = path.display();
         let baseline = match Self::load(path) {
@@ -185,14 +187,6 @@ impl Baseline {
                     Statistic::of(id).label()
                 ));
             }
-        }
-        if baseline
-            .to_json()
-            .is_ok_and(|json| fs::read_to_string(path).is_ok_and(|text| text != json))
-        {
-            problems.push(format!(
-                "{name}: not as quip-perf writes it; accept it again"
-            ));
         }
         problems
     }
