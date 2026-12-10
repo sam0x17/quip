@@ -1039,6 +1039,50 @@ fn bounded_failed_attempts_import_with_their_classification() {
 }
 
 #[test]
+fn html_ends_a_failed_attempt_with_pi_error_line() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let exported = export(&source, chat.id);
+    let page = |failure: Value| {
+        let mut target = journal();
+        let (imported, _) = import(
+            &mut target,
+            &failed_attempt(&exported, failure),
+            EnvironmentId::new(),
+        )
+        .unwrap();
+        html(&target, imported.id)
+    };
+
+    let failed = page(json!({
+        "message": "Service <Unavailable>",
+        "cause": "server_error",
+        "retry_attempt": 1,
+    }));
+    let body = transcript(&failed);
+    in_order(
+        body,
+        &[
+            "Alternate answer",
+            "<div class=\"error-text\">Error: Service &lt;Unavailable&gt;</div></div>",
+        ],
+    );
+    assert!(!body.contains("Interrupted (not executed)"), "{body}");
+
+    // Interrupted output without a model failure keeps its own line.
+    let interrupted = page(Value::Null);
+    let body = transcript(&interrupted);
+    in_order(
+        body,
+        &[
+            "Alternate answer",
+            "<div class=\"error-text\">Interrupted (not executed): Backend: Service Unavailable</div>",
+        ],
+    );
+    assert!(!body.contains("Error: "), "{body}");
+}
+
+#[test]
 fn rejected_imports_back_up_the_journal_at_most_once() {
     let mut source = journal();
     let chat = rich_chat(&mut source, EnvironmentId::new());

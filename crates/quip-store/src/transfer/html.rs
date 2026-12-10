@@ -986,16 +986,31 @@ impl<W: Write> Renderer<'_, W> {
                 self.page.raw("</div>\n")
             }
             NodePayload::InterruptedAssistant {
-                content, reason, ..
+                content,
+                reason,
+                failure,
+                ..
             } => {
                 self.page.raw(&open("assistant-message"))?;
                 self.timestamp(node.created_at)?;
                 self.content(content, &result)?;
-                self.page.element(
-                    "<div class=\"error-text\">Interrupted (not executed): ",
-                    reason,
-                    "</div></div>\n",
-                )
+                match failure {
+                    // Pi's failed assistant message (`stopReason: "error"`).
+                    Some(failure) => self.page.element(
+                        "<div class=\"error-text\">Error: ",
+                        if failure.message.is_empty() {
+                            "Unknown error"
+                        } else {
+                            &failure.message
+                        },
+                        "</div></div>\n",
+                    ),
+                    None => self.page.element(
+                        "<div class=\"error-text\">Interrupted (not executed): ",
+                        reason,
+                        "</div></div>\n",
+                    ),
+                }
             }
             NodePayload::SystemPatch(patch) => {
                 if patch == &SystemPatch::default() {
