@@ -31,6 +31,31 @@ pub(super) fn startup_layout(
     })
 }
 
+/// How many completion rows show at once, `[ui].autocomplete_max_visible`,
+/// clamped to 3 to 20 as Pi's editor clamps `autocompleteMaxVisible`. Page
+/// keys move by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MaxVisible(usize);
+
+impl MaxVisible {
+    pub(super) fn new(rows: u8) -> Self {
+        Self(usize::from(rows.clamp(
+            UiPreferences::MIN_AUTOCOMPLETE_MAX_VISIBLE,
+            UiPreferences::MAX_AUTOCOMPLETE_MAX_VISIBLE,
+        )))
+    }
+
+    pub(super) fn rows(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for MaxVisible {
+    fn default() -> Self {
+        Self::new(UiPreferences::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE)
+    }
+}
+
 impl App {
     /// Applies the settings a terminal read when it started. Without them,
     /// every preference keeps its default and the status line says why.
@@ -54,7 +79,7 @@ impl App {
     /// are read when they are used, the editor padding at each frame.
     pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
         self.preferences.ui = ui;
-        self.input.menu.set_max_visible(ui.autocomplete_max_visible);
+        self.input.menu.max_visible = MaxVisible::new(ui.autocomplete_max_visible);
     }
 
     /// The status line takes a startup settings error once a chat opens.
@@ -154,6 +179,15 @@ mod tests {
             app.status,
             "Attached. /quit detaches; Esc pauses active work."
         );
+    }
+
+    #[test]
+    fn the_menu_size_is_clamped_as_pi_clamps_it() {
+        assert_eq!(MaxVisible::default().rows(), 5);
+        assert_eq!(MaxVisible::new(1).rows(), 3);
+        assert_eq!(MaxVisible::new(3).rows(), 3);
+        assert_eq!(MaxVisible::new(20).rows(), 20);
+        assert_eq!(MaxVisible::new(99).rows(), 20);
     }
 
     #[test]
