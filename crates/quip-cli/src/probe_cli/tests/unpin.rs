@@ -48,6 +48,19 @@ async fn unpin_with(
     busy: u32,
     wait: Duration,
 ) -> Unpinned {
+    unpin_pressed(paths, consent, answer, busy, wait, 0).await
+}
+
+/// [`unpin_with`], with Ctrl-C pressed `presses` times as soon as the
+/// command listens.
+async fn unpin_pressed(
+    paths: &RuntimePaths,
+    consent: Consent,
+    answer: bool,
+    busy: u32,
+    wait: Duration,
+    presses: u32,
+) -> Unpinned {
     let mut out = Buffer::default();
     let mut removal = Removal {
         busy,
@@ -62,6 +75,7 @@ async fn unpin_with(
         &mut removal,
         &mut clock,
         wait,
+        &mut Presses(presses),
     )
     .await;
     Unpinned {
@@ -151,6 +165,42 @@ async fn unpin_without_consent_changes_nothing() {
     declined.result.unwrap();
     assert!(declined.applied.is_empty());
     assert_eq!(declined.out.last().unwrap(), "Nothing changed.");
+    let saved = SettingsStore::open(&paths.config).unwrap().load().unwrap();
+    assert_eq!(context_pin(&saved.settings), Some(32_768));
+}
+
+/// Ctrl-C while `--unpin` waits to retry a busy daemon stops it at once
+/// with nothing changed, rather than leaving it to retry for the whole wait.
+#[tokio::test]
+async fn ctrl_c_stops_the_busy_retry_with_nothing_changed() {
+    let (_root, paths) = installed(llama(Some(32_768)));
+    let unpinned = unpin_pressed(
+        &paths,
+        Consent::Given,
+        false,
+        u32::MAX,
+        Duration::from_secs(600),
+        1,
+    )
+    .await;
+    assert!(unpinned.applied.is_empty());
+    assert_eq!(
+        unpinned
+            .result
+            .unwrap_err()
+            .downcast_ref::<ProbeExit>()
+            .map(|exit| exit.0),
+        Some(130)
+    );
+    assert_eq!(unpinned.waited, Duration::ZERO);
+    assert_eq!(
+        unpinned.out[unpinned.out.len() - 2..],
+        [
+            "The daemon is busy (a turn is running); retrying until it is idle, for up to 10m.",
+            "Stopped waiting for the daemon, so nothing changed. Run `quip probe --unpin` again \
+             once the current work finishes.",
+        ]
+    );
     let saved = SettingsStore::open(&paths.config).unwrap().load().unwrap();
     assert_eq!(context_pin(&saved.settings), Some(32_768));
 }

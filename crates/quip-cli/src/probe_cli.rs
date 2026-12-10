@@ -219,7 +219,7 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         return print_plan(paths, args.json);
     }
     if args.unpin {
-        return unpin(paths, args).await;
+        return unpin(paths, args, &mut CtrlC::new()).await;
     }
     if args.instances_only && !instances_need_probe(paths, args.json)? {
         return Ok(());
@@ -248,7 +248,10 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
     {
         output.line(inhibited_line(args))?;
     }
-    let ended = follow_command(&mut client, args, &mut output, SystemClock, CtrlC::new()).await?;
+    // The follower's listener also hears a press at the unpin question.
+    let mut interrupts = CtrlC::new();
+    let ended =
+        follow_command(&mut client, args, &mut output, SystemClock, &mut interrupts).await?;
     let Some(status) = ended else {
         return Ok(());
     };
@@ -271,13 +274,17 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
             .map_or(ReceiptLookup::Missing, |target| target.lookup(&paths.state));
         if historical_pins(&settings, &lookup).is_empty() {
             output.line("Change the pin with `quip settings edit` to use the measurement.")?;
-        } else if args.yes || (terminal && confirm("Remove the pin now?")?) {
+        } else if args.yes
+            || (terminal
+                && confirm_unless_interrupted("Remove the pin now?", &mut interrupts).await?)
+        {
             unpin(
                 paths,
                 &ProbeArgs {
                     yes: true,
                     ..ProbeArgs::default()
                 },
+                &mut interrupts,
             )
             .await?;
         } else {
@@ -524,14 +531,32 @@ pub(crate) trait Interrupts {
     fn next(&mut self) -> impl Future<Output = ()> + Send;
 }
 
+/// One listener lent to each step, so a press between them is not lost.
+impl<T: Interrupts> Interrupts for &mut T {
+    fn next(&mut self) -> impl Future<Output = ()> + Send {
+        (**self).next()
+    }
+}
+
 /// Ctrl-C, listened for once the follower first waits for the run, so a
 /// press before that ends the command as it always does, and every later
 /// press is seen.
-struct CtrlC(Option<tokio::signal::unix::Signal>);
+///
+/// Once anything in the process listens for Ctrl-C, a press no longer ends
+/// it, even after that listener is gone. A command that listened earlier,
+/// as setup does while it downloads, takes a [`CtrlC::listening`] before it
+/// stops, so the presses that follow reach the steps after it.
+pub(crate) struct CtrlC(Option<tokio::signal::unix::Signal>);
 
 impl CtrlC {
     fn new() -> Self {
         Self(None)
+    }
+
+    /// Listening already, so a press before the first [`Interrupts::next`]
+    /// is seen there.
+    pub(crate) fn listening() -> Self {
+        Self(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok())
     }
 }
 
@@ -589,9 +614,12 @@ fn active(run: &CapacityRun) -> bool {
     !run.phase.is_finished() && run.phase != CapacityPhase::Unknown
 }
 
+/// The exit status of a command Ctrl-C ended.
+const INTERRUPTED: i32 = 130;
+
 /// The exit status of a follower that a second interrupt stopped, as for
 /// any command Ctrl-C ends.
-const STOPPED_FOLLOWING: i32 = 130;
+const STOPPED_FOLLOWING: i32 = INTERRUPTED;
 
 /// Start, apply or cancel what `args` asks for and follow the run until it
 /// ends, cancelling it at the first interrupt and no longer following it at
@@ -1083,6 +1111,57 @@ fn confirm(question: &str) -> io::Result<bool> {
     Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
+/// [`confirm`] on a thread of its own, so an interrupt can stop the wait
+/// for the answer. That thread is not joined: after an interrupt it waits
+/// for a line on standard input until the process exits.
+fn confirm_aside(question: &str) -> impl Future<Output = io::Result<bool>> + Send + use<> {
+    let question = question.to_owned();
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let asked = std::thread::Builder::new()
+        .name("quip-confirm".into())
+        .spawn(move || {
+            let _ = answer.send(confirm(&question));
+        });
+    async move {
+        asked?;
+        answered
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("the question was not answered")))
+    }
+}
+
+/// Ask `question` with `ask` unless an interrupt comes first: the answer,
+/// or `None` after an interrupt, which a caller takes as a no.
+pub(crate) async fn ask_unless_interrupted<F>(
+    ask: impl FnOnce(&str) -> F,
+    question: &str,
+    interrupts: &mut impl Interrupts,
+) -> io::Result<Option<bool>>
+where
+    F: Future<Output = io::Result<bool>>,
+{
+    tokio::select! {
+        biased;
+        () = interrupts.next() => Ok(None),
+        answer = ask(question) => answer.map(Some),
+    }
+}
+
+/// [`confirm`] at this terminal unless an interrupt comes first, which ends
+/// the question's line and answers no.
+async fn confirm_unless_interrupted(
+    question: &str,
+    interrupts: &mut impl Interrupts,
+) -> io::Result<bool> {
+    match ask_unless_interrupted(confirm_aside, question, interrupts).await? {
+        Some(answer) => Ok(answer),
+        None => {
+            eprintln!();
+            Ok(false)
+        }
+    }
+}
+
 /// A pin an earlier setup wrote, which `--unpin` removes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HistoricalPin {
@@ -1250,8 +1329,12 @@ pub(crate) enum Consent {
 
 /// `--unpin`: remove historical pins through the settings transaction, so
 /// a running service daemon applies them without a restart. A busy daemon
-/// is retried with backoff for `--wait`.
-async fn unpin(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
+/// is retried with backoff for `--wait`, until an interrupt.
+async fn unpin(
+    paths: &RuntimePaths,
+    args: &ProbeArgs,
+    interrupts: &mut impl Interrupts,
+) -> Result<()> {
     let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
     let consent = if args.yes {
         Consent::Given
@@ -1268,13 +1351,16 @@ async fn unpin(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         &mut SettingsTransaction(paths.clone()),
         &mut SystemClock,
         Duration::from_secs(args.wait.unwrap_or(UNPIN_WAIT_SECONDS)),
+        interrupts,
     )
     .await
 }
 
 /// Name the pins earlier setups wrote in the settings at `paths` and, with
 /// `consent`, apply the settings without them through `removal`, retrying
-/// a busy daemon until `wait` passes. Without consent nothing changes.
+/// a busy daemon until `wait` passes or an interrupt. Without consent
+/// nothing changes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn remove_pins(
     paths: &RuntimePaths,
     out: &mut dyn Write,
@@ -1283,6 +1369,7 @@ pub(crate) async fn remove_pins(
     removal: &mut impl PinRemoval,
     clock: &mut impl Clock,
     wait: Duration,
+    interrupts: &mut impl Interrupts,
 ) -> Result<()> {
     let store = SettingsStore::open(&paths.config)?;
     let snapshot = store.load()?;
@@ -1314,13 +1401,15 @@ pub(crate) async fn remove_pins(
             return Ok(());
         }
     }
-    apply_without_pins(&snapshot, &lookup, out, removal, clock, wait).await
+    apply_without_pins(&snapshot, &lookup, out, removal, clock, wait, interrupts).await
 }
 
 /// Apply `snapshot`'s settings without its historical pins through
 /// `removal`, retrying a busy daemon with backoff until `wait` passes. A
 /// daemon still busy then leaves everything as it was, and the error
-/// carries the deferred exit status.
+/// carries the deferred exit status. An interrupt while it waits to retry
+/// stops it with nothing changed; one during an attempt stops it after
+/// that attempt, which is not cut short.
 pub(crate) async fn apply_without_pins(
     snapshot: &SettingsSnapshot,
     lookup: &ReceiptLookup,
@@ -1328,6 +1417,7 @@ pub(crate) async fn apply_without_pins(
     removal: &mut impl PinRemoval,
     clock: &mut impl Clock,
     wait: Duration,
+    interrupts: &mut impl Interrupts,
 ) -> Result<()> {
     let desired = without_historical_pins(&snapshot.settings, lookup);
     let deadline = clock.now().saturating_add(wait);
@@ -1356,7 +1446,18 @@ pub(crate) async fn apply_without_pins(
                     )?;
                     told = true;
                 }
-                clock.sleep(retry.min(deadline - now)).await;
+                tokio::select! {
+                    biased;
+                    () = interrupts.next() => {
+                        writeln!(
+                            out,
+                            "Stopped waiting for the daemon, so nothing changed. Run `quip probe \
+                             --unpin` again once the current work finishes."
+                        )?;
+                        return Err(ProbeExit(INTERRUPTED).into());
+                    }
+                    () = clock.sleep(retry.min(deadline - now)) => {}
+                }
                 retry = (retry * 2).min(UNPIN_RETRY_MAX);
             }
         }

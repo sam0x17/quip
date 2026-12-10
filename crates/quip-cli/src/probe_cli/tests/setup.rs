@@ -306,9 +306,10 @@ async fn setup_offers_unpin_at_a_terminal_and_prints_the_command_otherwise() {
                 &pins,
                 &mut out,
                 terminal,
-                &mut |_: &str| Ok(answer),
+                |_: &str| async move { Ok(answer) },
                 &mut removal,
                 &mut FakeClock::default(),
+                &mut Presses(0),
             )
             .await
             .unwrap();
@@ -339,4 +340,133 @@ async fn setup_offers_unpin_at_a_terminal_and_prints_the_command_otherwise() {
         out.last().unwrap(),
         "Removed. The daemon applied the settings; run `quip probe` to measure."
     );
+}
+
+/// Ctrl-C at setup's question answers no, and Ctrl-C while setup retries a
+/// busy daemon stops it with nothing changed, so neither holds the terminal
+/// for the 10 minutes a busy daemon can take.
+#[tokio::test]
+async fn ctrl_c_ends_setup_s_offer_and_its_busy_retry() {
+    let (_root, paths) = installed(llama(Some(32_768)));
+    let pins = historical_pins(&llama(Some(32_768)), &ReceiptLookup::Missing);
+    let mut out = Buffer::default();
+    let mut removal = Removal {
+        busy: 0,
+        applied: Vec::new(),
+    };
+    // Nobody answers the question.
+    offer_unpin(
+        &paths,
+        &pins,
+        &mut out,
+        true,
+        |_: &str| std::future::pending(),
+        &mut removal,
+        &mut FakeClock::default(),
+        &mut Presses(1),
+    )
+    .await
+    .unwrap();
+    assert!(removal.applied.is_empty());
+    assert_eq!(
+        out.lines()[2..],
+        ["", "Kept. Run `quip probe --unpin` to remove them later."]
+    );
+
+    let mut out = Buffer::default();
+    let mut removal = Removal {
+        busy: u32::MAX,
+        applied: Vec::new(),
+    };
+    let clock = FakeClock::default();
+    let mut presses = Presses(1);
+    let error = offer_unpin(
+        &paths,
+        &pins,
+        &mut out,
+        true,
+        |_: &str| async { Ok(true) },
+        &mut removal,
+        &mut clock.clone(),
+        // The press comes once the question is answered.
+        &mut AfterAnswer(&mut presses, false),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ProbeExit>().map(|exit| exit.0),
+        Some(130)
+    );
+    assert!(removal.applied.is_empty());
+    assert_eq!(clock.now(), Duration::ZERO);
+    assert!(
+        out.lines()
+            .last()
+            .unwrap()
+            .starts_with("Stopped waiting for the daemon, so nothing changed."),
+        "{:?}",
+        out.lines()
+    );
+    let saved = SettingsStore::open(&paths.config).unwrap().load().unwrap();
+    assert_eq!(context_pin(&saved.settings), Some(32_768));
+}
+
+/// Interrupts that first stay quiet while a question is asked.
+struct AfterAnswer<'a>(&'a mut Presses, bool);
+
+impl Interrupts for AfterAnswer<'_> {
+    async fn next(&mut self) {
+        if !self.1 {
+            self.1 = true;
+            std::future::pending::<()>().await;
+        }
+        self.0.next().await;
+    }
+}
+
+/// Ctrl-C while setup still connects starts no probe, and setup ends with
+/// the conservative limit and the command that measures later.
+#[tokio::test]
+async fn ctrl_c_before_the_probe_starts_starts_none() {
+    let unmeasured = unmeasured();
+    let buffer = Buffer::default();
+    let mut output = Output::to(Mode::Lines, Box::new(buffer.clone()));
+    let capacity = measure_after_setup(
+        std::future::pending::<Result<Daemon>>,
+        Some(&unmeasured),
+        false,
+        SetupProbe::default(),
+        &mut output,
+        FakeClock::default(),
+        Presses(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(capacity, SetupCapacity::NotRun);
+    assert_eq!(
+        buffer.lines(),
+        [
+            "Interrupted; no capacity probe started. Quip uses 262,144 tokens (conservative \
+             default; not measured) until this hardware is measured; run `quip probe` to \
+             measure it."
+        ]
+    );
+}
+
+/// Setup listens for Ctrl-C again before its download listener stops, since
+/// a press then no longer ends the process: one that comes before the probe
+/// first waits is still heard.
+#[tokio::test]
+async fn a_listening_ctrl_c_hears_a_press_before_it_is_awaited() {
+    let mut interrupts = CtrlC::listening();
+    // Without a listener the signal would end the test process.
+    assert!(interrupts.0.is_some());
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    tokio::time::timeout(Duration::from_secs(10), interrupts.next())
+        .await
+        .expect("the press before the first wait is heard");
 }

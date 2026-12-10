@@ -37,8 +37,9 @@ pub(crate) enum SetupCapacity {
 }
 
 /// Measure after setup's activation, as `choice` asks, writing to `output`.
-/// `connect` reaches the daemon only when a probe runs. The first interrupt
-/// cancels the probe alone and the second stops waiting for it.
+/// `connect` reaches the daemon only when a probe runs. An interrupt while
+/// it connects starts no probe; once the probe starts, the first interrupt
+/// cancels it alone and the second stops waiting for it.
 pub(crate) async fn measure_after_setup<C, F>(
     connect: impl FnOnce() -> F,
     view: Option<&CapacityView>,
@@ -46,7 +47,7 @@ pub(crate) async fn measure_after_setup<C, F>(
     choice: SetupProbe,
     output: &mut Output,
     clock: impl Clock,
-    interrupts: impl Interrupts,
+    mut interrupts: impl Interrupts,
 ) -> io::Result<SetupCapacity>
 where
     C: CapacityClient,
@@ -73,7 +74,15 @@ where
         output.plain(&format!("Skipped the capacity probe. {later}"))?;
         return Ok(SetupCapacity::Skipped);
     }
-    let mut client = match connect().await {
+    let connected = tokio::select! {
+        biased;
+        connected = connect() => connected,
+        () = interrupts.next() => {
+            output.plain(&format!("Interrupted; no capacity probe started. {later}"))?;
+            return Ok(SetupCapacity::NotRun);
+        }
+    };
+    let mut client = match connected {
         Ok(client) => client,
         Err(error) => {
             output.plain(&format!(
@@ -142,16 +151,23 @@ pub(crate) fn setup_offer(settings: &Settings, view: &CapacityView) -> Vec<Histo
 }
 
 /// Offer to remove `pins`: at a terminal ask, then remove them through the
-/// settings transaction; otherwise print the command that does.
-pub(crate) async fn offer_unpin(
+/// settings transaction; otherwise print the command that does. An
+/// interrupt at the question answers no, and one while a busy daemon is
+/// retried stops with nothing changed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn offer_unpin<F>(
     paths: &RuntimePaths,
     pins: &[HistoricalPin],
     out: &mut dyn Write,
     terminal: bool,
-    ask: &mut dyn FnMut(&str) -> io::Result<bool>,
+    ask: impl FnOnce(&str) -> F,
     removal: &mut impl PinRemoval,
     clock: &mut impl Clock,
-) -> Result<()> {
+    interrupts: &mut impl Interrupts,
+) -> Result<()>
+where
+    F: Future<Output = io::Result<bool>>,
+{
     if pins.is_empty() {
         return Ok(());
     }
@@ -166,7 +182,12 @@ pub(crate) async fn offer_unpin(
         writeln!(out, "Run `quip probe --unpin` to remove them.")?;
         return Ok(());
     }
-    if !ask("Remove them now?")? {
+    let answer = ask_unless_interrupted(ask, "Remove them now?", interrupts).await?;
+    if answer.is_none() {
+        // End the question's line.
+        writeln!(out)?;
+    }
+    if answer != Some(true) {
         writeln!(out, "Kept. Run `quip probe --unpin` to remove them later.")?;
         return Ok(());
     }
@@ -180,14 +201,16 @@ pub(crate) async fn offer_unpin(
         removal,
         clock,
         Duration::from_secs(UNPIN_WAIT_SECONDS),
+        interrupts,
     )
     .await
 }
 
 /// `quip setup`'s capacity step after activation, at this terminal or not:
 /// the probe's lines go to standard error, as setup's own do, and its
-/// outcome never fails setup.
-pub(crate) async fn after_setup(paths: &RuntimePaths, choice: SetupProbe) {
+/// outcome never fails setup. `interrupts` hears every press from before the
+/// probe starts to the end of the pin offer.
+pub(crate) async fn after_setup(paths: &RuntimePaths, choice: SetupProbe, mut interrupts: CtrlC) {
     let inhibited = matches!(
         read_engine_intent(&paths.state),
         Ok(EngineIntent::Inhibited)
@@ -215,7 +238,7 @@ pub(crate) async fn after_setup(paths: &RuntimePaths, choice: SetupProbe) {
         choice,
         &mut output,
         SystemClock,
-        CtrlC::new(),
+        &mut interrupts,
     )
     .await;
     match measured {
@@ -240,9 +263,10 @@ pub(crate) async fn after_setup(paths: &RuntimePaths, choice: SetupProbe) {
         &pins,
         &mut io::stderr(),
         terminal,
-        &mut |question: &str| confirm(question),
+        confirm_aside,
         &mut SettingsTransaction(paths.clone()),
         &mut SystemClock,
+        &mut interrupts,
     )
     .await
         && error.downcast_ref::<ProbeExit>().is_none()

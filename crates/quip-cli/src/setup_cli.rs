@@ -463,7 +463,10 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         allow_unqualified_gpu: args.allow_unqualified_gpu,
     };
     let result = run_setup(paths.clone(), choices, &source, imported, &token).await;
-    // From here Ctrl-C cancels only the probe.
+    // From here Ctrl-C cancels only the probe and then the pin offer. The
+    // download's listener keeps the default action away for good, so the
+    // next one listens before it stops and no press goes unheard.
+    let interrupts = probe_cli::CtrlC::listening();
     signal.abort();
     let end = result?;
     if let SetupEnd::Imported(report) = &end {
@@ -475,6 +478,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
             skip: args.skip_probe,
             reprobe: args.reprobe,
         },
+        interrupts,
     )
     .await;
     if let SetupEnd::Activated = end {
