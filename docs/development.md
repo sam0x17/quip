@@ -909,8 +909,8 @@ transcript keeps, so older pieces whose rows would be dropped are neither
 drawn nor kept, and the edits whose patches the terminal fetches are read from
 the pieces last drawn while nothing has changed.
 
-An edit in Pi's box, which is where an edit is with the `changes` switch off
-or while Ctrl-O is on, shows its diff as Pi 1.8 does, whether tool output is
+An edit in Pi's box, which is where an edit is with the `changes` switch off or
+while Ctrl-O is on, shows its diff as Pi 1.8 does, whether tool output is
 expanded or not: removed lines as `-12 text`, added lines as `+12 text`, four
 lines of context as ` 13 text`, and `...` where lines are skipped. When one
 line is replaced by one line, the words that changed are shown in inverse
@@ -918,29 +918,33 @@ video, chosen as jsdiff's `diffWords` chooses them. The diff comes from the
 patch the edit recorded, which the terminal fetches with `GetToolPatch` once
 the call's display facts say it has one. An edit on a change row needs only its
 counts, so its patch is not fetched until its box is shown. Until the patch
-arrives, the box shows `Loading diff…`.
-A daemon too old to send patches shows `Diff unavailable from this daemon; quip
-restart to update`. A patch the daemon could not read, or one still failing
-after five tries against a busy or unreachable daemon, shows `Diff
-unavailable: the daemon could not send it` until the terminal reconnects. A patch the edit displayed only in part ends with `...
-(diff truncated; the full patch is saved as blob <sha12>)`. The patch arrives
-with the edit's display facts, which give the file's length after the edit, so
-line numbers are padded to the longer file's line breaks plus one and a final
-`...` is shown only when lines follow the last change, as in Pi. An edit
-recorded before those facts, or one sent by an older daemon, pads to the last
-line a hunk covers and shows a final `...` after four lines of context. Two
-differences from Pi remain open. `similar`, which produces Quip's patch, and
-jsdiff, which produces Pi's, can choose different hunks around repeated lines.
-Once a pending edit's arguments are final, Pi draws its diff before the tool
-runs, computed from the file in its own process. Quip's terminal does not read
-the project's files, and the daemon has no request for such a preview yet, so a
-pending edit's box shows only its title until the call settles, as Pi's does
-while the arguments stream. A pending write's box shows Pi's preview of its
-content: the first ten lines, without empty lines at the end, then `... (N more
-lines, M total, ctrl+o to expand)`. Pi highlights a write's lines when the path
-names a language; Quip draws them in the tool output color, as Pi does for
-other paths. Every shortened box ends with Pi's hint: the count muted, then
-`ctrl+o` dim and ` to expand)` muted.
+arrives, the box shows `Loading diff…`. A daemon too old to send patches shows
+`Diff unavailable from this daemon; quip restart to update`. A patch the daemon
+could not read, or one still failing after five tries against a busy or
+unreachable daemon, shows `Diff unavailable: the daemon could not send it`
+until the terminal reconnects. A patch the edit displayed only in part ends
+with `... (diff truncated; the full patch is saved as blob <sha12>)`. The patch
+arrives with the edit's display facts, which give the file's length after the
+edit, so line numbers are padded to the longer file's line breaks plus one and
+a final `...` is shown only when lines follow the last change, as in Pi. An
+edit recorded before those facts, or one sent by an older daemon, pads to the
+last line a hunk covers and shows a final `...` after four lines of context.
+Two differences from Pi remain open. `similar`, which produces Quip's patch,
+and jsdiff, which produces Pi's, can choose different hunks around repeated
+lines. Once a pending edit's arguments are final, Pi draws its diff before the
+tool runs, computed from the file in its own process. Quip's terminal does not
+read the project's files, and the daemon has no request for such a preview yet,
+so a pending edit's box, such as that of an edit waiting behind a running
+command, shows only its title until the call settles, as Pi's does while the
+arguments stream. This difference is not one of the deviations the design
+permits: closing it needs a daemon request that the design does not define yet.
+The local `pending` PTY scenario compares that state with Pi and reports it as
+a known gap. A pending write's box shows Pi's preview of its content: the first
+ten lines, without empty lines at the end, then `... (N more lines, M total,
+ctrl+o to expand)`. Pi highlights a write's lines when the path names a
+language; Quip draws them in the tool output color, as Pi does for other paths.
+Every shortened box ends with Pi's hint: the count muted, then `ctrl+o` dim and
+` to expand)` muted.
 
 Patches are fetched by a task of their own, on separate connections, so the
 250 ms refresh never waits for them. At most two are fetched at a time: edits
