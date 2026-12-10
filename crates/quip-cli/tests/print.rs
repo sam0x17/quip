@@ -167,6 +167,7 @@ impl Fixture {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            model_retry: None,
         };
         (stream, run, request)
     }
@@ -456,6 +457,7 @@ fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
                             usage: None,
                             reason: "truncated".into(),
                             partial_response: serde_json::Value::Null,
+                            failure: None,
                         },
                     ),
                     ended(&run, 13, state),
@@ -969,7 +971,7 @@ fn missing_daemon_reports_how_to_start_without_creating_directories() {
         .args(["--print", "task"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(8), "unreachable");
     assert!(output.stdout.is_empty());
     assert!(
         String::from_utf8(output.stderr)
@@ -1169,6 +1171,12 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
 
 #[path = "print/ephemeral.rs"]
 mod ephemeral;
+
+#[path = "print/model_flags.rs"]
+mod model_flags;
+
+#[path = "print/list_models.rs"]
+mod list_models;
 
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
@@ -1438,5 +1446,10 @@ fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
     let request = server.join().unwrap();
     assert_eq!(request["messages"][0]["role"], "system");
     let system = request["messages"][0]["content"].as_str().unwrap();
-    assert_eq!(system, "print-system-file");
+    // The file takes the built-in prompt's place; the index of the skills
+    // Quip ships still follows it as its own section.
+    let (first, rest) = system.split_once("\n\n").unwrap_or((system, ""));
+    assert_eq!(first, "print-system-file");
+    assert!(rest.starts_with("Available skills"), "{system}");
+    assert!(!system.contains("You are Quip"), "{system}");
 }

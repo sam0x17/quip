@@ -1,11 +1,16 @@
+use crate::exit::{CliExit, ExitCode};
 use clap::{Args, Subcommand};
 use quip_runtime::{
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths, Settings, SettingsSnapshot,
-    SettingsStamp, SettingsStore,
+    AppliedState, ApplyClass, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths,
+    Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
+    lifecycle_status,
+    settings::apply::{APPLY_CLASSES, activation, changes},
 };
+use quip_types::LifecycleStatus;
 use std::{
     io::{IsTerminal, Write},
     path::PathBuf,
+    time::Duration,
 };
 use tokio::io::AsyncReadExt;
 
@@ -24,6 +29,24 @@ pub enum SettingsAction {
     Edit(Edit),
     /// Replace a TOML document or update the custom system prompt.
     Update(Update),
+    /// Set one setting by its dotted path, such as `ui.tui_mode regular`.
+    Set(SetSetting),
+    /// Report whether the running daemon has applied the saved settings.
+    Apply,
+}
+
+#[derive(Args)]
+pub struct SetSetting {
+    /// A dotted TOML key. Quote a key that contains a dot: 'thinking.models."qwen3.5"'.
+    path: String,
+    /// A TOML literal, such as false, 5 or "text"; anything else is text.
+    #[arg(required_unless_present = "unset", allow_hyphen_values = true)]
+    value: Option<String>,
+    /// Remove the setting, which returns it to its default.
+    #[arg(long, conflicts_with = "value")]
+    unset: bool,
+    #[command(flatten)]
+    expected: Expected,
 }
 
 #[derive(Args)]
@@ -99,17 +122,28 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             } else {
                 Settings::default()
             };
-            receipt(store.initialize(settings)?)?;
+            receipt(&paths, &Settings::default(), &store.initialize(settings)?).await?;
         }
         SettingsAction::Show { json } => {
             let snapshot = store.load()?;
             if json {
                 let applied = store.load_applied(&paths.state)?;
+                let live = inspect(&paths).await.map(|status| {
+                    serde_json::json!({
+                        "applied": applied_state(Some(&snapshot.stamp), applied.as_ref(), &status),
+                        "settings": status.settings,
+                    })
+                });
+                let classes: Vec<_> = APPLY_CLASSES
+                    .iter()
+                    .map(|(path, class)| serde_json::json!({"path": path, "class": class}))
+                    .collect();
                 write_json(serde_json::json!({
                     "desired_stamp": snapshot.stamp,
                     "settings": snapshot.settings,
                     "applied_record": applied,
-                    "apply_mode": "on_daemon_start",
+                    "apply_classes": classes,
+                    "live": live,
                 }))?;
             } else {
                 std::io::stdout().write_all(snapshot.toml.as_bytes())?;
@@ -120,7 +154,7 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             let current = store.load()?;
             let expected = options.expected.check(&current.stamp)?;
             let updated = if options.system_prompt_stdin {
-                let mut settings = current.settings;
+                let mut settings = current.settings.clone();
                 settings.system_prompt =
                     read_text(tokio::io::stdin(), MAX_SYSTEM_PROMPT_BYTES, "system prompt").await?;
                 store.update(&expected, settings)?
@@ -128,8 +162,18 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
                 let document = read_document(options.file).await?;
                 store.update_document(&expected, &document)?
             };
-            receipt(updated)?;
+            receipt(&paths, &current.settings, &updated).await?;
         }
+        SettingsAction::Set(options) => {
+            let current = store.load()?;
+            let expected = options.expected.check(&current.stamp)?;
+            let value = (!options.unset)
+                .then_some(options.value.as_deref())
+                .flatten();
+            let updated = store.set(&expected, &options.path, value)?;
+            receipt(&paths, &current.settings, &updated).await?;
+        }
+        SettingsAction::Apply => apply(&paths, &store).await?,
         SettingsAction::Edit(options) => {
             if !options.stdin
                 && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
@@ -143,17 +187,135 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             } else {
                 edit_document(&current.toml, options.editor).await?
             };
-            receipt(store.update_document(&expected, &document)?)?;
+            receipt(
+                &paths,
+                &current.settings,
+                &store.update_document(&expected, &document)?,
+            )
+            .await?;
         }
     }
     Ok(())
 }
 
-fn receipt(snapshot: SettingsSnapshot) -> Result<()> {
-    write_json(serde_json::json!({
+async fn receipt(
+    paths: &RuntimePaths,
+    before: &Settings,
+    snapshot: &SettingsSnapshot,
+) -> Result<()> {
+    write_json(receipt_json(paths, before, snapshot).await?)
+}
+
+/// `changes` gives each changed key's class in this build, and `activation`
+/// when the slowest change applies, or `none`. A running daemon from before
+/// live settings reads `next_turn` settings only when it starts, so the
+/// receipt asks the daemon before it says `next_turn`.
+async fn receipt_json(
+    paths: &RuntimePaths,
+    before: &Settings,
+    snapshot: &SettingsSnapshot,
+) -> Result<serde_json::Value> {
+    let changes = changes(before, &snapshot.settings)?;
+    let mut activation = activation(&changes);
+    if activation == ApplyClass::NextTurn.label()
+        && inspect(paths)
+            .await
+            .is_some_and(|status| status.settings.is_none())
+    {
+        activation = ApplyClass::DaemonStart.label();
+    }
+    Ok(serde_json::json!({
         "desired_stamp": snapshot.stamp,
-        "activation": "next_daemon_start",
+        "activation": activation,
+        "changes": changes,
     }))
+}
+
+/// The running daemon's lifecycle status, or `None` when no daemon answers
+/// within two seconds.
+async fn inspect(paths: &RuntimePaths) -> Option<LifecycleStatus> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = Client::connect(paths).await.ok()?;
+        lifecycle_status(&mut client).await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The saved settings, `None` without a file, or the error that keeps this
+/// build from reading them.
+fn load_saved(
+    store: &SettingsStore,
+) -> std::result::Result<Option<SettingsSnapshot>, SettingsError> {
+    match store.load() {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(SettingsError::Missing) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// An inspection makes the daemon read the saved file, so settings that do
+/// not need a restart are in effect when this reports them applied. A saved
+/// file this build cannot read needs a fix, whether or not a daemon answers.
+async fn apply(paths: &RuntimePaths, store: &SettingsStore) -> Result<()> {
+    let mut saved = load_saved(store);
+    let Some(mut status) = inspect(paths).await else {
+        return Err(match saved {
+            Err(error) => CliExit::new(
+                ExitCode::Blocked,
+                format!("the saved settings cannot be read, so the next daemon start fails: {error}"),
+            ),
+            Ok(_) => CliExit::new(
+                ExitCode::Unreachable,
+                "no daemon answered at the selected state directory; it reads the saved settings when it starts",
+            ),
+        }
+        .into());
+    };
+    let state_of = |saved: &std::result::Result<Option<SettingsSnapshot>, SettingsError>,
+                    status: &LifecycleStatus| {
+        let desired = saved.as_ref().ok().and_then(Option::as_ref);
+        Ok::<_, SettingsError>(applied_state(
+            desired.map(|snapshot| &snapshot.stamp),
+            store.load_applied(&paths.state)?.as_ref(),
+            status,
+        ))
+    };
+    let mut state = state_of(&saved, &status)?;
+    // The file can change between reading it and the inspection. Compare
+    // once more with what the daemon read.
+    if state == AppliedState::Pending && status.settings.is_some() && saved.is_ok() {
+        saved = load_saved(store);
+        status = inspect(paths).await.unwrap_or(status);
+        state = state_of(&saved, &status)?;
+    }
+    let desired = saved.as_ref().ok().and_then(Option::as_ref);
+    write_json(serde_json::json!({
+        "desired_stamp": desired.map(|snapshot| &snapshot.stamp),
+        "applied": state,
+        "live": status.settings,
+    }))?;
+    if let Err(error) = saved {
+        return Err(CliExit::new(
+            ExitCode::Blocked,
+            format!("the saved settings cannot be read, and the daemon keeps the settings it last read: {error}"),
+        )
+        .into());
+    }
+    let message = match &state {
+        AppliedState::Started | AppliedState::AppliedLive => return Ok(()),
+        AppliedState::RestartRequired { paths } => format!(
+            "saved changes to {} take effect at the next daemon start; run `quip daemon restart` or restart the foreground daemon",
+            paths.join(", ")
+        ),
+        AppliedState::Overrides => "the daemon runs with command-line overrides; restart it without them to apply the saved settings".into(),
+        AppliedState::Invalid { error } => format!(
+            "the daemon cannot read the saved settings and keeps its last valid ones: {error}"
+        ),
+        AppliedState::Pending | AppliedState::Unrecorded => "the daemon has not applied the saved settings; restart it to apply them".into(),
+    };
+    Err(CliExit::new(ExitCode::Blocked, message).into())
 }
 
 fn write_json(value: serde_json::Value) -> Result<()> {
@@ -209,6 +371,65 @@ async fn edit_document(document: &str, editor: Option<String>) -> Result<String>
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_prompt_receipt_waits_for_a_restart_with_a_daemon_from_before_live_settings() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let before = store.initialize(Settings::default()).unwrap();
+        let mut settings = before.settings.clone();
+        settings.system_prompt = "Use the project style.".into();
+        let prompt = store.update(&before.stamp, settings.clone()).unwrap();
+        settings.agents.max_depth = 5u16.try_into().unwrap();
+        let agents = store.update(&prompt.stamp, settings).unwrap();
+        // With no daemon, the next one reads the prompt when it starts.
+        let receipt = receipt_json(&paths, &before.settings, &prompt)
+            .await
+            .unwrap();
+        assert_eq!(receipt["activation"], "next_turn");
+
+        // A daemon without a settings baseline reports no live settings.
+        let (ready, listening) = tokio::sync::oneshot::channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let daemon = tokio::spawn(quip_runtime::serve_with_options(
+            paths.clone(),
+            quip_runtime::ServeOptions {
+                on_ready: Some(Box::new(move |_| {
+                    let _ = ready.send(());
+                    Ok(())
+                })),
+                ..quip_runtime::ServeOptions::default()
+            },
+            async move {
+                let _ = shutdown.await;
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), listening)
+            .await
+            .unwrap()
+            .unwrap();
+        let receipt = receipt_json(&paths, &before.settings, &prompt)
+            .await
+            .unwrap();
+        assert_eq!(receipt["activation"], "next_daemon_start");
+        assert_eq!(
+            receipt["changes"],
+            serde_json::json!([{"path": "system_prompt", "class": "next_turn"}])
+        );
+        // Such a daemon already reads next_use settings on each use.
+        let receipt = receipt_json(&paths, &prompt.settings, &agents)
+            .await
+            .unwrap();
+        assert_eq!(receipt["activation"], "next_use");
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), daemon)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn editor_arguments_keep_spaced_paths_and_failed_exit_rejects_edits() {

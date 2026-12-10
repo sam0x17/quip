@@ -126,7 +126,7 @@ impl Browsers {
 
 impl Shared {
     fn enabled(&self) -> bool {
-        match self.settings.load() {
+        match self.settings.load_cached() {
             Ok(snapshot) => {
                 snapshot.settings.lightpanda
                     && (!self.agents_from_settings || snapshot.settings.agents.permissions.browser)

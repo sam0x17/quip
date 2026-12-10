@@ -1,0 +1,11 @@
+{"timestamp":"2026-12-09T14:00:00.001Z","type":"session_meta","payload":{"id":"01938a40-7c1d-7e2a-b1f0-3c5d9e8f7a61","timestamp":"2026-12-09T14:00:00.001Z","cwd":"/work/demo","originator":"quip","cli_version":"0.175.0","source":"cli","model_provider":"openai","base_instructions":null,"history_mode":"legacy"}}
+{"timestamp":"2026-12-09T14:00:00.002Z","type":"event_msg","payload":{"type":"task_started","turn_id":"quip-note","started_at":1796824800,"model_context_window":null,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-09T14:00:00.003Z","type":"event_msg","payload":{"type":"user_message","message":"Continued from Quip: Retry wrapper\n\n[transcript condensed by Quip] Synthetic.","local_images":[],"local_audio":[],"text_elements":[]}}
+{"timestamp":"2026-12-09T14:00:00.004Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Continued from Quip: Retry wrapper\n\n[transcript condensed by Quip] Synthetic."}]}}
+{"timestamp":"2026-12-09T14:00:00.005Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"quip-note","last_agent_message":null,"started_at":1796824800,"completed_at":1796824800}}
+{"timestamp":"2026-12-09T14:00:00.006Z","type":"event_msg","payload":{"type":"task_started","turn_id":"quip-1","started_at":1796824800,"model_context_window":null,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-09T14:00:00.007Z","type":"event_msg","payload":{"type":"user_message","message":"Make the retry delay configurable.","local_images":[],"local_audio":[],"text_elements":[]}}
+{"timestamp":"2026-12-09T14:00:00.008Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Make the retry delay configurable."}]}}
+{"timestamp":"2026-12-09T14:00:00.009Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I'll read the delay from settings."}]}}
+{"timestamp":"2026-12-09T14:00:00.010Z","type":"event_msg","payload":{"type":"agent_message","message":"I'll read the delay from settings.","phase":null,"memory_citation":null}}
+{"timestamp":"2026-12-09T14:00:00.011Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"quip-1","last_agent_message":"I'll read the delay from settings.","started_at":1796824800,"completed_at":1796824800}}

@@ -154,6 +154,8 @@ fn write_jsonl(
         )));
     }
     let ledger = pi_ledger(c, id)?;
+    let mut foreign = foreign_import::export_metadata(c, id)?;
+    foreign.extend(import::copied_foreign_imports(c, id)?);
     // The first pass collects attachment references so the header can state
     // exact counts. Only digests are retained, never node contents.
     let mut references = BTreeMap::new();
@@ -176,6 +178,7 @@ fn write_jsonl(
         pi_revisions: ledger.as_ref().map_or(0, |ledger| ledger.revisions),
         pi_entries: ledger.as_ref().map_or(0, |ledger| ledger.entries),
         pi_branches: ledger.as_ref().map_or(0, |ledger| ledger.branches),
+        foreign_imports: foreign.len() as u64,
         blobs: references.len() as u64,
         blob_bytes,
     };
@@ -254,6 +257,9 @@ fn write_jsonl(
                     .transpose()?,
             }))?;
         }
+    }
+    for record in foreign {
+        out.record(&Record::ForeignImport(Box::new(record)))?;
     }
     let mut buffer = vec![0u8; CHUNK_BYTES];
     for source in references.values() {

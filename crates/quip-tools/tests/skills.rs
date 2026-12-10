@@ -696,3 +696,187 @@ fn diagnostics_are_bounded_and_relative_config_paths_are_rejected() {
         .is_err()
     );
 }
+
+mod builtin {
+    use super::*;
+    use quip_tools::skills::{BUILTIN_SKILLS, builtin_root, materialize_builtin};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const NAME: &str = "conversation-transfer";
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// A fixture whose state directory holds the materialized built-in skills.
+    fn with_builtin() -> (Fixture, PathBuf) {
+        let mut fixture = Fixture::new();
+        let state = fixture.root().join("state");
+        fs::create_dir(&state).unwrap();
+        let materialized = materialize_builtin(&state).unwrap();
+        assert_eq!(materialized.written, [NAME]);
+        fixture.paths = fixture.paths.clone().with_builtin(&materialized.root);
+        (fixture, state)
+    }
+
+    #[test]
+    fn the_built_in_root_is_searched_last_and_a_user_skill_shadows_it_silently() {
+        let (fixture, state) = with_builtin();
+        fixture.skill(".codex/skills/first", "first");
+        let catalog = fixture.catalog();
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+        let names: Vec<_> = catalog.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["first", NAME], "the built-in root comes last");
+        let builtin = &catalog.skills[1];
+        assert_eq!(builtin.source, SkillSource::Builtin);
+        assert_eq!(
+            builtin.path,
+            fs::canonicalize(builtin_root(&state).join(NAME).join("SKILL.md")).unwrap()
+        );
+        let json = serde_json::to_value(builtin).unwrap();
+        assert_eq!(json["source"]["kind"], "builtin");
+        assert!(catalog.model_index().any(|skill| skill.name == NAME));
+        let loaded = catalog.load(NAME, Invocation::Model).unwrap();
+        assert_eq!(loaded.markdown, BUILTIN_SKILLS[0].markdown);
+
+        // Any user root wins, and replacing the built-in is not a warning.
+        for user in [".codex/skills", ".claude/skills", "custom"] {
+            let (fixture, _) = with_builtin();
+            let path = fixture.skill(&format!("{user}/{NAME}"), NAME);
+            let settings = SkillSettings {
+                additional_dirs: vec![PathBuf::from("~/custom")],
+                ..SkillSettings::default()
+            };
+            let catalog = discover(&fixture.paths, &settings, &DiscoveryLimits::default()).unwrap();
+            assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+            assert_eq!(catalog.skills.len(), 1);
+            assert_eq!(catalog.skills[0].path, fs::canonicalize(path).unwrap());
+            assert_ne!(catalog.skills[0].source, SkillSource::Builtin);
+            let loaded = catalog.load(NAME, Invocation::Model).unwrap();
+            assert!(loaded.markdown.ends_with("BODY_ONLY_SENTINEL\n"));
+        }
+    }
+
+    #[test]
+    fn settings_turn_the_built_in_root_off() {
+        let (fixture, _) = with_builtin();
+        let off = SkillSettings {
+            builtin: false,
+            ..SkillSettings::default()
+        };
+        let catalog = discover(&fixture.paths, &off, &DiscoveryLimits::default()).unwrap();
+        assert!(catalog.skills.is_empty());
+        let disabled = SkillSettings {
+            disabled_skills: vec![NAME.into()],
+            ..SkillSettings::default()
+        };
+        let catalog = discover(&fixture.paths, &disabled, &DiscoveryLimits::default()).unwrap();
+        assert!(catalog.skills.is_empty());
+        // Without a materialized root there is nothing to find.
+        assert!(
+            discover(
+                &SkillPaths::from_home(fixture.root()),
+                &SkillSettings::default(),
+                &DiscoveryLimits::default()
+            )
+            .unwrap()
+            .skills
+            .is_empty()
+        );
+        let relative = fixture.paths.clone().with_builtin("relative/root");
+        assert!(matches!(
+            discover(
+                &relative,
+                &SkillSettings::default(),
+                &DiscoveryLimits::default()
+            ),
+            Err(SkillError::Configuration(_))
+        ));
+    }
+
+    #[test]
+    fn materializing_writes_owner_only_folders_and_rewrites_only_changed_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = fs::canonicalize(directory.path()).unwrap();
+        let first = materialize_builtin(&state).unwrap();
+        assert_eq!(first.root, builtin_root(&state));
+        assert!(
+            first
+                .root
+                .ends_with(format!("skills/builtin/{}", env!("CARGO_PKG_VERSION")))
+        );
+        assert_eq!(first.written, [NAME]);
+        for folder in ["skills", "skills/builtin"] {
+            assert_eq!(mode(&state.join(folder)), 0o700, "{folder}");
+        }
+        assert_eq!(mode(&first.root), 0o700);
+        assert_eq!(mode(&first.root.join(NAME)), 0o700);
+        let file = first.root.join(NAME).join("SKILL.md");
+        assert_eq!(mode(&file), 0o644);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            BUILTIN_SKILLS[0].markdown
+        );
+        let leftovers: Vec<_> = fs::read_dir(first.root.join(NAME))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, ["SKILL.md"], "no temporary file is left behind");
+
+        // The same bytes are left alone.
+        let inode = fs::metadata(&file).unwrap().ino();
+        let again = materialize_builtin(&state).unwrap();
+        assert!(again.written.is_empty());
+        assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+
+        // Loosened modes are tightened without rewriting.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        fs::set_permissions(&first.root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(materialize_builtin(&state).unwrap().written.is_empty());
+        assert_eq!(mode(&file), 0o644);
+        assert_eq!(mode(&first.root), 0o700);
+        assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+
+        // Changed bytes are replaced through a new file.
+        fs::write(
+            &file,
+            "---\nname: conversation-transfer\ndescription: edited\n---\n",
+        )
+        .unwrap();
+        assert_eq!(materialize_builtin(&state).unwrap().written, [NAME]);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            BUILTIN_SKILLS[0].markdown
+        );
+        assert_ne!(fs::metadata(&file).unwrap().ino(), inode);
+
+        // A symlink in the file's place is replaced; its target is untouched.
+        let outside = state.join("outside.md");
+        fs::write(&outside, "outside").unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        assert_eq!(materialize_builtin(&state).unwrap().written, [NAME]);
+        assert!(fs::symlink_metadata(&file).unwrap().is_file());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+    }
+
+    #[test]
+    fn materializing_refuses_symlinked_folders_and_relative_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = fs::canonicalize(directory.path()).unwrap();
+        let elsewhere = state.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::create_dir(state.join("quip")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("quip/skills")).unwrap();
+        assert!(matches!(
+            materialize_builtin(&state.join("quip")),
+            Err(SkillError::Invalid(_))
+        ));
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert!(matches!(
+            materialize_builtin(Path::new("relative")),
+            Err(SkillError::Configuration(_))
+        ));
+        assert!(materialize_builtin(&state.join("missing")).is_err());
+    }
+}

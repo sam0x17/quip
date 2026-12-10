@@ -437,3 +437,86 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
         assert!(!request.to_string().contains("incomplete"));
     }
 }
+
+#[tokio::test]
+async fn manual_summary_failures_keep_their_text_when_the_error_is_transient() {
+    use quip_agent::compaction::{
+        Cancellation, CompactionError, CompactionPolicy, CompactionReason, FixedContextCosts,
+        SummaryFailure, plan_compaction, prepare_checkpoint,
+    };
+    use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut size = None;
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                size = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; size.unwrap()];
+        stream.read_exact(&mut body).await.unwrap();
+        let stream = stream.get_mut();
+        let body = r#"{"error":{"message":"Try again shortly.","type":"server_error"}}"#;
+        let response = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let provider = OpenAiProvider::new(
+        EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap(),
+        ProviderProfile::qwen_omlx("local-qwen4"),
+        StreamLimits::default(),
+    )
+    .unwrap();
+    let projection = project_native(&path(vec![NodePayload::Message(Message::text(
+        Role::User,
+        "Summarize this.",
+    ))]))
+    .unwrap();
+    let plan = plan_compaction(
+        &projection,
+        3,
+        CompactionPolicy::mac_qwen(),
+        FixedContextCosts::default(),
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        prepare_checkpoint(
+            plan,
+            &mut OpenAiSummarizer(&provider),
+            &Cancellation::default(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    // Manual compaction and branch summaries fail visibly; only the
+    // executor's in-turn compaction retries a transient summary failure.
+    assert_eq!(
+        error,
+        CompactionError::Provider(SummaryFailure::Backend("Try again shortly.".into()))
+    );
+    assert_eq!(
+        error.to_string(),
+        "summary provider failed: backend: Try again shortly."
+    );
+    server.await.unwrap();
+}

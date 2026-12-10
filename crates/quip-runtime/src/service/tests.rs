@@ -270,6 +270,7 @@ async fn uncertain_commit_retries_the_exact_ticket_and_waits_for_its_receipt() {
                 phase: ShutdownPhase::Failed,
                 reason: Some("receipt sync was interrupted".into()),
             }),
+            settings: None,
         },
         committed: AtomicBool::new(false),
         commit_calls: AtomicUsize::new(0),

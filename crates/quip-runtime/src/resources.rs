@@ -19,6 +19,9 @@ use tokio::sync::Semaphore;
 #[derive(Clone)]
 pub(crate) struct SessionResources {
     paths: RuntimePaths,
+    /// Kept so `prompt_paths` reads reuse the last parse. A store that could
+    /// not be opened at startup is opened again on each query.
+    settings: Option<SettingsStore>,
     admission: Arc<Semaphore>,
 }
 
@@ -26,6 +29,7 @@ impl SessionResources {
     pub fn new(paths: &RuntimePaths) -> Self {
         Self {
             paths: paths.clone(),
+            settings: SettingsStore::open(&paths.config).ok(),
             admission: Arc::new(Semaphore::new(4)),
         }
     }
@@ -42,6 +46,7 @@ impl SessionResources {
             .await
             .map_err(store_error)?;
         let paths = self.paths.clone();
+        let settings = self.settings.clone();
         let environment = chat.map(|chat| chat.environment.clone());
         preparation::readonly(self.admission.clone(), &Cancellation::new(), move |_| {
             let environment = match (environment, session.environment) {
@@ -53,12 +58,13 @@ impl SessionResources {
             };
             let cwd = Path::new(&session.cwd);
             let roots = ResourceRoots::new(&environment);
-            let extra = match SettingsStore::open(&paths.config).and_then(|store| store.load()) {
+            let store = settings.map_or_else(|| SettingsStore::open(&paths.config), Ok);
+            let extra = match store.and_then(|store| store.load_cached()) {
                 Ok(snapshot) => snapshot
                     .settings
                     .prompt_paths
-                    .into_iter()
-                    .map(|path| roots.expand(&path))
+                    .iter()
+                    .map(|path| roots.expand(path))
                     .collect::<Vec<_>>(),
                 Err(SettingsError::Missing) => Vec::new(),
                 Err(error) => return Err(error.to_string()),

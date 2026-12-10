@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use quip_runtime::{Client, RuntimePaths};
+use quip_runtime::RuntimePaths;
 use quip_types::{ClientAction, EngineCommand, ServerResult};
 
 #[derive(Subcommand)]
@@ -32,7 +32,7 @@ pub(crate) async fn run(
         EngineAction::Restart { force } => EngineCommand::Restart { force },
         EngineAction::Status => EngineCommand::Status,
     };
-    let response = Client::connect(&paths)
+    let response = crate::exit::connect(&paths)
         .await?
         .request(ClientAction::Engine(command))
         .await?;

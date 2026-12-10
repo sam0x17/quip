@@ -1,8 +1,7 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::context::stored::{admit_image, text_or_blob};
 use quip_store::{BlobStore, StoreError};
 use quip_types::{
-    ContentBlock, MAX_TEXT_BLOB_PREVIEW_BYTES, Message, Role, SystemPatch, TextBlobKind,
-    TokenUsage, ToolDefinition,
+    ContentBlock, Message, Role, SystemPatch, TextBlobKind, TokenUsage, ToolDefinition,
 };
 use serde_json::Value;
 
@@ -96,50 +95,15 @@ impl ContentConverter<'_> {
     }
 
     fn text(&self, text: &str, kind: TextBlobKind) -> Result<ContentBlock, ContentError> {
-        if text.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES {
-            return Ok(match kind {
-                TextBlobKind::Text => ContentBlock::text(text),
-                TextBlobKind::Thinking => ContentBlock::Thinking { text: text.into() },
-            });
-        }
-        let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let source = self
-            .blobs
-            .put(text.as_bytes(), "text/plain", text.len() as u64)?;
-        Ok(ContentBlock::TextBlob {
-            source,
-            preview: text[..end].into(),
-            kind,
-        })
+        Ok(text_or_blob(self.blobs, text, kind)?)
     }
 
     fn image(&self, block: &Value) -> Result<ContentBlock, ContentError> {
         let mime = required_string(&block["mimeType"], "image block needs a MIME type")?;
         let data = required_string(&block["data"], "image block needs base64 data")?;
         let maximum = quip_models::StreamLimits::default().image_bytes;
-        if data.len() > maximum.div_ceil(3) * 4 {
-            return Err(ContentError::Invalid(
-                "image exceeds the provider size limit",
-            ));
-        }
-        let bytes = STANDARD
-            .decode(data)
-            .map_err(|_| ContentError::Invalid("image data is not valid base64"))?;
-        if bytes.len() > maximum {
-            return Err(ContentError::Invalid(
-                "image exceeds the provider size limit",
-            ));
-        }
-        if !image_matches(mime, &bytes) {
-            return Err(ContentError::Invalid(
-                "unsupported image MIME type or mismatching signature",
-            ));
-        }
-        let source = self.blobs.put(bytes.as_slice(), mime, maximum as u64)?;
-        Ok(ContentBlock::Image { source })
+        admit_image(self.blobs, mime, data, maximum)?
+            .map_err(|rejection| ContentError::Invalid(rejection.message()))
     }
 }
 
@@ -280,13 +244,10 @@ fn call_id(value: &Value) -> Result<&str, ContentError> {
         ))
 }
 
-fn image_matches(mime: &str, bytes: &[u8]) -> bool {
-    quip_types::image_media_type(bytes) == Some(mime)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quip_types::MAX_TEXT_BLOB_PREVIEW_BYTES;
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
 
