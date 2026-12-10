@@ -10,6 +10,7 @@ mod picker;
 pub(crate) mod render;
 mod scroll;
 mod search;
+mod selection;
 mod service;
 mod settings;
 mod shell;
@@ -145,8 +146,12 @@ pub(crate) async fn run(
             app.logo_frame = frame;
             dirty = true;
         }
+        let pointer_deadline = app.pointer_deadline();
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
+            _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
+                dirty |= app.poll_pointer(Instant::now());
+            }
             _ = interrupts.recv() => break,
             _ = suspends.recv() => app.input.suspend = true,
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
@@ -300,6 +305,14 @@ pub(crate) async fn run(
     )
 }
 
+/// Sleep until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Hold the front face between turns. The event loop sleeps until the next
 /// distinct frame and stops scheduling frames when the glyph scrolls away.
 fn logo_timing(elapsed: Duration) -> (usize, Duration) {
@@ -446,6 +459,10 @@ struct App {
     screen_size: Option<(u16, u16)>,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    /// The fullscreen mouse selection over the transcript.
+    selection: selection::Selection,
+    /// Fullscreen flashes at the top right, oldest first.
+    flashes: Vec<selection::Flash>,
     /// The colors the terminal reported, which the system theme is solved from.
     reports: palette::Reports,
     /// Whether the terminal renders 24-bit color.
@@ -530,6 +547,8 @@ impl Default for App {
             screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
+            selection: selection::Selection::default(),
+            flashes: Vec::new(),
             reports: palette::Reports::default(),
             truecolor: false,
             // `run` replaces this with the detected platform's keymap before the first frame.
@@ -764,7 +783,7 @@ impl App {
                 if consumed {
                     return (false, true);
                 }
-                (false, self.mouse(mouse) || hover)
+                (false, self.mouse(mouse, actions) || hover)
             }
             Event::Resize(width, height) => {
                 self.note_size(width, height);
@@ -774,15 +793,22 @@ impl App {
         }
     }
 
-    /// Pi closes transcript search before the terminal leaves fullscreen for
-    /// a suspend or an external editor.
+    /// Pi closes transcript search and drops the mouse selection and flashes
+    /// before the terminal leaves fullscreen for a suspend or an external
+    /// editor.
     fn before_terminal_stop(&mut self) {
         self.search = None;
+        self.reset_pointer();
     }
 
-    /// Settings modal clicks and wheel, then the jump button and transcript
-    /// wheel scrolling. Returns whether the screen needs a redraw.
-    fn mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+    /// Settings modal clicks and wheel, then the jump button, mouse selection
+    /// and transcript wheel scrolling. Returns whether the screen needs a
+    /// redraw.
+    fn mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
         if let Some(modal) = self
             .settings
@@ -813,6 +839,9 @@ impl App {
         {
             self.scroll.scroll_to_end();
             return true;
+        }
+        if let Some(redraw) = self.select_mouse(mouse, actions) {
+            return redraw;
         }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll.scroll_by(-WHEEL_ROWS),
@@ -895,6 +924,7 @@ impl App {
                 self.goal = None;
                 self.agent = None;
                 self.transcript.replace(&nodes);
+                self.reset_selection();
                 self.nodes = nodes;
                 self.preview = None;
                 self.screen = Screen::Chat;
@@ -941,6 +971,7 @@ impl App {
                 self.older = older;
                 if !live {
                     self.scroll.scroll_to_end();
+                    self.reset_selection();
                 }
                 if older {
                     self.status = "Older history page. /older continues backward; /latest returns to the live tail.".into();
@@ -1289,6 +1320,7 @@ impl App {
                 self.ask_import_directory(recorded, fallback);
             }
             Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
+            Update::Copied(result) => self.copied(result),
         }
     }
 
@@ -1383,6 +1415,7 @@ impl App {
             self.input.menu.set_extension_commands(&[]);
             self.input.menu.close();
             self.transcript.replace(&[]);
+            self.reset_selection();
             self.nodes.clear();
             self.transcript.clear_notices();
             self.editor = Editor::new();
@@ -3954,7 +3987,11 @@ mod tests {
     }
 
     /// A fullscreen chat of `turns` prompts and three-line replies, drawn once.
-    fn fullscreen_chat(turns: usize, width: u16, height: u16) -> (App, Terminal<TestBackend>) {
+    pub(super) fn fullscreen_chat(
+        turns: usize,
+        width: u16,
+        height: u16,
+    ) -> (App, Terminal<TestBackend>) {
         let mut app = attached();
         app.fullscreen = true;
         let nodes = chat_nodes(&app, turns);
@@ -3984,7 +4021,7 @@ mod tests {
             .collect()
     }
 
-    fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    pub(super) fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
             .map(|y| {
@@ -3995,7 +4032,7 @@ mod tests {
             .collect()
     }
 
-    fn redraw(app: &mut App, terminal: &mut Terminal<TestBackend>) {
+    pub(super) fn redraw(app: &mut App, terminal: &mut Terminal<TestBackend>) {
         terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 
@@ -4005,7 +4042,7 @@ mod tests {
         }
     }
 
-    fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    pub(super) fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
         Event::Mouse(crossterm::event::MouseEvent {
             kind,
             column,
@@ -4158,12 +4195,14 @@ mod tests {
         app.event(wheel(left, next, 3), &tx);
         redraw(&mut app, &mut terminal);
         assert!(screen(&terminal)[2].contains(" 12/12 │"));
-        // Leaving a label clears its hover; other clicks fall through.
+        // Leaving a label clears its hover; other clicks fall through to the
+        // transcript selection.
         assert_eq!(
             app.event(wheel(MouseEventKind::Moved, 2, 10), &tx),
             (false, true)
         );
-        assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, false));
+        assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, true));
+        assert!(app.search.is_some());
     }
 
     #[test]
@@ -4281,7 +4320,8 @@ mod tests {
         assert_eq!(row[59], '│');
         assert_eq!(app.view.jump_button, Some((13, 11..48)));
         let left = MouseEventKind::Down(crossterm::event::MouseButton::Left);
-        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, false));
+        // Beside the button, a press starts a selection instead.
+        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, true));
         assert_eq!(app.scroll.top(), 80);
         assert_eq!(app.event(wheel(left, 11, 13), &tx), (false, true));
         assert!(app.scroll.following());

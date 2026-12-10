@@ -41,6 +41,13 @@ pub(super) struct TranscriptView {
     pub prompts: Vec<usize>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
+    /// The screen cells of the transcript rows, the scrollbar column included. Mouse cells map
+    /// to document rows through it.
+    pub area: Rect,
+    /// Whether the last column showed the scrollbar.
+    pub scrollbar: bool,
+    /// Every document row of the frame, which mouse selections read.
+    pub document: Vec<Line<'static>>,
 }
 
 impl App {
@@ -75,11 +82,18 @@ impl App {
         let document = if document_height == 0 {
             Vec::new()
         } else {
-            self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
+            self.visible_document(&surface.document, area.width, height, top, scrollbar)
         };
+        // Rows wrap again at a new width, so a selection would no longer cover its text.
+        if self.view.area.width != area.width {
+            self.reset_selection();
+        }
         self.view = TranscriptView {
             prompts: std::mem::take(&mut surface.prompts),
             jump_button: None,
+            area: Rect::new(area.x, area.y, area.width, document_height),
+            scrollbar,
+            document: std::mem::take(&mut surface.document),
         };
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
@@ -112,13 +126,15 @@ impl App {
         if let Some(search) = &mut self.search {
             search.draw(frame);
         }
+        self.draw_selection(frame.buffer_mut(), top);
+        self.draw_flashes(frame.buffer_mut(), area);
     }
 
     /// The `height` document rows from `top`, with a scrollbar in the last
     /// column when `scrollbar` is set.
     fn visible_document(
         &self,
-        document: &mut Vec<Line<'static>>,
+        document: &[Line<'static>],
         width: u16,
         height: usize,
         top: usize,
@@ -126,19 +142,19 @@ impl App {
     ) -> Vec<Line<'static>> {
         let end = (top + height).min(document.len());
         if !scrollbar {
-            return document.drain(top.min(end)..end).collect();
+            return document[top.min(end)..end].to_vec();
         }
         let thumb_height = (height * height)
             .div_ceil(document.len())
             .clamp(height.min(2), height);
         let thumb_top = top * (height - thumb_height) / (document.len() - height);
-        document
-            .drain(top..end)
+        document[top..end]
+            .iter()
             .enumerate()
             .map(|(index, line)| {
                 let width = usize::from(width);
                 let style = line.style;
-                let mut spans = clip_line(line, width.saturating_sub(1)).spans;
+                let mut spans = clip_line(line.clone(), width.saturating_sub(1)).spans;
                 let occupied: usize = spans.iter().map(Span::width).sum();
                 spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
                 let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);

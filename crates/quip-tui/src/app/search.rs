@@ -525,7 +525,7 @@ fn input_spans(text: &str, cursor: usize, width: usize) -> Vec<Span<'static>> {
 
 /// Pi's strict `sliceByColumn`: graphemes that start inside the range and
 /// end within it. Returns a contiguous slice of `text`.
-fn slice_columns(text: &str, start: usize, length: usize) -> &str {
+pub(super) fn slice_columns(text: &str, start: usize, length: usize) -> &str {
     let end = start + length;
     let (mut first, mut last, mut column) = (None, 0, 0);
     for (offset, grapheme) in text.grapheme_indices(true) {

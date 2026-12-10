@@ -133,6 +133,9 @@ pub(crate) enum Action {
     /// Read the dimensions of tool-result images from their stored headers.
     /// The reads run beside a pending chat command.
     ImageDimensions(Vec<BlobRef>),
+    /// Copy text the client already holds, such as a fullscreen mouse
+    /// selection. It needs no daemon, so it runs beside a pending command.
+    CopyText(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +270,8 @@ pub(crate) enum Update {
     /// a row. Images a lost connection left come in a later update, once the
     /// worker reaches the daemon again.
     ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
+    /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
+    Copied(Result<(), String>),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -788,6 +793,17 @@ impl Worker {
             self.image_dimensions(sources).await;
             return Ok(());
         }
+        if let Action::CopyText(text) = action {
+            // A clipboard tool can take up to its timeout; daemon updates keep flowing.
+            let updates = self.updates.clone();
+            tokio::spawn(async move {
+                let result = crate::terminal::copy_to_clipboard(&text)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = updates.send(Update::Copied(result)).await;
+            });
+            return Ok(());
+        }
         // Extension commands use their own connections and never wait for a
         // chat command receipt.
         if let Action::RunExtensionCommand(request) = action {
@@ -948,7 +964,7 @@ impl Worker {
                     .await;
                 }
             },
-            Action::CancelImport | Action::ImageDimensions(_) => {
+            Action::CancelImport | Action::ImageDimensions(_) | Action::CopyText(_) => {
                 unreachable!("handled before action admission")
             }
             Action::Picker => self.picker().await?,

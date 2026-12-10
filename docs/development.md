@@ -770,6 +770,8 @@ and code in their Markdown do not. The Q logo keeps its own colors.
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
+| Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
+| Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
@@ -799,6 +801,22 @@ until the view follows output again. Click the button, press Ctrl-End, or
 scroll down to the end to return to the newest output. Prompt jumps stop at
 each user prompt and at each reply without tool calls, including one that is
 still streaming.
+
+Fullscreen mode captures the mouse, so Quip selects text itself, as Pi 1.8
+does. Drag over the transcript to select it cell by cell; wide characters are
+selected whole. A double click selects a word and a triple click a line, and a
+fourth click starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and
+`.`, iTerm2's word characters, so a path or a hyphenated name is one word.
+Dragging onto the first or last transcript row scrolls one row every 50 ms.
+The selection stays on its text while the view scrolls or output arrives, and
+the wheel still scrolls. When the button comes up, Quip copies the selected
+text with the clipboard tools `/copy` uses: one line per screen row, so wrapped
+lines stay separate, without trailing spaces. ` Copied! ` then shows for a second at the
+top right of the screen; a failed copy shows the clipboard's error, or `Copy
+failed`, for five seconds. A plain click, a press below the transcript, a new
+width, switching chats or branches, and suspending the client clear the
+selection. Regular mode leaves the mouse to the terminal, whose own selection
+works as usual.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy

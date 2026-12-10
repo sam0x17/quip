@@ -1,0 +1,518 @@
+use super::super::tests::{fullscreen_chat, key, redraw, screen, wheel};
+use super::*;
+use crate::network::Update;
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use quip_types::*;
+use ratatui::{Terminal, backend::TestBackend, style::Color, text::Span};
+use tokio::sync::mpsc;
+
+fn lines(rows: &[&str]) -> Vec<Line<'static>> {
+    rows.iter().map(|row| Line::raw(row.to_string())).collect()
+}
+
+fn point(row: usize, col: usize) -> DocPoint {
+    DocPoint::at(row, col)
+}
+
+/// Press at `from`, drag to `to` and release there.
+fn dragged(rows: &Rows<'_>, from: DocPoint, to: DocPoint) -> Selection {
+    let mut selection = Selection::default();
+    selection.press(from, rows, Instant::now());
+    assert!(selection.drag(to, rows));
+    assert_eq!(selection.release(to, rows), Some(false));
+    selection
+}
+
+/// Press `count` times on `at` in quick succession and release each press there.
+fn clicked(rows: &Rows<'_>, at: DocPoint, count: usize) -> Selection {
+    let mut selection = Selection::default();
+    let start = Instant::now();
+    for press in 0..count {
+        selection.press(at, rows, start + Duration::from_millis(100 * press as u64));
+        selection.release(at, rows);
+    }
+    selection
+}
+
+#[test]
+fn rows_read_as_drawn_and_padded_like_pi_lines() {
+    let document = vec![
+        Line::from(vec![Span::raw("ab"), Span::raw("漢字")]),
+        Line::raw(""),
+        Line::raw("abcdefgh"),
+        Line::raw("abcd漢"),
+    ];
+    let rows = Rows::new(&document, 5);
+    assert_eq!(rows.text(0), "ab漢 ");
+    assert_eq!(rows.text(1), "");
+    assert_eq!(rows.text(2), "abcde");
+    assert_eq!(rows.text(3), "abcd ");
+    assert_eq!(rows.text(9), "");
+}
+
+#[test]
+fn a_drag_selects_cells_and_copies_rows_without_trailing_spaces() {
+    let document = lines(&["first row", "second", "third row here"]);
+    let rows = Rows::new(&document, 20);
+    // The head's own cell is included, whichever way the drag went.
+    let selection = dragged(&rows, point(0, 6), point(2, 4));
+    assert_eq!(selection.text(&rows).as_deref(), Some("row\nsecond\nthird"));
+    let selection = dragged(&rows, point(2, 4), point(0, 6));
+    assert_eq!(selection.text(&rows).as_deref(), Some("row\nsecond\nthird"));
+    // Past the end of a row, only padding is selected, and padding is trimmed.
+    let selection = dragged(&rows, point(1, 3), point(1, 15));
+    assert_eq!(selection.text(&rows).as_deref(), Some("ond"));
+    let selection = dragged(&rows, point(1, 8), point(1, 15));
+    assert_eq!(selection.text(&rows), None);
+    // A drag back onto the pressed cell selects nothing.
+    let selection = dragged(&rows, point(0, 2), point(0, 2));
+    assert_eq!(selection.bounds(), None);
+}
+
+#[test]
+fn wide_characters_are_selected_whole() {
+    let document = lines(&["ab漢字cd"]);
+    let rows = Rows::new(&document, 20);
+    // The second cell of 漢 starts the selection at its first cell, and the first cell of 字
+    // ends it after 字.
+    let selection = dragged(&rows, point(0, 3), point(0, 4));
+    assert_eq!(selection.text(&rows).as_deref(), Some("漢字"));
+    assert_eq!(
+        selected_columns("ab漢字cd", 0, selection.bounds().unwrap(), 0, 20),
+        (2, 6)
+    );
+    let selection = dragged(&rows, point(0, 5), point(0, 0));
+    assert_eq!(selection.text(&rows).as_deref(), Some("ab漢字"));
+}
+
+#[test]
+fn trailing_whitespace_is_trimmed_as_javascript_trims_it() {
+    assert_eq!(js_trim_end("a \t\u{feff}\u{3000}"), "a");
+    assert_eq!(js_trim_end("a\u{0085}"), "a\u{0085}");
+    assert_eq!(js_trim_end("   "), "");
+}
+
+#[test]
+fn words_join_across_iterm2_word_characters() {
+    assert_eq!(word_at("see a/b-c.d now", 6), Some((4, 11)));
+    assert_eq!(word_at("~/src/quip_tui+x\\y", 3), Some((0, 18)));
+    assert_eq!(word_at("foo, bar", 1), Some((0, 3)));
+    // A comma is not a joiner, so it is a word of its own.
+    assert_eq!(word_at("foo, bar", 3), Some((3, 4)));
+    // Spaces form one segment, and there is no word past the end of the text.
+    assert_eq!(word_at("foo   bar", 4), Some((3, 6)));
+    assert_eq!(word_at("foo", 3), None);
+    // Joiners join only selectable neighbors.
+    assert_eq!(word_at("a -b", 2), Some((2, 4)));
+}
+
+#[test]
+fn double_and_triple_clicks_select_a_word_then_a_line() {
+    let document = lines(&["open a/b-c.d now", "next"]);
+    let rows = Rows::new(&document, 20);
+    let selection = clicked(&rows, point(0, 7), 1);
+    assert_eq!(selection.bounds(), None);
+    let selection = clicked(&rows, point(0, 7), 2);
+    assert_eq!(selection.text(&rows).as_deref(), Some("a/b-c.d"));
+    let selection = clicked(&rows, point(0, 7), 3);
+    assert_eq!(selection.text(&rows).as_deref(), Some("open a/b-c.d now"));
+    // The line runs to the row's padded end, as Pi's padded lines do.
+    assert_eq!(selection.bounds().unwrap().1.col, 20);
+    // A fourth click starts over.
+    let selection = clicked(&rows, point(0, 7), 4);
+    assert_eq!(selection.bounds(), None);
+    // A double click on spaces selects them, which copies nothing.
+    let selection = clicked(&rows, point(0, 4), 2);
+    assert!(selection.bounds().is_some());
+    assert_eq!(selection.text(&rows), None);
+}
+
+#[test]
+fn clicks_count_up_only_on_the_same_word_within_half_a_second() {
+    let document = lines(&["alpha beta", "alpha beta", ""]);
+    let rows = Rows::new(&document, 20);
+    let start = Instant::now();
+    let mut selection = Selection::default();
+    selection.press(point(0, 1), &rows, start);
+    selection.release(point(0, 1), &rows);
+    // Another cell of the same word continues the click.
+    selection.press(point(0, 3), &rows, start + Duration::from_millis(500));
+    assert_eq!(selection.text(&rows).as_deref(), Some("alpha"));
+    selection.release(point(0, 3), &rows);
+    // Too late: a single click again.
+    selection.press(point(0, 3), &rows, start + Duration::from_millis(1001));
+    assert_eq!(selection.bounds(), None);
+    selection.release(point(0, 3), &rows);
+    // The same text on another row, or another word, starts over.
+    selection.press(point(1, 3), &rows, start + Duration::from_millis(1100));
+    assert_eq!(selection.bounds(), None);
+    selection.release(point(1, 3), &rows);
+    selection.press(point(1, 7), &rows, start + Duration::from_millis(1200));
+    assert_eq!(selection.bounds(), None);
+    selection.release(point(1, 7), &rows);
+    selection.press(point(1, 7), &rows, start + Duration::from_millis(1300));
+    assert_eq!(selection.text(&rows).as_deref(), Some("beta"));
+    // A drag forgets the clicks.
+    assert!(selection.drag(point(1, 8), &rows));
+    selection.release(point(1, 8), &rows);
+    selection.press(point(1, 8), &rows, start + Duration::from_millis(1400));
+    assert_eq!(selection.bounds(), None);
+    selection.release(point(1, 8), &rows);
+    // An empty row has no word, so a press there is forgotten.
+    selection.press(point(2, 0), &rows, start + Duration::from_millis(1500));
+    assert_eq!(selection.clicks, None);
+    selection.release(point(2, 0), &rows);
+    selection.press(point(2, 0), &rows, start + Duration::from_millis(1600));
+    assert_eq!((selection.unit, selection.bounds()), (Unit::Char, None));
+}
+
+#[test]
+fn a_drag_after_a_double_or_triple_click_extends_by_words_or_lines() {
+    let document = lines(&["one two three", "four five", "", "six"]);
+    let rows = Rows::new(&document, 20);
+    let start = Instant::now();
+    let mut selection = Selection::default();
+    selection.press(point(0, 5), &rows, start);
+    selection.release(point(0, 5), &rows);
+    selection.press(point(0, 5), &rows, start + Duration::from_millis(50));
+    assert!(selection.drag(point(0, 9), &rows));
+    assert_eq!(selection.text(&rows).as_deref(), Some("two three"));
+    assert!(selection.drag(point(0, 1), &rows));
+    assert_eq!(selection.text(&rows).as_deref(), Some("one two"));
+    assert!(selection.drag(point(1, 6), &rows));
+    assert_eq!(
+        selection.text(&rows).as_deref(),
+        Some("two three\nfour five")
+    );
+    // An empty row has no word, so the head stays.
+    assert!(selection.drag(point(2, 10), &rows));
+    assert_eq!(
+        selection.text(&rows).as_deref(),
+        Some("two three\nfour five")
+    );
+    assert_eq!(selection.release(point(2, 10), &rows), Some(false));
+
+    let mut selection = Selection::default();
+    for offset in [0, 50, 100] {
+        selection.press(point(1, 2), &rows, start + Duration::from_millis(offset));
+        if offset < 100 {
+            selection.release(point(1, 2), &rows);
+        }
+    }
+    assert!(selection.drag(point(0, 0), &rows));
+    assert_eq!(
+        selection.text(&rows).as_deref(),
+        Some("one two three\nfour five")
+    );
+    assert!(selection.drag(point(3, 0), &rows));
+    assert_eq!(selection.text(&rows).as_deref(), Some("four five\n\nsix"));
+    // A release on the pressed cell after a triple click is not a plain click.
+    assert_eq!(selection.release(point(1, 0), &rows), Some(false));
+}
+
+#[test]
+fn only_a_single_press_released_in_place_is_a_click() {
+    let document = lines(&["text here"]);
+    let rows = Rows::new(&document, 20);
+    let mut selection = Selection::default();
+    assert_eq!(selection.release(point(0, 1), &rows), None);
+    assert!(!selection.drag(point(0, 1), &rows));
+    selection.press(point(0, 1), &rows, Instant::now());
+    assert_eq!(selection.release(point(0, 1), &rows), Some(true));
+    // A release elsewhere without a reported drag selects up to it.
+    selection.press(point(0, 1), &rows, Instant::now() + CLICK_INTERVAL * 2);
+    assert_eq!(selection.release(point(0, 3), &rows), Some(false));
+    assert_eq!(selection.text(&rows).as_deref(), Some("ext"));
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> crossterm::event::Event {
+    wheel(kind, column, row)
+}
+
+const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+fn reversed(terminal: &Terminal<TestBackend>, row: u16) -> String {
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.width)
+        .map(|x| &buffer[(x, row)])
+        .filter(|cell| cell.modifier.contains(Modifier::REVERSED))
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn find_row(terminal: &Terminal<TestBackend>, text: &str) -> u16 {
+    screen(terminal)
+        .iter()
+        .position(|row| row.contains(text))
+        .unwrap_or_else(|| panic!("{text:?} is not on screen")) as u16
+}
+
+#[test]
+fn a_fullscreen_drag_reverses_its_cells_and_stays_on_its_text_while_scrolling() {
+    let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+    let (tx, _rx) = mpsc::channel(4);
+    let row = find_row(&terminal, "Reply 10 line two");
+    let column = screen(&terminal)[usize::from(row)]
+        .find("Reply 10")
+        .unwrap() as u16;
+    assert_eq!(app.event(mouse(DOWN, column + 6, row), &tx), (false, true));
+    assert_eq!(
+        app.event(mouse(DRAG, column + 7, row + 2), &tx),
+        (false, true)
+    );
+    redraw(&mut app, &mut terminal);
+    let start = &screen(&terminal)[usize::from(row)];
+    assert_eq!(
+        reversed(&terminal, row).trim_end(),
+        start[usize::from(column) + 6..].trim_end()
+    );
+    let selected = app.selection.text(&app.selection_rows()).unwrap();
+    assert!(selected.starts_with("10 line two\n"), "{selected:?}");
+    // The wheel moves the view, and the highlight moves with the text.
+    assert_eq!(
+        app.event(wheel(MouseEventKind::ScrollUp, 5, 5), &tx),
+        (false, true)
+    );
+    redraw(&mut app, &mut terminal);
+    let moved = find_row(&terminal, "Reply 10 line two");
+    assert_eq!(moved, row + 3);
+    assert_eq!(
+        reversed(&terminal, moved).trim_end(),
+        screen(&terminal)[usize::from(moved)][usize::from(column) + 6..59].trim_end()
+    );
+    // The scrollbar column is never reversed.
+    for y in 0..20 {
+        assert!(
+            !terminal.backend().buffer()[(59, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+    // A press in the dock drops the selection; one there with none redraws nothing.
+    assert_eq!(app.event(mouse(DOWN, 3, 19), &tx), (false, true));
+    assert_eq!(app.selection.bounds(), None);
+    assert_eq!(app.event(mouse(DOWN, 3, 19), &tx), (false, false));
+    redraw(&mut app, &mut terminal);
+    assert!((0..app.view.area.height).all(|y| reversed(&terminal, y).is_empty()));
+    // Wheel events still scroll, and a plain click selects nothing.
+    assert_eq!(app.event(mouse(DOWN, 3, 2), &tx), (false, true));
+    assert_eq!(app.event(mouse(UP, 3, 2), &tx), (false, true));
+    assert_eq!(app.selection.bounds(), None);
+    // Other buttons, moves and a release with no press are not the selection's.
+    let right = MouseEventKind::Down(MouseButton::Right);
+    assert_eq!(app.event(mouse(right, 3, 2), &tx), (false, false));
+    assert_eq!(
+        app.event(mouse(MouseEventKind::Moved, 3, 2), &tx),
+        (false, false)
+    );
+    assert_eq!(app.event(mouse(UP, 3, 2), &tx), (false, false));
+}
+
+#[test]
+fn regular_mode_leaves_the_mouse_alone() {
+    let (mut app, _terminal) = fullscreen_chat(3, 60, 20);
+    let (tx, _rx) = mpsc::channel(4);
+    app.fullscreen = false;
+    assert_eq!(app.event(mouse(DOWN, 3, 2), &tx), (false, false));
+    assert_eq!(app.selection, Selection::default());
+}
+
+#[test]
+fn dragging_onto_the_edge_rows_scrolls_one_row_per_interval() {
+    let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+    let (tx, _rx) = mpsc::channel(4);
+    app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+    redraw(&mut app, &mut terminal);
+    let top = app.scroll.top();
+    let area = app.view.area;
+    assert!(top > 2 && area.height > 2);
+    app.event(mouse(DOWN, 4, 5), &tx);
+    app.event(mouse(DRAG, 4, 4), &tx);
+    assert_eq!(app.pointer_deadline(), None);
+    app.event(mouse(DRAG, 4, 0), &tx);
+    let deadline = app.pointer_deadline().unwrap();
+    // Nothing moves before the interval, and a late tick catches up row by row.
+    assert!(!app.poll_pointer(deadline - Duration::from_millis(1)));
+    assert!(app.poll_pointer(deadline + AUTO_SCROLL_INTERVAL));
+    assert_eq!(app.scroll.top(), top - 2);
+    assert_eq!(app.selection.bounds().unwrap().0, DocPoint::at(top - 2, 4));
+    // Holding still at the top until it cannot scroll stops the timer.
+    assert!(app.poll_pointer(deadline + AUTO_SCROLL_INTERVAL * 200));
+    assert_eq!((app.scroll.top(), app.pointer_deadline()), (0, None));
+    // Moving off the edge stops it too, and so does a release.
+    app.event(mouse(DRAG, 4, area.bottom() - 1), &tx);
+    assert!(app.pointer_deadline().is_some());
+    app.event(mouse(DRAG, 4, 6), &tx);
+    assert_eq!(app.pointer_deadline(), None);
+    app.event(mouse(DRAG, 4, area.bottom() + 1), &tx);
+    assert!(app.pointer_deadline().is_some());
+    // The head is held to the last transcript row, not the dock under it.
+    assert_eq!(
+        app.selection.head.unwrap().row,
+        usize::from(area.bottom() - 1)
+    );
+    app.event(mouse(UP, 4, area.bottom() + 1), &tx);
+    assert_eq!(app.pointer_deadline(), None);
+}
+
+#[test]
+fn a_new_width_a_new_transcript_or_a_suspend_drops_the_selection() {
+    let (mut app, mut terminal) = fullscreen_chat(6, 60, 20);
+    let (tx, _rx) = mpsc::channel(4);
+    let select = |app: &mut App| {
+        app.event(mouse(DOWN, 1, 3), &tx);
+        app.event(mouse(DRAG, 8, 4), &tx);
+        app.event(mouse(UP, 8, 4), &tx);
+        assert!(app.selection.bounds().is_some());
+    };
+    select(&mut app);
+    // The same width keeps it, even as the height changes.
+    let mut shorter = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    redraw(&mut app, &mut shorter);
+    assert!(app.selection.bounds().is_some());
+    let mut narrow = Terminal::new(TestBackend::new(50, 18)).unwrap();
+    redraw(&mut app, &mut narrow);
+    assert_eq!(app.selection.bounds(), None);
+
+    redraw(&mut app, &mut terminal);
+    select(&mut app);
+    app.before_terminal_stop();
+    assert_eq!(app.selection, Selection::default());
+
+    // New nodes on the live branch keep it; another branch replaces the transcript.
+    select(&mut app);
+    let mut branch = app.branch.clone().unwrap();
+    let nodes = app.nodes.clone();
+    app.update(Update::History {
+        branch: branch.clone(),
+        nodes: nodes.clone(),
+        older: false,
+    });
+    assert!(app.selection.bounds().is_some());
+    branch.id = BranchId::new();
+    app.update(Update::History {
+        branch,
+        nodes,
+        older: false,
+    });
+    assert_eq!(app.selection.bounds(), None);
+}
+
+#[test]
+fn a_release_copies_the_selection_through_the_worker() {
+    let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
+    let (tx, mut rx) = mpsc::channel(1);
+    let row = find_row(&terminal, "Reply 02 line one");
+    let column = screen(&terminal)[usize::from(row)]
+        .find("Reply 02")
+        .unwrap() as u16;
+    // A plain click copies nothing.
+    app.event(mouse(DOWN, column, row), &tx);
+    app.event(mouse(UP, column, row), &tx);
+    assert!(rx.try_recv().is_err());
+    // A second click on the same word copies it on release, and a drag copies what it
+    // covers.
+    app.event(mouse(DOWN, column + 1, row), &tx);
+    assert!(rx.try_recv().is_err());
+    app.event(mouse(UP, column + 1, row), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "Reply"));
+    app.event(mouse(DOWN, column + 6, row), &tx);
+    app.event(mouse(DRAG, column + 3, row + 2), &tx);
+    app.event(mouse(UP, column + 3, row + 2), &tx);
+    // Leading spaces stay; each row's trailing ones go.
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "02 line one\n\n Repl"));
+    // The highlight stays after the copy.
+    redraw(&mut app, &mut terminal);
+    assert_eq!(reversed(&terminal, row).trim_end(), "02 line one");
+    // When the worker's queue is full, the copy fails at once.
+    tx.try_send(Action::Latest).unwrap();
+    app.event(mouse(DOWN, column + 6, row), &tx);
+    app.event(mouse(DRAG, column + 9, row), &tx);
+    app.event(mouse(UP, column + 9, row), &tx);
+    assert_eq!(app.flashes.len(), 1);
+    redraw(&mut app, &mut terminal);
+    assert!(screen(&terminal)[0].ends_with(" Copy failed "));
+}
+
+fn flash_rows(terminal: &Terminal<TestBackend>, rows: u16) -> Vec<String> {
+    (0..rows).map(|row| reversed(terminal, row)).collect()
+}
+
+#[test]
+fn copy_results_flash_at_the_top_right_and_stack_downward() {
+    let (mut app, mut terminal) = fullscreen_chat(3, 40, 12);
+    app.update(Update::Copied(Ok(())));
+    let deadline = app.pointer_deadline().unwrap();
+    let shown = deadline - FLASH_DURATION;
+    app.update(Update::Copied(Err(
+        "pbcopy exited with exit status: 1 after a long wait".into(),
+    )));
+    app.update(Update::Copied(Err(" ".into())));
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal);
+    assert!(rows[0].ends_with(" Copied! "));
+    assert_eq!(rows[0].chars().count(), 40);
+    // Pi cuts a flash to the width without an ellipsis.
+    assert_eq!(rows[1], " pbcopy exited with exit status: 1 after");
+    assert!(rows[2].ends_with(" Copy failed "));
+    assert_eq!(
+        flash_rows(&terminal, 3),
+        [
+            " Copied! ",
+            " pbcopy exited with exit status: 1 after",
+            " Copy failed "
+        ]
+    );
+    // Only the flash's own cells are reversed, with no other style.
+    let buffer = terminal.backend().buffer();
+    let cell = &buffer[(31, 0)];
+    assert_eq!(cell.modifier, Modifier::REVERSED);
+    assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+    assert!(!buffer[(30, 0)].modifier.contains(Modifier::REVERSED));
+    // Copied! lasts one second, errors five.
+    assert!(!app.poll_pointer(shown + Duration::from_millis(999)));
+    assert!(app.poll_pointer(shown + FLASH_DURATION));
+    redraw(&mut app, &mut terminal);
+    assert_eq!(
+        flash_rows(&terminal, 3),
+        [
+            " pbcopy exited with exit status: 1 after",
+            " Copy failed ",
+            ""
+        ]
+    );
+    let errors = app.pointer_deadline().unwrap();
+    assert!(errors >= shown + ERROR_FLASH_DURATION);
+    assert!(app.poll_pointer(errors + Duration::from_secs(1)));
+    assert_eq!((app.flashes.len(), app.pointer_deadline()), (0, None));
+    redraw(&mut app, &mut terminal);
+    assert!(flash_rows(&terminal, 3).iter().all(String::is_empty));
+}
+
+#[test]
+fn flashes_beyond_the_height_show_the_newest_and_cut_wide_characters_cleanly() {
+    let (mut app, mut terminal) = fullscreen_chat(1, 20, 3);
+    for index in 0..5 {
+        app.screen_flash(&format!("flash {index}"), FLASH_DURATION);
+    }
+    redraw(&mut app, &mut terminal);
+    assert_eq!(
+        flash_rows(&terminal, 3),
+        [" flash 2 ", " flash 3 ", " flash 4 "]
+    );
+    // A wide character that the flash's left edge cuts leaves a blank cell.
+    let mut app = App::default();
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 2));
+    buffer.set_string(0, 0, "漢字漢字漢字", Style::new());
+    app.screen_flash("abc", FLASH_DURATION);
+    let area = buffer.area;
+    app.draw_flashes(&mut buffer, area);
+    let row: String = (0..12).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert_eq!(row, "漢 字 漢   abc ");
+    assert_eq!(buffer[(6, 0)].symbol(), " ");
+    // Leaving fullscreen drops flashes along with the selection.
+    app.before_terminal_stop();
+    assert!(app.flashes.is_empty() && app.pointer_deadline().is_none());
+}
