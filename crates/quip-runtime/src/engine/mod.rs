@@ -11,7 +11,7 @@ mod verified_model;
 
 use crate::{Result, RuntimeError, execution::protocol};
 pub(crate) use controller::{EngineControl, EngineController, EnginePlan, EngineRoutes};
-pub use generations::ProbeGenerations;
+pub use generations::{ProbeEngineClaim, ProbeGenerations};
 pub use linux_managed::{
     ManagedLlamaPlan, candidate_host, check_candidate_host, runs_managed_llama,
 };

@@ -128,6 +128,8 @@ struct Prepared {
     /// Identifies the launch apart from its context size, for the VRAM
     /// records.
     preset_digest: String,
+    /// A probe router's engine claim on its probe.
+    probe_claim: Option<crate::engine::ProbeEngineClaim>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -269,6 +271,7 @@ impl LlamaEngine {
             api_key,
             lease_directory,
             preset_digest,
+            ..
         } = config.prepare(device.as_ref())?;
         let Spawned {
             child,
@@ -640,13 +643,14 @@ impl LlamaConfig {
         let generation_parent = root.parent().ok_or(LlamaError::Invalid(
             "llama.cpp needs a stable generation parent",
         ))?;
-        let (lease, lease_directory, router_arguments) = match launch {
+        let (lease, lease_directory, router_arguments, probe_claim) = match launch {
             Launch::Production => {
                 let lease_directory = generation_parent.to_owned();
                 (
                     engine_lease(&lease_directory)?,
                     lease_directory,
                     ROUTER_ARGUMENTS.to_vec(),
+                    None,
                 )
             }
             Launch::Probe(preset) => {
@@ -656,7 +660,12 @@ impl LlamaConfig {
                     ));
                 }
                 let arguments = [&ROUTER_ARGUMENTS[..], &probe::ROUTER_ARGUMENTS[..]].concat();
-                (preset.lease, preset.lease_directory, arguments)
+                (
+                    preset.lease,
+                    preset.lease_directory,
+                    arguments,
+                    Some(preset.claim),
+                )
             }
         };
 
@@ -721,6 +730,7 @@ impl LlamaConfig {
             api_key: key,
             lease_directory,
             preset_digest,
+            probe_claim,
         })
     }
 }

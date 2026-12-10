@@ -260,6 +260,9 @@ impl ManagedLlamaPlan {
     where
         Started: Future<Output = Result<ProbeRouter, LlamaError>>,
     {
+        // The preset takes the probe's engine claim first, so nothing is
+        // staged while an earlier probe router has not stopped.
+        let preset = ProbePreset::new(probe).map_err(super::state_error)?;
         let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
         let work = probe.next_generation();
         Directory::create(&work).map_err(super::state_error)?;
@@ -270,7 +273,6 @@ impl ManagedLlamaPlan {
             work,
         );
         config.idle_timeout_seconds = 0;
-        let preset = ProbePreset::new(probe).map_err(super::state_error)?;
         launch(config, preset).await.map_err(super::state_error)
     }
 
@@ -694,13 +696,33 @@ mod tests {
         let group = rustix::process::Pid::from_raw(router.pid() as i32).unwrap();
         assert_eq!(rustix::process::getpriority_pgrp(Some(group)).unwrap(), 19);
 
-        // Production cannot start beside the probe router.
+        // Neither a second probe router nor production can start beside the
+        // probe router.
+        let second = private(root.path().join("second probe router"));
+        assert!(
+            plan.start_probe_with(&probe, 32_768, |config, preset| {
+                launch_fixture_probe_router(config, preset, second)
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(probe.directory()).unwrap().count(), 1);
         let production = private(root.path().join("production router"));
         assert!(
             plan.start_with(&paths, |config| launch_fixture_router(config, production))
                 .await
                 .is_err()
         );
+        // Once it has stopped, the next probe router starts.
+        router.stop().await.unwrap();
+        let next = private(root.path().join("next probe router"));
+        let mut router = plan
+            .start_probe_with(&probe, 32_768, |config, preset| {
+                launch_fixture_probe_router(config, preset, next)
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(probe.directory()).unwrap().count(), 2);
         router.stop().await.unwrap();
         let directory = probe.directory().to_owned();
         probe.finish().unwrap();

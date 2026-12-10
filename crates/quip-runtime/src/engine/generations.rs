@@ -15,6 +15,10 @@ use std::{
     io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -32,10 +36,29 @@ const MAX_RUN_ID_BYTES: usize = 64;
 /// on a best-effort basis, so a cancelled or failed probe leaves nothing
 /// behind. Stop every probe engine first: an engine that still runs holds
 /// the lease and its files.
+///
+/// The lease keeps production out, not a second probe engine, so the probe
+/// runs one engine at a time: each takes the probe's [`ProbeEngineClaim`]
+/// and holds it until it has stopped.
 #[derive(Debug)]
 pub struct ProbeGenerations {
     directory: PathBuf,
     lease: Option<File>,
+    /// Set while a claim on the probe's engine is held.
+    engine: Arc<AtomicBool>,
+}
+
+/// One probe engine's claim on its probe. While it is held the probe starts
+/// no other engine, which would load a second model beside the first under
+/// the same lease. The engine keeps it until its processes have exited;
+/// dropping it lets the next engine start.
+#[derive(Debug)]
+pub struct ProbeEngineClaim(Arc<AtomicBool>);
+
+impl Drop for ProbeEngineClaim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl ProbeGenerations {
@@ -69,6 +92,7 @@ impl ProbeGenerations {
         Ok(Self {
             directory,
             lease: Some(lease),
+            engine: Arc::default(),
         })
     }
 
@@ -82,6 +106,19 @@ impl ProbeGenerations {
     pub fn next_generation(&self) -> PathBuf {
         self.directory
             .join(format!("{PREFIX}{}", quip_types::CommandId::new()))
+    }
+
+    /// Claim the probe's engine for the next probe engine. Refused while an
+    /// earlier engine of this probe holds its claim, which it does until it
+    /// has stopped.
+    pub fn claim_engine(&self) -> io::Result<ProbeEngineClaim> {
+        if self.engine.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "an earlier engine of this capacity probe has not stopped",
+            ));
+        }
+        Ok(ProbeEngineClaim(self.engine.clone()))
     }
 
     /// A descriptor of the engine lease for a probe engine to inherit, so the
@@ -439,6 +476,25 @@ mod tests {
         drop(probe);
         assert!(!directory.exists());
         drop(take_lease(&parent).unwrap());
+    }
+
+    /// A probe runs one engine at a time: a second claim is refused until the
+    /// first engine gives its claim back.
+    #[test]
+    fn a_probe_claims_its_engine_for_one_engine_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = private(&root.path().join("managed-llama"));
+        let probe = ProbeGenerations::create(&parent, take_lease(&parent).unwrap(), "one").unwrap();
+        let first = probe.claim_engine().unwrap();
+        assert_eq!(
+            probe.claim_engine().unwrap_err().kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        drop(first);
+        let second = probe.claim_engine().unwrap();
+        assert!(probe.claim_engine().is_err());
+        drop(second);
+        probe.finish().unwrap();
     }
 
     #[test]

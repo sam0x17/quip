@@ -71,7 +71,9 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         api_key: key,
         lease_directory,
         preset_digest,
+        probe_claim,
     } = config.prepare(Some(&device(unreadable_gpu()))).unwrap();
+    assert!(probe_claim.is_none());
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;
     assert_eq!(

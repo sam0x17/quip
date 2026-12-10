@@ -177,6 +177,9 @@ pub struct OmlxEngine {
     pid: u32,
     control: Control,
     admission: OmlxAdmission,
+    /// A capacity probe engine's claim on its probe, kept until the server
+    /// has exited.
+    probe: Option<crate::engine::ProbeEngineClaim>,
 }
 
 pub(crate) struct OmlxShutdownPermit(OwnedRwLockWriteGuard<()>);
@@ -266,6 +269,7 @@ impl OmlxEngine {
                 api_key: prepared.api_key.clone(),
                 aliases: prepared.aliases.clone(),
             })),
+            probe: None,
         };
         let readiness = timeout(startup_timeout, engine.wait_until_ready())
             .await
@@ -309,9 +313,16 @@ impl OmlxEngine {
 
     pub(crate) async fn wait_for_exit(&mut self) -> Result<(), OmlxError> {
         let result = self.child.wait().await;
-        self.admission.0.open.store(false, Ordering::Release);
+        self.exited();
         result?;
         Ok(())
+    }
+
+    /// The server has exited and been reaped: close admission, and give a
+    /// probe engine's claim back so the probe may start the next engine.
+    fn exited(&mut self) {
+        self.admission.0.open.store(false, Ordering::Release);
+        self.probe = None;
     }
 
     /// Read status without issuing a model request or affecting idle unload.
@@ -366,6 +377,7 @@ impl OmlxEngine {
         match timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
             Ok(result) => {
                 result?;
+                self.exited();
                 Ok(())
             }
             Err(_) if force => {
@@ -373,6 +385,7 @@ impl OmlxEngine {
                 timeout(SHUTDOWN_TIMEOUT, self.child.wait())
                     .await
                     .map_err(|_| OmlxError::ShutdownTimeout)??;
+                self.exited();
                 Ok(())
             }
             Err(_) => Err(OmlxError::ShutdownTimeout),
@@ -382,7 +395,7 @@ impl OmlxEngine {
     fn check_live(&mut self) -> Result<bool, OmlxError> {
         let running = self.child.try_wait()?.is_none();
         if !running {
-            self.admission.0.open.store(false, Ordering::Release);
+            self.exited();
         }
         Ok(running)
     }

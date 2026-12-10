@@ -31,7 +31,7 @@ use crate::{
         PlacementFacts, PlacementSignal, PlacementVerdict,
         probe::{Answer, Oracle, OracleError, RecallPrompt, collect},
     },
-    engine::ProbeGenerations,
+    engine::{ProbeEngineClaim, ProbeGenerations},
 };
 use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
@@ -87,13 +87,19 @@ pub struct ProbePreset {
     pub(super) directory: PathBuf,
     /// The engine lease directory, the probe directory's parent.
     pub(super) lease_directory: PathBuf,
+    /// The probe's engine claim, which the router keeps until its process
+    /// group has exited.
+    pub(super) claim: ProbeEngineClaim,
 }
 
 impl ProbePreset {
     /// Stage a router in `probe`'s directory. Its working directory must be
     /// a new empty private directory there, such as
-    /// [`ProbeGenerations::next_generation`] created with mode 0700.
+    /// [`ProbeGenerations::next_generation`] created with mode 0700. The
+    /// preset takes the probe's engine claim, so it is refused while an
+    /// earlier router of the probe has not stopped.
     pub fn new(probe: &ProbeGenerations) -> io::Result<Self> {
+        let claim = probe.claim_engine()?;
         let directory = probe.directory().canonicalize()?;
         let lease_directory = directory
             .parent()
@@ -103,6 +109,7 @@ impl ProbePreset {
             lease: probe.lease()?,
             directory,
             lease_directory,
+            claim,
         })
     }
 }
@@ -116,6 +123,8 @@ pub struct ProbeRouter {
     endpoint: EndpointConfig,
     model_id: String,
     placement: WeightPlacement,
+    /// Given back once the router's process group has exited.
+    claim: Option<ProbeEngineClaim>,
 }
 
 impl ProbeRouter {
@@ -132,7 +141,10 @@ impl ProbeRouter {
         device: Option<GpuDevice>,
     ) -> Result<Self, LlamaError> {
         let Prepared {
-            command, api_key, ..
+            command,
+            api_key,
+            probe_claim,
+            ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
         let Spawned {
             child,
@@ -149,6 +161,7 @@ impl ProbeRouter {
             endpoint,
             model_id: config.model_id.clone(),
             placement: config.placement,
+            claim: probe_claim,
         };
         // The router leads its own process group, which its measure child
         // and worker join. Lowering the group now reaches a child the router
@@ -196,6 +209,7 @@ impl ProbeRouter {
     /// if it does not exit in time.
     pub async fn stop(&mut self) -> Result<(), LlamaError> {
         if self.child.try_wait()?.is_some() {
+            self.claim = None;
             return Ok(());
         }
         // The unreaped child keeps its PID, and so the group's ID, from being
@@ -207,6 +221,7 @@ impl ProbeRouter {
         }
         if let Ok(result) = timeout(STOP_TIMEOUT, self.child.wait()).await {
             result?;
+            self.claim = None;
             return Ok(());
         }
         match kill_process_group(pid, Signal::KILL) {
@@ -216,6 +231,7 @@ impl ProbeRouter {
         timeout(STOP_TIMEOUT, self.child.wait())
             .await
             .map_err(|_| LlamaError::ShutdownTimeout)??;
+        self.claim = None;
         Ok(())
     }
 

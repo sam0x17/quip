@@ -212,9 +212,10 @@ impl ManagedOmlxPlan {
     /// sends to the first. oMLX's idle timeout is off, its SSD cache is on in
     /// a directory of the probe generation, it listens on an ephemeral port
     /// even when the settings pin one, and its key is its own. Nothing routes
-    /// chats to it. The engine inherits the probe's engine lease. A count
-    /// this Mac's memory does not allow is refused before anything is
-    /// staged.
+    /// chats to it. The engine inherits the probe's engine lease and holds
+    /// the probe's engine claim until it has stopped, so a second probe
+    /// engine is refused while it runs. A count this Mac's memory does not
+    /// allow is refused before anything is staged.
     pub async fn start_probe(
         &self,
         probe: &ProbeGenerations,
@@ -222,6 +223,9 @@ impl ManagedOmlxPlan {
         context_tokens: u32,
     ) -> RuntimeResult<OmlxEngine> {
         check_capacity(instances, self.host_memory_bytes).map_err(engine_error)?;
+        // One engine at a time: the lease keeps production out, not an
+        // earlier probe engine that has not stopped.
+        let claim = probe.claim_engine().map_err(engine_error)?;
         let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
             .map_err(engine_error)?;
         let mut attempts = 0;
@@ -248,7 +252,10 @@ impl ManagedOmlxPlan {
                 .launch_with_lease(&self.managed.python, Some(probe.lease()?))
                 .await
             {
-                Ok(engine) => return Ok(engine),
+                Ok(mut engine) => {
+                    engine.probe = Some(claim);
+                    return Ok(engine);
+                }
                 Err(OmlxError::AddressInUse) if attempts < 5 => {
                     let _ = fs::remove_dir_all(&generation);
                 }
@@ -662,7 +669,14 @@ mod tests {
         let status = engine.status().await.unwrap().unwrap();
         assert_eq!(status.discovered_models, 1);
 
-        // Production cannot start beside the probe engine.
+        // Neither a second probe engine nor production can start beside the
+        // probe engine.
+        assert!(
+            plan.start_probe(&probe, NonZeroU32::MIN, 262_144)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 1);
         assert!(matches!(
             engine_lease(&lease_directory),
             Err(OmlxError::PreviousEngineAlive)
@@ -678,7 +692,14 @@ mod tests {
             "no production generation was staged"
         );
 
+        // Once it has stopped, the next probe engine starts.
         engine.stop(true).await.unwrap();
+        let mut next = plan
+            .start_probe(&probe, NonZeroU32::MIN, 131_072)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 2);
+        next.stop(true).await.unwrap();
         probe.finish().unwrap();
         assert!(!lease_directory.join("probe-run-7").exists());
     }
