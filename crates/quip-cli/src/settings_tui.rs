@@ -592,6 +592,7 @@ async fn start_probe(client: &mut Client, scope: CapacityScope) -> Result<String
         wait_seconds: None,
         include_offload: false,
         trigger: CapacityTrigger::Explicit,
+        allow_partial_offload: false,
     });
     match client
         .request(ClientAction::Capacity(Box::new(request)))
@@ -2066,6 +2067,7 @@ mod tests {
                 wait_seconds: None,
                 include_offload: false,
                 trigger: CapacityTrigger::Explicit,
+                allow_partial_offload: false,
             })
         );
     }

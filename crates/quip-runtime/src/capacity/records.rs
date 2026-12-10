@@ -346,11 +346,27 @@ pub struct ProbeAlternative {
     pub resident_bytes: Option<u64>,
 }
 
+/// How the reason of the alternative `quip probe --allow-partial-offload`
+/// measures starts: `with CPU spill: 262,144 passed, recall exact, …`.
+pub const PARTIAL_OFFLOAD_ALTERNATIVE: &str = "with CPU spill";
+
 impl ProbeAlternative {
     /// Whether this alternative was validated at its own profile, so the
     /// run wrote it a candidate receipt.
     pub fn is_validated(&self) -> bool {
         self.measured && self.available && self.context_tokens.is_some()
+    }
+
+    /// The context a load with part of the model on the CPU held, which a
+    /// receipt never applies: with `allow_partial_offload` a context pin
+    /// may use it.
+    pub fn is_partial_offload(&self) -> bool {
+        self.instances.is_none()
+            && self.ple_ssd_offload.is_none()
+            && self
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with(PARTIAL_OFFLOAD_ALTERNATIVE))
     }
 }
 

@@ -53,14 +53,16 @@ pub(crate) struct ProbeArgs {
     context_only: bool,
     /// Recompute the instance recommendation and measure only when an
     /// automatic count would change. On Linux, report the one-instance bound.
-    #[arg(long, conflicts_with_all = ["dry_run", "include_offload", "resume"])]
+    #[arg(long, conflicts_with_all = [
+        "dry_run", "include_offload", "allow_partial_offload", "resume",
+    ])]
     instances_only: bool,
     /// Print the host facts, eligibility, receipt state, pins and predicted
     /// decision without starting the daemon or an engine.
     #[arg(long, conflicts_with_all = [
-        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
-        "at_turn_boundary", "at_request_boundary", "wait", "resume", "cancel", "status", "yes",
-        "unpin",
+        "context_only", "instances_only", "dry_run", "apply", "include_offload",
+        "allow_partial_offload", "when_idle", "at_turn_boundary", "at_request_boundary", "wait",
+        "resume", "cancel", "status", "yes", "unpin",
     ])]
     plan: bool,
     /// Measure and keep the result as a candidate for `--apply` without
@@ -70,13 +72,20 @@ pub(crate) struct ProbeArgs {
     /// Apply the candidate a dry run kept, while it still matches this host
     /// and profile.
     #[arg(long, value_name = "RUN", conflicts_with_all = [
-        "context_only", "instances_only", "dry_run", "include_offload", "resume",
+        "context_only", "instances_only", "dry_run", "include_offload", "allow_partial_offload",
+        "resume",
     ])]
     apply: Option<String>,
     /// Also validate PLE SSD offload on a Mac when the settings do not pin
     /// it.
     #[arg(long)]
     include_offload: bool,
+    /// On managed llama.cpp, also measure the next context above the
+    /// ceiling with part of the model on the CPU. The receipt keeps the
+    /// ceiling measured entirely on the GPU; the larger context is reported
+    /// for a context pin with `capacity.allow_partial_offload`.
+    #[arg(long, conflicts_with = "include_offload")]
+    allow_partial_offload: bool,
     /// Start only once no turn runs and no inference is active.
     #[arg(long, conflicts_with_all = ["at_turn_boundary", "at_request_boundary"])]
     when_idle: bool,
@@ -98,14 +107,16 @@ pub(crate) struct ProbeArgs {
     resume: bool,
     /// Cancel the running probe; production comes back with its limits.
     #[arg(long, conflicts_with_all = [
-        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
-        "at_turn_boundary", "at_request_boundary", "wait", "resume", "status", "yes", "unpin",
+        "context_only", "instances_only", "dry_run", "apply", "include_offload",
+        "allow_partial_offload", "when_idle", "at_turn_boundary", "at_request_boundary", "wait",
+        "resume", "status", "yes", "unpin",
     ])]
     cancel: bool,
     /// Print the capacity in use and the latest run.
     #[arg(long, conflicts_with_all = [
-        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
-        "at_turn_boundary", "at_request_boundary", "wait", "resume", "yes", "unpin",
+        "context_only", "instances_only", "dry_run", "apply", "include_offload",
+        "allow_partial_offload", "when_idle", "at_turn_boundary", "at_request_boundary", "wait",
+        "resume", "yes", "unpin",
     ])]
     status: bool,
     /// Accept a proposal, such as removing a historical pin, without asking.
@@ -119,8 +130,8 @@ pub(crate) struct ProbeArgs {
     /// context_tokens of 8192 or 32768, or one equal to the measurement, and
     /// a Mac's instances = 1. A busy daemon is retried for --wait.
     #[arg(long, conflicts_with_all = [
-        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
-        "at_turn_boundary", "at_request_boundary", "resume",
+        "context_only", "instances_only", "dry_run", "apply", "include_offload",
+        "allow_partial_offload", "when_idle", "at_turn_boundary", "at_request_boundary", "resume",
     ])]
     unpin: bool,
     /// Write the follower's lines to standard error, so that `quip doctor
@@ -227,6 +238,9 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
     if args.resume {
         check_resumable(paths)?;
     }
+    if args.allow_partial_offload && !runs_llama(&load_settings(paths)?) {
+        return Err(PARTIAL_OFFLOAD_LLAMA_ONLY.into());
+    }
     let mut client = DaemonCapacity(connect(paths).await?);
     let terminal = !args.json
         && !args.lines_on_stderr
@@ -256,6 +270,12 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         return Ok(());
     };
     let run = status.run.as_ref();
+    if args.allow_partial_offload
+        && !args.json
+        && let Some(line) = run.and_then(|run| partial_offload_line(paths, run))
+    {
+        output.line(&line)?;
+    }
     // `--cancel` succeeded once the run has ended, however it ended; a
     // phase this client does not know may not be an end.
     let code = match run {
@@ -295,6 +315,59 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         }
     }
     finish(code)
+}
+
+const PARTIAL_OFFLOAD_LLAMA_ONLY: &str = "--allow-partial-offload applies to managed llama.cpp \
+     only; oMLX keeps the whole model in unified memory";
+
+fn runs_llama(settings: &Settings) -> bool {
+    matches!(
+        settings.execution,
+        quip_runtime::settings::ExecutionSettings::ManagedLlamaCpp(_)
+    )
+}
+
+/// What `--allow-partial-offload` measured, from the report of `run`: the
+/// context a load partly on the CPU held, and how to use it.
+fn partial_offload_line(paths: &RuntimePaths, run: &CapacityRun) -> Option<String> {
+    if !matches!(run.phase, CapacityPhase::Applied | CapacityPhase::Proposed) {
+        return None;
+    }
+    let settings = load_settings(paths).ok()?;
+    let target = CapacityTarget::for_installation(&settings, &paths.config)?;
+    let report = quip_runtime::capacity::read_report(
+        &paths.state,
+        &target.profile.backend,
+        &target.profile.model,
+    )
+    .ok()
+    .flatten()
+    .filter(|report| report.run_id == run.run_id)?;
+    partial_offload_text(&report)
+}
+
+/// The line for the partial-offload alternative of `report`, if it has
+/// one.
+fn partial_offload_text(report: &quip_runtime::capacity::CapacityProbeReport) -> Option<String> {
+    let alternative = report
+        .alternatives
+        .iter()
+        .find(|alternative| alternative.is_partial_offload())?;
+    let reason = alternative.reason.as_deref()?;
+    let mut line = format!(
+        "Partial offload: {reason}. The receipt keeps {} tokens, measured entirely on the GPU.",
+        grouped(report.decision.context_tokens)
+    );
+    if reason.contains(" passed") {
+        let tokens = alternative.context_tokens?;
+        line.push_str(&format!(
+            " To use {} tokens, run `quip settings set capacity.allow_partial_offload true` and \
+             pin context_tokens = {tokens} with `quip settings edit`; replies at that depth are \
+             slower.",
+            grouped(tokens)
+        ));
+    }
+    Some(line)
 }
 
 /// What a run does while `quip engine stop` keeps production stopped.
@@ -625,6 +698,7 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
             dry_run: args.dry_run,
             wait_seconds: args.wait,
             include_offload: args.include_offload,
+            allow_partial_offload: args.allow_partial_offload,
             trigger: if args.setup {
                 CapacityTrigger::Setup
             } else {
@@ -778,6 +852,8 @@ fn specific_request(args: &ProbeArgs) -> Option<&'static str> {
         Some("`--context-only`")
     } else if args.include_offload {
         Some("`--include-offload`")
+    } else if args.allow_partial_offload {
+        Some("`--allow-partial-offload`")
     } else {
         None
     }

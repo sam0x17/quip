@@ -702,6 +702,19 @@ async fn a_spilled_probe_load_is_unloaded_and_fails_with_its_placement() {
     assert!(harness.fake.with(|state| state.chats.is_empty()));
 }
 
+/// A router measuring partial offload keeps a spilled load and reports its
+/// placement, so the probe can validate the context it holds.
+#[tokio::test]
+async fn a_partial_offload_probe_keeps_a_spilled_load_with_its_placement() {
+    let mut harness = Harness::new(SPILLED_RSS_KIB).await;
+    let warmup = harness.prompt(4_096).await;
+    harness.oracle = harness.oracle.with_partial_offload(true);
+    let load = harness.oracle.load(&warmup).await.unwrap();
+    assert_eq!(load.placement.verdict, PlacementVerdict::Spilled);
+    assert_eq!(load.placement.signals, [PlacementSignal::RssFile]);
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
+
 #[test]
 fn router_memory_reads_only_the_named_model_s_figures() {
     let models = |memory: serde_json::Value| {

@@ -75,6 +75,11 @@ pub struct CapacityProbeRequest {
     pub include_offload: bool,
     #[serde(default)]
     pub trigger: CapacityTrigger,
+    /// Also measure, on managed llama.cpp, the context a load with part of
+    /// the model on the CPU holds, as an alternative the receipt does not
+    /// apply. A daemon before this field measures without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_partial_offload: bool,
 }
 
 /// What a probe measures.

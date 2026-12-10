@@ -183,6 +183,7 @@ impl Probe {
                 wait_seconds: None,
                 include_offload: false,
                 trigger: CapacityTrigger::Explicit,
+                allow_partial_offload: false,
             })
         };
         let (command, view) = match argument {
@@ -239,6 +240,7 @@ impl Probe {
                             wait_seconds: None,
                             include_offload: false,
                             trigger: CapacityTrigger::Explicit,
+                            allow_partial_offload: false,
                         }),
                         None,
                     );
@@ -498,6 +500,7 @@ impl Modal {
             wait_seconds: None,
             include_offload: self.include_offload,
             trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
         })
     }
 

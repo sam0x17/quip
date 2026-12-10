@@ -21,6 +21,7 @@ fn capacity_commands_have_stable_wire_forms() {
             wait_seconds: Some(120),
             include_offload: true,
             trigger: CapacityTrigger::Setup,
+            allow_partial_offload: true,
         }),
         json!({"type": "start", "data": {
             "scope": "context_only",
@@ -29,8 +30,13 @@ fn capacity_commands_have_stable_wire_forms() {
             "wait_seconds": 120,
             "include_offload": true,
             "trigger": "setup",
+            "allow_partial_offload": true,
         }}),
     );
+    // Without the partial offload step the field is left out, so a daemon
+    // from before it reads the request unchanged.
+    let plain = serde_json::to_value(CapacityProbeRequest::default()).unwrap();
+    assert!(plain.get("allow_partial_offload").is_none(), "{plain}");
     round_trip(
         &CapacityCommand::Apply(CapacityApplyRequest {
             run_id: "0123-abcd".into(),

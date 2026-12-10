@@ -165,6 +165,7 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
             wait_seconds: None,
             include_offload: true,
             trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
         }
     );
     let screen = drawn_screen(&mut app, 110, 40);
@@ -320,6 +321,7 @@ fn probe_subcommands_map_to_the_cli_flags() {
             wait_seconds: None,
             include_offload: false,
             trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
         })
     };
     for (argument, expected, modal) in [

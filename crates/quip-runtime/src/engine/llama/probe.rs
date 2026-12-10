@@ -128,6 +128,9 @@ pub struct ProbeRouter {
     preset_digest: String,
     /// Reads the GPU before each load; `None` for the CPU fixture profile.
     gpu: Option<GpuRead>,
+    /// The preset lets llama.cpp fit the model, so a load may put part of it
+    /// on the CPU (`--allow-partial-offload`).
+    partial_offload: bool,
     /// Given back once the router's process group has exited.
     claim: Option<ProbeEngineClaim>,
 }
@@ -187,6 +190,7 @@ impl ProbeRouter {
             placement: config.placement,
             preset_digest,
             gpu,
+            partial_offload: config.allow_partial_offload,
             claim: probe_claim,
         };
         // The router leads its own process group, which its measure child
@@ -240,7 +244,8 @@ impl ProbeRouter {
             reports,
             self.endpoint.clone(),
             PROBE_TIMING,
-        )?;
+        )?
+        .with_partial_offload(self.partial_offload);
         Ok(match &self.gpu {
             Some(gpu) => oracle.with_gpu(gpu.clone()),
             None => oracle,
@@ -471,6 +476,8 @@ pub struct LlamaOracle {
     gpu: Option<GpuRead>,
     provider: OpenAiProvider,
     timing: ProbeTiming,
+    /// A load off the GPU is the measurement, not a failure.
+    partial_offload: bool,
 }
 
 impl LlamaOracle {
@@ -499,7 +506,15 @@ impl LlamaOracle {
             gpu: None,
             provider,
             timing,
+            partial_offload: false,
         })
+    }
+
+    /// Keep a load whatever its placement, for a router whose preset lets
+    /// llama.cpp fit the model; the load reports the placement it found.
+    pub(super) fn with_partial_offload(mut self, partial_offload: bool) -> Self {
+        self.partial_offload = partial_offload;
+        self
     }
 
     /// Check each load against the GPU `gpu` reads first.
@@ -670,7 +685,8 @@ impl Oracle for LlamaOracle {
     /// Load the model explicitly, check its placement, read the router's
     /// memory figures and answer `warmup`. The GPU is checked first, and a
     /// load it refuses fails with [`OracleError::Gpu`] without a load
-    /// request. A load that is not on the GPU in full is unloaded and fails.
+    /// request. A load that is not on the GPU in full is unloaded and fails,
+    /// unless the router measures partial offload.
     async fn load(&mut self, warmup: &RecallPrompt) -> Result<LlamaLoad, OracleError> {
         let (mark, started) = self.request_load().await?;
         self.wait_loaded(started).await?;
@@ -684,7 +700,7 @@ impl Oracle for LlamaOracle {
         let verdict = placement::classify(self.placement.expected(), report, rss_file, None);
         let facts = self.facts(verdict, report, rss_file);
         let memory = self.memory().await;
-        if verdict != Verdict::Full {
+        if verdict != Verdict::Full && !self.partial_offload {
             self.unload().await;
             return Err(OracleError::Placement {
                 facts,

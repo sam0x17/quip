@@ -76,6 +76,11 @@ impl DaemonMeasurement {
             .map_err(|error| error.to_string())?;
         let seed = seed(run_id);
         match &*plan {
+            EnginePlan::Omlx(_) if request.allow_partial_offload => Err(
+                "partial offload applies to managed llama.cpp only; oMLX keeps the whole model \
+                 in unified memory"
+                    .into(),
+            ),
             EnginePlan::Omlx(omlx) => {
                 let spec = config.probe_recall_spec(
                     seed,
@@ -192,6 +197,7 @@ impl DaemonMeasurement {
                     prediction,
                     last_swap_out_bytes,
                     qualified_gpu,
+                    partial_offload: request.allow_partial_offload,
                 };
                 let engines = LlamaProbeEngines {
                     plan: plan.clone(),

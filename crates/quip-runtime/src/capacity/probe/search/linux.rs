@@ -75,6 +75,9 @@ pub enum LoadPurpose {
     StepUp,
     /// A reload at the context to validate.
     Validation,
+    /// The step above the ceiling with llama.cpp's fit, which may put part
+    /// of the model on the CPU (`--allow-partial-offload`).
+    PartialOffload,
 }
 
 impl LoadPurpose {
@@ -84,6 +87,7 @@ impl LoadPurpose {
             Self::SecondPoint => "second point",
             Self::StepUp => "step up",
             Self::Validation => "validation",
+            Self::PartialOffload => "partial offload",
         }
     }
 }

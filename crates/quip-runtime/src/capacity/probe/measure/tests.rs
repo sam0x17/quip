@@ -379,6 +379,12 @@ struct LinuxScript {
     placements: Vec<(usize, Placed)>,
     load_twists: Vec<(usize, Twist)>,
     ask_twists: Vec<(usize, Twist)>,
+    /// `--allow-partial-offload`: a router started for it fits a load
+    /// that does not fit the GPU with part of the model on the CPU.
+    partial_offload: bool,
+    /// Decode of a load partly on the CPU, near the start and at depth, as
+    /// a share of the same on the GPU.
+    spilled_decode_percent: u64,
 }
 
 /// How a simulated router reports a load's placement.
@@ -419,6 +425,8 @@ impl Default for LinuxScript {
             placements: Vec::new(),
             load_twists: Vec::new(),
             ask_twists: Vec::new(),
+            partial_offload: false,
+            spilled_decode_percent: 60,
         }
     }
 }
@@ -436,6 +444,10 @@ struct LinuxWorld {
     clock: Arc<ManualClock>,
     cancel: ProbeCancel,
     running: Option<u64>,
+    /// The running router lets llama.cpp fit the model.
+    partial: bool,
+    /// The running load is partly on the CPU.
+    spilled: bool,
     worker_vram: Option<u64>,
     foreign: bool,
     /// Every load's context and whether it fit.
@@ -512,6 +524,8 @@ impl ProbeEngines for Routers {
         let mut world = lock(&self.0);
         world.starts += 1;
         world.running = Some(spec.context_tokens);
+        world.partial = spec.partial_offload;
+        world.spilled = false;
         world.worker_vram = None;
         Ok(StartedEngine {
             session: Router(Arc::clone(&self.0)),
@@ -557,6 +571,20 @@ impl ProbeSession for Router {
                 *placed
             });
         world.loads.push((context, fits));
+        if !fits && world.partial {
+            // llama.cpp's fit keeps 1 GiB free and puts the rest on the CPU.
+            world.spilled = true;
+            world.worker_vram = Some((world.script.idle_free_mib - 1_024) * MIB);
+            let shallow =
+                world.script.shallow_decode * world.script.spilled_decode_percent as f64 / 100.0;
+            return Ok(Loaded {
+                load_time: Duration::from_secs(3),
+                warmup: answer(11_264, true, 7_000.0, shallow),
+                guard_ceiling_bytes: None,
+                worker_pid: Some(WORKER_PID),
+                placement: Some(placement(PlacementVerdict::Spilled)),
+            });
+        }
         if !fits {
             return Err(OracleError::LoadFailed { exit_code: 1 });
         }
@@ -593,7 +621,12 @@ impl ProbeSession for Router {
         world
             .clock
             .advance(Duration::from_secs_f64(prompt as f64 / 7_000.0));
-        let deep = world.script.shallow_decode * world.script.deep_percent as f64 / 100.0;
+        let spilled = if world.spilled {
+            world.script.spilled_decode_percent as f64 / 100.0
+        } else {
+            1.0
+        };
+        let deep = world.script.shallow_decode * spilled * world.script.deep_percent as f64 / 100.0;
         Ok(answer(prompt, true, 7_000.0, deep))
     }
 }
@@ -616,6 +649,8 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
         clock: Arc::clone(&clock),
         cancel: ProbeCancel::new(),
         running: None,
+        partial: false,
+        spilled: false,
         worker_vram: None,
         foreign: false,
         loads: Vec::new(),
@@ -634,6 +669,7 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
             prediction: script.prediction,
             last_swap_out_bytes: None,
             qualified_gpu,
+            partial_offload: script.partial_offload,
         },
     );
     LinuxProbe { world, measurement }
@@ -1723,6 +1759,118 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
         );
         assert_eq!(lock(&probe.world).running, None);
     }
+}
+
+/// `--allow-partial-offload` measures the ceiling entirely on the GPU,
+/// then loads a third more, 262,144 tokens, with llama.cpp's fit and
+/// validates it. The receipt keeps the full-offload ceiling; the spilled
+/// context is an alternative with its recall and decode at depth, which
+/// writes no candidate. Another GPU job during that step only says it was
+/// not measured.
+#[tokio::test]
+async fn partial_offload_measures_a_spilled_context_beside_the_full_offload_ceiling() {
+    assert_eq!(
+        crate::capacity::probe::measure::partial_offload_context(184_320, MODEL_LIMIT),
+        Some(262_144)
+    );
+    assert_eq!(
+        crate::capacity::probe::measure::partial_offload_context(MODEL_LIMIT, MODEL_LIMIT),
+        None
+    );
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        partial_offload: true,
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-spill", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(loads(&probe.world), [(184_320, true), (262_144, false)]);
+    assert_eq!(
+        lock(&probe.world).asks,
+        [
+            184_320 - VALIDATION_MARGIN_TOKENS,
+            262_144 - VALIDATION_MARGIN_TOKENS
+        ]
+    );
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 184_320);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let spill: Vec<_> = report
+        .alternatives
+        .iter()
+        .filter(|alternative| alternative.is_partial_offload())
+        .collect();
+    let [spill] = spill.as_slice() else {
+        panic!("one partial offload alternative: {:?}", report.alternatives);
+    };
+    assert_eq!(spill.context_tokens, Some(262_144));
+    assert!(!spill.is_validated());
+    // 108 tokens/s at depth entirely on the GPU, 65 with part on the CPU.
+    assert_eq!(
+        spill.reason.as_deref(),
+        Some("with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at depth (−40%)")
+    );
+    let load = report
+        .steps
+        .iter()
+        .find(|step| step.kind == ProbeStepKind::Load && step.context_tokens == Some(262_144))
+        .unwrap();
+    assert_eq!(load.outcome, ProbeStepOutcome::Passed);
+    assert_eq!(
+        load.placement.as_ref().unwrap().verdict,
+        PlacementVerdict::Spilled
+    );
+    // Only the run's own profile is a candidate; the spill is none.
+    assert!(
+        crate::capacity::read_candidate(&state, "linux-spill")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(lock(&probe.world).running, None);
+
+    let (_busy_root, busy) = crate::capacity::tests::state();
+    let state = busy;
+    let mut probe = linux_probe(LinuxScript {
+        partial_offload: true,
+        foreign_at_load: Some(1),
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-spill-busy", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 184_320);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let spill = report
+        .alternatives
+        .iter()
+        .find(|alternative| alternative.is_partial_offload())
+        .unwrap();
+    assert!(
+        spill
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("with CPU spill: not measured: Stopped the capacity probe"),
+        "{spill:?}"
+    );
+    assert_eq!(lock(&probe.world).running, None);
 }
 
 #[tokio::test]

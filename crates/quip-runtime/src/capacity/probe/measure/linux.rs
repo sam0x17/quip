@@ -6,8 +6,9 @@ use super::{
     rate,
 };
 use crate::capacity::{
-    OverheadPoint, PlacementFacts, PlacementVerdict, ProbeConditions, ProbeMeasurements, ProbeStep,
-    ProbeStepKind, ProbeStepOutcome, QuantizationCandidate, VramFit, grouped,
+    OverheadPoint, PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementVerdict, ProbeAlternative,
+    ProbeConditions, ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    QuantizationCandidate, VramFit, grouped,
     plan::{GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances},
     probe::{
         Abort, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts, LoadMeter,
@@ -27,6 +28,20 @@ use std::{
 
 /// The largest output Linux plans: `min(32,768, C / 8)`.
 const LINUX_MAX_OUTPUT_TOKENS: u64 = 32_768;
+/// The partial-offload step loads at a multiple of this above the
+/// ceiling.
+const PARTIAL_OFFLOAD_STEP_TOKENS: u64 = 65_536;
+
+/// The context `--allow-partial-offload` measures above the full-offload
+/// `ceiling`: a third more, rounded up to a multiple of 65,536 and at most
+/// the model limit, so 184,320 measures 262,144. `None` once the ceiling is
+/// the model limit.
+pub fn partial_offload_context(ceiling: u64, model_limit: u64) -> Option<u64> {
+    let context = (ceiling.saturating_mul(4) / 3)
+        .next_multiple_of(PARTIAL_OFFLOAD_STEP_TOKENS)
+        .min(model_limit);
+    (context > ceiling).then_some(context)
+}
 
 /// What a Linux measurement starts from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +61,10 @@ pub struct LinuxProbeInputs {
     /// The GPU is a qualified model. A measurement on a GPU that
     /// `allow_unqualified_gpu` accepted says so in its receipt's method.
     pub qualified_gpu: bool,
+    /// `--allow-partial-offload`: after the full-offload ceiling, also
+    /// measure the next context with llama.cpp's fit, which may put part of
+    /// the model on the CPU, as an alternative the receipt does not apply.
+    pub partial_offload: bool,
 }
 
 /// Measures a GPU's ceiling with probe llama.cpp routers, one load each.
@@ -113,11 +132,17 @@ where
     /// The gate, at most four loads, and two validations.
     const STEPS: u32 = 1 + MAX_LINUX_LOADS + MAX_LINUX_VALIDATIONS;
 
+    /// The steps, with a load and a validation more for partial offload.
+    fn steps(&self) -> u32 {
+        Self::STEPS + if self.inputs.partial_offload { 2 } else { 0 }
+    }
+
     fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
-        self.state.progress = (self.state.progress + 1).min(Self::STEPS);
+        let steps = self.steps();
+        self.state.progress = (self.state.progress + 1).min(steps);
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
-            steps: Self::STEPS,
+            steps,
             detail,
             eta,
             notice: self.state.notice.take(),
@@ -150,8 +175,9 @@ where
     /// Start a router at `context`, load the model and measure the
     /// worker's VRAM and the GPU's free memory after the short request.
     /// A load passes only when its placement was verified entirely on the
-    /// GPU (design section 5.5a); `expected_vram` is what the search
-    /// predicted for it.
+    /// GPU (design section 5.5a), except the partial-offload step's, whose
+    /// router lets llama.cpp fit the model; `expected_vram` is what the
+    /// search predicted for it.
     async fn load(
         &mut self,
         stepper: &Stepper<S>,
@@ -172,13 +198,14 @@ where
             ),
             Some(eta),
         );
+        let partial = purpose == LoadPurpose::PartialOffload;
         let started = self
             .engines
             .start(EngineSpec {
                 context_tokens: context,
                 instances: 1,
                 ple_ssd_offload: false,
-                partial_offload: false,
+                partial_offload: partial,
             })
             .await
             .map_err(|error| End::Failed(format!("the probe router did not start: {error}")))?;
@@ -234,6 +261,18 @@ where
                 placement.gpu_free_bytes = free.or(placement.gpu_free_bytes);
                 let verdict = placement.verdict;
                 step.placement = Some(placement);
+                if partial {
+                    // Placement is what this step measures, not a failure.
+                    step.first_token_ms = loaded.warmup.first_token.map(millis);
+                    step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
+                    self.state.steps.push(step);
+                    self.state.loaded_at = Some(context);
+                    self.state.shallow = loaded.warmup.decode_tokens_per_second();
+                    return Ok(LinuxLoad::Measured {
+                        vram_bytes: vram.unwrap_or_default(),
+                        free_bytes: free.unwrap_or_default(),
+                    });
+                }
                 if verdict != PlacementVerdict::Full {
                     // In the probe, anything other than a load verified
                     // entirely on the GPU fails the load.
@@ -415,6 +454,95 @@ where
         }
     }
 
+    /// With `--allow-partial-offload`, load the context above the
+    /// full-offload `ceiling` that [`partial_offload_context`] names with
+    /// llama.cpp's fit and validate it as the ceiling was. The result is an
+    /// alternative the receipt does not apply; whatever stops the step
+    /// other than a cancel is said in it instead of ending the run, whose
+    /// ceiling is already measured. `deep` is the ceiling's decode at
+    /// depth.
+    async fn partial_offload(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+        ceiling: u64,
+        deep: Option<f64>,
+    ) -> Result<Option<ProbeAlternative>, End> {
+        let Some(context) = partial_offload_context(ceiling, self.inputs.model_limit) else {
+            return Ok(None);
+        };
+        let tokens = grouped(context);
+        let measured = async {
+            let load = self
+                .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
+                .await?;
+            if !matches!(load, LinuxLoad::Measured { .. }) {
+                return Ok(format!("{tokens} did not load"));
+            }
+            if !self.validate(stepper, cx, context).await? {
+                let why = self
+                    .state
+                    .steps
+                    .last()
+                    .and_then(|step| step.detail.clone())
+                    .map(|detail| format!(" ({detail})"))
+                    .unwrap_or_default();
+                return Ok(format!("{tokens} failed its validation{why}"));
+            }
+            let spilled = self
+                .state
+                .steps
+                .iter()
+                .rev()
+                .find(|step| {
+                    step.kind == ProbeStepKind::Load && step.context_tokens == Some(context)
+                })
+                .and_then(|step| step.placement.as_ref())
+                .is_none_or(|placement| placement.verdict != PlacementVerdict::Full);
+            let decode = self
+                .state
+                .steps
+                .last()
+                .and_then(|step| step.decode_tokens_per_second);
+            let mut text = format!("{tokens} passed, recall exact");
+            if let Some(decode) = decode {
+                text.push_str(&format!(", decode {decode} tokens/s at depth"));
+                if let Some(deep) = deep.filter(|deep| *deep > 0.0) {
+                    let change = (f64::from(decode) / deep - 1.0) * 100.0;
+                    text.push_str(&format!(
+                        " ({}{:.0}%)",
+                        if change < 0.0 { "−" } else { "+" },
+                        change.abs()
+                    ));
+                }
+            }
+            if !spilled {
+                text.push_str("; the load still fit entirely on the GPU");
+            }
+            Ok(text)
+        }
+        .await;
+        self.stop_engine(cx).await;
+        let text = match measured {
+            Ok(text) => text,
+            Err(End::Cancelled) => return Err(End::Cancelled),
+            Err(End::OutOfTime) => "not measured: the probe's time budget ran out".into(),
+            Err(End::Deferred(_, detail) | End::Failed(detail)) => {
+                format!("not measured: {detail}")
+            }
+        };
+        Ok(Some(ProbeAlternative {
+            instances: None,
+            ple_ssd_offload: None,
+            quantization: Some(self.inputs.quantization.clone()),
+            available: false,
+            measured: true,
+            context_tokens: Some(context),
+            reason: Some(format!("{PARTIAL_OFFLOAD_ALTERNATIVE}: {text}")),
+            resident_bytes: None,
+        }))
+    }
+
     fn record_points(
         &self,
         cx: &mut MeasureContext<'_>,
@@ -566,6 +694,13 @@ where
             method_summary.push_str(&format!(", decode {deep} of {shallow} tokens/s"));
         }
         method_summary.push(')');
+        let mut alternatives = plan.alternatives;
+        if self.inputs.partial_offload {
+            let deep = passed
+                .and_then(|step| step.decode_tokens_per_second)
+                .map(f64::from);
+            alternatives.extend(self.partial_offload(stepper, cx, context, deep).await?);
+        }
         Ok(ProbeResult {
             context_tokens: context,
             output_tokens: u32::try_from((context / 8).min(LINUX_MAX_OUTPUT_TOKENS))
@@ -577,7 +712,7 @@ where
             validated: true,
             limited_by: result.limited_by,
             reasons: plan.reasons,
-            alternatives: plan.alternatives,
+            alternatives,
             quantizations: self.inputs.quantizations.clone(),
             steps: std::mem::take(&mut self.state.steps),
             conditions: ProbeConditions {

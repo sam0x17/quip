@@ -45,6 +45,7 @@ fn flags_parse_and_conflicting_ones_are_refused() {
         &["--unpin", "--yes", "--json"],
         &["--unpin", "--yes", "--wait", "90s"],
         &["--plan", "--json"],
+        &["--allow-partial-offload", "--dry-run", "--context-only"],
     ] {
         assert!(parse(ok).is_ok(), "{ok:?}");
     }
@@ -67,8 +68,12 @@ fn flags_parse_and_conflicting_ones_are_refused() {
         &["--wait", "0"],
         &["--wait", "5d"],
         &["--wait", "ten"],
-        // C10 adds it; until then it is absent rather than ignored.
-        &["--allow-partial-offload"],
+        &["--allow-partial-offload", "--plan"],
+        &["--allow-partial-offload", "--include-offload"],
+        &["--allow-partial-offload", "--apply", "r"],
+        &["--allow-partial-offload", "--instances-only"],
+        &["--allow-partial-offload", "--cancel"],
+        &["--allow-partial-offload", "--unpin"],
     ] {
         assert!(parse(refused).is_err(), "{refused:?} was accepted");
     }
@@ -102,8 +107,15 @@ fn the_request_follows_the_flags() {
             wait_seconds: Some(120),
             include_offload: true,
             trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
         }
     );
+    let CapacityCommand::Start(request) =
+        start_command(&parse(&["--allow-partial-offload"]).unwrap())
+    else {
+        panic!("a start");
+    };
+    assert!(request.allow_partial_offload);
     assert_eq!(
         start_command(&parse(&["--apply", "r7", "--at-request-boundary"]).unwrap()),
         CapacityCommand::Apply(CapacityApplyRequest {
@@ -599,6 +611,7 @@ async fn another_clients_probe_is_followed_only_when_it_does_what_was_asked() {
         &["--apply", "r7"],
         &["--context-only"],
         &["--include-offload"],
+        &["--allow-partial-offload"],
     ] {
         let followed = attempt(args, vec![Ok(measuring())], Mode::Lines, Presses(0)).await;
         assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");
@@ -850,3 +863,75 @@ fn unpin_names_only_pins_earlier_setups_wrote() {
 
 mod setup;
 mod unpin;
+
+/// `--allow-partial-offload` is refused on a Mac before the daemon is
+/// asked, and its result names the spilled context and how to use it.
+#[tokio::test]
+async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
+    let (_root, paths) = unpin::installed(omlx(None));
+    let error = super::run(&paths, &parse(&["--allow-partial-offload"]).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), PARTIAL_OFFLOAD_LLAMA_ONLY);
+
+    let alternative = |reason: &str| quip_runtime::capacity::ProbeAlternative {
+        instances: None,
+        ple_ssd_offload: None,
+        quantization: Some("Q3_K_M".into()),
+        available: false,
+        measured: true,
+        context_tokens: Some(262_144),
+        reason: Some(reason.into()),
+        resident_bytes: None,
+    };
+    let mut report: quip_runtime::capacity::CapacityProbeReport =
+        serde_json::from_value(serde_json::json!({
+            "schema_version": quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            "run_id": "r1",
+            "probe_version": 1,
+            "build": "quip 0.1.0 (unknown)",
+            "measured_at_ms": 1,
+            "duration_ms": 1,
+            "profile": {
+                "host": "sha256:host",
+                "backend": "llama.cpp",
+                "backend_revision": "b13085",
+                "model": "qwen4-abliterated",
+                "weights": "Q3_K_M",
+                "instances": 1,
+                "ple_ssd_offload": false,
+            },
+            "host_facts": [],
+            "conditions": {},
+            "steps": [],
+            "decision": {
+                "context_tokens": 184_320,
+                "output_tokens": 23_040,
+                "instances": 1,
+                "parallel": 1,
+                "ple_ssd_offload": false,
+                "limited_by": "GPU memory",
+                "reasons": [],
+            },
+            "alternatives": [],
+            "quantizations": [],
+        }))
+        .unwrap();
+    assert_eq!(partial_offload_text(&report), None);
+    report.alternatives.push(alternative(
+        "with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at depth (−40%)",
+    ));
+    assert_eq!(
+        partial_offload_text(&report).unwrap(),
+        "Partial offload: with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at \
+         depth (−40%). The receipt keeps 184,320 tokens, measured entirely on the GPU. To use \
+         262,144 tokens, run `quip settings set capacity.allow_partial_offload true` and pin \
+         context_tokens = 262144 with `quip settings edit`; replies at that depth are slower."
+    );
+    report.alternatives[0] = alternative("with CPU spill: 262,144 did not load");
+    assert_eq!(
+        partial_offload_text(&report).unwrap(),
+        "Partial offload: with CPU spill: 262,144 did not load. The receipt keeps 184,320 \
+         tokens, measured entirely on the GPU."
+    );
+}

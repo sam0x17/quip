@@ -11,7 +11,7 @@
 mod linux;
 mod mac;
 
-pub use linux::{LinuxMeasurement, LinuxProbeInputs};
+pub use linux::{LinuxMeasurement, LinuxProbeInputs, partial_offload_context};
 pub use mac::{MacMeasurement, MacProbeInputs};
 
 use super::{
