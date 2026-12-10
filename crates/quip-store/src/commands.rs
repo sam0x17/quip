@@ -215,6 +215,7 @@ fn apply_with_waiting(
                     },
                     now,
                 )?;
+                agents::mail_consumed(c, *session_id)?;
             }
             Ok(CommandResult::Node { node, branch })
         }

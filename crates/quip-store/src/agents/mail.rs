@@ -154,6 +154,15 @@ pub(crate) fn validate_context(
     Ok(())
 }
 
+/// Bookkeeping for mail that session `id` has just read, in the transaction
+/// that consumes it. An answer wait whose answer it read is over.
+pub(crate) fn consumed(c: &Connection, id: SessionId) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    turns::retire_read_answer(c, id)
+}
+
 pub(super) fn send(
     c: &Connection,
     actor: AgentActor,

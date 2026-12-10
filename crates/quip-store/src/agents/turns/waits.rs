@@ -256,6 +256,9 @@ pub(in crate::agents) fn recover_registered_wait(
         .then_some(wait.condition))
 }
 
+/// The session's live wait. A retired wait, one left behind by a goal or
+/// branch change, and an answer wait whose answer the session has read are
+/// over.
 pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>> {
     let Some(wait) = last_registration(c, id)? else {
         return Ok(None);
@@ -263,10 +266,39 @@ pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
     if wait.retired
         || wait.goal != goals::active_id(c, id)?
         || session(c, id)?.active_branch != run(c, wait.lease.run_id)?.branch_id
+        || answer_read(c, id, &wait.condition)?
     {
         return Ok(None);
     }
     Ok(Some(wait))
+}
+
+/// Retire the session's answer wait once it has read the answer that
+/// resolves it. The consuming transaction calls this, so a run that reads the
+/// answer before it ends is not woken again for it with nothing new to read.
+pub(in crate::agents) fn retire_read_answer(c: &Connection, id: SessionId) -> Result<()> {
+    if let Some(wait) = last_registration(c, id)?
+        && !wait.retired
+        && answer_read(c, id, &wait.condition)?
+    {
+        retire(c, id)?;
+    }
+    Ok(())
+}
+
+/// Whether `condition` is an answer wait whose answer `id` has consumed.
+fn answer_read(c: &Connection, id: SessionId, condition: &AgentWait) -> Result<bool> {
+    let AgentWait::Answer { correlation_id } = condition else {
+        return Ok(false);
+    };
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail m
+             JOIN mailbox_cursors b ON b.session_id = m.recipient
+         WHERE m.reply_to = ?1 AND m.recipient = ?2 AND m.sequence <= b.consumed
+           AND json_extract(m.record, '$.mail.kind') = 'answer')",
+        params![correlation_id.to_string(), id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn retire(c: &Connection, id: SessionId) -> Result<()> {

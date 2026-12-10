@@ -794,6 +794,12 @@ fn tool_call(
 }
 
 fn settle_wait(fixture: &mut Fixture, lease: RunLease, id: ToolInvocationId) {
+    settle_wait_call(fixture, lease, id);
+    run_state(fixture, lease, RunState::Completed);
+}
+
+/// Settle the wait call and leave its run going.
+fn settle_wait_call(fixture: &mut Fixture, lease: RunLease, id: ToolInvocationId) {
     fixture
         .store
         .execute(
@@ -809,7 +815,6 @@ fn settle_wait(fixture: &mut Fixture, lease: RunLease, id: ToolInvocationId) {
             10,
         )
         .unwrap();
-    run_state(fixture, lease, RunState::Completed);
 }
 
 fn consume_question(fixture: &mut Fixture, lease: RunLease, through: MailSequence) {
@@ -2793,6 +2798,95 @@ fn a_wait_that_resolved_at_once_recovers_as_not_waiting() {
     assert_eq!(
         outcome.structured_content,
         serde_json::json!({"waiting": false, "dependency": wait})
+    );
+}
+
+/// A run that reads the answer to its answer wait before it ends has seen
+/// everything the wait was for. The wait ends in the transaction that reads
+/// the answer, so the finished run is not woken again with nothing to read.
+#[test]
+fn an_answer_wait_ends_when_its_run_reads_the_answer() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run
+        .lease();
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease,
+                },
+                &send(child.id, root, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait_call(&mut fixture, lease, invocation);
+    let answer = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(
+                    root,
+                    child.id,
+                    MailKind::Answer,
+                    Some(question.context.id),
+                    "fixture.txt",
+                ),
+            )
+            .unwrap(),
+    );
+    // Unread, the answer resolves the wait and wakes the child.
+    assert_eq!(fixture.store.agent_wait(child.id).unwrap(), Some(wait));
+    assert!(fixture.store.agent_wake_pending(child.id).unwrap());
+    // The same run reads it, as a continuation does.
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        lease,
+        answer.item.sequence,
+    );
+    assert_eq!(fixture.store.agent_wait(child.id).unwrap(), None);
+    assert!(!fixture.store.agent_wake_pending(child.id).unwrap());
+    assert_eq!(
+        fixture
+            .store
+            .registered_agent_wait(lease, invocation)
+            .unwrap(),
+        Some(false)
+    );
+    run_state(&mut fixture, lease, RunState::Completed);
+    fixture.store.settle_agent_turn(lease.run_id).unwrap();
+    assert!(!candidates(&fixture).contains(&child.id));
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 12)
+            .unwrap()
+            .is_none()
     );
 }
 

@@ -1656,6 +1656,16 @@ async fn user_mail(
     kind: MailKind,
     body: &str,
 ) -> AgentMailEnvelope {
+    user_reply(client, (from, to), (kind, None), body).await
+}
+
+/// Send `body` as the user acting as `from`, replying to `reply_to`.
+async fn user_reply(
+    client: &mut Client,
+    (from, to): (SessionId, SessionId),
+    (kind, reply_to): (MailKind, Option<MailId>),
+    body: &str,
+) -> AgentMailEnvelope {
     let outcome = control(
         client,
         &AgentControlRequest {
@@ -1665,7 +1675,7 @@ async fn user_mail(
                 recipient: to,
                 kind,
                 body: body.into(),
-                reply_to: None,
+                reply_to,
                 attachments: Vec::new(),
             })),
         },
@@ -1851,5 +1861,52 @@ async fn result_mail_is_the_recorded_result() {
     })
     .await;
     assert_eq!(record.result.unwrap().summary, REOPENED);
+    daemon.stop().await;
+}
+
+/// The answer to a registered answer wait can reach the run that registered
+/// it: the wait boundary continues the run for other mail, and the answer
+/// arrives during that continuation. The run reads it and reports, and the
+/// finished child is not woken again with nothing new, which would have it
+/// answer its own report and record that as its result.
+#[tokio::test]
+async fn answer_read_during_a_continuation_starts_no_second_turn() {
+    const UPDATE: &str = "The fixture files moved to fixtures/.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+    let (mut call, _) = next_child_request(&listener).await;
+    ask_parent(&mut call, parent.id).await;
+    let (mut call, _) = next_child_request(&listener).await;
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    let question = question.context.unwrap().id;
+    // An update arrives as the child registers its answer wait, so the wait
+    // boundary continues the run.
+    user_mail(&mut client, (parent.id, child.id), MailKind::Update, UPDATE).await;
+    wait_for_answer(&mut call, question).await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, UPDATE, AgentMailOrigin::User);
+    // The answer arrives while the child responds to the update.
+    let answer = (MailKind::Answer, Some(question));
+    user_reply(&mut client, (parent.id, child.id), answer, ANSWER).await;
+    say(&mut call, "Noted the move.").await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::User);
+    say(&mut call, RESULT).await;
+    // The parent then reads the question. The child does not run again.
+    let mut again = Vec::new();
+    while let Ok((mut call, body)) = timeout(Duration::from_millis(500), request(&listener)).await {
+        if from_child(&body) {
+            again.push(body["messages"].as_array().unwrap().last().cloned());
+            say(&mut call, "Answered myself again.").await;
+        } else {
+            say(&mut call, "Noted.").await;
+        }
+    }
+    let record = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert!(again.is_empty(), "the child ran again after {again:?}");
+    assert_eq!(record.result.unwrap().summary, RESULT);
     daemon.stop().await;
 }

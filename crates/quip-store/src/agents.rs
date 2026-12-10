@@ -135,7 +135,7 @@ macro_rules! owed {
 mod mail;
 pub(super) mod recovery;
 pub(super) mod turns;
-pub(super) use mail::validate_context as validate_mail_context;
+pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
 
 use crate::*;
 use std::num::NonZeroU16;
