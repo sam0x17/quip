@@ -2334,3 +2334,320 @@ fn a_reply_to_an_idle_roots_question_wakes_it() {
         .unwrap();
     assert!(!candidates(&fixture).contains(&root));
 }
+
+/// Set an agent to Waiting with a reason, as the scheduler does when its turn
+/// ends, and settle that turn.
+fn settle_waiting(fixture: &mut Fixture, agent: SessionId, run: &Run, reason: &str) {
+    run_state(fixture, run.lease(), RunState::Completed);
+    let current = fixture.store.get_agent(agent).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Update {
+                    id: agent,
+                    expected_revision: current.revision,
+                    state: AgentState::Waiting,
+                    reason: Some(reason.into()),
+                    result: None,
+                },
+            },
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(run.id).unwrap();
+}
+
+fn owed_notice(fixture: &Fixture, asker: &str, asker_id: SessionId, question: MailId) -> String {
+    let short: String = question.to_string().chars().take(8).collect();
+    let text = fixture.store.owed_answer_notice(question).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "Question {short} from {asker} is still unanswered. {asker} is waiting for your answer, and you are waiting for {asker}, so neither of you would run again. Reply with agent_send {{\"recipient\": \"{asker_id}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}."
+        )
+    );
+    text
+}
+
+#[test]
+fn a_parent_waiting_on_a_child_whose_question_it_read_is_woken_once_to_answer() {
+    use quip_store::AgentTurnTrigger;
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    // The parent waits on the child before the child asks anything.
+    let root_lease = fixture.run(root, fixture.branch);
+    let wait = AgentWait::Child { agent_id: child.id };
+    let invocation = tool_call(
+        &mut fixture,
+        root_lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(root_lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, root_lease, invocation);
+    let child_run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 10)
+        .unwrap()
+        .unwrap()
+        .run;
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease: child_run.lease(),
+                },
+                &send(
+                    child.id,
+                    root,
+                    MailKind::Question,
+                    None,
+                    "Keep the old API?",
+                ),
+            )
+            .unwrap(),
+    );
+    // The question wakes the parent, which reads it while the child is still
+    // running and ends its turn without answering.
+    let read = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 11)
+        .unwrap()
+        .unwrap();
+    consume_question(&mut fixture, read.run.lease(), question.item.sequence);
+    run_state(&mut fixture, read.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(read.run.id).unwrap();
+    assert!(!candidates(&fixture).contains(&root));
+
+    // Once the child settles waiting for the answer, neither side would run.
+    await_answer(&mut fixture, child.id, &child_run);
+    assert!(candidates(&fixture).contains(&root));
+    assert!(!candidates(&fixture).contains(&child.id));
+    let woken = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 12)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        woken.trigger,
+        AgentTurnTrigger::AnswerOwed {
+            question: question.context.id
+        }
+    );
+    owed_notice(&fixture, "Research child", child.id, question.context.id);
+    // The wait on the child still holds, and the notice is sent only once.
+    assert_eq!(fixture.store.agent_wait(root).unwrap(), Some(wait));
+    run_state(&mut fixture, woken.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(woken.run.id).unwrap();
+    assert!(!candidates(&fixture).contains(&root));
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 13)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_middle_agent_awaiting_delegated_work_is_woken_once_to_answer_its_child() {
+    use quip_store::AgentTurnTrigger;
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let middle = fixture.spawn(root);
+    let middle_run = fixture
+        .store
+        .claim_agent_turn(middle.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let AgentCommandResult::Agent(grandchild) = fixture
+        .operation(
+            AgentActor::Session {
+                id: middle.id,
+                lease: middle_run.lease(),
+            },
+            &child_request(middle.id),
+        )
+        .unwrap()
+        .outcome
+        .result
+    else {
+        panic!("expected agent receipt");
+    };
+    settle_waiting(
+        &mut fixture,
+        middle.id,
+        &middle_run,
+        "awaiting delegated work",
+    );
+    let grandchild_run = fixture
+        .store
+        .claim_agent_turn(grandchild.id, "fixture-qwen", 6)
+        .unwrap()
+        .unwrap()
+        .run;
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: grandchild.id,
+                    lease: grandchild_run.lease(),
+                },
+                &send(
+                    grandchild.id,
+                    middle.id,
+                    MailKind::Question,
+                    None,
+                    "Which fixture?",
+                ),
+            )
+            .unwrap(),
+    );
+    await_answer(&mut fixture, grandchild.id, &grandchild_run);
+    // The middle agent reads the question and again waits for its child.
+    let read = fixture
+        .store
+        .claim_agent_turn(middle.id, "fixture-qwen", 7)
+        .unwrap()
+        .unwrap();
+    consume(
+        &mut fixture,
+        middle.id,
+        middle.branch_id,
+        read.run.lease(),
+        question.item.sequence,
+    );
+    settle_waiting(
+        &mut fixture,
+        middle.id,
+        &read.run,
+        "awaiting delegated work",
+    );
+    let woken = fixture
+        .store
+        .claim_agent_turn(middle.id, "fixture-qwen", 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        woken.trigger,
+        AgentTurnTrigger::AnswerOwed {
+            question: question.context.id
+        }
+    );
+    settle_waiting(
+        &mut fixture,
+        middle.id,
+        &woken.run,
+        "awaiting delegated work",
+    );
+    assert!(!candidates(&fixture).contains(&middle.id));
+}
+
+#[test]
+fn agents_waiting_for_each_others_answers_are_each_woken_once() {
+    use quip_store::AgentTurnTrigger;
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    // The parent asks and waits for the answer explicitly.
+    let root_lease = fixture.run(root, fixture.branch);
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: root,
+                    lease: root_lease,
+                },
+                &send(root, child.id, MailKind::Question, None, "How far along?"),
+            )
+            .unwrap(),
+    );
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        root_lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(root_lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, root_lease, invocation);
+    // The child reads it and asks back instead of answering.
+    let child_run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 10)
+        .unwrap()
+        .unwrap()
+        .run;
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        child_run.lease(),
+        question.item.sequence,
+    );
+    let counter = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease: child_run.lease(),
+                },
+                &send(child.id, root, MailKind::Question, None, "Along with what?"),
+            )
+            .unwrap(),
+    );
+    await_answer(&mut fixture, child.id, &child_run);
+    // The parent reads the counter-question and does not answer it either.
+    let read = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 11)
+        .unwrap()
+        .unwrap();
+    consume_question(&mut fixture, read.run.lease(), counter.item.sequence);
+    run_state(&mut fixture, read.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(read.run.id).unwrap();
+
+    let both = candidates(&fixture);
+    assert!(both.contains(&root) && both.contains(&child.id), "{both:?}");
+    for (session, owed) in [(root, counter.context.id), (child.id, question.context.id)] {
+        let woken = fixture
+            .store
+            .claim_agent_turn(session, "fixture-qwen", 12)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            woken.trigger,
+            AgentTurnTrigger::AnswerOwed { question: owed }
+        );
+        if session == root {
+            run_state(&mut fixture, woken.run.lease(), RunState::Completed);
+            fixture.store.settle_agent_turn(woken.run.id).unwrap();
+        } else {
+            await_answer(&mut fixture, child.id, &woken.run);
+        }
+    }
+    owed_notice(&fixture, "Parent chat", root, question.context.id);
+    let after = candidates(&fixture);
+    assert!(
+        !after.contains(&root) && !after.contains(&child.id),
+        "{after:?}"
+    );
+}

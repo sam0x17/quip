@@ -740,7 +740,14 @@ deleted first, the child is woken with a note naming the questions that will not
 be answered. `agent_wait` on an answer is always admitted and waits for the
 answer itself. `agent_wait` on a child is refused only when that child is waiting
 for the caller's answer to a question the caller has already read. The refusal
-names the question and shows the `agent_send` call that answers it.
+names the question and shows the `agent_send` call that answers it. The same
+deadlock can form after the fact: a parent that waits on a child, or awaits its
+delegated work, reads the child's question without answering, and the child
+then waits for the answer. Two agents can also each wait for the other's
+answer. Quip then wakes the session that owes the answer once, with a note that
+names the question and shows the call that answers it. Escalating a repeated
+deadlock to the parent and the user, and goal roots, come with the later
+obligation work.
 
 Coordination calls have known outcomes. The daemon commits each call together
 with its receipt in one journal transaction. When the journal refuses a call,

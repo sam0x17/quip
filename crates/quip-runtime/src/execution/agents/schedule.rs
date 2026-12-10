@@ -343,6 +343,13 @@ impl Coordination {
                 "{questions} will not be answered: their recipients were cancelled, finished, or deleted. Continue without those answers, and report what you could not settle in your final message."
             )));
         }
+        if let AgentTurnTrigger::AnswerOwed { question } = *trigger {
+            return self
+                .journal
+                .call(move |store| store.owed_answer_notice(question))
+                .await
+                .map(Some);
+        }
         let AgentTurnTrigger::WaitResolved {
             wait: AgentWait::Child { agent_id },
         } = *trigger

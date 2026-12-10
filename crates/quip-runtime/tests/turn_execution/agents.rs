@@ -1422,3 +1422,146 @@ async fn informal_reply(typed: bool) {
     assert_eq!(done.result.unwrap().summary, RESULT, "typed {typed}");
     daemon.stop().await;
 }
+
+/// The S6 configurations: the shipped defaults (64 active runs, one inference
+/// slot), one active run, and two slots that hold requests open together.
+const S6_CONFIGS: [(usize, usize); 3] = [(64, 1), (1, 1), (4, 2)];
+
+fn s6_config(endpoint: &str, (runs, slots): (usize, usize)) -> ExecutionConfig {
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.max_active_runs = runs;
+    config.inference_slots = slots;
+    config
+}
+
+/// No coordination call in these sessions may leave an unknown outcome.
+async fn assert_no_unknown_effects(client: &mut Client, sessions: &[SessionId]) {
+    for &session in sessions {
+        let ServerResult::Runs(runs) = ask(
+            client,
+            ClientAction::ListRuns {
+                session_id: Some(session),
+                after: None,
+                limit: 100,
+            },
+        )
+        .await
+        else {
+            panic!("expected runs");
+        };
+        for run in runs {
+            for tool in invocations(client, run.id).await {
+                assert_ne!(tool.state, ToolState::OutcomeUnknown, "{tool:?}");
+            }
+        }
+    }
+}
+
+/// A parent that waits on its child before the child asks, then reads the
+/// question without answering, would wait forever with the child waiting for
+/// the answer. It is woken once with the exact call that answers, and both
+/// sides then finish.
+#[tokio::test]
+async fn parent_waiting_on_a_child_is_woken_once_to_answer_its_question() {
+    for configuration in S6_CONFIGS {
+        parent_woken_to_answer(configuration).await;
+    }
+}
+
+async fn parent_woken_to_answer(configuration: (usize, usize)) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(s6_config(&endpoint, configuration)))
+        .await;
+    let parent = fixture.session(&mut client).await;
+    ask(
+        &mut client,
+        ClientAction::StartTurn(Box::new(prompt(&parent, 0))),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "spawn",
+            "agent_spawn",
+            json!({"objective": "Ask whether to keep the old API, then report.", "workspace": "research"}),
+        ),
+    )
+    .await;
+    let mut child = None;
+    let (mut parent_turns, mut child_turns) = (Vec::new(), Vec::new());
+    let mut notice = None;
+    let mut answered = false;
+    let mut parent_done = false;
+    while !(parent_done && child_turns.last() == Some(&"report")) {
+        let (mut stream, body) = request(&listener).await;
+        let child_id = match child {
+            Some(id) => id,
+            None => *child.insert(list(&mut client, parent.id).await.pop().unwrap().id),
+        };
+        let text = body["messages"].to_string();
+        if from_child(&body) {
+            if child_turns.is_empty() {
+                child_turns.push("ask");
+                ask_parent(&mut stream, parent.id).await;
+            } else if text.contains(ANSWER) {
+                child_turns.push("report");
+                say(&mut stream, RESULT).await;
+            } else {
+                child_turns.push("promise");
+                say(&mut stream, "I will wait for the parent's answer.").await;
+            }
+        } else if parent_turns.is_empty() {
+            parent_turns.push("wait");
+            wait_for_child(&mut stream, child_id, "wait-before-question").await;
+        } else if answered {
+            parent_turns.push("close");
+            parent_done = text.contains("The awaited child");
+            say(&mut stream, "Answered the child.").await;
+        } else if text.contains("is still unanswered") {
+            parent_turns.push("answer");
+            answered = true;
+            let question = inbox(&mut client, parent.id).await.pop().unwrap();
+            let question = question.context.unwrap().id;
+            notice = Some((question, body.clone()));
+            answer_child(&mut stream, child_id, question).await;
+        } else {
+            // Woken by the question: read it, but do not answer yet.
+            assert!(text.contains(QUESTION), "{configuration:?}");
+            parent_turns.push("read");
+            say(&mut stream, "I will answer shortly.").await;
+        }
+    }
+    let child_id = child.unwrap();
+    let (question, body) = notice.expect("the parent is woken to answer");
+    let short: String = question.to_string().chars().take(8).collect();
+    assert!(
+        body["messages"].to_string().contains(&format!(
+            "Question {short} from Agent is still unanswered. Agent is waiting for your answer, and you are waiting for Agent, so neither of you would run again. Reply with agent_send {{\\\"recipient\\\": \\\"{child_id}\\\", \\\"kind\\\": \\\"answer\\\", \\\"reply_to\\\": \\\"{question}\\\", \\\"body\\\": \\\"...\\\"}}."
+        )),
+        "{configuration:?}: {body}"
+    );
+    assert_eq!(
+        parent_turns,
+        ["wait", "read", "answer", "close", "close"],
+        "{configuration:?}"
+    );
+    assert_eq!(
+        child_turns,
+        ["ask", "promise", "report"],
+        "{configuration:?}"
+    );
+    let done = child_at(&mut client, child_id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT, "{configuration:?}");
+    assert_no_unknown_effects(&mut client, &[parent.id, child_id]).await;
+    daemon.stop().await;
+}

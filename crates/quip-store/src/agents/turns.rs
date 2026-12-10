@@ -22,6 +22,11 @@ pub enum AgentTurnTrigger {
     AnswerWaitEnded {
         questions: Vec<MailId>,
     },
+    /// The session read this question and waits on its asker, which waits for
+    /// the answer, so neither would run again. It is woken once to answer.
+    AnswerOwed {
+        question: MailId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -48,6 +53,18 @@ impl Store {
     /// finishing.
     pub fn agent_awaits_answer(&self, session_id: SessionId) -> Result<bool> {
         Ok(!mail::awaited_questions(&self.connection, session_id, 1)?.is_empty())
+    }
+
+    /// The text that wakes the recipient of an owed question: what it owes,
+    /// why nothing else would wake either side, and the call that answers.
+    pub fn owed_answer_notice(&self, question: MailId) -> Result<String> {
+        let (asker, _) = question_parties(&self.connection, question)?;
+        let name = session_label(&self.connection, asker)?;
+        Ok(format!(
+            "Question {} from {name} is still unanswered. {name} is waiting for your answer, and you are waiting for {name}, so neither of you would run again. Reply with agent_send {}.",
+            short_id(question),
+            mail::answer_call(asker, question)
+        ))
     }
 
     /// Return a bounded page of potential candidates. Claiming rechecks the
@@ -169,11 +186,28 @@ const CANDIDATES: &str = concat!(
                               WHERE q.sender = a.id AND ",
     awaited!(),
     ")
+         UNION
+         SELECT q.recipient FROM mail q JOIN agent_mail qa ON qa.id = q.id
+             WHERE q.sender IN (SELECT id FROM agents WHERE state = 'waiting'
+                                UNION SELECT session_id FROM agent_waits WHERE retired = 0
+                                    AND json_extract(wait, '$.kind') = 'answer')
+               AND ",
+    owed!(),
+    "
      )
      SELECT json_quote(id) FROM candidates
      WHERE id > ?1
        AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = candidates.id AND s.archived = 1)
      ORDER BY id LIMIT ?2"
+);
+
+/// The oldest question the owner must answer before anything else can wake it
+/// or its asker. See `owed!`.
+const OWED_QUESTION: &str = concat!(
+    "SELECT json_quote(q.id) FROM mail q JOIN agent_mail qa ON qa.id = q.id
+     WHERE q.recipient = ?1 AND ",
+    owed!(),
+    " ORDER BY qa.first_event LIMIT 1"
 );
 
 /// The agent's unanswered questions whose recipients were cancelled, finished
@@ -315,6 +349,8 @@ fn claim(
                 AgentTurnTrigger::AnswerWaitEnded {
                     questions: ended_questions(c, id)?,
                 }
+            } else if let Some(question) = owed_question(c, id)? {
+                AgentTurnTrigger::AnswerOwed { question }
             } else {
                 return Ok(None);
             }
@@ -362,6 +398,31 @@ fn ended_questions(c: &Connection, asker: SessionId) -> Result<Vec<MailId>> {
     page_records(c, ENDED_QUESTIONS, [asker.to_string()])
 }
 
+fn owed_question(c: &Connection, owner: SessionId) -> Result<Option<MailId>> {
+    Ok(page_records(c, OWED_QUESTION, [owner.to_string()])?
+        .into_iter()
+        .next())
+}
+
+/// The asker and recipient of an agent question, by its mail ID.
+fn question_parties(c: &Connection, question: MailId) -> Result<(SessionId, SessionId)> {
+    let record = c
+        .query_row(
+            "SELECT m.record FROM mail m JOIN agent_mail a ON a.id = m.id
+             WHERE m.id = ?1 AND json_extract(m.record, '$.mail.kind') = 'question'",
+            [question.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "agent question",
+            id: question.to_string(),
+        })?;
+    check_record(&record)?;
+    let mail = serde_json::from_str::<MailItem>(&record)?.mail;
+    Ok((mail.from, mail.to))
+}
+
 fn parse_run_id(raw: &str) -> Result<RunId> {
     raw.parse()
         .map_err(|_| StoreError::Corrupt("invalid coordinated run ID".into()))
@@ -388,7 +449,7 @@ mod tests {
     use super::*;
 
     /// Wake and open-question lookups run on every scheduler pass and turn
-    /// end. None of them may scan the append-only mail table.
+    /// end. None of them may scan the append-only mail or turn tables.
     #[test]
     fn mail_lookups_search_indexes_instead_of_scanning_mail() {
         use std::os::unix::fs::PermissionsExt;
@@ -442,6 +503,7 @@ mod tests {
             .unwrap();
         for (name, sql) in [
             ("candidates", CANDIDATES),
+            ("owed question", OWED_QUESTION),
             ("ended questions", ENDED_QUESTIONS),
             ("awaited questions", mail::AWAITED_QUESTIONS),
             ("wake mail", waits::WAKE_MAIL),
@@ -460,10 +522,16 @@ mod tests {
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
-            // The candidate CTE is the only table a plan may scan.
+            // Mail and turn rows grow without bound; agents and waits are
+            // bounded by the agents a user has started.
+            let bounded = [
+                "SCAN candidates",
+                "SCAN agents USING INDEX sqlite_autoindex_agents_1",
+                "SCAN agent_waits USING INDEX sqlite_autoindex_agent_waits_1",
+            ];
             assert!(
                 plan.iter()
-                    .all(|step| !step.starts_with("SCAN ") || step == "SCAN candidates"),
+                    .all(|step| !step.starts_with("SCAN ") || bounded.contains(&step.as_str())),
                 "{name} scans a table:\n  {}",
                 plan.join("\n  ")
             );
