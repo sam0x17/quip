@@ -348,7 +348,26 @@ fn unusable_system_files_fall_through_to_the_next_candidate_with_diagnostics() {
             "{diagnostics:?}"
         );
     }
-    // A directory is not a SYSTEM.md file, so there is nothing to report.
+    // Pi's `existsSync` finds a directory, so it is reported like a file.
+    assert!(
+        diagnostics.contains(&format!(
+            "{}: a project SYSTEM.md is not used; put project guidance in AGENTS.md or APPEND_SYSTEM.md",
+            directory.display()
+        )),
+        "{diagnostics:?}"
+    );
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+
+    // A dangling link does not exist for Pi either, so it is not reported.
+    fs::remove_dir(&directory).unwrap();
+    symlink(f.project.join("missing"), &directory).unwrap();
+    let diagnostics = f.load(&f.project, &[]).manifest().diagnostics;
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d.contains("SYSTEM.md is not used")),
+        "{diagnostics:?}"
+    );
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
 }
 

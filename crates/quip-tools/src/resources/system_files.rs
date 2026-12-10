@@ -59,8 +59,10 @@ impl SystemPromptFiles {
         files.system = files.first(globals.iter().map(|dir| dir.join("SYSTEM.md")));
         files.append = files.first(globals.iter().map(|dir| dir.join("APPEND_SYSTEM.md")));
         files.project_append = files.first(projects.iter().map(|dir| dir.join("APPEND_SYSTEM.md")));
+        // Any entry Pi's `existsSync` would find is reported, including a
+        // directory or another non-regular file that Pi would try to read.
         for path in projects.iter().map(|dir| dir.join("SYSTEM.md")) {
-            if fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            if fs::metadata(&path).is_ok() {
                 files.warn(&path, PROJECT_SYSTEM);
             }
         }
