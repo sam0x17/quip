@@ -267,6 +267,25 @@ save that also changes a setting the service restarts for, such as the model,
 is refused as a whole while chats or goals run, permissions included. Save a
 permission change on its own to apply it at once.
 
+Quip reads the agent permissions, the `lightpanda` switch, `[mcp]` and
+`[extensions]` each from their own part of `settings.toml`. A key or table this
+build does not know, such as one a newer Quip saved, leaves running chats with
+the tools they had. A file saved by a newer Quip, with a higher
+`schema_version`, keeps the permissions the daemon last read until it restarts;
+`quip doctor` says so. No file means the defaults, full access, whether it was
+missing at startup or removed later. A file that an editor renames away and
+writes again within a second changes nothing.
+
+A file Quip cannot read, because of a syntax error or an invalid `[agents]` or
+`[agents.permissions]` table, neither narrows nor widens the permissions.
+Running turns wait before their next model request or tool call, without an
+inference slot, and the terminal shows `Waiting for settings.toml (<keys>).
+quip doctor shows the problem.` No goal attempt or sub-agent turn starts. A
+goal stays running and is not charged for the wait, and `/goal status` gives
+the reason. Within a second of the fix, the work goes on with the same tools.
+Browsers, MCP servers and extensions that are already open stay open. These
+messages name keys or a line number, never a value.
+
 ### Lightpanda browser tools
 
 Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
