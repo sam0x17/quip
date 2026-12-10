@@ -272,3 +272,89 @@ fn the_grace_period_has_a_floor_of_five_minutes() {
     assert_eq!(grace_problem(MIN_PURGE_GRACE_MS), None);
     assert_eq!(grace_problem(DEFAULT_PURGE_GRACE_MS), None);
 }
+
+#[test]
+fn an_offline_purge_holds_the_state_lock_and_leaves_the_journal_as_it_was() {
+    let fixture = Fixture::new();
+    let root = fixture.state.parent().unwrap().to_owned();
+    let paths = RuntimePaths::new(&fixture.state, root.join("config")).unwrap();
+    // A state directory no daemon ever bound gets nothing created in it.
+    let error = purge_offline(&paths, GRACE_MS, false).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "this state directory has no binding yet; start the daemon normally"
+    );
+    assert!(!fixture.state.join("daemon.lock").exists());
+    assert!(!root.join("config").exists());
+
+    // A daemon binds an empty state directory, and clients then add snapshots.
+    fs::remove_dir(fixture.state.join("environments")).unwrap();
+    let daemon = StateGuard::acquire(&paths).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.state.join("environments"))
+        .unwrap();
+    let old = SystemTime::now() - 2 * HOUR;
+    let (named, stale) = (EnvironmentId::new(), EnvironmentId::new());
+    fixture.file(&format!("{named}.json"), old);
+    fixture.file(&format!("{stale}.json"), old);
+    let database = daemon.paths.database();
+    quip_store::Store::open(&database)
+        .unwrap()
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/".into(),
+                name: String::new(),
+                environment: Some(named),
+            }),
+            1,
+        )
+        .unwrap();
+    let before = fixture.names();
+    let error = purge_offline(&paths, GRACE_MS, false).unwrap_err();
+    assert_eq!(error.to_string(), OFFLINE_BUSY);
+    assert_eq!(fixture.names(), before);
+    drop(daemon);
+
+    let error = purge_offline(&paths, MIN_PURGE_GRACE_MS - 1, true).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "a purge keeps snapshots modified within the last 5 minutes at least"
+    );
+    let journal = fs::read(&database).unwrap();
+    // SQLite's shared-memory and write-ahead files of a reader may remain.
+    let files = |directory: &Path| {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "journal.sqlite3-shm" && name != "journal.sqlite3-wal")
+            .collect();
+        names.sort();
+        names
+    };
+    let state = files(&fixture.state);
+    let report = purge_offline(&paths, GRACE_MS, false).unwrap();
+    assert_eq!(
+        report,
+        PurgeReport {
+            dry_run: false,
+            deleted: vec![stale],
+            kept_referenced: 1,
+            ..PurgeReport::default()
+        }
+    );
+    assert_eq!(fixture.names(), [format!("{named}.json")]);
+    // The journal was only read: no schema step, backup or write.
+    assert_eq!(fs::read(&database).unwrap(), journal);
+    assert_eq!(files(&fixture.state), state);
+    // The lock is released afterwards, and other directories are refused.
+    drop(StateGuard::acquire(&paths).unwrap());
+    let elsewhere = RuntimePaths::new(&fixture.state, root.join("other-config")).unwrap();
+    assert!(matches!(
+        purge_offline(&elsewhere, GRACE_MS, false),
+        Err(RuntimeError::BindingMismatch(_))
+    ));
+}

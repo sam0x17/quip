@@ -1215,16 +1215,56 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
     ]);
     assert_eq!(fixture.store.environment_references().unwrap(), expected);
     assert_eq!(fixture.version(), version);
+    // An offline purge reads the same from the journal file, read-only.
+    let saved = backups(fixture.directory.path());
+    assert_eq!(
+        quip_store::read_environment_references(&fixture.path).unwrap(),
+        expected
+    );
+    assert_eq!(fixture.version(), version);
+    assert_eq!(backups(fixture.directory.path()), saved);
 
     // The binding step's index gives the same answer.
     fixture.set_override(root, Some("/alt"), false, 6).unwrap();
     assert_eq!(fixture.version(), BINDING_SCHEMA);
     assert_eq!(fixture.store.environment_references().unwrap(), expected);
+    assert_eq!(
+        quip_store::read_environment_references(&fixture.path).unwrap(),
+        expected
+    );
     let refreshed = EnvironmentId::new();
     fixture.refresh(root, refreshed, None, false, 7).unwrap();
     let references = fixture.store.environment_references().unwrap();
     assert_eq!(references[&fixture.environment].sessions, 1);
     assert_eq!(references[&refreshed].sessions, 1);
+}
+
+#[test]
+fn a_missing_or_empty_journal_names_no_snapshot_and_a_newer_one_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("journal.sqlite3");
+    assert!(
+        quip_store::read_environment_references(&path)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!path.exists());
+    std::fs::write(&path, b"").unwrap();
+    assert!(
+        quip_store::read_environment_references(&path)
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_file(&path).unwrap();
+    drop(Store::open(&path).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", quip_store::SCHEMA_VERSION + 1)
+        .unwrap();
+    assert!(matches!(
+        quip_store::read_environment_references(&path),
+        Err(StoreError::UnsupportedSchema { .. })
+    ));
 }
 
 #[test]

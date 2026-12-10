@@ -154,6 +154,44 @@ impl StateGuard {
     ) -> Result<RebindReport> {
         rebind_with(paths, options, &SystemCommandRunner, confirm, |_| Ok(()))
     }
+
+    /// Take the state lock for work on the state directory while no daemon
+    /// runs, such as an offline snapshot purge. Unlike [`Self::acquire`] it
+    /// creates no directory and no binding: a state directory without a
+    /// binding is refused, as is one bound to other directories or by a newer
+    /// Quip. `busy` is the refusal while another process, such as the daemon,
+    /// holds the lock.
+    pub(crate) fn offline(paths: &RuntimePaths, busy: &str) -> Result<Self> {
+        if !paths.state.join(BINDING_FILE).try_exists()? {
+            return Err(no_binding());
+        }
+        check_private_directory(&paths.state)?;
+        let planned = RuntimePaths::new(
+            fs::canonicalize(&paths.state)?,
+            planned_directory(&paths.config)?,
+        )?;
+        let LockedState { paths, lock, .. } = lock_canonical(planned, |_, error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                RuntimeError::State(busy.to_owned())
+            } else {
+                RuntimeError::State(format!("the state directory cannot be locked: {error}"))
+            }
+        })?;
+        let binding_path = paths.state.join(BINDING_FILE);
+        check_regular_if_present(&binding_path)?;
+        let binding: Binding = match fs::read(&binding_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(no_binding()),
+            Err(error) => return Err(error.into()),
+        };
+        if binding.installation().is_none() {
+            return Err(RuntimeError::State(NEWER_BINDING.into()));
+        }
+        if let Some(mismatch) = binding.mismatch(&paths.state, &paths.config) {
+            return Err(RuntimeError::BindingMismatch(Box::new(mismatch)));
+        }
+        Ok(Self { paths, _lock: lock })
+    }
 }
 
 /// Choices for [`StateGuard::rebind`].

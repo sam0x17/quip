@@ -16,7 +16,7 @@
 //! and counts only; other names in the directory are counted, never shown.
 
 use crate::{
-    RuntimeError,
+    RuntimeError, RuntimePaths, StateGuard,
     execution::{protocol, store_error},
     journal::JournalHandle,
     lifecycle::Activity,
@@ -63,6 +63,35 @@ pub(crate) async fn serve(
             .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
         }
     }
+}
+
+/// The refusal of an offline purge while the state lock is held.
+const OFFLINE_BUSY: &str = "another Quip process, such as its daemon, owns this state directory; \
+     while the daemon runs, purge without --offline";
+
+/// Purge while no daemon runs, as `quip env purge --offline` does. The state
+/// lock is held throughout, so no daemon starts meanwhile, and the journal is
+/// read read-only, so no schema step is taken and nothing is written to it.
+/// Refused while another process holds the lock, and for a state directory
+/// without a binding or bound to other directories.
+pub fn purge_offline(
+    paths: &RuntimePaths,
+    grace_ms: u64,
+    dry_run: bool,
+) -> crate::Result<PurgeReport> {
+    if let Some(problem) = grace_problem(grace_ms) {
+        return Err(RuntimeError::State(problem.into()));
+    }
+    let guard = StateGuard::offline(paths, OFFLINE_BUSY)?;
+    let references = quip_store::read_environment_references(&guard.paths.database())
+        .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?;
+    purge(
+        &guard.paths.state,
+        &references,
+        grace_ms,
+        dry_run,
+        SystemTime::now(),
+    )
 }
 
 /// Why a purge cannot use `grace_ms`.

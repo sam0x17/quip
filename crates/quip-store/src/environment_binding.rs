@@ -31,28 +31,45 @@ impl Store {
     /// referenced by nothing the journal keeps. Read-only: it never takes a
     /// schema step and uses the binding step's index once it exists.
     pub fn environment_references(&self) -> Result<BTreeMap<EnvironmentId, EnvironmentReferences>> {
-        let mut statement = self.connection.prepare(
-            "SELECT json_extract(record, '$.environment'), archived FROM sessions
-             WHERE json_extract(record, '$.environment') IS NOT NULL",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-        })?;
-        let mut references = BTreeMap::<_, EnvironmentReferences>::new();
-        for row in rows {
-            let (id, archived) = row?;
-            let id = id
-                .parse()
-                .map_err(|_| StoreError::Corrupt("invalid environment ID".into()))?;
-            let counts = references.entry(id).or_default();
-            if archived {
-                counts.archived_sessions = counts.archived_sessions.saturating_add(1);
-            } else {
-                counts.sessions = counts.sessions.saturating_add(1);
-            }
-        }
-        Ok(references)
+        references(&self.connection)
     }
+}
+
+/// [`Store::environment_references`] of the journal at `database`, for an
+/// offline purge whose caller holds the state lock. Opens the journal
+/// read-only and takes no schema step; a missing or empty journal names no
+/// snapshot, and a journal from a newer build is refused.
+pub fn read_environment_references(
+    database: &Path,
+) -> Result<BTreeMap<EnvironmentId, EnvironmentReferences>> {
+    match read_only(database)? {
+        Some((c, _)) => references(&c),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn references(c: &Connection) -> Result<BTreeMap<EnvironmentId, EnvironmentReferences>> {
+    let mut statement = c.prepare(
+        "SELECT json_extract(record, '$.environment'), archived FROM sessions
+         WHERE json_extract(record, '$.environment') IS NOT NULL",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })?;
+    let mut references = BTreeMap::<_, EnvironmentReferences>::new();
+    for row in rows {
+        let (id, archived) = row?;
+        let id = id
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid environment ID".into()))?;
+        let counts = references.entry(id).or_default();
+        if archived {
+            counts.archived_sessions = counts.archived_sessions.saturating_add(1);
+        } else {
+            counts.sessions = counts.sessions.saturating_add(1);
+        }
+    }
+    Ok(references)
 }
 
 /// A chat whose stored directory, directory override or agent worktree lies
