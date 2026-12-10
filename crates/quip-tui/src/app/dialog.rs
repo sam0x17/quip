@@ -42,6 +42,10 @@ pub(crate) enum SelectorKey {
 /// wrap as pi-tui's `Text` wraps them, at word boundaries with one column of
 /// padding, continuing at the padding column; a line break in the title
 /// starts a new row, as in Pi's confirmations.
+///
+/// mcp-reload §3.9 specifies this selector with "no wrap", but Pi 1.8.0
+/// wraps both, as `.local/verification/env-missing-cwd-*.py` show at 50
+/// columns. The wrapping stays when the rest of §3.9 joins this module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selector {
     title: String,
