@@ -1,7 +1,7 @@
 use super::shell_guard::ShellGuard;
 use super::{Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled};
 use crate::{BashArgs, ToolError, ToolResult};
-use quip_types::{ContentBlock, ProcessIdentity};
+use quip_types::{ContentBlock, ProcessIdentity, ToolDisplay};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde_json::json;
 use std::{
@@ -505,6 +505,10 @@ pub(super) async fn execute_gated(
         "output_complete": output_complete,
         "outcome_unknown": uncertain,
         "shell_exited_before_stop": shell_exited,
+        "display": super::display(ToolDisplay {
+            lines: Some(capture.captured_lines()),
+            ..ToolDisplay::default()
+        }),
     });
     let mut result = capture
         .finish(metadata, !status.success() || uncertain)

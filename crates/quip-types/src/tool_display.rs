@@ -1,0 +1,168 @@
+//! Facts for drawing a tool call without its arguments or output, which
+//! native tools record in their results.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A larger `display` object is dropped when structured content moves to a blob.
+pub const MAX_TOOL_DISPLAY_BYTES: usize = 512;
+
+/// Facts a native tool records under `structured_content.display`. Each is
+/// counted over the whole result, not over the part shown to the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDisplay {
+    /// Lines of output (`bash`), written (`write`) or read (`read`); result
+    /// rows for searches: `grep` and `find` matches, `ls` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    /// Lines an `edit` added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u32>,
+    /// Lines an `edit` removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u32>,
+    /// Hunks in an `edit`'s patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunks: Option<u32>,
+    /// Whether a `write` created its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<bool>,
+}
+
+impl ToolDisplay {
+    /// Read the facts one by one, so a malformed field loses only itself.
+    pub fn from_value(value: &Value) -> Self {
+        let count = |key: &str| value.get(key).and_then(Value::as_u64);
+        let small = |key: &str| count(key).and_then(|count| u32::try_from(count).ok());
+        Self {
+            lines: count("lines"),
+            added: small("added"),
+            removed: small("removed"),
+            hunks: small("hunks"),
+            created: value.get("created").and_then(Value::as_bool),
+        }
+    }
+
+    /// The diff statistic, when all three edit counts are present.
+    pub fn diff(&self) -> Option<DiffStat> {
+        Some(DiffStat {
+            added: self.added?,
+            removed: self.removed?,
+            hunks: self.hunks?,
+        })
+    }
+}
+
+/// Added and removed lines and hunks of a unified diff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStat {
+    pub added: u32,
+    pub removed: u32,
+    pub hunks: u32,
+}
+
+impl DiffStat {
+    /// Count a complete single-file unified diff.
+    pub fn of_patch(patch: &str) -> Self {
+        let mut counter = DiffCounter::default();
+        counter.push(patch.as_bytes());
+        counter.stat()
+    }
+}
+
+/// Counts a single-file unified diff as it is written, in pieces of any size.
+/// File headers before the first `@@` line are not counted.
+#[derive(Clone, Debug)]
+pub struct DiffCounter {
+    stat: DiffStat,
+    line_start: bool,
+    in_hunks: bool,
+}
+
+impl Default for DiffCounter {
+    fn default() -> Self {
+        Self {
+            stat: DiffStat::default(),
+            line_start: true,
+            in_hunks: false,
+        }
+    }
+}
+
+impl DiffCounter {
+    pub fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.line_start {
+                self.line_start = false;
+                let count = match byte {
+                    b'@' => {
+                        self.in_hunks = true;
+                        &mut self.stat.hunks
+                    }
+                    b'+' if self.in_hunks => &mut self.stat.added,
+                    b'-' if self.in_hunks => &mut self.stat.removed,
+                    _ => continue,
+                };
+                *count = count.saturating_add(1);
+            }
+            self.line_start = byte == b'\n';
+        }
+    }
+
+    pub fn stat(&self) -> DiffStat {
+        self.stat
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn diff_counts_ignore_file_headers_and_survive_any_split() {
+        let patch = "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n keep\n-old\n+new\n+++plus line\n@@ -9 +9,0 @@\n---minus line\n\\ No newline at end of file\n";
+        let expected = DiffStat {
+            added: 2,
+            removed: 2,
+            hunks: 2,
+        };
+        assert_eq!(DiffStat::of_patch(patch), expected);
+        for size in 1..patch.len() {
+            let mut counter = DiffCounter::default();
+            for piece in patch.as_bytes().chunks(size) {
+                counter.push(piece);
+            }
+            assert_eq!(counter.stat(), expected, "pieces of {size} bytes");
+        }
+        assert_eq!(DiffStat::of_patch(""), DiffStat::default());
+    }
+
+    #[test]
+    fn display_facts_are_read_field_by_field() {
+        let display = ToolDisplay::from_value(
+            &json!({"lines": 61, "added": 6, "removed": "4", "hunks": 2, "created": true}),
+        );
+        assert_eq!(display.lines, Some(61));
+        assert_eq!(display.removed, None);
+        assert_eq!(display.diff(), None);
+        assert_eq!(display.created, Some(true));
+        let edit = ToolDisplay::from_value(&json!({"added": 6, "removed": 4, "hunks": 2}));
+        assert_eq!(
+            edit.diff(),
+            Some(DiffStat {
+                added: 6,
+                removed: 4,
+                hunks: 2
+            })
+        );
+        assert_eq!(
+            ToolDisplay::from_value(&json!({"added": u64::MAX})).added,
+            None
+        );
+        assert_eq!(
+            ToolDisplay::from_value(&json!(null)),
+            ToolDisplay::default()
+        );
+    }
+}

@@ -838,3 +838,31 @@ async fn guarded_background_cleanup_and_bind_failure_preserve_ownership() {
     assert_eq!(result.structured_content["binding_failed"], true);
     assert!(!fixture.root.path().join("ungated").exists());
 }
+
+#[tokio::test]
+async fn shell_display_counts_every_output_line_beyond_the_displayed_tail() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_lines = 3;
+    let result = fixture
+        .call(
+            "bash",
+            json!({"command": "seq 1 100; printf 'no newline' >&2; exit 4"}),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert_eq!(result.structured_content["exit_code"], 4);
+    assert_eq!(result.structured_content["display_truncated"], true);
+    assert_eq!(result.structured_content["display"], json!({"lines": 101}));
+    assert!(
+        result.structured_content["wall_time_seconds"]
+            .as_f64()
+            .unwrap()
+            >= 0.0
+    );
+    let silent = fixture
+        .call("bash", json!({"command": "true"}))
+        .await
+        .unwrap();
+    assert_eq!(silent.structured_content["display"], json!({"lines": 0}));
+}
