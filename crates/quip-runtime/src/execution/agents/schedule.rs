@@ -1,7 +1,7 @@
 //! Child admission, terminal settlement, and executor recovery.
 
 use super::*;
-use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger, RunFence};
+use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger, FinalReply, RunFence};
 
 impl Supervisor {
     pub(crate) fn notify_agent_scheduler(&self) {
@@ -317,6 +317,7 @@ impl Supervisor {
                             return Ok(());
                         }
                     }
+                    capture_reply(store, &run, agent.as_ref(), true, &policy, now)?;
                     store.end_stopped_answer_run(run_id, now)?;
                     return store.settle_agent_turn(run_id, now);
                 }
@@ -343,6 +344,9 @@ impl Supervisor {
                     }
                 }
                 if let Some(child) = agent.filter(|child| child.state == AgentState::Running) {
+                    if run.state == RunState::Completed {
+                        capture_reply(store, &run, Some(&child), false, &policy, now)?;
+                    }
                     let (state, reason, result) = match run.state {
                         RunState::Completed
                             if store.agent_wait(run.session_id)?.is_some()
@@ -563,6 +567,112 @@ fn child_result(
         changed_paths: Vec::new(),
         unresolved: Vec::new(),
     }))
+}
+
+/// Send the final response that ended `run` as the answer to the one
+/// question its session owes a waiting asker, when the run was an answer run
+/// or the segment it ends replied to the parent. Local models often answer
+/// in prose.
+fn capture_reply(
+    store: &mut Store,
+    run: &Run,
+    child: Option<&AgentRecord>,
+    answer: bool,
+    policy: &AgentPolicy,
+    now: TimestampMs,
+) -> quip_store::Result<()> {
+    if let Some(reply) = final_reply(store, run.branch_id, child, answer)? {
+        store.capture_reply(run.id, &reply, policy, now)?;
+    }
+    Ok(())
+}
+
+/// The final response that ends the branch, with the mail the segment it
+/// ends read and the `agent_send` calls it made, when Quip may send it as an
+/// answer: it ends an answer run, or a reply segment of a child (see
+/// `work_report`). A segment that starts the branch or runs past the scan is
+/// work.
+fn final_reply(
+    store: &Store,
+    branch: BranchId,
+    child: Option<&AgentRecord>,
+    answer: bool,
+) -> quip_store::Result<Option<FinalReply>> {
+    let mut reply: Option<FinalReply> = None;
+    let mut segment = Segment::default();
+    let mut before = None;
+    let mut read = 0;
+    let mut started = false;
+    'scan: loop {
+        let page = store.read_branch(branch, before, PAGE)?;
+        let Some(oldest) = page.last() else {
+            break;
+        };
+        before = Some(oldest.id);
+        for node in page {
+            read += 1;
+            if read > RESULT_SCAN_NODES {
+                return Ok(None);
+            }
+            let Some(found) = &mut reply else {
+                match &node.payload {
+                    NodePayload::Message(message)
+                        if message.role == Role::Assistant
+                            && !message
+                                .content
+                                .iter()
+                                .any(|block| matches!(block, ContentBlock::ToolCall { .. })) =>
+                    {
+                        reply = Some(FinalReply {
+                            node: node.id,
+                            text: message_text(message),
+                            read: Vec::new(),
+                            sends: Vec::new(),
+                        });
+                        continue;
+                    }
+                    _ => return Ok(None),
+                }
+            };
+            match &node.payload {
+                NodePayload::AgentMail { items, .. } => {
+                    found
+                        .read
+                        .extend(items.iter().map(|item| item.item.mail.id));
+                }
+                NodePayload::Message(message) if message.role == Role::Assistant => {
+                    let mut calls = message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::ToolCall {
+                                name, arguments, ..
+                            } => Some((name, arguments)),
+                            _ => None,
+                        })
+                        .peekable();
+                    // The final response before this segment.
+                    if calls.peek().is_none() {
+                        started = true;
+                        break 'scan;
+                    }
+                    found.sends.extend(
+                        calls
+                            .filter(|(name, _)| *name == "agent_send")
+                            .map(|(_, arguments)| arguments.clone()),
+                    );
+                }
+                _ => {}
+            }
+            if let Some(child) = child.filter(|_| !answer) {
+                segment.record(node.id, Segment::step(store, &node.payload, child)?);
+            }
+        }
+    }
+    if !answer && (!started || child.is_none() || segment.status().is_some()) {
+        return Ok(None);
+    }
+    Ok(reply)
 }
 
 /// The final response of the child's latest work segment, read back from the

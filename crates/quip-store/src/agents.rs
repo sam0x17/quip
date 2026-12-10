@@ -172,6 +172,7 @@ mod mail;
 mod notices;
 mod obligations;
 pub(super) mod recovery;
+pub use obligations::FinalReply;
 pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
 
@@ -417,10 +418,6 @@ impl Store {
         mail::reply_recipient(&self.connection, sender, reply_to)
     }
 
-    /// Where an answer from `sender` that names neither a recipient nor a
-    /// question goes, and the question it answers: the only open question
-    /// anyone asked `sender`. A retry of the answer already accepted as
-    /// `mail` gets what it was bound to.
     /// The format 2 envelope of the mail batch `id` is about to read at
     /// `now`, or `None` where agent mail does not exist.
     pub fn mail_envelope(
@@ -451,6 +448,32 @@ impl Store {
         Ok(next)
     }
 
+    /// Send the final response that ended `run_id` as the answer to the one
+    /// question its session owes a waiting asker, when the segment it ends
+    /// read that question or a notice about it and sent the asker nothing.
+    /// Returns the answer's ID. A retry sends nothing twice.
+    pub fn capture_reply(
+        &mut self,
+        run_id: RunId,
+        reply: &FinalReply,
+        policy: &AgentPolicy,
+        now: TimestampMs,
+    ) -> Result<Option<MailId>> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = run(&tx, run_id)?.session_id;
+        let id = obligations::capture(&tx, &limits, policy, (session, run_id), reply, now)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Where an answer from `sender` that names neither a recipient nor a
+    /// question goes, and the question it answers: the only open question
+    /// anyone asked `sender`. A retry of the answer already accepted as
+    /// `mail` gets what it was bound to.
     pub fn implicit_answer(&self, sender: SessionId, mail: MailId) -> Result<(SessionId, MailId)> {
         mail::implicit_answer(&self.connection, sender, mail)
     }

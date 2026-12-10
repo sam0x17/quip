@@ -816,6 +816,97 @@ fn a_root_owner_is_reminded_on_the_user_surface() {
     assert_eq!(fixture.store.send_due_agent_notices(900_002).unwrap(), None);
 }
 
+/// A final response is sent as the answer only when it follows the one
+/// question its session owes a waiting asker, and only once; a turn that
+/// sent the asker something, or did not read the question, keeps its prose.
+#[test]
+fn a_final_reply_answers_the_one_waited_question_once() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, question) = super::child_awaiting_answer(&mut fixture);
+    let question = question.context.id;
+    let lease = fixture.run(root, fixture.branch);
+    consume_question(&mut fixture, lease, 1);
+    let policy = fixture.policy.clone();
+    let reply = |read: Vec<MailId>, sends: Vec<serde_json::Value>| quip_store::FinalReply {
+        node: NodeId::new(),
+        text: "Keep the old API.".into(),
+        read,
+        sends,
+    };
+    let unread = reply(Vec::new(), Vec::new());
+    assert_eq!(
+        fixture
+            .store
+            .capture_reply(lease.run_id, &unread, &policy, 20)
+            .unwrap(),
+        None
+    );
+    let told = reply(
+        vec![question],
+        vec![serde_json::json!({"recipient": child.id, "kind": "update", "body": "Checking."})],
+    );
+    assert_eq!(
+        fixture
+            .store
+            .capture_reply(lease.run_id, &told, &policy, 20)
+            .unwrap(),
+        None
+    );
+    let elsewhere = reply(
+        vec![question],
+        vec![serde_json::json!({"recipient": SessionId::new(), "kind": "update", "body": "?"})],
+    );
+    let id = fixture
+        .store
+        .capture_reply(lease.run_id, &elsewhere, &policy, 20)
+        .unwrap()
+        .expect("the prose answers the question");
+    let answer = newest(&fixture, child.id);
+    assert_eq!(answer.item.mail.id, id);
+    assert_eq!(
+        (
+            answer.item.mail.kind,
+            answer.item.mail.from,
+            answer.item.mail.reply_to
+        ),
+        (MailKind::Answer, root, Some(question))
+    );
+    assert_eq!(answer.item.mail.body, "Keep the old API.");
+    let context = answer.context.unwrap();
+    assert!(context.captured);
+    assert_eq!(context.origin, AgentMailOrigin::Agent);
+    assert_eq!(context.correlation_id, question);
+    let accepted = fixture.store.mailbox_cursor(child.id).unwrap().accepted;
+    // A retry, or another final response, sends nothing more.
+    for again in [elsewhere, reply(vec![question], Vec::new())] {
+        assert_eq!(
+            fixture
+                .store
+                .capture_reply(lease.run_id, &again, &policy, 21)
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        fixture.store.mailbox_cursor(child.id).unwrap().accepted,
+        accepted
+    );
+    // A second answer from the model is refused with the captured one.
+    let text = refusal(
+        fixture
+            .operation(
+                AgentActor::Session { id: root, lease },
+                &send(root, child.id, MailKind::Answer, Some(question), "Again."),
+            )
+            .unwrap_err(),
+    );
+    assert!(
+        text.contains("your final message, which Quip sent as the answer"),
+        "{text}"
+    );
+}
+
 /// A finished agent still answers in a one-turn answer run, so a wait for
 /// its answer holds when it finishes, and a wait registered after it
 /// finished is admitted. The answer ends it.

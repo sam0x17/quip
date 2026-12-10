@@ -481,3 +481,130 @@ fn cycle(
     }
     Ok(())
 }
+
+/// A final response Quip may send as an answer: the one that ended an answer
+/// run, or a segment that replied to the parent. The runtime reads it from
+/// the branch with what the segment it ends read and sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinalReply {
+    /// The final response's node.
+    pub node: NodeId,
+    pub text: String,
+    /// The mail the segment read.
+    pub read: Vec<MailId>,
+    /// The arguments of each `agent_send` the segment called.
+    pub sends: Vec<serde_json::Value>,
+}
+
+/// The longest answer Quip takes from a final response, in bytes.
+const CAPTURED_BYTES: usize = 64 * 1024;
+
+/// Send `reply` as the answer to the one question `session` owes an asker
+/// that waits for it, when the segment read that question or a notice about
+/// it and sent its asker nothing. Local models often answer in prose; this
+/// keeps the asker from waiting forever. The answer's ID derives from the
+/// final response, so a retry sends nothing twice.
+pub(super) fn capture(
+    c: &Connection,
+    limits: &MailLimits,
+    policy: &AgentPolicy,
+    (session, run): (SessionId, RunId),
+    reply: &FinalReply,
+    now: TimestampMs,
+) -> Result<Option<MailId>> {
+    let text = reply.text.trim();
+    if !schema_available(c)? || text.is_empty() {
+        return Ok(None);
+    }
+    let owed = owed_questions(c, session, NOTICE_QUESTIONS)?
+        .into_iter()
+        .filter(|question| question.waiting)
+        .collect::<Vec<_>>();
+    let [question] = owed.as_slice() else {
+        return Ok(None);
+    };
+    let asker = question.asker;
+    let read = reply.read.iter().any(|id| *id == question.id)
+        || reply.read.iter().try_fold(false, |found, id| {
+            Ok::<_, StoreError>(
+                found
+                    || c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_mail WHERE id = ?1
+                             AND json_extract(record, '$.event.question') = ?2)",
+                        params![id.to_string(), question.id.to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )?,
+            )
+        })?;
+    if !read {
+        return Ok(None);
+    }
+    // Anything the segment sent the asker says what it meant to; a send
+    // whose recipient cannot be told counts as one.
+    for send in &reply.sends {
+        let recipient = match send.get("recipient").and_then(serde_json::Value::as_str) {
+            Some(recipient) => recipient.parse::<SessionId>().ok(),
+            None => send
+                .get("reply_to")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|reply_to| reply_to.parse::<MailId>().ok())
+                .and_then(|reply_to| mail::reply_recipient(c, session, reply_to).ok()),
+        };
+        if recipient.is_none_or(|recipient| recipient == asker) {
+            return Ok(None);
+        }
+    }
+    let cursor = mailbox(c, asker)?;
+    let unread = cursor.accepted.saturating_sub(cursor.consumed);
+    if unread >= u64::from(policy.max_pending_mail.get()) + u64::from(limits.system_headroom) {
+        return Ok(None);
+    }
+    let id = notices::derived_id(session, asker, &format!("captured:{}", reply.node));
+    let mut body = text.to_owned();
+    if body.len() > CAPTURED_BYTES {
+        let mut end = CAPTURED_BYTES;
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body.truncate(end);
+    }
+    let body = body.replace('\0', "");
+    let mail = AgentMail {
+        id,
+        from: session,
+        to: asker,
+        reply_to: Some(question.id),
+        kind: MailKind::Answer,
+        body,
+        attachments: Vec::new(),
+    };
+    let correlation: String = c.query_row(
+        "SELECT correlation_id FROM agent_mail WHERE id = ?1",
+        [question.id.to_string()],
+        |row| row.get(0),
+    )?;
+    let correlation = correlation
+        .parse::<MailId>()
+        .map_err(|_| StoreError::Corrupt("invalid mail correlation".into()))?;
+    let mut context = AgentMailContext::new(id, correlation, AgentMailOrigin::Agent);
+    context.captured = true;
+    if let Some(record) = answer_record(c, run)? {
+        context.sent_from = Some(SentFrom {
+            answer_run: run,
+            chain: record.chain,
+        });
+    }
+    if delivery::ends_chatter(&mail, context.origin, None) {
+        delivery::reset_chatter(c, mail.from, mail.to)?;
+    }
+    let decided = delivery::decide(c, limits, policy, &mail, &context, now)?;
+    mail::insert(
+        c,
+        &mail,
+        context,
+        Some(&decided),
+        increment(last_sequence(c)?)?,
+        now,
+    )?;
+    Ok(Some(id))
+}

@@ -610,3 +610,87 @@ async fn root_owner_reminder_goes_to_the_user_surface() {
     root_is_idle(&mut client, &listener, root.id).await;
     daemon.stop().await;
 }
+
+/// A finished child that answers its parent's question in prose, in the
+/// answer run the question started, has its final message sent as the
+/// answer the parent waits for. Its result stays as recorded.
+#[tokio::test]
+async fn reply_capture_answers_with_the_final_text() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, RESULT).await;
+    let (call, _) = request(&listener).await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    let finished = child_at(&mut client, child.id, AgentState::Complete).await;
+
+    // The root asks and waits; the child answers in prose.
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
+    reply(&mut call, &tool("ask", "agent_send", ask)).await;
+    let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
+    let (mut child_call, body) = turns.next().unwrap();
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let question = inbox(&mut client, child.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+    let (mut call, _) = turns.next().unwrap();
+    wait_for_answer(&mut call, question).await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+    say(&mut child_call, ANSWER).await;
+
+    // The root wakes for the answer, which says where it came from.
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let answer = newest_mail(&mut client, root.id).await;
+    assert_eq!(answer.item.mail.kind, MailKind::Answer);
+    assert_eq!(
+        (answer.item.mail.from, answer.item.mail.reply_to),
+        (child.id, Some(question))
+    );
+    assert_eq!(answer.item.mail.body, ANSWER);
+    let context = answer.context.unwrap();
+    assert!(context.captured);
+    assert_eq!(context.origin, AgentMailOrigin::Agent);
+    let text = texts(&body);
+    assert!(
+        text.contains(&format!(
+            "answer {} from {}, replying to {}, captured from {}'s final message",
+            &answer.item.mail.id.to_string()[..8],
+            "Agent (your child agent)",
+            &question.to_string()[..8],
+            "Agent"
+        )),
+        "{text}"
+    );
+    let run = active_run(&mut client, root.id).await;
+    assert!(matches!(
+        run_origin(&mut client, run.id).await.unwrap().trigger,
+        AgentTurnTrigger::WaitResolved { .. } | AgentTurnTrigger::Mailbox { .. }
+    ));
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    let after = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(after.result, finished.result);
+    // The answer was sent once.
+    let answers = inbox(&mut client, root.id)
+        .await
+        .into_iter()
+        .filter(|item| item.item.mail.kind == MailKind::Answer)
+        .count();
+    assert_eq!(answers, 1);
+    daemon.stop().await;
+}
