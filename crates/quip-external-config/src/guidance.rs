@@ -88,6 +88,18 @@ pub const CLAUDE_MANAGED_BY_HOST: Guidance = Guidance {
     text: "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST is set, so provider, credential and model-name settings from Claude settings files are ignored, as Claude Code ignores them",
 };
 
+/// A managed `availableModels` does not allow the requested model.
+pub const CLAUDE_MODEL_NOT_AVAILABLE: Guidance = Guidance {
+    code: "claude.model_not_available",
+    text: "<model> is not in availableModels in managed settings, so Quip uses <fallback>",
+};
+
+/// `CLAUDE_CODE_DISABLE_1M_CONTEXT` lowered a chat's stored ceiling.
+pub const CLAUDE_CONTEXT_LOWERED: Guidance = Guidance {
+    code: "claude.context_lowered",
+    text: "context lowered to 200K: CLAUDE_CODE_DISABLE_1M_CONTEXT is set",
+};
+
 /// A configuration layer could not be parsed and was skipped, as the CLIs
 /// skip it.
 pub const CONFIG_LAYER_IGNORED: Guidance = Guidance {

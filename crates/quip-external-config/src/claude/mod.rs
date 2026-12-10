@@ -2,6 +2,7 @@
 //! environment, models and windows.
 
 pub mod env;
+pub mod knobs;
 pub mod models;
 pub mod settings;
 pub mod windows;
