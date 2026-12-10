@@ -122,6 +122,11 @@ fn every_0_175_provider_fixture_resolves_as_codex_would() {
         };
         let tree = Tree::new();
         tree.file(USER, &fill(case["config"].as_str().unwrap()));
+        if let Some(files) = case["files"].as_object() {
+            for (path, text) in files {
+                tree.file(path, &fill(text.as_str().unwrap()));
+            }
+        }
         let vars: Vec<(String, String)> = case["env"]
             .as_object()
             .unwrap()
@@ -131,15 +136,17 @@ fn every_0_175_provider_fixture_resolves_as_codex_would() {
         let mut pairs = vec![("HOME".to_owned(), "/home/u".to_owned())];
         pairs.extend(vars);
         let view = EnvView::from_vars(pairs);
-        let config = load(&tree, &view, None);
+        let config = load(&tree, &view, case["profile"].as_str());
         let credential_env = case["credential_env"].as_str();
         let resolved = resolve(&config, &view, CodexOverrides { credential_env });
         let shown = rendered(&config, &resolved);
         first.assert_absent(name, &shown);
         second.assert_absent(name, &shown);
         assert!(!shown.contains(&jwt), "{name}: the token leaked");
-        assert!(config.errors.is_empty(), "{name}: {:?}", config.errors);
         let expect = &case["expect"];
+        if expect["code"] != guidance::CODEX_CONFIG_ERROR.code {
+            assert_eq!(config.refusal(), None, "{name}");
+        }
         if let Some(provider) = expect["provider"].as_str() {
             assert_eq!(resolved.provider.id, provider, "{name}");
         }
@@ -445,17 +452,72 @@ fn real_codex_reads_profiles_as_the_fixture_records() {
             "{name}"
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().next().unwrap_or_default();
         if let Some(start) = expected["stderr_starts"].as_str() {
-            assert!(
-                stderr.lines().next().unwrap_or_default().starts_with(start),
-                "{name}: {}",
-                stderr.lines().next().unwrap_or_default()
-            );
+            assert!(first.starts_with(start), "{name}: {first}");
+        }
+        if let Some(part) = expected["stderr_contains"].as_str() {
+            assert!(first.contains(part), "{name}: {first}");
         }
         for credential in ["auth.json", ".credentials.json"] {
             assert!(!codex_home.join(credential).exists(), "{name}");
         }
     }
+}
+
+#[test]
+fn a_file_or_key_codex_refuses_to_start_with_blocks_every_codex_target() {
+    let key = Sentinel::new();
+    let view = view_with(&[("CODEX_API_KEY", key.as_str())]);
+    // A trusted project layer Codex can't parse stops it too.
+    let tree = Tree::new();
+    tree.file(USER, "[projects.\"/work\"]\ntrust_level = \"trusted\"\n")
+        .file("/work/.codex/config.toml", "model = [\n")
+        .dir("/work/.git");
+    let config = load(&tree, &view, None);
+    assert!(config.view.trusted);
+    let refusal = config.view.refusal.as_ref().expect("the project layer");
+    assert_eq!(refusal.file.as_str(), "/work/.codex/config.toml");
+    assert_eq!(refusal.kind, ConfigErrorKind::InvalidToml);
+    let resolved = resolve(&config, &view, CodexOverrides::default());
+    assert_eq!(
+        resolved.verdict.code(),
+        Some(guidance::CODEX_CONFIG_ERROR.code)
+    );
+    key.assert_absent("refusal", rendered(&config, &resolved));
+
+    // So does a wrong type on any key the layers are read for.
+    for text in [
+        "model = 5\n",
+        "model_reasoning_effort = 1\n",
+        "project_root_markers = \".git\"\n",
+        "projects = 1\n",
+        "chatgpt_base_url = 1\n",
+        "model_providers = \"x\"\n",
+    ] {
+        let tree = Tree::new();
+        tree.file(USER, text);
+        let config = load(&tree, &view, None);
+        assert_eq!(
+            resolve(&config, &view, CodexOverrides::default())
+                .verdict
+                .code(),
+            Some(guidance::CODEX_CONFIG_ERROR.code),
+            "{text}"
+        );
+    }
+
+    // A negative token count is reported and dropped, but Codex reads it as
+    // an i64 and starts, so Quip does too.
+    let tree = Tree::new();
+    tree.file(USER, "model_context_window = -1\n");
+    let config = load(&tree, &view, None);
+    assert_eq!(config.view.errors.len(), 1);
+    assert_eq!(config.refusal(), None);
+    assert!(matches!(
+        resolve(&config, &view, CodexOverrides::default()).verdict,
+        Verdict::Ready(_)
+    ));
 }
 
 #[test]

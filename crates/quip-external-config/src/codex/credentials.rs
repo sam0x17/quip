@@ -10,24 +10,26 @@
 //!
 //! [`resolve`] then decides, in order:
 //!
-//! 1. a legacy profile: `Unsupported(codex.legacy_profile)`;
-//! 2. the provider id (requirements pin, else `model_provider`, else
+//! 1. a file Codex can't read or parse, or a key of the wrong type, which
+//!    Codex 0.175 refuses to start with: `Unsupported(codex.config_error)`;
+//! 2. a legacy profile: `Unsupported(codex.legacy_profile)`;
+//! 3. the provider id (requirements pin, else `model_provider`, else
 //!    `openai`) and its table: a built-in, a defined custom provider, else
 //!    `Unsupported(codex.provider_not_found)`; a table Codex refuses is
 //!    `Unsupported(codex.provider_invalid)`;
-//! 3. Amazon Bedrock, Google Cloud, `aws` or `gateway_oauth`:
+//! 4. Amazon Bedrock, Google Cloud, `aws` or `gateway_oauth`:
 //!    `Unsupported(codex.cloud_provider)`; a `wire_api` other than
 //!    `responses`: `Unsupported(codex.wire_api)`;
-//! 4. the base URL, its host mapped to ASCII, and the host guard:
+//! 5. the base URL, its host mapped to ASCII, and the host guard:
 //!    `Refused(codex.chatgpt_backend)` for the ChatGPT backend. There is no
 //!    path rule, so a gateway on another host is direct;
-//! 5. the credential: `env_key`, `experimental_bearer_token`, an `auth`
+//! 6. the credential: `env_key`, `experimental_bearer_token`, an `auth`
 //!    command (`Unsupported(codex.auth_command_not_yet)`), none when
 //!    `requires_openai_auth` is false, Quip's `credential_env`,
 //!    `CODEX_API_KEY`, else `NotConfigured(codex.needs_codex_login)`;
-//! 6. the headers and query parameters, and the token guard on every value:
+//! 7. the headers and query parameters, and the token guard on every value:
 //!    `Refused(codex.chatgpt_token)` for a ChatGPT access token;
-//! 7. the transport variables and billing.
+//! 8. the transport variables and billing.
 //!
 //! An explicit `codex login status` can then refine
 //! `codex.needs_codex_login` with [`CodexCredentials::refine`].
@@ -177,8 +179,9 @@ pub struct CodexConfig {
     pub view: CodexConfigView,
     /// Quip's `[providers.codex] profile`, as loaded.
     pub profile: Option<String>,
-    /// Wrong-typed keys in provider tables, dropped. They never hold a
-    /// value.
+    /// Wrong-typed keys in provider tables, `openai_base_url` and
+    /// `chatgpt_base_url`, dropped. They never hold a value. Codex 0.175
+    /// refuses to start with any of them.
     pub errors: Vec<ConfigError>,
     tables: BTreeMap<String, ProviderTable>,
     openai_base_url: Option<(Secret, PathLabel)>,
@@ -271,6 +274,14 @@ impl CodexConfig {
     /// The ids of the merged provider tables.
     pub fn provider_ids(&self) -> impl Iterator<Item = &str> {
         self.tables.keys().map(String::as_str)
+    }
+
+    /// The first problem Codex 0.175 refuses to start with: a requirements
+    /// or layer file it can't read or parse, or a key of the wrong type in
+    /// a layer or a provider table. While there is one, nothing from the
+    /// configuration is used.
+    pub fn refusal(&self) -> Option<&ConfigError> {
+        self.view.refusal.as_ref().or(self.errors.first())
     }
 
     /// The scrubber for command stderr and error text (EP §10.4): the
@@ -468,7 +479,39 @@ impl SecretReader<'_, '_> {
 
     fn table(&mut self, table: &dyn TableLike) -> ProviderTable {
         const PATH: &str = "model_providers.<id>.";
+        /// `ModelProviderInfo`'s other typed keys, which only need the
+        /// right type: Codex refuses a table that fails to deserialize.
+        const STRINGS: [&str; 5] = [
+            "model_catalog_url",
+            "usage_url",
+            "project_id",
+            "location",
+            "credential_file",
+        ];
+        const COUNTS: [&str; 3] = [
+            "request_max_retries",
+            "stream_max_retries",
+            "websocket_connect_timeout_ms",
+        ];
+        const FLAGS: [&str; 2] = ["supports_websockets", "supports_standalone_web_search"];
+        const TABLES: [&str; 4] = ["auth", "gateway_oauth", "aws", "capabilities"];
         let path = |key: &str| format!("{PATH}{key}");
+        for (key, item) in table.iter() {
+            let fits = if STRINGS.contains(&key) {
+                item.is_str()
+            } else if COUNTS.contains(&key) {
+                item.as_integer().is_some_and(|value| value >= 0)
+            } else if FLAGS.contains(&key) {
+                item.is_bool()
+            } else if TABLES.contains(&key) {
+                item.is_table_like()
+            } else {
+                true
+            };
+            if !fits {
+                self.wrong(item, &path(key));
+            }
+        }
         let mut provider = ProviderTable {
             name: self.string(table, "name", &path("name")),
             base_url: self.secret(table, "base_url", &path("base_url")),
@@ -762,6 +805,12 @@ fn verdict(
     provider: &ProviderChoice,
     notices: &mut Vec<Notice>,
 ) -> Verdict {
+    if let Some(error) = config.refusal() {
+        return Verdict::Unsupported(reason(
+            guidance::CODEX_CONFIG_ERROR,
+            &[("error", &error.to_string())],
+        ));
+    }
     if let Err(error) = config.view.check_profiles(config.profile.as_deref()) {
         return Verdict::Unsupported(Reason {
             code: guidance::CODEX_LEGACY_PROFILE.code,
@@ -1079,7 +1128,7 @@ fn verdict(
     }))
 }
 
-/// Step 5: the bearer credential, `None` when the provider needs none, or
+/// Step 6: the bearer credential, `None` when the provider needs none, or
 /// the verdict that ends resolution.
 fn credential(
     table: Option<&ProviderTable>,

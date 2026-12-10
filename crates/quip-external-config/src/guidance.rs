@@ -197,6 +197,14 @@ pub const CODEX_MODEL_NOT_DRIVABLE: Guidance = Guidance {
     text: "<slug> uses a Codex tool format Quip doesn't support yet. Choose another model, or set [providers.codex] untested_models = true to try it.",
 };
 
+/// Codex 0.175 refuses to start with its configuration: a file it can't
+/// read or parse, or a key of the wrong type (batch E7 review). `<error>`
+/// is the labels-only `ConfigError`.
+pub const CODEX_CONFIG_ERROR: Guidance = Guidance {
+    code: "codex.config_error",
+    text: "Quip can't use Codex's configuration: <error>. Codex refuses to start with a file it can't parse or a key of the wrong type, so Quip uses nothing from it until that is fixed.",
+};
+
 /// The selected provider id is neither built in nor defined by a readable
 /// layer; Codex refuses it too (batch E7).
 pub const CODEX_PROVIDER_NOT_FOUND: Guidance = Guidance {

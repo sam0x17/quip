@@ -1,6 +1,6 @@
 {
  "codex_version": "0.175.0",
- "about": "Codex 0.175.0 provider resolution as its source decides it (model-provider-info/src/lib.rs, model-provider/src/auth.rs, config/src/config_toml.rs), for Quip's resolver. $SENTINEL and $SENTINEL2 are replaced by fresh synthetic credentials and $JWT by a synthetic ChatGPT-shaped token; each config is $CODEX_HOME/config.toml.",
+ "about": "Codex 0.175.0 provider resolution as its source decides it (model-provider-info/src/lib.rs, model-provider/src/auth.rs, config/src/config_toml.rs, config/src/loader/mod.rs), for Quip's resolver. $SENTINEL and $SENTINEL2 are replaced by fresh synthetic credentials and $JWT by a synthetic ChatGPT-shaped token; each config is $CODEX_HOME/config.toml, `files` adds other files by absolute path, and `profile` is [providers.codex] profile.",
  "cases": [
   {
    "name": "openai without a credential needs the Codex login",
@@ -653,6 +653,138 @@
       "codex.plain_http"
      ]
     }
+   }
+  },
+  {
+   "name": "a wrong-typed base_url stops Codex, so nothing is sent",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = [\"https://gw.example/v1\"]\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL",
+    "CODEX_API_KEY": "$SENTINEL2"
+   },
+   "expect": {
+    "code": "codex.config_error",
+    "text": "Quip can't use Codex's configuration: ~/.codex/config.toml line 4, column 12: `model_providers.<id>.base_url` has the wrong type. Codex refuses to start with a file it can't parse or a key of the wrong type, so Quip uses nothing from it until that is fixed."
+   }
+  },
+  {
+   "name": "a wrong-typed env_key stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nenv_key = 7\nrequires_openai_auth = true\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed wire_api stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nwire_api = 5\n",
+   "env": {},
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed key Quip doesn't otherwise read stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nsupports_websockets = \"yes\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed key in a table that isn't selected stops Codex",
+   "config": "[model_providers.other]\nname = \"Other\"\nrequest_max_retries = -1\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed model_provider stops Codex",
+   "config": "model_provider = 5\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a wrong-typed openai_base_url stops Codex",
+   "config": "openai_base_url = 5\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in the user config stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error",
+    "text": "Quip can't use Codex's configuration: ~/.codex/config.toml line 2, column 20: invalid TOML. Codex refuses to start with a file it can't parse or a key of the wrong type, so Quip uses nothing from it until that is fixed."
+   }
+  },
+  {
+   "name": "a syntax error in the selected profile stops Codex instead of falling back to the user config",
+   "config": "model_provider = \"personal\"\n[model_providers.personal]\nname = \"Personal\"\nbase_url = \"https://personal.example/v1\"\nenv_key = \"PERSONAL_KEY\"\n",
+   "files": {
+    "/home/u/.codex/work.config.toml": "model_provider = \"corp\n"
+   },
+   "profile": "work",
+   "env": {
+    "PERSONAL_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in the system config stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/config.toml": "[model_providers\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in the managed config stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/managed_config.toml": "model_provider = = \"x\"\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a syntax error in requirements.toml stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider =\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
    }
   }
  ]

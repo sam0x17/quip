@@ -292,6 +292,7 @@ fn the_catalog_falls_back_to_the_bundled_query_through_the_fake_cli() {
         trusted: false,
         notices: Vec::new(),
         errors: Vec::new(),
+        refusal: None,
     };
     let spawner = sandbox.spawner();
     let version = codex_version(&spawner, &env);
