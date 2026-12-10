@@ -1,4 +1,132 @@
-//! Turn preparation that clients without a terminal share.
+//! Turn preparation that clients without a terminal share: choosing the chat
+//! a turn runs in and giving it the process's model flags, freezing a prompt
+//! template's expansion against the branch revision it was read at,
+//! uploading large text and images, and reading stored text blobs back.
+//!
+//! Print mode builds its turns here; the session RPC will too.
+
+use crate::chat_setup::{self, PreparedSetup};
+use crate::prompt::UserPrompt;
+use crate::{Client, EnvironmentStore, Result, RuntimeError, RuntimePaths};
+use quip_types::*;
+use std::{path::PathBuf, time::Duration};
+
+const PAGE_SIZE: u32 = 128;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The chat a turn runs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionSelection {
+    /// A new chat in `cwd`; an ephemeral one is not saved.
+    New { cwd: PathBuf, ephemeral: bool },
+    /// The chat with this ID.
+    Existing(SessionId),
+    /// The most recently updated root chat in `cwd` that is not deleted.
+    Continue { cwd: PathBuf },
+}
+
+/// Sends one request and gives up after 30 seconds. A turn the daemon
+/// accepted before the timeout stays with the daemon.
+pub async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResult> {
+    tokio::time::timeout(REQUEST_TIMEOUT, client.request(action))
+        .await
+        .map_err(|_| {
+            RuntimeError::State(
+                "daemon request timed out; any accepted turn remains owned by the daemon".into(),
+            )
+        })?
+}
+
+/// Creates the selected chat or finds it, binding the connection to a chat
+/// named by ID, then gives it the model and thinking level the flags chose,
+/// as one revision, and the flags' name. Returns the chat and whether it is
+/// ephemeral.
+pub async fn select_session(
+    client: &mut Client,
+    paths: &RuntimePaths,
+    selection: SessionSelection,
+    setup: &PreparedSetup,
+) -> Result<(Session, bool)> {
+    let (session, ephemeral) = find_session(client, paths, selection).await?;
+    tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        chat_setup::apply(client, session.id, setup, true),
+    )
+    .await
+    .map_err(|_| {
+        RuntimeError::State("daemon request timed out while applying the model flags".into())
+    })??;
+    Ok((session, ephemeral))
+}
+
+async fn find_session(
+    client: &mut Client,
+    paths: &RuntimePaths,
+    selection: SessionSelection,
+) -> Result<(Session, bool)> {
+    match selection {
+        SessionSelection::New { cwd, ephemeral } => {
+            let action = EnvironmentStore::create_session(&paths.state, &cwd, ephemeral)?;
+            let response = request(client, action).await?;
+            let ServerResult::Command(receipt) = response else {
+                return Err(state("daemon returned the wrong session receipt"));
+            };
+            let CommandResult::Session(session) = receipt.result else {
+                return Err(state("daemon returned the wrong session result"));
+            };
+            Ok((session, ephemeral))
+        }
+        SessionSelection::Existing(session_id) => bind_session(client, session_id).await,
+        SessionSelection::Continue { cwd } => {
+            let cwd = std::fs::canonicalize(cwd)?;
+            let mut before = None;
+            loop {
+                let ServerResult::Sessions(sessions) = request(
+                    client,
+                    ClientAction::ListSessionPage {
+                        before,
+                        limit: PAGE_SIZE,
+                    },
+                )
+                .await?
+                else {
+                    return Err(state("daemon returned the wrong session list"));
+                };
+                for session in &sessions {
+                    if !session.archived
+                        && session.parent_id.is_none()
+                        && std::fs::canonicalize(&session.cwd)
+                            .is_ok_and(|candidate| candidate == cwd)
+                    {
+                        return Ok((session.clone(), false));
+                    }
+                }
+                let Some(last) = sessions.last() else {
+                    return Err(state("no previous chat exists for this working directory"));
+                };
+                let next = SessionCursor {
+                    updated_at: last.updated_at,
+                    id: last.id,
+                };
+                if before.as_ref() == Some(&next) {
+                    return Err(state("daemon session pagination did not advance"));
+                }
+                before = Some(next);
+            }
+        }
+    }
+}
+
+/// Binds the connection to a chat. Returns the chat and whether it is
+/// ephemeral.
+pub async fn bind_session(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {
+    match request(client, ClientAction::BindSession { session_id }).await? {
+        ServerResult::BoundSession { session, ephemeral } if session.id == session_id => {
+            Ok((session, ephemeral))
+        }
+        _ => Err(state("daemon returned the wrong session binding")),
+    }
+}
 
 /// The name of the prompt template a slash command could expand: the word
 /// after a leading `/`, up to whitespace other than U+0085 or a U+FEFF.
@@ -12,6 +140,138 @@ pub fn template_candidate(input: &str) -> Option<&str> {
         .split(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
         .next()?;
     (!name.is_empty() && !name.contains('/') && !name.chars().any(char::is_control)).then_some(name)
+}
+
+/// Builds the `BeginTurn` for `prompt` on the chat's active branch,
+/// expecting the branch revision read first. When `template` accepts the
+/// prompt's slash command, the daemon expands the template and the turn
+/// carries the expanded text, so a later change to the template cannot alter
+/// it. Large text and attached images are uploaded before this returns.
+///
+/// `template` is [`template_candidate`] or a client's narrower check, such as
+/// one that leaves the client's built-in commands alone.
+pub async fn prepare_turn(
+    client: &mut Client,
+    session: &Session,
+    run_id: RunId,
+    prompt: UserPrompt,
+    template: fn(&str) -> Option<&str>,
+) -> Result<CommandRequest> {
+    prompt.validate_limits()?;
+    let ServerResult::Branch(branch) = request(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await?
+    else {
+        return Err(state("daemon returned the wrong branch response"));
+    };
+    if branch.session_id != session.id || branch.id != session.active_branch {
+        return Err(state("daemon returned a branch outside the selected chat"));
+    }
+    let expansion = if let Some(input) = prompt
+        .template_input()
+        .filter(|input| template(input).is_some())
+    {
+        let ServerResult::ExpandedPrompt(expansion) = request(
+            client,
+            ClientAction::ExpandPromptTemplate {
+                session_id: session.id,
+                input: input.to_owned(),
+            },
+        )
+        .await?
+        else {
+            return Err(state("daemon returned the wrong prompt expansion response"));
+        };
+        if let Some(expanded) = &expansion {
+            if expanded.len() > MAX_STORED_TEXT_BYTES {
+                return Err(state("expanded prompt exceeds 4 MiB"));
+            }
+            if expanded.trim().is_empty() {
+                return Err(state("expanded prompt is empty"));
+            }
+        }
+        expansion
+    } else {
+        None
+    };
+    let (message, uploads) = prompt.prepare_with_text(expansion.as_deref())?;
+    for upload in uploads {
+        let receipt = request(client, upload.action()).await?;
+        upload.check(&receipt)?;
+    }
+    Ok(CommandRequest::new(Command::BeginTurn {
+        id: run_id,
+        session_id: session.id,
+        branch_id: branch.id,
+        expected_revision: branch.context_revision,
+        user_node_id: NodeId::new(),
+        message,
+    }))
+}
+
+/// Reads a stored blob from the daemon in order, one chunk at a time, and
+/// checks each chunk against the blob's reference.
+#[derive(Clone, Debug)]
+pub struct BlobChunks {
+    source: BlobRef,
+    offset: u64,
+}
+
+impl BlobChunks {
+    pub fn new(source: BlobRef) -> Self {
+        Self { source, offset: 0 }
+    }
+
+    /// The next chunk, or `None` after the last.
+    pub async fn next(&mut self, client: &mut Client) -> Result<Option<Vec<u8>>> {
+        if self.offset >= self.source.byte_length {
+            return Ok(None);
+        }
+        let ServerResult::BlobChunk {
+            reference,
+            offset,
+            bytes,
+        } = request(
+            client,
+            ClientAction::ReadBlob {
+                reference: self.source.clone(),
+                offset: self.offset,
+                length: MAX_BLOB_CHUNK_BYTES,
+            },
+        )
+        .await?
+        else {
+            return Err(state("daemon returned the wrong blob response"));
+        };
+        if reference != self.source
+            || offset != self.offset
+            || bytes.is_empty()
+            || bytes.len() > MAX_BLOB_CHUNK_BYTES as usize
+            || bytes.len() as u64 > self.source.byte_length - self.offset
+        {
+            return Err(state("daemon returned an invalid assistant-output chunk"));
+        }
+        self.offset += bytes.len() as u64;
+        Ok(Some(bytes))
+    }
+}
+
+/// Reads a whole `TextBlob` body as text.
+pub async fn read_text_blob(client: &mut Client, source: &BlobRef) -> Result<String> {
+    let mut chunks = BlobChunks::new(source.clone());
+    let mut text = Vec::new();
+    while let Some(bytes) = chunks.next(client).await? {
+        text.extend_from_slice(&bytes);
+    }
+    String::from_utf8(text).map_err(|_| state("daemon returned a text blob that is not UTF-8"))
+}
+
+fn state(message: &str) -> RuntimeError {
+    RuntimeError::State(message.into())
 }
 
 #[cfg(test)]

@@ -2195,6 +2195,14 @@ Pi. Combined input is limited to 4 MiB; larger inline messages are uploaded as
 text blobs before the turn is submitted. Input above the limit is rejected. Plain
 output retrieves the full final text from stored blobs when needed.
 
+Print mode prepares its turn with `quip_runtime::turn`, which the session RPC
+will share: it creates, binds or continues the chat and applies the model flags,
+expands a prompt template and freezes the result with the branch revision it
+read, uploads large text and images, and reads stored text back.
+`turn::template_candidate` names the template a leading slash command could
+expand. Print mode, like the terminal, sends a prompt that names one of the
+terminal's built-in commands, such as `/model`, as written.
+
 `--json` emits versioned JSONL records for session start, durable journal events,
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
 each preview replaces the previous display snapshot for its lease. Partial tool
