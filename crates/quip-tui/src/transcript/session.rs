@@ -309,16 +309,20 @@ fn revision(session: &Session, time: impl Fn(u64) -> Option<String>) -> String {
 /// `timestamp`, in milliseconds since the epoch, as `YYYY-MM-DD HH:MM` in
 /// this machine's time zone, or in UTC when that is unknown.
 fn local_minute(timestamp: u64) -> Option<String> {
-    use time::{OffsetDateTime, UtcOffset};
-    let date = OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000).ok()?;
-    minute_at(
-        date,
-        UtcOffset::local_offset_at(date).unwrap_or(UtcOffset::UTC),
-    )
+    minute_in(timestamp, |date| {
+        time::UtcOffset::local_offset_at(date).ok()
+    })
 }
 
-fn minute_at(date: time::OffsetDateTime, offset: time::UtcOffset) -> Option<String> {
-    let date = date.checked_to_offset(offset)?;
+/// `timestamp` at the offset `zone` gives for it, or in UTC when it gives
+/// none.
+fn minute_in(
+    timestamp: u64,
+    zone: impl FnOnce(time::OffsetDateTime) -> Option<time::UtcOffset>,
+) -> Option<String> {
+    let date =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000).ok()?;
+    let date = date.checked_to_offset(zone(date).unwrap_or(time::UtcOffset::UTC))?;
     Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         date.year(),
@@ -515,13 +519,18 @@ mod tests {
 
     #[test]
     fn a_refresh_time_is_shown_to_the_minute_in_the_given_zone() {
-        let date = time::OffsetDateTime::from_unix_timestamp(1_796_825_007).unwrap();
+        let at = 1_796_825_007_000;
+        let ahead = time::UtcOffset::from_hms(10, 30, 0).unwrap();
         assert_eq!(
-            minute_at(date, time::UtcOffset::UTC).as_deref(),
-            Some("2026-12-09 14:03")
+            minute_in(at, |_| Some(ahead)).as_deref(),
+            Some("2026-12-10 00:33")
         );
-        let offset = time::UtcOffset::from_hms(10, 30, 0).unwrap();
-        assert_eq!(minute_at(date, offset).as_deref(), Some("2026-12-10 00:33"));
-        assert!(local_minute(1_796_825_007_000).is_some());
+        // An unknown zone shows UTC.
+        assert_eq!(minute_in(at, |_| None).as_deref(), Some("2026-12-09 14:03"));
+        assert_eq!(minute_in(u64::MAX, |_| None), None);
+        // The report uses this machine's zone for that moment.
+        let date = time::OffsetDateTime::from_unix_timestamp(1_796_825_007).unwrap();
+        let local = time::UtcOffset::local_offset_at(date).unwrap_or(time::UtcOffset::UTC);
+        assert_eq!(local_minute(at), minute_in(at, |_| Some(local)));
     }
 }
