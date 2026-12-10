@@ -116,17 +116,7 @@ impl Goal {
         }
         let now = now.max(attempt.started_at);
         let (verdict, _) = self.verdict(attempt, directive.clone(), now)?;
-        if !matches!(
-            verdict,
-            AttemptVerdict::Continue
-                | AttemptVerdict::BlockProposalRejected { .. }
-                | AttemptVerdict::CompletionRejected { .. }
-        ) {
-            return Ok(None);
-        }
-        let mut retry = item.retry.clone();
-        retry.unchanged(now);
-        Ok(Some(retry))
+        Ok(attempt.unchanged_retry(&item.retry, &verdict, now))
     }
 
     /// The runtime persists this result together with any run or mailbox
@@ -429,14 +419,9 @@ impl Goal {
                 delta: current_delta,
             });
         } else if !delta.has_progress()
-            && matches!(
-                verdict,
-                AttemptVerdict::Continue
-                    | AttemptVerdict::BlockProposalRejected { .. }
-                    | AttemptVerdict::CompletionRejected { .. }
-            )
+            && let Some(retry) = start.unchanged_retry(&item.retry, &verdict, now)
         {
-            item.retry.unchanged(now);
+            item.retry = retry;
         }
         if let Some(availability) = availability {
             item.availability = availability;
@@ -740,6 +725,31 @@ impl Goal {
             return Err(GoalError::ActiveAttempt);
         }
         Ok(())
+    }
+}
+
+impl AttemptStart {
+    /// The retry state that settling this attempt without progress, with
+    /// `verdict`, leaves its item's `retry` in, or `None` when such an
+    /// attempt is not charged. Settling charges here and `unchanged_charge`
+    /// predicts the charge here, so the two always agree.
+    fn unchanged_retry(
+        &self,
+        retry: &WorkRetry,
+        verdict: &AttemptVerdict,
+        now: TimestampMs,
+    ) -> Option<WorkRetry> {
+        matches!(
+            verdict,
+            AttemptVerdict::Continue
+                | AttemptVerdict::BlockProposalRejected { .. }
+                | AttemptVerdict::CompletionRejected { .. }
+        )
+        .then(|| {
+            let mut retry = retry.clone();
+            retry.unchanged(now);
+            retry
+        })
     }
 }
 
