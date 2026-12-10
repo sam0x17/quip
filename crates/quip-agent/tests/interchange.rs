@@ -1465,8 +1465,7 @@ fn fuzz_text(rng: &mut Rng) -> String {
     ];
     let mut text = String::new();
     for _ in 0..rng.below(4) {
-        let piece: &str = *rng.pick(&pieces);
-        text.push_str(piece);
+        text.push_str(rng.pick::<&str>(&pieces));
         text.push('\n');
     }
     if rng.chance(10) {
