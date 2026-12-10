@@ -214,6 +214,15 @@ running. The stop inhibits automatic loading across daemon restarts.
 and restart refuse while inference requests are active or queued, or while a
 model is loading. Pass `--force` to interrupt Quip's inference for the operation.
 
+With managed llama.cpp, Quip loads the model before it sends a request, with
+every layer on the GPU. If the model and its context do not fit in free GPU
+memory, the load fails and the run is blocked with the worker's exit code and
+the GPU's free memory. If a load puts part of the model on the CPU, or Quip
+cannot confirm where it went, Quip unloads it and blocks the run with the
+reason. Free GPU memory or lower `context_tokens`, then retry the turn with
+`/run-resume`. Each engine start removes the previous generation directories
+under `managed-llama/` once the new router is healthy.
+
 `quip engine status` reports the inference backend, automatic loading status,
 and available activity. For managed llama.cpp, `loaded_models` counts a model
 with weights in memory and `sleeping_models` counts a resident model process
