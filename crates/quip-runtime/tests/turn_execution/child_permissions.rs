@@ -1,11 +1,12 @@
 //! A child stores the cap its spawner gave it, never the settings of the
-//! moment it started: one started without permissions widens with the
-//! settings, one restricted on purpose or by a research workspace does not,
-//! a request above the settings is kept for them to reach later, and a
-//! request that names only some permissions keeps the spawner's for the
-//! rest. The model reads what a child can use now, and when its cap keeps
-//! from it something the settings also do. A child that may write the
-//! shared directory counts as its writer whatever the settings allow.
+//! moment it started: one started without permissions, or with a request
+//! that only repeats the settings, widens with them; one restricted below
+//! the settings or by a research workspace does not; a request above the
+//! settings is kept for them to reach later; and a request that names only
+//! some permissions keeps the spawner's for the rest. The model reads what
+//! a child can use now, and when its cap keeps from it something the
+//! settings also do. A child that may write the shared directory counts as
+//! its writer whatever the settings allow.
 use super::permissions_live::{NO_SHELL, advertised, begin, saved, say, set_permissions, start};
 use super::*;
 use quip_runtime::SettingsStore;
@@ -13,6 +14,19 @@ use quip_runtime::SettingsStore;
 const NO_SPAWN_RESEARCH: AgentPermissions = AgentPermissions {
     spawn: false,
     ..AgentPermissions::RESEARCH
+};
+
+const NO_SPAWN: AgentPermissions = AgentPermissions {
+    spawn: false,
+    ..AgentPermissions::FULL
+};
+
+/// Settings without file access, below which a read-only request is a
+/// restriction of its own.
+const NO_FILES: AgentPermissions = AgentPermissions {
+    files: AgentFileAccess::None,
+    shell: false,
+    ..AgentPermissions::FULL
 };
 
 /// The task a child's request was delegated, from its system prompt, or
@@ -129,7 +143,7 @@ fn set_default_workspace(store: &SettingsStore, workspace: AgentWorkspaceChoice)
     store.update(&snapshot.stamp, settings).unwrap();
 }
 
-/// Under read-only settings, a child started without permissions
+/// Under settings without file access, a child started without permissions
 /// stores full access, a sibling given read-only permissions on purpose
 /// and one in a research workspace store read-only. The user's widening
 /// reaches the first child's running turn and the child it starts then,
@@ -142,7 +156,7 @@ async fn a_widening_reaches_a_child_that_left_its_permissions_out_and_not_restri
     const GRANDCHILD: &str = "Fix the fixture's checks.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let store = saved(&fixture, endpoint, NO_FILES);
     let (daemon, mut client) = start(&fixture, &store).await;
     let parent = fixture.session(&mut client).await;
     let omitted = user_spawn(
@@ -270,12 +284,14 @@ async fn a_widening_during_a_goal_reaches_the_child_its_attempt_started() {
 }
 
 /// A model under read-only settings that passes its own effective
-/// permissions keeps them as the child's cap, a deliberate one, and is told
-/// that they stay in force when the settings widen. The child's list entry shows nothing more, since the settings leave
-/// it all of its cap.
+/// permissions only repeats the settings, so its child stores full access,
+/// is told what it can use now and widens with the settings, as in its
+/// list entry. A request below the settings stays, and the spawn result
+/// says so.
 #[tokio::test]
-async fn a_spawn_that_repeats_the_settings_keeps_them_and_is_told_they_stay() {
-    const CHILD: &str = "Summarize the fixture.";
+async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays() {
+    const COPY: &str = "Summarize the fixture.";
+    const STRICT: &str = "Plan the fixture without reading it.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
@@ -285,27 +301,40 @@ async fn a_spawn_that_repeats_the_settings_keeps_them_and_is_told_they_stay() {
     let (mut call, first) = request(&listener).await;
     assert!(advertised(&first, "agent_spawn") && !writes(&first));
     let spawn = json!({
-        "objective": CHILD,
+        "objective": COPY,
         "workspace": "shared",
         "permissions": AgentPermissions::RESEARCH,
     });
-    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    reply(&mut call, &tool("copy", "agent_spawn", spawn)).await;
 
-    // The chat's next two requests and the child's first, in any order.
-    let (mut turns, mut child_done) = (0, false);
-    while turns < 2 || !child_done {
+    // The chat's next three requests, the copy's two after them, since it
+    // may write the shared directory, and the strict child's, in any order.
+    let (mut turns, mut copied, mut strict) = (0, 0, false);
+    while turns < 3 || copied < 2 || !strict {
         let (mut call, next) = request(&listener).await;
         match delegated(&next).as_deref() {
-            Some(CHILD) => {
-                assert!(!writes(&next) && !shell(&next));
-                say(&mut call, "Summarized.").await;
-                child_done = true;
-            }
             None if turns == 0 => {
                 turns += 1;
                 let result = last_result(&next);
+                assert!(!result.contains("Stored permissions"), "{result}");
+                let spawned = receipt(&result);
+                assert_eq!(
+                    spawned["result"]["data"]["permissions"],
+                    json!(AgentPermissions::FULL)
+                );
+                assert_eq!(
+                    spawned["effective_permissions"],
+                    json!(AgentPermissions::RESEARCH)
+                );
+                let spawn = json!({"objective": STRICT, "workspace": "shared",
+                    "permissions": {"files": "none"}});
+                reply(&mut call, &tool("strict", "agent_spawn", spawn)).await;
+            }
+            None if turns == 1 => {
+                turns += 1;
+                let result = last_result(&next);
                 assert!(
-                    result.ends_with(&kept("read files, no shell commands")),
+                    result.ends_with(&kept("no file access, no shell commands")),
                     "{result}"
                 );
                 assert!(receipt(&result).get("effective_permissions").is_none());
@@ -314,12 +343,35 @@ async fn a_spawn_that_repeats_the_settings_keeps_them_and_is_told_they_stay() {
             None => {
                 turns += 1;
                 let list = receipt(&last_result(&next));
-                let [entry] = list.as_array().unwrap().as_slice() else {
-                    panic!("expected one entry: {list}");
-                };
-                assert_eq!(entry["objective"], CHILD);
-                assert!(entry.get("effective_permissions").is_none(), "{entry}");
+                let entries = list.as_array().unwrap();
+                assert_eq!(entries.len(), 2, "{list}");
+                for entry in entries {
+                    match entry["objective"].as_str() {
+                        Some(COPY) => assert_eq!(
+                            entry["effective_permissions"],
+                            json!(AgentPermissions::RESEARCH)
+                        ),
+                        Some(STRICT) => assert!(entry.get("effective_permissions").is_none()),
+                        _ => panic!("unexpected entry: {entry}"),
+                    }
+                }
                 say(&mut call, "Started.").await;
+            }
+            Some(COPY) if copied == 0 => {
+                copied += 1;
+                assert!(!writes(&next) && !shell(&next));
+                set_permissions(&store, AgentPermissions::FULL);
+                reply(&mut call, &tool("look", "ls", json!({}))).await;
+            }
+            Some(COPY) => {
+                copied += 1;
+                assert!(writes(&next) && shell(&next), "the widening reaches it");
+                say(&mut call, "Summarized.").await;
+            }
+            Some(STRICT) => {
+                assert!(!advertised(&next, "read") && !writes(&next) && !shell(&next));
+                say(&mut call, "Planned.").await;
+                strict = true;
             }
             other => panic!("unexpected request for {other:?}"),
         }
@@ -328,8 +380,9 @@ async fn a_spawn_that_repeats_the_settings_keeps_them_and_is_told_they_stay() {
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
     );
-    let [child] = children(&mut client, parent.id).await.try_into().unwrap();
-    assert_eq!(child.permissions, AgentPermissions::RESEARCH);
+    let children = children(&mut client, parent.id).await;
+    assert_eq!(child(&children, COPY).permissions, AgentPermissions::FULL);
+    assert_eq!(child(&children, STRICT).permissions, NO_FILES);
     daemon.stop().await;
 }
 
@@ -369,15 +422,55 @@ async fn a_restricted_spawn_under_full_settings_reads_as_its_receipt() {
     daemon.stop().await;
 }
 
-/// Under read-only settings, a request that names only the shell keeps
-/// file writes from the spawner's cap, which the settings deny until the
-/// user widens them; the shell stays off. A request that names only
-/// sub-agents in a research workspace, named or the configured default, is
-/// accepted with the workspace's read-only access; the settings take away
-/// nothing more there, so its result has no note.
+/// A user's spawn retried after a settings change finds the child its
+/// first attempt stored, though the same request would store another cap
+/// under the new settings.
+#[tokio::test]
+async fn a_retried_spawn_finds_the_cap_its_first_attempt_stored() {
+    const CHILD: &str = "Read the fixture.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let spawn = ClientAction::AgentCommand(Box::new(AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent.id,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            objective: CHILD.into(),
+            model: None,
+            name: None,
+            permissions: Some(AgentPermissions::RESEARCH.into()),
+            workspace: Some(AgentWorkspaceChoice::Shared),
+        })),
+    }));
+    let ServerResult::AgentCommand(first) = ask(&mut client, spawn.clone()).await else {
+        panic!("expected a spawn receipt");
+    };
+    set_permissions(&store, AgentPermissions::FULL);
+    let ServerResult::AgentCommand(retried) = ask(&mut client, spawn).await else {
+        panic!("expected the same receipt");
+    };
+    assert_eq!(retried, first);
+    let AgentCommandResult::Agent(child) = retried.result else {
+        panic!("expected a child");
+    };
+    assert_eq!(child.permissions, AgentPermissions::FULL);
+    let (mut call, started) = request(&listener).await;
+    assert_eq!(delegated(&started).as_deref(), Some(CHILD));
+    say(&mut call, "Read.").await;
+    daemon.stop().await;
+}
+
+/// Under read-only settings, a request that names only sub-agents keeps
+/// file writes and the shell from the spawner's cap, which the settings
+/// deny until the user widens them; sub-agents stay off. The same request
+/// in a research workspace, named or the configured default, is accepted
+/// with the workspace's read-only access. The settings take away none of
+/// what these requests do, so no result has a note.
 #[tokio::test]
 async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves_out() {
-    const SHELL_OFF: &str = "Edit the fixture without a shell.";
+    const NO_AGENTS: &str = "Edit the fixture without sub-agents.";
     const NAMED: &str = "Read the fixture in research.";
     const DEFAULT: &str = "Read the fixture in the default workspace.";
     let fixture = Fixture::new();
@@ -387,12 +480,12 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
     let parent = fixture.session(&mut client).await;
     let run = begin(&mut client, &parent).await;
     let (mut call, _) = request(&listener).await;
-    let spawn = json!({"objective": SHELL_OFF, "workspace": "shared",
-        "permissions": {"shell": false}});
-    reply(&mut call, &tool("shell-off", "agent_spawn", spawn)).await;
+    let spawn = json!({"objective": NO_AGENTS, "workspace": "shared",
+        "permissions": {"spawn": false}});
+    reply(&mut call, &tool("no-agents", "agent_spawn", spawn)).await;
 
     let (mut turns, mut widened) = (0, false);
-    let mut pending = vec![SHELL_OFF, NAMED, DEFAULT];
+    let mut pending = vec![NO_AGENTS, NAMED, DEFAULT];
     while turns < 3 || !pending.is_empty() {
         let (mut call, next) = request(&listener).await;
         let task = delegated(&next);
@@ -400,18 +493,17 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
             None => {
                 turns += 1;
                 let result = last_result(&next);
+                assert!(!result.contains("Stored permissions"), "{result}");
                 if turns == 1 {
-                    assert!(result.ends_with(&kept("no shell commands")), "{result}");
                     assert_eq!(
                         receipt(&result)["effective_permissions"],
-                        json!(AgentPermissions::RESEARCH)
+                        json!(NO_SPAWN_RESEARCH)
                     );
                     let spawn = json!({"objective": NAMED, "workspace": "research",
                         "permissions": {"spawn": false}});
                     reply(&mut call, &tool("named", "agent_spawn", spawn)).await;
                     continue;
                 }
-                assert!(!result.contains("Stored permissions"), "{result}");
                 assert!(receipt(&result).get("effective_permissions").is_none());
                 if turns == 2 {
                     set_default_workspace(&store, AgentWorkspaceChoice::Research);
@@ -421,19 +513,19 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
                     say(&mut call, "Started.").await;
                 }
             }
-            Some(SHELL_OFF) if !widened => {
+            Some(NO_AGENTS) if !widened => {
                 assert!(!writes(&next) && !shell(&next));
                 set_permissions(&store, AgentPermissions::FULL);
                 widened = true;
                 reply(&mut call, &tool("look", "ls", json!({}))).await;
             }
-            Some(SHELL_OFF) => {
+            Some(NO_AGENTS) => {
                 assert!(
-                    writes(&next) && !shell(&next),
-                    "the widening reaches file writes"
+                    writes(&next) && shell(&next) && !advertised(&next, "agent_spawn"),
+                    "the widening reaches file writes and the shell"
                 );
                 say(&mut call, "Edited.").await;
-                pending.retain(|done| *done != SHELL_OFF);
+                pending.retain(|done| *done != NO_AGENTS);
             }
             Some(objective @ (NAMED | DEFAULT)) => {
                 assert!(advertised(&next, "read"));
@@ -449,7 +541,7 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
         RunState::Completed
     );
     let children = children(&mut client, parent.id).await;
-    assert_eq!(child(&children, SHELL_OFF).permissions, NO_SHELL);
+    assert_eq!(child(&children, NO_AGENTS).permissions, NO_SPAWN);
     for objective in [NAMED, DEFAULT] {
         let child = child(&children, objective);
         assert_eq!(child.permissions, NO_SPAWN_RESEARCH);
@@ -522,14 +614,15 @@ async fn a_full_request_under_read_only_settings_is_stored_and_widens_with_them(
 /// A child in the shared directory whose cap allows writes counts as a
 /// writer there while the settings deny writes, so a widening in the
 /// middle of its turn cannot make a second writer the scheduler did not
-/// count. A sibling waits for it.
+/// count. A sibling that may only read, a restriction of its own above
+/// settings without file access, waits for it.
 #[tokio::test]
 async fn a_shared_child_that_may_write_holds_the_directory_while_settings_deny_writes() {
     const WRITER: &str = "Rewrite the fixture.";
     const READER: &str = "Read the fixture after it.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let store = saved(&fixture, endpoint, NO_FILES);
     let (daemon, mut client) = start(&fixture, &store).await;
     let parent = fixture.session(&mut client).await;
     let writer = user_spawn(
@@ -582,5 +675,6 @@ async fn a_shared_child_that_may_write_holds_the_directory_while_settings_deny_w
         panic!("expected the writer");
     };
     assert_eq!(record.permissions, AgentPermissions::FULL);
+    assert_eq!(reader.permissions, AgentPermissions::RESEARCH);
     daemon.stop().await;
 }

@@ -271,24 +271,27 @@ have. What it can use is that cap within the current settings, worked out at
 each check. A model that starts a sub-agent without `permissions` gives it its
 own cap, which a research workspace narrows to read-only; this is what keeps
 sub-agents in step with the settings. Asking for permissions is a deliberate
-restriction. A request may name only what it restricts, such as
-`{"shell": false}`, and each field it leaves out keeps the parent's, within the
-workspace. A request wider than the current settings is accepted and stored as
-asked; the settings limit the sub-agent until you widen them. One wider than
-the parent's cap or the workspace is refused, and nothing starts. A settings
-change never widens a cap, so when a request takes away something the
-settings also do, the spawn result says that this stays in force when the
-settings widen. The spawn result and `agent_list` add `effective_permissions`
-while the settings hold a sub-agent below its cap. A spawn result that a
-restart recovers is the receipt alone; under full settings the two read the
-same. `/agents list` shows what each sub-agent can use now, read from the
-settings when it lists, and marks one the settings hold back
-`(limited by settings)`. A sub-agent in the shared directory whose cap allows
-file writes counts as writing there even while the settings deny writes, so a
-widening during its turn cannot start a second writer. `quip agent spawn
---permissions` takes the same partial JSON. Sub-agents an older Quip started
-keep the narrower permissions it stored; start them again to follow the
-settings.
+restriction, except where it only repeats what the settings already take
+away: a model under read-only settings that passes its own permissions gives
+the sub-agent its full cap, so the sub-agent widens with the settings. Only a
+research workspace keeps a sub-agent read-only under read-only settings. A
+request may name only what it restricts, such as `{"shell": false}`, and each
+field it leaves out keeps the parent's, within the workspace. A request wider
+than the current settings is accepted and stored as asked; the settings limit
+the sub-agent until you widen them. One wider than the parent's cap or the
+workspace is refused, and nothing starts. A settings change never widens a
+cap, so when a request takes away more than the settings already do, the
+spawn result says that this stays in force when the settings widen. The spawn
+result and `agent_list` add `effective_permissions` while the settings hold a
+sub-agent below its cap. A spawn result that a restart recovers is the
+receipt alone; under full settings the two read the same. `/agents list`
+shows what each sub-agent can use now, read from the settings when it lists,
+and marks one the settings hold back `(limited by settings)`. A sub-agent in
+the shared directory whose cap allows file writes counts as writing there even
+while the settings deny writes, so a widening during its turn cannot start a
+second writer. `quip agent spawn --permissions` takes the same partial JSON.
+Sub-agents an older Quip started keep the narrower permissions it stored;
+start them again to follow the settings.
 
 Quip checks the permissions before each call starts. A call they refuse at
 that check settles without starting, so it never needs reconciliation, even

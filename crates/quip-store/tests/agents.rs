@@ -349,8 +349,9 @@ fn spawn_preflight_compares_with_the_parents_cap_and_refuses_while_spawn_is_off(
 }
 
 /// A spawn that named only some permissions is recovered after a restart
-/// like a complete one when the child has each field it named. One whose
-/// child contradicts a named field stays unknown.
+/// like a complete one when the child has each field it named, or more,
+/// as a request that repeated the settings stores, and its result is the
+/// receipt. One whose child lacks a field it named stays unknown.
 #[test]
 fn restart_recovers_a_spawn_that_named_only_some_permissions() {
     let mut fixture = Fixture::new();
@@ -370,7 +371,7 @@ fn restart_recovers_a_spawn_that_named_only_some_permissions() {
                 "permissions": named}),
             EffectKind::Mutating,
         );
-        fixture
+        let receipt = fixture
             .operation(
                 AgentActor::Session { id: root, lease },
                 &AgentRequest {
@@ -388,19 +389,27 @@ fn restart_recovers_a_spawn_that_named_only_some_permissions() {
                     })),
                 },
             )
-            .unwrap();
-        id
+            .unwrap()
+            .outcome;
+        (id, receipt)
     };
     let named = spawn(&mut fixture, serde_json::json!({"shell": false}));
-    let contradicted = spawn(&mut fixture, serde_json::json!({"browser": false}));
+    let repeated = spawn(&mut fixture, serde_json::json!({"browser": false}));
+    let contradicted = spawn(&mut fixture, serde_json::json!({"shell": true}));
 
     fixture.reopen();
     fixture.store.recover_interrupted(13).unwrap();
-    let recovered = fixture.store.get_tool(named).unwrap();
-    assert_eq!(recovered.state, ToolState::Settled);
-    assert!(!recovered.outcome.unwrap().is_error);
+    for (id, receipt) in [named, repeated] {
+        let recovered = fixture.store.get_tool(id).unwrap();
+        assert_eq!(recovered.state, ToolState::Settled);
+        let outcome = recovered.outcome.unwrap();
+        assert!(!outcome.is_error);
+        let receipt = serde_json::to_value(receipt).unwrap();
+        assert_eq!(outcome.structured_content, receipt);
+        assert_eq!(outcome.content, [ContentBlock::text(receipt.to_string())]);
+    }
     assert_eq!(
-        fixture.store.get_tool(contradicted).unwrap().state,
+        fixture.store.get_tool(contradicted.0).unwrap().state,
         ToolState::OutcomeUnknown
     );
 }

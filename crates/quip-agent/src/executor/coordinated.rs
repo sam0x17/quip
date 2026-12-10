@@ -166,7 +166,7 @@ impl ModelTool {
         };
         let mut definition = match self {
             Self::Spawn => schema(
-                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Omit permissions to give the child your own; Quip settings limits apply to it automatically and lift when the user changes them. Set permissions only to restrict the child on purpose; an omitted field keeps yours, within the workspace's limits.",
+                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Omit permissions to give the child your own; Quip settings limits apply to it automatically and lift when the user changes them. Set permissions only to restrict the child on purpose; an omitted field keeps yours, within the workspace's limits, and a field that only repeats a settings limit lifts with it.",
                 json!({"objective": text(), "name": text(), "model": text(),
                     "workspace": {"enum": ["worktree", "research", "shared"]},
                     "permissions": {"type": "object", "properties": {

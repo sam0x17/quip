@@ -23,7 +23,7 @@ fn a_complete_request_reads_and_writes_as_the_permissions() {
         let read = request(serde_json::to_value(permissions).unwrap());
         assert_eq!(read, complete);
         assert_eq!(read.within(AgentPermissions::RESEARCH), permissions);
-        assert!(read.matches(permissions));
+        assert!(read.admits(permissions));
     }
     let args: AgentSpawnArgs = serde_json::from_value(json!({
         "objective": "Inspect the fixture.",
@@ -76,8 +76,92 @@ fn a_partial_request_takes_the_fields_it_leaves_out_from_the_limit() {
         serde_json::to_value(partial).unwrap(),
         json!({"shell": false})
     );
-    assert!(partial.matches(NO_SHELL) && partial.matches(AgentPermissions::RESEARCH));
-    assert!(!partial.matches(AgentPermissions::FULL));
+    assert!(partial.admits(NO_SHELL) && partial.admits(AgentPermissions::RESEARCH));
+    // A cap may have more than a request named, where it repeated the
+    // settings, and never less.
+    assert!(partial.admits(AgentPermissions::FULL));
+    assert!(!request(json!({"shell": true})).admits(NO_SHELL));
+    assert!(!request(json!({"files": "read_write"})).admits(AgentPermissions::RESEARCH));
+}
+
+/// A request that repeats a restriction the settings already make stores
+/// the limit there, so the child widens with the settings; a restriction
+/// below the settings, or under full settings, stays.
+#[test]
+fn a_cap_keeps_only_restrictions_the_settings_do_not_already_make() {
+    use AgentPermissions as P;
+    let no_files = AgentPermissions {
+        files: AgentFileAccess::None,
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+    let no_spawn = AgentPermissions {
+        spawn: false,
+        ..AgentPermissions::FULL
+    };
+    for (named, limit, settings, cap) in [
+        // A copy of read-only settings, whole or in part, keeps nothing.
+        (json!(P::RESEARCH), P::FULL, P::RESEARCH, P::FULL),
+        (json!({"files": "read"}), P::FULL, P::RESEARCH, P::FULL),
+        (json!({"shell": false}), P::FULL, P::RESEARCH, P::FULL),
+        (json!({"shell": false}), P::FULL, NO_SHELL, P::FULL),
+        // What goes below the settings stays, with the shell it rules out.
+        (json!({"files": "none"}), P::FULL, P::RESEARCH, no_files),
+        (json!({"files": "read"}), P::FULL, NO_SHELL, P::RESEARCH),
+        (
+            json!({"spawn": false}),
+            P::FULL,
+            P::RESEARCH,
+            AgentPermissions {
+                spawn: false,
+                ..P::FULL
+            },
+        ),
+        (
+            json!({"files": "read", "browser": false}),
+            P::FULL,
+            P::RESEARCH,
+            AgentPermissions {
+                browser: false,
+                ..P::FULL
+            },
+        ),
+        // Under full settings every restriction stays.
+        (json!(P::RESEARCH), P::FULL, P::FULL, P::RESEARCH),
+        (json!({"shell": false}), P::FULL, P::FULL, NO_SHELL),
+        // A research workspace's limit is the most a field can get back.
+        (json!({"spawn": false}), P::RESEARCH, no_spawn, P::RESEARCH),
+        (
+            json!({"spawn": false}),
+            P::RESEARCH,
+            P::FULL,
+            AgentPermissions {
+                spawn: false,
+                ..P::RESEARCH
+            },
+        ),
+        // Above the settings is kept for a later widening, and above the
+        // limit for the checks to refuse.
+        (json!(P::FULL), P::FULL, P::RESEARCH, P::FULL),
+        (json!(P::FULL), P::RESEARCH, P::RESEARCH, P::FULL),
+        (
+            json!({"files": "read", "shell": true}),
+            P::FULL,
+            P::RESEARCH,
+            AgentPermissions {
+                files: AgentFileAccess::Read,
+                ..P::FULL
+            },
+        ),
+    ] {
+        let request = request(named.clone());
+        assert_eq!(
+            request.cap(limit, settings),
+            cap,
+            "{named} within {limit:?} under {settings:?}"
+        );
+        assert!(request.admits(cap), "{named} admits {cap:?}");
+    }
 }
 
 #[test]

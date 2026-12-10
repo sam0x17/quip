@@ -113,14 +113,40 @@ impl AgentPermissionRequest {
         }
     }
 
-    /// Whether `permissions` has each field this request names.
-    pub fn matches(self, permissions: AgentPermissions) -> bool {
-        self.files.is_none_or(|files| files == permissions.files)
-            && self.shell.is_none_or(|shell| shell == permissions.shell)
-            && self
-                .browser
-                .is_none_or(|browser| browser == permissions.browser)
-            && self.spawn.is_none_or(|spawn| spawn == permissions.spawn)
+    /// The cap a spawn stores for this request: the request
+    /// [`within`](Self::within) `limit`, except that a field that only
+    /// repeats what `settings` already take away keeps `limit`'s value. The
+    /// settings are never written into a cap, so a child whose request
+    /// copied them still widens with them; only a restriction below the
+    /// settings stays. A shell without file writes stays as asked, for the
+    /// checks to refuse.
+    pub fn cap(self, limit: AgentPermissions, settings: AgentPermissions) -> AgentPermissions {
+        let requested = self.within(limit);
+        if requested.shell && requested.files != AgentFileAccess::ReadWrite {
+            return requested;
+        }
+        let live = limit.intersect(settings);
+        let files = if requested.files == live.files {
+            limit.files
+        } else {
+            requested.files
+        };
+        let repeated = |requested: bool, live: bool, limit: bool| !requested && !live && limit;
+        AgentPermissions {
+            files,
+            shell: requested.shell
+                || (repeated(requested.shell, live.shell, limit.shell)
+                    && files == AgentFileAccess::ReadWrite),
+            browser: requested.browser || repeated(requested.browser, live.browser, limit.browser),
+            spawn: requested.spawn || repeated(requested.spawn, live.spawn, limit.spawn),
+        }
+    }
+
+    /// Whether `cap` may be what a spawn stored for this request: it has
+    /// each field the request names, or more where the request repeated
+    /// the settings.
+    pub fn admits(self, cap: AgentPermissions) -> bool {
+        cap.allows(self.within(cap))
     }
 }
 

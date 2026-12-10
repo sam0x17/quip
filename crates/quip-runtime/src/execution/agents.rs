@@ -202,10 +202,13 @@ impl Coordination {
             .map_or(AgentPermissions::FULL, |record| record.permissions);
         let limit = workspace_limit(cap, workspace_choice == AgentWorkspaceChoice::Research);
         // A request is a deliberate cap, even above the settings, which
-        // limit the child live. A field it leaves out keeps the parent's.
-        let permissions = match args.permissions {
-            Some(request) => request.within(limit),
-            None => current.as_ref().map_or(limit, |agent| agent.permissions),
+        // limit the child live. A field it leaves out keeps the parent's,
+        // and one that only repeats the settings follows them. A retry
+        // finds the cap its first attempt stored, whatever the settings now.
+        let permissions = match (args.permissions, &current) {
+            (Some(request), Some(agent)) if request.admits(agent.permissions) => agent.permissions,
+            (Some(request), _) => request.cap(limit, settings.permissions),
+            (None, current) => current.as_ref().map_or(limit, |agent| agent.permissions),
         };
         let parent_goal = if actor == AgentActor::User {
             match &current {
