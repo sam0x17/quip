@@ -9,6 +9,7 @@ use std::{
     io::{self, Cursor, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
+    process::Command,
     rc::Rc,
     sync::{Arc, Barrier},
 };
@@ -502,14 +503,12 @@ fn concurrent_same_hash_puts_publish_one_complete_file() {
     assert_eq!(fs::metadata(path.join(expected.sha256)).unwrap().nlink(), 1);
 }
 
-/// Where `abrupt_writer_process_helper` opens its blob store.
-const CRASH_DIRECTORY: &str = "QUIP_TEST_BLOB_CRASH_DIRECTORY";
-
 #[test]
 fn abrupt_process_exit_leaves_only_an_unpublished_partial() {
     let (_temporary, path, store) = setup();
-    let output = quip_test_support::reexec!(abrupt_writer_process_helper)
-        .env(CRASH_DIRECTORY, &path)
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "abrupt_writer_process_helper"])
+        .env("STRAPON_BLOB_CRASH_TEST_DIRECTORY", &path)
         .output()
         .unwrap();
     assert_eq!(
@@ -544,9 +543,13 @@ fn abrupt_process_exit_leaves_only_an_unpublished_partial() {
     assert_eq!(entries(&path), after);
 }
 
-// Started by abrupt_process_exit_leaves_only_an_unpublished_partial.
-quip_test_support::helper!(abrupt_writer_process_helper, {
-    let store = BlobStore::open(std::env::var_os(CRASH_DIRECTORY).unwrap()).unwrap();
+#[test]
+#[ignore = "subprocess helper for abrupt_process_exit_leaves_only_an_unpublished_partial"]
+fn abrupt_writer_process_helper() {
+    let Some(path) = std::env::var_os("STRAPON_BLOB_CRASH_TEST_DIRECTORY") else {
+        return;
+    };
+    let store = BlobStore::open(path).unwrap();
     struct ExitBeforeEof(bool);
     impl Read for ExitBeforeEof {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -563,4 +566,4 @@ quip_test_support::helper!(abrupt_writer_process_helper, {
     }
     store.put(ExitBeforeEof(false), MEDIA_TYPE, 100).unwrap();
     panic!("writer unexpectedly reached EOF");
-});
+}

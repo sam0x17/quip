@@ -1,18 +1,27 @@
-use super::*;
-use crate::native::{ArtifactSink, ObserverFuture, ProcessObserver, ToolLimits};
+//! MCP sessions over stdio and Streamable HTTP, against the shared fakes in
+//! `quip-test-support`. The package leaves this file out, because the
+//! harness is a workspace-only development dependency.
+#![cfg(feature = "mcp")]
+
 use quip_test_support::{
     bounded::{DEFAULT, eventually},
     ledger::EffectLedger,
     mcp::{CallBehavior, FakeMcpHttp, HttpCall, HttpScript, StdioScript, UNAUTHORIZED_BODY},
     script::pids,
 };
+use quip_tools::{
+    ArtifactSink, Cancellation, ObserverFuture, ProcessObserver, ToolContext, ToolError,
+    ToolLimits,
+    mcp::{McpEndpoint, McpError, McpSession},
+};
 use quip_types::{BlobRef, ContentBlock, ProcessIdentity};
 use rustix::{
     io::Errno,
     process::{Pid, WaitId, WaitIdOptions, waitid},
 };
-use serde_json::json;
-use std::{cell::Cell, io::Read, path::Path, sync::Arc};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{cell::Cell, ffi::OsString, io::Read, path::Path, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 struct TestSink;
@@ -103,7 +112,6 @@ async fn stdio_tracks_notifications_results_and_policy() {
         ),
     )
     .unwrap();
-    session.timeout = Duration::from_secs(5);
     let token = Cancellation::new();
     let context = tool_context();
     assert!(matches!(
@@ -138,8 +146,10 @@ async fn stdio_tracks_notifications_results_and_policy() {
         vec![ContentBlock::text("echoed\n{\"answer\":42}")]
     );
     assert_eq!(result.structured_content["mcp_result"]["answer"], 42);
+    // The session is connected, so it needs discovery once the server said
+    // that its tools changed.
     timeout(Duration::from_secs(2), async {
-        while !session.connection.as_ref().unwrap().list_changed() {
+        while !session.needs_discovery() {
             tokio::task::yield_now().await;
         }
     })

@@ -14,8 +14,9 @@ readme = "README.md"
 include = [
     "src/**",
     "tests/**",
-    # Tests that read the repository's shared fixtures/ or build the example
-    # extension need the workspace; they run in CI, not from the package.
+    # Tests that read the repository's shared fixtures/, build the example
+    # extension or use the workspace's test harness need the workspace; they
+    # run in CI, not from the package.
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
     "!tests/session_transfer.rs",
@@ -64,6 +65,7 @@ server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-mod
 sysctl = { version = "0.7.1", optional = true }
 
 [dev-dependencies]
+# The shared MCP fakes, for tests the package leaves out.
 quip-test-support = { path = "../quip-test-support" }
 # Fault points in this crate's test builds only (quip_types::fault).
 quip-types = { workspace = true, features = ["fault-injection"] }

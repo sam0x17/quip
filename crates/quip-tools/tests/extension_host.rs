@@ -1,10 +1,21 @@
-use super::*;
+//! Native extension sessions against the shared extension fake in
+//! `quip-test-support`. The package leaves this file out, because the
+//! harness is a workspace-only development dependency.
+#![cfg(feature = "native")]
+
 use quip_test_support::{
     extension::{self as fake, ExtensionScript, InvokeBehavior, SHUTDOWN_ENTRY},
     ledger::EffectLedger,
     script::{environment, pids as recorded_pids},
 };
-use std::{ffi::OsStr, path::Path};
+use quip_tools::{
+    Cancellation,
+    extension::{ErrorCode, PanelOutput},
+    native::extension::{ExtensionHostError, ExtensionLaunch, ExtensionSession},
+};
+use quip_types::ContentBlock;
+use serde_json::json;
+use std::{ffi::OsStr, path::Path, time::Duration};
 
 /// A deterministic extension written against the wire format. `mode`
 /// selects a fault for the tool call or command; the extension records its

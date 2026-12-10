@@ -405,9 +405,15 @@ mod tests {
 
     // Started by snapshots_leave_out_fault_plan_variables: creates a
     // persistent and an ephemeral chat request from this process's
-    // environment and writes the QUIP_ names each one captured.
-    quip_test_support::helper!(capture_helper, {
-        let state = PathBuf::from(std::env::var_os(CAPTURE_STATE).unwrap());
+    // environment and writes the QUIP_ names each one captured. Any other
+    // run passes over it.
+    #[test]
+    #[ignore = "subprocess helper for snapshots_leave_out_fault_plan_variables"]
+    fn capture_helper() {
+        let Some(state) = std::env::var_os(CAPTURE_STATE) else {
+            return;
+        };
+        let state = PathBuf::from(state);
         let names = |variables: Vec<(OsString, OsString)>| {
             variables
                 .into_iter()
@@ -437,7 +443,7 @@ mod tests {
             format!("{}\n{}\n", names(persistent), names(ephemeral)),
         )
         .unwrap();
-    });
+    }
 
     #[test]
     fn snapshots_leave_out_fault_plan_variables() {
@@ -446,7 +452,11 @@ mod tests {
         const { assert!(quip_types::fault::ENABLED) };
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let output = quip_test_support::reexec!(capture_helper)
+        // The helper's libtest name, without the crate.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let helper = format!("{module}::capture_helper");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &helper, "--ignored", "--nocapture"])
             .env("QUIP_FAULTS", "daemon:tool.dispatch.after_start=pause")
             .env("QUIP_FAULT_MARKERS", directory.path())
             .env(CAPTURE_CONTROL, "kept")

@@ -296,10 +296,17 @@ jobs:
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
                   if path.suffix != ".rs":
                       continue
+                  source = (directory / filename).read_text()
                   # A packaged file may embed only files in the same package.
-                  for literal in include.findall((directory / filename).read_text()):
+                  for literal in include.findall(source):
                       embedded = posixpath.normpath(path.parent / literal)
                       assert embedded in files, f"{name}: {filename} embeds unpackaged {literal}"
+                  # Cargo strips a harness from the packaged manifest, so a
+                  # test that uses one must be left out of the package.
+                  if published:
+                      for harness in harnesses:
+                          crate = harness.replace("-", "_")
+                          assert crate not in source, f"{name}: {filename} uses {harness}"
               print(f"{name}: metadata and {len(files)} package paths checked")
 
           # Dependency snippets in the documentation name the workspace version.

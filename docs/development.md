@@ -2380,10 +2380,14 @@ cargo package --workspace --list --locked --allow-dirty
 ```
 
 Packages leave out the integration tests that need the workspace: those that
-read the shared `fixtures/` directory or build the example extension. Each such
-test file has a `!tests/...` entry in its crate's `include` list, and Cargo drops
-its target from the packaged manifest with an "ignoring test" warning. Add one
-when a new integration test reads outside its crate. A unit test that reads a shared fixture returns early when
+read the shared `fixtures/` directory, build the example extension or use a
+test harness. Each such test file has a `!tests/...` entry in its crate's
+`include` list, and Cargo drops its target from the packaged manifest with an
+"ignoring test" warning. Add one when a new integration test reads outside its
+crate. Cargo also strips the harness from the packaged manifest, so a test that
+uses one must be such an integration test: CI refuses a packaged source file of
+a published crate that names `quip_test_support` or `quip_bench`. Unit tests in
+`src/` therefore do without the harnesses. A unit test that reads a shared fixture returns early when
 the fixture is missing outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
@@ -2431,7 +2435,8 @@ details, model weights, and runtime databases out of Git and crate contents.
 ### Test support
 
 `crates/quip-test-support` holds the fakes and checks that Quip's own tests
-share. Depend on it only through a path development dependency (see
+share. Depend on it only through a path development dependency, and use it
+only from integration tests that the crate's package leaves out (see
 [CI and packaging](#ci-and-packaging)):
 
 ```toml
@@ -2516,7 +2521,8 @@ platform and compiler; `tests/synth_determinism.rs` pins `tiny` and `tail`, and
 a change that alters them on purpose bumps `SYNTH_VERSION`. Histories go to
 memory (`MemorySink`), to OpenAI stream scripts for a fake backend
 (`SseScriptSink`), or into a journal through `Store::execute` (`StoreSink`),
-which uses only the session, append, fork, mail, archive and run commands and
+which uses only the session, append, fork, mail, archive and run commands, plus
+one agent spawn that takes a fixture's journal through every schema step, and
 checks that every node and blob lands as generated.
 
 `fixtures::FixtureCache` builds a profile into a journal with its blobs,
