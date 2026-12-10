@@ -586,17 +586,29 @@ pub fn write_report(state_dir: &Path, report: &CapacityProbeReport) -> io::Resul
     ))
 }
 
+/// Read the report for `backend` and `model`. A report whose profile names
+/// another backend or model, such as one copied from another file, is
+/// refused.
 pub fn read_report(
     state_dir: &Path,
     backend: &str,
     model: &str,
 ) -> io::Result<Option<CapacityProbeReport>> {
-    read_record(
+    let report: Option<CapacityProbeReport> = read_record(
         &state_dir.join(RECEIPT_DIRECTORY),
         &report_name(backend, model),
         MAX_CAPACITY_REPORT_BYTES,
         CapacityProbeReport::validate,
-    )
+    )?;
+    if report
+        .as_ref()
+        .is_some_and(|report| report.profile.backend != backend || report.profile.model != model)
+    {
+        return Err(invalid_data(
+            "capacity report names another backend or model",
+        ));
+    }
+    Ok(report)
 }
 
 pub fn write_probe_run(state_dir: &Path, run: &ProbeRun) -> io::Result<()> {
@@ -740,8 +752,10 @@ fn read_record<T: DeserializeOwned>(
     Ok(Some(record))
 }
 
-/// Text stays short and free of control characters, and lists and nesting
-/// stay bounded, whatever a record type allows.
+/// Text stays short and free of control characters, field names are short
+/// identifiers, and lists and nesting stay bounded, whatever a record type
+/// allows. A field name can reach an error message, so it is checked before
+/// the record is decoded.
 fn check_bounds(value: &Value, depth: usize) -> Result<(), &'static str> {
     if depth > MAX_RECORD_DEPTH {
         return Err("capacity record nests too deeply");
@@ -759,8 +773,13 @@ fn check_bounds(value: &Value, depth: usize) -> Result<(), &'static str> {
             .iter()
             .try_for_each(|item| check_bounds(item, depth + 1)),
         Value::Object(fields) => fields.iter().try_for_each(|(key, item)| {
-            if key.len() > 64 {
-                return Err("capacity record field name is too long");
+            if key.is_empty()
+                || key.len() > 64
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err("capacity record field name is malformed");
             }
             check_bounds(item, depth + 1)
         }),
@@ -1010,6 +1029,52 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("secret-value")
+        );
+        // A field name that is not an identifier is refused before it can
+        // be named, so no control character reaches the message.
+        for name in ["\u{1b}[2Jx", "future field", "", &"x".repeat(65)] {
+            let mut applied = serde_json::to_value(self::applied()).unwrap();
+            applied[name] = 1.into();
+            directory
+                .write(
+                    "applied.json",
+                    &serde_json::to_vec(&applied).unwrap(),
+                    || Ok(()),
+                )
+                .unwrap();
+            let error = read_applied(&state).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                "capacity record field name is malformed",
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_is_read_only_under_its_own_backend_and_model() {
+        let (_root, state) = super::super::tests::state();
+        write_report(&state, &report()).unwrap();
+        let copy = report_path(&state, "omlx", "qwen4-standard");
+        std::fs::copy(report_path(&state, "omlx", "qwen4-abliterated"), &copy).unwrap();
+        let error = read_report(&state, "omlx", "qwen4-standard").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "capacity report names another backend or model"
+        );
+        assert!(read_report(&state, "omlx", "qwen4-abliterated").is_ok());
+        // Names that share a file name are still told apart.
+        let mut slashed = report();
+        slashed.profile.model = "fixture/qwen4".into();
+        slashed.decision.limited_by = "another model".into();
+        write_report(&state, &slashed).unwrap();
+        let error = read_report(&state, "omlx", "fixture_qwen4").unwrap_err();
+        assert!(error.to_string().contains("another backend"), "{error}");
+        assert_eq!(
+            read_report(&state, "omlx", "fixture/qwen4").unwrap(),
+            Some(slashed)
         );
     }
 
