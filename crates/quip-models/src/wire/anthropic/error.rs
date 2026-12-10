@@ -6,7 +6,7 @@
 //! `error.details.error_code`. The one message it matches is "prompt is too
 //! long", for which the API has no code, and the data-retention wording of
 //! the Fable models. Messages shown are scrubbed and at most 500
-//! characters; codes at most 64.
+//! characters; codes are scrubbed too, and at most 64.
 
 use crate::{
     ErrorKind, ModelError, TransientCause,
@@ -54,8 +54,9 @@ impl fmt::Debug for ProviderScrub {
     }
 }
 
-/// An error the API reported, reduced to what Quip reads.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// An error the API reported, reduced to what Quip reads. Its `Debug`
+/// leaves the unscrubbed message out.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ApiError {
     /// The HTTP status; `None` for an SSE `error` event.
     pub status: Option<u16>,
@@ -69,6 +70,19 @@ pub struct ApiError {
     pub request_id: Option<String>,
     /// When a plan's usage limit resets, in Unix milliseconds.
     pub resets_at: Option<TimestampMs>,
+}
+
+impl fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiError")
+            .field("status", &self.status)
+            .field("error_type", &self.error_type)
+            .field("error_code", &self.error_code)
+            .field("message_chars", &self.message.chars().count())
+            .field("request_id", &self.request_id)
+            .field("resets_at", &self.resets_at)
+            .finish()
+    }
 }
 
 /// What classification needs beyond the body.
@@ -147,7 +161,8 @@ impl ApiError {
         self.error_type.as_deref() == Some(name) || self.error_code.as_deref() == Some(name)
     }
 
-    /// The code shown in parentheses: the detail code, else the type.
+    /// The code shown in parentheses, before scrubbing: the detail code,
+    /// else the type.
     pub fn code(&self) -> Option<&str> {
         self.error_code.as_deref().or(self.error_type.as_deref())
     }
@@ -350,7 +365,9 @@ impl ApiError {
             } else {
                 None
             },
-            provider_code: self.code().map(str::to_owned),
+            // The code is provider text too: a gateway can put anything in
+            // `error.code`.
+            provider_code: self.code().and_then(|code| provider_code(&scrub(code))),
         }
     }
 }

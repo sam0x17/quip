@@ -52,7 +52,10 @@ pub enum StopReason {
 }
 
 impl StopReason {
-    fn parse(reason: &str, details: Option<&Map<String, Value>>) -> Self {
+    /// The stop reason `message_delta` named. A refusal's category and an
+    /// unknown reason are provider text: scrubbed, then bounded as codes.
+    fn parse(reason: &str, details: Option<&Map<String, Value>>, scrub: &ProviderScrub) -> Self {
+        let code = |text: &str| provider_code(&scrub.scrub(text));
         match reason {
             "end_turn" => Self::EndTurn,
             "stop_sequence" => Self::StopSequence,
@@ -62,11 +65,11 @@ impl StopReason {
                 category: details
                     .and_then(|details| details.get("category"))
                     .and_then(Value::as_str)
-                    .and_then(provider_code),
+                    .and_then(code),
             },
             "pause_turn" => Self::PauseTurn,
             "model_context_window_exceeded" => Self::ModelContextWindowExceeded,
-            other => Self::Other(provider_code(other).unwrap_or_else(|| "unknown".into())),
+            other => Self::Other(code(other).unwrap_or_else(|| "unknown".into())),
         }
     }
 
@@ -470,7 +473,7 @@ impl EventMapper {
             let details = delta
                 .and_then(|delta| delta.get("stop_details"))
                 .and_then(Value::as_object);
-            let stop = StopReason::parse(reason, details);
+            let stop = StopReason::parse(reason, details, &self.scrub);
             let finish = stop.finish_reason();
             self.partial.finish_reason = Some(finish.clone());
             self.stop = Some(stop);

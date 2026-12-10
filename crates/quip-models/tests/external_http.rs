@@ -196,6 +196,29 @@ async fn error_bodies_are_read_up_to_64_kib_with_their_signals() {
 }
 
 #[tokio::test]
+async fn an_error_response_never_debug_prints_its_body() {
+    let fake = FakeAnthropic::start().await;
+    let echoed = Sentinel::new();
+    fake.push(Scripted::json(
+        401,
+        json!({"type": "error", "error": {"type": "authentication_error",
+            "message": format!("invalid x-api-key {}", echoed.as_str())}}),
+    ));
+    let client = client(&fake.base_url(), AuthPlan::default(), Vec::new());
+    let sent = client.send(request()).await.unwrap();
+    let debug = format!("{sent:?}");
+    echoed.assert_absent("the Debug of Sent", &debug);
+    let Sent::Failure(failure) = sent else {
+        panic!("the fake answers 401");
+    };
+    assert!(
+        debug.contains(&format!("body_bytes: {}", failure.body.len())),
+        "{debug}"
+    );
+    echoed.assert_absent("the Debug of ErrorResponse", format!("{failure:?}"));
+}
+
+#[tokio::test]
 async fn a_refused_connection_is_a_transient_connect_failure() {
     // The listener is gone, so connecting is refused.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

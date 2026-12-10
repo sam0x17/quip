@@ -1206,10 +1206,84 @@ async fn credentials_appear_only_in_their_headers_and_never_in_errors() {
     let mut stream = provider.stream(simple()).await.unwrap();
     let (_, streamed) = drain(&mut stream).await;
     let streamed = streamed.expect("the stream fails");
+    // A gateway that puts the token in the error's code, over HTTP and in
+    // an SSE error event: the code is scrubbed like the message.
+    fake.push(Scripted::json(
+        400,
+        json!({"type": "error", "error": {"type": "invalid_request_error",
+            "code": gateway.as_str(), "message": "bad request"}}),
+    ));
+    let coded = provider.stream(simple()).await.unwrap_err();
+    assert_eq!(coded.provider_code.as_deref(), Some("<redacted>"));
+    let mut frames = anthropic::text(OPUS, "x").frames().to_vec();
+    frames.truncate(1);
+    frames.push(SseFrame::event(
+        "error",
+        json!({"type": "error", "error": {"type": "api_error",
+            "details": {"error_code": key.as_str()}, "message": "m"}}),
+    ));
+    fake.push(Scripted::sse(frames));
+    let mut coded_stream = provider.stream(simple()).await.unwrap();
+    let (_, streamed_code) = drain(&mut coded_stream).await;
+    let streamed_code = streamed_code.expect("the stream fails");
+    assert_eq!(streamed_code.provider_code.as_deref(), Some("<redacted>"));
+    // A refusal whose category is the token, and an unknown stop reason
+    // that is the other one.
+    let mut frames = anthropic::text(OPUS, "x").frames().to_vec();
+    frames.truncate(frames.len() - 2);
+    frames.push(SseFrame::event(
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": gateway.as_str()}},
+            "usage": {"output_tokens": 1}}),
+    ));
+    frames.push(SseFrame::event(
+        "message_stop",
+        json!({"type": "message_stop"}),
+    ));
+    fake.push(Scripted::sse(frames));
+    let mut refused = provider.stream(simple()).await.unwrap();
+    let (refused_events, _) = drain(&mut refused).await;
+    let refused = refused.into_result().unwrap();
+    assert_eq!(
+        refused.refusal.as_deref(),
+        Some("Claude declined to continue (<redacted>)")
+    );
+    let mut frames = anthropic::text(OPUS, "x").frames().to_vec();
+    frames.truncate(frames.len() - 2);
+    frames.push(SseFrame::event(
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": key.as_str()},
+            "usage": {"output_tokens": 1}}),
+    ));
+    frames.push(SseFrame::event(
+        "message_stop",
+        json!({"type": "message_stop"}),
+    ));
+    fake.push(Scripted::sse(frames));
+    let mut other = provider.stream(simple()).await.unwrap();
+    let (other_events, _) = drain(&mut other).await;
+    let other = other.into_result().unwrap();
+    assert_eq!(
+        other.finish_reason,
+        FinishReason::Other("<redacted>".into())
+    );
     for sentinel in [&key, &gateway] {
-        for (what, error) in [("400", &error), ("401", &auth), ("stream", &streamed)] {
+        for (what, error) in [
+            ("400", &error),
+            ("401", &auth),
+            ("stream", &streamed),
+            ("coded 400", &coded),
+            ("coded stream", &streamed_code),
+        ] {
             sentinel.assert_absent(what, &error.message);
             sentinel.assert_absent(what, format!("{error:?}"));
+        }
+        for (what, response) in [("refusal", &refused), ("other stop", &other)] {
+            sentinel.assert_absent(what, format!("{response:?}"));
+        }
+        for (what, events) in [("refusal", &refused_events), ("other stop", &other_events)] {
+            sentinel.assert_absent(what, format!("{events:?}"));
         }
         sentinel.assert_absent("the provider's Debug", format!("{provider:?}"));
         sentinel.assert_absent("the stream's Debug", format!("{stream:?}"));

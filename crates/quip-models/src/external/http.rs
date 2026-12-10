@@ -556,12 +556,23 @@ impl HttpBody {
 }
 
 /// A response with an error status: at most 64 KiB of its body and the
-/// signals from its headers.
-#[derive(Clone, Debug)]
+/// signals from its headers. The body is unscrubbed provider text, which
+/// can echo a credential, so `Debug` shows only its length.
+#[derive(Clone)]
 pub struct ErrorResponse {
     pub status: u16,
     pub signals: ResponseSignals,
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for ErrorResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErrorResponse")
+            .field("status", &self.status)
+            .field("signals", &self.signals)
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
 }
 
 /// What [`HttpClient::send`] returns.

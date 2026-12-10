@@ -5,7 +5,7 @@ use super::sse::EventMapper;
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
     TransientCause,
-    external::http::{HttpBody, HttpClient},
+    external::http::{HttpBody, HttpClient, provider_code},
     provider::sse_error,
     sse::{SseDecoder, SseEvent},
 };
@@ -120,6 +120,9 @@ impl AnthropicStream {
         // The mapper scrubbed provider text before cutting it; this pass
         // covers every other message too.
         error.message = self.client.scrub(&error.message);
+        error.provider_code = error
+            .provider_code
+            .and_then(|code| provider_code(&self.client.scrub(&code)));
         self.body = None;
         self.chunk = Bytes::new();
         self.pending.clear();
