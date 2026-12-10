@@ -2045,7 +2045,9 @@ out. A row never wraps. When it is too wide, the target is cut with `…` first,
 then the time and the line count are dropped, then the verb phrase is cut, and
 the diff counts and failure marks go last. These stay in Pi's boxes whatever
 the switches say: failed calls other than a shell command's exit, including
-refusals and cancellations, and a command whose exit is not known. A failed
+refusals and cancellations, and a command whose exit is not known, which
+includes one Quip stopped at its timeout or output limit: its box keeps the
+note that says so. A failed
 call's box, as Pi draws a failure with its tool's own renderer, shows the cap
 of that tool while collapsed: a command's last five lines, grep's first
 fifteen, find's and ls's first twenty, read's first ten, an edit's or a
@@ -2649,7 +2651,9 @@ characters with control and format characters removed.
 
 `GetToolSummaries { session_id, call_ids }` returns these facts for up to 256
 of a chat's call IDs, with each call's name, state, error flag, exit code and
-wall time, but never its arguments or output. A call recorded before display
+wall time, but never its arguments or output. A command Quip stopped at its
+timeout or output limit has no exit code there, since Quip's signal ended
+it, not the command itself. A call recorded before display
 facts gets the facts that can be derived from its other fields: its line count
 comes only from a field that counted the same lines, so a command whose output
 was cut, or a tool other than `read`, `bash`, `grep`, `find` and `ls`, has

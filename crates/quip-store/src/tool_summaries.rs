@@ -23,7 +23,9 @@ const SUMMARY: &str = "SELECT id, state, record ->> '$.name',
         record ->> '$.outcome.structured_content.lines_read',
         record ->> '$.outcome.structured_content.matches',
         record ->> '$.outcome.structured_content.entries',
-        run_id
+        run_id,
+        record ->> '$.outcome.structured_content.timed_out',
+        record ->> '$.outcome.structured_content.output_limit'
    FROM tools INDEXED BY tools_session_call
   WHERE session_id = ?1 AND call_id = ?2
   ORDER BY rowid DESC LIMIT 1";
@@ -155,7 +157,13 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
         state,
         is_error,
         uncertain: state == ToolState::OutcomeUnknown || integer(row, 7)? == Some(1),
-        exit_code: integer(row, 5)?.and_then(|code| i32::try_from(code).ok()),
+        // A command Quip stopped at its timeout or output limit exits by
+        // Quip's signal, not on its own, so it has no exit to report.
+        exit_code: if integer(row, 17)? == Some(1) || integer(row, 18)? == Some(1) {
+            None
+        } else {
+            integer(row, 5)?.and_then(|code| i32::try_from(code).ok())
+        },
         wall_ms,
         lines: display.lines.or(older_lines),
         diff: display

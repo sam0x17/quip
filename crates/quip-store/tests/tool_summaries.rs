@@ -376,6 +376,52 @@ fn older_invocations_derive_the_facts_their_other_fields_hold() {
 }
 
 #[test]
+fn a_command_quip_stopped_reports_no_exit_of_its_own() {
+    let mut store = Store::in_memory().unwrap();
+    let session = create(&mut store);
+    let run = begin(&mut store, &session);
+    // Quip's signal ends a command stopped at its timeout or output limit,
+    // so the status it exits with is not the command's own.
+    for (call_id, stop) in [
+        ("call-timeout", "timed_out"),
+        ("call-limit", "output_limit"),
+    ] {
+        let mut content = json!({"exit_code": 137, "timed_out": false, "output_limit": false});
+        content[stop] = true.into();
+        settled(&mut store, &run, call_id, "bash", true, content);
+    }
+    settled(
+        &mut store,
+        &run,
+        "call-exit",
+        "bash",
+        true,
+        json!({"exit_code": 137, "timed_out": false, "output_limit": false}),
+    );
+    let (summaries, _) = store
+        .tool_summaries(
+            session.id,
+            &ids(&["call-timeout", "call-limit", "call-exit"]),
+        )
+        .unwrap();
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|summary| (
+                summary.call_id.as_str(),
+                summary.exit_code,
+                summary.uncertain
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("call-timeout", None, false),
+            ("call-limit", None, false),
+            ("call-exit", Some(137), false)
+        ]
+    );
+}
+
+#[test]
 fn older_invocations_count_lines_only_from_fields_that_counted_the_same_lines() {
     let mut store = Store::in_memory().unwrap();
     let session = create(&mut store);
