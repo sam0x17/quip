@@ -314,6 +314,71 @@ fn create_chat(store: &mut quip_store::Store, cwd: &Path) -> quip_types::Session
     chat
 }
 
+/// Spawn a worktree agent of `parent` working in `directory`, and cancel it
+/// when `finished`, as a cancelled agent keeps its worktree.
+fn spawn_worktree(
+    store: &mut quip_store::Store,
+    state: &Path,
+    parent: quip_types::SessionId,
+    directory: &Path,
+    finished: bool,
+    now: quip_types::TimestampMs,
+) -> quip_types::SessionId {
+    let blobs = quip_store::BlobStore::open(state.join("blobs")).unwrap();
+    let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
+    let id = quip_types::SessionId::new();
+    let mut execute = |command, now| {
+        store
+            .execute_agent(
+                &quip_types::AgentRequest {
+                    id: quip_types::CommandId::new(),
+                    command,
+                },
+                quip_store::AgentActor::User,
+                &policy,
+                &blobs,
+                now,
+            )
+            .unwrap();
+    };
+    execute(
+        quip_types::AgentCommand::Spawn(Box::new(quip_types::SpawnAgent {
+            id,
+            parent_id: parent,
+            branch_id: quip_types::BranchId::new(),
+            parent_goal: None,
+            name: "Child".into(),
+            objective: "Change the fixture in a worktree of its own.".into(),
+            model: None,
+            permissions: quip_types::AgentPermissions {
+                files: quip_types::AgentFileAccess::ReadWrite,
+                shell: true,
+                browser: false,
+                spawn: false,
+            },
+            workspace: quip_types::AgentWorkspace::Worktree {
+                directory: directory.to_str().unwrap().into(),
+                branch: format!("quip/{id}"),
+                base_commit: "a".repeat(40),
+            },
+        })),
+        now,
+    );
+    if finished {
+        execute(
+            quip_types::AgentCommand::Update {
+                id,
+                expected_revision: 1,
+                state: quip_types::AgentState::Cancelled,
+                reason: None,
+                result: None,
+            },
+            now + 1,
+        );
+    }
+    id
+}
+
 /// Hold the state lock as a daemon started on the directory would, across
 /// a move of the directory.
 fn hold_lock(state: &Path) -> File {
@@ -1420,67 +1485,26 @@ fn finished_chats_move_with_a_moved_state_directory_when_asked() {
     let installations = Installations::new();
     let old = installations.bound("old-state", "config");
     let mut store = quip_store::Store::open(old.database()).unwrap();
-    let blobs = quip_store::BlobStore::open(old.state.join("blobs")).unwrap();
-    let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
     let project = installations.root.join("project");
     let root = create_chat(&mut store, &project);
     let worktrees = old.state.join("agent-workspaces/worktrees");
-    let mut spawn = |directory: &Path, now| {
-        let id = quip_types::SessionId::new();
-        let request = |command| quip_types::AgentRequest {
-            id: quip_types::CommandId::new(),
-            command,
-        };
-        store
-            .execute_agent(
-                &request(quip_types::AgentCommand::Spawn(Box::new(
-                    quip_types::SpawnAgent {
-                        id,
-                        parent_id: root.id,
-                        branch_id: quip_types::BranchId::new(),
-                        parent_goal: None,
-                        name: "Child".into(),
-                        objective: "Change the fixture in a worktree of its own.".into(),
-                        model: None,
-                        permissions: quip_types::AgentPermissions {
-                            files: quip_types::AgentFileAccess::ReadWrite,
-                            shell: true,
-                            browser: false,
-                            spawn: false,
-                        },
-                        workspace: quip_types::AgentWorkspace::Worktree {
-                            directory: directory.to_str().unwrap().into(),
-                            branch: format!("quip/{id}"),
-                            base_commit: "a".repeat(40),
-                        },
-                    },
-                ))),
-                quip_store::AgentActor::User,
-                &policy,
-                &blobs,
-                now,
-            )
-            .unwrap();
-        store
-            .execute_agent(
-                &request(quip_types::AgentCommand::Update {
-                    id,
-                    expected_revision: 1,
-                    state: quip_types::AgentState::Cancelled,
-                    reason: None,
-                    result: None,
-                }),
-                quip_store::AgentActor::User,
-                &policy,
-                &blobs,
-                now + 1,
-            )
-            .unwrap();
-        id
-    };
     // One worktree is still on disk; the other was cleaned up.
-    let kept = spawn(&worktrees.join("kept"), 2);
-    let cleaned = spawn(&worktrees.join("cleaned"), 4);
+    let kept = spawn_worktree(
+        &mut store,
+        &old.state,
+        root.id,
+        &worktrees.join("kept"),
+        true,
+        2,
+    );
+    let cleaned = spawn_worktree(
+        &mut store,
+        &old.state,
+        root.id,
+        &worktrees.join("cleaned"),
+        true,
+        4,
+    );
     fs::create_dir_all(worktrees.join("kept")).unwrap();
     let deleted = create_chat(&mut store, &old.state.join("scratch"));
     store
@@ -1563,6 +1587,97 @@ fn finished_chats_move_with_a_moved_state_directory_when_asked() {
     );
     drop(store);
     drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
+fn an_agent_whose_worktree_alone_is_under_the_previous_state_directory_moves_with_it() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    let mut store = quip_store::Store::open(old.database()).unwrap();
+    let root = create_chat(&mut store, &installations.root.join("project"));
+    let worktree = old.state.join("agent-workspaces/worktrees/child");
+    let agent = spawn_worktree(&mut store, &old.state, root.id, &worktree, false, 2);
+    // Its chat was refreshed into another directory, but its worktree
+    // assignment stays under the state directory.
+    let elsewhere = installations.root.join("elsewhere");
+    store
+        .execute(
+            &quip_types::CommandRequest::new(quip_types::Command::RefreshSessionEnvironment {
+                session_id: agent,
+                expected_revision: store.get_session(agent).unwrap().metadata_revision,
+                environment: quip_types::EnvironmentId::new(),
+                cwd: Some(elsewhere.to_str().unwrap().into()),
+                descendants: false,
+            }),
+            3,
+        )
+        .unwrap();
+    drop(store);
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    let options = RebindOptions {
+        rewrite_worktrees: true,
+        ..installations.options()
+    };
+
+    // Unfinished, it refuses the rebind as a chat under the directory would.
+    assert_eq!(
+        refusal_text(rebind(&paths, &options)),
+        format!(
+            "1 chat is still running in directories under the previous state directory {}: \
+             {agent}. Finish or cancel these agents from the old location first.",
+            old.state.display()
+        )
+    );
+
+    let mut store = quip_store::Store::open(paths.database()).unwrap();
+    let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
+    let blobs = quip_store::BlobStore::open(paths.state.join("blobs")).unwrap();
+    store
+        .execute_agent(
+            &quip_types::AgentRequest {
+                id: quip_types::CommandId::new(),
+                command: quip_types::AgentCommand::Update {
+                    id: agent,
+                    expected_revision: store.get_agent(agent).unwrap().revision,
+                    state: quip_types::AgentState::Cancelled,
+                    reason: None,
+                    result: None,
+                },
+            },
+            quip_store::AgentActor::User,
+            &policy,
+            &blobs,
+            4,
+        )
+        .unwrap();
+    drop(store);
+    let mut planned = None;
+    let report = StateGuard::rebind(&paths, &options, |change| {
+        planned = Some(change.rewritten_sessions);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(planned, Some(1));
+    assert_eq!(report.change.unwrap().rewritten_sessions, 1);
+    let store = quip_store::Store::open(paths.database()).unwrap();
+    assert_eq!(
+        store.get_session(agent).unwrap().cwd,
+        elsewhere.to_str().unwrap()
+    );
+    let quip_types::AgentWorkspace::Worktree { directory, .. } =
+        store.get_agent(agent).unwrap().workspace
+    else {
+        panic!("expected a worktree agent");
+    };
+    assert_eq!(
+        directory,
+        paths
+            .state
+            .join("agent-workspaces/worktrees/child")
+            .to_str()
+            .unwrap()
+    );
 }
 
 #[test]

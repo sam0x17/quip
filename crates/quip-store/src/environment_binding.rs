@@ -55,7 +55,8 @@ impl Store {
     }
 }
 
-/// A chat whose stored directory or directory override lies in a directory.
+/// A chat whose stored directory, directory override or agent worktree lies
+/// in a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectoryUse {
     pub session_id: SessionId,
@@ -64,9 +65,10 @@ pub struct DirectoryUse {
     pub active: bool,
 }
 
-/// The chats whose stored cwd or directory override is `directory` or lies
-/// under it, such as agent worktrees under a state directory. Opens the
-/// journal read-only and takes no schema step; a missing or empty journal
+/// The chats whose stored cwd, directory override or agent worktree is
+/// `directory` or lies under it, such as agents in the worktrees of a state
+/// directory: the chats that [`Store::rewrite_cwd_prefix`] would move. Opens
+/// the journal read-only and takes no schema step; a missing or empty journal
 /// has none. Deleted chats are included and never count as active.
 pub fn sessions_under(database: &Path, directory: &Path) -> Result<Vec<DirectoryUse>> {
     match fs::symlink_metadata(database) {
@@ -88,8 +90,8 @@ pub fn sessions_under(database: &Path, directory: &Path) -> Result<Vec<Directory
 /// What [`Store::rewrite_cwd_prefix`] moved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirectoryRewrite {
-    /// The chats whose stored directory or override moved, deleted ones
-    /// included, in ID order.
+    /// The chats whose stored directory, override or agent worktree moved,
+    /// deleted ones included, in ID order: those [`sessions_under`] listed.
     pub sessions: Vec<SessionId>,
     /// The new directories of the agent worktrees that moved, in agent ID
     /// order.
@@ -97,15 +99,16 @@ pub struct DirectoryRewrite {
 }
 
 impl Store {
-    /// Move every chat whose stored directory or directory override is `old`
-    /// or lies under it to the same place under `new`, with the agent
-    /// worktree assignments there, in one transaction. Each moved chat gets a
-    /// `SessionDirectoryChanged` event and each moved agent an `AgentChanged`
-    /// event in its parent.
+    /// Move every chat whose stored directory, directory override or agent
+    /// worktree is `old` or lies under it, the chats [`sessions_under`]
+    /// lists, to the same place under `new`, in one transaction. Each chat
+    /// whose directory or override moved gets a `SessionDirectoryChanged`
+    /// event and each moved worktree assignment an `AgentChanged` event in
+    /// the agent's parent.
     ///
     /// This is for an offline rebind of a moved state directory, whose
     /// caller holds the state lock. It refuses while any of those chats has a
-    /// live run or an unfinished agent. A journal with something to move is
+    /// live run or an unfinished agent, as `sessions_under` reports them. A journal with something to move is
     /// backed up first, and takes the environment-binding step if it has not
     /// yet, because older builds cannot read the events. With nothing under
     /// `old` it writes nothing.
@@ -128,8 +131,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = schema::validate(&tx, schema::SCHEMA_VERSION)?;
         let uses = directory_uses(&tx, version, old)?;
-        let agents = worktree_agents(&tx, version, old)?;
-        if uses.is_empty() && agents.is_empty() {
+        if uses.is_empty() {
             return Ok(DirectoryRewrite::default());
         }
         if let Some(chat) = uses.iter().find(|chat| chat.active) {
@@ -139,18 +141,11 @@ impl Store {
                 old.display()
             )));
         }
-        if let Some(agent) = agents.iter().find(|agent| !agent.state.is_terminal()) {
-            return Err(StoreError::Conflict(format!(
-                "agent {} works in a worktree under {} and has not finished; finish or cancel it \
-                 first",
-                agent.id,
-                old.display()
-            )));
-        }
         schema::back_up_for_directory_move(&tx, self.path.as_deref())?;
         let mut rewrite = DirectoryRewrite::default();
         for chat in uses {
             let mut chat = session(&tx, chat.session_id)?;
+            let before = (chat.cwd.clone(), chat.binding.clone());
             if let Some(cwd) = moved(&chat.cwd, old, new)? {
                 chat.cwd = cwd;
             }
@@ -164,19 +159,23 @@ impl Store {
                     binding.cwd_override = None;
                 }
             }
-            touch(&mut chat, now)?;
-            put_session(&tx, &chat)?;
-            emit(&tx, chat.id, directory_changed(&chat), now)?;
-            rewrite.sessions.push(chat.id);
-        }
-        for mut agent in agents {
-            if let AgentWorkspace::Worktree { directory, .. } = &mut agent.workspace
+            // An agent whose chat was refreshed into another directory keeps
+            // only its worktree under `old`.
+            if (&chat.cwd, &chat.binding) != (&before.0, &before.1) {
+                touch(&mut chat, now)?;
+                put_session(&tx, &chat)?;
+                emit(&tx, chat.id, directory_changed(&chat), now)?;
+            }
+            if version >= schema::AGENT_SCHEMA_VERSION
+                && let Some(mut agent) = agents::find_agent(&tx, chat.id)?
+                && let AgentWorkspace::Worktree { directory, .. } = &mut agent.workspace
                 && let Some(moved) = moved(directory, old, new)?
             {
                 directory.clone_from(&moved);
                 agents::put_agent(&tx, &mut agent, now)?;
                 rewrite.worktrees.push(moved);
             }
+            rewrite.sessions.push(chat.id);
         }
         tx.commit()?;
         Ok(rewrite)
@@ -202,37 +201,23 @@ fn moved(path: &str, old: &Path, new: &Path) -> Result<Option<String>> {
     Ok(Some(moved))
 }
 
-/// Agents whose worktree lies in `directory`, in ID order.
-fn worktree_agents(c: &Connection, version: u32, directory: &Path) -> Result<Vec<AgentRecord>> {
-    if version < schema::AGENT_SCHEMA_VERSION {
-        return Ok(Vec::new());
-    }
-    let agents: Vec<AgentRecord> = records(
-        c,
-        "SELECT record FROM agents
-         WHERE json_extract(record, '$.workspace.kind') = 'worktree' ORDER BY id",
-        [],
-    )?;
-    Ok(agents
-        .into_iter()
-        .filter(|agent| {
-            matches!(&agent.workspace, AgentWorkspace::Worktree { directory: path, .. }
-                if Path::new(path).starts_with(directory))
-        })
-        .collect())
-}
-
-/// The chats whose stored cwd or override is `directory` or lies under it.
+/// The chats whose stored cwd, override or agent worktree is `directory` or
+/// lies under it. [`sessions_under`] and [`Store::rewrite_cwd_prefix`] both
+/// use this, so a rebind plans exactly what the move then changes.
 fn directory_uses(c: &Connection, version: u32, directory: &Path) -> Result<Vec<DirectoryUse>> {
-    let agent_active = if version >= schema::AGENT_SCHEMA_VERSION {
-        "EXISTS(SELECT 1 FROM agents a WHERE a.id = s.id
-                AND a.state NOT IN ('complete', 'failed', 'cancelled'))"
+    let (agent_active, worktree) = if version >= schema::AGENT_SCHEMA_VERSION {
+        (
+            "EXISTS(SELECT 1 FROM agents a WHERE a.id = s.id
+                    AND a.state NOT IN ('complete', 'failed', 'cancelled'))",
+            "(SELECT json_extract(a.record, '$.workspace.directory') FROM agents a
+              WHERE a.id = s.id AND json_extract(a.record, '$.workspace.kind') = 'worktree')",
+        )
     } else {
-        "0"
+        ("0", "NULL")
     };
     let mut statement = c.prepare(&format!(
         "SELECT s.id, s.archived, json_extract(s.record, '$.cwd'),
-                json_extract(s.record, '$.binding.cwd_override'),
+                json_extract(s.record, '$.binding.cwd_override'), {worktree},
                 EXISTS(SELECT 1 FROM runs r WHERE r.session_id = s.id
                        AND r.state NOT IN ('completed', 'cancelled'))
                 OR {agent_active}
@@ -244,14 +229,15 @@ fn directory_uses(c: &Connection, version: u32, directory: &Path) -> Result<Vec<
             row.get::<_, bool>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
-            row.get::<_, bool>(4)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, bool>(5)?,
         ))
     })?;
     let mut uses = Vec::new();
     for row in rows {
-        let (id, archived, cwd, cwd_override, active) = row?;
+        let (id, archived, cwd, cwd_override, worktree, active) = row?;
         // Component-wise, so `/state-old` is not under `/state`.
-        if ![cwd, cwd_override]
+        if ![cwd, cwd_override, worktree]
             .iter()
             .flatten()
             .any(|path| Path::new(path).starts_with(directory))

@@ -143,18 +143,18 @@ writes no binding and takes no schema step.
 snapshot. Runs, tools and goals hold no snapshot ID, so a snapshot that no chat
 names is referenced by nothing the journal keeps. The query is read-only.
 
-`sessions_under` lists the chats whose stored directory or override lies in a
-directory, and whether each has a live run or an unfinished agent. It opens
-the journal file read-only, so an offline rebind can find agent worktrees under
-a moved state directory without taking a schema step.
+`sessions_under` lists the chats whose stored directory, override or agent
+worktree lies in a directory, and whether each has a live run or an unfinished
+agent. It opens the journal file read-only, so an offline rebind can find agent
+worktrees under a moved state directory without taking a schema step.
 
-`rewrite_cwd_prefix` moves the chats whose stored directory or override lies in
-a directory to the same place under another one, with the worktree
-assignments of the agents there, in one transaction. An offline rebind uses it
+`rewrite_cwd_prefix` moves the chats that `sessions_under` lists to the same
+place under another directory, with their agents' worktree assignments, in one
+transaction, so a rebind plans exactly what it moves. An offline rebind uses it
 for finished agents in a moved state directory's worktrees. It refuses while
 any of those chats has a live run or an unfinished agent, and it backs up the
 journal first, taking the environment-binding step if needed, because each
-moved chat gets a `SessionDirectoryChanged` event.
+chat whose directory moved gets a `SessionDirectoryChanged` event.
 
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.

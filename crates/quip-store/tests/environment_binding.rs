@@ -1697,3 +1697,78 @@ fn a_directory_move_refuses_chats_that_still_run_and_changes_nothing() {
         DirectoryRewrite::default()
     );
 }
+
+#[test]
+fn an_agent_whose_worktree_alone_lies_under_a_directory_is_listed_and_moved() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    // The chat of a worktree agent refreshed into another directory still
+    // has its worktree assignment under the state directory.
+    let agent = fixture.worktree(root);
+    let outcome = fixture
+        .refresh(agent.id, EnvironmentId::new(), Some("/elsewhere"), false, 3)
+        .unwrap();
+    assert_eq!(bound(&outcome).0.cwd, "/elsewhere");
+    let use_of = |active| DirectoryUse {
+        session_id: agent.id,
+        archived: false,
+        active,
+    };
+    assert_eq!(
+        sessions_under(&fixture.path, Path::new("/state")).unwrap(),
+        [use_of(true)]
+    );
+    let Err(StoreError::Conflict(message)) =
+        fixture
+            .store
+            .rewrite_cwd_prefix(Path::new("/state"), Path::new("/moved/state"), 4)
+    else {
+        panic!("an unfinished agent must not move");
+    };
+    assert_eq!(
+        message,
+        format!(
+            "chat {} under /state is still running; finish or cancel it first",
+            agent.id
+        )
+    );
+
+    cancel_agent(&mut fixture, agent.id, 5);
+    assert_eq!(
+        sessions_under(&fixture.path, Path::new("/state")).unwrap(),
+        [use_of(false)]
+    );
+    let chat = fixture.get(agent.id);
+    let before = fixture.store.last_event_sequence().unwrap();
+    let rewrite = fixture
+        .store
+        .rewrite_cwd_prefix(Path::new("/state"), Path::new("/moved/state"), 6)
+        .unwrap();
+    assert_eq!(
+        rewrite,
+        DirectoryRewrite {
+            sessions: vec![agent.id],
+            worktrees: vec!["/moved/state/worktrees/child".into()],
+        }
+    );
+    // Only the assignment moved; the chat keeps its directory and revision.
+    assert_eq!(fixture.get(agent.id), chat);
+    let moved = fixture.store.get_agent(agent.id).unwrap();
+    assert!(matches!(
+        &moved.workspace,
+        AgentWorkspace::Worktree { directory, .. } if directory == "/moved/state/worktrees/child"
+    ));
+    let events = fixture.events_since(before);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (event.session_id, &event.event))
+            .collect::<Vec<_>>(),
+        [(root, &Event::AgentChanged(Box::new(moved)))]
+    );
+    assert!(
+        sessions_under(&fixture.path, Path::new("/state"))
+            .unwrap()
+            .is_empty()
+    );
+}
