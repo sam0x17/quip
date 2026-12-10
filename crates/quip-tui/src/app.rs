@@ -437,6 +437,10 @@ struct App {
     fullscreen: bool,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    /// Display facts for the window's tool calls, by call ID. They arrive
+    /// with the history they describe.
+    #[allow(dead_code, reason = "no transcript row shows tool facts yet")]
+    tool_summaries: HashMap<String, ToolSummary>,
 }
 
 impl Default for App {
@@ -505,6 +509,7 @@ impl Default for App {
             fullscreen: false,
             search: None,
             view: render::TranscriptView::default(),
+            tool_summaries: HashMap::new(),
         }
     }
 }
@@ -786,6 +791,7 @@ impl App {
                 branch,
                 nodes,
                 run,
+                summaries,
             } => {
                 if (self.ephemeral || ephemeral)
                     && self
@@ -845,6 +851,7 @@ impl App {
                 self.goal = None;
                 self.agent = None;
                 self.transcript.replace(&nodes);
+                self.replace_tool_summaries(summaries);
                 self.preview = None;
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
@@ -857,6 +864,7 @@ impl App {
                 branch,
                 nodes,
                 older,
+                summaries,
             } => {
                 // New nodes on the live branch leave a scrolled or held view
                 // where it is, as in Pi. Another branch or history page
@@ -886,6 +894,7 @@ impl App {
                 });
                 self.branch = Some(branch);
                 self.transcript.replace(&nodes);
+                self.replace_tool_summaries(summaries);
                 self.older = older;
                 if !live {
                     self.scroll.scroll_to_end();
@@ -942,6 +951,11 @@ impl App {
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
+            Update::ToolSummaries(summaries) => {
+                for summary in summaries {
+                    self.tool_summaries.insert(summary.call_id.clone(), summary);
+                }
+            }
             Update::Run(run) => {
                 if run
                     .as_ref()
@@ -1361,6 +1375,14 @@ impl App {
         {
             self.session = Some(session);
         }
+    }
+
+    /// The facts sent with a history window replace those of the last one.
+    fn replace_tool_summaries(&mut self, summaries: Vec<ToolSummary>) {
+        self.tool_summaries = summaries
+            .into_iter()
+            .map(|summary| (summary.call_id.clone(), summary))
+            .collect();
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
@@ -1962,6 +1984,7 @@ mod tests {
             },
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
         });
         app
     }
@@ -2708,6 +2731,7 @@ mod tests {
             branch,
             nodes: vec![node],
             older: false,
+            summaries: Vec::new(),
         });
         assert!(app.shells.is_empty());
         app.update(Update::Shell(Box::new(record.clone())));
@@ -2715,6 +2739,55 @@ mod tests {
         record.request.branch_id = BranchId::new();
         app.update(Update::Shell(Box::new(record)));
         assert!(app.shells.is_empty());
+    }
+
+    #[test]
+    fn tool_facts_follow_the_history_window_and_merge_later_changes() {
+        let mut app = attached();
+        let branch = app.branch.clone().unwrap();
+        let summary = |call_id: &str, state| ToolSummary {
+            call_id: call_id.into(),
+            tool_id: ToolInvocationId::new(),
+            name: "bash".into(),
+            state,
+            is_error: None,
+            uncertain: false,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+        };
+        let history = |summaries| Update::History {
+            branch: branch.clone(),
+            nodes: Vec::new(),
+            older: false,
+            summaries,
+        };
+        app.update(history(vec![
+            summary("a", ToolState::Settled),
+            summary("b", ToolState::Started),
+        ]));
+        app.update(Update::ToolSummaries(vec![summary(
+            "b",
+            ToolState::Settled,
+        )]));
+        let mut states = app
+            .tool_summaries
+            .values()
+            .map(|summary| (summary.call_id.as_str(), summary.state))
+            .collect::<Vec<_>>();
+        states.sort_unstable_by_key(|(call_id, _)| *call_id);
+        assert_eq!(
+            states,
+            [("a", ToolState::Settled), ("b", ToolState::Settled)]
+        );
+        app.update(history(vec![summary("c", ToolState::Prepared)]));
+        assert_eq!(
+            app.tool_summaries.keys().collect::<Vec<_>>(),
+            [&"c".to_owned()]
+        );
     }
 
     #[test]
@@ -2728,6 +2801,7 @@ mod tests {
             branch: existing.branch.unwrap(),
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
         });
         assert_eq!(app.editor.text(), "edited draft");
     }
@@ -3667,6 +3741,7 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -4129,6 +4204,7 @@ mod tests {
             branch: branch.clone(),
             nodes: nodes.clone(),
             older: false,
+            summaries: Vec::new(),
         });
         redraw(&mut app, &mut terminal);
         assert_eq!((app.scroll.top(), app.scroll.following()), (80, false));
@@ -4137,6 +4213,7 @@ mod tests {
             branch: branch.clone(),
             nodes: nodes[..4].to_vec(),
             older: true,
+            summaries: Vec::new(),
         });
         assert!(app.scroll.following());
         app.scroll.scroll_by(-1);
@@ -4144,6 +4221,7 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
         });
         assert!(app.scroll.following());
     }

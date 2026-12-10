@@ -184,6 +184,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             branch: branch(session, nodes),
             nodes: nodes.to_vec(),
             run: None,
+            summaries: Vec::new(),
         });
         // The worker reads the branch from the chat's directory.
         self.app.git_branch = Some("main".into());
@@ -195,6 +196,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             branch: branch(session, nodes),
             nodes: nodes.to_vec(),
             older: false,
+            summaries: Vec::new(),
         });
     }
 

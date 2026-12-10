@@ -5,6 +5,7 @@ mod extensions;
 mod goals;
 mod picker;
 mod shell;
+mod summaries;
 mod tree;
 
 pub(crate) use picker::PickerRow;
@@ -155,12 +156,18 @@ pub(crate) enum Update {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         run: Option<Run>,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
     },
     History {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         older: bool,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
     },
+    /// Display facts that changed for calls already painted.
+    ToolSummaries(Vec<ToolSummary>),
     Session(Session),
     Renamed(Session),
     Deleted(Session),
@@ -410,6 +417,7 @@ pub(crate) async fn work(
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        tool_summaries: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -483,6 +491,7 @@ struct Worker {
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
+    tool_summaries: summaries::Summaries,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -542,6 +551,7 @@ impl Worker {
                 }
             }
             self.client = Some(client);
+            self.tool_summaries.reconnected();
         }
         let result = exchange(self.client.as_mut().expect("connected"), action).await;
         if result.as_ref().is_err_and(|error| {
@@ -1254,10 +1264,12 @@ impl Worker {
                             .await;
                     } else {
                         self.viewing_older = true;
+                        let summaries = self.summaries_for(branch.session_id, &nodes).await;
                         self.emit(Update::History {
                             branch,
                             nodes,
                             older: true,
+                            summaries,
                         })
                         .await;
                     }
@@ -1600,6 +1612,7 @@ impl Worker {
         self.preview = None;
         self.viewing_older = false;
         self.refresh_runs().await?;
+        let summaries = self.summaries_for(id, &nodes).await;
         self.pending_attach = None;
         self.emit(Update::Attached {
             ephemeral,
@@ -1607,6 +1620,7 @@ impl Worker {
             branch,
             nodes,
             run: self.run.clone(),
+            summaries,
         })
         .await;
         self.chat_model_state = None;
@@ -1715,6 +1729,7 @@ impl Worker {
         self.input_queue = None;
         self.shell = None;
         self.viewing_older = false;
+        self.tool_summaries.forget();
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -1785,10 +1800,12 @@ impl Worker {
         {
             if !self.viewing_older {
                 let nodes = self.history(branch.id, None).await?;
+                let summaries = self.summaries_for(session.id, &nodes).await;
                 self.emit(Update::History {
                     branch: branch.clone(),
                     nodes,
                     older: false,
+                    summaries,
                 })
                 .await;
             }
@@ -1828,6 +1845,7 @@ impl Worker {
                 self.emit(Update::Preview(preview)).await;
             }
         }
+        self.retry_summaries().await;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;

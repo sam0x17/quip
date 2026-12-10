@@ -61,6 +61,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        tool_summaries: Default::default(),
     }
 }
 
@@ -1980,3 +1981,6 @@ async fn a_remote_delete_discards_a_staged_import() {
     .await
     .unwrap();
 }
+
+#[path = "network/summaries_tests.rs"]
+mod summaries;
