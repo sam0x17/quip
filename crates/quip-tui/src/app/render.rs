@@ -292,14 +292,19 @@ impl App {
         let progress = self
             .compaction
             .as_ref()
-            .map(super::compaction::State::progress)
+            .map(|compaction| std::borrow::Cow::Borrowed(compaction.progress()))
             .or_else(|| {
-                working.then(
-                    || match self.preview.as_ref().map(|preview| preview.phase) {
-                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
-                        _ => "Working",
-                    },
-                )
+                working.then(|| match self.preview.as_ref() {
+                    Some(preview) if preview.phase == TurnPhase::Compacting => {
+                        "Auto-compacting... (esc to cancel)".into()
+                    }
+                    Some(preview) if preview.phase == TurnPhase::WaitingForSettings => format!(
+                        "Waiting for settings.toml ({}). quip doctor shows the problem.",
+                        preview.settings_keys.as_deref().unwrap_or("unreadable")
+                    )
+                    .into(),
+                    _ => "Working".into(),
+                })
             });
         if let Some(message) = progress {
             dock.push(clip_line(

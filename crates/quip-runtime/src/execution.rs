@@ -376,6 +376,16 @@ impl Supervisor {
         held
     }
 
+    /// Reports the keys that hold turns while the agent settings cannot be
+    /// read, for the status of a goal whose work waits.
+    pub fn settings_hold(&self) -> goals::SettingsHold {
+        let coordination = self.coordination.clone();
+        Arc::new(move || match coordination.ceiling() {
+            quip_agent::executor::Ceiling::Held { keys } => Some(keys),
+            quip_agent::executor::Ceiling::Ready(_) => None,
+        })
+    }
+
     /// Whether the daemon should watch the settings for the schedulers.
     pub fn watching_settings(&self) -> bool {
         self.settings_watch

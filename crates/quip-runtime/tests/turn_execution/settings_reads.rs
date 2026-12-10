@@ -317,9 +317,16 @@ async fn goal_view(client: &mut Client, session: &Session, goal: GoalId) -> Goal
     *view
 }
 
-/// The goal is still running and no attempt has been charged.
+/// The goal is still running, its status says why its work waits, and no
+/// attempt has been charged.
 fn assert_uncharged(view: &GoalView) {
     assert_eq!(view.record.checkpoint.status, GoalStatusKind::Running);
+    let reason = view.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("Waiting for settings.toml (invalid TOML at line ")
+            && reason.ends_with("). Fix settings.toml; quip doctor shows the problem."),
+        "{reason}"
+    );
     assert!(
         view.work_items
             .iter()
@@ -471,6 +478,7 @@ async fn a_held_goal_attempt_is_not_charged_and_resumes_after_the_fix() {
         fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
         "One line.\n"
     );
+    assert_eq!(goal_view(&mut client, &session, goal).await.reason, None);
     say(&mut call, "Wrote summary.txt.").await;
     finished_run(&mut client, attempt).await;
     daemon.stop().await;

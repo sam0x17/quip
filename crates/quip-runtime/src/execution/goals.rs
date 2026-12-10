@@ -342,6 +342,23 @@ impl Supervisor {
     }
 }
 
+/// The keys of agent settings that cannot be read, or `None` while they
+/// read.
+pub(crate) type SettingsHold = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// A running goal's work waits while the agent settings cannot be read,
+/// though its record does not change: its status says why.
+pub(crate) fn add_settings_reason(view: &mut GoalView, hold: &SettingsHold) {
+    if view.record.checkpoint.status == GoalStatusKind::Running
+        && view.reason.is_none()
+        && let Some(keys) = hold()
+    {
+        view.reason = Some(format!(
+            "Waiting for settings.toml ({keys}). Fix settings.toml; quip doctor shows the problem."
+        ));
+    }
+}
+
 pub(crate) async fn wait_for_deadline(deadline: Option<TimestampMs>) {
     if let Some(deadline) = deadline {
         tokio::time::sleep(Duration::from_millis(

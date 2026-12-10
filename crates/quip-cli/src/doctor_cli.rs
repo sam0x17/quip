@@ -8,6 +8,7 @@ use quip_runtime::{
         CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
         SystemCommandRunner,
     },
+    settings::AgentsRead,
 };
 use quip_types::{ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, ServerResult};
 use serde::Serialize;
@@ -464,6 +465,7 @@ fn check_settings(
         }
         Err(error) => {
             report.record("desired_settings", Status::Failed, error.to_string());
+            check_agent_settings(report, &store, &error);
             return;
         }
     };
@@ -487,6 +489,37 @@ fn check_settings(
         );
         check_context(report, &snapshot.settings, paths, live_context);
         check_lightpanda(report, &snapshot.settings);
+    }
+}
+
+/// What a running daemon makes of settings that do not load whole: it reads
+/// the agent permissions from their own tables, keeps those it last read
+/// for a newer file, and holds turns while they cannot be read.
+fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &SettingsError) {
+    if let SettingsError::UnsupportedVersion(version) = error
+        && *version > quip_runtime::settings::SETTINGS_SCHEMA_VERSION
+    {
+        report.record(
+            "agent_settings",
+            Status::Notice,
+            "Settings were saved by a newer Quip; restart the daemon to use them.",
+        );
+        return;
+    }
+    match store.load_agents() {
+        AgentsRead::Held(keys) => report.record(
+            "agent_settings",
+            Status::Failed,
+            format!(
+                "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
+            ),
+        ),
+        AgentsRead::Ready { .. } => report.record(
+            "agent_settings",
+            Status::Ok,
+            "The agent permissions read on their own, so running turns keep their tools.",
+        ),
+        AgentsRead::Missing => {}
     }
 }
 
@@ -706,6 +739,50 @@ mod tests {
             check.detail.clone(),
             runner.seen.into_inner().unwrap(),
         )
+    }
+
+    fn agent_settings_check(text: &str) -> Option<(Status, String)> {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let store = SettingsStore::open(&config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let file = config.join("settings.toml");
+        std::fs::write(&file, text).unwrap();
+        let error = store.load().unwrap_err();
+        let mut report = Report {
+            version: "test",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        check_agent_settings(&mut report, &store, &error);
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == "agent_settings")
+            .map(|check| (check.status, check.detail.clone()))
+    }
+
+    #[test]
+    fn doctor_reports_settings_the_daemon_holds_turns_for_or_keeps_reading() {
+        let (status, detail) =
+            agent_settings_check("schema_version = 1\nrevision = 1\nbroken = [\n").unwrap();
+        assert!(status == Status::Failed, "{detail}");
+        assert!(
+            detail.starts_with("Waiting for settings.toml (invalid TOML at line "),
+            "{detail}"
+        );
+        let (status, detail) =
+            agent_settings_check("schema_version = 1\nrevision = 1\nfuture = \"sk-not-shown\"\n")
+                .unwrap();
+        assert!(status == Status::Ok, "{detail}");
+        assert!(!detail.contains("sk-not-shown"));
+        let (status, detail) = agent_settings_check("schema_version = 2\nrevision = 1\n").unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert_eq!(
+            detail,
+            "Settings were saved by a newer Quip; restart the daemon to use them."
+        );
     }
 
     #[tokio::test]

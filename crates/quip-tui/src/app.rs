@@ -4026,6 +4026,33 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_waiting_for_settings_names_what_cannot_be_read() {
+        let (mut app, mut terminal) = fullscreen_chat(2, 100, 20);
+        let run = running(&app);
+        app.run = Some(run.clone());
+        app.preview = Some(TurnPreview {
+            lease: run.lease(),
+            stream_id: "held".into(),
+            revision: 1,
+            phase: TurnPhase::WaitingForSettings,
+            text: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+            settings_keys: Some("invalid TOML at line 3".into()),
+        });
+        redraw(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).iter().any(|row| row.contains(
+                "Waiting for settings.toml (invalid TOML at line 3). quip doctor shows the problem."
+            )),
+            "{:#?}",
+            screen(&terminal)
+        );
+    }
+
+    #[test]
     fn prompt_jumps_stop_at_a_streaming_reply_without_tool_calls() {
         let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
         let (tx, _rx) = mpsc::channel(4);

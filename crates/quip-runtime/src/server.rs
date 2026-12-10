@@ -369,6 +369,7 @@ async fn serve_inner(
                         display_profile: display_profile.clone(),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
+                        settings_hold: supervisor.as_ref().map(Supervisor::settings_hold),
                         blobs: blobs.clone(),
                         blob_admission: blob_admission.clone(),
                         admission: admission.clone(),
@@ -427,6 +428,7 @@ struct ConnectionServices {
     display_profile: Option<Arc<DisplayProfile>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
+    settings_hold: Option<goals::SettingsHold>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
     admission: Admission,
@@ -452,6 +454,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         display_profile,
         control,
         previews: durable_previews,
+        settings_hold,
         blobs: durable_blobs,
         blob_admission,
         admission,
@@ -818,6 +821,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     }
                 }
             }
+        };
+        let result = match (result, &settings_hold) {
+            (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {
+                goals::add_settings_reason(&mut view, hold);
+                Ok(ServerResult::Goal(Some(view)))
+            }
+            (result, _) => result,
         };
         let response = ServerResponse {
             version: if request.version == LIFECYCLE_PROTOCOL_VERSION {
