@@ -7,7 +7,7 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::RuntimePaths;
-use quip_types::DisplayProfile;
+use quip_types::{DisplayProfile, TranscriptPreset};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -242,7 +242,7 @@ impl Modal {
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
-            Mode::Appearance => 3,
+            Mode::Appearance => 9,
             Mode::Unavailable(..) => 1,
             Mode::Edit(_) => unreachable!(),
         };
@@ -263,6 +263,11 @@ impl Modal {
                 (Mode::Main, 11) => Some(&mut self.draft.auto_update),
                 (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
                 (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
+                (Mode::Appearance, 3) => Some(&mut self.draft.appearance.collapse.reads),
+                (Mode::Appearance, 4) => Some(&mut self.draft.appearance.collapse.shell),
+                (Mode::Appearance, 5) => Some(&mut self.draft.appearance.collapse.changes),
+                (Mode::Appearance, 6) => Some(&mut self.draft.appearance.collapse.other),
+                (Mode::Appearance, 7) => Some(&mut self.draft.appearance.collapse.mail),
                 _ => None,
             };
             if let Some(value) = toggle {
@@ -320,6 +325,15 @@ impl Modal {
                 candidate.managed_omlx.as_mut().unwrap().instances =
                     NonZeroU32::new(self.selected as u32 + 1).unwrap();
                 self.accept_edit(candidate);
+            }
+            // The preset row goes from compact to Pi 1.8 and back; custom
+            // switches go to compact.
+            Mode::Appearance if self.selected == 2 => {
+                let appearance = &mut self.draft.appearance;
+                appearance.apply(match appearance.preset() {
+                    Some(TranscriptPreset::Compact) => TranscriptPreset::Pi,
+                    Some(TranscriptPreset::Pi) | None => TranscriptPreset::Compact,
+                });
             }
             Mode::Appearance => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
@@ -730,12 +744,22 @@ impl Modal {
                                 width,
                                 accent.add_modifier(Modifier::BOLD),
                             );
+                            let appearance = self.draft.appearance;
+                            let collapse = appearance.collapse;
+                            let preset = match appearance.preset() {
+                                Some(TranscriptPreset::Compact) => "compact",
+                                Some(TranscriptPreset::Pi) => "Pi 1.8",
+                                None => "custom",
+                            };
                             vec![
-                                checkbox("Show thinking", !self.draft.appearance.hide_thinking),
-                                checkbox(
-                                    "Expand tool output",
-                                    self.draft.appearance.expand_tool_output,
-                                ),
+                                checkbox("Show thinking", !appearance.hide_thinking),
+                                checkbox("Expand tool output", appearance.expand_tool_output),
+                                format!("Transcript: {preset}"),
+                                checkbox("Collapse reads and searches", collapse.reads),
+                                checkbox("Collapse shell commands", collapse.shell),
+                                checkbox("Collapse edits and writes", collapse.changes),
+                                checkbox("Collapse other tools", collapse.other),
+                                checkbox("Collapse agent mail", collapse.mail),
                                 "Back to settings".into(),
                             ]
                         }
@@ -1299,6 +1323,99 @@ mod tests {
         assert_eq!(modal.selected, 11);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
+    }
+
+    #[test]
+    fn the_transcript_preset_sets_thinking_and_every_switch_and_checkboxes_make_it_custom() {
+        use quip_types::{Appearance, Collapse};
+        let (_, mut modal) = fixture(false);
+        select(&mut modal, 9);
+        assert!(matches!(modal.mode, Mode::Appearance));
+        let page = |modal: &mut Modal| -> Vec<String> {
+            let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());
+            // Words only: choices align their values in columns.
+            rows.into_iter()
+                .map(|line| {
+                    line.to_string()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|row| row.contains("] ") || row.contains("Transcript"))
+                .collect()
+        };
+        let shown = |modal: &mut Modal, expected: &[&str]| {
+            let rows = page(modal);
+            assert_eq!(rows.len(), expected.len(), "{rows:?}");
+            for (row, expected) in rows.iter().zip(expected) {
+                assert!(row.ends_with(expected), "{row:?} for {expected:?}");
+            }
+        };
+        shown(
+            &mut modal,
+            &[
+                "[ ] Show thinking",
+                "[ ] Expand tool output",
+                "Transcript compact",
+                "[✔] Collapse reads and searches",
+                "[✔] Collapse shell commands",
+                "[✔] Collapse edits and writes",
+                "[✔] Collapse other tools",
+                "[✔] Collapse agent mail",
+            ],
+        );
+
+        // Enter on the preset row: Pi 1.8 turns every switch off and shows
+        // thinking, as Pi 1.8 draws its transcript.
+        select(&mut modal, 2);
+        assert_eq!(modal.draft.appearance, Appearance::pi());
+        assert!(
+            page(&mut modal)
+                .iter()
+                .any(|row| row.ends_with("Transcript Pi 1.8"))
+        );
+        assert!(modal.changed_appearance().is_some());
+
+        // One switch on makes the values neither preset.
+        modal.key(key(KeyCode::Down));
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.selected, 3);
+        assert!(modal.draft.appearance.collapse.reads);
+        assert_eq!(modal.draft.appearance.preset(), None);
+        assert!(
+            page(&mut modal)
+                .iter()
+                .any(|row| row.ends_with("Transcript custom"))
+        );
+
+        // From custom, the preset row goes to compact, which keeps Ctrl+O's
+        // starting state.
+        modal.draft.appearance.expand_tool_output = true;
+        select(&mut modal, 2);
+        assert_eq!(
+            modal.draft.appearance,
+            Appearance {
+                expand_tool_output: true,
+                ..Appearance::default()
+            }
+        );
+        assert_eq!(modal.draft.appearance.collapse, Collapse::default());
+
+        // Each checkbox toggles its own switch.
+        for (index, switch) in [
+            (3, (|c: Collapse| c.reads) as fn(Collapse) -> bool),
+            (4, |c| c.shell),
+            (5, |c| c.changes),
+            (6, |c| c.other),
+            (7, |c| c.mail),
+        ] {
+            select(&mut modal, index);
+            assert!(!switch(modal.draft.appearance.collapse), "row {index}");
+            modal.key(key(KeyCode::Char(' ')));
+            assert!(switch(modal.draft.appearance.collapse), "row {index}");
+        }
+        select(&mut modal, 8);
+        assert!(matches!(modal.mode, Mode::Main));
     }
 
     #[test]

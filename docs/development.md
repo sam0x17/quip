@@ -164,7 +164,11 @@ a settings file, Ctrl-T creates none, since a new file would hold every
 default; its choice holds for the current client. Ctrl-O is not saved, as in
 Pi.
 
-The `[appearance.collapse]` table holds five switches:
+The **Transcript** row chooses a preset: `compact`, the default, turns every
+collapse switch on and hides thinking, and `Pi 1.8` turns every switch off and
+shows thinking, which draws the transcript exactly as Pi 1.8 does. Enter moves
+between them; the row reads `custom` when the values match neither. Five
+checkboxes set the switches one by one, each saved in `[appearance.collapse]`:
 
 ```toml
 [appearance]
@@ -180,9 +184,8 @@ mail = true     # agent mail; no effect until agent mail rows are built (batch T
 
 A switch that is on draws its kind's successful calls as one-line rows (see
 [Terminal controls](#terminal-controls)); one that is off draws them in Pi's
-box. With every switch off and thinking shown, the transcript is drawn exactly
-as Pi 1.8 draws it. The table is written only when a switch differs from its
-default.
+box. Settings apply in the terminal as soon as the panel saves them. The table
+is written only when a switch differs from its default.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
