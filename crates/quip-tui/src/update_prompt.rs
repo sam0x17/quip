@@ -80,7 +80,8 @@ pub fn lines(offer: &Offer, selected: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Apply one key. `armed` is false until [`ARMING`] has passed.
+/// Apply one key. `armed` is false for the first 300 ms after the prompt
+/// appears, while Enter and digits typed ahead are ignored.
 pub fn key(selected: &mut usize, key: KeyEvent, armed: bool) -> Option<Choice> {
     if key.kind == KeyEventKind::Release {
         return None;
