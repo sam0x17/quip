@@ -646,6 +646,19 @@ pub(crate) mod linux {
         LlamaEngine::launch(config, None).await
     }
 
+    /// Start `config` on a router that exits at once, as a launch whose
+    /// `llama-server` cannot start does. The script goes into `runtime`.
+    pub(crate) async fn launch_failing_router(
+        mut config: LlamaConfig,
+        runtime: PathBuf,
+    ) -> Result<LlamaEngine, LlamaError> {
+        config.executable = runtime.join("llama-server");
+        config.library_directory = runtime;
+        fs::write(&config.executable, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
+        LlamaEngine::launch(config, None).await
+    }
+
     #[tokio::test]
     async fn ownership_and_busy_stop_are_enforced_by_the_router() {
         let root = private_temp();

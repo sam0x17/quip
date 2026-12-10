@@ -43,7 +43,22 @@ pub struct ManagedLlamaPlan {
     /// Reads the host facts at each launch, since a driver can change while
     /// the daemon runs.
     host: ReadHostFacts,
+    /// Starts production routers in place of [`LlamaEngine::start`], which
+    /// needs the GPU.
+    #[cfg(test)]
+    launch: Option<RouterLaunch>,
 }
+
+/// How a test starts a production router from its staged configuration.
+#[cfg(test)]
+pub(crate) type RouterLaunch = std::sync::Arc<
+    dyn Fn(
+            LlamaConfig,
+        )
+            -> std::pin::Pin<Box<dyn Future<Output = Result<LlamaEngine, LlamaError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl ManagedLlamaPlan {
     /// Validate all installation receipts before a setup transaction stops the current daemon.
@@ -77,6 +92,8 @@ impl ManagedLlamaPlan {
             tier: GgufTier::setup(catalog),
             host_notices: host.notices,
             host: std::sync::Arc::new(HostFacts::detect),
+            #[cfg(test)]
+            launch: None,
         };
         plan.tier = plan.verified_inputs()?.1.tier;
         Ok(Some(plan))
@@ -217,6 +234,10 @@ impl ManagedLlamaPlan {
         &self,
         paths: &RuntimePaths,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
+        #[cfg(test)]
+        if let Some(launch) = self.launch.clone() {
+            return self.start_with(paths, move |config| launch(config)).await;
+        }
         self.start_with(paths, LlamaEngine::start).await
     }
 
@@ -375,6 +396,50 @@ pub fn check_candidate_host() -> std::io::Result<Eligibility> {
 }
 
 #[cfg(test)]
+impl ManagedLlamaPlan {
+    /// A plan for `managed` with the canonical private `config_dir` and
+    /// `state_dir`, whose weights are sparse files recorded as verified, and
+    /// its settings. `exec_helper` runs tools.
+    pub(crate) fn fixture(
+        config_dir: PathBuf,
+        state_dir: PathBuf,
+        managed: ManagedLlamaSettings,
+        exec_helper: PathBuf,
+    ) -> (Self, Settings) {
+        let settings = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(managed.clone()),
+            ..Settings::default()
+        };
+        let catalog = catalog_entry(&managed.model).unwrap();
+        let weights = settings
+            .model_storage
+            .destination(&config_dir, catalog.id)
+            .unwrap();
+        llama_weights::sparse_verified_fixture(&config_dir, catalog.id, &weights);
+        let plan = Self {
+            settings: settings.clone(),
+            managed,
+            catalog,
+            config_dir,
+            state_dir,
+            exec_helper,
+            tier: GgufTier::setup(catalog),
+            host_notices: Vec::new(),
+            host: std::sync::Arc::new(HostFacts::detect),
+            launch: None,
+        };
+        (plan, settings)
+    }
+
+    /// Start production routers with `launch`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_launch(mut self, launch: RouterLaunch) -> Self {
+        self.launch = Some(launch);
+        self
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::capacity::CapacityTarget;
@@ -441,32 +506,12 @@ mod tests {
     /// A plan for `managed` whose weights are sparse files recorded as
     /// verified, with its settings.
     fn fixture_plan(root: &Path, managed: ManagedLlamaSettings) -> (ManagedLlamaPlan, Settings) {
-        let (config_dir, state_dir) = (
+        ManagedLlamaPlan::fixture(
             private(root.join("config")),
             private(root.join("state with spaces")),
-        );
-        let settings = Settings {
-            execution: ExecutionSettings::ManagedLlamaCpp(managed.clone()),
-            ..Settings::default()
-        };
-        let catalog = catalog_entry(&managed.model).unwrap();
-        let weights = settings
-            .model_storage
-            .destination(&config_dir, catalog.id)
-            .unwrap();
-        llama_weights::sparse_verified_fixture(&config_dir, catalog.id, &weights);
-        let plan = ManagedLlamaPlan {
-            settings: settings.clone(),
             managed,
-            catalog,
-            config_dir,
-            state_dir,
-            exec_helper: "/fixture/quip-exec".into(),
-            tier: GgufTier::setup(catalog),
-            host_notices: Vec::new(),
-            host: std::sync::Arc::new(HostFacts::detect),
-        };
-        (plan, settings)
+            "/fixture/quip-exec".into(),
+        )
     }
 
     #[test]

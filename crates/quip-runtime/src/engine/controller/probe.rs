@@ -14,6 +14,8 @@
 
 mod engines;
 #[cfg(test)]
+mod llama_tests;
+#[cfg(test)]
 mod orphan_tests;
 #[cfg(test)]
 mod script;
