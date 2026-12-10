@@ -596,6 +596,10 @@ fn explicit_queries_run_only_on_a_spawner_built_for_them() {
         ExplicitQuery::from_argv(&["/usr/local/bin/claude", "auth", "status", "--json"]),
         Ok(ExplicitQuery::ClaudeAuthStatus)
     );
+    assert_eq!(
+        ExplicitQuery::from_argv(&["/opt/bin/codex", "login", "status"]),
+        Ok(ExplicitQuery::CodexLoginStatus)
+    );
     let refused: &[&[&str]] = &[
         &["claude", "auth", "status"],
         &["claude", "auth", "status", "--text"],
@@ -603,7 +607,9 @@ fn explicit_queries_run_only_on_a_spawner_built_for_them() {
         &["claude", "auth", "login"],
         &["claude", "-p", "hi"],
         &["claude", "--version"],
-        &["codex", "login", "status"],
+        &["codex", "login"],
+        &["codex", "login", "status", "--json"],
+        &["codex", "logout"],
         &["codex", "exec", "hi"],
         &["codex", "app-server"],
         &["sh", "-c", "claude auth status --json"],
@@ -645,6 +651,7 @@ fn explicit_queries_run_only_on_a_spawner_built_for_them() {
     let explicit = sandbox.spawner().allow_explicit_queries();
     for argv in [
         &["claude", "auth", "status", "--json"][..],
+        &["codex", "login", "status"],
         &["claude", "auth", "status", "--text"],
         &["claude", "-p", "hi"],
         &["codex", "exec", "hi"],
@@ -1007,4 +1014,91 @@ fn a_secret_across_the_capture_window_never_survives_in_part() {
         )
         .unwrap();
     assert_eq!(output.stderr, "failed <redacted>\n");
+}
+
+/// `codex login status` runs with the real `CODEX_HOME`, outside any
+/// project, and keeps only the leading phrase of its first stderr line: the
+/// masked key after it never leaves the spawner.
+#[test]
+fn codex_login_status_keeps_only_the_leading_phrase() {
+    use quip_external_config::codex::login::{LoginState as CodexLogin, login_state};
+
+    let sandbox = Sandbox::new();
+    let home = sandbox.root.path().join("home/.codex");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"x\"\n").unwrap();
+    let masked = Sentinel::new();
+    let view = |login: &str| {
+        let mut vars: Vec<(String, String)> = sandbox
+            .env()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .filter(|(name, _)| name != "CODEX_HOME")
+            .collect();
+        vars.push(("CODEX_HOME".into(), home.display().to_string()));
+        vars.push(("FAKE_CODEX_LOGIN".into(), login.into()));
+        vars.push(("FAKE_CODEX_MASKED_KEY".into(), masked.as_str().into()));
+        EnvView::from_vars(vars)
+    };
+    let spawner = sandbox.spawner().allow_explicit_queries();
+    // A plain spawner refuses it.
+    let env = view("apikey");
+    assert_eq!(
+        sandbox
+            .spawner()
+            .run_explicit(ExplicitQuery::CodexLoginStatus, &env, &Scrubber::default()),
+        Err(SpawnError::NotAllowed)
+    );
+    for (login, phrase, status, state) in [
+        ("chatgpt", "Logged in using ChatGPT", 0, CodexLogin::ChatGpt),
+        ("apikey", "API key configured", 0, CodexLogin::ApiKey),
+        (
+            "token",
+            "Logged in using access token",
+            0,
+            CodexLogin::Token,
+        ),
+        (
+            "pat",
+            "Logged in using personal access token",
+            0,
+            CodexLogin::Token,
+        ),
+        (
+            "bedrock",
+            "Logged in using Amazon Bedrock",
+            0,
+            CodexLogin::CloudProvider,
+        ),
+        ("none", "Not logged in", 1, CodexLogin::NotLoggedIn),
+        ("error", "", 1, CodexLogin::Other),
+    ] {
+        let env = view(login);
+        // An empty scrubber: the phrase rule alone keeps the key out.
+        let output = spawner
+            .run_explicit(ExplicitQuery::CodexLoginStatus, &env, &Scrubber::default())
+            .unwrap();
+        assert_eq!(output.stderr, phrase, "{login}");
+        assert_eq!(output.status, Some(status), "{login}");
+        assert!(output.stdout.is_empty());
+        masked.assert_absent(login, format!("{output:?}{}", output.stderr));
+        assert_eq!(login_state(output.status, &output.stderr), state, "{login}");
+    }
+    for (program, home_seen, arguments) in sandbox.invocations() {
+        assert_eq!(program, "codex");
+        assert_eq!(home_seen, home, "the real CODEX_HOME");
+        assert_eq!(arguments, "login status");
+    }
+    // The user's configuration was left alone, and the working directory
+    // was a fresh temporary one, now removed.
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        "model = \"x\"\n"
+    );
+    assert_eq!(std::fs::read_dir(sandbox.temp()).unwrap().count(), 0);
 }

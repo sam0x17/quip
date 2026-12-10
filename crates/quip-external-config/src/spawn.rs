@@ -13,12 +13,13 @@
 //! A home that a signal or crash left behind is removed by a later process's
 //! next spawn ([`ProcessSpawner`]).
 //!
-//! One more command, [`ExplicitQuery::ClaudeAuthStatus`] (`claude auth status
-//! --json`), runs with the user's real configuration. It refines a verdict
+//! Two more commands, [`ExplicitQuery::ClaudeAuthStatus`] (`claude auth
+//! status --json`) and [`ExplicitQuery::CodexLoginStatus`] (`codex login
+//! status`), run with the user's real configuration. They refine a verdict
 //! only on an explicit user action (`quip provider check`, doctor), never
 //! during resolution, so only a spawner built with
-//! [`ProcessSpawner::allow_explicit_queries`] runs it, and [`Spawner::run`]
-//! and [`Spawner::run_argv`] refuse it.
+//! [`ProcessSpawner::allow_explicit_queries`] runs them, and
+//! [`Spawner::run`] and [`Spawner::run_argv`] refuse them.
 //!
 //! Anything else is refused before a process starts: no session mode, no
 //! `-p`, no `exec`, no `app-server`, no login commands, no `auth status
@@ -142,20 +143,26 @@ pub enum ExplicitQuery {
     /// `claude auth status --json`, the cross-check of the credential kind
     /// and login state. Never `--text`, which prints the base URL.
     ClaudeAuthStatus,
+    /// `codex login status`, the cross-check of Codex's login mode, with the
+    /// real `CODEX_HOME`. Only the leading phrase of its first stderr line is
+    /// kept ([`crate::codex::login::leading_phrase`]); its stdout is dropped.
+    CodexLoginStatus,
 }
 
 impl ExplicitQuery {
-    pub const ALL: [Self; 1] = [Self::ClaudeAuthStatus];
+    pub const ALL: [Self; 2] = [Self::ClaudeAuthStatus, Self::CodexLoginStatus];
 
     pub const fn program(self) -> &'static str {
         match self {
             Self::ClaudeAuthStatus => "claude",
+            Self::CodexLoginStatus => "codex",
         }
     }
 
     pub const fn args(self) -> &'static [&'static str] {
         match self {
             Self::ClaudeAuthStatus => &["auth", "status", "--json"],
+            Self::CodexLoginStatus => &["login", "status"],
         }
     }
 
@@ -288,10 +295,11 @@ pub trait Spawner {
 /// names carry the id of a process that no longer runs.
 ///
 /// Explicit queries are refused unless [`Self::allow_explicit_queries`] was
-/// called. They keep the view's own `CLAUDE_CONFIG_DIR` (the user's real
-/// configuration), get `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and run
-/// in a fresh empty directory, so no project settings apply and nothing is
-/// written into a project.
+/// called. They keep the view's own `CLAUDE_CONFIG_DIR` or `CODEX_HOME` (the
+/// user's real configuration), and run in a fresh empty directory, so no
+/// project settings apply and nothing is written into a project. `claude
+/// auth status` also gets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
+/// `codex login status` keeps only its leading phrase.
 #[derive(Clone, Debug)]
 pub struct ProcessSpawner {
     temp_root: PathBuf,
@@ -366,11 +374,13 @@ impl Spawner for ProcessSpawner {
                 env.iter()
                     .filter(|(name, _)| !is_child_session_variable(name)),
             )
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .current_dir(cwd.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if query == ExplicitQuery::ClaudeAuthStatus {
+            command.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
         let finished = run_process(
             &mut command,
             self.timeout,
@@ -385,6 +395,15 @@ impl Spawner for ProcessSpawner {
         let Some(status) = finished.status else {
             return Err(SpawnError::TimedOut);
         };
+        if query == ExplicitQuery::CodexLoginStatus {
+            // The rest of the line can hold a masked key: keep the phrase.
+            let text = String::from_utf8_lossy(&finished.stderr);
+            return Ok(ExplicitOutput {
+                status: status.code(),
+                stdout: Vec::new(),
+                stderr: crate::codex::login::leading_phrase(&text).to_owned(),
+            });
+        }
         Ok(ExplicitOutput {
             status: status.code(),
             stdout: finished.stdout,

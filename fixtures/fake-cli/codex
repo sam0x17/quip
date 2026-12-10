@@ -1,10 +1,10 @@
 #!/bin/sh
 # Synthetic stand-in for the Codex CLI in Quip's tests.
 #
-# It answers `--version` and `debug models --bundled` only. Every other
-# invocation exits 97, which enforces Quip's spawn allowlist: no exec, no
-# app-server, no login commands, no catalog fetch without --bundled. Each run
-# appends one line to $FAKE_CLI_LOG (when set):
+# It answers `--version`, `debug models --bundled` and `login status` only.
+# Every other invocation exits 97, which enforces Quip's spawn allowlist: no
+# exec, no app-server, no other login command, no catalog fetch without
+# --bundled. Each run appends one line to $FAKE_CLI_LOG (when set):
 #
 #   codex<TAB>CODEX_HOME=<dir><TAB><arguments>
 #
@@ -22,6 +22,26 @@
 home=${CODEX_HOME-}
 if [ -n "${FAKE_CLI_LOG-}" ]; then
     printf 'codex\tCODEX_HOME=%s\t%s\n' "$home" "$*" >> "$FAKE_CLI_LOG"
+fi
+
+# `codex login status` is the explicit-only row: it reads the real
+# CODEX_HOME, so the empty-home rule below doesn't apply. It prints Codex
+# 0.175's lines on stderr for FAKE_CODEX_LOGIN (chatgpt, apikey, token, pat,
+# bedrock, error; anything else is signed out). The API-key line carries a
+# masked key ending in FAKE_CODEX_MASKED_KEY, which Quip must never keep.
+if [ "$#" -eq 2 ] && [ "$1" = "login" ] && [ "$2" = "status" ]; then
+    case "${FAKE_CODEX_LOGIN-}" in
+    chatgpt) echo "Logged in using ChatGPT" >&2; exit 0 ;;
+    apikey)
+        echo "API key configured - sk-proj-***${FAKE_CODEX_MASKED_KEY:-abcde}" >&2
+        echo "API key authentication is deprecated for interactive use." >&2
+        exit 0 ;;
+    token) echo "Logged in using access token" >&2; exit 0 ;;
+    pat) echo "Logged in using personal access token" >&2; exit 0 ;;
+    bedrock) echo "Logged in using Amazon Bedrock API key" >&2; exit 0 ;;
+    error) echo "Error loading configuration: ${FAKE_CODEX_MASKED_KEY:-x}" >&2; exit 1 ;;
+    *) echo "Not logged in" >&2; exit 1 ;;
+    esac
 fi
 
 if [ -z "$home" ] || [ ! -d "$home" ] || [ -L "$home" ]; then

@@ -3,6 +3,7 @@
 
 pub mod catalog;
 pub mod layers;
+pub mod login;
 pub mod provider;
 
 use crate::{DirSource, EnvView, FileKind, Fs, HomeError, home_dir, label};
