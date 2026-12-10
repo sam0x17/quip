@@ -3,6 +3,7 @@
 #[cfg(not(unix))]
 compile_error!("quip-runtime currently supports macOS and Linux");
 
+pub mod binding;
 mod environment;
 #[cfg(any(feature = "client", test))]
 mod framing;
@@ -73,7 +74,7 @@ pub use settings::{
     SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
 };
 #[cfg(feature = "server")]
-pub use state::StateGuard;
+pub use state::{RebindChange, RebindOptions, RebindReport, StateGuard};
 #[cfg(feature = "server")]
 pub use transfer::render_session_file;
 #[cfg(feature = "client")]
@@ -94,6 +95,10 @@ pub enum RuntimeError {
     ForeignPeer,
     #[error("{0}")]
     State(String),
+    /// The state directory is bound to other paths; the message names the
+    /// offline rebind command.
+    #[error("{0}")]
+    BindingMismatch(Box<binding::BindingMismatch>),
     #[error(transparent)]
     Remote(#[from] quip_types::ProtocolError),
     #[error("daemon worker stopped")]

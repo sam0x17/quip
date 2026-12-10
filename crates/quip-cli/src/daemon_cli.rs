@@ -2,14 +2,18 @@
 
 use clap::{Args, Subcommand};
 use quip_runtime::{
-    RuntimePaths, ServeOptions,
+    RebindChange, RebindOptions, RuntimePaths, ServeOptions, StateGuard,
     service::{ServiceManager, ServiceSpec, SystemCommandRunner, verify_managed_start},
     settings::{
         AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings,
         SettingsError, SettingsSnapshot, SettingsStore,
     },
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    io::{self, BufRead, IsTerminal, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -35,12 +39,31 @@ pub enum DaemonAction {
     Status,
     /// Restore the prior owned registration, or remove the first installation; stop it first.
     Rollback,
+    /// Bind the state directory to these state and config paths after moving it or
+    /// choosing another config home. No daemon may run; prints a JSON report.
+    Rebind(Rebind),
     /// Internal entry used by a verified per-user service registration.
     #[command(hide = true)]
     ServeManaged {
         #[arg(long)]
         service_id: String,
     },
+}
+
+#[derive(Args)]
+pub struct Rebind {
+    /// Required: rebind runs only while no daemon owns the state directory.
+    #[arg(long)]
+    pub offline: bool,
+    /// Rebind without asking for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+    /// Bind a config directory without settings.toml although the previous one has it.
+    #[arg(long)]
+    pub allow_empty_config: bool,
+    /// Make a copied state directory a separate installation.
+    #[arg(long)]
+    pub independent_copy: bool,
 }
 
 #[derive(Args, Default)]
@@ -85,6 +108,7 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
         DaemonAction::Run(options) => {
             foreground(paths, options, CredentialMode::Foreground, None).await
         }
+        DaemonAction::Rebind(options) => rebind(paths, options).await,
         DaemonAction::ServeManaged { service_id } => {
             let executable = std::env::current_exe()?;
             if !verify_managed_start(&paths, &service_id, &executable)? {
@@ -134,12 +158,65 @@ pub(crate) async fn service_action(manager: &ServiceManager, action: DaemonActio
         DaemonAction::Restart { force } => manager.restart(force).await?,
         DaemonAction::Status => manager.status().await?,
         DaemonAction::Rollback => manager.rollback().await?,
-        DaemonAction::Run(_) | DaemonAction::ServeManaged { .. } => {
+        DaemonAction::Run(_) | DaemonAction::ServeManaged { .. } | DaemonAction::Rebind(_) => {
             return Err("foreground entries are not service-control operations".into());
         }
     };
     println!("{}", serde_json::to_string_pretty(&status)?);
     Ok(())
+}
+
+async fn rebind(paths: RuntimePaths, options: Rebind) -> Result<()> {
+    if !options.offline {
+        return Err(
+            "Rebind runs only while no daemon owns this state directory; stop it and pass \
+                    --offline."
+                .into(),
+        );
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(
+        "HOME is unset; rebind needs the user's home directory to check for the previous \
+         binding's service",
+    )?;
+    let rebind = RebindOptions {
+        home,
+        allow_empty_config: options.allow_empty_config,
+        independent_copy: options.independent_copy,
+    };
+    let yes = options.yes;
+    let report = tokio::task::spawn_blocking(move || {
+        StateGuard::rebind(&paths, &rebind, |change| confirm_rebind(change, yes))
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// Ask on the terminal unless `--yes` was given. Without a terminal there is
+/// no one to ask, so `--yes` is required.
+fn confirm_rebind(change: &RebindChange, yes: bool) -> io::Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(io::Error::other(
+            "rebind asks for confirmation; pass --yes to rebind without a terminal",
+        ));
+    }
+    let mut prompt = io::stderr().lock();
+    write!(
+        prompt,
+        "Rebind {} to {}? [y/N] ",
+        change.state.display(),
+        change.config.display()
+    )?;
+    prompt.flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn load_settings(paths: &RuntimePaths) -> Result<(SettingsStore, Option<SettingsSnapshot>)> {

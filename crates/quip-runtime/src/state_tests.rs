@@ -103,3 +103,512 @@ fn interrupted_parent_sync_is_retried_before_creating_descendants() {
     assert_eq!(synchronized, [root.path(), &ancestor]);
     assert!(leaf.is_dir());
 }
+
+/// Installations under one canonical temporary root, with a private home for
+/// service registrations.
+struct Installations {
+    _root: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl Installations {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        Self {
+            _root: directory,
+            root,
+            home,
+        }
+    }
+
+    fn paths(&self, state: &str, config: &str) -> RuntimePaths {
+        RuntimePaths::new(self.root.join(state), self.root.join(config)).unwrap()
+    }
+
+    /// Directories bound by a daemon start, as canonical paths.
+    fn bound(&self, state: &str, config: &str) -> RuntimePaths {
+        let guard = StateGuard::acquire(&self.paths(state, config)).unwrap();
+        guard.paths.clone()
+    }
+
+    fn options(&self) -> RebindOptions {
+        RebindOptions {
+            home: self.home.clone(),
+            allow_empty_config: false,
+            independent_copy: false,
+        }
+    }
+
+    fn registration(&self, state: &Path) -> PathBuf {
+        let platform = ServicePlatform::current();
+        let id = service::service_id(
+            InstallationName::Quip,
+            rustix::process::geteuid().as_raw(),
+            state,
+        );
+        service::unit_directory(platform, &self.home)
+            .join(service::registration_name(platform, &id))
+    }
+}
+
+fn rebind(paths: &RuntimePaths, options: &RebindOptions) -> Result<RebindReport> {
+    StateGuard::rebind(paths, options, |_| Ok(true))
+}
+
+fn refusal_text(result: Result<RebindReport>) -> String {
+    match result {
+        Err(RuntimeError::State(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn binding_json(state: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(state.join(BINDING_FILE)).unwrap()).unwrap()
+}
+
+#[test]
+fn a_moved_state_directory_is_rebound_once_and_then_starts() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+
+    let Err(RuntimeError::BindingMismatch(mismatch)) = StateGuard::acquire(&paths) else {
+        panic!("a moved state directory must not start");
+    };
+    assert_eq!(
+        mismatch.to_string(),
+        format!(
+            "state directory {new} was bound as {old} with config {config} (this command uses \
+             {config}). If you moved it, stop Quip and run: quip --state-dir {new} --config-dir \
+             {config} daemon rebind --offline",
+            new = paths.state.display(),
+            old = old.state.display(),
+            config = paths.config.display(),
+        )
+    );
+
+    let mut seen = None;
+    let report = StateGuard::rebind(&paths, &installations.options(), |change| {
+        seen = Some(change.clone());
+        Ok(true)
+    })
+    .unwrap();
+    let change = report.change.clone().unwrap();
+    assert!(report.rebound);
+    assert_eq!(seen.as_ref(), Some(&change));
+    assert_eq!(
+        change.previous,
+        BoundPaths {
+            state: old.state.clone(),
+            config: old.config.clone(),
+        }
+    );
+    assert_eq!(
+        (&change.state, &change.config),
+        (&paths.state, &paths.config)
+    );
+    assert!(change.state_changed);
+    assert!(change.warnings.is_empty());
+
+    let binding = binding_json(&paths.state);
+    assert_eq!(binding["application"], "quip");
+    assert_eq!(binding["version"], 1);
+    assert_eq!(binding["state"], paths.state.to_str().unwrap());
+    assert_eq!(binding["config"], paths.config.to_str().unwrap());
+    assert_eq!(
+        binding["rebound_from"],
+        serde_json::json!({
+            "state": old.state.to_str().unwrap(),
+            "config": old.config.to_str().unwrap(),
+        })
+    );
+    assert!(binding["rebound_at"].as_u64().unwrap() > 0);
+    drop(StateGuard::acquire(&paths).unwrap());
+
+    let again = rebind(&paths, &installations.options()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::json!({"rebound": false})
+    );
+    assert_eq!(binding_json(&paths.state), binding);
+}
+
+#[test]
+fn another_config_keeps_its_settings_unless_an_empty_one_is_allowed() {
+    let installations = Installations::new();
+    let old = installations.bound("state", "config-a");
+    fs::write(old.config.join("settings.toml"), "schema_version = 1\n").unwrap();
+    let paths = installations.paths("state", "config-b");
+    let before = fs::read(paths.state.join(BINDING_FILE)).unwrap();
+
+    let Err(error @ RuntimeError::BindingMismatch(_)) = StateGuard::acquire(&paths) else {
+        panic!("another config home must not start");
+    };
+    let config = fs::canonicalize(&paths.config).unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "state directory {state} is bound to config {old} (this command uses {config}). If \
+             you moved it, stop Quip and run: quip --state-dir {state} --config-dir {config} \
+             daemon rebind --offline",
+            state = paths.state.display(),
+            old = old.config.display(),
+            config = config.display(),
+        )
+    );
+
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "{new} has no settings.toml, but the previous config {old} does. Move or copy the \
+             config directory first, or pass --allow-empty-config.",
+            new = config.display(),
+            old = old.config.display(),
+        )
+    );
+    let declined = StateGuard::rebind(
+        &paths,
+        &RebindOptions {
+            allow_empty_config: true,
+            ..installations.options()
+        },
+        |_| Ok(false),
+    );
+    assert_eq!(
+        refusal_text(declined),
+        "rebind cancelled; the binding is unchanged"
+    );
+    assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
+
+    let report = rebind(
+        &paths,
+        &RebindOptions {
+            allow_empty_config: true,
+            ..installations.options()
+        },
+    )
+    .unwrap();
+    assert!(!report.change.unwrap().state_changed);
+    assert!(!config.join("settings.toml").exists());
+    drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
+fn a_running_daemon_a_newer_binding_or_no_binding_is_refused() {
+    let installations = Installations::new();
+    let paths = installations.bound("state", "config");
+    let other = installations.paths("state", "other-config");
+    let guard = StateGuard::acquire(&paths).unwrap();
+    assert_eq!(
+        refusal_text(rebind(&other, &installations.options())),
+        "another daemon owns this state directory; stop it first (`quip stop`)"
+    );
+    drop(guard);
+
+    let mut binding = binding_json(&paths.state);
+    binding["version"] = 2.into();
+    fs::write(
+        paths.state.join(BINDING_FILE),
+        serde_json::to_vec(&binding).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        refusal_text(rebind(&other, &installations.options())),
+        NEWER_BINDING
+    );
+    assert!(
+        matches!(StateGuard::acquire(&paths), Err(RuntimeError::State(message)) if message == NEWER_BINDING)
+    );
+
+    let fresh = installations.paths("fresh-state", "config");
+    assert_eq!(
+        refusal_text(rebind(&fresh, &installations.options())),
+        "this state directory has no binding yet; start the daemon normally"
+    );
+    assert!(!fresh.state.exists());
+}
+
+#[test]
+fn the_previous_binding_service_registration_must_be_removed_first() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    let registration = installations.registration(&old.state);
+    fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    fs::write(&registration, "fixture registration").unwrap();
+
+    let uid = rustix::process::geteuid().as_raw();
+    let id = registration
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(id.starts_with("io.quip.daemon."), "{id}");
+    let commands = if cfg!(target_os = "macos") {
+        format!(
+            "  launchctl bootout gui/{uid}/{id}\n  rm {}",
+            registration.display()
+        )
+    } else {
+        format!(
+            "  systemctl --user disable --now {id}.service\n  rm {}\n  systemctl --user daemon-reload",
+            registration.display()
+        )
+    };
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "the user service for the previous binding ({}, {}) is still installed at {}. Remove \
+             it with:\n{commands}\nthen rerun this command.",
+            old.state.display(),
+            old.config.display(),
+            registration.display(),
+        )
+    );
+
+    fs::remove_file(&registration).unwrap();
+    assert!(rebind(&paths, &installations.options()).unwrap().rebound);
+}
+
+#[test]
+fn a_service_directory_installed_for_another_binding_is_refused() {
+    let installations = Installations::new();
+    let old = installations.bound("state", "config-a");
+    let target = installations.paths("state", "config-b");
+    let service = target.config.join("service");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&service)
+        .unwrap();
+    let manifest = |config: &Path| {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(service.join("owner.json"))
+            .unwrap();
+        file.write_all(
+            &serde_json::to_vec(&serde_json::json!({
+                "application": "quip",
+                "version": 1,
+                "identity": {"state": old.state, "config": config},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    manifest(&old.config);
+    let config = fs::canonicalize(&target.config).unwrap();
+    assert_eq!(
+        refusal_text(rebind(&target, &installations.options())),
+        format!(
+            "{} belongs to the binding ({}, {}). Rename it aside, then run `quip daemon install` \
+             after rebinding.",
+            config.join("service").display(),
+            old.state.display(),
+            old.config.display(),
+        )
+    );
+
+    // A manifest for the binding being written is this installation's own.
+    manifest(&config);
+    assert!(rebind(&target, &installations.options()).unwrap().rebound);
+}
+
+#[test]
+fn chats_working_under_the_previous_state_directory_are_not_stranded() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    let mut store = quip_store::Store::open(old.database()).unwrap();
+    let mut chat = |cwd: PathBuf| {
+        let quip_types::CommandResult::Session(chat) = store
+            .execute(
+                &quip_types::CommandRequest::new(quip_types::Command::CreateSession {
+                    id: quip_types::SessionId::new(),
+                    branch_id: quip_types::BranchId::new(),
+                    parent_id: None,
+                    cwd: cwd.to_str().unwrap().into(),
+                    name: "Agent".into(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected a session");
+        };
+        chat
+    };
+    let running = chat(old.state.join("worktrees/running"));
+    let finished = chat(old.state.join("worktrees/finished"));
+    chat(installations.root.join("project"));
+    let quip_types::CommandResult::Run(run) = store
+        .execute(
+            &quip_types::CommandRequest::new(quip_types::Command::BeginRun {
+                id: quip_types::RunId::new(),
+                session_id: running.id,
+                branch_id: running.active_branch,
+            }),
+            2,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected a run");
+    };
+    drop(store);
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    let before = fs::read(paths.state.join(BINDING_FILE)).unwrap();
+
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "1 chat is still running in directories under the previous state directory {}: {}. \
+             Finish or cancel these agents from the old location first.",
+            old.state.display(),
+            running.id,
+        )
+    );
+
+    let mut store = quip_store::Store::open(paths.database()).unwrap();
+    store
+        .execute(
+            &quip_types::CommandRequest::new(quip_types::Command::SetRunState {
+                lease: run.lease(),
+                state: quip_types::RunState::Completed,
+                reason: None,
+            }),
+            3,
+        )
+        .unwrap();
+    drop(store);
+    let mut ids = [running.id, finished.id];
+    ids.sort_by_key(|id| id.to_string());
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "2 finished or deleted chats have working directories under the previous state \
+             directory {}: {}, {}. Rebinding would leave them pointing there; move the state \
+             directory back to keep using them.",
+            old.state.display(),
+            ids[0],
+            ids[1],
+        )
+    );
+    assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
+}
+
+#[test]
+fn a_copied_state_directory_becomes_separate_only_when_asked() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    let copy = installations.root.join("copy-state");
+    fs::DirBuilder::new().mode(0o700).create(&copy).unwrap();
+    for name in [BINDING_FILE, "daemon.lock"] {
+        fs::copy(old.state.join(name), copy.join(name)).unwrap();
+    }
+    // The original keeps its service; a copy does not strand it.
+    let registration = installations.registration(&old.state);
+    fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    fs::write(&registration, "fixture registration").unwrap();
+    let paths = installations.paths("copy-state", "config");
+    let original = fs::read(old.state.join(BINDING_FILE)).unwrap();
+
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "the previous state directory {old} still exists and is bound to itself, so {new} is \
+             a copy of it. Pass --independent-copy to make the copy a separate installation; it \
+             then shares the repositories' agent worktree registrations and branch names with \
+             {old}.",
+            old = old.state.display(),
+            new = paths.state.display(),
+        )
+    );
+    let report = rebind(
+        &paths,
+        &RebindOptions {
+            independent_copy: true,
+            ..installations.options()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report.change.unwrap().warnings,
+        [format!(
+            "{} and {} are separate installations that share the repositories' agent worktree \
+             registrations and branch names.",
+            paths.state.display(),
+            old.state.display(),
+        )]
+    );
+    assert_eq!(fs::read(old.state.join(BINDING_FILE)).unwrap(), original);
+    drop(StateGuard::acquire(&old).unwrap());
+    drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
+fn an_interrupted_rebind_keeps_the_old_binding_and_the_next_one_cleans_up() {
+    let installations = Installations::new();
+    let old = installations.bound("state", "config-a");
+    let target = installations.paths("state", "config-b");
+    let before = fs::read(old.state.join(BINDING_FILE)).unwrap();
+    let leftover = old
+        .state
+        .join(format!("binding.{}.tmp", quip_types::CommandId::new()));
+    let unrelated = old.state.join("binding.not-a-command-id.tmp");
+    fs::write(&unrelated, "kept").unwrap();
+
+    // A crash before the rename leaves the complete temporary behind.
+    let result = rebind_with(
+        &target,
+        &installations.options(),
+        |_| Ok(true),
+        |temporary| {
+            fs::copy(temporary, &leftover)?;
+            Err(io::Error::other("injected crash before rename"))
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(old.state.join(BINDING_FILE)).unwrap(), before);
+    assert!(leftover.is_file());
+    drop(StateGuard::acquire(&old).unwrap());
+
+    assert!(rebind(&target, &installations.options()).unwrap().rebound);
+    assert!(!leftover.exists());
+    assert!(unrelated.is_file());
+    let temporaries = fs::read_dir(&old.state)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            binding_temporary(&name)
+        })
+        .count();
+    assert_eq!(temporaries, 0);
+    drop(StateGuard::acquire(&target).unwrap());
+}
+
+#[test]
+fn refusals_list_five_chats_and_count_the_rest() {
+    let ids: Vec<_> = (0..7).map(|_| quip_types::SessionId::new()).collect();
+    let text = listed(ids.iter().copied());
+    assert_eq!(
+        text,
+        format!(
+            "{}, {}, {}, {}, {} and 2 more",
+            ids[0], ids[1], ids[2], ids[3], ids[4]
+        )
+    );
+    assert_eq!(listed(ids[..1].iter().copied()), ids[0].to_string());
+}

@@ -25,6 +25,7 @@ pub use runner::{
 
 use crate::RuntimePaths;
 use ownership::{Layout, Manifest, Registration, RegistrationFile};
+pub(crate) use ownership::{manifest_binding, registration_name, service_id, unit_directory};
 use quip_types::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -73,6 +74,17 @@ pub enum ServicePlatform {
     Systemd,
 }
 
+impl ServicePlatform {
+    /// launchd on macOS, the systemd user manager elsewhere.
+    pub(crate) fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Launchd
+        } else {
+            Self::Systemd
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ServiceSpec {
     pub platform: ServicePlatform,
@@ -88,12 +100,8 @@ impl ServiceSpec {
         executable: PathBuf,
         home: PathBuf,
     ) -> ServiceResult<Self> {
-        #[cfg(target_os = "macos")]
-        let platform = ServicePlatform::Launchd;
-        #[cfg(not(target_os = "macos"))]
-        let platform = ServicePlatform::Systemd;
         Ok(Self {
-            platform,
+            platform: ServicePlatform::current(),
             executable: ownership::executable(&executable)?,
             home,
             paths,

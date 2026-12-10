@@ -518,7 +518,7 @@ mod tests {
 
     fn layout(platform: ServicePlatform) -> Layout {
         Layout {
-            name: crate::state::InstallationName::Strapon,
+            name: crate::binding::InstallationName::Strapon,
             identity: Identity {
                 service_id: "io.strapon.daemon.fixture".into(),
                 platform,

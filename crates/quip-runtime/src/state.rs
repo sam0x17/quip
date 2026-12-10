@@ -1,5 +1,9 @@
-use crate::{Result, RuntimeError, RuntimePaths};
-use serde::{Deserialize, Serialize};
+use crate::{
+    Result, RuntimeError, RuntimePaths,
+    binding::{BINDING_FILE, Binding, BoundPaths, InstallationName, NEWER_BINDING, shell_word},
+    service::{self, ServicePlatform},
+};
+use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -8,44 +12,8 @@ use std::{
 };
 
 const LOCK_OWNER: &[u8] = b"strapon state lock v1\n";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InstallationName {
-    Quip,
-    Strapon,
-}
-
-impl InstallationName {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Quip => "quip",
-            Self::Strapon => "strapon",
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Binding {
-    application: String,
-    version: u32,
-    state: PathBuf,
-    config: PathBuf,
-}
-
-impl Binding {
-    pub(crate) fn installation_name(
-        &self,
-        state: &Path,
-        config: &Path,
-    ) -> Option<InstallationName> {
-        if self.version != 1 || self.state != state || self.config != config {
-            return None;
-        }
-        [InstallationName::Quip, InstallationName::Strapon]
-            .into_iter()
-            .find(|name| name.as_str() == self.application)
-    }
-}
+/// Chats listed by id in a worktree refusal; the rest are counted.
+const LISTED_CHATS: usize = 5;
 
 /// Holds the exclusive OS lock until all database workers have stopped.
 pub struct StateGuard {
@@ -64,52 +32,77 @@ impl Drop for StateLock {
     }
 }
 
+/// The canonical directories, the held lock and the ownership marker read
+/// from it, before the binding is examined.
+struct LockedState {
+    paths: RuntimePaths,
+    lock: StateLock,
+    marker: Vec<u8>,
+}
+
+/// Private-check and canonicalize both directories, creating them if needed,
+/// then take the state lock and validate its ownership marker. `busy` words
+/// the error when the lock cannot be taken.
+fn lock_state(
+    paths: &RuntimePaths,
+    busy: impl FnOnce(io::Error) -> RuntimeError,
+) -> Result<LockedState> {
+    private_directory(&paths.state)?;
+    private_directory(&paths.config)?;
+    let paths = RuntimePaths::new(
+        fs::canonicalize(&paths.state)?,
+        fs::canonicalize(&paths.config)?,
+    )?;
+    let lock_path = paths.state.join("daemon.lock");
+    check_regular_if_present(&lock_path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(busy)?;
+    let mut lock = StateLock { file };
+    let mut marker = Vec::new();
+    (&mut lock.file)
+        .take(LOCK_OWNER.len() as u64 + 1)
+        .read_to_end(&mut marker)?;
+    // An interrupted marker write is recoverable only before creating any
+    // binding temporary files, or once a valid binding already exists.
+    if !LOCK_OWNER.starts_with(&marker) {
+        return Err(RuntimeError::State(
+            "state lock contains an unknown ownership marker".into(),
+        ));
+    }
+    Ok(LockedState {
+        paths,
+        lock,
+        marker,
+    })
+}
+
 impl StateGuard {
     pub fn acquire(paths: &RuntimePaths) -> Result<Self> {
-        private_directory(&paths.state)?;
-        private_directory(&paths.config)?;
-        let paths = RuntimePaths::new(
-            fs::canonicalize(&paths.state)?,
-            fs::canonicalize(&paths.config)?,
-        )?;
-        let binding_path = paths.state.join("binding.json");
-        let lock_path = paths.state.join("daemon.lock");
-        check_regular_if_present(&lock_path)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(&lock_path)?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+        let LockedState {
+            paths,
+            mut lock,
+            marker,
+        } = lock_state(paths, |error| {
             RuntimeError::State(format!(
                 "another daemon owns this state directory, or it cannot be locked: {error}"
             ))
         })?;
-        let mut lock = StateLock { file };
-        let mut marker = Vec::new();
-        (&mut lock.file)
-            .take(LOCK_OWNER.len() as u64 + 1)
-            .read_to_end(&mut marker)?;
-        // An interrupted marker write is recoverable only before creating any
-        // binding temporary files, or once a valid binding already exists.
-        if !LOCK_OWNER.starts_with(&marker) {
-            return Err(RuntimeError::State(
-                "state lock contains an unknown ownership marker".into(),
-            ));
-        }
+        let binding_path = paths.state.join(BINDING_FILE);
         check_regular_if_present(&binding_path)?;
         let binding_exists = binding_path.try_exists()?;
         if binding_exists {
             let existing: Binding = serde_json::from_slice(&fs::read(&binding_path)?)?;
-            if existing
-                .installation_name(&paths.state, &paths.config)
-                .is_none()
-            {
-                return Err(RuntimeError::State(
-                    "state/config binding differs; an offline rebind is required".into(),
-                ));
+            if existing.installation().is_none() {
+                return Err(RuntimeError::State(NEWER_BINDING.into()));
+            }
+            if let Some(mismatch) = existing.mismatch(&paths.state, &paths.config) {
+                return Err(RuntimeError::BindingMismatch(Box::new(mismatch)));
             }
         } else {
             recover_binding_initialization(&paths.state, marker == LOCK_OWNER)?;
@@ -118,34 +111,382 @@ impl StateGuard {
             persist_lock_owner(&mut lock.file, &paths.state, &marker, &mut File::sync_all)?;
         }
         if !binding_exists {
-            let binding = Binding {
-                application: InstallationName::Quip.as_str().into(),
-                version: 1,
-                state: paths.state.clone(),
-                config: paths.config.clone(),
-            };
-            let temporary = paths
-                .state
-                .join(format!("binding.{}.tmp", quip_types::CommandId::new()));
-            let result = (|| -> Result<()> {
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&temporary)?;
-                file.write_all(&serde_json::to_vec(&binding)?)?;
-                file.sync_all()?;
-                fs::rename(&temporary, &binding_path)?;
-                File::open(&paths.state)?.sync_all()?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
-            result?;
+            let binding = Binding::new(
+                InstallationName::Quip,
+                paths.state.clone(),
+                paths.config.clone(),
+            );
+            write_binding(&paths.state, &binding, |_| Ok(()))?;
         }
         Ok(Self { paths, _lock: lock })
     }
+
+    /// Bind this state directory to `paths.config` at `paths.state` after it
+    /// was moved or copied, or after choosing another config home. Runs only
+    /// while no daemon holds the state lock. Refuses, naming the way out,
+    /// whenever the change would strand the previous config's settings, the
+    /// previous binding's user service, a service directory installed for
+    /// another binding, or chats working under the previous state directory.
+    /// `confirm` sees the change after every check passes and before
+    /// anything is written; declining leaves the binding unchanged.
+    pub fn rebind(
+        paths: &RuntimePaths,
+        options: &RebindOptions,
+        confirm: impl FnOnce(&RebindChange) -> io::Result<bool>,
+    ) -> Result<RebindReport> {
+        rebind_with(paths, options, confirm, |_| Ok(()))
+    }
+}
+
+/// Choices for [`StateGuard::rebind`].
+#[derive(Clone, Debug)]
+pub struct RebindOptions {
+    /// The user's home, where the previous binding's service registration
+    /// would be installed.
+    pub home: PathBuf,
+    /// Bind a config directory without `settings.toml` although the
+    /// previous config directory has one.
+    pub allow_empty_config: bool,
+    /// Make a copied state directory a separate installation.
+    pub independent_copy: bool,
+}
+
+/// The outcome of a rebind. Only `rebound` is present when the binding
+/// already named these directories.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RebindReport {
+    pub rebound: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub change: Option<RebindChange>,
+}
+
+/// The binding before and after a rebind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RebindChange {
+    pub previous: BoundPaths,
+    pub state: PathBuf,
+    pub config: PathBuf,
+    /// The state directory moved or was copied; otherwise only the config
+    /// directory changed.
+    pub state_changed: bool,
+    /// Chats whose directories were moved to the new state directory.
+    pub rewritten_sessions: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+}
+
+fn rebind_with(
+    paths: &RuntimePaths,
+    options: &RebindOptions,
+    confirm: impl FnOnce(&RebindChange) -> io::Result<bool>,
+    before_rename: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<RebindReport> {
+    // Never create a state directory, or a lock in one, that has no binding.
+    if !paths.state.join(BINDING_FILE).try_exists()? {
+        return Err(no_binding());
+    }
+    let LockedState {
+        paths,
+        mut lock,
+        marker,
+    } = lock_state(paths, |error| {
+        RuntimeError::State(if error.kind() == io::ErrorKind::WouldBlock {
+            "another daemon owns this state directory; stop it first (`quip stop`)".into()
+        } else {
+            format!("the state directory cannot be locked: {error}")
+        })
+    })?;
+    let binding_path = paths.state.join(BINDING_FILE);
+    check_regular_if_present(&binding_path)?;
+    let bytes = match fs::read(&binding_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(no_binding()),
+        Err(error) => return Err(error.into()),
+    };
+    let binding: Binding = serde_json::from_slice(&bytes)?;
+    let Some(name) = binding.installation() else {
+        return Err(RuntimeError::State(NEWER_BINDING.into()));
+    };
+    if binding.mismatch(&paths.state, &paths.config).is_none() {
+        return Ok(RebindReport {
+            rebound: false,
+            change: None,
+        });
+    }
+    let previous = BoundPaths {
+        state: binding.state.clone(),
+        config: binding.config.clone(),
+    };
+    let state_changed = previous.state != paths.state;
+    let copy = state_changed && bound_to_itself(&previous.state, &paths.state);
+    let mut warnings = Vec::new();
+    if copy {
+        if !options.independent_copy {
+            return Err(refusal(format!(
+                "the previous state directory {old} still exists and is bound to itself, so {new} \
+                 is a copy of it. Pass --independent-copy to make the copy a separate \
+                 installation; it then shares the repositories' agent worktree registrations \
+                 and branch names with {old}.",
+                old = previous.state.display(),
+                new = paths.state.display(),
+            )));
+        }
+        warnings.push(format!(
+            "{} and {} are separate installations that share the repositories' agent worktree \
+             registrations and branch names.",
+            paths.state.display(),
+            previous.state.display()
+        ));
+    }
+    refuse_lost_settings(&previous, &paths, options)?;
+    // A copy leaves the previous binding valid, so its service is not stranded.
+    if !copy {
+        refuse_installed_service(name, &previous, &options.home)?;
+    }
+    refuse_foreign_service_directory(&paths)?;
+    if state_changed {
+        refuse_stranded_chats(&previous.state, &paths)?;
+    }
+    let change = RebindChange {
+        previous: previous.clone(),
+        state: paths.state.clone(),
+        config: paths.config.clone(),
+        state_changed,
+        rewritten_sessions: 0,
+        warnings,
+        next_steps: Vec::new(),
+    };
+    if !confirm(&change)? {
+        return Err(RuntimeError::State(
+            "rebind cancelled; the binding is unchanged".into(),
+        ));
+    }
+    if marker != LOCK_OWNER {
+        persist_lock_owner(&mut lock.file, &paths.state, &marker, &mut File::sync_all)?;
+    }
+    // Acquire removes temporaries only while no binding exists, so an
+    // interrupted earlier rebind leaves its temporary for this one.
+    remove_binding_temporaries(&paths.state)?;
+    let rebound = Binding {
+        application: binding.application,
+        version: 1,
+        state: paths.state.clone(),
+        config: paths.config.clone(),
+        rebound_from: Some(previous),
+        rebound_at: Some(crate::now_ms()),
+    };
+    write_binding(&paths.state, &rebound, before_rename)?;
+    Ok(RebindReport {
+        rebound: true,
+        change: Some(change),
+    })
+}
+
+fn no_binding() -> RuntimeError {
+    RuntimeError::State("this state directory has no binding yet; start the daemon normally".into())
+}
+
+fn refusal(message: String) -> RuntimeError {
+    RuntimeError::State(message)
+}
+
+/// Whether `old` is another directory whose own binding still names it.
+fn bound_to_itself(old: &Path, new: &Path) -> bool {
+    if fs::canonicalize(old).is_ok_and(|old| old == new) {
+        return false;
+    }
+    fs::read(old.join(BINDING_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok())
+        .is_some_and(|binding| binding.state == old)
+}
+
+fn refuse_lost_settings(
+    previous: &BoundPaths,
+    paths: &RuntimePaths,
+    options: &RebindOptions,
+) -> Result<()> {
+    if previous.config == paths.config
+        || options.allow_empty_config
+        || paths.config.join("settings.toml").try_exists()?
+        || !previous.config.join("settings.toml").try_exists()?
+    {
+        return Ok(());
+    }
+    Err(refusal(format!(
+        "{new} has no settings.toml, but the previous config {old} does. Move or copy the config \
+         directory first, or pass --allow-empty-config.",
+        new = paths.config.display(),
+        old = previous.config.display(),
+    )))
+}
+
+/// A registration left for the previous binding would start a daemon on
+/// paths that no longer match. Quip's own service commands cannot reach it
+/// once the binding changes, so the refusal prints the platform commands.
+fn refuse_installed_service(
+    name: InstallationName,
+    previous: &BoundPaths,
+    home: &Path,
+) -> Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    let platform = ServicePlatform::current();
+    let id = service::service_id(name, uid, &previous.state);
+    let registration =
+        service::unit_directory(platform, home).join(service::registration_name(platform, &id));
+    match fs::symlink_metadata(&registration) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let file = shell_word(&registration);
+    let commands = match platform {
+        ServicePlatform::Launchd => format!("  launchctl bootout gui/{uid}/{id}\n  rm {file}"),
+        ServicePlatform::Systemd => format!(
+            "  systemctl --user disable --now {id}.service\n  rm {file}\n  systemctl --user daemon-reload"
+        ),
+    };
+    Err(refusal(format!(
+        "the user service for the previous binding ({}, {}) is still installed at {}. Remove it \
+         with:\n{commands}\nthen rerun this command.",
+        previous.state.display(),
+        previous.config.display(),
+        registration.display(),
+    )))
+}
+
+fn refuse_foreign_service_directory(paths: &RuntimePaths) -> Result<()> {
+    let recorded = service::manifest_binding(&paths.config).map_err(|_| {
+        refusal(format!(
+            "{} has a service manifest this build cannot read. Rename it aside, then run \
+             `quip daemon install` after rebinding.",
+            paths.config.join("service").display()
+        ))
+    })?;
+    match recorded {
+        Some((state, config)) if state != paths.state || config != paths.config => {
+            Err(refusal(format!(
+                "{} belongs to the binding ({}, {}). Rename it aside, then run \
+                 `quip daemon install` after rebinding.",
+                paths.config.join("service").display(),
+                state.display(),
+                config.display(),
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Chats that work under the previous state directory, such as agents in
+/// its worktrees, would be left pointing at it.
+fn refuse_stranded_chats(old: &Path, paths: &RuntimePaths) -> Result<()> {
+    let uses = quip_store::sessions_under(&paths.database(), old).map_err(|error| {
+        RuntimeError::State(format!(
+            "the journal cannot be read to check for chats under {}: {error}",
+            old.display()
+        ))
+    })?;
+    let active: Vec<_> = uses.iter().filter(|chat| chat.active).collect();
+    if !active.is_empty() {
+        return Err(refusal(format!(
+            "{} still running in directories under the previous state directory {}: {}. Finish \
+             or cancel these agents from the old location first.",
+            chats(active.len()),
+            old.display(),
+            listed(active.iter().map(|chat| chat.session_id)),
+        )));
+    }
+    if !uses.is_empty() {
+        return Err(refusal(format!(
+            "{} working directories under the previous state directory {}: {}. Rebinding would \
+             leave them pointing there; move the state directory back to keep using them.",
+            match uses.len() {
+                1 => "1 finished or deleted chat has".to_owned(),
+                count => format!("{count} finished or deleted chats have"),
+            },
+            old.display(),
+            listed(uses.iter().map(|chat| chat.session_id)),
+        )));
+    }
+    Ok(())
+}
+
+fn chats(count: usize) -> String {
+    match count {
+        1 => "1 chat is".into(),
+        count => format!("{count} chats are"),
+    }
+}
+
+fn listed(ids: impl ExactSizeIterator<Item = quip_types::SessionId>) -> String {
+    let count = ids.len();
+    let mut text = ids
+        .take(LISTED_CHATS)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if count > LISTED_CHATS {
+        text.push_str(&format!(" and {} more", count - LISTED_CHATS));
+    }
+    text
+}
+
+/// Write `binding.json` through a private temporary, fsynced and renamed into
+/// place, then fsync the directory. A failure before the rename leaves any
+/// previous binding as it was.
+fn write_binding(
+    state: &Path,
+    binding: &Binding,
+    before_rename: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<()> {
+    let temporary = state.join(format!("binding.{}.tmp", quip_types::CommandId::new()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&serde_json::to_vec(binding)?)?;
+        file.sync_all()?;
+        before_rename(&temporary)?;
+        fs::rename(&temporary, state.join(BINDING_FILE))?;
+        File::open(state)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Remove `binding.<CommandId>.tmp` files left by an interrupted write.
+/// Anything else with a similar name is left alone.
+fn remove_binding_temporaries(state: &Path) -> Result<()> {
+    let mut removed = false;
+    for entry in fs::read_dir(state)? {
+        let entry = entry?;
+        let path = entry.path();
+        if binding_temporary(&entry.file_name()) && check_regular_if_present(&path).is_ok() {
+            fs::remove_file(path)?;
+            removed = true;
+        }
+    }
+    if removed {
+        File::open(state)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn binding_temporary(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("binding."))
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .is_some_and(|id| {
+            id.parse::<quip_types::CommandId>()
+                .is_ok_and(|parsed| parsed.to_string() == id)
+        })
 }
 
 fn persist_lock_owner(
@@ -174,15 +515,7 @@ fn recover_binding_initialization(state: &Path, owned: bool) -> Result<()> {
         if name == "daemon.lock" {
             continue;
         }
-        let recognized = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("binding."))
-            .and_then(|name| name.strip_suffix(".tmp"))
-            .is_some_and(|id| {
-                id.parse::<quip_types::CommandId>()
-                    .is_ok_and(|parsed| parsed.to_string() == id)
-            });
-        if !owned || !recognized {
+        if !owned || !binding_temporary(&name) {
             return Err(RuntimeError::State(
                 "state directory contains unowned files; choose an empty Quip state directory"
                     .into(),

@@ -1,7 +1,7 @@
 //! Literal service-manager formats. Filesystem ownership and executable identity
 //! are checked by the installer before these strings are written.
 
-use crate::state::InstallationName;
+use crate::binding::InstallationName;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},

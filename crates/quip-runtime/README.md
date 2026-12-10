@@ -50,6 +50,15 @@ controller coordinates shutdown with the daemon before unloading a registration.
 Ordinary stops refuse active work. Forced stops record pause intent before
 cancelling workers and wait for a durable shutdown receipt.
 
+The first daemon on a state directory records the canonical state and config
+directories in `binding.json`, and later daemons refuse other ones with the
+command that changes them. `binding::check` reads that record without the
+lock, for clients. `StateGuard::rebind` changes the pair offline after a move,
+a copy or a new config home. It refuses while a daemon holds the lock, and
+whenever the change would strand the previous config's settings, the previous
+binding's user service, a service directory installed for another binding, or
+chats working under the previous state directory.
+
 The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved
 configuration. The current execution profile connects to an external endpoint.
