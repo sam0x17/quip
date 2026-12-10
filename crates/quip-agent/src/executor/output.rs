@@ -92,7 +92,7 @@ impl Executor {
         let payload = NodePayload::InterruptedAssistant {
             run_id: lease.run_id,
             content: self.bound_content(content)?,
-            model: Some(self.provider.profile().model.clone()),
+            model: Some(self.provider.model().to_owned()),
             usage: Some(partial.usage.clone()),
             reason: reason.to_owned(),
             partial_response: serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)}),

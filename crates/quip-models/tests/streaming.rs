@@ -1,7 +1,7 @@
 use quip_models::{
     AssistantPart, CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource,
-    ModelEvent, OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits, TokenCountExactness,
-    ToolCall, UserContent, catalog::ReasoningLevel,
+    ModelEvent, ModelProvider, OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits,
+    TokenCountExactness, ToolCall, UserContent, catalog::ReasoningLevel,
 };
 use quip_types::ToolDefinition;
 use serde_json::{Value, json};
@@ -938,4 +938,103 @@ async fn llama_rejects_wrong_count_dialects_malformed_and_oversized_counts() {
         assert!(!error.to_string().contains("api-secret"));
         server.await.unwrap();
     }
+}
+
+/// Answers `count` requests with one complete SSE answer each and returns
+/// every request's headers and exact body bytes.
+async fn capturing_server(
+    count: usize,
+) -> (EndpointConfig, JoinHandle<Vec<(Vec<String>, Vec<u8>)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let task = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for _ in 0..count {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                headers.push(lower);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let mut stream = reader.into_inner();
+            let sse = [
+                delta(json!({"content": "answer"}), Value::Null),
+                delta(json!({}), json!("stop")),
+                b"data: [DONE]\n\n".to_vec(),
+            ]
+            .concat();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sse.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(&sse).await.unwrap();
+            captured.push((headers, body));
+        }
+        captured
+    });
+    (EndpointConfig::new(&endpoint).unwrap(), task)
+}
+
+#[tokio::test]
+async fn the_provider_enum_sends_chat_completions_bytes_unchanged() {
+    let (config, server) = capturing_server(3).await;
+    let direct = provider(config);
+    let routed = ModelProvider::OpenAiChat(direct.clone());
+    let mut history = request();
+    history.messages.push(RequestMessage::assistant(
+        "earlier answer",
+        Some("earlier thought".into()),
+        Vec::new(),
+    ));
+    history.messages.push(RequestMessage::user("And now?"));
+    history.reasoning = Some(ReasoningLevel::High);
+    history.max_output_tokens = routed
+        .request_output_tokens(4_096, 1_000)
+        .map(|tokens| u32::try_from(tokens).unwrap());
+
+    let first = direct.complete(history.clone()).await.unwrap();
+    let second = routed.complete(history.clone()).await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(second.text, "answer");
+    let private = routed.clone().without_cache_store();
+    assert_eq!(private.model(), "local-qwen4");
+    private.complete(history).await.unwrap();
+
+    let captured = server.await.unwrap();
+    assert_eq!(captured[0].1, captured[1].1, "identical request bytes");
+    let body: Value = serde_json::from_slice(&captured[1].1).unwrap();
+    assert_eq!(body["max_tokens"], 4_096);
+    assert_eq!(body["messages"][2]["reasoning_content"], "earlier thought");
+    assert_eq!(captured[2].1, captured[0].1);
+    let no_store = |headers: &[String]| {
+        headers
+            .iter()
+            .any(|line| line == "x-omlx-cache-store: off\r\n")
+            && headers
+                .iter()
+                .any(|line| line == "cache-control: no-store\r\n")
+    };
+    assert!(!no_store(&captured[0].0) && !no_store(&captured[1].0));
+    assert!(no_store(&captured[2].0), "{:?}", captured[2].0);
 }

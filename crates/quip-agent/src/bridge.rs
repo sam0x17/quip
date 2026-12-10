@@ -9,7 +9,7 @@ use crate::{
 };
 use quip_models::{
     AssistantPart, AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource,
-    ModelError, OpenAiProvider, RequestMessage, ToolCall, UserContent,
+    ModelError, ModelProvider, RequestMessage, ToolCall, UserContent,
     catalog::ReasoningLevel,
     vision::{self, ImageDimensions},
 };
@@ -424,11 +424,11 @@ pub fn tool_message(call_id: String, outcome: &ToolOutcome) -> Message {
 
 pub struct StoredArtifacts(pub Arc<BlobStore>);
 
-/// Compaction uses the same transport as normal inference. Admission remains
+/// Compaction uses the same provider as normal inference. Admission remains
 /// the runtime caller's responsibility; dropping preparation drops this stream.
-pub struct OpenAiSummarizer<'a>(pub &'a OpenAiProvider);
+pub struct ProviderSummarizer<'a>(pub &'a ModelProvider);
 
-impl SummaryProvider for OpenAiSummarizer<'_> {
+impl SummaryProvider for ProviderSummarizer<'_> {
     async fn summarize(
         &mut self,
         request: SummaryRequest<'_>,
@@ -439,16 +439,16 @@ impl SummaryProvider for OpenAiSummarizer<'_> {
 
 /// The executor's summarizer for in-turn compaction. It keeps the model error
 /// of a transient summary failure, so the turn backs off and retries instead
-/// of blocking. Its failures read exactly as [`OpenAiSummarizer`]'s, and
+/// of blocking. Its failures read exactly as [`ProviderSummarizer`]'s, and
 /// manual compaction and branch summaries keep using that one.
 pub(crate) struct InTurnSummarizer<'a> {
-    provider: &'a OpenAiProvider,
+    provider: &'a ModelProvider,
     /// The latest request's transient failure, if it had one.
     pub(crate) transient: Option<ModelError>,
 }
 
 impl<'a> InTurnSummarizer<'a> {
-    pub(crate) fn new(provider: &'a OpenAiProvider) -> Self {
+    pub(crate) fn new(provider: &'a ModelProvider) -> Self {
         Self {
             provider,
             transient: None,
@@ -470,7 +470,7 @@ impl SummaryProvider for InTurnSummarizer<'_> {
 
 /// `failed` receives the model error behind a provider failure.
 async fn summarize(
-    provider: &OpenAiProvider,
+    provider: &ModelProvider,
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
 ) -> Result<SummaryResponse, SummaryFailure> {
@@ -496,10 +496,7 @@ async fn summarize(
     let request = CompletionRequest {
         messages,
         tools: Vec::new(),
-        reasoning: provider
-            .profile()
-            .qwen_reasoning
-            .then_some(ReasoningLevel::Off),
+        reasoning: provider.summary_reasoning(),
         sampling: None,
         max_output_tokens: Some(max_output_tokens),
     };

@@ -129,8 +129,9 @@ fn offline() -> EndpointConfig {
 fn with_images(fixture: &mut Fixture, endpoint: EndpointConfig, images: ImageTokenProfile) {
     let mut profile = ProviderProfile::qwen_omlx("fixture-qwen");
     profile.image_tokens = images;
-    fixture.executor.provider =
-        OpenAiProvider::new(endpoint, profile, StreamLimits::default()).unwrap();
+    fixture.executor.provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
+        .unwrap()
+        .into();
 }
 
 fn sent_images(request: &Value) -> Vec<usize> {

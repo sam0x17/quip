@@ -8,7 +8,7 @@ use quip_agent::{
         PREVIEW_THINKING_BYTES, TurnObserver, TurnOutcome,
     },
 };
-use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
+use quip_models::{EndpointConfig, ModelProvider, OpenAiProvider, ProviderProfile, StreamLimits};
 use quip_store::{BlobStore, CommandExecution, Store};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
@@ -433,7 +433,8 @@ impl Fixture {
                 ProviderProfile::qwen_omlx("fixture-qwen"),
                 StreamLimits::default(),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             tools,
             blobs: blobs.clone(),
             admission: Arc::new(Semaphore::new(1)),
@@ -1462,7 +1463,7 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
 }
 
 struct CeilingRouter {
-    provider: OpenAiProvider,
+    provider: ModelProvider,
     ceiling: Option<u64>,
 }
 

@@ -5,6 +5,7 @@ mod assembler;
 pub mod catalog;
 mod classify;
 pub mod download;
+mod model_provider;
 mod provider;
 mod request;
 mod sse;
@@ -13,6 +14,7 @@ mod types;
 pub mod vision;
 
 pub use classify::MAX_RETRY_AFTER_MS;
+pub use model_provider::ModelProvider;
 pub use provider::{CompletionStream, EndpointConfig, OpenAiProvider, ProxyPolicy};
 pub use request::{ChatAssistant, CompletionRequest, ImageSource, RequestMessage, UserContent};
 pub use types::*;

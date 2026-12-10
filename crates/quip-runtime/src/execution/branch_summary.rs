@@ -1,6 +1,6 @@
 use super::*;
 use quip_agent::{
-    bridge::OpenAiSummarizer,
+    bridge::ProviderSummarizer,
     compaction::{self, CompactionReason, FixedContextCosts},
     executor::{ImageSizes, InferenceRouter, LoadedContext, context_costs, load_context},
 };
@@ -391,7 +391,7 @@ impl Supervisor {
                 }
             }
             let summarization_cancel = compaction::Cancellation::default();
-            let mut summarizer = OpenAiSummarizer(&provider);
+            let mut summarizer = ProviderSummarizer(&provider);
             let summary = summarize_source(
                 source,
                 &blobs,
@@ -511,7 +511,7 @@ async fn summarize_source(
     blobs: &BlobStore,
     policy: CompactionPolicy,
     instructions: Option<&str>,
-    provider: &mut OpenAiSummarizer<'_>,
+    provider: &mut ProviderSummarizer<'_>,
     cancellation: &compaction::Cancellation,
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
@@ -540,7 +540,7 @@ async fn summarize_source(
                 context_costs(
                     &loaded.projection,
                     blobs,
-                    provider.0.profile().image_tokens,
+                    provider.0.image_tokens(),
                     &mut ImageSizes::default(),
                 ),
                 CompactionReason::Manual,

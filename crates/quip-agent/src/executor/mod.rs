@@ -40,7 +40,7 @@ use crate::{
     context::{NativeProjection, ProjectionBuilder},
 };
 use quip_models::{
-    AssistantResponse, CompletionRequest, ErrorKind, ModelError, OpenAiProvider, PartialResponse,
+    AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelProvider, PartialResponse,
     vision::{ImageDimensions, ImageTokenProfile},
 };
 use quip_store::{BlobStore, CommandDisposition, CommandExecution, StoreError};
@@ -110,7 +110,9 @@ pub trait InferenceGate: Send + Sync {
 /// Managed routes are selected again when execution returns from a tool group.
 /// Any leases retained by the route belong to one backend generation.
 pub struct InferenceRoute {
-    pub provider: OpenAiProvider,
+    /// The provider this chat's selected model uses for every request,
+    /// summaries included.
+    pub provider: ModelProvider,
     pub permit: Arc<Semaphore>,
     pub gate: Option<Arc<dyn InferenceGate>>,
     pub reasoning: Option<ReasoningLevel>,
@@ -155,7 +157,9 @@ pub enum ExecutorError {
 #[derive(Clone)]
 pub struct Executor {
     pub journal: Arc<dyn Journal>,
-    pub provider: OpenAiProvider,
+    /// Used when there is no router, and to name the model of kept partial
+    /// output.
+    pub provider: ModelProvider,
     pub tools: Arc<NativeTools>,
     pub blobs: Arc<BlobStore>,
     pub admission: Arc<Semaphore>,
@@ -509,7 +513,7 @@ impl Executor {
                 let costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
-                    provider.profile().image_tokens,
+                    provider.image_tokens(),
                     &mut image_sizes,
                 );
                 if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
@@ -708,8 +712,9 @@ impl Executor {
                         .await;
                 }
                 let mut request = request;
-                request.max_output_tokens =
-                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                request.max_output_tokens = provider
+                    .request_output_tokens(policy.output_tokens, input_tokens)
+                    .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
                 let generation = self
                     .generate(provider, request, &cancellation, revoked, progress)
                     .await;
@@ -768,8 +773,7 @@ impl Executor {
                     }
                     let has_tools = !response.tool_calls.is_empty();
                     let mut message =
-                        match bridge::assistant_message(response, provider.profile().model.clone())
-                        {
+                        match bridge::assistant_message(response, provider.model().to_owned()) {
                             Ok(message) => message,
                             Err(error) => return self.block(lease, error.to_string()).await,
                         };

@@ -3,7 +3,7 @@ use super::*;
 impl Executor {
     pub(super) async fn generate(
         &self,
-        provider: &OpenAiProvider,
+        provider: &ModelProvider,
         request: CompletionRequest,
         cancellation: &Cancellation,
         revoked: Option<&Cancellation>,
@@ -54,7 +54,7 @@ impl Executor {
 
     pub(super) async fn compact(
         &self,
-        (lease, provider): (RunLease, &OpenAiProvider),
+        (lease, provider): (RunLease, &ModelProvider),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,

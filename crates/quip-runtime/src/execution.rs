@@ -928,6 +928,7 @@ impl Supervisor {
             }
             None => (&self.journal, &self.blobs, &self.previews, provider),
         };
+        let provider = provider.into();
         let mut base_system_prompt = self.config.base_system_prompt.clone();
         if let Some(child) = &child {
             base_system_prompt.push_str(&agents::child_instruction(child));

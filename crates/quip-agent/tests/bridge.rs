@@ -591,12 +591,13 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
         }
         requests
     });
-    let provider = OpenAiProvider::new(
+    let provider: quip_models::ModelProvider = OpenAiProvider::new(
         EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap(),
         ProviderProfile::qwen_omlx("local-qwen4"),
         StreamLimits::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let projection = project_native(&path(vec![NodePayload::Message(Message::text(
         Role::User,
         "Preserve the receipt ABC-123.",
@@ -615,7 +616,7 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
         std::time::Duration::from_secs(5),
         prepare_checkpoint(
             plan,
-            &mut OpenAiSummarizer(&provider),
+            &mut ProviderSummarizer(&provider),
             &Cancellation::default(),
         ),
     )
@@ -680,12 +681,13 @@ async fn manual_summary_failures_keep_their_text_when_the_error_is_transient() {
         );
         stream.write_all(response.as_bytes()).await.unwrap();
     });
-    let provider = OpenAiProvider::new(
+    let provider: quip_models::ModelProvider = OpenAiProvider::new(
         EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap(),
         ProviderProfile::qwen_omlx("local-qwen4"),
         StreamLimits::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let projection = project_native(&path(vec![NodePayload::Message(Message::text(
         Role::User,
         "Summarize this.",
@@ -704,7 +706,7 @@ async fn manual_summary_failures_keep_their_text_when_the_error_is_transient() {
         std::time::Duration::from_secs(5),
         prepare_checkpoint(
             plan,
-            &mut OpenAiSummarizer(&provider),
+            &mut ProviderSummarizer(&provider),
             &Cancellation::default(),
         ),
     )

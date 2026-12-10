@@ -446,7 +446,8 @@ impl InferenceRouter for ChatInference {
                             provider.without_cache_store()
                         } else {
                             provider
-                        },
+                        }
+                        .into(),
                         permit: self.admission.clone(),
                         gate: None,
                         reasoning,

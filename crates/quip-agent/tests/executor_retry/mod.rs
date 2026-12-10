@@ -161,7 +161,7 @@ async fn run(fixture: &Fixture, cancellation: Cancellation) -> TurnOutcome {
 /// Routes through `permit`, counting live engine assignments. Each call takes
 /// the next scripted revocation signal; `None` means no engine is available.
 struct ScriptedRouter {
-    provider: OpenAiProvider,
+    provider: ModelProvider,
     permit: Arc<Semaphore>,
     gate: Option<Arc<InferenceProbe>>,
     script: Mutex<VecDeque<Option<Cancellation>>>,
