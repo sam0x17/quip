@@ -191,7 +191,17 @@ jobs:
               directory = Path(package["manifest_path"]).parent
               assert (directory / "LICENSE").read_bytes() == (root / "LICENSE").read_bytes(), name
               for dependency in package["dependencies"]:
-                  if dependency["name"] in harnesses and name not in harnesses:
+                  if dependency["name"] in harnesses and name in harnesses:
+                      # Harnesses are never packaged, so one may use another
+                      # by path alone, of any kind.
+                      paired = "^" + local[dependency["name"]]["version"]
+                      assert dependency.get("path") and dependency["req"] in {"*", paired}, (
+                          f"{name}: {dependency['name']} must be a path dependency "
+                          "with no version or its own",
+                          dependency,
+                      )
+                      continue
+                  if dependency["name"] in harnesses:
                       assert dependency.get("path") and dependency["kind"] == "dev", (
                           f"{name}: {dependency['name']} may only be a development dependency",
                           dependency,

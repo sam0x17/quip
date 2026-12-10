@@ -1076,8 +1076,9 @@ outside the declared source/test and package-metadata paths.
 `quip-test-support` is a workspace-only test harness, as `quip-bench` will be.
 A product crate may list a harness only as a development dependency with a path
 and no version, which Cargo strips when it packages the crate. CI rejects a
-normal, build, or versioned dependency on a harness. To inspect the same inputs
-locally:
+normal, build, or versioned dependency on a harness. Harnesses are never
+packaged, so one harness may depend on another through a path of any kind,
+with no version or the other harness's own. To inspect the same inputs locally:
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1
@@ -1097,7 +1098,8 @@ Cargo reads the workspace lock and fetches any missing dependencies into its
 usual cache. The script verifies their SHA-256 digests and copies them to a
 temporary local registry. It then runs Cargo offline with a fresh build
 directory and Cargo home. Cargo packages and builds each workspace member
-except the test harnesses. Normal and build dependencies set the order. The run
+except the test harnesses. That will leave out `quip-bench` too, which will
+depend on `quip-test-support`. Normal and build dependencies set the order. The run
 fails if a versioned local development dependency is not yet staged or a crate
 depends on a harness other than through a path-only development dependency.
 The script checks each archive's lockfile against the staged digests before
