@@ -642,7 +642,7 @@ impl EventMapper {
             match block {
                 Block::Skipped => {}
                 Block::Text(text) if text.is_empty() => {}
-                Block::Text(text) => parts.push(AssistantPart::Text(text.clone())),
+                Block::Text(text) => parts.push(AssistantPart::text(text.clone())),
                 Block::Thinking { text, seal, .. } => parts.push(AssistantPart::Thinking {
                     text: text.clone(),
                     seal: seal.clone(),
@@ -653,7 +653,7 @@ impl EventMapper {
                 }),
                 Block::ToolUse { call } => {
                     if let Some(call) = calls.get(*call) {
-                        parts.push(AssistantPart::ToolCall(call.clone()));
+                        parts.push(AssistantPart::tool_call(call.clone()));
                     }
                 }
             }

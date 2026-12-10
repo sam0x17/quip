@@ -112,7 +112,7 @@ fn sealed(endpoint: &str, model: &str) -> CompletionRequest {
                     text: "Reading the file.".into(),
                     seal: seal("ENCRYPTED-SEALED-1", endpoint, model),
                 },
-                AssistantPart::Text("Done.".into()),
+                AssistantPart::text("Done."),
             ],
         },
         RequestMessage::user("Thanks. Now summarize it."),
@@ -246,7 +246,7 @@ async fn the_synthetic_conversation_matches_its_golden() {
                     text: "Reading the file.".into(),
                     seal: seal("ENCRYPTED-SYNTHETIC-1", &here, MODEL),
                 },
-                AssistantPart::ToolCall(ToolCall {
+                AssistantPart::tool_call(ToolCall {
                     id: call.into(),
                     name: "read".into(),
                     arguments: json!({"path": "src/lib.rs"}),
@@ -365,7 +365,7 @@ async fn images_match_their_golden_and_a_text_model_refuses_them() {
             ],
         },
         RequestMessage::Assistant {
-            parts: vec![AssistantPart::ToolCall(ToolCall {
+            parts: vec![AssistantPart::tool_call(ToolCall {
                 id: "call_1".into(),
                 name: "screenshot".into(),
                 arguments: json!({}),

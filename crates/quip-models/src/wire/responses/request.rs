@@ -125,8 +125,8 @@ pub fn count_items(request: &CompletionRequest, plan: &RequestPlan<'_>) -> usize
                         AssistantPart::Thinking { seal, .. } => {
                             reasoning += usize::from(replayable(seal.as_deref(), plan).is_some());
                         }
-                        AssistantPart::Text(text) if text.trim().is_empty() => {}
-                        AssistantPart::Text(_) | AssistantPart::ToolCall(_) => {
+                        AssistantPart::Text { text, .. } if text.trim().is_empty() => {}
+                        AssistantPart::Text { .. } | AssistantPart::ToolCall { .. } => {
                             items += reasoning + 1;
                             reasoning = 0;
                         }
@@ -286,7 +286,7 @@ impl<'a> Items<'a> {
                             }
                             continue;
                         }
-                        AssistantPart::Text(text) => {
+                        AssistantPart::Text { text, .. } => {
                             if text.trim().is_empty() {
                                 continue;
                             }
@@ -296,7 +296,7 @@ impl<'a> Items<'a> {
                                 "content": [{"type": "output_text", "text": text}],
                             })
                         }
-                        AssistantPart::ToolCall(call) => {
+                        AssistantPart::ToolCall { call, .. } => {
                             let arguments = if call.arguments.is_object() {
                                 call.arguments.to_string()
                             } else {

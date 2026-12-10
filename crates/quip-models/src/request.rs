@@ -85,8 +85,8 @@ impl RequestMessage {
     ) -> Self {
         let mut parts = Vec::with_capacity(tool_calls.len() + 2);
         parts.extend(thinking.map(AssistantPart::thinking));
-        parts.push(AssistantPart::Text(text.into()));
-        parts.extend(tool_calls.into_iter().map(AssistantPart::ToolCall));
+        parts.push(AssistantPart::text(text));
+        parts.extend(tool_calls.into_iter().map(AssistantPart::tool_call));
         Self::Assistant { parts }
     }
 
@@ -104,12 +104,12 @@ impl RequestMessage {
         let mut tool_calls = Vec::new();
         for part in parts {
             match part {
-                AssistantPart::Text(value) => text.push(value, ""),
+                AssistantPart::Text { text: value, .. } => text.push(value, ""),
                 AssistantPart::Thinking { text: value, seal } if seal.is_none() => {
                     thinking.push(value, "\n")
                 }
                 AssistantPart::Thinking { .. } => {}
-                AssistantPart::ToolCall(call) => tool_calls.push(call),
+                AssistantPart::ToolCall { call, .. } => tool_calls.push(call),
             }
         }
         let thinking = thinking.join();
@@ -960,11 +960,11 @@ mod tests {
         let ordered = RequestMessage::Assistant {
             parts: vec![
                 AssistantPart::thinking("first thought"),
-                AssistantPart::Text("Let me ".into()),
-                AssistantPart::ToolCall(tool_call("call1")),
+                AssistantPart::text("Let me "),
+                AssistantPart::tool_call(tool_call("call1")),
                 AssistantPart::thinking("second thought"),
-                AssistantPart::Text("look.".into()),
-                AssistantPart::ToolCall(tool_call("call2")),
+                AssistantPart::text("look."),
+                AssistantPart::tool_call(tool_call("call2")),
             ],
         };
         let flat = ordered.chat_assistant().unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
             parts: vec![
                 AssistantPart::thinking(""),
                 AssistantPart::thinking(""),
-                AssistantPart::Text("answer".into()),
+                AssistantPart::text("answer"),
             ],
         };
         assert_eq!(
@@ -1049,7 +1049,7 @@ mod tests {
                 AssistantPart::thinking("local reasoning"),
                 sealed("", "REDACTED-NEVER-LOCAL"),
                 foreign("FOREIGN-REASONING"),
-                AssistantPart::Text("answer".into()),
+                AssistantPart::text("answer"),
             ],
         }];
         let request = with_history(history);
@@ -1077,7 +1077,7 @@ mod tests {
             foreign("FOREIGN-REASONING"),
         ] {
             let sealed_only = with_history(vec![RequestMessage::Assistant {
-                parts: vec![seal, AssistantPart::Text("answer".into())],
+                parts: vec![seal, AssistantPart::text("answer")],
             }]);
             let mut generic = ProviderProfile::generic("generic", 4096);
             generic.supports_tools = true;

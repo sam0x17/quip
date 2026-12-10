@@ -1007,7 +1007,7 @@ impl Builder {
                 .scan_remaining
                 .saturating_sub(pending_calls.min(8) * 512);
             match block {
-                ContentBlock::Text { text } => self.limited_section(
+                ContentBlock::Text { text, .. } => self.limited_section(
                     "",
                     text,
                     kind,
@@ -1054,6 +1054,7 @@ impl Builder {
                     call_id,
                     name,
                     arguments,
+                    ..
                 } => {
                     pending_calls = pending_calls.saturating_sub(1);
                     let name = fragment(name);
@@ -1168,7 +1169,7 @@ fn preview(node: &ConversationNode) -> Entry {
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
-                let failed = matches!(message.content.first(), Some(ContentBlock::Text { text })
+                let failed = matches!(message.content.first(), Some(ContentBlock::Text { text, .. })
                     if text.trim_end_matches('\n') == "Tool reported an error:");
                 builder.bytes += id.as_ref().map_or(0, String::len);
                 kind = EntryKind::Tool { id, failed };
@@ -1569,6 +1570,7 @@ mod tests {
             call_id: "read-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"note.txt"}),
+            item: None,
         });
         let reply = Message::text(Role::Assistant, "Final answer");
         let mut transcript = Transcript::new();
@@ -1636,6 +1638,7 @@ mod tests {
                 call_id: "read-1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"note.txt"}),
+                item: None,
             },
         ];
         let mut tool = Message::text(Role::Tool, "A synthetic fixture line.");
@@ -1723,11 +1726,13 @@ mod tests {
                 call_id: "call\x1b[31m".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"first.txt"}),
+                item: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"second.txt"}),
+                item: None,
             },
         ];
         let results = [
@@ -1763,6 +1768,7 @@ mod tests {
             call_id: "call-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"requested-file"}),
+            item: None,
         });
         let mut tool = Message::text(Role::Tool, "tool output body");
         tool.tool_call_id = Some("call-1".into());
@@ -1802,6 +1808,7 @@ mod tests {
                 call_id: "call-1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path":"next"}),
+                item: None,
             });
             let mut transcript = Transcript::new();
             transcript.append(&node(NodePayload::Message(assistant)));
@@ -1818,6 +1825,7 @@ mod tests {
             call_id: "call-2".into(),
             name: "write".into(),
             arguments: serde_json::json!({"path":"next"}),
+            item: None,
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
@@ -1830,6 +1838,7 @@ mod tests {
             call_id: "call-3".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"next"}),
+            item: None,
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
@@ -1857,6 +1866,7 @@ mod tests {
                         call_id: "incomplete".into(),
                         name: "write".into(),
                         arguments: serde_json::json!({"path":"not-executed"}),
+                        item: None,
                     },
                 ],
                 model: None,
@@ -1958,6 +1968,7 @@ mod tests {
                 preview: "saved reasoning preview".into(),
                 kind: TextBlobKind::Thinking,
                 seal: None,
+                item: None,
             },
             ContentBlock::Skill {
                 name: "fix-slop".into(),

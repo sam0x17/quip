@@ -878,9 +878,9 @@ async fn llama_tool_ids_are_never_null_and_missing_ids_fail_before_any_request()
         let RequestMessage::Assistant { parts } = &mut req.messages[2] else {
             unreachable!()
         };
-        let Some(AssistantPart::ToolCall(first)) = parts
+        let Some(AssistantPart::ToolCall { call: first, .. }) = parts
             .iter_mut()
-            .find(|part| matches!(part, AssistantPart::ToolCall(_)))
+            .find(|part| matches!(part, AssistantPart::ToolCall { .. }))
         else {
             unreachable!()
         };

@@ -114,7 +114,7 @@ async fn starts_lazily_dispatches_and_shuts_down_with_a_clean_environment() {
     assert!(!result.is_error);
     assert!(matches!(
         &result.content[0],
-        ContentBlock::Text { text } if text == "first line\n\tsecond line"
+        ContentBlock::Text { text, .. } if text == "first line\n\tsecond line"
     ));
     let reply = session
         .run_command("show", "", &cancellation)

@@ -38,7 +38,7 @@ fn session(cwd: &Path, args: &[&str], timeout: Duration) -> ExtensionSession {
 
 fn text(result: &quip_tools::ToolResult) -> &str {
     match &result.content[..] {
-        [ContentBlock::Text { text }] => text,
+        [ContentBlock::Text { text, .. }] => text,
         other => panic!("unexpected content {other:?}"),
     }
 }

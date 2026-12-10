@@ -127,6 +127,7 @@ fn skill_messages(source: BlobRef) -> Vec<Message> {
             call_id: "skill-1".into(),
             name: "load_skill".into(),
             arguments: serde_json::json!({"name":"fix-slop"}),
+            item: None,
         }],
     );
     let mut tool = message(
@@ -235,6 +236,7 @@ fn four_mib_user_text_is_referenced_in_journal_and_fully_replayed() {
             preview,
             kind: TextBlobKind::Text,
             seal: None,
+            item: None,
         }],
     ));
     let stored = fixture.nodes();
@@ -267,12 +269,14 @@ fn text_and_thinking_blobs_keep_their_kinds_and_ignore_previews() {
                 preview: "wrong reasoning preview".into(),
                 kind: TextBlobKind::Thinking,
                 seal: None,
+                item: None,
             },
             ContentBlock::TextBlob {
                 source: text,
                 preview: "wrong answer preview".into(),
                 kind: TextBlobKind::Text,
                 seal: None,
+                item: None,
             },
         ],
     )]))
@@ -299,6 +303,7 @@ fn disabled_reasoning_does_not_open_a_missing_blob_or_charge_its_full_body() {
                 preview: "display only".into(),
                 kind: TextBlobKind::Thinking,
                 seal: None,
+                item: None,
             },
             ContentBlock::text("answer"),
         ],
@@ -336,6 +341,7 @@ fn missing_corrupt_and_non_utf8_text_blobs_never_fall_back_to_previews() {
             preview: "do not silently use me".into(),
             kind: TextBlobKind::Text,
             seal: None,
+            item: None,
         }],
     )]))
     .unwrap();
@@ -360,6 +366,7 @@ fn missing_corrupt_and_non_utf8_text_blobs_never_fall_back_to_previews() {
             preview: "still not a fallback".into(),
             kind: TextBlobKind::Text,
             seal: None,
+            item: None,
         }],
     )]))
     .unwrap();
@@ -384,6 +391,7 @@ fn full_body_limits_and_role_validation_apply_before_loading() {
             preview: "short".into(),
             kind: TextBlobKind::Text,
             seal: None,
+            item: None,
         }],
     )]))
     .unwrap();
@@ -402,6 +410,7 @@ fn full_body_limits_and_role_validation_apply_before_loading() {
             preview: "reasoning".into(),
             kind: TextBlobKind::Thinking,
             seal: None,
+            item: None,
         }],
     )]))
     .unwrap();
@@ -440,6 +449,7 @@ fn interrupted_blob_diagnostics_stay_out_of_context_and_user_thinking_is_rejecte
                 preview: "thinking".into(),
                 kind: TextBlobKind::Thinking,
                 seal: None,
+                item: None,
             }],
         ),
     });
@@ -458,6 +468,7 @@ fn interrupted_blob_diagnostics_stay_out_of_context_and_user_thinking_is_rejecte
                 preview: "visible diagnostic".into(),
                 kind: TextBlobKind::Thinking,
                 seal: None,
+                item: None,
             }],
             model: None,
             usage: None,

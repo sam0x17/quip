@@ -181,7 +181,7 @@ async fn live_preview_is_ephemeral_and_old_cursor_receives_a_resumed_epoch() {
     let paused_history = history(&mut client, session.active_branch).await;
     assert!(paused_history.iter().any(|node| matches!(&node.payload,
         NodePayload::InterruptedAssistant { content, .. } if content.iter().any(|block|
-            matches!(block, ContentBlock::Text { text } if text.contains("Preview while"))))));
+            matches!(block, ContentBlock::Text { text, .. } if text.contains("Preview while"))))));
     let resumed = admitted(
         &mut client,
         ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
@@ -225,7 +225,7 @@ async fn live_preview_is_ephemeral_and_old_cursor_receives_a_resumed_epoch() {
             .iter()
             .any(|node| matches!(&node.payload, NodePayload::Message(message)
         if message.role == Role::Assistant && message.content.iter().any(|block|
-            matches!(block, ContentBlock::Text { text } if text == "Resumed preview completed."))))
+            matches!(block, ContentBlock::Text { text, .. } if text == "Resumed preview completed."))))
     );
     provider.finish().await;
     drop(client);

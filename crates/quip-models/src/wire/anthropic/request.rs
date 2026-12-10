@@ -295,13 +295,13 @@ impl<'a> Messages<'a> {
                                 blocks.push(block);
                             }
                         }
-                        AssistantPart::Text(text) => {
+                        AssistantPart::Text { text, .. } => {
                             if !text.trim().is_empty() {
                                 blocks.push(json!({"type": "text", "text": text}));
                                 answer = true;
                             }
                         }
-                        AssistantPart::ToolCall(call) => {
+                        AssistantPart::ToolCall { call, .. } => {
                             let input = if call.arguments.is_object() {
                                 call.arguments.clone()
                             } else {

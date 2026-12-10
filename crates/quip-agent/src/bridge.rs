@@ -16,7 +16,7 @@ use quip_models::{
 use quip_store::BlobStore;
 use quip_tools::{ToolError, ToolResult, native::ArtifactSink};
 use quip_types::{
-    BlobRef, ContentBlock, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message,
+    BlobRef, ContentBlock, ItemTag, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message,
     ReasoningSeal, Role, TextBlobKind, ToolOutcome,
 };
 use std::{io::Read, sync::Arc};
@@ -110,11 +110,17 @@ pub fn prepare_request(
         for block in &message.content {
             budget.text(64)?;
             match block {
-                ContentBlock::Text { text: value } => {
+                ContentBlock::Text { text: value, item } => {
                     budget.text(value.len())?;
                     match message.role {
                         Role::User => user_content.push(UserContent::Text(value.clone())),
-                        Role::Assistant => parts.push(AssistantPart::Text(value.clone())),
+                        Role::Assistant => {
+                            charge_item(item.as_deref(), &mut budget)?;
+                            parts.push(AssistantPart::Text {
+                                text: value.clone(),
+                                item: item.clone(),
+                            });
+                        }
                         Role::Tool | Role::System => {
                             if message.role == Role::Tool {
                                 join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
@@ -142,6 +148,7 @@ pub fn prepare_request(
                     preview,
                     kind,
                     seal,
+                    item,
                 } => {
                     if preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
                         return Err(BridgeError::Limit("text blob preview byte"));
@@ -169,7 +176,13 @@ pub fn prepare_request(
                     } else {
                         match message.role {
                             Role::User => user_content.push(UserContent::Text(body)),
-                            Role::Assistant => parts.push(AssistantPart::Text(body)),
+                            Role::Assistant => {
+                                charge_item(item.as_deref(), &mut budget)?;
+                                parts.push(AssistantPart::Text {
+                                    text: body,
+                                    item: item.clone(),
+                                });
+                            }
                             Role::Tool | Role::System => {
                                 if message.role == Role::Tool {
                                     join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
@@ -213,6 +226,7 @@ pub fn prepare_request(
                     call_id,
                     name,
                     arguments,
+                    item,
                 } => {
                     if message.role != Role::Assistant || !arguments.is_object() {
                         return Err(BridgeError::Invalid(
@@ -222,11 +236,15 @@ pub fn prepare_request(
                     // Bound before cloning the caller's JSON value.
                     charge_json(arguments, &mut budget)?;
                     budget.text(call_id.len().saturating_add(name.len()))?;
-                    parts.push(AssistantPart::ToolCall(ToolCall {
-                        id: call_id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    }));
+                    charge_item(item.as_deref(), &mut budget)?;
+                    parts.push(AssistantPart::ToolCall {
+                        call: ToolCall {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                        },
+                        item: item.clone(),
+                    });
                 }
                 ContentBlock::Image { source } => {
                     if !matches!(message.role, Role::User | Role::Tool) {
@@ -246,7 +264,7 @@ pub fn prepare_request(
                     let reference = resource_text(source, description, &mut budget)?;
                     match message.role {
                         Role::User => user_content.push(UserContent::Text(reference)),
-                        Role::Assistant => parts.push(AssistantPart::Text(reference)),
+                        Role::Assistant => parts.push(AssistantPart::text(reference)),
                         Role::Tool | Role::System => {
                             if message.role == Role::Tool {
                                 join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
@@ -332,19 +350,24 @@ pub fn assistant_message(
     let parts = if response.parts.is_empty() {
         let mut parts = Vec::with_capacity(response.tool_calls.len() + 2);
         parts.push(AssistantPart::thinking(response.thinking));
-        parts.push(AssistantPart::Text(response.text));
-        parts.extend(response.tool_calls.into_iter().map(AssistantPart::ToolCall));
+        parts.push(AssistantPart::text(response.text));
+        parts.extend(
+            response
+                .tool_calls
+                .into_iter()
+                .map(AssistantPart::tool_call),
+        );
         parts
     } else {
         let calls = response.parts.iter().filter_map(|part| match part {
-            AssistantPart::ToolCall(call) => Some(call),
+            AssistantPart::ToolCall { call, .. } => Some(call),
             _ => None,
         });
         let text = response
             .parts
             .iter()
             .filter_map(|part| match part {
-                AssistantPart::Text(text) => Some(text.as_str()),
+                AssistantPart::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>();
@@ -376,9 +399,11 @@ pub fn assistant_message(
                 content.push(ContentBlock::Thinking { text, seal });
             }
             AssistantPart::Thinking { .. } => {}
-            AssistantPart::Text(text) if !text.is_empty() => content.push(ContentBlock::text(text)),
-            AssistantPart::Text(_) => {}
-            AssistantPart::ToolCall(call) => {
+            AssistantPart::Text { text, item } if !text.is_empty() => {
+                content.push(ContentBlock::Text { text, item });
+            }
+            AssistantPart::Text { .. } => {}
+            AssistantPart::ToolCall { call, item } => {
                 if call.id.is_empty()
                     || call.name.is_empty()
                     || !call.arguments.is_object()
@@ -390,6 +415,7 @@ pub fn assistant_message(
                     call_id: call.id,
                     name: call.name,
                     arguments: call.arguments,
+                    item,
                 });
             }
         }
@@ -612,6 +638,11 @@ fn join_boundary(
 /// A seal is cloned into the request, whatever its target later sends.
 fn charge_seal(seal: Option<&ReasoningSeal>, budget: &mut Budget) -> Result<(), BridgeError> {
     seal.map_or(Ok(()), |seal| budget.text(seal.byte_length()))
+}
+
+/// So is an item tag.
+fn charge_item(item: Option<&ItemTag>, budget: &mut Budget) -> Result<(), BridgeError> {
+    item.map_or(Ok(()), |item| budget.text(item.byte_length()))
 }
 
 fn charge_boundary(seen: &mut bool, budget: &mut Budget) -> Result<bool, BridgeError> {

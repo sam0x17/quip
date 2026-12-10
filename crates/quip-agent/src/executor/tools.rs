@@ -438,6 +438,7 @@ pub(super) fn pending_calls(
                 call_id,
                 name,
                 arguments,
+                ..
             } if !results.contains(call_id.as_str()) => {
                 Some((call_id.clone(), name.clone(), arguments.clone()))
             }

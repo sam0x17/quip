@@ -99,7 +99,7 @@ fn text(message: &Message) -> String {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -112,12 +112,12 @@ fn assert_notices(prepared: &PreparedForeign) {
     assert!(
         matches!(&first.payload, NodePayload::CustomMessage { kind, content, .. }
         if kind == IMPORT_BOUNDARY_KIND
-            && matches!(&content[0], ContentBlock::Text { text } if text.starts_with(IMPORT_NOTICE_PREFIX)))
+            && matches!(&content[0], ContentBlock::Text { text, .. } if text.starts_with(IMPORT_NOTICE_PREFIX)))
     );
     assert!(
         matches!(&last.payload, NodePayload::CustomMessage { kind, content, .. }
         if kind == IMPORT_BOUNDARY_KIND
-            && matches!(&content[0], ContentBlock::Text { text } if text == IMPORT_END_NOTICE))
+            && matches!(&content[0], ContentBlock::Text { text, .. } if text == IMPORT_END_NOTICE))
     );
     assert_eq!(prepared.head, last.id);
     for pair in prepared.entries.windows(2) {
@@ -738,7 +738,7 @@ fn long_tool_output_uses_the_bounded_shape() {
         .find(|message| message.role == Role::Tool)
         .unwrap();
     let [
-        ContentBlock::Text { text },
+        ContentBlock::Text { text, .. },
         ContentBlock::Resource { source, .. },
     ] = output.content.as_slice()
     else {

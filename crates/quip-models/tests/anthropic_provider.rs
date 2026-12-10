@@ -147,7 +147,7 @@ fn sealed(endpoint: &str) -> CompletionRequest {
                     text: "I should read it.".into(),
                     seal: seal(SealKind::Signature, "sig-sealed-0001", endpoint),
                 },
-                AssistantPart::Text("Done.".into()),
+                AssistantPart::text("Done."),
             ],
         },
         RequestMessage::user("Thanks. Now summarize it."),
@@ -282,13 +282,13 @@ async fn the_synthetic_conversation_matches_its_golden() {
                     text: "From another endpoint.".into(),
                     seal: seal(SealKind::Signature, "sig-elsewhere", "0123456789abcdef"),
                 },
-                AssistantPart::Text("Reading the file.".into()),
-                AssistantPart::ToolCall(ToolCall {
+                AssistantPart::text("Reading the file."),
+                AssistantPart::tool_call(ToolCall {
                     id: "toolu_01".into(),
                     name: "read".into(),
                     arguments: json!({"path": "src/lib.rs"}),
                 }),
-                AssistantPart::ToolCall(ToolCall {
+                AssistantPart::tool_call(ToolCall {
                     id: "call.with:dots".into(),
                     name: "mcp.server/read".into(),
                     arguments: json!({"path": "Cargo.toml"}),
@@ -706,7 +706,7 @@ async fn a_stream_maps_thinking_its_signature_text_and_usage() {
                 text: "Let me think.".into(),
                 seal: Some(Box::new(expected_seal)),
             },
-            AssistantPart::Text("The answer is 4.".into()),
+            AssistantPart::text("The answer is 4."),
         ]
     );
     assert_eq!(response.refusal, None);
@@ -759,7 +759,7 @@ async fn redacted_thinking_becomes_a_sealed_block_without_text() {
         AssistantPart::Thinking { text, seal: Some(seal) }
             if text.is_empty() && seal.kind == SealKind::Redacted
     ));
-    assert_eq!(response.parts[1], AssistantPart::Text("Done.".into()));
+    assert_eq!(response.parts[1], AssistantPart::text("Done."));
 }
 
 #[tokio::test]
@@ -1133,7 +1133,7 @@ async fn a_rejected_seal_stays_out_of_the_chats_later_requests() {
                 text: "Summarizing.".into(),
                 seal: seal(SealKind::Signature, "sig-sealed-0002", &here),
             },
-            AssistantPart::Text("Summary.".into()),
+            AssistantPart::text("Summary."),
         ],
     });
     later.messages.push(RequestMessage::user("Shorter."));

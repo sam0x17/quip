@@ -45,6 +45,7 @@ pub(crate) fn text_or_blob(
         preview: text[..end].into(),
         kind,
         seal: None,
+        item: None,
     })
 }
 

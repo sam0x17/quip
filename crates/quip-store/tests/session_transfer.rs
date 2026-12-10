@@ -108,6 +108,7 @@ fn tool_call(call: &str, command: &str) -> ContentBlock {
         call_id: call.into(),
         name: "bash".into(),
         arguments: json!({ "command": command }),
+        item: None,
     }
 }
 
@@ -146,6 +147,7 @@ fn rich_chat(journal: &mut Journal, environment: EnvironmentId) -> Session {
                     preview: "attachment line".into(),
                     kind: TextBlobKind::Text,
                     seal: None,
+                    item: None,
                 },
                 tool_call("call-1", "ls -la"),
             ],
@@ -1449,6 +1451,7 @@ fn html_escapes_recorded_text_and_shows_every_branch_in_a_tree() {
                     call_id: "call-x".into(),
                     name: "</summary><script>".into(),
                     arguments: json!({"path": hostile}),
+                    item: None,
                 },
             ],
         ),
@@ -1609,6 +1612,7 @@ fn sealed_reasoning_round_trips_through_jsonl_and_stays_out_of_html() {
             preview: "saved reasoning preview".into(),
             kind: TextBlobKind::Thinking,
             seal: sentinel_seal(SealKind::Signature),
+            item: None,
         },
         ContentBlock::Thinking {
             text: String::new(),
@@ -1683,6 +1687,7 @@ fn broken_seals(text: BlobRef) -> Vec<(ContentBlock, &'static str)> {
                 preview: "text".into(),
                 kind: TextBlobKind::Text,
                 seal: sentinel_seal(SealKind::Signature),
+                item: None,
             },
             "a reasoning seal belongs to a thinking block",
         ),
@@ -1756,6 +1761,7 @@ fn imports_apply_the_seal_rules_of_native_appends() {
                 preview: "text".into(),
                 kind: TextBlobKind::Text,
                 seal: None,
+                item: None,
             }],
         ),
     );

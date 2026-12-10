@@ -1,5 +1,5 @@
 use crate::vision::ImageTokenProfile;
-pub use quip_types::TransientCause;
+pub use quip_types::{ItemTag, TransientCause};
 use quip_types::{ReasoningSeal, TimestampMs, TokenUsage};
 use std::fmt;
 
@@ -221,8 +221,16 @@ pub enum AssistantPart {
         text: String,
         seal: Option<Box<ReasoningSeal>>,
     },
-    Text(String),
-    ToolCall(ToolCall),
+    /// Text, with what its Responses output item carried besides it.
+    Text {
+        text: String,
+        item: Option<Box<ItemTag>>,
+    },
+    /// A tool call, with what its Responses output item carried besides it.
+    ToolCall {
+        call: ToolCall,
+        item: Option<Box<ItemTag>>,
+    },
 }
 
 impl AssistantPart {
@@ -231,6 +239,19 @@ impl AssistantPart {
             text: text.into(),
             seal: None,
         }
+    }
+
+    /// Text without an item tag.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            item: None,
+        }
+    }
+
+    /// A tool call without an item tag.
+    pub fn tool_call(call: ToolCall) -> Self {
+        Self::ToolCall { call, item: None }
     }
 }
 

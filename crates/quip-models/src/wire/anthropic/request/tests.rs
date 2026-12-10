@@ -413,11 +413,11 @@ fn later_system_messages_become_notes_on_the_next_user_message() {
             RequestMessage::system("first"),
             RequestMessage::system("second"),
             RequestMessage::user("question"),
-            assistant(vec![AssistantPart::ToolCall(call("call_1", "read"))]),
+            assistant(vec![AssistantPart::tool_call(call("call_1", "read"))]),
             RequestMessage::system("the user changed the model"),
             RequestMessage::tool("call_1", "pub mod parser;"),
             RequestMessage::user("and then?"),
-            assistant(vec![AssistantPart::Text("done".into())]),
+            assistant(vec![AssistantPart::text("done")]),
             RequestMessage::system("trailing note"),
         ]),
         &Options {
@@ -452,8 +452,8 @@ fn tool_results_merge_lead_their_message_and_mark_errors() {
         &request(vec![
             RequestMessage::user("go"),
             assistant(vec![
-                AssistantPart::ToolCall(call("call_1", "read")),
-                AssistantPart::ToolCall(call("call_2", "read")),
+                AssistantPart::tool_call(call("call_1", "read")),
+                AssistantPart::tool_call(call("call_2", "read")),
             ]),
             RequestMessage::user("queued while the tools ran"),
             RequestMessage::tool("call_1", "Tool reported an error: no such file"),
@@ -506,7 +506,7 @@ fn seals_replay_only_from_this_endpoint_and_unsealed_thinking_is_left_out() {
                         text: "local reasoning".into(),
                         seal: None,
                     },
-                    AssistantPart::Text("answer".into()),
+                    AssistantPart::text("answer"),
                 ]),
                 RequestMessage::user("next"),
             ]),
@@ -556,9 +556,9 @@ fn seals_replay_only_from_this_endpoint_and_unsealed_thinking_is_left_out() {
 fn the_request_starts_with_a_user_message_and_ends_without_an_assistant_one() {
     let built = build_with(
         &request(vec![
-            assistant(vec![AssistantPart::Text("greeting".into())]),
+            assistant(vec![AssistantPart::text("greeting")]),
             RequestMessage::user("   "),
-            assistant(vec![AssistantPart::Text("prefill".into())]),
+            assistant(vec![AssistantPart::text("prefill")]),
         ]),
         &Options::default(),
     );
@@ -598,7 +598,7 @@ fn foreign_ids_and_names_map_to_stable_wire_forms() {
     let built = build_with(
         &request(vec![
             RequestMessage::user("q"),
-            assistant(vec![AssistantPart::ToolCall(call(
+            assistant(vec![AssistantPart::tool_call(call(
                 "fc.item:1",
                 "mcp.server/read",
             ))]),

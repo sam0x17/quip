@@ -688,7 +688,7 @@ impl EventMapper {
         for item in self.items.values() {
             match item {
                 Item::Message { text } if text.is_empty() => {}
-                Item::Message { text } => parts.push(AssistantPart::Text(text.clone())),
+                Item::Message { text } => parts.push(AssistantPart::text(text.clone())),
                 Item::Reasoning {
                     text, seal: None, ..
                 } if text.is_empty() => {}
@@ -698,7 +698,7 @@ impl EventMapper {
                 }),
                 Item::Call { call } => {
                     if let Some(call) = calls.get(*call) {
-                        parts.push(AssistantPart::ToolCall(call.clone()));
+                        parts.push(AssistantPart::tool_call(call.clone()));
                     }
                 }
             }

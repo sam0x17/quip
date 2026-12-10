@@ -292,13 +292,13 @@ fn assistant_parts_keep_their_order_with_reasoning_replayed_exactly() {
             RequestMessage::user("What does src/lib.rs export?"),
             assistant(vec![
                 thinking(seal("ENC-1")),
-                AssistantPart::Text("Let me look.".into()),
-                AssistantPart::ToolCall(call(
+                AssistantPart::text("Let me look."),
+                AssistantPart::tool_call(call(
                     "call_0193a5d2-7c1e-7f00-8000-000000000001",
                     "read",
                     json!({"path": "src/lib.rs"}),
                 )),
-                AssistantPart::Text("  ".into()),
+                AssistantPart::text("  "),
             ]),
             RequestMessage::tool(
                 "call_0193a5d2-7c1e-7f00-8000-000000000001",
@@ -361,7 +361,7 @@ fn reasoning_is_replayed_only_from_this_endpoint_model_and_family() {
                 thinking(empty),
                 AssistantPart::thinking("unsealed thoughts"),
                 thinking(seal("ENC-KEPT")),
-                AssistantPart::Text("done".into()),
+                AssistantPart::text("done"),
             ]),
         ]),
         &Options::default(),
@@ -384,15 +384,9 @@ fn reasoning_is_replayed_only_from_this_endpoint_model_and_family() {
 fn a_stripped_or_rejected_seal_is_left_out_with_its_summary() {
     let conversation = request(vec![
         RequestMessage::user("hi"),
-        assistant(vec![
-            thinking(seal("ENC-OLD")),
-            AssistantPart::Text("one".into()),
-        ]),
+        assistant(vec![thinking(seal("ENC-OLD")), AssistantPart::text("one")]),
         RequestMessage::user("again"),
-        assistant(vec![
-            thinking(seal("ENC-NEW")),
-            AssistantPart::Text("two".into()),
-        ]),
+        assistant(vec![thinking(seal("ENC-NEW")), AssistantPart::text("two")]),
     ]);
     let stripped = build_with(
         &conversation,
@@ -428,7 +422,7 @@ fn an_odd_item_id_is_left_out_but_the_reasoning_is_kept() {
             assistant(vec![
                 thinking(odd),
                 thinking(none),
-                AssistantPart::Text("done".into()),
+                AssistantPart::text("done"),
             ]),
         ]),
         &Options::default(),
@@ -455,9 +449,9 @@ fn reasoning_that_led_to_nothing_is_left_out() {
             assistant(vec![thinking(seal("ENC-ALONE"))]),
             RequestMessage::user("again"),
             assistant(vec![
-                AssistantPart::Text("first".into()),
+                AssistantPart::text("first"),
                 thinking(seal("ENC-TRAILING")),
-                AssistantPart::Text(" ".into()),
+                AssistantPart::text(" "),
             ]),
         ]),
         &Options::default(),
@@ -477,7 +471,7 @@ fn call_ids_and_history_names_the_api_refuses_become_stable_hashes() {
     let built = build_with(
         &request(vec![
             RequestMessage::user("hi"),
-            assistant(vec![AssistantPart::ToolCall(call(
+            assistant(vec![AssistantPart::tool_call(call(
                 id,
                 "mcp.server/tool",
                 json!("not an object"),
@@ -500,7 +494,7 @@ fn tool_output_with_images_is_a_list_of_text_and_image_parts() {
     let built = build_with(
         &request(vec![
             RequestMessage::user("look"),
-            assistant(vec![AssistantPart::ToolCall(call(
+            assistant(vec![AssistantPart::tool_call(call(
                 "call_1",
                 "screenshot",
                 json!({}),
@@ -624,10 +618,10 @@ fn items_are_counted_without_building() {
         assistant(vec![
             thinking(seal("ENC-1")),
             AssistantPart::thinking("unsealed"),
-            AssistantPart::Text("b".into()),
-            AssistantPart::Text("".into()),
-            AssistantPart::ToolCall(call("call_1", "read", json!({}))),
-            AssistantPart::ToolCall(call("call_2", "read", json!({}))),
+            AssistantPart::text("b"),
+            AssistantPart::text(""),
+            AssistantPart::tool_call(call("call_1", "read", json!({}))),
+            AssistantPart::tool_call(call("call_2", "read", json!({}))),
         ]),
         RequestMessage::tool("call_1", "1"),
         RequestMessage::tool("call_2", "2"),

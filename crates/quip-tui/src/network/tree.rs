@@ -347,7 +347,7 @@ impl Worker {
         let too_large = || TuiError::Message("selected message exceeds the text limit".into());
         for block in blocks {
             match block {
-                ContentBlock::Text { text } => {
+                ContentBlock::Text { text, .. } => {
                     if draft.len().saturating_add(text.len()) > MAX_STORED_TEXT_BYTES {
                         return Err(too_large());
                     }

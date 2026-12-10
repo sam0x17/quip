@@ -344,6 +344,7 @@ fn reasoning_seals_are_charged_to_the_request_byte_budget() {
                     preview: "saved".into(),
                     kind: TextBlobKind::Thinking,
                     seal: seal(),
+                    item: None,
                 },
                 ContentBlock::text("answer"),
             ],
@@ -406,6 +407,7 @@ fn assistant_history_reaches_the_request_as_ordered_parts_with_their_seals() {
         call_id: id.into(),
         name: "read".into(),
         arguments: serde_json::json!({"path": "src/lib.rs"}),
+        item: None,
     };
     let assistant = Message {
         role: Role::Assistant,
@@ -421,6 +423,7 @@ fn assistant_history_reaches_the_request_as_ordered_parts_with_their_seals() {
                 preview: "saved".into(),
                 kind: TextBlobKind::Thinking,
                 seal: seal("SIG-2"),
+                item: None,
             },
             ContentBlock::thinking("local"),
             ContentBlock::text("both."),
@@ -457,15 +460,15 @@ fn assistant_history_reaches_the_request_as_ordered_parts_with_their_seals() {
                 text: "signed".into(),
                 seal: seal("SIG-1"),
             },
-            AssistantPart::Text("Reading ".into()),
-            AssistantPart::ToolCall(read_call("call_a")),
+            AssistantPart::text("Reading "),
+            AssistantPart::tool_call(read_call("call_a")),
             AssistantPart::Thinking {
                 text: long,
                 seal: seal("SIG-2"),
             },
             AssistantPart::thinking("local"),
-            AssistantPart::Text("both.".into()),
-            AssistantPart::ToolCall(read_call("call_b")),
+            AssistantPart::text("both."),
+            AssistantPart::tool_call(read_call("call_b")),
         ]
     );
     // Chat Completions receives only the unsealed reasoning.
@@ -535,14 +538,14 @@ fn sealed_response() -> AssistantResponse {
                 seal: seal("SIG-SYNTHETIC-2"),
             },
             AssistantPart::thinking(""),
-            AssistantPart::Text("It exports ".into()),
+            AssistantPart::text("It exports "),
             AssistantPart::Thinking {
                 text: String::new(),
                 seal: seal("REDACTED-DATA"),
             },
-            AssistantPart::Text(String::new()),
-            AssistantPart::Text("parse.".into()),
-            AssistantPart::ToolCall(read_call("toolu_1")),
+            AssistantPart::text(String::new()),
+            AssistantPart::text("parse."),
+            AssistantPart::tool_call(read_call("toolu_1")),
         ],
         refusal: None,
     }
@@ -569,6 +572,7 @@ fn a_response_with_parts_is_journaled_in_order_with_its_seals() {
                 call_id: "toolu_1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path": "src/lib.rs"}),
+                item: None,
             },
         ]
     );
@@ -590,9 +594,109 @@ fn a_response_with_parts_is_journaled_in_order_with_its_seals() {
                 call_id: "toolu_1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path": "src/lib.rs"}),
+                item: None,
             },
         ]
     );
+}
+
+fn tag(id: &str, phase: Option<&str>) -> Option<Box<ItemTag>> {
+    ItemTag {
+        id: Some(id.into()),
+        phase: phase.map(str::to_owned),
+    }
+    .boxed()
+}
+
+/// A Responses item's id and phase go from the response into the journal
+/// and back into the next request, a long text's through its blob.
+#[test]
+fn item_tags_reach_the_journal_and_the_next_request() {
+    let response = AssistantResponse {
+        text: "I'll read it.".into(),
+        thinking: String::new(),
+        tool_calls: vec![read_call("call_1")],
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::ToolCalls,
+        parts: vec![
+            AssistantPart::Text {
+                text: "I'll read it.".into(),
+                item: tag("msg_1", Some("commentary")),
+            },
+            AssistantPart::ToolCall {
+                call: read_call("call_1"),
+                item: tag("fc_1", None),
+            },
+        ],
+        refusal: None,
+    };
+    let message = assistant_message(response, "codex/gpt-5.5".into()).unwrap();
+    assert_eq!(
+        message.content,
+        [
+            ContentBlock::Text {
+                text: "I'll read it.".into(),
+                item: tag("msg_1", Some("commentary")),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}),
+                item: tag("fc_1", None),
+            },
+        ]
+    );
+
+    let fixture = Fixture::new();
+    let long = "It exports parse. ".repeat(10);
+    let source = fixture
+        .blobs
+        .put(long.as_bytes(), "text/plain", long.len() as u64)
+        .unwrap();
+    let mut stored = message.clone();
+    stored.content.push(ContentBlock::TextBlob {
+        source,
+        preview: "It exports".into(),
+        kind: TextBlobKind::Text,
+        seal: None,
+        item: tag("msg_2", Some("final_answer")),
+    });
+    let projection = project_native(&path(vec![
+        NodePayload::Message(Message::text(Role::User, "What does it export?")),
+        NodePayload::Message(stored),
+        NodePayload::Message(Message {
+            role: Role::Tool,
+            content: vec![ContentBlock::text("pub fn parse() {}")],
+            tool_call_id: Some("call_1".into()),
+            model: None,
+            usage: None,
+        }),
+    ]))
+    .unwrap();
+    let request = prepare_request(&projection, &fixture.blobs, &RequestOptions::default()).unwrap();
+    let RequestMessage::Assistant { parts } = &request.messages[1] else {
+        panic!("assistant message expected");
+    };
+    assert_eq!(
+        parts,
+        &[
+            AssistantPart::Text {
+                text: "I'll read it.".into(),
+                item: tag("msg_1", Some("commentary")),
+            },
+            AssistantPart::ToolCall {
+                call: read_call("call_1"),
+                item: tag("fc_1", None),
+            },
+            AssistantPart::Text {
+                text: long,
+                item: tag("msg_2", Some("final_answer")),
+            },
+        ]
+    );
+    // Chat Completions sends the text alone.
+    let local = request.messages[1].chat_assistant().unwrap();
+    assert!(local.text.starts_with("I'll read it.It exports"));
 }
 
 #[test]
@@ -601,19 +705,19 @@ fn response_parts_that_disagree_with_its_output_are_refused() {
         let mut response = sealed_response();
         response
             .parts
-            .retain(|part| !matches!(part, AssistantPart::ToolCall(_)));
+            .retain(|part| !matches!(part, AssistantPart::ToolCall { .. }));
         response
     };
     let extra_call = {
         let mut response = sealed_response();
         response
             .parts
-            .push(AssistantPart::ToolCall(read_call("toolu_2")));
+            .push(AssistantPart::tool_call(read_call("toolu_2")));
         response
     };
     let other_text = {
         let mut response = sealed_response();
-        response.parts[2] = AssistantPart::Text("It hides ".into());
+        response.parts[2] = AssistantPart::text("It hides ");
         response
     };
     let without_sealed_thinking = {
@@ -648,8 +752,8 @@ fn response_parts_that_disagree_with_its_output_are_refused() {
     let duplicate = AssistantResponse {
         tool_calls: vec![read_call("toolu_1"), read_call("toolu_1")],
         parts: vec![
-            AssistantPart::ToolCall(read_call("toolu_1")),
-            AssistantPart::ToolCall(read_call("toolu_1")),
+            AssistantPart::tool_call(read_call("toolu_1")),
+            AssistantPart::tool_call(read_call("toolu_1")),
         ],
         text: String::new(),
         thinking: String::new(),

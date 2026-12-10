@@ -452,7 +452,7 @@ async fn assert_refused(client: &mut Client, run: RunId, name: &str) {
     assert!(
         outcome.content.iter().any(|part| matches!(
             part,
-            ContentBlock::Text { text } if text.contains("permissions")
+            ContentBlock::Text { text, .. } if text.contains("permissions")
         )),
         "{outcome:?}"
     );

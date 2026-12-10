@@ -26,6 +26,7 @@ impl Executor {
                 call_id,
                 name,
                 arguments,
+                ..
             } = block
             {
                 let bytes = serde_json::to_vec(arguments)
@@ -163,8 +164,9 @@ fn take_seal(block: &mut ContentBlock) {
 }
 
 /// Move long text and thinking into blobs, keeping a short preview. A
-/// thinking block's seal moves with its text, and a seal over
-/// [`MAX_SEAL_PAYLOAD_BYTES`] is dropped while its text is kept.
+/// thinking block's seal and a text block's item tag move with their text,
+/// and a seal over [`MAX_SEAL_PAYLOAD_BYTES`] is dropped while its text is
+/// kept.
 fn bound_content(
     blobs: &BlobStore,
     blocks: Vec<ContentBlock>,
@@ -172,13 +174,13 @@ fn bound_content(
     let mut result = Vec::new();
     for block in blocks {
         match block {
-            ContentBlock::Text { text } if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES => {
-                result.push(text_blob(blobs, text, TextBlobKind::Text, None)?);
+            ContentBlock::Text { text, item } if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES => {
+                result.push(text_blob(blobs, text, TextBlobKind::Text, None, item)?);
             }
             ContentBlock::Thinking { text, seal } => {
                 let seal = seal.filter(|seal| seal.byte_length() <= MAX_SEAL_PAYLOAD_BYTES);
                 result.push(if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
-                    text_blob(blobs, text, TextBlobKind::Thinking, seal)?
+                    text_blob(blobs, text, TextBlobKind::Thinking, seal, None)?
                 } else {
                     ContentBlock::Thinking { text, seal }
                 });
@@ -194,6 +196,7 @@ fn text_blob(
     text: String,
     kind: TextBlobKind,
     seal: Option<Box<ReasoningSeal>>,
+    item: Option<Box<ItemTag>>,
 ) -> Result<ContentBlock, StoreError> {
     let source = blobs.put(text.as_bytes(), "text/plain", text.len() as u64)?;
     let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
@@ -205,6 +208,7 @@ fn text_blob(
         preview: text[..end].to_owned(),
         kind,
         seal,
+        item,
     })
 }
 
@@ -257,6 +261,7 @@ mod tests {
             preview,
             kind: TextBlobKind::Thinking,
             seal: Some(kept),
+            ..
         } = &bounded[1]
         else {
             panic!(
@@ -283,6 +288,48 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Vec<ContentBlock>>(&stored).unwrap(),
             bounded
+        );
+    }
+
+    #[test]
+    fn an_item_tag_moves_with_long_text_into_its_blob() {
+        let blobs = BlobStore::in_memory();
+        let long = "final answer ".repeat(MAX_TEXT_BLOB_PREVIEW_BYTES / 8);
+        let item = ItemTag {
+            id: Some("msg_1".into()),
+            phase: Some("final_answer".into()),
+        }
+        .boxed();
+        let short = ContentBlock::Text {
+            text: "preamble".into(),
+            item: item.clone(),
+        };
+        let bounded = bound_content(
+            &blobs,
+            vec![
+                short.clone(),
+                ContentBlock::Text {
+                    text: long.clone(),
+                    item: item.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(bounded[0], short);
+        let ContentBlock::TextBlob {
+            source,
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: kept,
+            ..
+        } = &bounded[1]
+        else {
+            panic!("long text becomes a text blob: {:?}", bounded[1]);
+        };
+        assert_eq!(kept, &item);
+        assert_eq!(
+            blobs.read_range(source, 0, long.len()).unwrap(),
+            long.as_bytes()
         );
     }
 
@@ -368,6 +415,7 @@ mod tests {
                 call_id: "call_1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({"path": "src/lib.rs"}),
+                item: None,
             },
         ]);
         bound_message(&blobs, &mut several).unwrap();
@@ -434,6 +482,7 @@ mod tests {
                 call_id: "call_1".into(),
                 name: "write".into(),
                 arguments: serde_json::json!({"content": "y".repeat(MAX_MESSAGE_BYTES)}),
+                item: None,
             },
         ]);
         let error = bound_message(&blobs, &mut message).unwrap_err();

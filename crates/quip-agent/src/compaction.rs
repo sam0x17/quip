@@ -908,7 +908,7 @@ fn checked_summary(response: SummaryResponse, limit: u64) -> Result<String, Comp
     }
     let mut bytes = 0_u64;
     for content in &response.content {
-        if let ContentBlock::Text { text } = content {
+        if let ContentBlock::Text { text, .. } = content {
             bytes = bytes.saturating_add(text.len() as u64).saturating_add(1);
         }
     }
@@ -918,7 +918,7 @@ fn checked_summary(response: SummaryResponse, limit: u64) -> Result<String, Comp
     }
     let mut summary = String::with_capacity(usize::try_from(bytes).unwrap_or(0));
     for content in response.content {
-        if let ContentBlock::Text { text } = content {
+        if let ContentBlock::Text { text, .. } = content {
             if !summary.is_empty() {
                 summary.push('\n');
             }
@@ -1555,7 +1555,7 @@ impl<'a> Iterator for Fragments<'a> {
                             continue;
                         }
                         match block {
-                            ContentBlock::Text { text: value } => {
+                            ContentBlock::Text { text: value, .. } => {
                                 self.push([text("[Text]\n"), text(value), text("\n")])
                             }
                             ContentBlock::Thinking { text: value, .. } => {
@@ -1596,6 +1596,7 @@ impl<'a> Iterator for Fragments<'a> {
                                 call_id,
                                 name,
                                 arguments,
+                                ..
                             } => self.push([
                                 text("[ToolCall]\nid: "),
                                 text(call_id),

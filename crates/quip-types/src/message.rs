@@ -41,6 +41,14 @@ pub struct BlobRef {
 pub enum ContentBlock {
     Text {
         text: String,
+        /// Only in an assistant message: what the Responses output item
+        /// that held the text carried besides it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_item"
+        )]
+        item: Option<Box<ItemTag>>,
     },
     /// The preview is for display only; context uses the complete verified body.
     TextBlob {
@@ -55,6 +63,15 @@ pub enum ContentBlock {
             deserialize_with = "lenient_seal"
         )]
         seal: Option<Box<ReasoningSeal>>,
+        /// Only with `kind = Text` in an assistant message: the item tag of
+        /// a long text block stored as a blob, which moves here with its
+        /// text.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_item"
+        )]
+        item: Option<Box<ItemTag>>,
     },
     Thinking {
         text: String,
@@ -72,6 +89,13 @@ pub enum ContentBlock {
         call_id: String,
         name: String,
         arguments: Value,
+        /// What the Responses output item of the call carried besides it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_item"
+        )]
+        item: Option<Box<ItemTag>>,
     },
     Resource {
         source: BlobRef,
@@ -87,7 +111,24 @@ pub enum ContentBlock {
 
 impl ContentBlock {
     pub fn text(value: impl Into<String>) -> Self {
-        Self::Text { text: value.into() }
+        Self::Text {
+            text: value.into(),
+            item: None,
+        }
+    }
+
+    /// A tool call without an item tag.
+    pub fn tool_call(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: Value,
+    ) -> Self {
+        Self::ToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+            item: None,
+        }
     }
 
     /// Readable reasoning without a seal, as local models produce it.
@@ -104,6 +145,45 @@ impl ContentBlock {
             Self::Thinking { seal, .. } | Self::TextBlob { seal, .. } => seal.as_deref(),
             _ => None,
         }
+    }
+
+    /// The item tag this block carries, if any.
+    pub fn item(&self) -> Option<&ItemTag> {
+        match self {
+            Self::Text { item, .. } | Self::TextBlob { item, .. } | Self::ToolCall { item, .. } => {
+                item.as_deref()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What an OpenAI Responses output item carried besides its text or call,
+/// kept so that a later request can send the item back as the API returned
+/// it (EP §5.3.1): the item's id (`msg_…`, `fc_…`), which goes back only
+/// with the reasoning item that led to it, and a message's `phase`, such as
+/// `commentary` for a preamble or `final_answer`. Other providers never set
+/// one, and every other target leaves it out.
+///
+/// A tag is optional history, like a seal: an older Quip ignores the field,
+/// and a tag this build cannot read loads as none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTag {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+impl ItemTag {
+    /// The tag, or `None` when it holds nothing.
+    pub fn boxed(self) -> Option<Box<Self>> {
+        (self.id.is_some() || self.phase.is_some()).then(|| Box::new(self))
+    }
+
+    /// Bytes the tag adds to its message, for storage bounds.
+    pub fn byte_length(&self) -> usize {
+        self.id.as_ref().map_or(0, String::len) + self.phase.as_ref().map_or(0, String::len)
     }
 }
 
@@ -243,6 +323,18 @@ where
         .filter(ReasoningSeal::is_readable)
         .unwrap_or_else(ReasoningSeal::unreadable);
     Ok(Some(Box::new(seal)))
+}
+
+/// An item tag that does not decode, such as a newer build's, loads as none
+/// rather than failing its whole message, and so does an empty one.
+fn lenient_item<'de, D>(deserializer: D) -> Result<Option<Box<ItemTag>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<ItemTag>(value)
+        .ok()
+        .and_then(ItemTag::boxed))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

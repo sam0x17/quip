@@ -48,6 +48,7 @@ fn projection(contents: Vec<Vec<ContentBlock>>) -> NativeProjection {
                         call_id: id.clone(),
                         name: "load_skill".into(),
                         arguments: serde_json::json!({}),
+                        item: None,
                     }],
                     tool_call_id: None,
                     model: None,
@@ -90,6 +91,7 @@ fn text_blob(source: BlobRef, kind: TextBlobKind) -> ContentBlock {
         kind,
         preview: "Display-only preview must not enter the summary".into(),
         seal: None,
+        item: None,
     }
 }
 

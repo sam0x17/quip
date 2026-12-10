@@ -473,6 +473,7 @@ fn lazy_cursor_preserves_unicode_and_streams_large_json_arguments() {
             call_id: "call-one".into(),
             name: "write".into(),
             arguments: arguments.clone(),
+            item: None,
         }],
         tool_call_id: None,
         model: None,
@@ -758,6 +759,7 @@ fn tool_history(result: String) -> NativeProjection {
             call_id: "tool-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path":"fixture"}),
+            item: None,
         }],
         tool_call_id: None,
         model: None,
@@ -908,6 +910,7 @@ async fn invalid_summaries_never_produce_a_checkpoint() {
                     call_id: "a".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({}),
+                    item: None,
                 }],
             },
             CompactionError::ToolCallingSummary,
@@ -960,6 +963,7 @@ async fn truncated_tool_calls_and_nontext_content_are_rejected_without_retry() {
                 call_id: "a".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({}),
+                item: None,
             },
             CompactionError::ToolCallingSummary,
         ),
@@ -1640,6 +1644,7 @@ fn sealed_thinking_stays_out_of_local_estimates_and_summary_transcripts() {
                 preview: "SEALED-BLOB-REASONING".into(),
                 kind: TextBlobKind::Thinking,
                 seal: seal(),
+                item: None,
             },
         ],
     );
@@ -1692,10 +1697,9 @@ impl ContextEstimator for Flat {
     }
 
     fn message_tokens(&self, message: &Message) -> u64 {
-        let large = message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(self.large)));
+        let large = message.content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text, .. } if text.contains(self.large)),
+        );
         if large { 1 << 40 } else { self.per_message }
     }
 

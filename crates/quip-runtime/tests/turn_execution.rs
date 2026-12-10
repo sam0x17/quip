@@ -634,7 +634,7 @@ async fn detached_turn_executes_once_and_survives_daemon_restart() {
     assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)).count(), 2);
     assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message)
         if message.role == Role::Assistant && message.content.iter().any(|block|
-            matches!(block, ContentBlock::Text { text } if text == "The saved file contains written once.")))).count(), 1);
+            matches!(block, ContentBlock::Text { text, .. } if text == "The saved file contains written once.")))).count(), 1);
 
     // Environment/path checks must not invalidate an already durable receipt.
     fs::rename(&fixture.cwd, fixture.cwd.with_file_name("moved project")).unwrap();
@@ -881,7 +881,7 @@ async fn truncated_response_preserves_partial_text_and_never_dispatches_tool() {
         })
         .collect();
     assert_eq!(interrupted.len(), 1);
-    assert!(interrupted[0].0.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Visible interrupted progress.")));
+    assert!(interrupted[0].0.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text == "Visible interrupted progress.")));
     assert!(
         !interrupted[0]
             .0

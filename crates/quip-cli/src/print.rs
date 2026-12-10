@@ -649,7 +649,7 @@ async fn finish(
     let mut newline = false;
     for block in &progress.output {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text, .. } => {
                 if !text.is_empty() {
                     output.bytes(text.as_bytes().to_vec()).await?;
                     wrote = true;

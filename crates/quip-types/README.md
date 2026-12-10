@@ -19,6 +19,11 @@ so older records and their digests are unchanged. An older Quip ignores
 the field. A seal this build cannot decode loads as `ReasoningSeal::unreadable`
 instead of failing its message; its block stays sealed, so no model receives
 it, and its text is still shown.
+An assistant text block, text blob or tool call may carry an `ItemTag`: the id
+and, for a message, the `phase` (`commentary`, `final_answer`) of the OpenAI
+Responses output item it came from, so a later request can send the item back
+as it came. Like a seal, a tag is omitted from stored JSON when absent, ignored
+by an older Quip, and loads as none when this build cannot decode it.
 Interrupted assistant output remains visible diagnostic history and cannot
 authorize tool execution. A failed model attempt carries an optional
 `AttemptFailure`, whose provider code the journal keeps only when

@@ -99,6 +99,7 @@ async fn restoring_a_settled_wait_neither_restarts_the_tool_nor_invokes_the_mode
                 call_id: call_id.clone(),
                 name: "agent_wait".into(),
                 arguments: arguments.clone(),
+                item: None,
             }],
             tool_call_id: None,
             model: None,

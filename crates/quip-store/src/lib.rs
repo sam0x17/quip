@@ -242,7 +242,7 @@ impl Store {
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
                         ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
                         _ => None,
                     })

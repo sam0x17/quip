@@ -122,7 +122,7 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
                 text: "The parser module is re-exported.".into(),
                 seal: Some(seal),
             },
-            AssistantPart::Text("It exports `parse` from `parser`.".into()),
+            AssistantPart::text("It exports `parse` from `parser`."),
         ]
     );
 }
@@ -216,8 +216,8 @@ fn redacted_thinking_and_tool_use_deltas_assemble_in_block_order() {
                 text: String::new(),
                 seal: Some(redacted),
             },
-            AssistantPart::ToolCall(read),
-            AssistantPart::ToolCall(ls),
+            AssistantPart::tool_call(read),
+            AssistantPart::tool_call(ls),
         ]
     );
 }
@@ -301,7 +301,7 @@ fn a_refusal_after_a_complete_tool_call_executes_nothing() {
     assert_eq!(refused.finish_reason, FinishReason::ContentFilter);
     assert!(refused.refusal.is_some());
     assert!(refused.tool_calls.is_empty());
-    assert_eq!(refused.parts, [AssistantPart::Text("Reading it.".into())]);
+    assert_eq!(refused.parts, [AssistantPart::text("Reading it.")]);
     // The call stays readable in the partial, for display only.
     assert_eq!(mapper.partial().tool_calls.len(), 1);
     assert_eq!(
@@ -432,7 +432,7 @@ fn thinking_without_a_signature_stays_unsealed_and_oversized_seals_are_dropped()
         [
             AssistantPart::thinking("plain"),
             AssistantPart::thinking("big"),
-            AssistantPart::Text("done".into()),
+            AssistantPart::text("done"),
         ]
     );
 }

@@ -134,7 +134,7 @@ fn content_with(known: &KnownSecrets, content: &mut [ContentBlock]) {
     }
     for block in content {
         match block {
-            ContentBlock::Text { text } => replace(known, text),
+            ContentBlock::Text { text, .. } => replace(known, text),
             ContentBlock::Thinking { text, .. } => replace(known, text),
             ContentBlock::TextBlob { preview, .. } => replace(known, preview),
             _ => {}
@@ -183,7 +183,7 @@ mod tests {
             structured_content: serde_json::json!({"stderr": ["sentinel-env-token-0001"]}),
         };
         redactor.redact_outcome(&mut outcome);
-        let ContentBlock::Text { text } = &outcome.content[0] else {
+        let ContentBlock::Text { text, .. } = &outcome.content[0] else {
             panic!("text");
         };
         assert_eq!(
@@ -191,7 +191,7 @@ mod tests {
             "token=<redacted:ANTHROPIC_AUTH_TOKEN>\nkey <redacted:ANTHROPIC_API_KEY>"
         );
         // Unknown token shapes and short values stay.
-        let ContentBlock::Text { text } = &outcome.content[1] else {
+        let ContentBlock::Text { text, .. } = &outcome.content[1] else {
             panic!("text");
         };
         assert!(text.starts_with("sk-ant-api03-looks-like") && text.ends_with(" abc"));

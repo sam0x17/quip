@@ -90,7 +90,7 @@ fn text(result: &ToolResult) -> String {
         .content
         .iter()
         .filter_map(|block| match block {
-            quip_types::ContentBlock::Text { text } => Some(text.as_str()),
+            quip_types::ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()

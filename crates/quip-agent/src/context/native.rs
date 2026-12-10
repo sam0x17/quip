@@ -124,7 +124,7 @@ impl ProjectionBuilder {
                         .content
                         .iter()
                         .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
+                            ContentBlock::Text { text, .. } => Some(text.as_str()),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -215,7 +215,7 @@ impl ProjectionBuilder {
                 validate_native_message(message, node.id, &mut result.issues);
                 if let NodePayload::CustomMessage { kind, .. } = &node.payload
                     && kind == IMPORT_BOUNDARY_KIND
-                    && let [ContentBlock::Text { text }] = message.content.as_slice()
+                    && let [ContentBlock::Text { text, .. }] = message.content.as_slice()
                 {
                     if is_import_start_notice(text) {
                         result.import_notices.push(ImportNotice {
@@ -278,6 +278,7 @@ fn mailbox_messages(id: NodeId, items: &[AgentInboxItem]) -> Result<[Message; 2]
         name: "quip_agent_mail".into(),
         call_id: call_id.clone(),
         arguments: serde_json::json!({}),
+        item: None,
     }];
     let data = serde_json::to_string(items)
         .map_err(|_| ProjectionError::InvalidPath("invalid agent mailbox context".into()))?;
@@ -304,6 +305,7 @@ fn mailbox_messages(id: NodeId, items: &[AgentInboxItem]) -> Result<[Message; 2]
                     preview: String::new(),
                     kind: quip_types::TextBlobKind::Text,
                     seal: None,
+                    item: None,
                 },
                 "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
                     quip_types::ContentBlock::Image {
@@ -326,6 +328,7 @@ fn validate_native_message(message: &Message, id: NodeId, issues: &mut Vec<Proje
                 call_id,
                 name,
                 arguments,
+                ..
             } => {
                 message.role == Role::Assistant
                     && !call_id.is_empty()

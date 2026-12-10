@@ -700,7 +700,7 @@ pub(crate) fn request_text(
     let mut room = limit;
     for block in content {
         let part = match block {
-            ContentBlock::Text { text } => text.clone(),
+            ContentBlock::Text { text, .. } => text.clone(),
             ContentBlock::Resource { description, .. } => description.clone(),
             ContentBlock::TextBlob {
                 source, preview, ..

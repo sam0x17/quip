@@ -216,7 +216,7 @@ pub fn with_reserved_kinds(payload: NodePayload) -> NodePayload {
             display,
         } if kind == IMPORT_BOUNDARY_KIND => {
             let genuine = matches!(content.as_slice(),
-                [ContentBlock::Text { text }] if is_import_boundary_notice(text));
+                [ContentBlock::Text { text, .. }] if is_import_boundary_notice(text));
             NodePayload::CustomMessage {
                 kind: if genuine {
                     kind

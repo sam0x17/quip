@@ -284,6 +284,7 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
             call_id: "call".into(),
             name: "ls".into(),
             arguments: serde_json::json!({}),
+            item: None,
         });
         let mut answer = Message::text(Role::Assistant, "");
         answer.content = vec![
@@ -297,12 +298,14 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
                 preview: "thoughts".into(),
                 kind: TextBlobKind::Thinking,
                 seal: None,
+                item: None,
             },
             ContentBlock::TextBlob {
                 source: source.clone(),
                 preview: "truncated preview".into(),
                 kind: TextBlobKind::Text,
                 seal: None,
+                item: None,
             },
         ];
         reply(
@@ -916,6 +919,7 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
             preview: expected[..end].to_owned(),
             kind: TextBlobKind::Text,
             seal: None,
+            item: None,
         }];
         let (mut stream, run, request) = fixture.turn(stream, message);
         let ClientAction::StartTurn(command) = &request.action else {

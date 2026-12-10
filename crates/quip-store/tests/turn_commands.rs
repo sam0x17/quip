@@ -239,6 +239,7 @@ fn begin_turn_requires_user_content_selected_branch_and_no_live_run() {
             call_id: "call-id".into(),
             name: "synthetic".into(),
             arguments: json!({}),
+            item: None,
         },
     ] {
         let mut message = Message::text(Role::User, "user");
@@ -917,6 +918,7 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
             call_id: "call".into(),
             name: "never_execute".into(),
             arguments: json!({}),
+            item: None,
         },
     ] {
         let mut request = make_request();

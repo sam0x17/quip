@@ -133,7 +133,7 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
                 text: "The module re-exports parse.".into(),
                 seal: Some(seal),
             },
-            AssistantPart::Text("It exports `parse`.".into()),
+            AssistantPart::text("It exports `parse`."),
         ]
     );
     assert_eq!(response.text, "It exports `parse`.");

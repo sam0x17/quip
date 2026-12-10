@@ -970,7 +970,7 @@ async fn malformed_and_incomplete_tool_streams_never_dispatch_native_effects() {
                 &node.payload,
                 NodePayload::InterruptedAssistant { run_id, content, .. }
                     if *run_id == fixture.run.id && content.iter().any(|block|
-                        matches!(block, ContentBlock::Text { text }
+                        matches!(block, ContentBlock::Text { text, .. }
                             if text.contains("Partial work remains uncommitted")))
             )),
             "partial assistant evidence must survive provider failure"
@@ -1157,6 +1157,7 @@ fn call_message(id: &str, name: &str, arguments: Value) -> Message {
             call_id: id.into(),
             name: name.into(),
             arguments,
+            item: None,
         }],
         tool_call_id: None,
         model: None,
@@ -1362,7 +1363,7 @@ async fn cancelling_or_dropping_executor_stops_native_work_and_retains_uncertain
         let evidence: quip_tools::ToolResult = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(evidence.structured_content["cancelled"], true);
         assert_eq!(evidence.structured_content["outcome_unknown"], true);
-        assert!(evidence.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("captured before cancellation"))));
+        assert!(evidence.content.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains("captured before cancellation"))));
         std::fs::write(fixture.root.path().join("release"), "go").unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -2296,7 +2297,7 @@ async fn summary_revision_conflict_never_commits_a_stale_checkpoint() {
     assert_eq!(&history[..original.len()], original.as_slice());
     assert_eq!(history.len(), original.len() + 1);
     assert!(
-        matches!(&history.last().unwrap().payload, NodePayload::Message(message) if message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Concurrent correction"))))
+        matches!(&history.last().unwrap().payload, NodePayload::Message(message) if message.content.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains("Concurrent correction"))))
     );
     assert!(
         history
@@ -2388,7 +2389,7 @@ async fn pause_committed_before_completion_is_returned_as_paused() {
         panic!("executor must report the authoritative paused completion")
     };
     assert_eq!(Some(reason), run.reason);
-    assert!(fixture.history().iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Assistant && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "The final answer remains saved.")))));
+    assert!(fixture.history().iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Assistant && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text == "The final answer remains saved.")))));
     assert!(fixture.tools().is_empty());
     assert_eq!(server.finish().await.len(), 1);
 }

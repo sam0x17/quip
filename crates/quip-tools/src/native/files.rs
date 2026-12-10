@@ -380,7 +380,7 @@ pub(crate) fn edit(
     let first_changed_line = changes[0]["line"].clone();
     let mut result = capture.finish(json!({"changes":changes,"bytes_written":revised.len(),"first_changed_line":first_changed_line}), false)?;
     let patch = match &result.content[0] {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         _ => unreachable!("capture always begins with text"),
     };
     result.structured_content["patch"] = patch.into();

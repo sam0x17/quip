@@ -84,6 +84,7 @@ fn sealed_blocks_round_trip_in_the_documented_shape() {
         preview: "First part.".into(),
         kind: TextBlobKind::Thinking,
         seal: Some(Box::new(openai_seal())),
+        item: None,
     };
     let encoded = serde_json::to_value(&blob).unwrap();
     assert_eq!(
@@ -174,6 +175,7 @@ fn an_older_reader_loads_sealed_messages_without_their_seals() {
                 preview: "First part.".into(),
                 kind: TextBlobKind::Thinking,
                 seal: Some(Box::new(openai_seal())),
+                item: None,
             },
             ContentBlock::text("answer"),
         ],
@@ -282,4 +284,132 @@ fn debug_output_shows_only_the_start_of_a_payload() {
         }
     );
     assert!(!block.contains("secret-tail-secret"));
+}
+
+fn tag(id: &str, phase: Option<&str>) -> Option<Box<ItemTag>> {
+    ItemTag {
+        id: Some(id.into()),
+        phase: phase.map(str::to_owned),
+    }
+    .boxed()
+}
+
+#[test]
+fn item_tags_round_trip_in_the_documented_shape_and_stay_out_when_absent() {
+    let blocks = vec![
+        ContentBlock::Text {
+            text: "I'll read it.".into(),
+            item: tag("msg_1", Some("commentary")),
+        },
+        ContentBlock::ToolCall {
+            call_id: "call_1".into(),
+            name: "read".into(),
+            arguments: json!({"path": "src/lib.rs"}),
+            item: tag("fc_1", None),
+        },
+        ContentBlock::TextBlob {
+            source: blob(),
+            preview: "It exports".into(),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: tag("msg_2", Some("final_answer")),
+        },
+    ];
+    let encoded = serde_json::to_value(&blocks).unwrap();
+    assert_eq!(
+        encoded,
+        json!([
+            {"type": "text", "text": "I'll read it.",
+             "item": {"id": "msg_1", "phase": "commentary"}},
+            {"type": "tool_call", "call_id": "call_1", "name": "read",
+             "arguments": {"path": "src/lib.rs"}, "item": {"id": "fc_1"}},
+            {"type": "text_blob", "source": blob(), "preview": "It exports", "kind": "text",
+             "item": {"id": "msg_2", "phase": "final_answer"}},
+        ])
+    );
+    assert_eq!(
+        serde_json::from_value::<Vec<ContentBlock>>(encoded).unwrap(),
+        blocks
+    );
+    assert_eq!(
+        blocks[0].item().and_then(|item| item.phase.as_deref()),
+        Some("commentary")
+    );
+    // Untagged blocks serialize as before.
+    assert_eq!(
+        serde_json::to_value(ContentBlock::tool_call("call_1", "read", json!({}))).unwrap(),
+        json!({"type": "tool_call", "call_id": "call_1", "name": "read", "arguments": {}})
+    );
+    assert_eq!(ItemTag::default().boxed(), None);
+}
+
+#[test]
+fn an_older_reader_loads_tagged_messages_without_their_tags() {
+    let message = Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::Text {
+                text: "I'll read it.".into(),
+                item: tag("msg_1", Some("commentary")),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                item: tag("fc_1", None),
+            },
+            ContentBlock::TextBlob {
+                source: blob(),
+                preview: "long".into(),
+                kind: TextBlobKind::Text,
+                seal: None,
+                item: tag("msg_2", None),
+            },
+        ],
+        tool_call_id: None,
+        model: Some("codex/gpt-5.5".into()),
+        usage: None,
+    };
+    let stored = serde_json::to_string(&message).unwrap();
+    let older: OlderMessage = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        older.content,
+        [
+            OlderContentBlock::Text {
+                text: "I'll read it.".into()
+            },
+            OlderContentBlock::ToolCall {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+            },
+            OlderContentBlock::TextBlob {
+                source: blob(),
+                preview: "long".into(),
+                kind: TextBlobKind::Text,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_tag_this_build_cannot_read_loads_as_none() {
+    for item in [
+        json!(null),
+        json!("msg_1"),
+        json!({}),
+        json!({"id": 7}),
+        json!({"phase": ["commentary"]}),
+    ] {
+        let block: ContentBlock =
+            serde_json::from_value(json!({"type": "text", "text": "kept", "item": item.clone()}))
+                .unwrap();
+        assert_eq!(block, ContentBlock::text("kept"), "{item}");
+    }
+    // A newer build's extra field is ignored; the rest is kept.
+    let block: ContentBlock = serde_json::from_value(json!({
+        "type": "tool_call", "call_id": "call_1", "name": "read", "arguments": {},
+        "item": {"id": "fc_1", "status": "completed"}}))
+    .unwrap();
+    assert_eq!(block.item(), tag("fc_1", None).as_deref());
 }

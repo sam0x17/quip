@@ -256,7 +256,7 @@ impl PreparedForeign {
     pub fn start_notice(&self) -> Option<&str> {
         self.entries.first().and_then(|entry| match &entry.payload {
             NodePayload::CustomMessage { content, .. } => match content.first() {
-                Some(ContentBlock::Text { text }) => Some(text.as_str()),
+                Some(ContentBlock::Text { text, .. }) => Some(text.as_str()),
                 _ => None,
             },
             _ => None,
@@ -827,6 +827,7 @@ impl<'a> Builder<'a> {
                         call_id: id.clone(),
                         name: tool_name(name),
                         arguments,
+                        item: None,
                     });
                     content.extend(resources);
                 }
@@ -901,6 +902,7 @@ impl<'a> Builder<'a> {
             call_id: call_id.to_owned(),
             name: tool_name(name),
             arguments,
+            item: None,
         }];
         blocks.extend(resources);
         self.assistant_blocks(blocks, None, origin);
