@@ -243,3 +243,18 @@ Verification:
 - On Rust 1.100, the build passed 1,979 workspace tests and the documentation test, with seven opt-in tests skipped. fmt, strict Clippy, the client-only, SDK-only and no-SDK tools builds, the TUI and extension builds, the dependency-boundary and package checks, the external configuration tests without credentials (79) and a Rust 1.89 workspace check also passed. rustdoc first failed on a doc comment that read as a link; after the fix it passed, with fmt, Clippy and the image tests.
 - In a Linux ARM64 container without network access, the workspace check passed. These passed: the model library (271), the agent's executor tests (73), the CLI's print tests (42) and configuration without credentials (79).
 - The tests use `FakeResponses`, request goldens and sentinel credentials. No model was called. Hosted CI has not run on these changes.
+
+A review of the eleventh external-providers batch led to six fixes. Nothing routes to the Responses provider yet.
+
+- **Phase.** gpt-5.3-codex and later mark each assistant message as `commentary` (a preamble before a tool call or more output) or `final_answer`, and OpenAI asks callers to send that `phase` back. Quip dropped it. It now keeps the phase with the message's text in the journal and sends it back on every later request, as Codex does.
+- **Item ids.** Quip now also keeps each message's and function call's item id. A message or call goes back with its id only when the reasoning item just before it is replayed, so the endpoint can pair the two. Pi does the same for calls. Without that reasoning no id is sent, as before. Whether the API needs these ids to accept replayed reasoning could not be checked without a model call; the Codex live gate now checks it.
+- **Journal.** Text blocks, text blobs and tool calls carry these as an optional `item` field. An older Quip ignores the field, and one this build cannot read loads as none.
+- **Errors.** Codex's terminal codes (a reached budget, a workspace inference hook's denial, the access-program codes and the audio codes) now end the request at once and never blame the credential. A 403 that says Cloudflare blocked the request is now a refusal with Codex's region message instead of an authentication error, and is not retried.
+- **Query secrets.** A provider query value is now scrubbed and redacted also in the encoded form the request URL carries it in, where `+`, `/`, `=` and spaces are escaped.
+- **Tests.** The ChatGPT backend test now turns the test egress guard on before it streams.
+
+Verification:
+
+- On Rust 1.100, with the test egress guard on, the build passed 1,993 workspace tests and the documentation test, with seven opt-in tests skipped. fmt, strict Clippy, rustdoc, the client-only, SDK-only and no-SDK tools builds, the TUI and extension builds, the dependency-boundary and package checks, the external configuration tests without credentials (79) and a Rust 1.89 workspace check also passed. A first run, made while the Linux container and the Rust 1.89 check were also running, failed the store's import timing test (`a_maximum_import_commits_in_one_short_transaction`, 2.07 s against a 1.6 s limit). Alone it passed three times, and the full rerun passed.
+- In a Linux ARM64 container without network access, the workspace check passed. These passed: shared types (53), the model library (280), the agent (289), the store (191, with one skipped), the CLI's print tests (42) and configuration without credentials (79).
+- The tests use `FakeResponses`, request goldens and sentinel credentials. No model was called. Hosted CI has not run on these changes.
