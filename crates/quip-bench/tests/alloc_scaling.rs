@@ -6,13 +6,16 @@
 //! __daemon` of its own, so only the client is counted.
 
 use quip_bench::{
+    Error,
     alloc::{self, Measurement, ProbeOptions, SCALING_ALLOWANCE, Scenario},
-    daemon::DaemonProcess,
+    daemon::{DaemonProcess, harness_command},
     fixtures::{Fixture, FixtureCache},
-    guard::Guard,
+    guard::{Guard, HARNESS_MARKER},
     synth::Profile,
 };
+use quip_runtime::{Client, RuntimePaths};
 use quip_test_support::dirs::RuntimeDirs;
+use quip_types::{Branch, ClientAction, ServerResult, SessionId};
 use std::path::Path;
 
 /// The scenarios B4 and B4a gate in CI.
@@ -120,4 +123,69 @@ fn the_other_scenarios_raise_the_peak_they_measure() {
         assert!(measured.peak.is_some_and(|peak| peak > 0), "{measured:?}");
         assert!(measured.total > 0, "{measured:?}");
     }
+}
+
+/// The chat's active branch, as the daemon at `paths` has it.
+fn active_branch(paths: &RuntimePaths, session_id: SessionId) -> Branch {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = Client::connect(paths).await.unwrap();
+        let ServerResult::Session(session) = client
+            .request(ClientAction::GetSession { session_id })
+            .await
+            .unwrap()
+        else {
+            panic!("no session");
+        };
+        let ServerResult::Branch(branch) = client
+            .request(ClientAction::GetBranch {
+                branch_id: session.active_branch,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("no branch");
+        };
+        branch
+    })
+}
+
+#[test]
+fn a_probe_reaches_only_a_daemon_the_harness_started_on_its_own_copy() {
+    let cache = cache();
+    let tail = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let target = &tail.manifest.target;
+    let daemon = DaemonProcess::start(quip_perf(), &tail).unwrap();
+    let paths = daemon.paths().clone();
+    let before = active_branch(&paths, target.session_id);
+    // Without the harness's marker, the binding beside it is not known to
+    // be the harness's, so the daemon may serve someone's chat.
+    std::fs::remove_file(paths.state.join(HARNESS_MARKER)).unwrap();
+    let options = ProbeOptions::new(paths.clone(), target.session_id, target.marker.clone());
+    match alloc::run_probe(quip_perf(), Scenario::RenderAppend, &options) {
+        Err(Error::Refused(message)) => assert!(message.contains(HARNESS_MARKER), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // The probe itself refuses as well when it is started directly.
+    let output = harness_command(quip_perf())
+        .arg("__alloc-probe")
+        .arg("render_append")
+        .arg("--state-dir")
+        .arg(&paths.state)
+        .arg("--config-dir")
+        .arg(&paths.config)
+        .arg("--session")
+        .arg(target.session_id.to_string())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("refused"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    // Nothing was committed.
+    assert_eq!(active_branch(&paths, target.session_id), before);
+    assert!(daemon.stop().unwrap().success());
 }

@@ -2627,7 +2627,11 @@ binary's `#[global_allocator]`) and runs one scenario with the headless client:
 `picker_open`, `export_html` and `load_context`. It prints the window's
 counters as JSON. The allocator's peak cannot be reset, so a window that does
 not raise the peak that setup reached prints `"masked": true` and exits 1.
-`tests/alloc_scaling.rs` runs each probe against a `__daemon` of its own:
+`render_append` commits an answer through the daemon, so a scenario that needs
+one runs only on a state directory holding the harness's `quip-perf-state`
+marker and the `binding.json` that a `__daemon` wrote beside it;
+`load_context` needs the marker and no daemon. `alloc::run_probe` checks the
+same before it starts the probe. `tests/alloc_scaling.rs` runs each probe against a `__daemon` of its own:
 `attach`, `render_append` and `render_resize` on `small` may peak at most
 1 MiB above `tail` (budgets B4 and B4a), with the totals printed, and the
 other scenarios must each raise the peak on `tail`:

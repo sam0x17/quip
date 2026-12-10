@@ -132,6 +132,32 @@ impl Guard {
         Ok(state)
     }
 
+    /// Refuses a fixture copy that the harness did not prepare or that a
+    /// daemon serves: [`Guard::check_state`] and no [`HARNESS_MARKER`]. A
+    /// process may write into such a copy itself.
+    pub fn check_copy(&self, state: &Path) -> Result<PathBuf, Error> {
+        let state = self.check_state(state)?;
+        require_marker(&state)?;
+        Ok(state)
+    }
+
+    /// Refuses a state directory that no daemon the harness started serves:
+    /// [`Guard::check_directory`], and no [`HARNESS_MARKER`] or no
+    /// `binding.json` beside it. A client that commits through the daemon
+    /// on such a directory writes only into a harness copy. The directory's
+    /// socket answers, so [`Guard::check_state`] would refuse it.
+    pub fn check_served(&self, state: &Path) -> Result<PathBuf, Error> {
+        let state = self.check_directory(state)?;
+        require_marker(&state)?;
+        if !state.join("binding.json").is_file() {
+            return Err(refuse(&format!(
+                "{} has no binding.json, so no daemon the harness started serves it",
+                state.display()
+            )));
+        }
+        Ok(state)
+    }
+
     /// Refuses a socket path that a daemon accepts connections on. A stale
     /// socket file is fine.
     pub fn check_socket(&self, socket: &Path) -> Result<(), Error> {
@@ -154,6 +180,16 @@ pub fn mark_state(state: &Path) -> io::Result<()> {
         state.join(HARNESS_MARKER),
         "State prepared by quip-perf from a synthetic fixture.\n",
     )
+}
+
+fn require_marker(state: &Path) -> Result<(), Error> {
+    if !state.join(HARNESS_MARKER).is_file() {
+        return Err(refuse(&format!(
+            "{} has no {HARNESS_MARKER}, so the harness did not prepare it",
+            state.display()
+        )));
+    }
+    Ok(())
 }
 
 fn refuse(message: &str) -> Error {
@@ -298,6 +334,50 @@ mod tests {
         assert!(message.contains("binding.json"), "{message}");
         mark_state(&state).unwrap();
         guard.check_state(&state).unwrap();
+    }
+
+    #[test]
+    fn copies_and_served_directories_need_the_harness_marker() {
+        let home = home();
+        let guard = Guard::with_home(&home.home, []).unwrap();
+        let state = home.other.join("state");
+        std::fs::create_dir(&state).unwrap();
+        // Neither kind without the marker.
+        let message = refused(guard.check_copy(&state));
+        assert!(message.contains(HARNESS_MARKER), "{message}");
+        refused(guard.check_served(&state));
+        mark_state(&state).unwrap();
+        assert_eq!(guard.check_copy(&state).unwrap(), state);
+        // A served directory also has the binding its daemon wrote.
+        let message = refused(guard.check_served(&state));
+        assert!(message.contains("binding.json"), "{message}");
+        std::fs::write(state.join("binding.json"), "{}").unwrap();
+        assert_eq!(guard.check_served(&state).unwrap(), state);
+        // A binding without the marker is a foreign daemon's.
+        std::fs::remove_file(state.join(HARNESS_MARKER)).unwrap();
+        refused(guard.check_served(&state));
+        refused(guard.check_copy(&state));
+        // A live directory is refused before either looks inside it.
+        let live = home.home.join(".quip");
+        std::fs::create_dir(&live).unwrap();
+        mark_state(&live).unwrap();
+        std::fs::write(live.join("binding.json"), "{}").unwrap();
+        let message = refused(guard.check_served(&live));
+        assert!(message.contains("overlaps"), "{message}");
+    }
+
+    #[test]
+    fn a_served_directory_may_have_a_live_socket_but_a_copy_may_not() {
+        let home = home();
+        let guard = Guard::with_home(&home.home, []).unwrap();
+        let state = home.other.join("state");
+        std::fs::create_dir(&state).unwrap();
+        mark_state(&state).unwrap();
+        std::fs::write(state.join("binding.json"), "{}").unwrap();
+        let _listener = UnixListener::bind(state.join("daemon.sock")).unwrap();
+        guard.check_served(&state).unwrap();
+        let message = refused(guard.check_copy(&state));
+        assert!(message.contains("live daemon"), "{message}");
     }
 
     #[test]

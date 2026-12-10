@@ -710,14 +710,21 @@ async fn load(counters: &dyn Counters, options: &ProbeOptions) -> Result<Measure
 /// Runs `quip_perf __alloc-probe` for `scenario` in a process of its own and
 /// reads its measurement. `options.paths` is a state directory a
 /// [`crate::daemon::DaemonProcess`] serves, or for `load_context` a copy none
-/// serves. For `export_html` without an input, this process exports the chat
-/// first, outside the probe. A masked window is returned with `masked` set;
-/// any other failure is an error.
+/// serves; this process checks them as the probe does ([`check_paths`])
+/// before it starts anything. For `export_html` without an input, this
+/// process exports the chat first, outside the probe. A masked window is
+/// returned with `masked` set; any other failure is an error.
 pub fn run_probe(
     quip_perf: &Path,
     scenario: Scenario,
     options: &ProbeOptions,
 ) -> Result<Measurement, Error> {
+    check_paths(
+        &Guard::from_environment()?,
+        scenario,
+        &options.paths.state,
+        &options.paths.config,
+    )?;
     let directory = tempfile::Builder::new()
         .prefix("quip-perf-probe-")
         .tempdir()?;
@@ -759,23 +766,25 @@ pub fn run_probe(
     }
 }
 
-/// Checks the probe's paths: a state directory outside live installations
-/// that a daemon serves when the scenario needs one, and none serves when
-/// it does not.
+/// Checks the probe's paths, outside live installations. When the scenario
+/// needs a daemon, the state directory is a copy that a daemon the harness
+/// started serves ([`Guard::check_served`]): `render_append` commits an
+/// answer through that daemon. Otherwise it is a copy the harness prepared
+/// that no daemon serves ([`Guard::check_copy`]), because the journal worker
+/// writes recovery records into it.
 pub fn check_paths(
     guard: &Guard,
     scenario: Scenario,
     state: &Path,
     config: &Path,
 ) -> Result<RuntimePaths, Error> {
-    let state = guard.check_directory(state)?;
+    let state = if scenario.needs_daemon() {
+        guard.check_served(state)?
+    } else {
+        guard.check_copy(state)?
+    };
     let config: PathBuf = guard.check_directory(config)?;
-    let paths = RuntimePaths::new(&state, &config)?;
-    if !scenario.needs_daemon() {
-        // The journal worker writes recovery records: never under a daemon.
-        guard.check_state(&state)?;
-    }
-    Ok(paths)
+    Ok(RuntimePaths::new(&state, &config)?)
 }
 
 #[cfg(test)]
