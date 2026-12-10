@@ -23,10 +23,19 @@ mod update_cli;
 use daemon_cli::DaemonAction;
 use settings_cli::SettingsAction;
 
+/// A test build with fault points says so, so a fixture can refuse a binary
+/// that would ignore its plan and the package rehearsal can prove the
+/// installed one has none.
+const VERSION: &str = if quip_types::fault::ENABLED {
+    concat!(env!("CARGO_PKG_VERSION"), " (fault-injection)")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 #[derive(Parser)]
 #[command(
     name = "quip",
-    version,
+    version = VERSION,
     about = "Local agent runtime (development build)",
     long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. On x86_64 Linux, quip setup --linux-candidate installs the experimental RTX 4090 profile. Use quip doctor to check the installation.",
     subcommand_precedence_over_arg = true
@@ -446,6 +455,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::run_shell_guard()?;
         return Ok(());
     }
+    // Test builds read their fault plan here, after the helpers above, which
+    // must never act on one. Other builds read nothing.
+    let role = match &arguments.command {
+        Some(Action::Daemon {
+            command: DaemonAction::Run(_) | DaemonAction::ServeManaged { .. },
+        }) => quip_types::fault::Role::Daemon,
+        _ => quip_types::fault::Role::Cli,
+    };
+    quip_types::fault::init_from_env(role)
+        .map_err(|error| format!("{}: {error}", quip_types::fault::FAULTS_VARIABLE))?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
