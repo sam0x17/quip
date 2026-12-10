@@ -1971,6 +1971,7 @@ mod tests {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            model_retry: None,
         }
     }
     pub(super) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {

@@ -373,6 +373,7 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
                             reason: None,
                             pause_requested: false,
                             pause_reason: None,
+                            model_retry: None,
                         }),
                     }))),
                 };
@@ -883,6 +884,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            model_retry: None,
         };
         let mut new_session = old_session.clone();
         new_session.active_branch = BranchId::new();
@@ -902,6 +904,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             reason: None,
             pause_requested: true,
             pause_reason: None,
+            model_retry: None,
         };
         let expected = new_run.clone();
 
@@ -1054,6 +1057,7 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
         partial_response: serde_json::Value::Null,
         model: None,
         usage: None,
+        failure: None,
     });
     let completed = node(NodePayload::Message(Message::text(
         Role::Assistant,
@@ -1158,6 +1162,7 @@ async fn deleting_the_attached_chat_forgets_it_and_opens_the_picker() {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            model_retry: None,
         });
         worker.input_queue = Some((branch.id, Vec::new()));
         worker.goal_refresh = Some(Instant::now());

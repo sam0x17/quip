@@ -933,6 +933,7 @@ fn actor_command(action: &ClientAction) -> bool {
             | Command::RequestRunPause { .. }
             | Command::RequestRunStopPause { .. }
             | Command::SetRunState { .. }
+            | Command::RecordModelRetry { .. }
             | Command::PrepareTool { .. }
             | Command::StartTool { .. }
             | Command::BindToolProcess { .. }

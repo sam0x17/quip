@@ -167,6 +167,7 @@ impl Fixture {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            model_retry: None,
         };
         (stream, run, request)
     }
@@ -456,6 +457,7 @@ fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
                             usage: None,
                             reason: "truncated".into(),
                             partial_response: serde_json::Value::Null,
+                            failure: None,
                         },
                     ),
                     ended(&run, 13, state),

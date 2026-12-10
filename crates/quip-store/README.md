@@ -37,6 +37,23 @@ or first process binding is rejected. A racing completion becomes `Paused`, and
 restart recovery preserves that state even when tool effects need reconciliation.
 `ResumeRun` acquires a new epoch and clears the pause request.
 
+`RecordModelRetry` is the executor's record of an automatic retry of a failed
+model request, kept on the run as `model_retry`. `Schedule` moves a running run
+to `Waiting` in the same epoch with reason `model_retry`, numbers retries in
+order (at most 10, each delay at most ten minutes, diagnostics at most 1 KiB),
+and stamps `eligible_at` from the journal clock. `Begin` returns it to `Running`
+without comparing clocks. `Succeeded` clears the record. `Fail` records the final
+failure and blocks the run in the same transaction, with the usual pause and
+stop overrides. Any other move out of `Running` or `Waiting` stamps a live record
+by its target: paused or cancelled becomes `cancelled`, interrupted becomes
+`interrupted`, blocked becomes a non-transient `failed` with the block reason,
+and completion clears it. Restart recovery applies the same rule, so a scheduled
+retry becomes an interrupted run and is never requested at startup. `ResumeRun`
+clears the record, which starts a fresh retry budget. The record lives in the
+existing run JSON, so no schema change is needed. Failed attempts are
+`InterruptedAssistant` nodes whose optional `failure` holds the bounded
+diagnostic, its transient cause, and the retry it scheduled.
+
 The store enforces these boundaries:
 
 - Session metadata revisions, branch context revisions, audit event sequences,

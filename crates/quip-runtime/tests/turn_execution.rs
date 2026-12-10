@@ -38,6 +38,8 @@ mod live;
 mod mcp;
 #[path = "turn_execution/resources.rs"]
 mod resources;
+#[path = "turn_execution/retry.rs"]
+mod retry;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
@@ -670,6 +672,14 @@ async fn invalid_start_and_direct_actor_commands_leave_no_partial_prompt() {
             id: RunId::new(),
             session_id: session.id,
             branch_id: session.active_branch,
+        }),
+        // Only the executor may schedule or settle an automatic model retry.
+        CommandRequest::new(Command::RecordModelRetry {
+            lease: RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            update: ModelRetryUpdate::Begin,
         }),
     ] {
         let error = bounded(client.request(ClientAction::Execute(Box::new(command))))

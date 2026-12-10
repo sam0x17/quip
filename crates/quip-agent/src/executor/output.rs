@@ -82,6 +82,7 @@ impl Executor {
                     usage: message.usage.clone(),
                     reason: reason.into(),
                     partial_response: serde_json::json!({"tool_calls":calls}),
+                    failure: None,
                 },
             )
             .await?;
@@ -120,6 +121,7 @@ impl Executor {
             usage: Some(partial.usage.clone()),
             reason: reason.to_owned(),
             partial_response: serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)}),
+            failure: None,
         };
         *branch = self.append(lease, branch, payload).await?;
         Ok(())

@@ -1,0 +1,173 @@
+//! The run's automatic model-retry record.
+//!
+//! Only the executor writes it, through `RecordModelRetry`. Every other move
+//! out of `Running`/`Waiting` stamps a live record by the rule in [`stamp`],
+//! so pause, stop, revoke, executor death, and restart recovery stay correct
+//! without knowing about retries.
+
+use crate::commands::{executing_run, transition_run};
+use crate::*;
+
+pub(super) fn record(
+    c: &Connection,
+    lease: RunLease,
+    update: &ModelRetryUpdate,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    match update {
+        ModelRetryUpdate::Schedule {
+            attempt,
+            max_attempts,
+            delay_ms,
+            cause,
+            error,
+        } => {
+            let mut run = executing_run(c, lease, false)?;
+            let previous = scheduled_retries(&run)?;
+            if Some(*attempt) != previous.checked_add(1) {
+                return Err(StoreError::Conflict(
+                    "model retries must be scheduled in order".into(),
+                ));
+            }
+            bounds(*attempt, *max_attempts, error)?;
+            if *delay_ms > MAX_RETRY_DELAY_MS {
+                return Err(StoreError::Invalid(
+                    "a model retry delay must not exceed ten minutes".into(),
+                ));
+            }
+            run.state = RunState::Waiting;
+            run.reason = Some("model_retry".into());
+            run.model_retry = Some(ModelRetry {
+                attempt: *attempt,
+                max_attempts: *max_attempts,
+                cause: Some(*cause),
+                error: error.clone(),
+                status: ModelRetryStatus::Scheduled {
+                    delay_ms: *delay_ms,
+                    scheduled_at: now,
+                    eligible_at: now.saturating_add(*delay_ms),
+                },
+            });
+            changed(c, run, now)
+        }
+        ModelRetryUpdate::Begin => {
+            let mut run = executing_run(c, lease, true)?;
+            let Some(retry) = run
+                .model_retry
+                .as_mut()
+                .filter(|retry| matches!(retry.status, ModelRetryStatus::Scheduled { .. }))
+            else {
+                return Err(StoreError::Conflict(
+                    "no model retry is scheduled for this run".into(),
+                ));
+            };
+            if run.state != RunState::Waiting {
+                return Err(StoreError::Conflict(
+                    "a scheduled model retry must be waiting".into(),
+                ));
+            }
+            // The executor sleeps on a monotonic clock. Comparing with
+            // `eligible_at` here would let wall-clock skew wedge the run.
+            retry.status = ModelRetryStatus::Requesting { started_at: now };
+            run.state = RunState::Running;
+            run.reason = None;
+            changed(c, run, now)
+        }
+        ModelRetryUpdate::Succeeded => {
+            let mut run = executing_run(c, lease, false)?;
+            if run.model_retry.take().is_none() {
+                return Ok(CommandResult::Run(run));
+            }
+            changed(c, run, now)
+        }
+        ModelRetryUpdate::Fail {
+            attempt,
+            max_attempts,
+            cause,
+            error,
+            reason,
+        } => {
+            let mut run = executing_run(c, lease, false)?;
+            let previous = scheduled_retries(&run)?;
+            if *attempt != previous {
+                return Err(StoreError::Conflict(
+                    "a model failure must report the retries already scheduled".into(),
+                ));
+            }
+            bounds(*attempt, *max_attempts, error)?;
+            run.model_retry = Some(ModelRetry {
+                attempt: *attempt,
+                max_attempts: *max_attempts,
+                cause: *cause,
+                error: error.clone(),
+                status: ModelRetryStatus::Failed {
+                    final_transient: cause.is_some(),
+                },
+            });
+            transition_run(c, &mut run, RunState::Blocked, Some(reason.clone()), now)?;
+            Ok(CommandResult::Run(run))
+        }
+    }
+}
+
+/// The stamping rule for a run that has just left `Running`/`Waiting`. A live
+/// record (scheduled or requesting) records how the retry ended; a record
+/// already stamped by `Fail` is kept.
+pub(super) fn stamp(run: &mut Run) {
+    let Some(retry) = run.model_retry.as_mut().filter(|retry| retry.is_live()) else {
+        return;
+    };
+    retry.status = match run.state {
+        RunState::Paused | RunState::Cancelled => ModelRetryStatus::Cancelled,
+        RunState::Interrupted => ModelRetryStatus::Interrupted,
+        RunState::Blocked => {
+            if let Some(reason) = &run.reason {
+                retry.error = bound_retry_error(reason);
+            }
+            ModelRetryStatus::Failed {
+                final_transient: false,
+            }
+        }
+        RunState::Completed => {
+            run.model_retry = None;
+            return;
+        }
+        RunState::Running | RunState::Waiting => return,
+    };
+}
+
+/// Retries already scheduled for the request in progress. A running run's
+/// record is absent or describes the retried request it is sending.
+fn scheduled_retries(run: &Run) -> Result<u32> {
+    match &run.model_retry {
+        None => Ok(0),
+        Some(ModelRetry {
+            attempt,
+            status: ModelRetryStatus::Requesting { .. },
+            ..
+        }) => Ok(*attempt),
+        Some(_) => Err(StoreError::Conflict(
+            "the run's retry record does not describe a request in progress".into(),
+        )),
+    }
+}
+
+fn bounds(attempt: u32, max_attempts: u32, error: &str) -> Result<()> {
+    if attempt > max_attempts || max_attempts > MAX_MODEL_RETRIES {
+        return Err(StoreError::Invalid(format!(
+            "a model retry needs attempt <= max_attempts <= {MAX_MODEL_RETRIES}"
+        )));
+    }
+    if error.len() > MAX_RETRY_ERROR_BYTES {
+        return Err(StoreError::Invalid(
+            "a model retry diagnostic must not exceed 1 KiB".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn changed(c: &Connection, run: Run, now: TimestampMs) -> Result<CommandResult> {
+    put_run(c, &run)?;
+    emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+    Ok(CommandResult::Run(run))
+}

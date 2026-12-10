@@ -11,7 +11,14 @@ Content blocks distinguish text, reasoning, tool calls, images, blob-backed text
 resources, and loaded skills with source provenance. `TextBlobKind` keeps full
 assistant text separate from reasoning when clients retrieve saved output.
 Interrupted assistant output remains visible diagnostic history and cannot
-authorize tool execution.
+authorize tool execution. A failed model attempt carries an optional
+`AttemptFailure`, and a run's optional `ModelRetry` describes an automatic retry
+of its failed model request: the attempt, the policy ceiling, the
+`TransientCause`, the bounded diagnostic, and whether the retry is scheduled,
+requesting, failed, cancelled, or interrupted. Clients render a backoff's
+countdown from its `eligible_at` timestamp. Unknown causes and statuses from a
+newer Quip decode as `Unknown`, and older records without these fields load
+unchanged.
 
 `TurnPreview` and `PreviewCursor` describe bounded, temporary model progress for
 a particular run lease. A preview is a snapshot; its partial tool arguments are

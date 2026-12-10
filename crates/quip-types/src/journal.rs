@@ -82,6 +82,10 @@ pub struct Run {
     /// A deliberate runtime stop keeps its reason through cleanup and recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// Automatic retry state of the pending model request. Older journals and
+    /// clients omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_retry: Option<ModelRetry>,
 }
 
 fn is_false(value: &bool) -> bool {

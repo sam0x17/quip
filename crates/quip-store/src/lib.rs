@@ -16,6 +16,7 @@ mod error;
 mod goals;
 mod input_queue;
 mod migration;
+mod model_retry;
 mod pi_import;
 mod schema;
 mod session_stats;
@@ -483,6 +484,8 @@ impl Store {
                         }
                         .into(),
                     );
+                    // A scheduled retry is never resumed at startup (Q1).
+                    model_retry::stamp(&mut run);
                 }
                 put_run(&tx, &run)?;
                 emit(&tx, run.session_id, Event::RunChanged(run.clone()), now)?;
@@ -552,7 +555,13 @@ fn execute_command(
         || (after == before
             && !matches!(
                 request.command,
-                Command::NavigateTree { .. } | Command::TakeQueuedInputs { .. }
+                Command::NavigateTree { .. }
+                    | Command::TakeQueuedInputs { .. }
+                    // Success without a retry record changes nothing.
+                    | Command::RecordModelRetry {
+                        update: ModelRetryUpdate::Succeeded,
+                        ..
+                    }
             ))
     {
         return Err(StoreError::Corrupt(
