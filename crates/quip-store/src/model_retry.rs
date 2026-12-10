@@ -29,6 +29,11 @@ pub(super) fn record(
                     "model retries must be scheduled in order".into(),
                 ));
             }
+            if *attempt > *max_attempts {
+                return Err(StoreError::Invalid(
+                    "a scheduled model retry must not exceed its ceiling".into(),
+                ));
+            }
             bounds(*attempt, *max_attempts, error)?;
             if *delay_ms > MAX_RETRY_DELAY_MS {
                 return Err(StoreError::Invalid(
@@ -94,6 +99,9 @@ pub(super) fn record(
                     "a model failure must report the retries already scheduled".into(),
                 ));
             }
+            // The policy is sampled at every failure, so a ceiling lowered or
+            // disabled during a retried request may fall below the retries
+            // already scheduled (Pi's final `attempt >= maxAttempts`).
             bounds(*attempt, *max_attempts, error)?;
             run.model_retry = Some(ModelRetry {
                 attempt: *attempt,
@@ -153,9 +161,9 @@ fn scheduled_retries(run: &Run) -> Result<u32> {
 }
 
 fn bounds(attempt: u32, max_attempts: u32, error: &str) -> Result<()> {
-    if attempt > max_attempts || max_attempts > MAX_MODEL_RETRIES {
+    if attempt > MAX_MODEL_RETRIES || max_attempts > MAX_MODEL_RETRIES {
         return Err(StoreError::Invalid(format!(
-            "a model retry needs attempt <= max_attempts <= {MAX_MODEL_RETRIES}"
+            "a model retry needs attempt and max_attempts of at most {MAX_MODEL_RETRIES}"
         )));
     }
     if error.len() > MAX_RETRY_ERROR_BYTES {

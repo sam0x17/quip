@@ -43,7 +43,9 @@ pub enum TransientCause {
 pub struct ModelRetry {
     /// Retries scheduled for the current request; 0 when none were scheduled.
     pub attempt: u32,
-    /// Policy ceiling sampled at the latest update (Pi's `maxAttempts`).
+    /// Policy ceiling sampled at the latest update (Pi's `maxAttempts`). A
+    /// final failure may record a ceiling below `attempt` when the policy was
+    /// lowered or disabled during the retried request.
     pub max_attempts: u32,
     /// Cause of the latest failure; `None` when that failure was not transient.
     #[serde(default, skip_serializing_if = "Option::is_none")]

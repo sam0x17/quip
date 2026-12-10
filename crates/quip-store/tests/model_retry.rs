@@ -378,6 +378,87 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
 }
 
 #[test]
+fn a_final_failure_may_report_a_ceiling_lowered_during_the_retried_request() {
+    // The policy is sampled at every failure: retries were disabled while the
+    // first retry was in flight, so its failure is final at attempt 1 of 0.
+    let (_directory, mut store, run) = fixture();
+    retrying(&mut store, &run, true);
+    let failed = at(
+        &mut store,
+        update(
+            run.lease(),
+            ModelRetryUpdate::Fail {
+                attempt: 1,
+                max_attempts: 0,
+                cause: Some(TransientCause::ServerError),
+                error: "Service Unavailable".into(),
+                reason: "Backend: Service Unavailable".into(),
+            },
+        ),
+        3_000,
+    );
+    assert_eq!(failed.state, RunState::Blocked);
+    assert_eq!(
+        failed.model_retry,
+        Some(ModelRetry {
+            attempt: 1,
+            max_attempts: 0,
+            cause: Some(TransientCause::ServerError),
+            error: "Service Unavailable".into(),
+            status: ModelRetryStatus::Failed {
+                final_transient: true,
+            },
+        })
+    );
+
+    // A lowered ceiling after two retries works the same way.
+    let (_directory, mut store, run) = fixture();
+    retrying(&mut store, &run, true);
+    at(&mut store, schedule(run.lease(), 2, 4_000), 3_000);
+    at(
+        &mut store,
+        update(run.lease(), ModelRetryUpdate::Begin),
+        7_000,
+    );
+    let failed = at(
+        &mut store,
+        update(
+            run.lease(),
+            ModelRetryUpdate::Fail {
+                attempt: 2,
+                max_attempts: 1,
+                cause: Some(TransientCause::Timeout),
+                error: "model response headers timed out".into(),
+                reason: "Transport: model response headers timed out".into(),
+            },
+        ),
+        8_000,
+    );
+    let retry = failed.model_retry.unwrap();
+    assert_eq!((retry.attempt, retry.max_attempts), (2, 1));
+
+    // Scheduling still needs the retry within its ceiling.
+    let (_directory, mut store, run) = fixture();
+    retrying(&mut store, &run, true);
+    assert!(matches!(
+        refused(
+            &mut store,
+            update(
+                run.lease(),
+                ModelRetryUpdate::Schedule {
+                    attempt: 2,
+                    max_attempts: 1,
+                    delay_ms: 4_000,
+                    cause: TransientCause::ServerError,
+                    error: String::new(),
+                },
+            ),
+        ),
+        StoreError::Invalid(_)
+    ));
+}
+
+#[test]
 fn leaving_running_or_waiting_stamps_a_live_retry_by_its_target_state() {
     for (target, begin, expected) in [
         (RunState::Paused, false, Some(ModelRetryStatus::Cancelled)),
