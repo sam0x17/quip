@@ -1204,6 +1204,13 @@ Alt+Down. In addition, a key such as `!` that a terminal types with
 Shift also matches when the terminal reports the Shift, which Pi's CSI-u
 reading does not.
 
+At startup the terminal reads `keybindings.toml` or `keybindings.json` from the
+config directory, or else Pi's `keybindings.json` from its agent directory
+(`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). It notes each entry Pi would
+ignore, and each key that two actions on the same screen both claim when the
+file set one of them. Key handling does not read this keymap yet, so the file
+has no effect.
+
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.
 Passing CPU-only CI makes no claim about the Mac's 1M-token profile or Linux

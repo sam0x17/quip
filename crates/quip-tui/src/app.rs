@@ -19,8 +19,10 @@ use crate::{
     LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
+    keymap::{Keymap, Platform},
     network::{self, Action, PickerRow, Update},
     palette::{self, Probe},
+    presentation,
     terminal::TerminalGuard,
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
@@ -113,7 +115,12 @@ pub(crate) async fn run(
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
-    // Resolve display preferences before the first frame, including on resume.
+    // Key bindings and display preferences apply before the first frame, including on resume.
+    let platform = Platform::detect();
+    app.keymap = Keymap::defaults(platform);
+    if let Some(paths) = &app.paths {
+        app.apply_keybindings(presentation::load(paths, platform).keybindings);
+    }
     if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
         && let Ok(snapshot) = source.open(paths)
     {
@@ -434,6 +441,16 @@ struct App {
     reports: palette::Reports,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
+    /// Pi's keybinding actions and their keys. Key handling and the header's
+    /// `[Keybinding issues]` read these next; until then the app only holds them.
+    #[allow(dead_code)]
+    keymap: Keymap,
+    /// The keybinding file the keymap came from.
+    #[allow(dead_code)]
+    keybinding_file: Option<PathBuf>,
+    /// What is wrong with the keybinding file.
+    #[allow(dead_code)]
+    keybinding_issues: Vec<String>,
 }
 
 impl Default for App {
@@ -503,11 +520,27 @@ impl Default for App {
             view: render::TranscriptView::default(),
             reports: palette::Reports::default(),
             truecolor: false,
+            // `run` replaces this with the detected platform's keymap before the first frame.
+            keymap: Keymap::defaults(Platform::default()),
+            keybinding_file: None,
+            keybinding_issues: Vec::new(),
         }
     }
 }
 
 impl App {
+    /// Use a freshly read keybinding file. A file that cannot be read keeps the current keymap
+    /// (the platform's defaults at startup) and becomes the last issue.
+    fn apply_keybindings(&mut self, loaded: presentation::Keybindings) {
+        let mut issues = loaded.issues;
+        match loaded.keymap {
+            Ok(keymap) => self.keymap = keymap,
+            Err(error) => issues.push(error),
+        }
+        self.keybinding_file = loaded.path;
+        self.keybinding_issues = issues;
+    }
+
     /// Apply the terminal's color reports when they changed. Returns whether the styles did.
     fn take_palette(&mut self, probe: &mut Probe) -> bool {
         let Some(reports) = probe.take_changed() else {
@@ -4365,5 +4398,43 @@ mod tests {
             truncated: false,
         }));
         assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn keybindings_load_and_a_broken_file_keeps_the_current_keymap() {
+        let raw = |app: &App, action: crate::keymap::Action| -> Vec<String> {
+            app.keymap
+                .keys(action)
+                .iter()
+                .map(|key| key.raw().to_owned())
+                .collect()
+        };
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("keybindings.json");
+        std::fs::write(&file, r#"{"app.exit": "ctrl+q", "app.clear": 5}"#).unwrap();
+        let mut app = App::default();
+        let platform = Platform::default();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+q"]);
+        assert_eq!(raw(&app, crate::keymap::Action::AppClear), ["ctrl+c"]);
+        assert_eq!(app.keybinding_file.as_deref(), Some(file.as_path()));
+        assert_eq!(
+            app.keybinding_issues,
+            [r#""app.clear": expected a key or a list of keys; using the default"#]
+        );
+
+        std::fs::write(&file, r#"{"app.exit": "ctrl+w",}"#).unwrap();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+q"]);
+        assert_eq!(
+            app.keybinding_issues,
+            ["trailing comma at line 1 column 23"]
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+d"]);
+        assert_eq!(app.keybinding_file, None);
+        assert!(app.keybinding_issues.is_empty());
     }
 }

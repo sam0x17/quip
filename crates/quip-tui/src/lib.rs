@@ -13,6 +13,7 @@ mod keymap;
 mod markdown;
 mod network;
 mod palette;
+mod presentation;
 pub mod settings;
 mod terminal;
 mod theme;
