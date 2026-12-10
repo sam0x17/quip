@@ -87,6 +87,10 @@ it builds against the published `quip-tools` SDK like any other extension.
 2. **Changelog.** Move the entries under `## [Unreleased]` in
    `CHANGELOG.md` into a new `## [X.Y.Z] - YYYY-MM-DD` section, leave an empty
    `## [Unreleased]` above it, and update the comparison links at the bottom.
+   If the version's section already exists, as `## [0.1.0] - Unreleased` did,
+   replace `Unreleased` with the release date (YYYY-MM-DD) instead. Use
+   absolute `https://github.com/sam0x17/quip/...` URLs in the section: step 6
+   copies it into the GitHub release, where relative links do not resolve.
 
 3. **Commit and check.** Commit both as `Release X.Y.Z`, push it to `main`,
    and wait for the Checks workflow to pass. Then rehearse the packages and the
@@ -136,7 +140,8 @@ it builds against the published `quip-tools` SDK like any other extension.
    ```
 
 6. **GitHub release.** Mirror the crates.io release with the same tag and the
-   changelog section as its notes. Keep `--prerelease` until 1.0:
+   changelog section as its notes, which is why its links must be absolute.
+   Keep `--prerelease` until 1.0:
 
    ```sh
    awk '/^## \[X.Y.Z\]/{found=1; next} found && /^## \[/{exit} found' CHANGELOG.md > /tmp/quip-notes.md

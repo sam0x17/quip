@@ -11,7 +11,8 @@ journal format or the library APIs.
 ## [0.1.0] - Unreleased
 
 The first release on crates.io, published to reserve the crate names. It is a
-pre-release of the current build; [implementation progress](docs/progress.md)
+pre-release of the current build;
+[implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md)
 records what has been verified and which release gates remain open.
 
 ### Added
