@@ -8,7 +8,7 @@ mod linux_download;
 mod mac_download;
 
 pub use linux_download::{
-    LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxModelFiles,
+    LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxFileBytes, LinuxModelFiles,
     linux_download_manifest, linux_model_files,
 };
 pub use mac_download::mac_download_manifest;

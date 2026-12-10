@@ -98,6 +98,8 @@
           "quantization": "Q3_K_M",
           "file": "Qwen4-35B-A3B-Q3_K_M.gguf",
           "bytes": 29715747104,
+          "gpu_resident_bytes": 17644137984,
+          "gpu_resident_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: every tensor except per_layer_token_embd and token_embd",
           "sha256": "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713",
           "download_url": "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-Q3_K_M.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
@@ -116,6 +118,8 @@
           "quantization": "F16",
           "file": "mmproj-Qwen4-35B-A3B-f16.gguf",
           "bytes": 899283168,
+          "gpu_resident_bytes": 899263424,
+          "gpu_resident_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: every projector tensor",
           "sha256": "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
           "download_url": "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/mmproj-Qwen4-35B-A3B-f16.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
@@ -134,6 +138,8 @@
           "quantization": "Q3_K_M",
           "file": "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
           "bytes": 29715747712,
+          "gpu_resident_bytes": 17644137984,
+          "gpu_resident_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: every tensor except per_layer_token_embd and token_embd",
           "sha256": "f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13",
           "download_url": "https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF/resolve/e5f9144f581c49e996fcd679039991ca77d894e1/OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
@@ -152,6 +158,8 @@
           "quantization": "F16",
           "file": "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
           "bytes": 899283680,
+          "gpu_resident_bytes": 899263424,
+          "gpu_resident_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: every projector tensor",
           "sha256": "7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186",
           "download_url": "https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF/resolve/e5f9144f581c49e996fcd679039991ca77d894e1/mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"

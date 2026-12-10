@@ -8,13 +8,52 @@ pub const LINUX_PROJECTOR_QUANTIZATION: &str = "F16";
 pub struct LinuxModelFiles {
     pub weights: &'static str,
     pub projector: &'static str,
+    pub weights_bytes: LinuxFileBytes,
+    pub projector_bytes: LinuxFileBytes,
+}
+
+/// Byte counts of one pinned GGUF file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxFileBytes {
+    /// Exact file length, as pinned for download verification.
+    pub size: u64,
+    /// Tensor bytes llama.cpp places on the GPU with full offload. The rest of
+    /// the file (metadata, the host-side PLE table and token embedding) stays
+    /// in host memory.
+    pub gpu_resident: u64,
+}
+
+impl LinuxFileBytes {
+    /// File bytes that stay in host memory with full offload, an upper bound
+    /// on the host-side tensors.
+    pub fn host_resident(self) -> u64 {
+        self.size.saturating_sub(self.gpu_resident)
+    }
 }
 
 struct PinnedFile {
     path: &'static str,
     size: u64,
     sha256: &'static str,
+    gpu_resident_bytes: u64,
 }
+
+impl PinnedFile {
+    fn bytes(&self) -> LinuxFileBytes {
+        LinuxFileBytes {
+            size: self.size,
+            gpu_resident: self.gpu_resident_bytes,
+        }
+    }
+}
+
+// GPU-resident bytes come from a header-only GGUF tensor accounting of the
+// verified files on the RTX 4090 qualification host (2026-12-09). Every
+// Q3_K_M tensor except `per_layer_token_embd` (the 10,986.6 MiB PLE table)
+// and `token_embd` is placed on the GPU: 16,826.8 MiB. The F16 projector's
+// tensors all go to the GPU: 857.6 MiB. Both variants share these layouts.
+const Q3_K_M_GPU_RESIDENT_BYTES: u64 = 17_644_137_984;
+const F16_PROJECTOR_GPU_RESIDENT_BYTES: u64 = 899_263_424;
 
 struct PinnedFiles {
     weights: PinnedFile,
@@ -28,11 +67,13 @@ const ABLITERATED: PinnedFiles = PinnedFiles {
         path: "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
         size: 29_715_747_712,
         sha256: "f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13",
+        gpu_resident_bytes: Q3_K_M_GPU_RESIDENT_BYTES,
     },
     projector: PinnedFile {
         path: "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
         size: 899_283_680,
         sha256: "7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186",
+        gpu_resident_bytes: F16_PROJECTOR_GPU_RESIDENT_BYTES,
     },
 };
 
@@ -41,11 +82,13 @@ const STANDARD: PinnedFiles = PinnedFiles {
         path: "Qwen4-35B-A3B-Q3_K_M.gguf",
         size: 29_715_747_104,
         sha256: "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713",
+        gpu_resident_bytes: Q3_K_M_GPU_RESIDENT_BYTES,
     },
     projector: PinnedFile {
         path: "mmproj-Qwen4-35B-A3B-f16.gguf",
         size: 899_283_168,
         sha256: "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
+        gpu_resident_bytes: F16_PROJECTOR_GPU_RESIDENT_BYTES,
     },
 };
 
@@ -56,12 +99,15 @@ fn pinned_files(variant: ModelVariant) -> &'static PinnedFiles {
     }
 }
 
-/// Return the GGUF weights and projector filenames relative to the model directory.
+/// Return the GGUF weights and projector filenames relative to the model
+/// directory, with their pinned sizes and GPU-resident bytes.
 pub fn linux_model_files(entry: &CatalogEntry) -> LinuxModelFiles {
     let files = pinned_files(entry.variant);
     LinuxModelFiles {
         weights: files.weights.path,
         projector: files.projector.path,
+        weights_bytes: files.weights.bytes(),
+        projector_bytes: files.projector.bytes(),
     }
 }
 
@@ -118,6 +164,39 @@ mod tests {
     }
 
     #[test]
+    fn pinned_files_record_the_bytes_full_offload_puts_on_the_gpu() {
+        const MIB: f64 = 1024.0 * 1024.0;
+        for entry in MODEL_CATALOG {
+            let files = linux_model_files(&entry);
+            let manifest = linux_download_manifest(&entry).unwrap();
+            assert_eq!(files.weights_bytes.gpu_resident, 17_644_137_984);
+            assert_eq!(files.projector_bytes.gpu_resident, 899_263_424);
+            // The figures the 2026-12-09 qualification reports.
+            let mib = |bytes: u64| (bytes as f64 / MIB * 10.0).round() / 10.0;
+            assert_eq!(mib(files.weights_bytes.gpu_resident), 16_826.8);
+            assert_eq!(mib(files.projector_bytes.gpu_resident), 857.6);
+            // The host-side remainder holds the 10,986.6 MiB PLE table and the
+            // 515.3 MiB token embedding plus a little metadata.
+            assert!((11_501..11_513).contains(&(files.weights_bytes.host_resident() >> 20)));
+            assert!(files.projector_bytes.host_resident() < 1 << 20);
+            // Download pins are unchanged: the manifest carries sizes and
+            // digests only.
+            for (path, bytes) in [
+                (files.weights, files.weights_bytes),
+                (files.projector, files.projector_bytes),
+            ] {
+                let artifact = manifest
+                    .artifacts()
+                    .iter()
+                    .find(|artifact| artifact.path() == path)
+                    .unwrap();
+                assert_eq!(artifact.size(), bytes.size);
+                assert!(bytes.gpu_resident < bytes.size);
+            }
+        }
+    }
+
+    #[test]
     fn rejects_a_changed_revision_or_model_variant() {
         let mut entry = MODEL_CATALOG[0];
         entry.linux_candidate.model_artifact.revision = "another-revision";
@@ -147,6 +226,9 @@ mod tests {
         quantization: String,
         file: String,
         bytes: u64,
+        // Recorded only for files that were accounted on the qualification host.
+        #[serde(default)]
+        gpu_resident_bytes: Option<u64>,
         sha256: String,
         download_url: String,
     }
@@ -178,12 +260,18 @@ mod tests {
             assert_eq!(pin.revision, recorded.revision);
             let manifest = linux_download_manifest(&entry).unwrap();
             let files = linux_model_files(&entry);
-            for (role, quantization, path) in [
-                ("weights", LINUX_WEIGHTS_QUANTIZATION, files.weights),
+            for (role, quantization, path, bytes) in [
+                (
+                    "weights",
+                    LINUX_WEIGHTS_QUANTIZATION,
+                    files.weights,
+                    files.weights_bytes,
+                ),
                 (
                     "vision_projector",
                     LINUX_PROJECTOR_QUANTIZATION,
                     files.projector,
+                    files.projector_bytes,
                 ),
             ] {
                 let expected = recorded
@@ -200,6 +288,8 @@ mod tests {
                 assert_eq!(actual.size(), expected.bytes);
                 assert_eq!(actual.sha256(), expected.sha256);
                 assert_eq!(resolver_url(pin, path), expected.download_url);
+                assert_eq!(expected.gpu_resident_bytes, Some(bytes.gpu_resident));
+                assert_eq!(expected.bytes, bytes.size);
             }
         }
     }
