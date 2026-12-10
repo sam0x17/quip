@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ephemeral::EphemeralChats, journal::JournalHandle};
-use quip_store::StoreError;
+use quip_store::{BlobStore, StoreError};
 use quip_types::*;
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
 use tokio::time::timeout;
@@ -10,12 +10,15 @@ const WAIT: Duration = Duration::from_secs(5);
 /// A journal served by `run_jobs` over an in-memory store, as the daemon
 /// serves its own.
 fn worker() -> (JournalHandle, Arc<CommitBus>, JoinHandle<()>) {
+    worker_over(Store::in_memory().unwrap())
+}
+
+fn worker_over(mut store: Store) -> (JournalHandle, Arc<CommitBus>, JoinHandle<()>) {
     let (sender, mut jobs) = mpsc::channel::<Job>(8);
     let commits = Arc::new(CommitBus::default());
     let worker_commits = commits.clone();
     let (ready, started) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
-        let mut store = Store::in_memory().unwrap();
         worker_commits.publish(&store);
         ready.send(()).unwrap();
         run_jobs(&mut store, &mut jobs, &worker_commits);
@@ -138,31 +141,72 @@ async fn a_chat_created_after_its_watcher_arrives_wakes_it() {
     assert_eq!(*commits.borrow_and_update(), created.last_event);
 }
 
-#[test]
-fn a_rolled_back_job_wakes_nobody_and_the_commit_reusing_its_sequence_does() {
-    let bus = CommitBus::default();
-    bus.publish_with(|| Ok(9), no_heads);
-    let rolled_back = SessionId::new();
-    let committed = SessionId::new();
-    let rolled_back_commits = bus.watch(rolled_back);
-    let mut committed_commits = bus.watch(committed);
-    // A job inserted event 10 for one chat, then rolled back: the committed
-    // journal still ends at 9.
-    bus.publish_with(|| Ok(9), no_heads);
+#[tokio::test]
+async fn a_rolled_back_job_wakes_nobody_and_the_commit_reusing_its_sequence_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("journal.sqlite3")).unwrap();
+    let (journal, bus, _worker) = worker_over(store);
+    let committed = create(&journal).await;
+    // The journal ends with the rolled-back chat's own event, so reporting
+    // the event at the cursor would wake it too.
+    let rolled_back = create(&journal).await;
+    settle(&journal).await;
+    let cursor = journal
+        .call(|store| store.last_event_sequence())
+        .await
+        .unwrap();
+    let rolled_back_commits = journal.watch_commits(rolled_back);
+    let mut committed_commits = journal.watch_commits(committed);
+
+    // One job inserts an event for one chat, then its transaction fails and
+    // rolls back.
+    let revision = journal
+        .call(move |store| store.get_session(rolled_back))
+        .await
+        .unwrap()
+        .metadata_revision;
+    let request = CommandRequest::new(Command::RenameSession {
+        session_id: rolled_back,
+        expected_revision: revision,
+        name: "never saved".into(),
+    });
+    let (inserted, failed) = journal
+        .call(move |store| {
+            let mut inserted = None;
+            let failed = store.execute_goal_operation(
+                &BlobStore::in_memory(),
+                CommandId::new(),
+                &"rolled back",
+                1000,
+                |operation| {
+                    inserted = Some(operation.execute_command(&request)?.outcome.first_event);
+                    Err(StoreError::Conflict(
+                        "injected failure after the insert".into(),
+                    ))
+                },
+            );
+            Ok((inserted, failed.err()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(inserted, Some(cursor + 1));
+    assert!(matches!(failed, Some(StoreError::Conflict(_))));
+    settle(&journal).await;
     assert!(!rolled_back_commits.has_changed().unwrap());
     assert!(!committed_commits.has_changed().unwrap());
-    // The next job commits 10 for the other chat.
-    bus.publish_with(
-        || Ok(10),
-        |after| {
-            assert_eq!(after, 9);
-            Ok(vec![(committed, 10)])
-        },
-    );
-    assert!(committed_commits.has_changed().unwrap());
-    assert_eq!(*committed_commits.borrow_and_update(), 10);
+    assert_eq!(state(&bus), (Some(cursor), 2));
+
+    // The next job commits the same number for the other chat.
+    let renamed = rename(&journal, committed, "saved").await;
+    assert_eq!(renamed.first_event, cursor + 1);
+    timeout(WAIT, committed_commits.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*committed_commits.borrow_and_update(), renamed.last_event);
+    settle(&journal).await;
     assert!(!rolled_back_commits.has_changed().unwrap());
-    assert_eq!(state(&bus), (Some(10), 2));
+    assert_eq!(state(&bus), (Some(renamed.last_event), 2));
 }
 
 #[test]
