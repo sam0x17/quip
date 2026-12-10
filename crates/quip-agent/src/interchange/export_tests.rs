@@ -799,3 +799,50 @@ fn a_chat_with_nothing_to_export_is_refused() {
     .unwrap_err();
     assert!(matches!(error, ExportError::Empty));
 }
+
+#[test]
+fn the_chat_name_is_redacted_and_kept_to_one_short_line() {
+    let sentinel = "sk-ant-api03-SENTINELSENTINELSENTINEL0123456789";
+    let secrets = KnownSecrets::from_vars([("ANTHROPIC_API_KEY", sentinel)]);
+    let token = format!("ghp_{}", "T".repeat(36));
+    let name = format!(
+        "debug key {sentinel}\n\u{1b}[2J and {token} {}",
+        "long ".repeat(60)
+    );
+    let shown = export_name(&name, &secrets);
+    assert!(shown.starts_with("debug key <redacted:ANTHROPIC_API_KEY> [2J and <redacted> long"));
+    assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    assert_eq!(shown.chars().count(), EXPORT_NAME_CHARS + 1);
+    assert!(shown.ends_with('…'));
+    for (agent, capacity) in [
+        (ExternalAgent::ClaudeCode, claude_capacity()),
+        (ExternalAgent::Codex, codex_capacity()),
+    ] {
+        for (nodes, budget) in [
+            (small_chat().nodes, None),
+            (long_chat(40).nodes, Some(10_000)),
+        ] {
+            let policy = FitPolicy::with_fill(0.5, budget).unwrap();
+            let mut named = request(agent, &nodes, &capacity, policy, &secrets);
+            named.chat_name = &name;
+            let rendered = render_export(&named).unwrap();
+            assert!(rendered.stats.redactions >= 1);
+            let text = match &rendered.document {
+                ExportDocument::Claude(entries) => {
+                    String::from_utf8(claude_bytes(entries)).unwrap()
+                }
+                ExportDocument::Codex(turns) => {
+                    assert_eq!(
+                        turns[0].prompt.lines().next().unwrap(),
+                        format!("Continued from Quip: {shown}")
+                    );
+                    String::from_utf8(codex_bytes(turns)).unwrap()
+                }
+            };
+            assert!(!text.contains("SENTINEL"), "{agent:?}");
+            assert!(!text.contains(&token), "{agent:?}");
+            assert!(!text.contains("\\u001b"), "{agent:?}");
+            assert!(text.contains(&format!("continues Quip chat \\\"{shown}\\\"")));
+        }
+    }
+}

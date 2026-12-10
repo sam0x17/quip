@@ -295,8 +295,9 @@ struct Chat {
     first_answer: NodeId,
 }
 
-/// A chat whose snapshot holds a credential, and whose history holds the
-/// output of a tool that printed the environment it ran with.
+/// A chat whose snapshot holds a credential, and whose name and history hold
+/// it too: the history as the output of a tool that printed the environment
+/// it ran with.
 async fn chat(fixture: &Fixture, client: &mut Client) -> Chat {
     let environment =
         fixture.environment(&[("ANTHROPIC_API_KEY", SENTINEL), ("PATH", "/usr/bin:/bin")]);
@@ -307,7 +308,7 @@ async fn chat(fixture: &Fixture, client: &mut Client) -> Chat {
             branch_id: BranchId::new(),
             parent_id: None,
             cwd: fixture.work.to_str().unwrap().into(),
-            name: "Export check".into(),
+            name: format!("Export check {SENTINEL}"),
             environment: Some(environment),
         },
     )
@@ -467,7 +468,10 @@ async fn claude_exports_write_a_new_session_once_and_retries_write_nothing() {
     );
     assert_eq!(transcript.cwd.as_deref(), fixture.work.to_str());
     assert_eq!(transcript.version.as_deref(), Some("2.1.340"));
-    assert_eq!(transcript.title.as_deref(), Some("Export check"));
+    assert_eq!(
+        transcript.title.as_deref(),
+        Some("Export check <redacted:ANTHROPIC_API_KEY>")
+    );
     assert!(!transcript.entries.is_empty());
     assert_eq!(
         resume_command(&resolved, &prepared, Some(&written)),
@@ -648,6 +652,10 @@ async fn codex_exports_stamp_the_configured_provider_in_dated_folders() {
     assert_eq!(mode(&fixture.root.join("codex/sessions/2026/12/09")), 0o700);
     let bytes = fs::read(&written.path).unwrap();
     assert!(!contains(&bytes, SENTINEL));
+    assert!(contains(
+        &bytes,
+        "Continued from Quip: Export check <redacted:ANTHROPIC_API_KEY>"
+    ));
     let rollout = codex_read::read(&bytes, &Default::default()).unwrap();
     assert_eq!(rollout.meta.model_provider.as_deref(), Some("lb"));
     assert_eq!(

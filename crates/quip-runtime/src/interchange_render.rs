@@ -15,8 +15,8 @@ use crate::{
     transfer::{StagedFile, TransferServices, blocking},
 };
 use quip_agent::interchange::export::{
-    ExportDocument, ExportError, ExportRequest, RenderedExport, drop_in_flight_step, render_export,
-    strip_model_prefix,
+    ExportDocument, ExportError, ExportRequest, RenderedExport, drop_in_flight_step, export_name,
+    render_export, strip_model_prefix,
 };
 use quip_external_session::{claude::write as claude, codex::write as codex};
 use quip_store::Store;
@@ -298,8 +298,8 @@ pub(crate) async fn export(
             ExportError::Budget(error) => budget_error(error, &request),
             ExportError::Empty => invalid("The chat has no conversation to export."),
         })?;
-        let title =
-            Some(known.redact(&session.name).into_owned()).filter(|title| !title.trim().is_empty());
+        // The same redacted single line the note names the chat by.
+        let title = Some(export_name(&session.name, &known)).filter(|title| !title.is_empty());
         let written = write(&request, title, &rendered)?;
         let length = written.bytes.len() as u64;
         if length > MAX_SESSION_EXPORT_BYTES {

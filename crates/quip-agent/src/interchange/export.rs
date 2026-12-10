@@ -63,6 +63,9 @@ pub const ARGUMENT_VALUE_CHARS: usize = 300;
 /// A clipped output keeps a tail of at most this many characters.
 pub const OUTPUT_TAIL_CHARS: usize = 600;
 
+/// An exported chat name keeps at most this many characters.
+pub const EXPORT_NAME_CHARS: usize = 120;
+
 /// Where the complete history is, for clipped requests.
 const PLACE: &str = "the Quip chat";
 
@@ -77,6 +80,8 @@ pub struct ExportRequest<'a> {
     pub capacity: &'a TargetCapacity,
     pub policy: FitPolicy,
     pub chat_id: SessionId,
+    /// The chat's name as recorded; the export writes it through
+    /// [`export_name`].
     pub chat_name: &'a str,
     /// The export's time, for the note's date.
     pub exported_at: TimestampMs,
@@ -164,6 +169,19 @@ pub fn drop_in_flight_step(nodes: &mut Vec<ConversationNode>) -> bool {
         nodes.truncate(index);
     }
     open
+}
+
+/// A chat's name as an export writes it, in the note and as the title:
+/// redacted with the chat's known secrets and token shapes, on one line and
+/// at most [`EXPORT_NAME_CHARS`] characters.
+pub fn export_name(name: &str, secrets: &KnownSecrets) -> String {
+    let redacted = secrets.redact(name);
+    let line = redacted
+        .split(|character: char| character.is_whitespace() || character.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    clip_end(&line, EXPORT_NAME_CHARS)
 }
 
 /// `name` without a `claude/` or `codex/` provider prefix.
@@ -646,6 +664,7 @@ fn turns(count: usize) -> String {
 struct NoteFacts<'a> {
     agent: ExternalAgent,
     chat_id: SessionId,
+    /// Already passed through [`export_name`].
     chat_name: &'a str,
     exported_at: TimestampMs,
     capacity: &'a TargetCapacity,
@@ -659,7 +678,7 @@ fn note(facts: &NoteFacts<'_>, shown: Shown, condensed: bool) -> String {
     let mut text = String::new();
     let id = facts.chat_id.to_string();
     let short: String = id.chars().take(8).collect();
-    let name = facts.chat_name.replace(['\n', '\r'], " ");
+    let name = facts.chat_name;
     match facts.agent {
         ExternalAgent::ClaudeCode => text.push_str("[Conversation continued from Quip]\n"),
         ExternalAgent::Codex => {
@@ -762,10 +781,12 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
         .iter()
         .map(|turn| prepare(request, turn, load_limit))
         .collect();
+    let chat_name = export_name(request.chat_name, request.secrets);
+    let name_redacted = matches!(request.secrets.redact(request.chat_name), Cow::Owned(_));
     let facts = NoteFacts {
         agent: request.agent,
         chat_id: request.chat_id,
-        chat_name: request.chat_name,
+        chat_name: &chat_name,
         exported_at: request.exported_at,
         capacity,
         prior: conversation.prior_summary.is_some(),
@@ -984,7 +1005,7 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
     let condensed = matches!(chosen, Plan::Tiered(_)) || prior_block.is_some();
     let note_text = note(&facts, shown, condensed);
     let mut segments: Vec<Segment> = Vec::new();
-    let mut redactions = 0;
+    let mut redactions = u32::from(name_redacted);
     let mut images_omitted = 0;
     let mut thinking_omitted = 0;
     for &(index, tier) in &shown_turns {
