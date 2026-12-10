@@ -1625,7 +1625,18 @@ impl Worker {
         })
         .await;
         if let Some(error) = setup_error {
-            self.error(error, None).await;
+            // As in Pi, the launch message goes only to the model the flags
+            // chose. When they did not apply, it waits in the editor.
+            match self
+                .deferred_prompt
+                .take_if(|(session_id, _)| *session_id == id)
+            {
+                Some((_, prompt)) => {
+                    self.stage_launch_prompt(id, &prompt).await;
+                    self.error(error, Some(prompt.text)).await;
+                }
+                None => self.error(error, None).await,
+            }
         }
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
@@ -1655,15 +1666,7 @@ impl Worker {
             .is_some_and(|(session_id, _)| *session_id == id)
             && let Some((_, prompt)) = self.deferred_prompt.take()
         {
-            let prefix = prompt.input_prefix();
-            self.launch_prefix = (!prefix.is_empty()).then(|| (id, prefix.to_owned()));
-            if !prompt.attachments.is_empty() {
-                self.emit(Update::SubmittingAttachments(
-                    id,
-                    prompt.attachments.clone(),
-                ))
-                .await;
-            }
+            self.stage_launch_prompt(id, &prompt).await;
             let result = self
                 .expand_template(id, session.active_branch, &prompt, false)
                 .await
@@ -1681,6 +1684,20 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Keeps a launch prompt's CLI prefix and attachments, so a refusal that
+    /// returns its text to the editor returns them too.
+    async fn stage_launch_prompt(&mut self, id: SessionId, prompt: &UserPrompt) {
+        let prefix = prompt.input_prefix();
+        self.launch_prefix = (!prefix.is_empty()).then(|| (id, prefix.to_owned()));
+        if !prompt.attachments.is_empty() {
+            self.emit(Update::SubmittingAttachments(
+                id,
+                prompt.attachments.clone(),
+            ))
+            .await;
+        }
     }
 
     /// Gives a just-bound chat the launch flags' model and level, as one

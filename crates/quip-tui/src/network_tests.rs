@@ -2162,3 +2162,129 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
     .await
     .expect("a refused launch flag must not stop the chat from opening");
 }
+
+fn launch_model_setup() -> PreparedSetup {
+    PreparedSetup {
+        models: chat_setup::ModelChoice {
+            model: Some("qwen4-standard".into()),
+            thinking: None,
+        },
+        name: None,
+    }
+}
+
+/// Answers the requests that show a bound chat after its launch flags.
+async fn answer_attach(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    branch: &Branch,
+) {
+    for step in 0..6 {
+        let request = read_request(stream).await;
+        let result = match (&request.action, step) {
+            (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
+            (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
+            (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
+            (ClientAction::GetChatModels { .. }, 3) => {
+                ServerResult::ChatModels(launch_chat_models(id, 3))
+            }
+            (ClientAction::GetSessionResources { .. }, 4) => {
+                ServerResult::SessionResources(Default::default())
+            }
+            (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+            _ => panic!("unexpected attach request {request:?}"),
+        };
+        reply(stream, &request, result).await;
+    }
+}
+
+#[tokio::test]
+async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let prefix = "<file name=\"/tmp/launch.txt\">launch file</file>\n";
+        let mut prompt = UserPrompt::new(
+            prefix.into(),
+            vec![Attachment::text("notes.txt".into(), "launch notes".into())],
+        );
+        prompt.append_invocation("a prompt for qwen4-standard only");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            let read = read_request(&mut stream).await;
+            assert!(matches!(read.action, ClientAction::GetChatModels { .. }));
+            reply(
+                &mut stream,
+                &read,
+                ServerResult::ChatModels(launch_chat_models(id, 3)),
+            )
+            .await;
+            let write = read_request(&mut stream).await;
+            assert!(matches!(write.action, ClientAction::SetChatModels(_)));
+            reply_result(
+                &mut stream,
+                &write,
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "fixture refusal".into(),
+                }),
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+            // Nothing is submitted: the connection closes with the worker.
+            let mut line = String::new();
+            assert_eq!(
+                stream.read_line(&mut line).await.unwrap(),
+                0,
+                "unexpected request {line}"
+            );
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(launch_model_setup());
+        worker.deferred_prompt = Some((id, prompt.clone()));
+        worker.attach(id).await.unwrap();
+        assert!(
+            worker.pending.is_none(),
+            "the launch prompt must not start a turn"
+        );
+        assert!(worker.deferred_prompt.is_none() && worker.launch_setup.is_none());
+        // Submitting the restored draft keeps the CLI file boundary.
+        assert_eq!(worker.launch_prefix, Some((id, prefix.to_owned())));
+        drop(worker);
+        server.await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::SubmittingAttachments(session_id, files))
+                if session_id == id && files == prompt.attachments
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Error { message, draft: Some(draft) })
+                if message.contains("fixture refusal") && draft == prompt.text
+        ));
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                Update::Accepted => panic!("unexpected acceptance"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a refused launch flag must keep its prompt");
+}
