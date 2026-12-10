@@ -35,6 +35,7 @@ fn fixture(root: &Path) -> LlamaConfig {
             host_bytes: 12_071_609_728,
             projector_bytes: 899_263_424,
         },
+        overhead: Some(crate::capacity::plan::QWEN4_B13085_OVERHEAD),
         backend: "fixture-backend".into(),
         working_directory: directory(&state.join("generation-1")),
     }
@@ -832,6 +833,7 @@ mod linux {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
                 free_mib: 24_066,
+                total_mib: Some(24_564),
                 owned: Vec::new(),
                 foreign: if python.load(Ordering::Acquire) {
                     vec![gpu::ComputeApp {
@@ -906,6 +908,38 @@ mod linux {
 
         engine.stop(false).await.unwrap();
         kill_process(second, Signal::KILL).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_gpu_launch_sizes_an_unrecorded_load_by_the_planning_estimate() {
+        let root = private_temp();
+        let config = fixture(root.path());
+        let generation = config.working_directory.clone();
+        // At 4,096 tokens the fixture's weights and projector, the estimated
+        // context memory, the reserve and the creep allowance need 19,413
+        // MiB; the weights, projector and fixed overhead alone need 18,757.
+        let gpu = device(Arc::new(|_| {
+            Ok(gpu::GpuState {
+                available_ram_kib: 64 * 1024 * 1024,
+                free_mib: 19_000,
+                total_mib: Some(24_564),
+                owned: Vec::new(),
+                foreign: Vec::new(),
+            })
+        }));
+        let mut engine = launch_router_on(config, Some(gpu)).await;
+        let gate = engine.gate();
+        let lease = gate.acquire().unwrap();
+        assert_eq!(
+            waiting_dispatch(&engine, gate.as_ref()).await,
+            "GPU has 19,000 MiB free; the 4,096-token context needs an estimated 19,413 MiB. No \
+             compute process uses the GPU. Unless a display or other non-compute use releases \
+             memory, the context does not fit this GPU; lower context_tokens."
+        );
+        // The router never saw a load.
+        assert!(!generation.join("model-state").exists());
+        drop(lease);
+        engine.stop(false).await.unwrap();
     }
 
     #[tokio::test]

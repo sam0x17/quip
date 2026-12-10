@@ -13,6 +13,7 @@ mod vram;
 
 pub use placement::WeightPlacement;
 
+use crate::capacity::plan::{OverheadEstimate, VramModel};
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
 use quip_models::EndpointConfig;
@@ -62,6 +63,11 @@ pub struct LlamaConfig {
     /// Where full GPU offload puts the weights, for the post-load placement
     /// check. The CPU-only fixture profile skips the check.
     pub placement: WeightPlacement,
+    /// The capacity planner's estimate of the context's GPU memory for this
+    /// model on this backend build. With the placement's weights and
+    /// projector it sizes the free GPU memory a load needs until a full load
+    /// of the preset and context is recorded.
+    pub overhead: Option<OverheadEstimate>,
     /// The backend build, part of the key for the worker VRAM records.
     pub backend: String,
     /// An existing, empty, owner-only directory for this generation.
@@ -281,6 +287,14 @@ impl LlamaEngine {
                     preset_digest,
                     config.context_tokens,
                 ),
+                // The placement's GPU bytes are the weights the backend
+                // allocates, without the prediction block, and the
+                // projector, as the planner counts them.
+                estimate: config.overhead.map(|overhead| VramModel {
+                    weights_bytes: config.placement.gpu_bytes,
+                    projector_bytes: config.placement.projector_bytes,
+                    overhead,
+                }),
             });
         let loader = load::Loader::new(
             router(),

@@ -10,11 +10,14 @@
 //! With full GPU offload, dispatch is admitted against the GPU first. Quip
 //! never competes with another compute process, and loads only when the GPU
 //! has the free memory the load needs: the worker VRAM of the last full load
-//! of this preset and context plus a reserve, or without one the weights,
-//! the projector and a fixed overhead. Until then the dispatch waits, polling
-//! the GPU, with a message in the engine status. Once waiting, an unreadable
-//! GPU reading or a dip in available system memory is waited out too, the
-//! former for a minute at most.
+//! of this preset and context plus a reserve. Without one, the capacity
+//! planner's estimate of the worker's VRAM at this context, plus the reserve
+//! and the creep allowance; a build without an estimate needs only the
+//! weights, the projector and a fixed overhead. Until then the dispatch
+//! waits, polling the GPU, with a message in the engine status, unless the
+//! estimate exceeds the GPU's total memory. Once waiting, an unreadable GPU
+//! reading or a dip in available system memory is waited out too, the former
+//! for a minute at most.
 //!
 //! A load that spills, or that fails, is unloaded and waits the same way when
 //! the same load fit before or another compute process was on the GPU around
@@ -35,12 +38,15 @@ mod tests;
 
 use super::{
     GpuRead, LlamaError, ModelState, Router,
-    gpu::{Admission, GpuState, LoadNeed, admission},
+    gpu::{Admission, GpuState, LoadNeed, NeedSource, admission},
     idle::{Activity, GpuWait},
     placement::{Mark, PlacementCheck, Verdict, Worker, WorkerVram, classify},
     vram::{ExpectedVram, FullLoad},
 };
-use crate::capacity::grouped;
+use crate::capacity::{
+    grouped,
+    plan::vram::{VramModel, required_free_bytes},
+};
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -88,10 +94,11 @@ pub(super) const LOAD_TIMING: LoadTiming = LoadTiming {
 /// left 1,100-1,122 MiB free after full loads on the RTX 4090.
 const RESERVE_MIB: u64 = 1_024;
 /// The CUDA context and compute buffers, added to the weights and projector
-/// when no full load of the preset and context is recorded. The KV cache is
-/// not counted, so this only catches clear shortfalls; the load decides the
-/// rest.
+/// when no full load of the preset and context is recorded and the build has
+/// no planning estimate. The KV cache is not counted, so this only catches
+/// clear shortfalls; the load decides the rest.
 const FALLBACK_OVERHEAD_MIB: u64 = 512;
+const MIB: u64 = 1 << 20;
 
 /// The time source of the GPU wait.
 pub(super) trait WaitClock: Send + Sync {
@@ -242,6 +249,9 @@ pub(super) struct Offload {
     pub gpu: GpuRead,
     /// The last full load of this preset and context.
     pub expected: ExpectedVram,
+    /// The planning estimate of the worker's VRAM for this model and
+    /// backend build, which sizes a load until a full load is recorded.
+    pub estimate: Option<VramModel>,
 }
 
 pub(super) struct Loader {
@@ -496,17 +506,26 @@ impl Loader {
     /// The free GPU memory a load needs, or nothing without GPU offload.
     fn need(&self) -> Option<LoadNeed> {
         let offload = self.offload.as_ref()?;
-        let last = offload.expected.last();
-        let mib = match last {
+        let (mib, source) = match (offload.expected.last(), offload.estimate) {
             // A load that fit with less than the reserve free does not wait
             // for more.
-            Some(last) => last.worker_mib + RESERVE_MIB.min(last.free_after_mib),
-            None => offload.placement.expected().gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB,
+            (Some(last), _) => (
+                last.worker_mib + RESERVE_MIB.min(last.free_after_mib),
+                NeedSource::Measured,
+            ),
+            (None, Some(estimate)) => (
+                required_free_bytes(&estimate, u64::from(self.context_tokens)).div_ceil(MIB),
+                NeedSource::Estimated,
+            ),
+            (None, None) => (
+                offload.placement.expected().gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB,
+                NeedSource::LowerBound,
+            ),
         };
         Some(LoadNeed {
             context_tokens: self.context_tokens,
             mib,
-            measured: last.is_some(),
+            source,
         })
     }
 
@@ -544,7 +563,7 @@ impl Loader {
                 "{message}; {} GiB is available. Waiting for system memory.",
                 gib(gpu.available_ram_kib)
             ))),
-            Admission::Refuse(message) => Err(LoadError::Host(message)),
+            Admission::Refuse(message) | Admission::Block(message) => Err(LoadError::Host(message)),
             Admission::Wait(message) => Ok(Admit::Wait(message)),
             Admission::Admit => Ok(
                 match failure.filter(|failure| {

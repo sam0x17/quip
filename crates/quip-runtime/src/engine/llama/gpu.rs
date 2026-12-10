@@ -16,6 +16,7 @@ const MINIMUM_AVAILABLE_RAM_KIB: u64 = 16 * 1024 * 1024;
 pub(super) struct NvidiaGpu {
     uuid: String,
     driver: String,
+    total_mib: Option<u64>,
     inventory: Arc<dyn GpuInventory>,
 }
 
@@ -36,6 +37,8 @@ pub(super) struct GpuState {
     pub available_ram_kib: u64,
     /// Free memory on the selected GPU.
     pub free_mib: u64,
+    /// The selected GPU's total memory, when the driver reports it.
+    pub total_mib: Option<u64>,
     /// Compute processes in the router's process group: its worker.
     pub owned: Vec<ComputeApp>,
     /// Every other compute process on the selected GPU.
@@ -76,6 +79,7 @@ impl NvidiaGpu {
         Ok(Self {
             uuid: device.uuid.clone(),
             driver: device.driver.clone().ok_or(LlamaError::GpuUnavailable)?,
+            total_mib: device.memory_total_mib,
             inventory,
         })
     }
@@ -133,6 +137,7 @@ impl NvidiaGpu {
         Ok(GpuState {
             available_ram_kib,
             free_mib,
+            total_mib: self.total_mib,
             owned,
             foreign,
         })
@@ -145,8 +150,11 @@ pub(super) enum Admission {
     Admit,
     /// Wait and look again; the message says what Quip waits for.
     Wait(String),
-    /// A condition Quip does not wait out.
+    /// A condition Quip does not wait out before the dispatch first waits,
+    /// and waits out after.
     Refuse(String),
+    /// A condition no wait can change.
+    Block(String),
 }
 
 /// The free GPU memory a load needs: the worker's expected VRAM plus the
@@ -155,10 +163,21 @@ pub(super) enum Admission {
 pub(super) struct LoadNeed {
     pub context_tokens: u32,
     pub mib: u64,
-    /// The need comes from a measured full load. Without one it covers only
-    /// the weights, the projector, an overhead and the reserve, a lower bound
-    /// that leaves out the KV cache.
-    pub measured: bool,
+    pub source: NeedSource,
+}
+
+/// Where a load's need comes from, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NeedSource {
+    /// The worker VRAM of the last full load of this preset and context.
+    Measured,
+    /// The planning estimate of the worker's VRAM at full offload for this
+    /// model and backend build, with the reserve and the creep allowance.
+    Estimated,
+    /// Only the weights, the projector, a fixed overhead and the reserve: a
+    /// lower bound that leaves out the KV cache, for a build without an
+    /// estimate.
+    LowerBound,
 }
 
 /// At most this many foreign compute processes are named in a message.
@@ -172,28 +191,56 @@ pub(super) fn admission(state: &GpuState, need: Option<LoadNeed>) -> Admission {
         return Admission::Refuse("llama.cpp needs 16 GiB of available system memory".into());
     }
     let short = need.filter(|need| state.free_mib < need.mib);
+    // An estimate above the GPU's total memory never fits, so waiting would
+    // never end. A measured need fit before.
+    if let Some((need, total)) = short
+        .filter(|need| need.source == NeedSource::Estimated)
+        .zip(state.total_mib)
+        .filter(|(need, total)| need.mib > *total)
+    {
+        return Admission::Block(format!(
+            "the {}-token context needs an estimated {} MiB of free GPU memory, more than the \
+             GPU's {} MiB in total; lower context_tokens",
+            grouped(u64::from(need.context_tokens)),
+            grouped(need.mib),
+            grouped(total)
+        ));
+    }
     if state.foreign.is_empty() && short.is_none() {
         return Admission::Admit;
     }
     let mut message = match short {
-        Some(need) if need.measured => format!(
-            "GPU has {} MiB free; the {}-token context needs {} MiB.",
-            grouped(state.free_mib),
-            grouped(u64::from(need.context_tokens)),
-            grouped(need.mib)
-        ),
-        Some(need) => format!(
+        Some(need) if need.source == NeedSource::LowerBound => format!(
             "GPU has {} MiB free; the weights and projector need at least {} MiB before the \
              {}-token context.",
             grouped(state.free_mib),
             grouped(need.mib),
             grouped(u64::from(need.context_tokens))
         ),
+        Some(need) => format!(
+            "GPU has {} MiB free; the {}-token context needs {}{} MiB.",
+            grouped(state.free_mib),
+            grouped(u64::from(need.context_tokens)),
+            if need.source == NeedSource::Estimated {
+                "an estimated "
+            } else {
+                ""
+            },
+            grouped(need.mib)
+        ),
         None => String::from("Another compute job is using the GPU."),
     };
     if state.foreign.is_empty() {
         let releasing: u64 = state.owned.iter().filter_map(|app| app.used_mib).sum();
-        if state.owned.is_empty() {
+        if state.owned.is_empty() && short.is_some_and(|need| need.source == NeedSource::Estimated)
+        {
+            // Nothing Quip can see holds the memory: a display may release
+            // it, or the estimate does not fit this GPU at all.
+            message.push_str(
+                " No compute process uses the GPU. Unless a display or other non-compute use \
+                 releases memory, the context does not fit this GPU; lower context_tokens.",
+            );
+        } else if state.owned.is_empty() {
             message.push_str(
                 " No compute process accounts for the memory in use: it is non-compute GPU \
                  memory use (display or graphics).",
@@ -551,6 +598,7 @@ mod tests {
         GpuState {
             available_ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
             free_mib,
+            total_mib: Some(24_564),
             owned: Vec::new(),
             foreign,
         }
@@ -559,7 +607,7 @@ mod tests {
     const NEED: LoadNeed = LoadNeed {
         context_tokens: 184_320,
         mib: 23_968,
-        measured: true,
+        source: NeedSource::Measured,
     };
 
     #[test]
@@ -579,10 +627,68 @@ mod tests {
                     .into()
             )
         );
-        // Without a measured load the need is only a lower bound.
+        // Without a measured load the planning estimate sizes the need.
+        let estimated = LoadNeed {
+            mib: 24_000,
+            source: NeedSource::Estimated,
+            ..NEED
+        };
+        assert_eq!(
+            admission(&reading(24_000, vec![]), Some(estimated)),
+            Admission::Admit
+        );
+        assert_eq!(
+            admission(&reading(21_300, vec![]), Some(estimated)),
+            Admission::Wait(
+                "GPU has 21,300 MiB free; the 184,320-token context needs an estimated 24,000 \
+                 MiB. No compute process uses the GPU. Unless a display or other non-compute \
+                 use releases memory, the context does not fit this GPU; lower context_tokens."
+                    .into()
+            )
+        );
+        // An estimate above the GPU's total memory never fits.
+        let oversized = LoadNeed {
+            context_tokens: 262_144,
+            mib: 25_765,
+            ..estimated
+        };
+        let blocked = Admission::Block(
+            "the 262,144-token context needs an estimated 25,765 MiB of free GPU memory, more \
+             than the GPU's 24,564 MiB in total; lower context_tokens"
+                .into(),
+        );
+        assert_eq!(
+            admission(&reading(24_066, vec![]), Some(oversized)),
+            blocked
+        );
+        let python = app(48_213, Some("python3"), Some(2_600));
+        assert_eq!(
+            admission(&reading(21_466, vec![python]), Some(oversized)),
+            blocked
+        );
+        // A measured need fit before, and an unknown total blocks nothing.
+        let unknown = GpuState {
+            total_mib: None,
+            ..reading(24_066, vec![])
+        };
+        assert!(matches!(
+            admission(&unknown, Some(oversized)),
+            Admission::Wait(_)
+        ));
+        assert!(matches!(
+            admission(
+                &reading(24_066, vec![]),
+                Some(LoadNeed {
+                    source: NeedSource::Measured,
+                    ..oversized
+                })
+            ),
+            Admission::Wait(_)
+        ));
+        // A build without an estimate needs only a lower bound.
         let weights = LoadNeed {
             mib: 18_757,
-            measured: false,
+            source: NeedSource::LowerBound,
             ..NEED
         };
         assert_eq!(

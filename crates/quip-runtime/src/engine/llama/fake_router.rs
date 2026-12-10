@@ -90,6 +90,8 @@ pub(super) struct FakeGpu {
     pub foreign: Vec<ComputeApp>,
     /// Memory held outside any compute process, such as a display.
     pub non_compute_mib: u64,
+    /// `memory.total`, when the driver reports it.
+    pub total_mib: Option<u64>,
     pub available_ram_kib: u64,
     /// Fail every reading, as when `nvidia-smi` is missing.
     pub unreadable: bool,
@@ -107,6 +109,7 @@ impl Default for FakeGpu {
             worker_mib: Some(WORKER_MIB),
             foreign: Vec::new(),
             non_compute_mib: 0,
+            total_mib: Some(24_564),
             available_ram_kib: 64 * 1024 * 1024,
             unreadable: false,
         }
@@ -172,6 +175,7 @@ impl RouterState {
         Ok(GpuState {
             available_ram_kib: gpu.available_ram_kib,
             free_mib: gpu.idle_free_mib.saturating_sub(held),
+            total_mib: gpu.total_mib,
             owned,
             foreign: gpu.foreign.clone(),
         })

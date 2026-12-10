@@ -22,6 +22,12 @@ const EXPECTED: WeightPlacement = WeightPlacement {
     projector_bytes: 899_263_424,
 };
 const CONTEXT: u32 = 184_320;
+/// The capacity planner's estimate for these weights and projector.
+const ESTIMATE: VramModel = VramModel {
+    weights_bytes: EXPECTED.gpu_bytes,
+    projector_bytes: EXPECTED.projector_bytes,
+    overhead: crate::capacity::plan::QWEN4_B13085_OVERHEAD,
+};
 /// File-backed RSS after a full load and after a spilled one, in KiB.
 const FULL_RSS_KIB: u64 = 576_716;
 const SPILLED_RSS_KIB: u64 = 16_462_643;
@@ -148,6 +154,27 @@ impl Harness {
         timing: LoadTiming,
         records: tempfile::TempDir,
     ) -> Self {
+        Self::gpu_sized(
+            rss_file_kib,
+            memory,
+            timing,
+            records,
+            CONTEXT,
+            Some(ESTIMATE),
+        )
+        .await
+    }
+
+    /// GPU offload at `context` tokens, with the planning estimate
+    /// `estimate`.
+    async fn gpu_sized(
+        rss_file_kib: u64,
+        memory: Option<serde_json::Value>,
+        timing: LoadTiming,
+        records: tempfile::TempDir,
+        context: u32,
+        estimate: Option<VramModel>,
+    ) -> Self {
         let fake = FakeRouter::start().await;
         let proc = private_temp();
         fake.with(|state| {
@@ -164,12 +191,13 @@ impl Harness {
         let offload = Offload {
             placement,
             gpu: fake.gpu_read(),
-            expected: ExpectedVram::open(records.path(), PRESET.into(), CONTEXT),
+            expected: ExpectedVram::open(records.path(), PRESET.into(), context),
+            estimate,
         };
         let loader = Loader::new(
             fake.router(true),
             ROUTER_PID,
-            CONTEXT,
+            context,
             Some(offload),
             timing,
         );
@@ -279,15 +307,17 @@ async fn a_worker_that_exits_after_dispatch_is_not_reloaded_by_a_request() {
 #[tokio::test]
 async fn a_failed_load_blocks_dispatch_with_the_exit_code() {
     let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    // A display holds 50 MiB, which the estimated need of 24,000 MiB still
+    // admits.
     harness.fake.with(|state| {
         state.load = LoadScript::Fail(1);
-        state.gpu.non_compute_mib = 2_048;
+        state.gpu.non_compute_mib = 50;
     });
     let error = harness.dispatch().await.unwrap_err();
     assert_eq!(
         error,
         "model name=local-qwen4 failed to load: its llama.cpp worker exited with code 1; \
-         the GPU had 22,018 MiB free. The weights and the 184,320-token context must fit in \
+         the GPU had 24,016 MiB free. The weights and the 184,320-token context must fit in \
          free GPU memory; free GPU memory or lower context_tokens"
     );
     assert_eq!(harness.fake.load_requests(), 1);
@@ -1016,27 +1046,28 @@ async fn a_failed_load_beside_another_compute_job_waits_for_it_to_leave_even_wit
         .dispatch_while(async {
             // Another job takes the GPU while the model loads.
             eventually("the load request", || harness.fake.load_requests() == 1).await;
-            harness.fake.with(|state| state.gpu.foreign = python(2_600));
+            harness.fake.with(|state| state.gpu.foreign = python(60));
             harness.clock.slept(1).await;
             let failed = harness.waiting().unwrap();
             assert!(
                 failed.starts_with(
                     "model name=local-qwen4 failed to load: its llama.cpp worker exited with \
-                     code 1; the GPU had 21,466 MiB free."
+                     code 1; the GPU had 24,006 MiB free."
                 ),
                 "{failed}"
             );
             harness.clock.poll_for(Duration::from_secs(5)).await;
             assert_eq!(
                 harness.waiting().unwrap(),
-                "Another compute job is using the GPU. Process 48213 (python3) uses 2,600 MiB."
+                "Another compute job is using the GPU. Process 48213 (python3) uses 60 MiB."
             );
             // It leaves, and a display takes the same memory: free memory
-            // stays at its level after the failure, but the compute processes
-            // changed. The failed load waits out the rest of its interval.
+            // stays at its level after the failure, still above the
+            // estimated need, but the compute processes changed. The failed
+            // load waits out the rest of its interval.
             harness.fake.with(|state| {
                 state.gpu.foreign.clear();
-                state.gpu.non_compute_mib = 2_600;
+                state.gpu.non_compute_mib = 60;
                 state.load = LoadScript::Succeed;
             });
             harness.clock.poll_for(Duration::from_secs(290)).await;
@@ -1138,12 +1169,88 @@ async fn cancelling_a_waiting_dispatch_clears_its_status_and_loads_nothing() {
     assert_eq!(harness.fake.load_requests(), 1);
 }
 
+/// A loader at `context` tokens without a recorded full load.
+async fn unrecorded(context: u32, estimate: Option<VramModel>) -> Harness {
+    Harness::gpu_sized(
+        FULL_RSS_KIB,
+        Some(full_offload_memory()),
+        timing(),
+        private_temp(),
+        context,
+        estimate,
+    )
+    .await
+}
+
 #[tokio::test]
-async fn without_a_recorded_load_the_weights_projector_and_overhead_must_fit() {
+async fn without_a_recorded_load_the_planning_estimate_sizes_the_need() {
+    // The planner's requirement at the minimum context and at the measured
+    // ceiling: the estimate of the worker plus the 1,024 MiB reserve and the
+    // 32 MiB creep allowance.
+    for (context, mib) in [(32_768, 20_081), (184_320, 24_000)] {
+        let expected = required_free_bytes(&ESTIMATE, u64::from(context)).div_ceil(MIB);
+        assert_eq!(expected, mib);
+        let harness = unrecorded(context, Some(ESTIMATE)).await;
+        assert_eq!(
+            harness.gate.loader.need(),
+            Some(LoadNeed {
+                context_tokens: context,
+                mib,
+                source: NeedSource::Estimated,
+            })
+        );
+    }
+
+    let harness = unrecorded(CONTEXT, Some(ESTIMATE)).await;
+    harness
+        .fake
+        .with(|state| state.gpu.non_compute_mib = WORKER_MIB + FREE_AFTER_MIB - (24_000 - 1));
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                "GPU has 23,999 MiB free; the 184,320-token context needs an estimated 24,000 \
+                 MiB. No compute process uses the GPU. Unless a display or other non-compute \
+                 use releases memory, the context does not fit this GPU; lower context_tokens."
+            );
+            assert_eq!(harness.fake.load_requests(), 0);
+            harness.fake.with(|state| state.gpu.non_compute_mib -= 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    // The full load is recorded and becomes the need.
+    assert_eq!(
+        harness.gate.loader.need().map(|need| need.source),
+        Some(NeedSource::Measured)
+    );
+}
+
+#[tokio::test]
+async fn an_estimate_above_the_gpus_total_memory_blocks_the_run_without_a_load() {
+    // A smaller GPU, idle.
+    let harness = unrecorded(CONTEXT, Some(ESTIMATE)).await;
+    harness.fake.with(|state| {
+        state.gpu.total_mib = Some(23_999);
+        state.gpu.idle_free_mib = 23_500;
+    });
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "the 184,320-token context needs an estimated 24,000 MiB of free GPU memory, more than \
+         the GPU's 23,999 MiB in total; lower context_tokens"
+    );
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert_eq!(harness.waiting(), None);
+}
+
+#[tokio::test]
+async fn without_a_record_or_an_estimate_the_weights_projector_and_overhead_must_fit() {
     // 17,221 MiB of weights and projector, 512 MiB of overhead and the
     // 1,024 MiB reserve.
     let need = 17_221 + 512 + 1_024;
-    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    let harness = unrecorded(CONTEXT, None).await;
     harness
         .fake
         .with(|state| state.gpu.non_compute_mib = WORKER_MIB + FREE_AFTER_MIB - (need - 1));

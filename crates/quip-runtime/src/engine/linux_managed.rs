@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
-    capacity::host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi},
+    capacity::{
+        host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi},
+        plan::OverheadEstimate,
+    },
     settings::{
         ExecutionSettings, ManagedLlamaSettings, Settings, SettingsError, SettingsResult,
         filesystem::Directory,
@@ -126,6 +129,10 @@ impl ManagedLlamaPlan {
             output_tokens: self.managed.configured_output_tokens(),
             idle_timeout_seconds: self.managed.idle_timeout_seconds,
             placement: WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+            overhead: OverheadEstimate::find(
+                self.catalog.linux_candidate.gguf_architecture,
+                self.catalog.linux_candidate.backend_source_revision,
+            ),
             backend: linux_provision::environment_identity(),
             working_directory: work.clone(),
         })
