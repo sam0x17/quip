@@ -178,7 +178,8 @@ pub enum TrustPromptReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectTrustView {
     pub session_id: SessionId,
-    /// The chat's canonical working directory, which decisions name.
+    /// The chat's canonical working directory, which decisions name. A
+    /// choice names it as its `root`.
     pub root: String,
     /// The folder that "Trust parent folder" names; `None` at `/`.
     pub parent: Option<String>,
@@ -238,10 +239,22 @@ impl ProjectTrustChoice {
 }
 
 /// A user's trust choice for a chat's folder.
+///
+/// The choice names the folder the user reviewed as well as its resources,
+/// because the manifest digest cannot: paths in it are relative to the
+/// project, so another folder with the same resources, or with none, has the
+/// same digest. The daemon checks both under the lock of the saved decisions
+/// and fails a stale choice with `Conflict` ("project resources changed;
+/// review them again"), after which a client reads the view again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectTrustUpdate {
     pub session_id: SessionId,
     pub choice: ProjectTrustChoice,
+    /// The `root` of the view the user chose from. Every choice fails with
+    /// `Conflict` when it is no longer the chat's folder, for example after
+    /// the chat's working directory changed, so "Trust parent folder" always
+    /// names the parent the user saw.
+    pub root: String,
     /// The `manifest_digest` of the view the user chose from. A choice that
     /// approves resources fails with `Conflict` when the folder's resources
     /// changed since; the others ignore it.

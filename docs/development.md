@@ -357,7 +357,8 @@ failures show without their text.
 The same protocol has requests to read the project trust of a chat's folder and
 to save a trust choice, for the MCP servers and extensions a project folder
 defines. They answer with the folder's decision and each resource's state
-against it, and a choice names the resources the user reviewed. Until the
+against it, and a choice names the folder and the resources the user
+reviewed, so that it never lands on a folder the user did not see. Until the
 daemon can start project resources, it refuses both with `project trust is not
 available in this daemon yet`, keeps the connection open and writes nothing.
 `quip mcp status` and `quip extension status` print rows from the global

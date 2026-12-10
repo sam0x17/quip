@@ -199,6 +199,7 @@ fn trust_requests_and_views_keep_their_wire_tags() {
         let update = ProjectTrustUpdate {
             session_id,
             choice,
+            root: "/Users/sam/workspace/foo".into(),
             expected_manifest_digest: digest.clone(),
         };
         let wire =
@@ -210,14 +211,26 @@ fn trust_requests_and_views_keep_their_wire_tags() {
                 "data": {
                     "session_id": session_id,
                     "choice": expected,
+                    "root": "/Users/sam/workspace/foo",
                     "expected_manifest_digest": digest,
                 },
             })
         );
-        let ClientAction::SetProjectTrust(decoded) = serde_json::from_value(wire).unwrap() else {
+        let ClientAction::SetProjectTrust(decoded) = serde_json::from_value(wire.clone()).unwrap()
+        else {
             panic!("expected a trust choice");
         };
         assert_eq!(*decoded, update);
+
+        // The digest cannot name the folder the user reviewed, so a choice
+        // without it is not a choice.
+        let mut unnamed = wire;
+        unnamed["data"].as_object_mut().unwrap().remove("root");
+        let error = serde_json::from_value::<ClientAction>(unnamed).unwrap_err();
+        assert!(
+            error.to_string().contains("missing field `root`"),
+            "{error}"
+        );
     }
 
     let view = view(session_id);

@@ -27,9 +27,9 @@ license is retained in [src/PI-LICENSE](src/PI-LICENSE). Its
 Project trust messages describe the executables a chat's folder defines, its
 MCP servers and extensions, and the decision that lets the daemon start them.
 `GetProjectTrust` reads a `ProjectTrustView`; `SetProjectTrust` sends the
-user's choice with the manifest digest the user reviewed, so a choice made on
-resources that changed since can be refused. The daemon evaluates and enforces
-trust; clients only show and record decisions. MCP and extension status rows
+user's choice with the folder and the manifest digest the user reviewed, so a
+choice made on a folder or resources that changed since can be refused. The
+daemon evaluates and enforces trust; clients only show and record decisions. MCP and extension status rows
 say whether they come from global settings or a project folder.
 
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated

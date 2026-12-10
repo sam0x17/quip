@@ -844,6 +844,7 @@ async fn project_trust_requests_are_refused_until_the_daemon_evaluates_trust() {
         ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
             session_id,
             choice,
+            root: chat.cwd.clone(),
             expected_manifest_digest: format!("sha256:{}", "0".repeat(64)),
         }))
     };
