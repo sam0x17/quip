@@ -111,7 +111,13 @@ fn known_outcome(
     }
 
     let details = match &receipt.result {
-        AgentCommandResult::Mail(mail) => json!([mail.context, mail.item.sequence]),
+        AgentCommandResult::Mail(mail) => {
+            return Ok(Some(ToolOutcome {
+                content: vec![ContentBlock::text(mail.receipt_text())],
+                is_error: false,
+                structured_content: mail.receipt_details(),
+            }));
+        }
         AgentCommandResult::Agent(child) if encoded.len() > RECOVERED_DETAILS_BYTES => {
             // The complete receipt remains in agent_commands. Keep recovery
             // below message/record limits even for a long delegated objective.

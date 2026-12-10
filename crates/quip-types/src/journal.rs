@@ -182,6 +182,26 @@ pub enum MailKind {
     Answer,
     Redirect,
     Result,
+    /// A notice Quip sends on behalf of its sender about the sender's state,
+    /// such as a child completing. Models cannot send it.
+    Status,
+    /// A kind this build does not know, from a newer journal or peer.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MailKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::Question => "question",
+            Self::Answer => "answer",
+            Self::Redirect => "redirect",
+            Self::Result => "result",
+            Self::Status => "status",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,6 +227,10 @@ pub struct MailboxCursor {
     pub accepted: MailSequence,
     pub delivered: MailSequence,
     pub consumed: MailSequence,
+    /// Consumed mail that a model response has followed. Only coordinated
+    /// agent journals record it; elsewhere it stays 0.
+    #[serde(default)]
+    pub read: MailSequence,
 }
 
 /// A captured contiguous batch. New arrivals after `through` remain unread.

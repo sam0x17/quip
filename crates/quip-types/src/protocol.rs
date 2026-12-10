@@ -514,6 +514,11 @@ pub enum ClientAction {
     GetActiveRun {
         session_id: SessionId,
     },
+    /// What started a run Quip started on its own, such as a turn woken by
+    /// agent mail. `None` for a run a user prompt started.
+    GetRunOrigin {
+        run_id: RunId,
+    },
     GetQueuedInputs {
         session_id: SessionId,
         branch_id: BranchId,
@@ -631,6 +636,7 @@ pub enum ServerResult {
     Branch(Branch),
     Run(Run),
     ActiveRun(Option<Run>),
+    RunOrigin(Option<RunOrigin>),
     /// None means unchanged or unavailable; durable run state takes precedence.
     TurnPreview(Option<TurnPreview>),
     Runs(Vec<Run>),

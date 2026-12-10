@@ -1408,8 +1408,12 @@ impl Worker {
                     _ => "Mail",
                 };
                 self.emit(Update::Accepted).await;
+                let delivery = mail
+                    .delivery
+                    .as_ref()
+                    .map_or_else(|| "Sent.".to_owned(), |delivery| delivery.text.clone());
                 self.emit(Update::AgentNotice(format!(
-                    "{label} delivered to {}.",
+                    "{label} for {}: {delivery}",
                     mail.item.mail.to
                 )))
                 .await;

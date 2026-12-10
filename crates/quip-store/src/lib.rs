@@ -23,7 +23,8 @@ mod session_tree;
 mod transfer;
 mod user_shell;
 
-pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
+pub use agents::delivery::MailLimits;
+pub use agents::turns::{AgentClaim, AgentTurnClaim};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
@@ -36,6 +37,7 @@ pub use pi_import::{
     PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
     PreparedImport, PreparedImportEntry,
 };
+pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;
 pub use transfer::{
     HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BLOBS,
@@ -61,6 +63,7 @@ pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub struct Store {
     connection: Connection,
     path: Option<PathBuf>,
+    limits: MailLimits,
 }
 
 /// Whether this transaction applied a command or returned its historical receipt.
@@ -130,10 +133,11 @@ impl Store {
         }
         let path = std::path::absolute(path)?;
         let mut connection = Connection::open(&path)?;
-        schema::initialize(&mut connection)?;
+        schema::initialize(&mut connection, Some(&path))?;
         Ok(Self {
             connection,
             path: Some(path),
+            limits: MailLimits::default(),
         })
     }
 
@@ -141,10 +145,11 @@ impl Store {
         let mut connection = Connection::open_in_memory()?;
         // Temporary b-trees (including sorts) must stay in this process too.
         connection.pragma_update(None, "temp_store", "MEMORY")?;
-        schema::initialize(&mut connection)?;
+        schema::initialize(&mut connection, None)?;
         Ok(Self {
             connection,
             path: None,
+            limits: MailLimits::default(),
         })
     }
 
@@ -795,14 +800,24 @@ fn read_mail(
 
 fn mailbox(c: &Connection, id: SessionId) -> Result<MailboxCursor> {
     session(c, id)?;
+    // Before waking mail, nothing tracked what a model had answered, so
+    // everything consumed counts as read.
+    let read = if schema::version(c)? >= schema::AGENT_COMMS_SCHEMA_VERSION {
+        "read"
+    } else {
+        "consumed"
+    };
     Ok(c.query_row(
-        "SELECT accepted, delivered, consumed FROM mailbox_cursors WHERE session_id = ?1",
+        &format!(
+            "SELECT accepted, delivered, consumed, {read} FROM mailbox_cursors WHERE session_id = ?1"
+        ),
         [id.to_string()],
         |r| {
             Ok(MailboxCursor {
                 accepted: read_u64(r, 0)?,
                 delivered: read_u64(r, 1)?,
                 consumed: read_u64(r, 2)?,
+                read: read_u64(r, 3)?,
             })
         },
     )?)

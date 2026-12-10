@@ -5,6 +5,9 @@ use quip_store::{
 use quip_types::*;
 use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::PathBuf};
 
+#[path = "agents/comms.rs"]
+mod comms;
+
 struct Fixture {
     _directory: tempfile::TempDir,
     path: PathBuf,
@@ -220,7 +223,7 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
     let actor = AgentActor::Session { id: root, lease };
     let created = fixture.operation(actor, &request).unwrap();
     assert_eq!(created.disposition, CommandDisposition::Applied);
-    assert_eq!(version(&fixture), 4);
+    assert_eq!(version(&fixture), 12);
     let child = fixture.store.get_agent(spec.id).unwrap();
     assert_eq!(child.parent_id, root);
     assert_eq!(child.root_id, root);
@@ -321,9 +324,10 @@ fn active_children_respect_fan_out_depth_and_inherited_permissions() {
             &change(&child, AgentState::Complete),
         )
         .unwrap();
+    // The change comes first; the status mail that reports it follows.
     let event = &fixture
         .store
-        .read_events(complete.outcome.last_event - 1, 1)
+        .read_events(complete.outcome.first_event - 1, 1)
         .unwrap()[0];
     assert_eq!(event.session_id, root);
     assert!(matches!(&event.event, Event::AgentChanged(agent)
@@ -644,7 +648,8 @@ fn paused_child_blocks_new_execution_but_keeps_the_mail_receipt() {
         fixture.operation(writer, &late),
         Err(StoreError::Conflict(_))
     ));
-    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 1);
+    // The child's message, and Quip's reports of the user's pause and resume.
+    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 3);
 }
 
 #[test]
@@ -884,7 +889,7 @@ fn owned_claim_recovers_the_same_run_and_refuses_unknown_effects() {
             .is_none()
     );
     assert!(matches!(
-        fixture.store.settle_agent_turn(first.run.id),
+        fixture.store.settle_agent_turn(first.run.id, 3),
         Err(StoreError::Busy(_))
     ));
     fixture.reopen();
@@ -1038,7 +1043,7 @@ fn parent_question_and_correlated_answer_resume_the_correct_session_after_restar
             &change(&child_record, AgentState::Waiting),
         )
         .unwrap();
-    fixture.store.settle_agent_turn(claim.run.id).unwrap();
+    fixture.store.settle_agent_turn(claim.run.id, 3).unwrap();
     fixture.reopen();
     assert!(
         fixture
@@ -1055,7 +1060,8 @@ fn parent_question_and_correlated_answer_resume_the_correct_session_after_restar
     assert_eq!(
         parent.trigger,
         AgentTurnTrigger::Mailbox {
-            sequence: envelope.item.sequence
+            sequence: envelope.item.sequence,
+            mail: Some(envelope.context.id),
         }
     );
     let lease = parent.run.lease();
@@ -1071,7 +1077,7 @@ fn parent_question_and_correlated_answer_resume_the_correct_session_after_restar
         .operation(AgentActor::Session { id: root, lease }, &answer)
         .unwrap();
     run_state(&mut fixture, lease, RunState::Completed);
-    fixture.store.settle_agent_turn(parent.run.id).unwrap();
+    fixture.store.settle_agent_turn(parent.run.id, 3).unwrap();
     fixture.reopen();
     let resumed = fixture
         .store
@@ -1255,8 +1261,11 @@ fn a_paused_ancestor_fences_a_child_and_terminal_status_wakes_a_wait_only_once()
         wake.trigger,
         quip_store::AgentTurnTrigger::WaitResolved { wait }
     );
+    // The turn reads Quip's report of the cancellation.
+    let branch = fixture.branch;
+    consume(&mut fixture, root, branch, wake.run.lease(), 1);
     run_state(&mut fixture, wake.run.lease(), RunState::Completed);
-    fixture.store.settle_agent_turn(wake.run.id).unwrap();
+    fixture.store.settle_agent_turn(wake.run.id, 3).unwrap();
     fixture.reopen();
     assert!(
         fixture
@@ -1814,7 +1823,7 @@ fn await_answer(fixture: &mut Fixture, agent: SessionId, run: &Run) {
             },
         )
         .unwrap();
-    fixture.store.settle_agent_turn(run.id).unwrap();
+    fixture.store.settle_agent_turn(run.id, 3).unwrap();
 }
 
 fn candidates(fixture: &Fixture) -> Vec<SessionId> {
@@ -1881,7 +1890,8 @@ fn answer_wakes_an_idle_asker() {
     assert_eq!(
         woken.trigger,
         AgentTurnTrigger::Mailbox {
-            sequence: answer.item.sequence
+            sequence: answer.item.sequence,
+            mail: Some(answer.context.id),
         }
     );
     assert_eq!(woken.agent.unwrap().state, AgentState::Running);
@@ -1926,7 +1936,8 @@ fn answer_wakes_an_idle_asker() {
             .unwrap()
             .trigger,
         AgentTurnTrigger::Mailbox {
-            sequence: answer.item.sequence
+            sequence: answer.item.sequence,
+            mail: Some(answer.context.id),
         }
     );
 }
@@ -2058,9 +2069,41 @@ fn cancelled_recipient_ends_an_implicit_answer_wait() {
         .unwrap();
     assert!(!fixture.store.agent_awaits_answer(child.id).unwrap());
     assert!(candidates(&fixture).contains(&child.id));
+    // Quip's reports of the cancellation and of the unread question wake it.
     let ended = fixture
         .store
         .claim_agent_turn(child.id, "fixture-qwen", 7)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ended.trigger,
+        AgentTurnTrigger::Mailbox { sequence: 1, .. }
+    ));
+    let events = fixture
+        .store
+        .read_agent_inbox(child.id, 0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.context.unwrap().event.unwrap())
+        .collect::<Vec<_>>();
+    assert!(matches!(&events[0], MailEvent::Cancelled { .. }));
+    assert!(
+        matches!(&events[1], MailEvent::Undelivered { mail, .. } if *mail == [question.context.id])
+    );
+    // Without that mail, the ended wait wakes it.
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        ended.run.lease(),
+        2,
+    );
+    await_answer(&mut fixture, child.id, &ended.run);
+    let current = fixture.store.get_agent(child.id).unwrap();
+    assert_eq!(current.reason.as_deref(), Some("awaiting answer"));
+    let ended = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 8)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -2180,7 +2223,8 @@ fn a_read_reply_in_any_form_ends_the_implicit_answer_wait() {
         assert_eq!(
             woken.trigger,
             AgentTurnTrigger::Mailbox {
-                sequence: reply.item.sequence
+                sequence: reply.item.sequence,
+                mail: Some(reply.context.id),
             },
             "{kind:?}"
         );
@@ -2334,13 +2378,14 @@ fn a_reply_to_an_idle_roots_question_wakes_it() {
     assert_eq!(
         woken.trigger,
         AgentTurnTrigger::Mailbox {
-            sequence: progress.item.sequence
+            sequence: progress.item.sequence,
+            mail: Some(progress.context.id),
         }
     );
     consume_question(&mut fixture, woken.run.lease(), progress.item.sequence);
     run_state(&mut fixture, woken.run.lease(), RunState::Completed);
-    fixture.store.settle_agent_turn(woken.run.id).unwrap();
-    // Further updates are ordinary mail again.
+    fixture.store.settle_agent_turn(woken.run.id, 3).unwrap();
+    // Since waking mail, further updates wake it too.
     fixture
         .operation(
             AgentActor::Session {
@@ -2350,7 +2395,7 @@ fn a_reply_to_an_idle_roots_question_wakes_it() {
             &send(child.id, root, MailKind::Update, None, "Nearly done."),
         )
         .unwrap();
-    assert!(!candidates(&fixture).contains(&root));
+    assert!(candidates(&fixture).contains(&root));
 }
 
 /// Set an agent to Waiting with a reason, as the scheduler does when its turn
@@ -2373,7 +2418,7 @@ fn settle_waiting(fixture: &mut Fixture, agent: SessionId, run: &Run, reason: &s
             },
         )
         .unwrap();
-    fixture.store.settle_agent_turn(run.id).unwrap();
+    fixture.store.settle_agent_turn(run.id, 3).unwrap();
 }
 
 fn owed_notice(fixture: &Fixture, asker: &str, asker_id: SessionId, question: MailId) -> String {
@@ -2443,7 +2488,7 @@ fn a_parent_waiting_on_a_child_whose_question_it_read_is_woken_once_to_answer() 
         .unwrap();
     consume_question(&mut fixture, read.run.lease(), question.item.sequence);
     run_state(&mut fixture, read.run.lease(), RunState::Completed);
-    fixture.store.settle_agent_turn(read.run.id).unwrap();
+    fixture.store.settle_agent_turn(read.run.id, 3).unwrap();
     assert!(!candidates(&fixture).contains(&root));
 
     // Once the child settles waiting for the answer, neither side would run.
@@ -2465,7 +2510,7 @@ fn a_parent_waiting_on_a_child_whose_question_it_read_is_woken_once_to_answer() 
     // The wait on the child still holds, and the notice is sent only once.
     assert_eq!(fixture.store.agent_wait(root).unwrap(), Some(wait));
     run_state(&mut fixture, woken.run.lease(), RunState::Completed);
-    fixture.store.settle_agent_turn(woken.run.id).unwrap();
+    fixture.store.settle_agent_turn(woken.run.id, 3).unwrap();
     assert!(!candidates(&fixture).contains(&root));
     assert!(
         fixture
@@ -2641,7 +2686,7 @@ fn agents_waiting_for_each_others_answers_are_each_woken_once() {
         .unwrap();
     consume_question(&mut fixture, read.run.lease(), counter.item.sequence);
     run_state(&mut fixture, read.run.lease(), RunState::Completed);
-    fixture.store.settle_agent_turn(read.run.id).unwrap();
+    fixture.store.settle_agent_turn(read.run.id, 3).unwrap();
 
     let both = candidates(&fixture);
     assert!(both.contains(&root) && both.contains(&child.id), "{both:?}");
@@ -2657,7 +2702,7 @@ fn agents_waiting_for_each_others_answers_are_each_woken_once() {
         );
         if session == root {
             run_state(&mut fixture, woken.run.lease(), RunState::Completed);
-            fixture.store.settle_agent_turn(woken.run.id).unwrap();
+            fixture.store.settle_agent_turn(woken.run.id, 3).unwrap();
         } else {
             await_answer(&mut fixture, child.id, &woken.run);
         }
@@ -2879,7 +2924,7 @@ fn an_answer_wait_ends_when_its_run_reads_the_answer() {
         Some(false)
     );
     run_state(&mut fixture, lease, RunState::Completed);
-    fixture.store.settle_agent_turn(lease.run_id).unwrap();
+    fixture.store.settle_agent_turn(lease.run_id, 3).unwrap();
     assert!(!candidates(&fixture).contains(&child.id));
     assert!(
         fixture
@@ -2911,6 +2956,13 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
         .unwrap()
         .run;
     let lease = run.lease();
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        lease,
+        update.item.sequence,
+    );
     // The question replies to the update, so it shares the update's
     // correlation; the wait names the question itself.
     let question = accepted(
@@ -2993,7 +3045,7 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
             &change(&current, AgentState::Waiting),
         )
         .unwrap();
-    fixture.store.settle_agent_turn(run.id).unwrap();
+    fixture.store.settle_agent_turn(run.id, 3).unwrap();
     assert!(!candidates(&fixture).contains(&child.id));
 
     fixture
@@ -3092,7 +3144,7 @@ fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() 
             &change(&running, AgentState::Failed),
         )
         .unwrap();
-    fixture.store.settle_agent_turn(failed_run.id).unwrap();
+    fixture.store.settle_agent_turn(failed_run.id, 3).unwrap();
 
     assert!(!fixture.store.agent_awaits_answer(grandchild.id).unwrap());
     assert!(
@@ -3481,39 +3533,4 @@ fn replies_to_an_open_question_name_it() {
     // An answer replies to the question it names, whatever came between.
     let answer = parent_sends(&mut fixture, MailKind::Answer, Some(question.context.id));
     assert_eq!(answer, [None]);
-}
-
-#[test]
-fn reply_to_routes_without_a_recipient() {
-    let mut fixture = Fixture::new();
-    let root = fixture.root;
-    let child = fixture.spawn(root);
-    let other = fixture.spawn(root);
-    let question = accepted(
-        fixture
-            .operation(
-                AgentActor::User,
-                &send(root, child.id, MailKind::Question, None, "Ready?"),
-            )
-            .unwrap(),
-    );
-    assert_eq!(
-        fixture
-            .store
-            .reply_recipient(child.id, question.context.id)
-            .unwrap(),
-        root
-    );
-    assert_eq!(
-        fixture
-            .store
-            .reply_recipient(root, question.context.id)
-            .unwrap(),
-        child.id
-    );
-    let short: String = question.context.id.to_string().chars().take(8).collect();
-    assert!(matches!(
-        fixture.store.reply_recipient(other.id, question.context.id),
-        Err(StoreError::Invalid(text)) if text.starts_with(&format!("Not sent: {short} is not a message to or from you."))
-    ));
 }

@@ -62,10 +62,8 @@ impl Store {
         let Some(wait) = stored(&self.connection, session_id)? else {
             return Ok(false);
         };
-        Ok(
-            resolved(&self.connection, &wait)?
-                || wake_mail(&self.connection, session_id)?.is_some(),
-        )
+        Ok(resolved(&self.connection, &wait)?
+            || wake_mail(&self.connection, &self.limits, session_id)?.is_some())
     }
 }
 
@@ -393,22 +391,33 @@ fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> 
     }
 }
 
-/// The first unread message that wakes the session: a question, answer,
-/// redirect or result, or any reply to a question it still waits on.
-pub(super) fn wake_mail(c: &Connection, id: SessionId) -> Result<Option<MailSequence>> {
-    Ok(
-        c.query_row(WAKE_MAIL, [id.to_string()], |row| read_u64(row, 0))
-            .optional()?,
+/// The first unread message that wakes the session, and its ID. See
+/// `wakes!`.
+pub(super) fn wake_mail(
+    c: &Connection,
+    limits: &MailLimits,
+    id: SessionId,
+) -> Result<Option<(MailSequence, MailId)>> {
+    c.query_row(
+        WAKE_MAIL,
+        params![id.to_string(), limits.chatter_limit],
+        |row| Ok((read_u64(row, 0)?, row.get::<_, String>(1)?)),
     )
+    .optional()?
+    .map(|(sequence, mail)| {
+        Ok((
+            sequence,
+            mail.parse()
+                .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?,
+        ))
+    })
+    .transpose()
 }
 
 pub(super) const WAKE_MAIL: &str = concat!(
-    "SELECT m.sequence FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+    "SELECT m.sequence, m.id FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
         JOIN agent_mail a ON a.id = m.id
-     WHERE m.recipient = ?1 AND m.sequence > b.consumed
-       AND (json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
-            OR ",
-    replies_to_awaited!(),
-    ")
-     ORDER BY m.sequence LIMIT 1"
+     WHERE m.recipient = ?1 AND m.sequence > b.consumed AND ",
+    wakes!("?2"),
+    " ORDER BY m.sequence LIMIT 1"
 );

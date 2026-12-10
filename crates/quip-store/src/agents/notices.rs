@@ -1,0 +1,318 @@
+//! Status mail: Quip's own reports on an agent, sent in the transaction that
+//! changes it, so a parent hears about every finish, failure, cancellation,
+//! pause and resume as a conversation turn.
+
+use super::*;
+
+/// The longest summary a `Completed` status repeats, in bytes.
+const SUMMARY_BYTES: usize = 2 * 1024;
+/// The most unread message IDs one `Undelivered` notice lists.
+const UNDELIVERED_IDS: u32 = 32;
+
+/// Send `event` as status mail from `from` to `to`. Its ID derives from the
+/// pair and `key`, so a retried transition sends nothing new. Status mail may
+/// exceed the recipient's limit on unread messages by the system headroom;
+/// past that the recipient already has more than it can read, and the notice
+/// is dropped rather than failing the transition it reports.
+pub(in crate::agents) fn send_status(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    (from, to): (SessionId, SessionId),
+    event: MailEvent,
+    key: &str,
+    now: TimestampMs,
+) -> Result<Option<MailId>> {
+    let id = derived_id(from, to, key);
+    if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail WHERE id = ?1)",
+        [id.to_string()],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(Some(id));
+    }
+    let target = session(c, to)?;
+    if target.archived
+        || find_agent(c, to)?.is_some_and(|agent| agent.state == AgentState::Cancelled)
+    {
+        return Ok(None);
+    }
+    let cursor = mailbox(c, to)?;
+    let unread = cursor.accepted.saturating_sub(cursor.consumed);
+    if unread >= u64::from(cap) + u64::from(limits.system_headroom) {
+        return Ok(None);
+    }
+    let mail = AgentMail {
+        id,
+        from,
+        to,
+        reply_to: None,
+        kind: MailKind::Status,
+        body: body(c, from, to, &event)?,
+        attachments: Vec::new(),
+    };
+    let mut context = AgentMailContext::new(id, id, AgentMailOrigin::System);
+    // A session's notes to itself are read at its next turn for another
+    // reason, such as the resume they report.
+    context.quiet = event.quiet() || from == to;
+    context.event = Some(event);
+    mail::insert(c, &mail, context, None, increment(last_sequence(c)?)?, now)?;
+    Ok(Some(id))
+}
+
+/// A notice ID that the same report always takes.
+fn derived_id(from: SessionId, to: SessionId, key: &str) -> MailId {
+    let digest = Sha256::new()
+        .chain_update(b"quip-status-mail\0")
+        .chain_update(from.0.as_bytes())
+        .chain_update(to.0.as_bytes())
+        .chain_update(key.as_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    MailId(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+}
+
+/// The text a status message carries, for readers that show only bodies.
+fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Result<String> {
+    let name = if from == to {
+        "You".to_owned()
+    } else {
+        session_label(c, from)?
+    };
+    let result_call = format!(r#"agent_result {{"agent_id": "{from}"}}"#);
+    Ok(match event {
+        MailEvent::Completed {
+            summary,
+            result_mail: Some(result),
+        } => format!(
+            "{name} completed its assignment and reported in result message {result}. {}\nFull result: {result_call}",
+            if summary.trim().is_empty() {
+                String::new()
+            } else {
+                format!("Summary: {summary}")
+            }
+        ),
+        MailEvent::Completed { summary, .. } => {
+            format!(
+                "{name} completed its assignment. Summary: {summary}\nFull result: {result_call}"
+            )
+        }
+        MailEvent::Failed { reason } => {
+            format!("{name} failed: {reason}\nInspect it with {result_call}")
+        }
+        MailEvent::Cancelled { reason } => format!("{name} was cancelled: {reason}"),
+        MailEvent::Paused {
+            cause: PauseCause::User,
+        } => format!("{name} was paused by the user. It does no work until the user resumes it."),
+        MailEvent::Paused { .. } => {
+            let reason = find_agent(c, from)?
+                .and_then(|agent| agent.reason)
+                .unwrap_or_else(|| "no reason recorded".into());
+            format!(
+                "{name} was paused by Quip ({reason}). It does no work until the user resumes it."
+            )
+        }
+        MailEvent::Resumed { .. } if from == to => {
+            "The user resumed you. Continue your assignment.".into()
+        }
+        MailEvent::Resumed { .. } => format!("The user resumed {name}."),
+        MailEvent::Undelivered { mail, reason, .. } => {
+            let ids = mail.iter().map(MailId::to_string).collect::<Vec<_>>();
+            let plural = if mail.len() == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            format!(
+                "{} {plural} you sent to {name} will not be read: {name} {reason}. Unread: {}.",
+                mail.len(),
+                ids.join(", ")
+            )
+        }
+        MailEvent::Reconciled {
+            name: tool,
+            succeeded,
+            ..
+        } => format!(
+            "The user settled the outcome of {tool}: it {}.",
+            if *succeeded { "succeeded" } else { "failed" }
+        ),
+        MailEvent::Unknown => "Quip reported a change you cannot read in this version.".into(),
+    })
+}
+
+/// Report a child's transition to its parent, from the child.
+pub(in crate::agents) fn transition(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    actor: AgentActor,
+    child: &AgentRecord,
+    now: TimestampMs,
+) -> Result<()> {
+    let key = |event: &str| format!("{event}:{}", child.revision);
+    let send = |event, name: &str| {
+        send_status(
+            c,
+            limits,
+            cap,
+            (child.id, child.parent_id),
+            event,
+            &key(name),
+            now,
+        )
+        .map(drop)
+    };
+    let reason = || {
+        child
+            .reason
+            .clone()
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or_else(|| "no reason recorded".into())
+    };
+    match child.state {
+        AgentState::Complete => {
+            let result_mail = c
+                .query_row(
+                    "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.id
+                     WHERE m.sender = ?1 AND a.first_event > ?2
+                       AND json_extract(m.record, '$.mail.kind') = 'result'
+                     ORDER BY a.first_event DESC LIMIT 1",
+                    params![child.id.to_string(), sql_integer(child.assignment_event)?],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|id| {
+                    id.parse::<MailId>()
+                        .map_err(|_| StoreError::Corrupt("invalid result mail ID".into()))
+                })
+                .transpose()?;
+            let summary = match (&child.result, result_mail) {
+                (_, Some(_)) => String::new(),
+                (Some(result), None) => truncate(&result.summary, SUMMARY_BYTES),
+                (None, None) => reason(),
+            };
+            send(
+                MailEvent::Completed {
+                    summary,
+                    result_mail,
+                },
+                "completed",
+            )
+        }
+        AgentState::Failed => send(MailEvent::Failed { reason: reason() }, "failed"),
+        AgentState::Paused => {
+            let cause = match actor {
+                AgentActor::User => PauseCause::User,
+                AgentActor::Controller
+                    if commands::live_run(c, child.id)?
+                        .is_some_and(|run| run.state == RunState::Paused) =>
+                {
+                    PauseCause::User
+                }
+                AgentActor::Controller => PauseCause::System,
+                // A parent knows about the pause it asked for.
+                AgentActor::Session { .. } => return Ok(()),
+            };
+            send(MailEvent::Paused { cause }, "paused")
+        }
+        AgentState::Pending if actor == AgentActor::User => {
+            send(MailEvent::Resumed { by_user: true }, "resumed")?;
+            send_status(
+                c,
+                limits,
+                cap,
+                (child.id, child.id),
+                MailEvent::Resumed { by_user: true },
+                &key("resumed"),
+                now,
+            )
+            .map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Tell `recipient`'s parent that it was cancelled, and the agents whose
+/// mail it never read that their mail is lost. A correspondent that is itself
+/// cancelled or deleted gets nothing.
+pub(in crate::agents) fn cancelled(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    recipient: &AgentRecord,
+    now: TimestampMs,
+) -> Result<()> {
+    let reason = recipient
+        .reason
+        .clone()
+        .unwrap_or_else(|| "no reason recorded".into());
+    send_status(
+        c,
+        limits,
+        cap,
+        (recipient.id, recipient.parent_id),
+        MailEvent::Cancelled {
+            reason: reason.clone(),
+        },
+        &format!("cancelled:{}", recipient.revision),
+        now,
+    )?;
+    let read = mailbox(c, recipient.id)?.read;
+    let rows: Vec<(String, String)> = {
+        let mut statement = c.prepare(
+            "SELECT m.sender, m.id FROM mail m JOIN agent_mail a ON a.id = m.id
+             WHERE m.recipient = ?1 AND m.sequence > ?2
+               AND json_extract(a.record, '$.origin') = 'agent'
+             ORDER BY m.sender, m.sequence",
+        )?;
+        statement
+            .query_map(
+                params![recipient.id.to_string(), sql_integer(read)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut senders: Vec<(SessionId, Vec<MailId>)> = Vec::new();
+    for (sender, id) in rows {
+        let sender: SessionId = sender
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid mail sender".into()))?;
+        let id: MailId = id
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?;
+        match senders.last_mut() {
+            Some((last, ids)) if *last == sender => ids.push(id),
+            _ => senders.push((sender, vec![id])),
+        }
+    }
+    for (sender, mut mail) in senders {
+        mail.truncate(UNDELIVERED_IDS as usize);
+        send_status(
+            c,
+            limits,
+            cap,
+            (recipient.id, sender),
+            MailEvent::Undelivered {
+                recipient: recipient.id,
+                mail,
+                reason: format!("was cancelled ({reason})"),
+            },
+            &format!("undelivered:{}", recipient.revision),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}

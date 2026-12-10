@@ -22,6 +22,7 @@ pub struct GoalOperationExecution {
 pub struct GoalTransaction<'a> {
     connection: &'a rusqlite::Transaction<'a>,
     path: Option<&'a Path>,
+    limits: crate::MailLimits,
     blobs: &'a BlobStore,
     now: TimestampMs,
     unclaimed: Vec<RunLease>,
@@ -60,6 +61,7 @@ impl Store {
         let mut goal_tx = GoalTransaction {
             connection: &tx,
             path: self.path.as_deref(),
+            limits: self.limits,
             blobs,
             now,
             unclaimed: Vec::new(),
@@ -121,7 +123,7 @@ impl GoalTransaction<'_> {
     /// Claim a coordinated dependency wake inside the goal scheduler's
     /// existing transaction, so a racing goal update cannot consume it.
     pub fn take_agent_wake(&self, session_id: SessionId) -> Result<Option<AgentTurnTrigger>> {
-        agents::turns::take_agent_wake(self.connection, session_id)
+        agents::turns::take_agent_wake(self.connection, &self.limits, session_id)
     }
 
     pub fn unresolved_goal_children(&self, id: GoalId) -> Result<Vec<AgentId>> {

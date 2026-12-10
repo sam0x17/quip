@@ -253,11 +253,14 @@ impl Worker {
                     MailKind::Answer => "answer",
                     MailKind::Redirect => "guidance",
                     MailKind::Result => "result",
+                    MailKind::Status => "status",
+                    MailKind::Unknown => "message",
                 };
                 let origin = match item.context.as_ref().map(|context| context.origin) {
                     Some(AgentMailOrigin::User) => "User",
                     Some(AgentMailOrigin::Agent) => "Agent",
-                    None => "Mail",
+                    Some(AgentMailOrigin::System) => "Quip",
+                    Some(AgentMailOrigin::Unknown) | None => "Mail",
                 };
                 let body: String = message.body.chars().take(1024).collect();
                 let suffix = if body.len() < message.body.len() {

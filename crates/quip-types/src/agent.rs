@@ -151,11 +151,19 @@ pub struct SpawnAgent {
     pub workspace: AgentWorkspace,
 }
 
+/// Who wrote a message, on behalf of its `from` session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMailOrigin {
+    /// The human, acting as the sender.
     User,
+    /// The sender's model.
     Agent,
+    /// Quip itself, reporting on the sender.
+    System,
+    /// An origin this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,12 +171,224 @@ pub struct AgentMailContext {
     pub id: MailId,
     pub correlation_id: MailId,
     pub origin: AgentMailOrigin,
+    /// What a `status` message reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<MailEvent>,
+    /// Set on mail sent from a one-turn answer run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<SentFrom>,
+    /// Quiet mail never starts or continues a turn by itself; it is read at the
+    /// recipient's next model request for another reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
+    /// An answer Quip took from its sender's final message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub captured: bool,
+}
+
+impl AgentMailContext {
+    /// The context of an ordinary message, which correlates with itself
+    /// unless it replies to earlier mail.
+    pub fn new(id: MailId, correlation_id: MailId, origin: AgentMailOrigin) -> Self {
+        Self {
+            id,
+            correlation_id,
+            origin,
+            event: None,
+            sent_from: None,
+            quiet: false,
+            captured: false,
+        }
+    }
+}
+
+/// The answer run a message was sent from, and how many answer runs led to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentFrom {
+    pub answer_run: RunId,
+    pub chain: u8,
+}
+
+/// Why an agent was paused, from the strongest to the weakest claim on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCause {
+    User,
+    Parent,
+    Ancestor,
+    System,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a `status` message reports about its sender.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MailEvent {
+    /// The sender finished its assignment. `result_mail` names the result
+    /// message it sent, which the summary then does not repeat.
+    Completed {
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_mail: Option<MailId>,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled {
+        reason: String,
+    },
+    Paused {
+        cause: PauseCause,
+    },
+    Resumed {
+        by_user: bool,
+    },
+    /// Mail the recipient sent to the sender was never read, because the
+    /// sender was cancelled or its chat deleted.
+    Undelivered {
+        recipient: SessionId,
+        mail: Vec<MailId>,
+        reason: String,
+    },
+    /// The user settled a tool call whose outcome was unknown.
+    Reconciled {
+        tool: ToolInvocationId,
+        name: String,
+        succeeded: bool,
+    },
+    /// An event this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MailEvent {
+    /// Notices that never start or continue a turn by themselves.
+    pub fn quiet(&self) -> bool {
+        matches!(self, Self::Reconciled { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentMailEnvelope {
     pub item: MailItem,
     pub context: AgentMailContext,
+    /// What acceptance decided for the message, as its sender was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<MailDelivery>,
+}
+
+impl AgentMailEnvelope {
+    /// The identity and mailbox position a sender's tool result records.
+    pub fn receipt_details(&self) -> serde_json::Value {
+        serde_json::json!([self.context, self.item.sequence])
+    }
+
+    /// The text of a sender's tool result: what its delivery decided, then
+    /// the details.
+    pub fn receipt_text(&self) -> String {
+        let details = self.receipt_details().to_string();
+        match &self.delivery {
+            Some(delivery) => format!("{}\n{details}", delivery.text),
+            None => details,
+        }
+    }
+}
+
+/// What accepting a message decided, and the sentence its sender reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailDelivery {
+    pub decision: DeliveryDecision,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryDecision {
+    /// The recipient has a live turn and reads it before its next model
+    /// request.
+    Boundary,
+    /// It starts a turn for the idle recipient.
+    Wake,
+    /// A rate limit holds that turn until `until`.
+    Deferred { until: TimestampMs },
+    /// It waits for a user action before any turn starts.
+    Held { reason: HoldReason },
+    /// It starts no turn by itself; the recipient reads it at its next turn.
+    Queued,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why accepted mail waits for the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldReason {
+    /// The engine is stopped or the daemon is not admitting work.
+    EngineStopped,
+    /// The recipient chat is paused by the user.
+    UserPaused,
+    /// The recipient chat waits for the user to reconcile a tool call.
+    UnknownEffect,
+    /// The recipient chat's turn is blocked.
+    Blocked { reason: String },
+    /// The recipient chat's turn was interrupted and waits to be resumed.
+    Interrupted,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a coordinated turn started.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentTurnTrigger {
+    Initial,
+    ChildrenSettled,
+    /// Unread mail woke the session. `mail` is the first message that did.
+    Mailbox {
+        sequence: MailSequence,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mail: Option<MailId>,
+    },
+    WaitResolved {
+        wait: AgentWait,
+    },
+    /// An agent kept waiting for answers whose recipients can no longer reply.
+    AnswerWaitEnded {
+        questions: Vec<MailId>,
+    },
+    /// The session read this question and waits on its asker, which waits for
+    /// the answer, so neither would run again. It is woken once to answer.
+    AnswerOwed {
+        question: MailId,
+    },
+}
+
+/// A coordinated turn's kind: ordinary work, or a one-turn answer run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnKind {
+    Work,
+    Answer,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What started a run that Quip started for an agent or a woken chat, rather
+/// than for a user prompt. No user message is appended for such a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOrigin {
+    pub trigger: AgentTurnTrigger,
+    pub kind: AgentTurnKind,
+    /// Whether unread mail started the turn.
+    pub mail_started: bool,
+    /// The sender of the first message that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<TimestampMs>,
 }
 
 /// Older mail positions have no coordinated-agent provenance.
@@ -195,6 +415,11 @@ pub enum AgentCommand {
         result: Option<Box<AgentResult>>,
     },
     SendMail(Box<AgentMail>),
+    /// Reset the update-only exchange count on the edge between this child
+    /// and its parent.
+    Wake {
+        id: AgentId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -331,6 +556,11 @@ pub enum AgentUserCommand {
     Cancel {
         agent_id: AgentId,
         expected_revision: Revision,
+    },
+    /// Let update and status mail on the edge with this child start turns
+    /// again after an exchange of update-only turns stopped them.
+    Wake {
+        agent_id: AgentId,
     },
     Workspace {
         agent_id: AgentId,

@@ -103,12 +103,18 @@ async fn say(stream: &mut TcpStream, message: &str) {
 
 fn assert_model_mail(request: &Value, body: &str, origin: AgentMailOrigin) {
     let messages = request["messages"].as_array().unwrap();
+    // The body sits inside the envelope's JSON, so it appears escaped.
+    let encoded = serde_json::to_string(body).unwrap();
+    let encoded = &encoded[1..encoded.len() - 1];
     let containing = messages
         .iter()
         .filter(|message| {
-            message
-                .get("content")
-                .is_some_and(|content| content.to_string().contains(body))
+            message.get("content").is_some_and(|content| {
+                content.as_str().map_or_else(
+                    || content.to_string().contains(encoded),
+                    |text| text.contains(encoded),
+                )
+            })
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -385,11 +391,13 @@ async fn coordinated_exchange(with_goal: bool) {
         finished_run(&mut client, last_run.id).await.state,
         RunState::Completed
     );
-    for id in [parent.id, child.id] {
+    // The parent read the child's question and Quip's report of its
+    // completion; the child read the answer.
+    for (id, read) in [(parent.id, 2), (child.id, 1)] {
         let cursor = mailbox(&mut client, id).await;
         assert_eq!(
             (cursor.accepted, cursor.delivered, cursor.consumed),
-            (1, 1, 1)
+            (read, read, read)
         );
     }
     assert!(
@@ -638,7 +646,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
 async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_command_once() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (daemon, mut client) = fixture.start_config(Some(unspaced_config(&endpoint))).await;
     let parent = fixture.session(&mut client).await;
     let spawn = AgentControlRequest {
         id: CommandId::new(),
@@ -681,10 +689,24 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
     };
     control(&mut client, &pause).await;
     let paused = child_at(&mut client, child.id, AgentState::Paused).await;
+    // The idle parent hears that the user paused its child.
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("was paused by the user")
+    );
+    let woken = active_run(&mut client, parent.id).await;
+    say(&mut call, "Noted.").await;
+    assert_eq!(
+        finished_run(&mut client, woken.id).await.state,
+        RunState::Completed
+    );
     drop(client);
     daemon.stop().await;
 
-    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (daemon, mut client) = fixture.start_config(Some(unspaced_config(&endpoint))).await;
     assert_eq!(
         child_at(&mut client, child.id, AgentState::Paused).await,
         paused
@@ -728,16 +750,35 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         },
     };
     control(&mut client, &resume).await;
-    let (mut call, body) = request(&listener).await;
-    assert_model_mail(&body, ANSWER, AgentMailOrigin::User);
-    say(&mut call, RESULT).await;
+    // The child resumes with the answer. The parent hears that the user
+    // resumed it and that it completed, in one turn or in two.
+    let (mut child_done, mut parent_told) = (false, false);
+    while !(child_done && parent_told) {
+        let (mut call, body) = request(&listener).await;
+        let text = body["messages"].to_string();
+        if from_child(&body) {
+            assert!(!child_done, "the child must run once");
+            assert_model_mail(&body, ANSWER, AgentMailOrigin::User);
+            assert!(text.contains("The user resumed you."));
+            say(&mut call, RESULT).await;
+            child_done = true;
+        } else {
+            assert!(text.contains("The user resumed"), "{text}");
+            parent_told = text.contains("completed its assignment");
+            say(&mut call, "Noted.").await;
+        }
+    }
     let completed = child_at(&mut client, child.id, AgentState::Complete).await;
     assert_eq!(completed.result.unwrap().summary, RESULT);
+    // The answer, and Quip's note to the child that the user resumed it.
     let cursor = mailbox(&mut client, child.id).await;
     assert_eq!(
         (cursor.accepted, cursor.delivered, cursor.consumed),
-        (1, 1, 1)
+        (2, 2, 2)
     );
+    // The question, then the pause, the resumption and the completion.
+    let cursor = mailbox(&mut client, parent.id).await;
+    assert_eq!((cursor.accepted, cursor.consumed), (4, 4));
     assert!(
         timeout(Duration::from_millis(80), listener.accept())
             .await
@@ -809,6 +850,21 @@ async fn cancelling_a_running_child_cancels_its_queued_descendant_before_restart
         stopped.state,
         RunState::Cancelled | RunState::Paused
     ));
+    // The idle parent hears about it once; the grandchild's parent was
+    // cancelled with it.
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("was cancelled: requested cancellation")
+    );
+    let woken = active_run(&mut client, parent.id).await;
+    say(&mut call, "Noted.").await;
+    assert_eq!(
+        finished_run(&mut client, woken.id).await.state,
+        RunState::Completed
+    );
     drop(pending_reply);
     drop(client);
     daemon.stop().await;
@@ -854,6 +910,14 @@ fn single_slot_config(endpoint: &str) -> ExecutionConfig {
     )
     .unwrap();
     config.max_active_runs = 1;
+    config
+}
+
+/// The fixture's configuration without spacing between mail-started turns,
+/// so a test can serve every turn that mail starts as soon as it starts.
+fn unspaced_config(endpoint: &str) -> ExecutionConfig {
+    let mut config = single_slot_config(endpoint);
+    config.mail_limits.spacing_ms = 0;
     config
 }
 
@@ -1656,7 +1720,7 @@ async fn parent_woken_to_answer(configuration: (usize, usize)) {
             wait_for_child(&mut stream, child_id, "wait-before-question").await;
         } else if answered {
             parent_turns.push("close");
-            parent_done = text.contains("The awaited child");
+            parent_done = text.contains("completed its assignment");
             say(&mut stream, "Answered the child.").await;
         } else if text.contains("is still unanswered") {
             parent_turns.push("answer");
@@ -1781,17 +1845,29 @@ async fn mail_accepted_while_queued_for_the_permit_is_in_that_request() {
     .await;
     user_mail(&mut client, (child.id, parent.id), MailKind::Update, NOTE).await;
     say(&mut child_call, RESULT).await;
-    let (mut call, body) = request(&listener).await;
+    let (mut call, mut body) = request(&listener).await;
     assert!(!from_child(&body));
     assert!(body["messages"].to_string().contains("Write output.txt"));
     assert_model_mail(&body, NOTE, AgentMailOrigin::User);
-    say(&mut call, "Noted the child's update.").await;
+    // The child's completion reaches the parent as status mail, in this
+    // request or in the next.
+    loop {
+        let reported = body["messages"]
+            .to_string()
+            .contains("completed its assignment");
+        say(&mut call, "Noted the child's update.").await;
+        if reported {
+            break;
+        }
+        (call, body) = request(&listener).await;
+        assert!(!from_child(&body));
+    }
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
     );
     let cursor = mailbox(&mut client, parent.id).await;
-    assert_eq!((cursor.accepted, cursor.consumed), (1, 1));
+    assert_eq!((cursor.accepted, cursor.consumed), (2, 2));
     child_at(&mut client, child.id, AgentState::Complete).await;
     daemon.stop().await;
 }
@@ -2151,5 +2227,711 @@ async fn an_answer_to_a_question_asked_during_work_resumes_the_work() {
     say(&mut call, RESULT).await;
     let record = child_at(&mut client, child.id, AgentState::Complete).await;
     assert_eq!(record.result.unwrap().summary, RESULT);
+    daemon.stop().await;
+}
+
+/// What started the run, when Quip started it.
+async fn run_origin(client: &mut Client, run_id: RunId) -> Option<RunOrigin> {
+    let ServerResult::RunOrigin(origin) = ask(client, ClientAction::GetRunOrigin { run_id }).await
+    else {
+        panic!("expected a run origin");
+    };
+    origin
+}
+
+/// The newest message in the session's mailbox.
+async fn newest_mail(client: &mut Client, session_id: SessionId) -> AgentInboxItem {
+    let accepted = mailbox(client, session_id).await.accepted;
+    let ServerResult::AgentInbox(mut items) = ask(
+        client,
+        ClientAction::ReadAgentInbox {
+            session_id,
+            after: accepted - 1,
+            limit: 1,
+        },
+    )
+    .await
+    else {
+        panic!("expected typed mailbox");
+    };
+    items.pop().unwrap()
+}
+
+/// Checks that the root's request reads its newest message, of `kind` from
+/// `origin` on the edge with `child`, and that this message started the
+/// root's turn. Returns the woken run.
+async fn assert_woken_by(
+    client: &mut Client,
+    (root, child): (SessionId, AgentId),
+    body: &Value,
+    (kind, origin): (MailKind, AgentMailOrigin),
+) -> Run {
+    assert!(
+        !from_child(body),
+        "{kind:?} from {origin:?} must wake the root"
+    );
+    let item = newest_mail(client, root).await;
+    assert_eq!(item.item.mail.kind, kind);
+    assert_eq!(item.item.mail.from, child);
+    assert_model_mail(body, &item.item.mail.body, origin);
+    let run = active_run(client, root).await;
+    let started = run_origin(client, run.id)
+        .await
+        .expect("a woken run records what started it");
+    assert!(started.mail_started, "{started:?}");
+    assert_eq!(started.kind, AgentTurnKind::Work);
+    assert_eq!(started.sender, Some(child));
+    assert!(
+        matches!(
+            started.trigger,
+            AgentTurnTrigger::Mailbox { mail: Some(id), .. } if id == item.item.mail.id
+        ),
+        "{started:?}"
+    );
+    run
+}
+
+/// Ends the root's woken turn with an acknowledgement.
+async fn acknowledge(client: &mut Client, mut call: TcpStream, run: &Run) {
+    say(&mut call, "Noted.").await;
+    assert_eq!(
+        finished_run(client, run.id).await.state,
+        RunState::Completed
+    );
+}
+
+/// Two run slots and two inference slots, so a child holds its request open
+/// while its parent runs, without spacing between mail-started turns.
+fn concurrent_config(endpoint: &str) -> ExecutionConfig {
+    let mut config = s6_config(endpoint, (4, 2));
+    config.mail_limits.spacing_ms = 0;
+    config
+}
+
+fn send_call(id: &str, arguments: Value) -> String {
+    tool(id, "agent_send", arguments)
+}
+
+async fn root_is_idle(client: &mut Client, listener: &TcpListener, root: SessionId) {
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    let ServerResult::ActiveRun(None) =
+        ask(client, ClientAction::GetActiveRun { session_id: root }).await
+    else {
+        panic!("the root must stay idle");
+    };
+}
+
+/// Every kind of message a child or the user acting as it can send, and
+/// Quip's status mail, starts a turn for an idle root that reads it.
+#[tokio::test]
+async fn every_kind_wakes_an_idle_root() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report to the parent.").await;
+    let edge = (root.id, child.id);
+    let (mut child_call, _) = request(&listener).await;
+
+    // The child's model sends an update and a question; each wakes the root
+    // while the child's next request is held.
+    for (kind, body) in [
+        (MailKind::Update, "The child read the fixture."),
+        (MailKind::Question, QUESTION),
+    ] {
+        let arguments = json!({"recipient": root.id, "kind": kind, "body": body});
+        reply(&mut child_call, &send_call("agent-mail", arguments)).await;
+        let ((call, woken), (next, _)) = parent_and_child(&listener).await;
+        child_call = next;
+        let run = assert_woken_by(&mut client, edge, &woken, (kind, AgentMailOrigin::Agent)).await;
+        acknowledge(&mut client, call, &run).await;
+    }
+    // The user, acting as the root, answers that question and asks one the
+    // child's model answers.
+    let question = newest_mail(&mut client, root.id).await.item.mail.id;
+    let answer = (MailKind::Answer, Some(question));
+    user_reply(&mut client, (root.id, child.id), answer, ANSWER).await;
+    let asked = user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        "Which file holds the value?",
+    )
+    .await;
+    for (kind, body, reply_to) in [
+        (
+            MailKind::Answer,
+            "fixture.txt holds it.",
+            Some(asked.item.mail.id),
+        ),
+        (MailKind::Result, RESULT, None),
+    ] {
+        let arguments = json!({
+            "recipient": root.id, "kind": kind, "body": body, "reply_to": reply_to,
+        });
+        reply(&mut child_call, &send_call("agent-mail", arguments)).await;
+        let ((call, woken), (next, _)) = parent_and_child(&listener).await;
+        child_call = next;
+        let run = assert_woken_by(&mut client, edge, &woken, (kind, AgentMailOrigin::Agent)).await;
+        acknowledge(&mut client, call, &run).await;
+    }
+
+    // The user, acting as the child, sends an update, a question and an
+    // answer to a question from the root.
+    let asked = user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        "Is the report final?",
+    )
+    .await;
+    for (kind, body, reply_to) in [
+        (
+            MailKind::Update,
+            "The user notes progress as the child.",
+            None,
+        ),
+        (MailKind::Question, "Should the child keep going?", None),
+        (
+            MailKind::Answer,
+            "Yes, the report is final.",
+            Some(asked.item.mail.id),
+        ),
+    ] {
+        user_reply(&mut client, (child.id, root.id), (kind, reply_to), body).await;
+        let (call, woken) = request(&listener).await;
+        let run = assert_woken_by(&mut client, edge, &woken, (kind, AgentMailOrigin::User)).await;
+        acknowledge(&mut client, call, &run).await;
+    }
+
+    // The child finishes, after reading what is still unread, and Quip's
+    // status mail wakes the root.
+    say(&mut child_call, "Finished reporting.").await;
+    let (call, woken) = loop {
+        let (mut call, body) = request(&listener).await;
+        if !from_child(&body) {
+            break (call, body);
+        }
+        say(&mut call, "Finished reporting.").await;
+    };
+    let run = assert_woken_by(
+        &mut client,
+        edge,
+        &woken,
+        (MailKind::Status, AgentMailOrigin::System),
+    )
+    .await;
+    assert!(
+        woken["messages"]
+            .to_string()
+            .contains("completed its assignment")
+    );
+    acknowledge(&mut client, call, &run).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
+/// A child that ends its turn with a final response and no mail still
+/// reaches its idle parent: Quip reports the completion as status mail.
+#[tokio::test]
+async fn child_completion_without_mail_wakes_the_idle_root() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+
+    let (call, woken) = request(&listener).await;
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, child.id),
+        &woken,
+        (MailKind::Status, AgentMailOrigin::System),
+    )
+    .await;
+    let status = newest_mail(&mut client, root.id).await;
+    assert_eq!(
+        status.context.unwrap().event,
+        Some(MailEvent::Completed {
+            summary: RESULT.into(),
+            result_mail: None,
+        })
+    );
+    let body = &status.item.mail.body;
+    assert!(
+        body.contains(&format!("completed its assignment. Summary: {RESULT}")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(r#"agent_result {{"agent_id": "{}"}}"#, child.id)),
+        "{body}"
+    );
+    acknowledge(&mut client, call, &run).await;
+    let cursor = mailbox(&mut client, root.id).await;
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 1));
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
+/// A child that fails, and one the user cancels, each reach the idle parent
+/// as status mail that says what happened.
+#[tokio::test]
+async fn child_failure_and_cancellation_reach_the_parent_as_status() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(unspaced_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+
+    // A child whose turn ends without a report fails.
+    let failing = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "").await;
+    let failed = child_at(&mut client, failing.id, AgentState::Failed).await;
+    let (call, woken) = request(&listener).await;
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, failing.id),
+        &woken,
+        (MailKind::Status, AgentMailOrigin::System),
+    )
+    .await;
+    let status = newest_mail(&mut client, root.id).await;
+    let reason = failed.reason.unwrap();
+    assert_eq!(
+        status.context.unwrap().event,
+        Some(MailEvent::Failed {
+            reason: reason.clone()
+        })
+    );
+    assert!(
+        status.item.mail.body.contains(&format!("failed: {reason}")),
+        "{}",
+        status.item.mail.body
+    );
+    acknowledge(&mut client, call, &run).await;
+
+    // The user cancels a running child.
+    let cancelled = spawn_research_child(&mut client, root.id, "Inspect the fixture.").await;
+    let (held, _) = request(&listener).await;
+    let running = child_at(&mut client, cancelled.id, AgentState::Running).await;
+    let cancel = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: root.id,
+        command: AgentUserCommand::Cancel {
+            agent_id: cancelled.id,
+            expected_revision: running.revision,
+        },
+    };
+    control(&mut client, &cancel).await;
+    child_at(&mut client, cancelled.id, AgentState::Cancelled).await;
+    let (call, woken) = request(&listener).await;
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, cancelled.id),
+        &woken,
+        (MailKind::Status, AgentMailOrigin::System),
+    )
+    .await;
+    let status = newest_mail(&mut client, root.id).await;
+    assert!(matches!(
+        status.context.unwrap().event,
+        Some(MailEvent::Cancelled { .. })
+    ));
+    assert!(
+        status.item.mail.body.contains("was cancelled: "),
+        "{}",
+        status.item.mail.body
+    );
+    acknowledge(&mut client, call, &run).await;
+    drop(held);
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
+/// A turn that mail starts records the message that started it and appends
+/// no user message: the model reads the mail as a tool result.
+#[tokio::test]
+async fn mail_turn_is_attributed_to_agent_mail() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(unspaced_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Ask for the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    ask_parent(&mut call, root.id).await;
+    let (mut call, _) = request(&listener).await;
+    let question = newest_mail(&mut client, root.id).await.item.mail.id;
+    wait_for_answer(&mut call, question).await;
+
+    let (mut call, woken) = request(&listener).await;
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, child.id),
+        &woken,
+        (MailKind::Question, AgentMailOrigin::Agent),
+    )
+    .await;
+    let messages = woken["messages"].as_array().unwrap();
+    assert!(
+        messages.iter().all(|message| message["role"] != "user"),
+        "a mail-started turn has no user prompt: {messages:?}"
+    );
+    let started = run_origin(&mut client, run.id).await.unwrap();
+    assert!(started.started_at.is_some() && started.settled_at.is_none());
+    answer_child(&mut call, child.id, question).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Answered the child.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    // The controller settles the turn after the run ends.
+    let settled = bounded(async {
+        loop {
+            let origin = run_origin(&mut client, run.id).await.unwrap();
+            if origin.settled_at.is_some() {
+                break origin;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(settled.trigger, started.trigger);
+    assert!(settled.settled_at >= started.started_at);
+    let nodes = history(&mut client, root.active_branch).await;
+    assert!(
+        !nodes.iter().any(|node| matches!(
+            &node.payload,
+            NodePayload::Message(message) if message.role == Role::User
+        )),
+        "{nodes:?}"
+    );
+    let first = nodes
+        .iter()
+        .find(|node| !matches!(node.payload, NodePayload::SystemPatch(_)));
+    let Some(NodePayload::AgentMail { items }) = first.map(|node| &node.payload) else {
+        panic!("the woken turn begins with the mail: {nodes:?}");
+    };
+    assert_eq!(items[0].item.mail.id, question);
+
+    // The child's completion starts the next turn, attributed to its status.
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, RESULT).await;
+    let (call, woken) = request(&listener).await;
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, child.id),
+        &woken,
+        (MailKind::Status, AgentMailOrigin::System),
+    )
+    .await;
+    acknowledge(&mut client, call, &run).await;
+
+    // A run the user's prompt starts has no such origin.
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: root.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    let receipt = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&root, branch.context_revision))),
+        )
+        .await,
+    );
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Done.").await;
+    let prompted = receipt_run(&receipt);
+    finished_run(&mut client, prompted.id).await;
+    assert_eq!(run_origin(&mut client, prompted.id).await, None);
+    daemon.stop().await;
+}
+
+/// Starts a user turn in `session` and returns its run.
+async fn start_turn(client: &mut Client, session: &Session) -> Run {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    let receipt = command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(session, branch.context_revision))),
+        )
+        .await,
+    );
+    receipt_run(&receipt)
+}
+
+/// Agents that only acknowledge each other's updates stop waking each
+/// other after four update-only turns, in idle turns and in continuations of
+/// a live run. A question still wakes, and `quip agents wake` lets updates
+/// wake again.
+#[tokio::test]
+async fn chatter_limit_stops_update_only_exchanges() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report progress.").await;
+    let (mut child_call, _) = request(&listener).await;
+    let note = |round: usize| format!("Progress note {round}.");
+    let update = |round: usize| {
+        send_call(
+            &format!("note-{round}"),
+            json!({"recipient": root.id, "kind": "update", "body": note(round)}),
+        )
+    };
+
+    // Idle turns: each update wakes the root, which only acknowledges it.
+    for round in 1..=4 {
+        reply(&mut child_call, &update(round)).await;
+        let ((call, woken), (next, _)) = parent_and_child(&listener).await;
+        child_call = next;
+        assert_model_mail(&woken, &note(round), AgentMailOrigin::Agent);
+        let run = active_run(&mut client, root.id).await;
+        acknowledge(&mut client, call, &run).await;
+    }
+    reply(&mut child_call, &update(5)).await;
+    let (next, body) = request(&listener).await;
+    child_call = next;
+    assert!(from_child(&body));
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("exchanged 4 update-only turns in a row, so updates no longer wake"),
+        "the receipt says why the update starts no turn"
+    );
+    root_is_idle(&mut client, &listener, root.id).await;
+
+    // A question still wakes the root, which reads the held update with it
+    // and answers.
+    let ask = json!({"recipient": root.id, "kind": "question", "body": QUESTION});
+    reply(&mut child_call, &send_call("ask", ask)).await;
+    let ((mut call, woken), (next, _)) = parent_and_child(&listener).await;
+    child_call = next;
+    assert_model_mail(&woken, &note(5), AgentMailOrigin::Agent);
+    assert_model_mail(&woken, QUESTION, AgentMailOrigin::Agent);
+    let run = active_run(&mut client, root.id).await;
+    let question = newest_mail(&mut client, root.id).await.item.mail.id;
+    answer_child(&mut call, child.id, question).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Answered the child.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    // Continuations: an update the child sends while the root writes its
+    // final response continues the root's run, four times in a row.
+    let run = start_turn(&mut client, &root).await;
+    let (mut root_call, _) = request(&listener).await;
+    for round in 6..=9 {
+        reply(&mut child_call, &update(round)).await;
+        let (next, body) = request(&listener).await;
+        assert!(from_child(&body));
+        child_call = next;
+        say(&mut root_call, "Noted.").await;
+        let (call, continued) = request(&listener).await;
+        assert!(!from_child(&continued));
+        assert_model_mail(&continued, &note(round), AgentMailOrigin::Agent);
+        assert_eq!(active_run(&mut client, root.id).await.id, run.id);
+        root_call = call;
+    }
+    // The fifth no longer continues it; the update stays unread.
+    reply(&mut child_call, &update(10)).await;
+    let (next, body) = request(&listener).await;
+    assert!(from_child(&body));
+    child_call = next;
+    say(&mut root_call, "Noted.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    root_is_idle(&mut client, &listener, root.id).await;
+    let cursor = mailbox(&mut client, root.id).await;
+    assert_eq!(cursor.accepted - cursor.consumed, 1);
+
+    // `quip agents wake` resets the count, so the unread update wakes the
+    // root.
+    let wake = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: root.id,
+        command: AgentUserCommand::Wake { agent_id: child.id },
+    };
+    control(&mut client, &wake).await;
+    let (call, woken) = request(&listener).await;
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, child.id),
+        &woken,
+        (MailKind::Update, AgentMailOrigin::Agent),
+    )
+    .await;
+    assert_model_mail(&woken, &note(10), AgentMailOrigin::Agent);
+    acknowledge(&mut client, call, &run).await;
+
+    say(&mut child_call, RESULT).await;
+    let (call, woken) = request(&listener).await;
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, child.id),
+        &woken,
+        (MailKind::Status, AgentMailOrigin::System),
+    )
+    .await;
+    acknowledge(&mut client, call, &run).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    daemon.stop().await;
+}
+
+/// Children that settle and waits that end are reported by Quip's status
+/// mail, which the woken session reads instead of a generic instruction.
+#[tokio::test]
+async fn status_mail_replaces_children_settled_prose() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let spawn = json!({"objective": "Delegate the fixture inspection.", "workspace": "research"});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, _) = request(&listener).await;
+    let child = list(&mut client, root.id).await.pop().unwrap();
+    wait_for_child(&mut call, child.id, "wait-for-child").await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+
+    // The child delegates in turn and ends its turn awaiting that work.
+    let (mut call, _) = request(&listener).await;
+    let spawn = json!({"objective": "Inspect the fixture.", "workspace": "research"});
+    reply(&mut call, &tool("grandchild", "agent_spawn", spawn)).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Delegated the inspection.").await;
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    assert_eq!(waiting.reason.as_deref(), Some("awaiting delegated work"));
+    let grandchild = list(&mut client, child.id).await.pop().unwrap();
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, RESULT).await;
+    child_at(&mut client, grandchild.id, AgentState::Complete).await;
+
+    // The child reads the grandchild's completion as status mail.
+    let (mut call, woken) = request(&listener).await;
+    let text = woken["messages"].to_string();
+    assert!(text.contains("completed its assignment"), "{text}");
+    assert!(!text.contains("reached terminal states"), "{text}");
+    let status = newest_mail(&mut client, child.id).await;
+    assert_eq!(status.item.mail.kind, MailKind::Status);
+    assert_eq!(status.item.mail.from, grandchild.id);
+    assert_model_mail(&woken, &status.item.mail.body, AgentMailOrigin::System);
+    let child_run = active_run(&mut client, child.id).await;
+    let started = run_origin(&mut client, child_run.id).await.unwrap();
+    assert!(
+        matches!(started.trigger, AgentTurnTrigger::Mailbox { mail: Some(id), .. } if id == status.item.mail.id),
+        "{started:?}"
+    );
+    say(&mut call, "The inspection found the value 42.").await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+
+    // The root's wait on the child ends, and it reads the child's
+    // completion the same way.
+    let (call, woken) = request(&listener).await;
+    assert!(!from_child(&woken));
+    let text = woken["messages"].to_string();
+    assert!(!text.contains("The awaited child"), "{text}");
+    assert!(text.contains("completed its assignment"), "{text}");
+    let status = newest_mail(&mut client, root.id).await;
+    assert_eq!(status.item.mail.kind, MailKind::Status);
+    assert_eq!(status.item.mail.from, child.id);
+    assert_model_mail(&woken, &status.item.mail.body, AgentMailOrigin::System);
+    let run = active_run(&mut client, root.id).await;
+    let started = run_origin(&mut client, run.id).await.unwrap();
+    assert_eq!(
+        started.trigger,
+        AgentTurnTrigger::WaitResolved {
+            wait: AgentWait::Child { agent_id: child.id }
+        }
+    );
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
+/// Mail that spacing defers starts its turn when the spacing ends, with no
+/// other event to prompt the scheduler, and its sender is told when.
+#[tokio::test]
+async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
+    const SPACING: Duration = Duration::from_millis(600);
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = concurrent_config(&endpoint);
+    config.mail_limits.spacing_ms = SPACING.as_millis() as u64;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report progress.").await;
+    let (mut child_call, _) = request(&listener).await;
+    let note = |round: usize| {
+        send_call(
+            &format!("note-{round}"),
+            json!({"recipient": root.id, "kind": "update", "body": format!("Progress note {round}.")}),
+        )
+    };
+    reply(&mut child_call, &note(1)).await;
+    let ((call, _), (next, _)) = parent_and_child(&listener).await;
+    child_call = next;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    let settled = std::time::Instant::now();
+
+    reply(&mut child_call, &note(2)).await;
+    let (_held, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("Sent and deferred until "),
+        "the receipt names the deferral"
+    );
+    let (call, woken) = request(&listener).await;
+    assert!(
+        settled.elapsed() >= SPACING - Duration::from_millis(50),
+        "woken after {:?}",
+        settled.elapsed()
+    );
+    let run = assert_woken_by(
+        &mut client,
+        (root.id, child.id),
+        &woken,
+        (MailKind::Update, AgentMailOrigin::Agent),
+    )
+    .await;
+    acknowledge(&mut client, call, &run).await;
     daemon.stop().await;
 }

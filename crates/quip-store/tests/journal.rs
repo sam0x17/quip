@@ -765,7 +765,8 @@ fn new_mail_arriving_mid_turn_is_not_consumed() {
         MailboxCursor {
             accepted: 2,
             delivered: 1,
-            consumed: 1
+            consumed: 1,
+            read: 1
         }
     );
     assert_eq!(

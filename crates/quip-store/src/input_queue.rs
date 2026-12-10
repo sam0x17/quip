@@ -21,13 +21,10 @@ pub enum InputBoundary {
     Request,
     /// Where the run would end, after a response without tool calls or a
     /// tool group that registered a wait: queued steering or a follow-up,
-    /// then unread agent mail, and otherwise completion.
-    Final {
-        /// Whether unread mail that is all `update` continues the run. An
-        /// executor clears it after a run of update-only continuations, so
-        /// two sides acknowledging each other cannot keep a run going.
-        updates_continue: bool,
-    },
+    /// then unread agent mail, and otherwise completion. The step that ends
+    /// here counts toward update-only exchanges on its edge, and mail on an
+    /// edge that reached the limit does not continue the run.
+    Final,
 }
 
 impl Store {
@@ -66,9 +63,7 @@ impl Store {
         now: TimestampMs,
     ) -> Result<InputAdvance> {
         let boundary = if final_response {
-            InputBoundary::Final {
-                updates_continue: true,
-            }
+            InputBoundary::Final
         } else {
             InputBoundary::Request
         };
@@ -87,11 +82,15 @@ impl Store {
         boundary: InputBoundary,
         now: TimestampMs,
     ) -> Result<InputAdvance> {
+        let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = commands::executing_run(&tx, lease, false)?;
-        let final_response = matches!(boundary, InputBoundary::Final { .. });
+        let final_response = boundary == InputBoundary::Final;
+        if final_response {
+            agents::delivery::count_step(&tx, run.session_id, &branch(&tx, run.branch_id)?)?;
+        }
         let queued = if run.pause_requested {
             None
         } else {
@@ -122,9 +121,9 @@ impl Store {
             )?;
             changed(&tx, run.session_id, run.branch_id, now)?;
             InputAdvance::Appended
-        } else if let InputBoundary::Final { updates_continue } = boundary
+        } else if final_response
             && !run.pause_requested
-            && continuing_mail(&tx, run.session_id, updates_continue)?
+            && agents::delivery::continuing_mail(&tx, &limits, run.session_id)?
         {
             InputAdvance::Mail
         } else if final_response {
@@ -287,17 +286,6 @@ fn next(c: &Connection, branch: BranchId, final_response: bool) -> Result<Option
     record
         .map(|data| Ok(serde_json::from_str(&data)?))
         .transpose()
-}
-
-/// Whether unread mail to the session continues its run at a final boundary.
-fn continuing_mail(c: &Connection, session: SessionId, updates_continue: bool) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
-         WHERE m.recipient = ?1 AND m.sequence > b.consumed
-           AND (?2 OR json_extract(m.record, '$.mail.kind') != 'update'))",
-        params![session.to_string(), updates_continue],
-        |row| row.get(0),
-    )?)
 }
 
 fn enabled(c: &Connection) -> Result<bool> {

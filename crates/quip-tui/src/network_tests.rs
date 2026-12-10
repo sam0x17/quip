@@ -269,11 +269,12 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
                         first_event: 1,
                         last_event: 2,
                         result: AgentCommandResult::Mail(Box::new(AgentMailEnvelope {
-                            context: AgentMailContext {
-                                id: mail_id,
-                                correlation_id: mail_id,
-                                origin: AgentMailOrigin::User,
-                            },
+                            delivery: None,
+                            context: AgentMailContext::new(
+                                mail_id,
+                                mail_id,
+                                AgentMailOrigin::User,
+                            ),
                             item: MailItem {
                                 sequence: 1,
                                 mail: AgentMail {

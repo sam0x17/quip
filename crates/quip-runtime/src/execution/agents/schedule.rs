@@ -1,7 +1,7 @@
 //! Child admission, terminal settlement, and executor recovery.
 
 use super::*;
-use quip_store::{AgentTurnClaim, AgentTurnTrigger};
+use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger};
 
 impl Supervisor {
     pub(crate) fn notify_agent_scheduler(&self) {
@@ -22,7 +22,22 @@ impl Supervisor {
             })
     }
 
+    /// When deferred agent mail may start its turn, while the scheduler
+    /// could start it.
+    pub fn agent_deadline(&self) -> Option<TimestampMs> {
+        self.agent_wake_at
+            .filter(|_| self.engine_available() && !self.at_active_work_limit())
+    }
+
     pub(crate) async fn recover_agents(&mut self) -> Result<()> {
+        let limits = self.config.mail_limits;
+        self.journal
+            .call(move |store| {
+                store.set_mail_limits(limits);
+                Ok(())
+            })
+            .await
+            .map_err(runtime_error)?;
         let mut after = None;
         loop {
             let page = self
@@ -43,6 +58,8 @@ impl Supervisor {
     }
 
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
+        // Every pass recomputes the earliest deferral it meets.
+        self.agent_wake_at = None;
         self.stop_ineligible_children().await?;
         if !self.engine_available() {
             return Ok(());
@@ -102,15 +119,19 @@ impl Supervisor {
                 let model = self.coordination.model.clone();
                 match self
                     .journal
-                    .call(move |store| store.claim_agent_turn(id, &model, crate::now_ms()))
+                    .call(move |store| store.try_claim_agent_turn(id, &model, crate::now_ms()))
                     .await
                 {
-                    Ok(Some(claim)) => {
+                    Ok(AgentClaim::Started(claim)) => {
                         let prompt = self.agent_wake_prompt(&claim).await?;
                         prepared.child = claim.agent;
                         self.spawn_run(&claim.run, prepared, None, prompt, true);
                     }
-                    Ok(None) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
+                    Ok(AgentClaim::Deferred(until)) => {
+                        self.agent_wake_at =
+                            Some(self.agent_wake_at.map_or(until, |at| at.min(until)));
+                    }
+                    Ok(AgentClaim::Idle) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
                     Err(error) => return Err(runtime_error(error)),
                 }
             }
@@ -189,7 +210,7 @@ impl Supervisor {
                         }),
                         now,
                     )?;
-                    return store.settle_agent_turn(run_id);
+                    return store.settle_agent_turn(run_id, now);
                 }
                 if !unknown && !run.pause_requested {
                     let parent_ready = match &agent {
@@ -274,7 +295,7 @@ impl Supervisor {
                     let update = child_update(&child, state, reason, result);
                     store.execute_agent(&update, AgentActor::Controller, &policy, &blobs, now)?;
                 }
-                store.settle_agent_turn(run_id)
+                store.settle_agent_turn(run_id, now)
             })
             .await
             .map_err(runtime_error)
@@ -325,13 +346,13 @@ impl Supervisor {
 }
 
 impl Coordination {
+    /// The instruction a turn that Quip started gets, when its trigger is not
+    /// mail the turn reads. Children that settle and waits that resolve are
+    /// reported by status mail, so they need none.
     pub(in crate::execution) async fn wake_prompt(
         &self,
         trigger: &AgentTurnTrigger,
     ) -> quip_store::Result<Option<String>> {
-        if matches!(trigger, AgentTurnTrigger::ChildrenSettled) {
-            return Ok(Some("The delegated agents have reached terminal states. Inspect their results with agent_result before closing your assignment.".into()));
-        }
         if let AgentTurnTrigger::AnswerWaitEnded { questions } = trigger {
             let questions = if questions.is_empty() {
                 "Your questions".to_owned()
@@ -350,20 +371,7 @@ impl Coordination {
                 .await
                 .map(Some);
         }
-        let AgentTurnTrigger::WaitResolved {
-            wait: AgentWait::Child { agent_id },
-        } = *trigger
-        else {
-            return Ok(None);
-        };
-        let agent = self
-            .journal
-            .call(move |store| store.get_agent(agent_id))
-            .await?;
-        Ok(Some(format!(
-            "The awaited child {} is now {:?}. Use agent_result to inspect its recorded outcome and decide the next step.",
-            agent.id, agent.state
-        )))
+        Ok(None)
     }
 }
 

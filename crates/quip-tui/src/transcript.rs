@@ -1248,6 +1248,8 @@ fn preview(node: &ConversationNode) -> Entry {
                 let origin = match item.context.as_ref().map(|context| context.origin) {
                     Some(AgentMailOrigin::Agent) => "Agent",
                     Some(AgentMailOrigin::User) => "User",
+                    Some(AgentMailOrigin::System) => "Quip",
+                    Some(AgentMailOrigin::Unknown) => "Unknown",
                     None => "Legacy",
                 };
                 let mail_kind = match mail.kind {
@@ -1256,6 +1258,8 @@ fn preview(node: &ConversationNode) -> Entry {
                     MailKind::Answer => "answer",
                     MailKind::Redirect => "redirect",
                     MailKind::Result => "result",
+                    MailKind::Status => "status",
+                    MailKind::Unknown => "message",
                 };
                 builder.section(
                     &format!("{origin} {mail_kind} from {}", mail.from),
@@ -1918,11 +1922,7 @@ mod tests {
                         attachments: Vec::new(),
                     },
                 },
-                context: origin.map(|origin| AgentMailContext {
-                    id,
-                    correlation_id: id,
-                    origin,
-                }),
+                context: origin.map(|origin| AgentMailContext::new(id, id, origin)),
             }
         };
         let mut transcript = Transcript::new();

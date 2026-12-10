@@ -266,6 +266,18 @@ pub(super) fn child_of(fixture: &Fixture) -> SessionId {
 pub(super) fn send_mail(
     store: &mut Store,
     blobs: &BlobStore,
+    route: (SessionId, SessionId),
+    kind: MailKind,
+    body: &str,
+) -> MailId {
+    send_mail_as(store, blobs, AgentActor::User, route, kind, body)
+}
+
+/// Accept agent mail that `actor` writes as `from`.
+pub(super) fn send_mail_as(
+    store: &mut Store,
+    blobs: &BlobStore,
+    actor: AgentActor,
     (from, to): (SessionId, SessionId),
     kind: MailKind,
     body: &str,
@@ -285,13 +297,56 @@ pub(super) fn send_mail(
                     attachments: Vec::new(),
                 })),
             },
-            AgentActor::User,
+            actor,
             &AgentPolicy::new("fixture-qwen".into()),
             blobs,
             1_001,
         )
         .unwrap();
     id
+}
+
+/// Start a turn for `child`, as the scheduler does, and return the actor its
+/// executor sends mail as.
+pub(super) fn running_child(fixture: &Fixture, child: SessionId) -> AgentActor {
+    let mut store = fixture.journal.store.lock().unwrap();
+    let agent = store.get_agent(child).unwrap();
+    store
+        .execute_agent(
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Update {
+                    id: child,
+                    expected_revision: agent.revision,
+                    state: AgentState::Running,
+                    reason: None,
+                    result: None,
+                },
+            },
+            AgentActor::Controller,
+            &AgentPolicy::new("fixture-qwen".into()),
+            &fixture.executor.blobs,
+            1_001,
+        )
+        .unwrap();
+    let CommandResult::Run(run) = store
+        .execute(
+            &CommandRequest::new(Command::BeginRun {
+                id: RunId::new(),
+                session_id: child,
+                branch_id: agent.branch_id,
+            }),
+            1_001,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected the child's run");
+    };
+    AgentActor::Session {
+        id: child,
+        lease: run.lease(),
+    }
 }
 
 type During = dyn Fn(&mut Store, RunLease, usize) + Send + Sync;

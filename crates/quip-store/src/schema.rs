@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("pi_import/reconversion.sql"),
     include_str!("transfer/schema.sql"),
     include_str!("archive.sql"),
+    include_str!("agents/comms.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -28,6 +29,7 @@ pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
+pub(super) const AGENT_COMMS_SCHEMA_VERSION: u32 = 12;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -74,9 +76,19 @@ pub(super) fn version(connection: &Connection) -> Result<u32> {
     Ok(connection.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
-/// Initialize an empty journal or open a supported one without advancing it.
-pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
-    let (tx, _) = open_base(connection, SCHEMA_VERSION)?;
+/// Initialize an empty journal or open a supported one without advancing it,
+/// except that a journal whose agents predate waking mail takes that step now:
+/// the scheduler and every agent command read its tables.
+pub(super) fn initialize(connection: &mut Connection, path: Option<&Path>) -> Result<()> {
+    let (tx, existing) = open_base(connection, SCHEMA_VERSION)?;
+    if let Some(version) = existing
+        && (AGENT_SCHEMA_VERSION..AGENT_COMMS_SCHEMA_VERSION).contains(&version)
+        && tx.query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| {
+            row.get::<_, bool>(0)
+        })?
+    {
+        apply_steps(&tx, path, version, AGENT_COMMS_SCHEMA_VERSION, MIGRATIONS)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -150,12 +162,14 @@ pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Resul
     )
 }
 
+/// The first agent takes the journal through waking mail as well, which every
+/// agent command and the scheduler need.
 pub(super) fn activate_agents(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
         validate(tx, SCHEMA_VERSION)?,
-        AGENT_SCHEMA_VERSION,
+        AGENT_COMMS_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -396,6 +410,7 @@ mod tests {
         let mut store = Store {
             connection,
             path: None,
+            limits: Default::default(),
         };
         let session_id = SessionId::new();
         let branch_id = BranchId::new();
@@ -479,6 +494,7 @@ mod tests {
         let mut store = Store {
             connection,
             path: Some(path.clone()),
+            limits: Default::default(),
         };
         let blobs = crate::BlobStore::open(directory.path().join("blobs")).unwrap();
         let create = |store: &mut Store, name: &str| {
@@ -584,6 +600,140 @@ mod tests {
         assert_eq!(again.id, imported.id);
     }
 
+    /// Waking mail adds journal content that older builds cannot decode, so a
+    /// journal takes migration 12 lazily: when it already has agents, as soon
+    /// as it is opened, with one backup; otherwise at its first spawn.
+    #[test]
+    fn opening_a_journal_with_agents_takes_the_waking_mail_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = |name: &str, agents: bool| {
+            let path = directory.path().join(name);
+            let mut connection = Connection::open(&path).unwrap();
+            let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+            initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released])
+                .unwrap();
+            let mut store = Store {
+                connection,
+                path: Some(path.clone()),
+                limits: Default::default(),
+            };
+            let create = |store: &mut Store, parent_id| {
+                let CommandResult::Session(session) = store
+                    .execute(
+                        &CommandRequest::new(Command::CreateSession {
+                            id: SessionId::new(),
+                            branch_id: BranchId::new(),
+                            parent_id,
+                            cwd: "/project".into(),
+                            name: "Chat".into(),
+                            environment: None,
+                        }),
+                        1,
+                    )
+                    .unwrap()
+                    .result
+                else {
+                    panic!("expected a session");
+                };
+                session
+            };
+            let root = create(&mut store, None);
+            let child = create(&mut store, Some(root.id));
+            store
+                .execute(
+                    &CommandRequest::new(Command::SendMail {
+                        mail: AgentMail {
+                            id: MailId::new(),
+                            from: root.id,
+                            to: child.id,
+                            reply_to: None,
+                            kind: MailKind::Update,
+                            body: "Read before the upgrade.".into(),
+                            attachments: Vec::new(),
+                        },
+                        lease: None,
+                    }),
+                    2,
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE mailbox_cursors SET delivered = 1, consumed = 1 WHERE session_id = ?1",
+                    [child.id.to_string()],
+                )
+                .unwrap();
+            if agents {
+                let agent = AgentRecord {
+                    id: child.id,
+                    parent_id: root.id,
+                    root_id: root.id,
+                    branch_id: child.active_branch,
+                    parent_goal: None,
+                    depth: 1,
+                    objective: "Keep working.".into(),
+                    model: "fixture".into(),
+                    permissions: AgentPermissions::FULL,
+                    workspace: AgentWorkspace::Shared,
+                    state: AgentState::Waiting,
+                    reason: None,
+                    result: None,
+                    revision: 1,
+                    created_at: 1,
+                    updated_at: 1,
+                    assignment_event: 1,
+                };
+                store
+                    .connection
+                    .execute(
+                        "INSERT INTO agents(id, parent_id, root_id, branch_id, depth, state, revision, record)
+                         VALUES (?1, ?2, ?2, ?3, 1, 'waiting', 1, ?4)",
+                        rusqlite::params![
+                            child.id.to_string(),
+                            root.id.to_string(),
+                            child.active_branch.to_string(),
+                            serde_json::to_string(&agent).unwrap()
+                        ],
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            (path, child.id)
+        };
+        let backups = |name: &str| {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|file| file.starts_with(&format!("{name}.pre-v")))
+                .collect::<Vec<_>>()
+        };
+
+        let (path, child) = journal("agents.sqlite3", true);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            AGENT_COMMS_SCHEMA_VERSION
+        );
+        let saved = backups("agents.sqlite3");
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(saved[0].starts_with("agents.sqlite3.pre-v11-"), "{saved:?}");
+        // What was consumed before the upgrade counts as read.
+        assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
+        assert_eq!(store.get_agent(child).unwrap().state, AgentState::Waiting);
+        assert!(store.agent_candidates(None, 10).unwrap().is_empty());
+        drop(store);
+        Store::open(&path).unwrap();
+        assert_eq!(backups("agents.sqlite3"), saved);
+
+        let (path, child) = journal("plain.sqlite3", false);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        assert!(backups("plain.sqlite3").is_empty());
+        assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
+    }
+
     /// A refused deletion leaves the journal at its schema.
     #[test]
     fn a_refused_deletion_takes_no_schema_step() {
@@ -593,6 +743,7 @@ mod tests {
         let mut store = Store {
             connection,
             path: None,
+            limits: Default::default(),
         };
         let id = SessionId::new();
         store

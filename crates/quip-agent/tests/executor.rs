@@ -65,7 +65,7 @@ impl Journal for MemoryJournal {
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
         Box::pin(async move {
             let mut store = self.store.lock().unwrap();
-            if matches!(boundary, InputBoundary::Final { .. })
+            if matches!(boundary, InputBoundary::Final)
                 && self.pause_before_completion.swap(false, Ordering::SeqCst)
             {
                 store.execute(

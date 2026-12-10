@@ -7,33 +7,20 @@ use serde::Deserialize;
 pub(crate) use waits::condition as wait_condition;
 pub(super) use waits::{already_resolved, recover_registered_wait, retire_read_answer};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AgentTurnTrigger {
-    Initial,
-    ChildrenSettled,
-    Mailbox {
-        sequence: MailSequence,
-    },
-    WaitResolved {
-        wait: AgentWait,
-    },
-    /// An agent kept waiting for answers whose recipients can no longer reply.
-    AnswerWaitEnded {
-        questions: Vec<MailId>,
-    },
-    /// The session read this question and waits on its asker, which waits for
-    /// the answer, so neither would run again. It is woken once to answer.
-    AnswerOwed {
-        question: MailId,
-    },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AgentTurnClaim {
     pub run: Run,
     pub agent: Option<AgentRecord>,
     pub trigger: AgentTurnTrigger,
+}
+
+/// What a claim found for a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentClaim {
+    Started(Box<AgentTurnClaim>),
+    /// Mail would start a turn, but a rate limit holds it until then.
+    Deferred(TimestampMs),
+    Idle,
 }
 
 impl Store {
@@ -44,7 +31,7 @@ impl Store {
             return Ok(false);
         }
         Ok(self.agent_wait_is_ready(session_id)?
-            || waits::wake_mail(&self.connection, session_id)?.is_some())
+            || waits::wake_mail(&self.connection, &self.limits, session_id)?.is_some())
     }
 
     /// Whether the agent still waits for an answer to a question it sent: the
@@ -77,7 +64,11 @@ impl Store {
         page_records(
             &self.connection,
             CANDIDATES,
-            params![after.map(|id| id.to_string()).unwrap_or_default(), limit],
+            params![
+                after.map(|id| id.to_string()).unwrap_or_default(),
+                limit,
+                self.limits.chatter_limit
+            ],
         )
     }
 
@@ -89,13 +80,85 @@ impl Store {
         model: &str,
         now: TimestampMs,
     ) -> Result<Option<AgentTurnClaim>> {
+        Ok(match self.try_claim_agent_turn(session_id, model, now)? {
+            AgentClaim::Started(claim) => Some(*claim),
+            AgentClaim::Deferred(_) | AgentClaim::Idle => None,
+        })
+    }
+
+    /// Like `claim_agent_turn`, but say when rate limits hold a turn that
+    /// mail would start, so the scheduler can come back then.
+    pub fn try_claim_agent_turn(
+        &mut self,
+        session_id: SessionId,
+        model: &str,
+        now: TimestampMs,
+    ) -> Result<AgentClaim> {
         sql_integer(now)?;
+        let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = claim(&tx, session_id, model, now)?;
+        let result = claim(&tx, &limits, session_id, model, now)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// What started a run that Quip started without a user prompt, or `None`
+    /// for any other run.
+    pub fn run_origin(&self, run_id: RunId) -> Result<Option<RunOrigin>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        type Row = (String, String, bool, Option<i64>, Option<i64>);
+        let row: Option<Row> = self
+            .connection
+            .query_row(
+                "SELECT cause, kind, mail_started, started_at, settled_at
+                 FROM agent_turns WHERE run_id = ?1",
+                [run_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((cause, kind, mail_started, started_at, settled_at)) = row else {
+            return Ok(None);
+        };
+        check_record(&cause)?;
+        let trigger: AgentTurnTrigger = serde_json::from_str(&cause)?;
+        let sender = match &trigger {
+            AgentTurnTrigger::Mailbox {
+                mail: Some(mail), ..
+            } => self
+                .connection
+                .query_row(
+                    "SELECT sender FROM mail WHERE id = ?1",
+                    [mail.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|id| {
+                    id.parse()
+                        .map_err(|_| StoreError::Corrupt("invalid mail sender".into()))
+                })
+                .transpose()?,
+            _ => None,
+        };
+        Ok(Some(RunOrigin {
+            trigger,
+            kind: serde_json::from_value(serde_json::Value::String(kind))?,
+            mail_started,
+            sender,
+            started_at: started_at.map(|at| at.max(0) as u64),
+            settled_at: settled_at.map(|at| at.max(0) as u64),
+        }))
     }
 
     pub fn agent_turn(&self, run_id: RunId) -> Result<Option<AgentTurnClaim>> {
@@ -125,7 +188,8 @@ impl Store {
 
     /// Acknowledge controller reconciliation. Replaying settlement is harmless;
     /// an executing run keeps its claim until it crosses a safe boundary.
-    pub fn settle_agent_turn(&mut self, run_id: RunId) -> Result<()> {
+    pub fn settle_agent_turn(&mut self, run_id: RunId, now: TimestampMs) -> Result<()> {
+        sql_integer(now)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -136,8 +200,9 @@ impl Store {
                 ));
             }
             tx.execute(
-                "UPDATE agent_turns SET settled = 1 WHERE run_id = ?1",
-                [run_id.to_string()],
+                "UPDATE agent_turns SET settled = 1, settled_at = coalesce(settled_at, ?2)
+                 WHERE run_id = ?1",
+                params![run_id.to_string(), sql_integer(now)?],
             )?;
         }
         tx.commit()?;
@@ -172,11 +237,9 @@ const CANDIDATES: &str = concat!(
          SELECT m.recipient FROM mail m
              JOIN agent_mail a ON a.id = m.id
              JOIN mailbox_cursors c ON c.session_id = m.recipient
-             WHERE m.sequence > c.consumed
-               AND (json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
-                    OR ",
-    replies_to_awaited!(),
-    ")
+             WHERE m.sequence > c.consumed AND ",
+    wakes!("?3"),
+    "
          UNION
          SELECT a.id FROM agents a WHERE a.state = 'waiting'
                AND json_extract(a.record, '$.reason') = 'awaiting answer'
@@ -224,11 +287,12 @@ const ENDED_QUESTIONS: &str = concat!(
 );
 
 /// A run cancelled by chat deletion needs no controller settlement.
-pub(crate) fn settle_cancelled(c: &Connection, id: RunId) -> Result<()> {
+pub(crate) fn settle_cancelled(c: &Connection, id: RunId, now: TimestampMs) -> Result<()> {
     if schema_available(c)? {
         c.execute(
-            "UPDATE agent_turns SET settled = 1 WHERE run_id = ?1",
-            [id.to_string()],
+            "UPDATE agent_turns SET settled = 1, settled_at = coalesce(settled_at, ?2)
+             WHERE run_id = ?1",
+            params![id.to_string(), sql_integer(now)?],
         )?;
     }
     Ok(())
@@ -256,12 +320,13 @@ fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
 
 fn claim(
     c: &Connection,
+    limits: &MailLimits,
     id: SessionId,
     model: &str,
     now: TimestampMs,
-) -> Result<Option<AgentTurnClaim>> {
+) -> Result<AgentClaim> {
     if !schema_available(c)? {
-        return Ok(None);
+        return Ok(AgentClaim::Idle);
     }
     let chat = session(c, id)?;
     let mut agent = find_agent(c, id)?;
@@ -269,17 +334,17 @@ fn claim(
         || (chat.parent_id.is_some() && agent.is_none())
         || goals::active_id(c, id)?.is_some()
     {
-        return Ok(None);
+        return Ok(AgentClaim::Idle);
     }
     if commands::session_has_unknown(c, id)? {
-        return Ok(None);
+        return Ok(AgentClaim::Idle);
     }
     if let Some(child) = &agent {
         if child.state == AgentState::Paused
             || child.state.is_terminal()
             || child.branch_id != chat.active_branch
         {
-            return Ok(None);
+            return Ok(AgentClaim::Idle);
         }
         if child.model != model {
             return Err(StoreError::Conflict(
@@ -288,7 +353,7 @@ fn claim(
         }
         if let Err(error) = require_agent_parent(c, child) {
             return match error {
-                StoreError::Busy(_) | StoreError::Conflict(_) => Ok(None),
+                StoreError::Busy(_) | StoreError::Conflict(_) => Ok(AgentClaim::Idle),
                 other => Err(other),
             };
         }
@@ -302,6 +367,12 @@ fn claim(
         .optional()?;
     let unsettled = unsettled_id.map(|raw| parse_run_id(&raw)).transpose()?;
     let live = commands::live_run(c, id)?;
+    let pending = agent
+        .as_ref()
+        .is_some_and(|a| a.state == AgentState::Pending);
+    // An interrupted claim resumes as it started; it is not a new start.
+    let mut recovering = false;
+    let mut mail_started = false;
     let trigger = match live.as_ref() {
         Some(run)
             if run.branch_id == chat.active_branch
@@ -311,30 +382,39 @@ fn claim(
                     || (matches!(
                         run.state,
                         RunState::Paused | RunState::Blocked | RunState::Interrupted
-                    ) && agent
-                        .as_ref()
-                        .is_some_and(|a| a.state == AgentState::Pending))) =>
+                    ) && pending)) =>
         {
             let Some(recorded) = recorded_turn(c, run.id)? else {
-                return Ok(None);
+                return Ok(AgentClaim::Idle);
             };
-            recorded.trigger
+            if Some(run.id) == unsettled && run.state == RunState::Interrupted {
+                recovering = true;
+                recorded.trigger
+            } else {
+                // A resumed agent continues its dormant run for whatever
+                // wakes it now.
+                take_agent_wake(c, limits, id)?.unwrap_or(recorded.trigger)
+            }
         }
-        Some(_) => return Ok(None),
-        None if unsettled.is_some() => return Ok(None),
-        None if agent
-            .as_ref()
-            .is_some_and(|a| a.state == AgentState::Pending) =>
-        {
-            take_agent_wake(c, id)?.unwrap_or(AgentTurnTrigger::Initial)
-        }
+        Some(_) => return Ok(AgentClaim::Idle),
+        None if unsettled.is_some() => return Ok(AgentClaim::Idle),
+        None if pending => take_agent_wake(c, limits, id)?.unwrap_or(AgentTurnTrigger::Initial),
         None => {
             let waiting_for = |reason: &str| {
                 agent.as_ref().is_some_and(|agent| {
                     agent.state == AgentState::Waiting && agent.reason.as_deref() == Some(reason)
                 })
             };
-            if let Some(wake) = take_agent_wake(c, id)? {
+            let wake = take_agent_wake(c, limits, id)?;
+            if matches!(wake, Some(AgentTurnTrigger::Mailbox { .. })) {
+                // Mail held by a rate limit starts nothing else either: the
+                // reasons below may be the very mail that is held.
+                if let Some(until) = delivery::deferral(c, limits, id, now)? {
+                    return Ok(AgentClaim::Deferred(until));
+                }
+                mail_started = true;
+            }
+            if let Some(wake) = wake {
                 wake
             } else if waiting_for("awaiting delegated work") && !has_pending_children(c, id)? {
                 AgentTurnTrigger::ChildrenSettled
@@ -350,7 +430,7 @@ fn claim(
             } else if let Some(question) = owed_question(c, id)? {
                 AgentTurnTrigger::AnswerOwed { question }
             } else {
-                return Ok(None);
+                return Ok(AgentClaim::Idle);
             }
         }
     };
@@ -380,16 +460,29 @@ fn claim(
         }
         None => commands::begin_run(c, RunId::new(), id, chat.active_branch, now, false)?,
     };
+    // A run reused for a new claim takes that claim's cause, kind and start.
     c.execute(
-        "INSERT INTO agent_turns(run_id, session_id, cause, settled) VALUES (?1, ?2, ?3, 0)
-         ON CONFLICT(run_id) DO UPDATE SET settled = 0",
-        params![run.id.to_string(), id.to_string(), json(&trigger)?],
+        "INSERT INTO agent_turns(run_id, session_id, cause, settled, kind, mail_started, started_at)
+         VALUES (?1, ?2, ?3, 0, 'work', ?4, ?5)
+         ON CONFLICT(run_id) DO UPDATE SET settled = 0, settled_at = NULL,
+             cause = excluded.cause, kind = excluded.kind,
+             mail_started = CASE WHEN ?6 THEN agent_turns.mail_started ELSE excluded.mail_started END,
+             started_at = CASE WHEN ?6 THEN coalesce(agent_turns.started_at, excluded.started_at)
+                               ELSE excluded.started_at END",
+        params![
+            run.id.to_string(),
+            id.to_string(),
+            json(&trigger)?,
+            mail_started,
+            sql_integer(now)?,
+            recovering
+        ],
     )?;
-    Ok(Some(AgentTurnClaim {
+    Ok(AgentClaim::Started(Box::new(AgentTurnClaim {
         run,
         agent,
         trigger,
-    }))
+    })))
 }
 
 fn ended_questions(c: &Connection, asker: SessionId) -> Result<Vec<MailId>> {
@@ -426,7 +519,11 @@ fn parse_run_id(raw: &str) -> Result<RunId> {
         .map_err(|_| StoreError::Corrupt("invalid coordinated run ID".into()))
 }
 
-pub(crate) fn take_agent_wake(c: &Connection, id: SessionId) -> Result<Option<AgentTurnTrigger>> {
+pub(crate) fn take_agent_wake(
+    c: &Connection,
+    limits: &MailLimits,
+    id: SessionId,
+) -> Result<Option<AgentTurnTrigger>> {
     if !schema_available(c)? {
         return Ok(None);
     }
@@ -439,7 +536,12 @@ pub(crate) fn take_agent_wake(c: &Connection, id: SessionId) -> Result<Option<Ag
             wait: wait.condition,
         }));
     }
-    Ok(waits::wake_mail(c, id)?.map(|sequence| AgentTurnTrigger::Mailbox { sequence }))
+    Ok(
+        waits::wake_mail(c, limits, id)?.map(|(sequence, mail)| AgentTurnTrigger::Mailbox {
+            sequence,
+            mail: Some(mail),
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -499,13 +601,17 @@ mod tests {
                 2,
             )
             .unwrap();
-        for (name, sql) in [
-            ("candidates", CANDIDATES),
-            ("owed question", OWED_QUESTION),
-            ("ended questions", ENDED_QUESTIONS),
-            ("awaited questions", mail::AWAITED_QUESTIONS),
-            ("wake mail", waits::WAKE_MAIL),
-            ("child wait admission", waits::ADMIT_CHILD_WAIT),
+        // Each query, and whether it looks up answers by the question they
+        // reply to.
+        for (name, sql, replies) in [
+            ("candidates", CANDIDATES, true),
+            ("owed question", OWED_QUESTION, true),
+            ("ended questions", ENDED_QUESTIONS, true),
+            ("awaited questions", mail::AWAITED_QUESTIONS, true),
+            ("wake mail", waits::WAKE_MAIL, false),
+            ("child wait admission", waits::ADMIT_CHILD_WAIT, true),
+            ("latest mail turn", delivery::LATEST_MAIL_TURN, false),
+            ("hourly mail turns", delivery::HOURLY_MAIL_TURNS, false),
         ] {
             let mut statement = store
                 .connection
@@ -534,8 +640,10 @@ mod tests {
                 plan.join("\n  ")
             );
             assert!(
-                plan.iter()
-                    .any(|step| step.contains("USING INDEX mail_reply_to")),
+                !replies
+                    || plan
+                        .iter()
+                        .any(|step| step.contains("USING INDEX mail_reply_to")),
                 "{name} does not look up answers by reply:\n  {}",
                 plan.join("\n  ")
             );

@@ -1,8 +1,11 @@
-use super::mail_execution::{DuringTool, child_of, position, send_mail};
+use super::mail_execution::{
+    DuringTool, child_of, position, running_child, send_mail, send_mail_as,
+};
 use super::*;
 use quip_agent::executor::{
     CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
 };
+use quip_store::AgentActor;
 use quip_tools::{ToolError, ToolResult};
 use std::collections::VecDeque;
 
@@ -373,6 +376,7 @@ async fn coordination_call_cancelled_before_dispatch_is_not_unknown() {
 struct LateMail {
     inner: Arc<MemoryJournal>,
     blobs: Arc<BlobStore>,
+    actor: AgentActor,
     route: (SessionId, SessionId),
     late: Mutex<VecDeque<(MailKind, String)>>,
 }
@@ -380,11 +384,15 @@ struct LateMail {
 const LATE: &str = "Late note: the fixture moved to the archive.";
 
 impl LateMail {
+    /// Mail from a running child's own turn arrives at each final boundary.
     fn install(fixture: &mut Fixture, late: impl IntoIterator<Item = (MailKind, String)>) {
-        let route = (child_of(fixture), fixture.run.session_id);
+        let child = child_of(fixture);
+        let actor = running_child(fixture, child);
+        let route = (child, fixture.run.session_id);
         fixture.executor.journal = Arc::new(Self {
             inner: fixture.journal.clone(),
             blobs: fixture.executor.blobs.clone(),
+            actor,
             route,
             late: Mutex::new(late.into_iter().collect()),
         });
@@ -397,11 +405,11 @@ impl Journal for LateMail {
         lease: RunLease,
         boundary: InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
-        if matches!(boundary, InputBoundary::Final { .. })
+        if boundary == InputBoundary::Final
             && let Some((kind, body)) = self.late.lock().unwrap().pop_front()
         {
             let mut store = self.inner.store.lock().unwrap();
-            send_mail(&mut store, &self.blobs, self.route, kind, &body);
+            send_mail_as(&mut store, &self.blobs, self.actor, self.route, kind, &body);
         }
         self.inner.advance_input(lease, boundary)
     }
@@ -630,11 +638,13 @@ async fn staging_budget_splits_a_large_backlog_without_overflow() {
 #[tokio::test]
 async fn update_only_continuations_stop_after_four() {
     use MailKind::{Question as Q, Update as U};
-    // Mail sent at each final boundary, whether the third response does work,
-    // the requests the run makes, and the messages it reads.
+    // Mail the child's own turn sends at each final boundary, whether the
+    // third response does work, the requests the run makes, and the messages
+    // it reads. The store counts update-only steps on the edge.
     let cases: [(&[MailKind], bool, usize, u64); 4] = [
-        // Four update-only continuations end the run; the fifth update stays
-        // unread for the next turn.
+        // Four update-only steps on the edge end the run; the fifth update
+        // stays unread, and starts no turn, until a turn starts for another
+        // reason.
         (&[U, U, U, U, U], false, 5, 4),
         // A question still continues the run after the cap.
         (&[U, U, U, U, Q], false, 6, 5),

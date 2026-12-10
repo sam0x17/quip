@@ -257,6 +257,11 @@ async fn serve_inner(
             } else {
                 None
             };
+            let agent_deadline = if admission.is_open() {
+                supervisor.as_ref().and_then(Supervisor::agent_deadline)
+            } else {
+                None
+            };
             let monitor_engine = engine.as_ref().is_some_and(EngineController::has_process);
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
@@ -320,6 +325,12 @@ async fn serve_inner(
                     if agent_signal.is_some() && admission.is_open() => {
                     if !admission.is_open() { continue; }
                     if let Err(error) = supervisor.as_mut().expect("enabled supervisor").schedule_agents().await {
+                        break Err(error);
+                    }
+                },
+                () = goals::wait_for_deadline(agent_deadline), if agent_deadline.is_some() => {
+                    if !admission.is_open() { continue; }
+                    if let Err(error) = supervisor.as_mut().expect("scheduled supervisor").schedule_agents().await {
                         break Err(error);
                     }
                 },
@@ -1091,6 +1102,7 @@ fn dispatch(
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }
+        ClientAction::GetRunOrigin { run_id } => ServerResult::RunOrigin(store.run_origin(run_id)?),
         ClientAction::GetSessionStats { session_id } => {
             ServerResult::SessionStats(store.session_stats(session_id, blobs)?)
         }

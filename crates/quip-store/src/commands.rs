@@ -217,6 +217,17 @@ fn apply_with_waiting(
                 )?;
                 agents::mail_consumed(c, *session_id, consumption, now)?;
             }
+            if lease.is_some()
+                && matches!(payload, NodePayload::Message(message) if message.role == Role::Assistant)
+                && schema::version(c)? >= schema::AGENT_COMMS_SCHEMA_VERSION
+            {
+                // The model has answered everything it was given.
+                c.execute(
+                    "UPDATE mailbox_cursors SET read = consumed
+                     WHERE session_id = ?1 AND read != consumed",
+                    [session_id.to_string()],
+                )?;
+            }
             Ok(CommandResult::Node { node, branch })
         }
         Command::ForkBranch {

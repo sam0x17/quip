@@ -21,7 +21,8 @@ macro_rules! unanswered {
 
 /// The asker has read no later message from the question's recipient other
 /// than another question. A reply in any other form, such as guidance typed
-/// into the asker's chat or an update, has been seen by the asker.
+/// into the asker's chat or an update, has been seen by the asker. Quip's
+/// status mail about the recipient is not a reply.
 macro_rules! unreplied {
     () => {
         "NOT EXISTS(SELECT 1 FROM mail qreply
@@ -30,7 +31,7 @@ macro_rules! unreplied {
                     WHERE qreply.sender = q.recipient AND qreply.recipient = q.sender
                       AND qreply.sequence <= qread.consumed
                       AND qreplya.first_event > qa.first_event
-                      AND json_extract(qreply.record, '$.mail.kind') != 'question')"
+                      AND json_extract(qreply.record, '$.mail.kind') NOT IN ('question','status'))"
     };
 }
 
@@ -61,16 +62,23 @@ macro_rules! awaited {
     };
 }
 
-/// Unread mail `m` (with context `a`) comes from the recipient of a question
-/// its recipient still waits on, so it is a reply that wakes the asker.
-macro_rules! replies_to_awaited {
-    () => {
+/// Mail `m` (with context `a`) starts or continues its recipient's turn by
+/// itself: any kind that is not quiet, except update and status mail that
+/// the user did not write on an edge whose update-only exchanges reached the
+/// limit given by the SQL parameter `$limit`. Such mail waits for the next
+/// turn that starts for another reason.
+macro_rules! wakes {
+    ($limit:literal) => {
         concat!(
-            "EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
-                    WHERE q.sender = m.recipient AND q.recipient = m.sender
-                      AND qa.first_event < a.first_event AND ",
-            awaited!(),
-            ")"
+            "coalesce(json_extract(a.record, '$.quiet'), 0) = 0
+             AND NOT (json_extract(m.record, '$.mail.kind') IN ('update','status')
+                      AND json_extract(a.record, '$.origin') != 'user'
+                      AND EXISTS(SELECT 1 FROM agent_edges e
+                                 WHERE ((e.parent_id = m.sender AND e.child_id = m.recipient)
+                                        OR (e.parent_id = m.recipient AND e.child_id = m.sender))
+                                   AND e.chatter >= ",
+            $limit,
+            "))"
         )
     };
 }
@@ -123,7 +131,8 @@ macro_rules! owed {
                                                AND ownreply.recipient = o.id
                                                AND ownreply.sequence <= ownread.consumed
                                                AND ownreplya.first_event > owna.first_event
-                                               AND json_extract(ownreply.record, '$.mail.kind') != 'question')))
+                                               AND json_extract(ownreply.record, '$.mail.kind')
+                                                   NOT IN ('question','status'))))
              AND NOT EXISTS(SELECT 1 FROM runs orun JOIN agent_turns ot ON ot.run_id = orun.id
                             WHERE orun.session_id = q.recipient
                               AND json_extract(ot.cause, '$.kind') = 'answer_owed'
@@ -132,15 +141,21 @@ macro_rules! owed {
     };
 }
 
+pub(super) mod delivery;
 mod mail;
+mod notices;
 pub(super) mod recovery;
 pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
 
 use crate::*;
+use delivery::MailLimits;
 use std::num::NonZeroU16;
 
 const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+/// The default limit on a session's unread messages, which status mail sent
+/// outside an agent command measures its headroom against.
+const DEFAULT_PENDING_MAIL: u16 = 256;
 
 /// The runtime derives this from the authenticated entry point. It is not a
 /// field the model or client may select in an AgentRequest.
@@ -158,6 +173,9 @@ pub struct AgentPolicy {
     pub max_pending_mail: NonZeroU16,
     pub root_permissions: AgentPermissions,
     pub model: String,
+    /// Whether the engine admits new turns. Mail to an idle recipient is
+    /// held while it does not.
+    pub engine_available: bool,
 }
 
 impl AgentPolicy {
@@ -165,9 +183,10 @@ impl AgentPolicy {
         Self {
             max_fan_out: NonZeroU16::new(4).unwrap(),
             max_depth: NonZeroU16::new(2).unwrap(),
-            max_pending_mail: NonZeroU16::new(256).unwrap(),
+            max_pending_mail: NonZeroU16::new(DEFAULT_PENDING_MAIL).unwrap(),
             root_permissions: AgentPermissions::FULL,
             model,
+            engine_available: true,
         }
     }
 }
@@ -191,6 +210,7 @@ impl Store {
         now: TimestampMs,
     ) -> Result<AgentExecution> {
         let hash = intent_hash(&(actor, &request.command))?;
+        let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -219,6 +239,8 @@ impl Store {
                 result,
             } => AgentCommandResult::Agent(Box::new(update(
                 &tx,
+                &limits,
+                policy.max_pending_mail.get(),
                 actor,
                 *id,
                 *expected_revision,
@@ -230,8 +252,11 @@ impl Store {
                 blobs,
                 now,
             )?)),
+            AgentCommand::Wake { id } => {
+                AgentCommandResult::Agent(Box::new(wake(&tx, actor, *id, now)?))
+            }
             AgentCommand::SendMail(item) => {
-                let accepted = mail::send(&tx, actor, policy, blobs, item, now)?;
+                let accepted = mail::send(&tx, &limits, actor, policy, blobs, item, now)?;
                 let outcome = AgentOutcome {
                     command_id: request.id,
                     first_event: accepted.first_event,
@@ -277,6 +302,48 @@ impl Store {
         actor: AgentActor,
     ) -> Result<Option<AgentOutcome>> {
         receipt(&self.connection, id, &intent_hash(&(actor, command))?)
+    }
+
+    /// Set the rate limits on turns that agent mail starts. The runtime sets
+    /// them once when it opens the journal.
+    pub fn set_mail_limits(&mut self, limits: MailLimits) {
+        self.limits = limits;
+    }
+
+    pub fn mail_limits(&self) -> MailLimits {
+        self.limits
+    }
+
+    /// Record Quip's own status mail from `from` to `to`, unless the same
+    /// report under `key` was already sent. Returns its ID, or `None` when
+    /// the recipient cannot receive it.
+    pub fn send_status(
+        &mut self,
+        from: SessionId,
+        to: SessionId,
+        event: MailEvent,
+        key: &str,
+        now: TimestampMs,
+    ) -> Result<Option<MailId>> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !schema_available(&tx)? {
+            return Ok(None);
+        }
+        let id = notices::send_status(
+            &tx,
+            &limits,
+            DEFAULT_PENDING_MAIL,
+            (from, to),
+            event,
+            key,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Where a message that replies to `reply_to` and names no recipient
@@ -559,8 +626,11 @@ struct Changes {
     result: Option<AgentResult>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update(
     connection: &Connection,
+    limits: &MailLimits,
+    cap: u16,
     actor: AgentActor,
     id: AgentId,
     expected_revision: Revision,
@@ -640,8 +710,34 @@ fn update(
     put_agent(connection, &mut child, now)?;
     if child.state == AgentState::Cancelled {
         cancel_children(connection, Some(child.id), None, now)?;
+        // A parent that cancelled its own child knows, and its descendants'
+        // correspondents are cancelled with them.
+        if !matches!(actor, AgentActor::Session { .. }) {
+            notices::cancelled(connection, limits, cap, &child, now)?;
+        }
+    } else {
+        notices::transition(connection, limits, cap, actor, &child, now)?;
     }
     Ok(child)
+}
+
+/// Let update and status mail on the edge between `id` and its parent start
+/// turns again after an exchange of update-only turns stopped them.
+fn wake(c: &Connection, actor: AgentActor, id: AgentId, now: TimestampMs) -> Result<AgentRecord> {
+    if actor != AgentActor::User {
+        return Err(StoreError::Invalid(
+            "only the user can wake an agent exchange".into(),
+        ));
+    }
+    let agent = find_agent(c, id)?.ok_or_else(|| missing_agent(id))?;
+    delivery::reset_chatter(c, agent.parent_id, agent.id)?;
+    emit(
+        c,
+        agent.parent_id,
+        Event::AgentChanged(Box::new(agent.clone())),
+        now,
+    )?;
+    Ok(agent)
 }
 
 pub(super) fn unresolved_goal_children(
@@ -974,8 +1070,11 @@ pub(super) fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentReco
     .transpose()
 }
 
+/// Agents exist only in journals that have taken the waking-mail step. A
+/// journal at an earlier version that had agents takes it when it is opened;
+/// one that has agent tables but no agents yet takes it with its first spawn.
 fn schema_available(c: &Connection) -> Result<bool> {
-    Ok(schema::version(c)? >= schema::AGENT_SCHEMA_VERSION)
+    Ok(schema::version(c)? >= schema::AGENT_COMMS_SCHEMA_VERSION)
 }
 
 fn receipt(c: &Connection, id: CommandId, hash: &str) -> Result<Option<AgentOutcome>> {

@@ -25,6 +25,7 @@ pub(super) struct Coordination {
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
     spawn_lock: Mutex<()>,
+    engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
 }
 
 impl Coordination {
@@ -53,6 +54,7 @@ impl Coordination {
             blobs,
             signal: Arc::new(Notify::new()),
             spawn_lock: Mutex::new(()),
+            engine_routes: config.engine_routes.clone(),
         })
     }
 
@@ -93,6 +95,10 @@ impl Coordination {
         policy.max_fan_out = settings.max_fan_out;
         policy.max_depth = settings.max_depth;
         policy.root_permissions = settings.permissions;
+        policy.engine_available = self
+            .engine_routes
+            .as_ref()
+            .is_none_or(|routes| routes.is_available());
         policy
     }
 
@@ -489,7 +495,7 @@ impl CoordinatedTools for ModelCoordination {
                             "unexpected coordinated mail receipt".into(),
                         ));
                     };
-                    output(&(&mail.context, mail.item.sequence))?
+                    mail_output(&mail)
                 }
                 CoordinatedCall::FollowUp(args) => {
                     let outcome = coordination
@@ -511,7 +517,7 @@ impl CoordinatedTools for ModelCoordination {
                             "unexpected coordinated follow-up receipt".into(),
                         ));
                     };
-                    output(&(&mail.context, mail.item.sequence))?
+                    mail_output(&mail)
                 }
                 CoordinatedCall::List(args) => {
                     let records = coordination
@@ -628,6 +634,14 @@ pub(super) fn direct_child(
         )));
     }
     Ok(record)
+}
+
+/// A sent message's result: what its delivery decided, then its identity
+/// and mailbox position.
+fn mail_output(mail: &AgentMailEnvelope) -> ToolResult {
+    let mut result = ToolResult::text(mail.receipt_text());
+    result.structured_content = mail.receipt_details();
+    result
 }
 
 fn output(value: &impl Serialize) -> std::result::Result<ToolResult, ToolError> {
@@ -761,6 +775,22 @@ impl Supervisor {
                     .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()));
             }
             User::Send(args) => self.coordination.send(actor, id, parent, *args).await,
+            User::Wake { agent_id } => {
+                let _ = self
+                    .journal
+                    .call(move |store| direct_child(store, parent, agent_id))
+                    .await
+                    .map_err(store_error)?;
+                self.coordination
+                    .apply(
+                        actor,
+                        AgentRequest {
+                            id,
+                            command: AgentCommand::Wake { id: agent_id },
+                        },
+                    )
+                    .await
+            }
             User::Pause {
                 agent_id,
                 expected_revision,

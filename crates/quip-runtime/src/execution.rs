@@ -21,6 +21,7 @@ use quip_agent::{
 use quip_models::{
     EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits, vision::ImageTokenProfile,
 };
+pub use quip_store::MailLimits;
 use quip_store::{BlobStore, CommandDisposition};
 use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
@@ -52,6 +53,9 @@ pub struct ExecutionConfig {
     pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
     pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
+    /// Rate limits on turns that agent mail starts. They are constants, not
+    /// settings; tests override them here.
+    pub mail_limits: MailLimits,
     pub(crate) agents_from_settings: bool,
     /// The effective context ceiling. `policy.context_window` matches its limit.
     pub(crate) capacity: crate::capacity::ContextCapacity,
@@ -166,6 +170,7 @@ impl ExecutionConfig {
             engine_routes: None,
             chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
+            mail_limits: MailLimits::default(),
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
@@ -254,6 +259,8 @@ pub(crate) struct Supervisor {
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
+    /// When rate limits let deferred agent mail start its turn.
+    agent_wake_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -306,6 +313,7 @@ impl Supervisor {
             journal,
             active: HashMap::new(),
             goal_wake_at: None,
+            agent_wake_at: None,
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),

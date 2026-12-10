@@ -121,7 +121,7 @@ const REPLIED_QUESTIONS: &str = "
           SELECT 1 FROM mail r JOIN agent_mail ar ON ar.id = r.id
           WHERE r.sender = m.sender AND r.recipient = m.recipient
             AND ar.first_event > aq.first_event AND ar.first_event < am.first_event
-            AND json_extract(r.record, '$.mail.kind') != 'question')";
+            AND json_extract(r.record, '$.mail.kind') NOT IN ('question','status'))";
 
 fn read_context(
     c: &Connection,
@@ -202,6 +202,7 @@ pub(crate) fn consumed(
 
 pub(super) fn send(
     c: &Connection,
+    limits: &MailLimits,
     actor: AgentActor,
     policy: &AgentPolicy,
     blobs: &BlobStore,
@@ -214,6 +215,11 @@ pub(super) fn send(
         AgentActor::Session { .. } => AgentMailOrigin::Agent,
         AgentActor::Controller => unreachable!("require_sender rejects controller messages"),
     };
+    if matches!(mail.kind, MailKind::Status | MailKind::Unknown) {
+        return Err(StoreError::Invalid(
+            "Not sent: status messages come only from Quip. Send an update instead.".into(),
+        ));
+    }
     if let Some(saved) = lookup(c, mail.id)? {
         if saved.envelope.item.mail != *mail || saved.envelope.context.origin != origin {
             return Err(StoreError::Conflict(
@@ -286,26 +292,50 @@ pub(super) fn send(
     if parent_to_child && mail.kind == MailKind::Redirect {
         follow_up(c, policy, mail.to, now)?;
     }
-    let item = commands::accept_mail(c, mail, now)?;
-    let context = AgentMailContext {
-        id: mail.id,
-        correlation_id,
-        origin,
-    };
-    let last_event = emit(c, mail.to, Event::AgentMailLinked(context.clone()), now)?;
-    c.execute(
-        "INSERT INTO agent_mail(id, correlation_id, first_event, last_event, record) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            mail.id.to_string(), correlation_id.to_string(),
-            sql_integer(first_event)?, sql_integer(last_event)?, json(&context)?,
-        ],
-    )?;
+    let context = AgentMailContext::new(mail.id, correlation_id, origin);
+    if delivery::ends_chatter(mail, origin) {
+        delivery::reset_chatter(c, mail.from, mail.to)?;
+    }
+    let delivery = delivery::decide(c, limits, policy, mail, &context, now)?;
+    let (item, last_event) = insert(c, mail, context.clone(), Some(&delivery), first_event, now)?;
     Ok(AcceptedMail {
-        envelope: AgentMailEnvelope { item, context },
+        envelope: AgentMailEnvelope {
+            item,
+            context,
+            delivery: Some(delivery),
+        },
         first_event,
         last_event,
         disposition: CommandDisposition::Applied,
     })
+}
+
+/// Accept `mail` into its recipient's mailbox with its provenance. Returns
+/// the accepted item and the last event the acceptance published.
+pub(super) fn insert(
+    c: &Connection,
+    mail: &AgentMail,
+    context: AgentMailContext,
+    delivery: Option<&MailDelivery>,
+    first_event: EventSequence,
+    now: TimestampMs,
+) -> Result<(MailItem, EventSequence)> {
+    let item = commands::accept_mail(c, mail, now)?;
+    let last_event = emit(c, mail.to, Event::AgentMailLinked(context.clone()), now)?;
+    c.execute(
+        "INSERT INTO agent_mail(id, correlation_id, first_event, last_event, accepted_at, delivery, record)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            mail.id.to_string(),
+            context.correlation_id.to_string(),
+            sql_integer(first_event)?,
+            sql_integer(last_event)?,
+            sql_integer(now)?,
+            delivery.map(json).transpose()?,
+            json(&context)?,
+        ],
+    )?;
+    Ok((item, last_event))
 }
 
 /// The other participant of `reply_to`, as seen by `sender`: where a reply
@@ -511,9 +541,9 @@ fn lookup(c: &Connection, id: MailId) -> Result<Option<AcceptedMail>> {
     if !schema_available(c)? {
         return Ok(None);
     }
-    let saved: Option<(String, String, EventSequence, EventSequence)> = c
+    let saved: Option<(String, String, EventSequence, EventSequence, Option<String>)> = c
         .query_row(
-            "SELECT m.record, a.record, a.first_event, a.last_event
+            "SELECT m.record, a.record, a.first_event, a.last_event, a.delivery
          FROM mail m JOIN agent_mail a ON a.id = m.id WHERE a.id = ?1",
             [id.to_string()],
             |row| {
@@ -522,18 +552,22 @@ fn lookup(c: &Connection, id: MailId) -> Result<Option<AcceptedMail>> {
                     row.get(1)?,
                     read_u64(row, 2)?,
                     read_u64(row, 3)?,
+                    row.get(4)?,
                 ))
             },
         )
         .optional()?;
     saved
-        .map(|(item, context, first_event, last_event)| {
+        .map(|(item, context, first_event, last_event, delivery)| {
             check_record(&item)?;
             check_record(&context)?;
             Ok(AcceptedMail {
                 envelope: AgentMailEnvelope {
                     item: serde_json::from_str(&item)?,
                     context: serde_json::from_str(&context)?,
+                    delivery: delivery
+                        .map(|delivery| serde_json::from_str(&delivery))
+                        .transpose()?,
                 },
                 first_event,
                 last_event,
