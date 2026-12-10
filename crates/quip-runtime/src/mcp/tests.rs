@@ -1008,6 +1008,7 @@ async fn a_keepalive_lists_tools_again_after_the_server_changed_them() {
     fixture.control(session, CONNECT);
     let view = fixture.settled(session).await;
     assert_eq!(row(&view, "notes").tools.len(), 1);
+    let attempt = row(&view, "notes").attempt;
     let turn = fixture.turn(session);
     let cancellation = Cancellation::new();
     assert_eq!(turn.definitions(&cancellation).await.len(), 1);
@@ -1034,6 +1035,8 @@ async fn a_keepalive_lists_tools_again_after_the_server_changed_them() {
         }
     );
     assert_eq!(fixture.starts(), 1);
+    // Listing the tools again is no connect attempt.
+    assert_eq!(notes.attempt, attempt);
 
     // The run's tools changed, so its next request lists them again.
     let refused = turn
@@ -1048,6 +1051,13 @@ async fn a_keepalive_lists_tools_again_after_the_server_changed_them() {
     assert!(refused.is_error);
     assert_eq!(turn.definitions(&cancellation).await.len(), 2);
     drop(turn);
+
+    // So a reconnect naming the attempt the client saw is not stale.
+    fixture.control(session, reconnect("notes", Some(attempt)));
+    let view = fixture.settled(session).await;
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Connected);
+    assert!(row(&view, "notes").attempt > attempt);
+    assert_eq!(fixture.starts(), 2);
     fixture.servers.shutdown().await.unwrap();
 }
 

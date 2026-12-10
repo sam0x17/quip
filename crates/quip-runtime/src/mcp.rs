@@ -136,7 +136,8 @@ struct Slot {
     /// What the open session's last discovery advertised. It changes only
     /// under `open` and can be read without it.
     shared: SyncMutex<Advertisement>,
-    /// The latest attempt a client started for this server.
+    /// The latest connect a client started for this server, and whether it
+    /// or a rediscovery still runs.
     attempt: watch::Sender<Attempt>,
     /// Set once the chat dropped this slot. An attempt that finishes later
     /// closes what it opened and records nothing.
@@ -154,14 +155,18 @@ impl Default for Slot {
     }
 }
 
-/// A connect, reconnect or rediscovery started outside a turn. Number 0
-/// means none has started.
+/// The latest connect or reconnect a client started for a server, and
+/// whether work for it still runs. Number 0 means none has started. A
+/// rediscovery of the open session's tools runs under the current number,
+/// since it is no connect attempt: a reconnect that names the attempt the
+/// client last saw stays current.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Attempt {
     id: u64,
     running: bool,
-    /// Rediscovering an open session's tools, which views do not show as
-    /// connecting.
+    /// The running work rediscovers an open session's tools. Views do not
+    /// show it as connecting, and a turn waits for it through the server's
+    /// lock.
     rediscovery: bool,
 }
 
@@ -814,13 +819,15 @@ impl McpServers {
             {
                 status.failure = None;
             }
-            self.last_attempt += 1;
-            slot.attempt.send_replace(Attempt {
-                id: self.last_attempt,
-                running: true,
-                rediscovery: kind == Kind::Rediscover,
-            });
-            self.last_attempt
+            let mut attempt = *slot.attempt.borrow();
+            if kind != Kind::Rediscover {
+                self.last_attempt += 1;
+                attempt.id = self.last_attempt;
+            }
+            attempt.running = true;
+            attempt.rediscovery = kind == Kind::Rediscover;
+            slot.attempt.send_replace(attempt);
+            attempt.id
         };
         let attempt = AttemptJob {
             chat: chat.clone(),
@@ -1080,6 +1087,7 @@ impl AttemptJob {
             let current = attempt.id == self.id && attempt.running;
             if current {
                 attempt.running = false;
+                attempt.rediscovery = false;
             }
             current
         });
@@ -1222,13 +1230,14 @@ impl TurnTools {
         )
     }
 
-    /// Waits up to the discovery timeout for an attempt a client started for
+    /// Waits up to the discovery timeout for a connect a client started for
     /// this server, unless this run already waited for it. False when it is
-    /// still running or the request was cancelled.
+    /// still running or the request was cancelled. A rediscovery holds the
+    /// server's lock, which the run waits for next.
     async fn settled(&self, name: &str, slot: &Slot, cancellation: &Cancellation) -> bool {
         let mut attempt = slot.attempt.subscribe();
         let current = *attempt.borrow_and_update();
-        if !current.running {
+        if !current.running || current.rediscovery {
             return true;
         }
         if self.waited().get(name) == Some(&current.id) {
