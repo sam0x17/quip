@@ -1804,6 +1804,7 @@ dependencies = [
  "indicatif",
  "quip-models",
  "quip-runtime",
+ "quip-test-support",
  "quip-tools",
  "quip-tui",
  "quip-types",

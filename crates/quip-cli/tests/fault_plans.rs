@@ -2,22 +2,25 @@
 //! `quip-types/fault-injection` and a lone `cargo test -p quip-cli` does not,
 //! so CI checks both halves.
 
+use quip_test_support::{bounded, process::ChildGuard};
 use std::{
     ffi::OsStr,
     fs,
+    io::Read,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::Path,
     process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const QUIP: &str = env!("CARGO_BIN_EXE_quip");
+const VALID: &str = "cli:tool.dispatch.after_start=pause;daemon:journal.max_page_count=param:8";
 const MISSPELLED: &str = "cli:tool.dispatch.after_strat=pause";
 
-fn quip(root: &Path, arguments: &[&str], plan: Option<&str>) -> Output {
-    quip_with(root, arguments, plan.map(OsStr::new))
-}
-
-fn quip_with(root: &Path, arguments: &[&str], plan: Option<&OsStr>) -> Output {
+/// `quip` with private state, config and home directories, a minimal
+/// environment and, if given, a fault plan.
+fn command(root: &Path, arguments: &[&str], plan: Option<&OsStr>) -> Command {
     let mut command = Command::new(QUIP);
     command
         .arg("--state-dir")
@@ -27,26 +30,58 @@ fn quip_with(root: &Path, arguments: &[&str], plan: Option<&OsStr>) -> Output {
         .args(arguments)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.join("home"))
         .stdin(Stdio::null());
     if let Some(plan) = plan {
         command.env("QUIP_FAULTS", plan);
     }
-    command.output().unwrap()
+    command
 }
 
+fn quip(root: &Path, arguments: &[&str], plan: Option<&str>) -> Output {
+    quip_with(root, arguments, plan.map(OsStr::new))
+}
+
+fn quip_with(root: &Path, arguments: &[&str], plan: Option<&OsStr>) -> Output {
+    run(&mut command(root, arguments, plan))
+}
+
+/// Runs `command` to the end, within the fixture bound: a command that should
+/// have stopped at once, such as a `daemon run` that starts serving, is killed
+/// with its process group and fails the test instead of hanging it.
+fn run(command: &mut Command) -> Output {
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).unwrap();
+            bytes
+        })
+    };
+    let stdout = drain(Box::new(child.stdout().unwrap()));
+    let stderr = drain(Box::new(child.stderr().unwrap()));
+    let status = child.wait_within(bounded::DEFAULT);
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+/// A private root under `/tmp`, which keeps the daemon's socket path short.
 fn private_root() -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("quip-fault-plans-")
+        .tempdir_in("/tmp")
+        .unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     root
 }
 
 #[test]
 fn version_names_fault_injection_only_in_a_build_that_has_it() {
-    let output = Command::new(QUIP)
-        .arg("--version")
-        .env_clear()
-        .output()
-        .unwrap();
+    let output = run(Command::new(QUIP).arg("--version").env_clear());
     assert!(output.status.success(), "{output:?}");
     let suffix = if quip_types::fault::ENABLED {
         " (fault-injection)"
@@ -62,12 +97,9 @@ fn version_names_fault_injection_only_in_a_build_that_has_it() {
 #[test]
 fn commands_check_the_plan_before_doing_anything() {
     let root = private_root();
-    let valid = quip(
-        root.path(),
-        &["path"],
-        Some("cli:tool.dispatch.after_start=pause;daemon:journal.max_page_count=param:8"),
-    );
+    let valid = quip(root.path(), &["path"], Some(VALID));
     assert!(valid.status.success(), "{valid:?}");
+    assert!(!valid.stdout.is_empty(), "{valid:?}");
 
     if !quip_types::fault::ENABLED {
         // Without the feature the plan is never read.
@@ -88,9 +120,34 @@ fn commands_check_the_plan_before_doing_anything() {
             ),
             "{arguments:?}: {stderr}"
         );
-        // The process stopped before creating any state.
+        // The process stopped before doing its work: `path` prints nothing,
+        // and `daemon run` creates no state directory.
+        assert!(output.stdout.is_empty(), "{arguments:?}: {output:?}");
         assert!(!root.path().join("state").exists(), "{arguments:?}");
     }
+
+    // With a valid plan `daemon run` does create its state directory, so the
+    // check above can fail.
+    let root = private_root();
+    let mut daemon = ChildGuard::spawn(
+        command(root.path(), &["daemon", "run"], Some(OsStr::new(VALID)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
+    let deadline = Instant::now() + bounded::DEFAULT;
+    while !root.path().join("state").is_dir() {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!("daemon run exited with {status} before creating its state directory");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon run created no state directory within {:?}",
+            bounded::DEFAULT
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    daemon.kill();
 }
 
 #[test]
