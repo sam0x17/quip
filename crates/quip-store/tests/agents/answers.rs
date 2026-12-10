@@ -729,6 +729,7 @@ fn answer_claim_resumes_a_paused_run_and_records_its_return() {
             pause_reason: Some("user".into()),
             pause_requested: true,
             final_response: paused_run.final_response,
+            model_retry: None,
         })
     );
     assert_eq!(answer.run.epoch, paused_run.epoch + 1);
@@ -762,6 +763,81 @@ fn answer_claim_resumes_a_paused_run_and_records_its_return() {
     let agent = fixture.store.get_agent(child.id).unwrap();
     assert_eq!(agent.paused_by(), Some(PauseCause::User));
     assert_eq!(fixture.store.answer_run(ended.id).unwrap(), None);
+}
+
+/// An answer run's requests retry on a budget of their own: the stopped
+/// work run's retry record does not count against them, and the work run
+/// gets that record back when the answer run ends.
+#[test]
+fn an_answer_run_retries_on_its_own_budget_and_restores_the_work_runs_record() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, child_lease, _) = running(&mut fixture);
+    let retry = |fixture: &mut Fixture, lease: RunLease, update: ModelRetryUpdate| {
+        let CommandResult::Run(run) = fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::RecordModelRetry { lease, update }),
+                4,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected the run");
+        };
+        run
+    };
+    let schedule = ModelRetryUpdate::Schedule {
+        attempt: 1,
+        max_attempts: 2,
+        delay_ms: 2_000,
+        cause: TransientCause::ServerError,
+        error: "busy".into(),
+    };
+    // The child's request failed transiently, and the user pauses it during
+    // the backoff.
+    retry(&mut fixture, child_lease, schedule.clone());
+    fixture
+        .operation(AgentActor::User, &change(&child, AgentState::Paused))
+        .unwrap();
+    let paused_run = stop_at_boundary(&mut fixture, child_lease);
+    let work_record = paused_run.model_retry.clone().expect("a retry record");
+    assert_eq!(work_record.status, ModelRetryStatus::Cancelled);
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Question, None, "Where are you?"),
+        )
+        .unwrap();
+    let answer = claim(&mut fixture, child.id, 9).expect("an answer run");
+    assert_eq!(answer.run.model_retry, None);
+    assert_eq!(
+        answer
+            .answer
+            .as_ref()
+            .unwrap()
+            .resumed
+            .as_ref()
+            .unwrap()
+            .model_retry,
+        Some(work_record.clone())
+    );
+    // The answer run's own request fails and retries from its first attempt.
+    let lease = answer.run.lease();
+    let scheduled = retry(&mut fixture, lease, schedule);
+    assert_eq!(scheduled.model_retry.as_ref().unwrap().attempt, 1);
+    let begun = retry(&mut fixture, lease, ModelRetryUpdate::Begin);
+    assert_eq!(begun.state, RunState::Running);
+    let CommandResult::Run(ended) = fixture
+        .store
+        .execute(&CommandRequest::new(Command::EndAnswerRun { lease }), 10)
+        .unwrap()
+        .result
+    else {
+        panic!("expected the restored run");
+    };
+    assert_eq!(ended.state, RunState::Paused);
+    assert_eq!(ended.model_retry, Some(work_record));
 }
 
 #[test]
@@ -1589,6 +1665,7 @@ fn an_answer_run_counts_its_requests_across_restarts() {
             usage: None,
             reason: "the provider stopped".into(),
             partial_response: serde_json::Value::Null,
+            failure: None,
         },
     ] {
         let revision = fixture

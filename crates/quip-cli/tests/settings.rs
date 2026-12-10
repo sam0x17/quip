@@ -64,8 +64,22 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
     success(&json);
     let metadata: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(metadata["desired_stamp"]["digest"], first.stamp.digest);
-    assert_eq!(metadata["apply_mode"], "on_daemon_start");
+    assert!(metadata.get("apply_mode").is_none());
+    let classes = metadata["apply_classes"].as_array().unwrap();
+    for (path, class) in [
+        ("system_prompt", "next_turn"),
+        ("execution", "next_daemon_start"),
+        ("agents", "next_use"),
+        ("appearance", "client"),
+        ("ui", "unused"),
+    ] {
+        assert!(
+            classes.contains(&serde_json::json!({"path": path, "class": class})),
+            "{path}"
+        );
+    }
     assert!(metadata["applied_record"].is_null());
+    assert!(metadata["live"].is_null());
 
     let prompt = format!("{}\nPreserve Unicode: café λ.\n", "a".repeat(60_000));
     let revision = first.stamp.revision.to_string();
@@ -87,7 +101,11 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
     assert_eq!(second.stamp.revision, first.stamp.revision + 1);
     assert_ne!(second.stamp.digest, first.stamp.digest);
     let mut receipt: serde_json::Value = serde_json::from_slice(&updated.stdout).unwrap();
-    assert_eq!(receipt["activation"], "next_daemon_start");
+    assert_eq!(receipt["activation"], "next_turn");
+    assert_eq!(
+        receipt["changes"],
+        serde_json::json!([{"path": "system_prompt", "class": "next_turn"}])
+    );
     assert!(
         receipt
             .as_object_mut()
@@ -190,4 +208,299 @@ fn init_and_update_accept_document_files_without_consuming_stdin() {
         None,
     ));
     assert_eq!(store.load().unwrap().settings.system_prompt, "updated file");
+}
+
+#[test]
+fn stdin_documents_carry_preference_tables_up_to_eight_mebibytes() {
+    let root = tempfile::tempdir().unwrap();
+    let document = "schema_version = 1\nrevision = 0\n\n[execution]\nmode = \"journal_only\"\n\n\
+        # Interface preferences.\n[ui]\ntui_mode = \"regular\"\nquiet_startup = \"header\"\n\n\
+        [thinking.models]\n\"qwen3.5\" = \"medium\"\n";
+    success(&cli(root.path(), &["init", "--stdin"], Some(document)));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    assert_eq!(initial.settings.ui.tui_mode, quip_types::TuiMode::Regular);
+    // A document update keeps the exact text, comments included.
+    success(&cli(root.path(), &["update", "--stdin"], Some(document)));
+    let updated = store.load().unwrap();
+    assert_eq!(
+        updated.toml,
+        document.replace("revision = 0", "revision = 1")
+    );
+    assert_eq!(
+        updated.settings.thinking.models["qwen3.5"],
+        "medium".to_owned()
+    );
+
+    let padding = quip_runtime::MAX_SETTINGS_BYTES - document.len() - "#\n".len();
+    let largest = format!("{document}#{}\n", "x".repeat(padding));
+    success(&cli(root.path(), &["update", "--stdin"], Some(&largest)));
+    let stored = store.load().unwrap();
+    assert_eq!(stored.toml.len(), quip_runtime::MAX_SETTINGS_BYTES);
+    assert!(stored.toml.contains("# Interface preferences."));
+
+    let output = cli(
+        root.path(),
+        &["update", "--stdin"],
+        Some(&format!("{largest}#")),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("8388608-byte limit"));
+    assert_eq!(store.load().unwrap().toml, stored.toml);
+}
+
+fn receipt(output: &Output) -> serde_json::Value {
+    success(output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
+    let root = tempfile::tempdir().unwrap();
+    let initial = receipt(&cli(root.path(), &["init"], None));
+    assert_eq!(initial["activation"], "none");
+    assert_eq!(initial["changes"], serde_json::json!([]));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let first = store.load().unwrap();
+    success(&cli(
+        root.path(),
+        &["edit", "--stdin"],
+        Some(&format!("# keep this note\n{}", first.toml)),
+    ));
+
+    let set = receipt(&cli(root.path(), &["set", "ui.tui_mode", "regular"], None));
+    assert_eq!(set["activation"], "unused");
+    assert_eq!(
+        set["changes"],
+        serde_json::json!([{"path": "ui.tui_mode", "class": "unused"}])
+    );
+    let dotted = receipt(&cli(
+        root.path(),
+        &["set", "thinking.models.\"qwen3.5\"", "low"],
+        None,
+    ));
+    assert_eq!(dotted["changes"][0]["path"], "thinking.models.\"qwen3.5\"");
+    let prompt = receipt(&cli(root.path(), &["set", "system_prompt", "true"], None));
+    assert_eq!(prompt["activation"], "next_turn");
+    let switch = receipt(&cli(
+        root.path(),
+        &["set", "lightpanda_idle_timeout_seconds", "90"],
+        None,
+    ));
+    assert_eq!(switch["activation"], "next_daemon_start");
+    let saved = store.load().unwrap();
+    assert!(saved.toml.starts_with("# keep this note\n"));
+    assert_eq!(saved.settings.ui.tui_mode, quip_types::TuiMode::Regular);
+    assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
+    assert_eq!(saved.settings.system_prompt, "true");
+    assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
+
+    let unset = receipt(&cli(root.path(), &["set", "ui.tui_mode", "--unset"], None));
+    assert_eq!(unset["changes"][0]["path"], "ui.tui_mode");
+    assert_eq!(
+        store.load().unwrap().settings.ui.tui_mode,
+        quip_types::TuiMode::Fullscreen
+    );
+
+    // A stale stamp, a managed key and a bad value all leave the file alone.
+    let current = store.load().unwrap();
+    let revision = first.stamp.revision.to_string();
+    for arguments in [
+        vec![
+            "set",
+            "goals.resume_after_restart",
+            "false",
+            "--expected-revision",
+            &revision,
+            "--expected-digest",
+            &first.stamp.digest,
+        ],
+        vec!["set", "revision", "99"],
+        vec!["set", "context.reserve_tokens", "private-sentinel-value"],
+        vec!["set", "ui.theme", "dark"],
+        vec!["set", "ui.tui_mode"],
+        vec!["set", "thinking", "--unset"],
+        vec!["set", "ui.tui_mdoe", "--unset"],
+    ] {
+        let output = cli(root.path(), &arguments, None);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-sentinel-value"));
+        assert_eq!(store.load().unwrap().toml, current.toml);
+    }
+}
+
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Daemon {
+    fn start(root: &Path) -> Self {
+        let socket = root.join("state").join("daemon.sock");
+        let mut daemon = Self(
+            Command::new(env!("CARGO_BIN_EXE_quip"))
+                .env("HOME", root)
+                .env_remove("SHELL")
+                .arg("--state-dir")
+                .arg(root.join("state"))
+                .arg("--config-dir")
+                .arg(root.join("config"))
+                .args(["daemon", "run"])
+                .current_dir(root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "daemon exited before binding"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "daemon socket did not appear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        daemon
+    }
+}
+
+fn applied(root: &Path) -> (Option<i32>, serde_json::Value) {
+    let output = cli(root, &["apply"], None);
+    (
+        output.status.code(),
+        serde_json::from_slice(&output.stdout).unwrap_or_default(),
+    )
+}
+
+#[test]
+fn apply_reports_hot_saves_as_applied_and_startup_settings_as_pending() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let output = cli(root.path(), &["apply"], None);
+    assert!(!output.status.success(), "no settings file yet");
+    success(&cli(root.path(), &["init"], None));
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(8), "no daemon");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no daemon answered"));
+
+    let _daemon = Daemon::start(root.path());
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "started");
+
+    // A prompt change applies at the next turn, with no restart.
+    let saved = receipt(&cli(
+        root.path(),
+        &["set", "system_prompt", "quip-private-prompt-sentinel"],
+        None,
+    ));
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "applied_live");
+    assert_eq!(report["live"]["hot"], saved["desired_stamp"]);
+    let shown: serde_json::Value =
+        serde_json::from_slice(&cli(root.path(), &["show", "--json"], None).stdout).unwrap();
+    assert_eq!(shown["live"]["applied"]["state"], "applied_live");
+    assert_eq!(shown["live"]["settings"]["hot"], saved["desired_stamp"]);
+    assert_eq!(
+        shown["applied_record"]["captured"]["revision"],
+        shown["live"]["settings"]["structural"]["revision"]
+    );
+
+    // A setting read only at startup waits for a restart.
+    receipt(&cli(
+        root.path(),
+        &["set", "lightpanda_idle_timeout_seconds", "5"],
+        None,
+    ));
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["applied"]["state"], "restart_required");
+    assert_eq!(
+        report["applied"]["paths"],
+        serde_json::json!(["lightpanda_idle_timeout_seconds"])
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("quip daemon restart"), "{stderr}");
+    for text in [
+        &stderr.to_string(),
+        &String::from_utf8_lossy(&output.stdout).to_string(),
+    ] {
+        assert!(!text.contains("quip-private-prompt-sentinel"));
+    }
+}
+
+#[test]
+fn apply_needs_a_fix_for_a_file_this_build_cannot_read() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let path = root.path().join("config").join("settings.toml");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let invalid = "schema_version = 1\nrevision = 9\n[nope]\n";
+    std::fs::write(&path, invalid).unwrap();
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(3), "no daemon, invalid file");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`nope`"));
+    std::fs::write(&path, &saved).unwrap();
+
+    let _daemon = Daemon::start(root.path());
+    std::fs::write(&path, invalid).unwrap();
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["desired_stamp"].is_null(), "{report}");
+    assert_eq!(report["applied"]["state"], "invalid", "{report}");
+    assert!(
+        report["applied"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("`nope`")
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("keeps the settings it last read"));
+
+    std::fs::remove_file(&path).unwrap();
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert_eq!(report["applied"]["state"], "invalid", "{report}");
+    assert!(
+        report["applied"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("removed")
+    );
+}
+
+#[test]
+fn a_daemon_started_without_a_file_applies_a_saved_prompt_live() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.path().join("config"))
+        .unwrap();
+    let _daemon = Daemon::start(root.path());
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "started");
+
+    success(&cli(root.path(), &["init"], None));
+    let saved = receipt(&cli(
+        root.path(),
+        &["set", "system_prompt", "Use the project style."],
+        None,
+    ));
+    assert_eq!(saved["activation"], "next_turn");
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "applied_live");
+    assert_eq!(report["live"]["hot"], saved["desired_stamp"]);
 }

@@ -901,6 +901,7 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
             "tool_calls": [{"id": "incomplete", "name": "never_execute", "arguments": "{\"path\":"}],
             "provider": {"opaque": [null, 17, {"type": "tool_call", "extra": true}]},
         }),
+        failure: None,
     };
     let make_request = || {
         CommandRequest::new(Command::AppendNode {
@@ -1033,6 +1034,7 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
                 usage: None,
                 reason: "tool effect requires reconciliation".into(),
                 partial_response: json!({"kind":"tool_uncertainty","tool_id":ToolInvocationId::new()}),
+                failure: None,
             },
             lease: Some(run.lease()),
             consume_mail: None,

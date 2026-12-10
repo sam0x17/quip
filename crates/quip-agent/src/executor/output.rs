@@ -82,18 +82,23 @@ impl Executor {
                     usage: message.usage.clone(),
                     reason: reason.into(),
                     partial_response: serde_json::json!({"tool_calls":calls}),
+                    failure: None,
                 },
             )
             .await?;
         Ok(())
     }
 
+    /// Keep a failed or cancelled attempt as non-executable history. Partial
+    /// tool arguments stay in blobs and are never projected. `failure`
+    /// classifies a model failure; a cancellation or engine stop has none.
     pub(super) async fn persist_partial(
         &self,
         lease: RunLease,
         branch: &mut Branch,
         partial: &PartialResponse,
         reason: &str,
+        failure: Option<AttemptFailure>,
     ) -> Result<(), ExecutorError> {
         let mut content = Vec::new();
         if !partial.thinking.is_empty() {
@@ -120,6 +125,7 @@ impl Executor {
             usage: Some(partial.usage.clone()),
             reason: reason.to_owned(),
             partial_response: serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)}),
+            failure,
         };
         *branch = self.append(lease, branch, payload).await?;
         Ok(())

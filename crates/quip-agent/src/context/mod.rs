@@ -5,10 +5,13 @@
 //! transaction can assign native IDs and materialize inline attachments as blobs.
 //! Pi compatibility source attribution is retained in `PI-NOTICE.md`.
 
+pub mod counters;
 mod groups;
 mod mail;
 mod native;
+pub mod notices;
 pub mod pi;
+pub(crate) mod stored;
 mod system;
 
 pub use groups::MessageGroup;
@@ -16,6 +19,7 @@ pub use mail::whole_mail;
 pub use native::{
     NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
 };
+pub use notices::ImportNotice;
 pub use system::SystemState;
 
 use quip_types::{Message, Role, UserShellResult};

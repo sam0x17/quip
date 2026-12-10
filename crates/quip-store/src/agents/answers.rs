@@ -193,6 +193,9 @@ pub(in crate::agents) fn resume_stopped(
     run.reason = None;
     run.pause_requested = false;
     run.pause_reason = None;
+    // The answer run's requests retry with a budget of their own; its end
+    // gives the work run back its record.
+    run.model_retry = None;
     put_run(c, &run)?;
     emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
     Ok(run)
@@ -439,9 +442,11 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
         run.reason = None;
         run.pause_reason = None;
         run.pause_requested = false;
+        run.model_retry = None;
     } else if !executing && run.pause_requested {
         if let Some(ret) = &record.resumed {
             run.final_response = ret.final_response;
+            run.model_retry = ret.model_retry.clone();
         }
         if let Some(mut agent) = find_agent(c, run.session_id)?
             && agent.state == AgentState::Paused
@@ -466,10 +471,12 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
                 run.pause_reason = ret.pause_reason.clone();
                 run.pause_requested = ret.pause_requested;
                 run.final_response = ret.final_response;
+                run.model_retry = ret.model_retry.clone();
             }
             None => {
                 run.state = RunState::Completed;
                 run.reason = None;
+                run.model_retry = None;
             }
         }
     }

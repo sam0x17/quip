@@ -611,6 +611,11 @@ pub struct RunReturn {
     /// answer run's own final response must not replace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_response: Option<NodeId>,
+    /// The work run's automatic model-retry record. The answer run's own
+    /// requests retry with a fresh budget, and the work run gets its record
+    /// back when the answer run ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_retry: Option<ModelRetry>,
 }
 
 /// Why a coordinated turn started.

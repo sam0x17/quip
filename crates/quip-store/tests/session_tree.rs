@@ -838,3 +838,34 @@ fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
         }
     );
 }
+
+#[test]
+fn ancestry_pages_run_from_a_node_to_the_root_and_refuse_other_sessions_nodes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("journal.sqlite3")).unwrap();
+    let session = new_session(&mut store);
+    let first = append(&mut store, &session, message(Role::User, "one"));
+    let second = append(&mut store, &session, message(Role::Assistant, "two"));
+    let third = append(&mut store, &session, message(Role::User, "three"));
+    let ids = |nodes: Vec<ConversationNode>| nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(store.read_ancestry(session.id, third, 100).unwrap()),
+        [third, second, first]
+    );
+    // A middle node starts there, and a page continues from its last parent.
+    assert_eq!(
+        ids(store.read_ancestry(session.id, second, 1).unwrap()),
+        [second]
+    );
+    assert_eq!(
+        ids(store.read_ancestry(session.id, first, 100).unwrap()),
+        [first]
+    );
+    // Another chat's node is refused.
+    let other = new_session(&mut store);
+    let foreign = append(&mut store, &other, message(Role::User, "elsewhere"));
+    assert!(matches!(
+        store.read_ancestry(session.id, foreign, 100),
+        Err(StoreError::Invalid(_))
+    ));
+}

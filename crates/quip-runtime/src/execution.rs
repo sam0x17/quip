@@ -9,6 +9,7 @@ mod jobs;
 mod user_shell;
 pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
+pub(crate) use chat_models::{BackendModels, ImportDestination};
 pub use jobs::JobConfig;
 
 use crate::{
@@ -69,6 +70,25 @@ pub struct ExecutionConfig {
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
 }
 
+/// The policy a capacity receipt in `state_dir` gives `policy`, with the
+/// capacity behind it. A measurement the policy cannot use is ignored, so the
+/// configured limit applies.
+pub(crate) fn receipt_policy(
+    policy: CompactionPolicy,
+    target: &crate::capacity::CapacityTarget,
+    state_dir: &std::path::Path,
+) -> (CompactionPolicy, crate::capacity::ContextCapacity) {
+    let capacity = target.resolve(state_dir);
+    match policy.with_ceiling(Some(capacity.limit)) {
+        Ok(limited) => (limited, capacity),
+        Err(_) => {
+            let capacity = capacity.without_measurement();
+            let limited = policy.with_ceiling(Some(capacity.limit)).unwrap_or(policy);
+            (limited, capacity)
+        }
+    }
+}
+
 impl ExecutionConfig {
     pub fn qwen(
         endpoint: &str,
@@ -99,17 +119,22 @@ impl ExecutionConfig {
     ) -> Result<Self> {
         Self::with_profile(
             endpoint,
-            ProviderProfile {
-                image_tokens: ImageTokenProfile::Qwen4Conservative,
-                ..ProviderProfile::qwen_omlx(model)
-            },
+            Self::external_profile(model),
             exec_helper,
             context_tokens,
             output_tokens,
         )
     }
 
+    pub(crate) fn external_profile(model: &str) -> ProviderProfile {
+        ProviderProfile {
+            image_tokens: ImageTokenProfile::Qwen4Conservative,
+            ..ProviderProfile::qwen_omlx(model)
+        }
+    }
+
     /// The managed oMLX server, whose image preprocessing Quip pins.
+    #[cfg(test)]
     pub(crate) fn omlx_with_endpoint(
         endpoint: EndpointConfig,
         model: &str,
@@ -126,6 +151,7 @@ impl ExecutionConfig {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn llama_with_endpoint(
         endpoint: EndpointConfig,
         model: &str,
@@ -142,6 +168,33 @@ impl ExecutionConfig {
         )
     }
 
+    /// The configuration a daemon serves `backend`'s models with, through
+    /// `endpoint`.
+    pub(crate) fn for_backend(
+        endpoint: EndpointConfig,
+        backend: BackendModels,
+        exec_helper: PathBuf,
+    ) -> Result<Self> {
+        let BackendModels {
+            provider,
+            models,
+            profile,
+            context_tokens,
+            output_tokens,
+            capacity_target,
+        } = backend;
+        let mut config = Self::with_profile(
+            endpoint,
+            profile,
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )?;
+        config.configure_chat_models(provider, models.iter().map(String::as_str));
+        config.capacity_target = capacity_target;
+        Ok(config)
+    }
+
     fn with_profile(
         endpoint: EndpointConfig,
         mut profile: ProviderProfile,
@@ -156,7 +209,7 @@ impl ExecutionConfig {
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         let policy = CompactionPolicy::for_capacity(context_tokens, u64::from(output_tokens))
             .map_err(|error| RuntimeError::State(error.to_string()))?;
-        Ok(Self {
+        let mut config = Self {
             provider,
             policy,
             request_options: RequestOptions {
@@ -181,7 +234,9 @@ impl ExecutionConfig {
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
-        })
+        };
+        config.refresh_chat_model_limits();
+        Ok(config)
     }
 
     /// Lower the configured ceiling to a matching capacity receipt in the
@@ -190,20 +245,12 @@ impl ExecutionConfig {
         let Some(target) = &self.capacity_target else {
             return;
         };
-        let mut capacity = target.resolve(state_dir);
-        let policy = match self.policy.with_ceiling(Some(capacity.limit)) {
-            Ok(policy) => policy,
-            Err(_) => {
-                capacity = capacity.without_measurement();
-                self.policy
-                    .with_ceiling(Some(capacity.limit))
-                    .unwrap_or(self.policy)
-            }
-        };
+        let (policy, capacity) = receipt_policy(self.policy, target, state_dir);
         self.policy = policy;
         self.request_options.max_output_tokens =
             Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
         self.capacity = capacity;
+        self.refresh_chat_model_limits();
     }
 
     fn validate(&self) -> Result<()> {
@@ -251,12 +298,30 @@ struct PreparedExecution {
     ephemeral: Option<Arc<EphemeralChat>>,
     tool_context: ToolContext,
     skill_paths: Option<SkillPaths>,
+    turn: TurnSettings,
     root_session: bool,
     child: Option<AgentRecord>,
 }
 
+/// The settings one run reads when it starts. A running turn keeps them.
+struct TurnSettings {
+    /// Changes whenever the values below change.
+    generation: u64,
+    custom_system_prompt: String,
+    skill_settings: SkillSettings,
+}
+
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
+    /// The daemon's directories, canonical, which a `quip` run by a chat's
+    /// processes connects to.
+    quip_paths: RuntimePaths,
+    /// The state directory the skills shipped with Quip are written under.
+    state_dir: PathBuf,
+    /// The root of the skills shipped with Quip, written at start when the
+    /// settings turn them on, or else by the first turn whose live settings
+    /// do. Holds `None` when they could not be written.
+    builtin_skills: std::sync::OnceLock<Option<PathBuf>>,
     config: ExecutionConfig,
     journal: JournalHandle,
     environments: EnvironmentStore,
@@ -264,7 +329,12 @@ pub(crate) struct Supervisor {
     blobs: Arc<BlobStore>,
     admission: Arc<Semaphore>,
     preparation_admission: Arc<Semaphore>,
-    context_choices: chat_models::ContextChoices,
+    /// Saved settings read at each turn start. Without them the turn
+    /// settings stay those in `config`.
+    live_settings: Option<Arc<crate::settings::LiveSettings>>,
+    /// Rebuilt when the turn settings' generation changes, because the custom
+    /// prompt counts toward the smallest usable ceiling.
+    context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
@@ -284,6 +354,19 @@ pub(crate) struct Supervisor {
     pub(crate) previews: LivePreviews,
 }
 
+/// Writes the skills shipped with Quip under `state` and returns their root,
+/// or `None` after reporting why they could not be written.
+fn write_builtin_skills(state: &std::path::Path) -> Option<PathBuf> {
+    match skills::materialize_builtin(state) {
+        Ok(materialized) => Some(materialized.root),
+        Err(error) => {
+            // Chats still run, without the built-in skills.
+            eprintln!("quip: the built-in skills could not be written: {error}");
+            None
+        }
+    }
+}
+
 pub(crate) enum TaskCompletion {
     Turn(std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>),
     BranchSummary(branch_summary::SummaryCompletion),
@@ -296,6 +379,7 @@ impl Supervisor {
         config: ExecutionConfig,
         paths: &RuntimePaths,
         journal: JournalHandle,
+        live_settings: Option<Arc<crate::settings::LiveSettings>>,
     ) -> Result<Self> {
         config.validate()?;
         let blobs = Arc::new(
@@ -303,6 +387,10 @@ impl Supervisor {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
         let tools = Arc::new(NativeTools::new());
+        let builtin_skills = std::sync::OnceLock::new();
+        if config.skill_settings.enabled && config.skill_settings.builtin {
+            let _ = builtin_skills.set(write_builtin_skills(&paths.state));
+        }
         let coordination = Arc::new(agents::Coordination::new(
             journal.clone(),
             blobs.clone(),
@@ -312,6 +400,10 @@ impl Supervisor {
         )?);
         Ok(Self {
             resource_config_dir: paths.config.clone(),
+            // `new` resolves the existing directories to canonical paths.
+            quip_paths: RuntimePaths::new(&paths.state, &paths.config)?,
+            state_dir: paths.state.clone(),
+            builtin_skills,
             environments: EnvironmentStore::open(&paths.state)?,
             tools,
             jobs: jobs::JobMonitor::new(
@@ -326,7 +418,8 @@ impl Supervisor {
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
             preparation_admission: Arc::new(Semaphore::new(4)),
-            context_choices: chat_models::ContextChoices::new(&config, &NativeTools::new()),
+            live_settings,
+            context_choices: std::sync::Mutex::new(None),
             browsers: config
                 .lightpanda
                 .clone()
@@ -524,6 +617,9 @@ impl Supervisor {
             ClientAction::GetChatModels { session_id } => {
                 self.chat_models(session_id, None, control.ephemeral).await
             }
+            ClientAction::ListChatModels => Ok(ServerResult::ChatModelCatalog(
+                self.config.chat_model_catalog(),
+            )),
             ClientAction::SetChatModels(update) => {
                 self.chat_models(update.session_id, Some(update), control.ephemeral)
                     .await
@@ -762,6 +858,36 @@ impl Supervisor {
         Ok(ServerResult::Command(Box::new(execution.outcome)))
     }
 
+    fn turn_settings(&self) -> TurnSettings {
+        match &self.live_settings {
+            Some(live) => {
+                let hot = live.current();
+                TurnSettings {
+                    generation: hot.generation,
+                    custom_system_prompt: hot.custom_system_prompt.clone(),
+                    skill_settings: hot.skills.skill_settings(),
+                }
+            }
+            None => TurnSettings {
+                generation: 0,
+                custom_system_prompt: self.config.custom_system_prompt.clone(),
+                skill_settings: self.config.skill_settings.clone(),
+            },
+        }
+    }
+
+    /// The root of the skills shipped with Quip when `turn` offers them.
+    /// They are written at most once per daemon, so a turn that turns them
+    /// on after a start without them writes them first.
+    fn builtin_skills(&self, turn: &TurnSettings) -> Option<&PathBuf> {
+        if !(turn.skill_settings.enabled && turn.skill_settings.builtin) {
+            return None;
+        }
+        self.builtin_skills
+            .get_or_init(|| write_builtin_skills(&self.state_dir))
+            .as_ref()
+    }
+
     fn prepare_execution(
         &self,
         session: Session,
@@ -791,12 +917,17 @@ impl Supervisor {
                 )
             }
         };
-        let skill_paths = if self.config.skill_settings.enabled {
+        let turn = self.turn_settings();
+        let skill_paths = if turn.skill_settings.enabled {
             match &self.config.skill_paths {
                 Some(paths) => Some(paths.clone()),
                 None => SkillPaths::from_environment_snapshot(&environment)
                     .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
             }
+            .map(|paths| match (&paths.builtin, self.builtin_skills(&turn)) {
+                (None, Some(root)) => paths.with_builtin(root),
+                _ => paths,
+            })
         } else {
             None
         };
@@ -811,7 +942,8 @@ impl Supervisor {
                 "captured SHELL must be an existing absolute file",
             ));
         }
-        let tool_context = ToolContext {
+        let session_id = session.id.to_string();
+        let mut tool_context = ToolContext {
             cwd: PathBuf::from(session.cwd),
             shell,
             exec_helper: self.config.exec_helper.clone(),
@@ -821,6 +953,10 @@ impl Supervisor {
             process_observer: Arc::new(UnboundProcess),
             jobs: None,
         };
+        // The bash tool, `!` commands, MCP servers and extensions of this
+        // chat all see its id, and a `quip` they run reaches this daemon.
+        tool_context.set_session_id(&session_id);
+        tool_context.set_quip_dirs(&self.quip_paths.state, &self.quip_paths.config);
         tool_context
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
@@ -829,6 +965,7 @@ impl Supervisor {
             ephemeral,
             tool_context,
             skill_paths,
+            turn,
             root_session: session.parent_id.is_none(),
             child: None,
         })
@@ -857,6 +994,7 @@ impl Supervisor {
             ephemeral,
             mut tool_context,
             skill_paths,
+            turn,
             root_session,
             child,
         } = prepared;
@@ -937,13 +1075,13 @@ impl Supervisor {
             blobs: blobs.clone(),
             admission: self.admission.clone(),
             inference_gate: None,
-            inference_router: Some(Arc::new(self.chat_inference(journal))),
+            inference_router: Some(Arc::new(self.chat_inference_for(journal, &turn))),
             private: ephemeral.is_some(),
             tool_context,
             policy: self.config.policy,
             request_options: self.config.request_options.clone(),
             base_system_prompt,
-            custom_system_prompt: self.config.custom_system_prompt.clone(),
+            custom_system_prompt: turn.custom_system_prompt,
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
@@ -955,8 +1093,11 @@ impl Supervisor {
                 .map(|browsers| browsers.session(run.session_id)),
             mcp,
             extensions,
+            // Daemon retries stay off until retry settings are wired in.
+            retry_policy: None,
+            retry_clock: None,
         };
-        let settings = self.config.skill_settings.clone();
+        let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();
         let preparation_admission = self.preparation_admission.clone();
         let cancellation = Cancellation::new();

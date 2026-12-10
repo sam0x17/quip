@@ -27,10 +27,12 @@ impl Client {
             request_id: CommandId::new(),
             action,
         };
-        self.exchange(request)
-            .await?
+        let sent = request.version;
+        let response = self.exchange(request).await?;
+        let daemon = response.version;
+        response
             .result
-            .map_err(RuntimeError::Remote)
+            .map_err(|error| RuntimeError::Remote(with_restart_hint(error, sent, daemon)))
     }
 
     /// The tool calls in the chat's runs whose outcome is unknown, oldest
@@ -171,4 +173,71 @@ pub async fn proxy_rpc(
         framing::write_frame(writer, &response).await?;
     }
     Ok(())
+}
+
+/// A daemon older than this client answers its requests with a version
+/// mismatch that does not say what to do; the usual cause is a daemon still
+/// running from before an update, which `quip restart` replaces.
+fn with_restart_hint(mut error: ProtocolError, sent: u32, daemon: u32) -> ProtocolError {
+    if error.code == ErrorCode::VersionMismatch && daemon < sent {
+        error.message.push_str(
+            "; the daemon is older than this client: if Quip was updated, run `quip restart`",
+        );
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    /// A daemon on `daemon_version` that answers one request with the
+    /// mismatch its build would send.
+    async fn mismatch(daemon_version: u32) -> RuntimeError {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let frame = framing::read_frame(&mut stream).await.unwrap().unwrap();
+            let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+            let response = ServerResponse {
+                version: daemon_version,
+                request_id: request.request_id,
+                result: Err(ProtocolError {
+                    code: ErrorCode::VersionMismatch,
+                    message: format!(
+                        "protocol {} is unsupported; daemon uses {daemon_version}; upgrade client/daemon together",
+                        request.version
+                    ),
+                }),
+            };
+            framing::write_frame(stream.get_mut(), &response)
+                .await
+                .unwrap();
+        });
+        let mut client = Client::connect(&paths).await.unwrap();
+        let error = client.request(ClientAction::Status).await.unwrap_err();
+        daemon.await.unwrap();
+        error
+    }
+
+    #[tokio::test]
+    async fn an_older_daemon_mismatch_says_to_restart_it() {
+        let older = mismatch(PROTOCOL_VERSION - 1).await;
+        assert_eq!(
+            older.to_string(),
+            format!(
+                "VersionMismatch: protocol {PROTOCOL_VERSION} is unsupported; daemon uses {}; upgrade client/daemon together; the daemon is older than this client: if Quip was updated, run `quip restart`",
+                PROTOCOL_VERSION - 1
+            )
+        );
+        // A newer daemon cannot be fixed by restarting it.
+        let newer = mismatch(PROTOCOL_VERSION + 1).await;
+        assert!(!newer.to_string().contains("quip restart"), "{newer}");
+    }
 }

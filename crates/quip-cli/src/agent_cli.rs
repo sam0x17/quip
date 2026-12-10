@@ -226,7 +226,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
             request,
         ),
         AgentAction::List { after, page } => {
-            let ServerResult::Agents(agents) = query(
+            let ServerResult::Agents(agents) = read(
                 &paths,
                 ClientAction::ListAgents {
                     parent_id: session,
@@ -250,7 +250,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
             before,
             page,
         } => {
-            let ServerResult::AgentInbox(inbox) = query(
+            let ServerResult::AgentInbox(inbox) = read(
                 &paths,
                 ClientAction::ReadAgentInbox {
                     session_id: session,
@@ -326,7 +326,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
         AgentAction::Reconcile { agent_id, rest } => {
             let agent = record(&paths, session, Some(agent_id)).await?;
             let (tool, succeeded) = reconcile_arguments(&rest)?;
-            let mut client = Client::connect(&paths).await?;
+            let mut client = crate::exit::connect(&paths).await?;
             let unknown = client.unknown_tools(agent.id).await?;
             let tool = match tool {
                 Some(tool) if unknown.iter().any(|unknown| unknown.id == tool) => tool,
@@ -453,8 +453,7 @@ async fn record(
     id: Option<AgentId>,
 ) -> Result<AgentRecord> {
     let agent_id = id.unwrap_or(session);
-    let ServerResult::Agent(agent) = query(paths, ClientAction::GetAgent { agent_id }).await?
-    else {
+    let ServerResult::Agent(agent) = read(paths, ClientAction::GetAgent { agent_id }).await? else {
         return Err("daemon returned the wrong agent status response".into());
     };
     if agent.id != agent_id || (agent.id != session && agent.parent_id != session) {
@@ -467,12 +466,23 @@ async fn query(paths: &RuntimePaths, action: ClientAction) -> quip_runtime::Resu
     Client::connect(paths).await?.request(action).await
 }
 
+/// `query` for a request that changes nothing; no daemon exits 8.
+async fn read(paths: &RuntimePaths, action: ClientAction) -> Result<ServerResult> {
+    query(paths, action)
+        .await
+        .map_err(crate::exit::connect_error)
+}
+
 async fn mutate(paths: &RuntimePaths, request: AgentControlRequest) -> Result<()> {
     let workspace = matches!(request.command, AgentUserCommand::Workspace { .. });
     let action = ClientAction::AgentCommand(Box::new(request.clone()));
     let result = match query(paths, action.clone()).await {
         Ok(result) => result,
         Err(error @ RuntimeError::Remote(_)) => return Err(error.into()),
+        // Nothing was sent, so there is no receipt to look for.
+        Err(error) if crate::exit::is_no_daemon(&error) => {
+            return Err(crate::exit::connect_error(error));
+        }
         Err(_) => query(paths, action).await.map_err(|error| {
             format!(
                 "Agent receipt unavailable ({error}). To retry, use --command-id {}{}.",

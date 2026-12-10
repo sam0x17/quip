@@ -1,0 +1,95 @@
+{
+  "meta": {
+    "thread_id": "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b",
+    "cwd": "/work/demo",
+    "originator": "codex_cli_rs",
+    "cli_version": "0.175.0",
+    "model_provider": "openai",
+    "source": "cli",
+    "forked_from_id": null,
+    "git_branch": "main",
+    "model": null,
+    "subagent": false
+  },
+  "items": [
+    {
+      "line": 3,
+      "timestamp_ms": 1796202003000,
+      "turn": 0,
+      "kind": {
+        "prompt": "Write a haiku.",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
+      "line": 5,
+      "timestamp_ms": 1796202005000,
+      "turn": 0,
+      "kind": {
+        "assistant": "Leaves fall on the code.",
+        "phase": null
+      }
+    },
+    {
+      "line": 14,
+      "timestamp_ms": 1796202014000,
+      "turn": 2,
+      "kind": {
+        "prompt": "Make it about tea.",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
+      "line": 16,
+      "timestamp_ms": 1796202016000,
+      "turn": 2,
+      "kind": {
+        "assistant": "Steam over the cup.",
+        "phase": null
+      }
+    }
+  ],
+  "turns": [
+    [
+      "turn-1",
+      true,
+      null
+    ],
+    [
+      "turn-2",
+      true,
+      null
+    ],
+    [
+      "turn-3",
+      true,
+      null
+    ]
+  ],
+  "prior": null,
+  "compacted": [],
+  "unmaterialized": [],
+  "goals": [],
+  "stats": {
+    "lines": 17,
+    "blank_lines": 0,
+    "invalid_lines": 0,
+    "oversized_lines": 0,
+    "partial_last_line": false,
+    "unknown_types": 0,
+    "metadata_lines": 9,
+    "harness_items": 0,
+    "rollbacks": 1,
+    "rolled_back_items": 2,
+    "compacted_items": 0,
+    "encrypted_compactions": 0,
+    "encrypted_items": 0,
+    "empty_reasoning": 0,
+    "confirmed_prompts": 2,
+    "mismatched_prompts": 0,
+    "unmatched_confirmations": 0,
+    "thread_id_mismatch": false
+  }
+}

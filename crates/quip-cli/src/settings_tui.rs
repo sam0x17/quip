@@ -2,11 +2,12 @@
 
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
-    AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimePaths, Settings,
-    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    ApplyClass, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths, Settings,
+    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
     engine::omlx::maximum_instances,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
+    settings::apply::changes,
 };
 use quip_tui::settings::{
     Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
@@ -131,34 +132,51 @@ impl Session for EditSession {
                 .as_ref()
                 .map(|draft| self.candidate(draft))
                 .transpose()?;
-            if let Some(candidate) = &settings
-                && *candidate != self.original
-                && *candidate
-                    == (Settings {
-                        auto_update: candidate.auto_update,
-                        agents: candidate.agents,
-                        appearance: candidate.appearance,
-                        lightpanda: candidate.lightpanda,
-                        ..self.original.clone()
-                    })
+            // Changes the daemon reads after it starts are saved without a
+            // restart. A daemon that predates live settings reads the prompt
+            // and skills only at startup, so those still go through apply.
+            let slowest = settings
+                .as_ref()
+                .map(|candidate| changes(&self.original, candidate))
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .and_then(|changes| changes.iter().map(|change| change.class).max());
+            if let (Some(candidate), Some(slowest)) = (&settings, slowest)
+                && slowest < ApplyClass::DaemonStart
             {
+                let reads_turn_settings = if slowest < ApplyClass::NextTurn {
+                    Ok(true)
+                } else {
+                    self.daemon_reads_turn_settings().await
+                };
                 let message = match (
+                    slowest == ApplyClass::NextTurn,
                     candidate.auto_update != self.original.auto_update,
                     candidate.agents != self.original.agents,
                     candidate.appearance != self.original.appearance,
                     candidate.lightpanda != self.original.lightpanda,
                 ) {
-                    (false, false, true, false) => "Appearance saved.",
-                    (false, false, false, true) => "Lightpanda setting saved.",
-                    (false, true, false, false) => "Agent settings saved.",
-                    _ => "Settings saved.",
+                    (true, ..) => "Settings saved. New turns use them.".to_owned(),
+                    (false, false, false, true, false) => "Appearance saved.".to_owned(),
+                    (false, false, false, false, true) => "Lightpanda setting saved.".to_owned(),
+                    (false, false, true, false, false) => "Agent settings saved.".to_owned(),
+                    _ => "Settings saved.".to_owned(),
                 };
-                control.begin_apply()?;
-                self.persist(settings).await?;
-                return Ok(Applied {
-                    message: message.into(),
-                    profile: None,
-                });
+                // A daemon that could not be inspected may predate live
+                // settings, so the save cannot say the prompt is in effect.
+                let message = match reads_turn_settings {
+                    Ok(true) => Some(message),
+                    Ok(false) => None,
+                    Err(error) => Some(format!("Settings saved. Application pending. {error}")),
+                };
+                if let Some(message) = message {
+                    control.begin_apply()?;
+                    self.persist(settings).await?;
+                    return Ok(Applied {
+                        message,
+                        profile: None,
+                    });
+                }
             }
             if self.original.execution.managed_model().is_some() {
                 return self.save_managed(settings, &control).await;
@@ -428,17 +446,41 @@ impl EditSession {
         ServiceManager::new(spec, Arc::new(SystemCommandRunner)).map_err(|error| error.to_string())
     }
 
+    /// The saved settings are in effect: the daemon started from them, or it
+    /// applied every change since startup without a restart.
     fn is_applied(&self, status: &LifecycleStatus, stamp: &SettingsStamp) -> Result<bool, String> {
         let applied = self
             .store
             .load_applied(&self.paths.state)
             .map_err(|error| error.to_string())?;
-        Ok(applied.is_some_and(|record: AppliedSettings| {
-            record.captured.as_ref() == Some(stamp)
-                && !record.has_overrides
-                && record.daemon == status.identity
-                && status.admission_open
-        }))
+        Ok(status.admission_open
+            && applied_state(Some(stamp), applied.as_ref(), status).is_applied())
+    }
+
+    /// Whether a running daemon reads the prompt and skills at each turn. With
+    /// no daemon listening, the next one reads them when it starts. Any other
+    /// failure, such as a timeout or a refused peer, is an error: the daemon
+    /// may predate live settings.
+    async fn daemon_reads_turn_settings(&self) -> Result<bool, String> {
+        let inspected = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut client = match Client::connect(&self.paths).await {
+                Ok(client) => client,
+                Err(RuntimeError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            lifecycle_status(&mut client).await.map(Some)
+        })
+        .await
+        .map_err(|_| "Daemon connection timed out.".to_owned())?
+        .map_err(|error| error.to_string())?;
+        Ok(inspected.is_none_or(|status| status.settings.is_some()))
     }
 }
 
@@ -775,6 +817,170 @@ mod tests {
                 ..managed
             })
         );
+    }
+
+    struct InProcessDaemon {
+        instance: quip_types::CommandId,
+        stop: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<quip_runtime::Result<()>>,
+    }
+
+    impl InProcessDaemon {
+        /// A foreground daemon that records its applied settings, with or
+        /// without reading saved settings after it starts.
+        async fn start(paths: &RuntimePaths, store: &SettingsStore, live: bool) -> Self {
+            let captured = store.load().unwrap();
+            let (ready, listening) = tokio::sync::oneshot::channel();
+            let (stop, shutdown) = tokio::sync::oneshot::channel();
+            let (recorder, state, startup) = (store.clone(), paths.state.clone(), captured.clone());
+            let task = tokio::spawn(quip_runtime::serve_with_options(
+                paths.clone(),
+                ServeOptions {
+                    settings: live.then(|| {
+                        quip_runtime::SettingsBaseline::new(
+                            store.clone(),
+                            Some(captured.clone()),
+                            captured.settings.clone(),
+                        )
+                    }),
+                    on_ready: Some(Box::new(move |identity| {
+                        recorder
+                            .record_applied(&state, Some(&startup), &startup.settings, identity, 1)
+                            .map_err(|error| {
+                                quip_runtime::RuntimeError::State(error.to_string())
+                            })?;
+                        let _ = ready.send(identity.instance_id);
+                        Ok(())
+                    })),
+                    ..ServeOptions::default()
+                },
+                async move {
+                    let _ = shutdown.await;
+                },
+            ));
+            let instance = tokio::time::timeout(Duration::from_secs(5), listening)
+                .await
+                .unwrap()
+                .unwrap();
+            Self {
+                instance,
+                stop,
+                task,
+            }
+        }
+
+        async fn stop(self) {
+            self.stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), self.task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_save_applies_without_restarting_the_daemon() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let daemon = InProcessDaemon::start(&paths, &store, true).await;
+
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        edit.draft.system_prompt = "Use the project style.".into();
+        edit.draft.codex_skills = false;
+        assert_eq!(
+            edit.session.save(Some(edit.draft)).await.unwrap().message,
+            "Settings saved. New turns use them."
+        );
+        // "Apply saved settings" finds both applied revisions current.
+        let apply = SettingsSource.open(&paths).unwrap();
+        assert_eq!(
+            apply.session.save(None).await.unwrap().message,
+            "Shared settings applied."
+        );
+        let (_, status) = connect(&paths).await.unwrap();
+        assert_eq!(status.identity.instance_id, daemon.instance);
+        let saved = store.load().unwrap();
+        assert_eq!(
+            status.settings.unwrap().hot,
+            Some(saved.stamp.to_revision())
+        );
+
+        // A setting read only at startup still needs a restart.
+        let mut settings = saved.settings.clone();
+        settings.lightpanda_idle_timeout_seconds = 5;
+        store.update(&saved.stamp, settings).unwrap();
+        let apply = SettingsSource.open(&paths).unwrap();
+        assert_eq!(
+            apply.session.save(None).await.unwrap().message,
+            "Settings saved. Restart the foreground daemon to apply them."
+        );
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_live_settings_still_needs_a_restart_for_the_prompt() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let daemon = InProcessDaemon::start(&paths, &store, false).await;
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        edit.draft.system_prompt = "Use the project style.".into();
+        assert_eq!(
+            edit.session.save(Some(edit.draft)).await.unwrap().message,
+            "Settings saved. Restart the foreground daemon to apply them."
+        );
+        assert_eq!(
+            store.load().unwrap().settings.system_prompt,
+            "Use the project style."
+        );
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_prompt_save_is_pending_when_the_daemon_does_not_answer() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+
+        // A socket left by a daemon that exited refuses connections, so no
+        // daemon is listening and the next one reads the prompt.
+        drop(std::os::unix::net::UnixListener::bind(paths.socket()).unwrap());
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        edit.draft.system_prompt = "First prompt.".into();
+        assert_eq!(
+            edit.session.save(Some(edit.draft)).await.unwrap().message,
+            "Settings saved. New turns use them."
+        );
+
+        // A daemon that accepts and never replies may predate live settings.
+        std::fs::remove_file(paths.socket()).unwrap();
+        let listener = tokio::net::UnixListener::bind(paths.socket()).unwrap();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        edit.draft.system_prompt = "Second prompt.".into();
+        assert_eq!(
+            edit.session.save(Some(edit.draft)).await.unwrap().message,
+            "Settings saved. Application pending. Daemon connection timed out."
+        );
+        assert_eq!(
+            store.load().unwrap().settings.system_prompt,
+            "Second prompt."
+        );
+        silent.abort();
     }
 
     #[cfg(any(

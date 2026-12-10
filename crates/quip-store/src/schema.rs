@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("pi_import/reconversion.sql"),
     include_str!("transfer/schema.sql"),
     include_str!("archive.sql"),
+    include_str!("foreign_import/schema.sql"),
     include_str!("agents/comms.sql"),
     include_str!("agents/waits.sql"),
     include_str!("agents/jobs.sql"),
@@ -32,14 +33,15 @@ pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
-pub(super) const AGENT_COMMS_SCHEMA_VERSION: u32 = 12;
-// Step 13 adds wait timeouts.
+pub(super) const INTERCHANGE_SCHEMA_VERSION: u32 = 12;
+pub(super) const AGENT_COMMS_SCHEMA_VERSION: u32 = 13;
+// Step 14 adds wait timeouts.
 /// Detached shell jobs.
-pub(super) const JOB_SCHEMA_VERSION: u32 = 14;
+pub(super) const JOB_SCHEMA_VERSION: u32 = 15;
 /// Work turns that one-turn answer runs owe. Every journal with agents or
 /// jobs takes the waking-mail, wait timeout, jobs and owed-turn steps
 /// together, so agent code may rely on all of them.
-pub(super) const AGENT_OWED_TURN_SCHEMA_VERSION: u32 = 15;
+pub(super) const AGENT_OWED_TURN_SCHEMA_VERSION: u32 = 16;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -166,6 +168,19 @@ pub(super) fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Res
         path,
         validate(tx, SCHEMA_VERSION)?,
         ARCHIVE_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// The Claude Code and Codex import ledger. It is created by the first
+/// import, so a journal that never imports one stays readable by older
+/// releases.
+pub(super) fn activate_interchange(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        INTERCHANGE_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -632,17 +647,18 @@ mod tests {
     }
 
     /// Waking mail adds journal content that older builds cannot decode, so a
-    /// journal takes migration 12 lazily: when it already has agents, as soon
-    /// as it is opened, with one backup; otherwise at its first spawn.
+    /// journal takes migration 13 lazily: when it already has agents, as soon
+    /// as it is opened, with one backup; otherwise at its first spawn. A
+    /// journal from before the import ledger takes that step on the way.
     #[test]
     fn opening_a_journal_with_agents_takes_the_waking_mail_step() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let journal = |name: &str, agents: bool| {
+        let journal = |name: &str, from: u32, agents: bool| {
             let path = directory.path().join(name);
             let mut connection = Connection::open(&path).unwrap();
-            let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+            let released = (from - BASE_SCHEMA_VERSION) as usize;
             initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released])
                 .unwrap();
             let mut store = Store {
@@ -742,26 +758,46 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let (path, child) = journal("agents.sqlite3", true);
+        for (name, from) in [
+            ("agents.sqlite3", INTERCHANGE_SCHEMA_VERSION),
+            ("older.sqlite3", ARCHIVE_SCHEMA_VERSION),
+        ] {
+            let (path, child) = journal(name, from, true);
+            let store = Store::open(&path).unwrap();
+            assert_eq!(
+                version(&store.connection).unwrap(),
+                AGENT_OWED_TURN_SCHEMA_VERSION
+            );
+            let saved = backups(name);
+            assert_eq!(saved.len(), 1, "{saved:?}");
+            assert!(
+                saved[0].starts_with(&format!("{name}.pre-v{from}-")),
+                "{saved:?}"
+            );
+            // What was consumed before the upgrade counts as read.
+            assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
+            assert_eq!(store.get_agent(child).unwrap().state, AgentState::Waiting);
+            assert!(store.agent_candidates(None, 10).unwrap().is_empty());
+            let ledger: bool = store
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'foreign_import_sources')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(ledger);
+            drop(store);
+            Store::open(&path).unwrap();
+            assert_eq!(backups(name), saved);
+        }
+
+        let (path, child) = journal("plain.sqlite3", INTERCHANGE_SCHEMA_VERSION, false);
         let store = Store::open(&path).unwrap();
         assert_eq!(
             version(&store.connection).unwrap(),
-            AGENT_OWED_TURN_SCHEMA_VERSION
+            INTERCHANGE_SCHEMA_VERSION
         );
-        let saved = backups("agents.sqlite3");
-        assert_eq!(saved.len(), 1, "{saved:?}");
-        assert!(saved[0].starts_with("agents.sqlite3.pre-v11-"), "{saved:?}");
-        // What was consumed before the upgrade counts as read.
-        assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
-        assert_eq!(store.get_agent(child).unwrap().state, AgentState::Waiting);
-        assert!(store.agent_candidates(None, 10).unwrap().is_empty());
-        drop(store);
-        Store::open(&path).unwrap();
-        assert_eq!(backups("agents.sqlite3"), saved);
-
-        let (path, child) = journal("plain.sqlite3", false);
-        let store = Store::open(&path).unwrap();
-        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
         assert!(backups("plain.sqlite3").is_empty());
         assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
     }
@@ -930,7 +966,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(backups.len(), 1, "{backups:?}");
         assert!(
-            backups[0].starts_with("journal.sqlite3.pre-v12-"),
+            backups[0].starts_with(&format!(
+                "journal.sqlite3.pre-v{AGENT_COMMS_SCHEMA_VERSION}-"
+            )),
             "{backups:?}"
         );
         assert_eq!(store.agent_wait(root.id).unwrap(), Some(wait));
@@ -958,7 +996,7 @@ mod tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = directory.path().join("journal.sqlite3");
         let mut connection = Connection::open(&path).unwrap();
-        let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        let released = (INTERCHANGE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
             connection,

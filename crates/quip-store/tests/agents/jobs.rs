@@ -55,7 +55,7 @@ fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     let lease = fixture.run(fixture.root, fixture.branch);
     let first = started_bash(&mut fixture, lease, "first");
     let second = started_bash(&mut fixture, lease, "second");
-    assert!(version(&fixture) < 14);
+    assert!(version(&fixture) < 15);
     assert!(fixture.store.running_jobs(None).unwrap().is_empty());
 
     let limits = JobLimits {
@@ -66,7 +66,7 @@ fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     assert!(fixture.store.record_job(&detached, limits, 4).unwrap());
     assert_eq!(
         version(&fixture),
-        15,
+        16,
         "the first job takes the jobs step, with every other agent step"
     );
     // A second job of the session is over its limit and stays in the
@@ -295,7 +295,7 @@ fn a_journal_with_agents_takes_the_jobs_step_cleanly() {
     let mut fixture = Fixture::new();
     // The first spawn takes the jobs step with the other agent steps.
     let child = fixture.spawn(fixture.root);
-    assert_eq!(version(&fixture), 15);
+    assert_eq!(version(&fixture), 16);
     let question = send(child.id, fixture.root, MailKind::Question, None, "Which?");
     let writer = AgentActor::Session {
         id: child.id,
@@ -315,7 +315,7 @@ fn a_journal_with_agents_takes_the_jobs_step_cleanly() {
             .unwrap()
     );
     fixture.reopen();
-    assert_eq!(version(&fixture), 15);
+    assert_eq!(version(&fixture), 16);
     // Agents, their mail and the job all read back.
     let agent = fixture.store.get_agent(child.id).unwrap();
     assert_eq!(agent.state, AgentState::Running);

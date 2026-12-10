@@ -1,15 +1,24 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use quip_runtime::chat_setup::{self, ChatSetup, PreparedSetup};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
 mod agent_cli;
+mod argv;
 mod asset_download;
+mod chat_flags;
 mod daemon_cli;
+mod diagnostics;
 mod doctor_cli;
 mod engine_cli;
+mod exit;
+mod export_cli;
 mod extension_cli;
+mod external_cli;
 mod goal_cli;
+mod import_cli;
+mod list_models;
 mod mcp_cli;
 mod migration_cli;
 mod model_cli;
@@ -20,6 +29,7 @@ mod setup_cli;
 mod source_update;
 mod update_cli;
 
+use chat_flags::ChatFlags;
 use daemon_cli::DaemonAction;
 use settings_cli::SettingsAction;
 
@@ -70,8 +80,23 @@ struct Arguments {
         conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "print", "json"]
     )]
     export: Option<Vec<PathBuf>>,
+    #[command(flatten)]
+    chat: ChatFlags,
     #[command(subcommand)]
     command: Option<Action>,
+}
+
+impl Arguments {
+    /// The chat flags given before any subcommand, then those after `resume`
+    /// or `continue`, which come later on the command line and so win.
+    fn chat_flags(&self) -> ChatFlags {
+        match &self.command {
+            Some(Action::Resume { chat, .. } | Action::Continue { chat }) => {
+                self.chat.clone().then(chat.clone())
+            }
+            _ => self.chat.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -138,9 +163,16 @@ impl From<TuiMode> for quip_tui::TerminalMode {
 #[derive(Subcommand)]
 enum Action {
     /// Open the cross-project picker, or attach directly to a session.
-    Resume { session: Option<SessionId> },
+    Resume {
+        session: Option<SessionId>,
+        #[command(flatten)]
+        chat: ChatFlags,
+    },
     /// Attach to the most recent chat in the current directory.
-    Continue,
+    Continue {
+        #[command(flatten)]
+        chat: ChatFlags,
+    },
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
@@ -398,21 +430,18 @@ enum SessionAction {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Write a chat to HTML (the active branch) or JSONL (every branch).
-    Export {
-        id: SessionId,
-        /// Destination file. A `.jsonl` extension selects JSONL.
-        path: Option<PathBuf>,
-        #[arg(long, value_enum)]
-        format: Option<ExportFormat>,
-    },
-    /// Create a new chat from a Quip JSONL export or a Pi v3 session file.
-    Import {
-        path: PathBuf,
-        /// Directory the chat runs in. Defaults to the recorded directory when
-        /// it exists here, otherwise the current directory.
-        #[arg(long)]
-        cwd: Option<PathBuf>,
+    /// Write a chat to HTML (the active branch) or JSONL (every branch), or
+    /// with `--to` as a new Claude Code session or Codex thread.
+    #[command(after_long_help = export_cli::AFTER_HELP)]
+    Export(export_cli::ExportArgs),
+    /// Create a new chat from a Quip JSONL export, a Pi v3 session file, or
+    /// a Claude Code session or Codex rollout (`--from`).
+    #[command(after_long_help = import_cli::AFTER_HELP)]
+    Import(import_cli::ImportArgs),
+    /// Claude Code sessions and Codex threads on this machine.
+    External {
+        #[command(subcommand)]
+        command: external_cli::ExternalAction,
     },
 }
 
@@ -435,23 +464,19 @@ fn main() {
         if error.is::<doctor_cli::ChecksFailed>() {
             std::process::exit(1);
         }
+        // Pi's diagnostics are printed as they are, without the `quip:` prefix.
+        if let Some(diagnostics) = error.downcast_ref::<diagnostics::CliDiagnostics>() {
+            diagnostics.print();
+            std::process::exit(exit::code_for(error.as_ref()).code());
+        }
         eprintln!("quip: {}", terminal_safe(&error.to_string()));
-        let code = if let Some(error) = error.downcast_ref::<print::PrintExitError>() {
-            i32::from(error.exit_code())
-        } else if matches!(
-            error.downcast_ref::<quip_models::download::DownloadError>(),
-            Some(quip_models::download::DownloadError::Cancelled)
-        ) {
-            130
-        } else {
-            1
-        };
-        std::process::exit(code);
+        std::process::exit(exit::code_for(error.as_ref()).code());
     }
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments = Arguments::parse();
+    let arguments =
+        Arguments::parse_from(argv::normalize(std::env::args_os(), Arguments::command()));
     #[cfg(target_os = "macos")]
     if let Some(Action::ClipboardRead { name }) = &arguments.command {
         quip_tui::write_macos_clipboard(name.as_deref())?;
@@ -473,6 +498,14 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::run_job_spool(limit)?;
         return Ok(());
     }
+    if matches!(
+        &arguments.command,
+        Some(Action::Session {
+            command: SessionAction::Export(export_cli::ExportArgs { to: Some(_), .. })
+        })
+    ) {
+        export_cli::capture_local_offset();
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -480,6 +513,11 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+    // Argument diagnostics come first, as in Pi: an invalid --thinking level
+    // is a warning and is ignored.
+    let chat_flags = arguments.chat_flags();
+    let (setup, flag_diagnostics) = chat_flags.setup();
+    diagnostics::report(flag_diagnostics)?;
     if let Some(export) = &arguments.export {
         if arguments.command.is_some() || !arguments.prompt.is_empty() {
             return Err("--export takes a session file and an optional output path only".into());
@@ -515,6 +553,13 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     {
         return migration_cli::inventory(source);
     }
+    // External stores are read by this client; no daemon or Quip state is needed.
+    if let Some(Action::Session {
+        command: SessionAction::External { command },
+    }) = &arguments.command
+    {
+        return external_cli::run(command).await;
+    }
     if let Some(Action::Model { command }) = &arguments.command {
         let config = match arguments.config_dir {
             Some(config) => config,
@@ -532,10 +577,18 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?
         }
     };
+    // Pi lists the models before it reads piped input or opens a chat, and
+    // exits 0 even when a model flag is wrong.
+    if let (Some(_), Some(search)) = (&chat, &chat_flags.list_models) {
+        let print_mode = arguments.print || arguments.json;
+        list_models::run(&paths, &setup, search.as_deref(), print_mode).await;
+        return Ok(());
+    }
     if let Some(chat) = chat {
         return run_chat(
             paths,
             chat,
+            &setup,
             arguments.prompt,
             arguments.print,
             arguments.json,
@@ -545,7 +598,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     let action = arguments.command.expect("administrative subcommand");
     match action {
-        Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
+        Action::Resume { .. } | Action::Continue { .. } => unreachable!("chat handled above"),
         #[cfg(target_os = "macos")]
         Action::ClipboardRead { .. } => {
             unreachable!("clipboard read is handled before runtime startup")
@@ -582,32 +635,13 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             archive_session(&paths, command).await?
         }
         Action::Session {
-            command: SessionAction::Export { id, path, format },
-        } => {
-            let mut client = Client::connect(&paths).await?;
-            let (path, format) = export_destination(id, path, format);
-            let exported = quip_runtime::export_session(&mut client, id, format, &path).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "session_id": id,
-                    "format": format,
-                    "path": exported.path,
-                    "bytes": exported.bytes,
-                    "sha256": exported.sha256,
-                }))?
-            );
-        }
+            command: SessionAction::Export(args),
+        } => export_cli::run(&paths, args).await?,
         Action::Session {
-            command: SessionAction::Import { path, cwd },
-        } => {
-            let mut client = Client::connect(&paths).await?;
-            let receipt =
-                quip_runtime::import_session(&mut client, &paths, &path, cwd.as_deref()).await?;
-            println!("{}", serde_json::to_string_pretty(&receipt)?);
-        }
+            command: SessionAction::Import(args),
+        } => import_cli::run(&paths, args).await?,
         action => {
-            let mut client = Client::connect(&paths).await?;
+            let mut client = exit::connect(&paths).await?;
             let request = match action {
                 #[cfg(target_os = "macos")]
                 Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
@@ -647,7 +681,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::ShellGuard
                 | Action::JobSpool { .. }
                 | Action::Resume { .. }
-                | Action::Continue => unreachable!(),
+                | Action::Continue { .. } => unreachable!(),
             };
             println!(
                 "{}",
@@ -680,13 +714,16 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
     };
     match &arguments.command {
         None => Ok(Some(alias.unwrap_or(ChatTarget::New))),
-        Some(Action::Resume { session }) if alias.is_none() => {
+        Some(Action::Resume { session, .. }) if alias.is_none() => {
             Ok(Some(ChatTarget::Resume(*session)))
         }
-        Some(Action::Continue) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
+        Some(Action::Continue { .. }) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
         Some(_) if alias.is_some() => Err("choose a chat alias or a subcommand, not both".into()),
         Some(_) if arguments.print || arguments.json || !arguments.prompt.is_empty() => {
             Err("prompt, --print, and --json apply to chat commands only".into())
+        }
+        Some(_) if !arguments.chat.is_empty() => {
+            Err("chat flags apply to chat commands only".into())
         }
         Some(_) => Ok(None),
     }
@@ -695,11 +732,15 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
 async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
+    setup: &ChatSetup,
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
     terminal_mode: quip_tui::TerminalMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The model flags resolve before any file, piped input or chat is read,
+    // so a bad --model stops with Pi's error before the terminal changes.
+    let chat_setup = prepare_chat_setup(&paths, setup).await?;
     let mut paths_to_read = Vec::new();
     let mut explicit = None;
     for argument in arguments {
@@ -760,6 +801,7 @@ async fn run_chat(
                 selection,
                 prompt,
                 json,
+                setup: chat_setup,
             },
         )
         .await;
@@ -788,12 +830,37 @@ async fn run_chat(
     update_cli::on_launch(&paths);
     quip_tui::run_with_settings(
         paths,
-        launch,
+        quip_tui::Launch {
+            mode: launch,
+            setup: chat_setup,
+        },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
     )
     .await?;
     Ok(())
+}
+
+/// How long a client waits for the daemon's model catalog.
+const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Resolves `--provider`, `--model` and `--thinking` once for the process,
+/// as Pi does before it opens a session. Only a named model needs the
+/// daemon's catalog. Errors print as Pi prints them and exit 1.
+async fn prepare_chat_setup(
+    paths: &RuntimePaths,
+    setup: &ChatSetup,
+) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
+    let (prepared, diagnostics) = if setup.needs_catalog() {
+        let mut client = exit::connect(paths).await?;
+        tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
+            .await
+            .map_err(|_| "the daemon did not list its models in time")??
+    } else {
+        chat_setup::resolve(setup, &[])
+    };
+    diagnostics::report(diagnostics)?;
+    Ok(prepared)
 }
 
 const MAX_INPUT_BYTES: usize = MAX_STORED_TEXT_BYTES;
@@ -976,7 +1043,7 @@ async fn archive_session(
         SessionAction::Unarchive { json, .. } => (*json, true),
         _ => return Err("expected an archive or unarchive command".into()),
     };
-    let mut client = Client::connect(paths).await?;
+    let mut client = exit::connect(paths).await?;
     let request = session_action(command, paths, &mut client).await?;
     let result = client.request(request).await?;
     if json {
@@ -1122,7 +1189,7 @@ async fn session_action(
             before: None,
             limit,
         },
-        SessionAction::Export { .. } | SessionAction::Import { .. } => {
+        SessionAction::Export(_) | SessionAction::Import(_) | SessionAction::External { .. } => {
             unreachable!("transfers are handled before request dispatch")
         }
     })
@@ -1235,22 +1302,119 @@ mod tests {
         assert!(matches!(
             arguments.command,
             Some(Action::Session {
-                command: SessionAction::Export {
+                command: SessionAction::Export(export_cli::ExportArgs {
                     id: actual,
                     path: None,
-                    format: Some(ExportFormat::Jsonl)
-                }
+                    format: Some(ExportFormat::Jsonl),
+                    to: None,
+                    ..
+                })
             }) if actual == id
         ));
+        let arguments = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "export".into(),
+            id.to_string(),
+            "--to".into(),
+            "codex".into(),
+            "--codex-provider".into(),
+            "lb".into(),
+            "--fill".into(),
+            "0.8".into(),
+            "--dry-run".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::Export(export_cli::ExportArgs {
+                    to: Some(external_cli::ExternalSource::Codex),
+                    codex_provider: Some(ref provider),
+                    fill: Some(fill),
+                    dry_run: true,
+                    json: true,
+                    path: None,
+                    ..
+                })
+            }) if provider == "lb" && fill == 0.8
+        ));
+        // A destination file or format belongs to the HTML and JSONL export,
+        // and the export flags need a target.
+        for conflicting in [
+            vec!["chat.html", "--to", "claude"],
+            vec!["--format", "html", "--to", "codex"],
+            vec!["--dry-run"],
+            vec!["--codex-provider", "lb"],
+        ] {
+            let mut argv = vec![
+                "quip".to_owned(),
+                "session".into(),
+                "export".into(),
+                id.to_string(),
+            ];
+            argv.extend(conflicting.iter().map(|arg| (*arg).to_owned()));
+            assert!(Arguments::try_parse_from(argv).is_err(), "{conflicting:?}");
+        }
         let arguments =
             Arguments::try_parse_from(["quip", "session", "import", "chat.jsonl", "--cwd", "/tmp"])
                 .unwrap();
         assert!(matches!(
             arguments.command,
             Some(Action::Session {
-                command: SessionAction::Import { path, cwd: Some(cwd) }
+                command: SessionAction::Import(import_cli::ImportArgs { path: Some(path), cwd: Some(cwd), from: None, .. })
             }) if path == std::path::Path::new("chat.jsonl") && cwd == std::path::Path::new("/tmp")
         ));
+        let arguments = Arguments::try_parse_from([
+            "quip",
+            "session",
+            "import",
+            "--from",
+            "codex",
+            "--session-id",
+            "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b",
+            "--fill",
+            "0.7",
+            "--budget-tokens",
+            "40000",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::Import(import_cli::ImportArgs {
+                    path: None,
+                    from: Some(external_cli::ExternalSource::Codex),
+                    session_id: Some(_),
+                    budget_tokens: Some(40_000),
+                    dry_run: true,
+                    json: true,
+                    ..
+                })
+            })
+        ));
+        for invalid in [
+            vec!["quip", "session", "import", "--session-id", "x"],
+            vec!["quip", "session", "import", "--latest"],
+            vec![
+                "quip", "session", "import", "--from", "claude", "f.jsonl", "--latest",
+            ],
+            vec![
+                "quip",
+                "session",
+                "import",
+                "--from",
+                "claude",
+                "--cwd",
+                "/tmp",
+                "--use-recorded-cwd",
+            ],
+        ] {
+            assert!(Arguments::try_parse_from(&invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

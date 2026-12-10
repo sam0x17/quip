@@ -45,6 +45,9 @@ mod coordinated_execution;
 #[path = "executor_images/mod.rs"]
 mod image_execution;
 
+#[path = "executor_retry/mod.rs"]
+mod retry_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -55,7 +58,11 @@ struct MemoryJournal {
     expected_custom_prompt_before_tool: Mutex<Option<String>>,
     /// Cancelled once the next tool start commits, before the tool is dispatched.
     cancel_after_start: Mutex<Option<Cancellation>>,
+    /// Runs once on the store just before the next retry schedule commits.
+    before_retry_schedule: Mutex<Option<StoreHook>>,
 }
+
+type StoreHook = Box<dyn FnOnce(&mut Store, RunLease) + Send>;
 
 impl Journal for MemoryJournal {
     fn advance_input(
@@ -130,6 +137,14 @@ impl Journal for MemoryJournal {
                     &CommandRequest::new(Command::RequestRunPause { lease }),
                     1_000,
                 )?;
+            }
+            if let Command::RecordModelRetry {
+                lease,
+                update: ModelRetryUpdate::Schedule { .. },
+            } = &request.command
+                && let Some(hook) = self.before_retry_schedule.lock().unwrap().take()
+            {
+                hook(&mut store, *lease);
             }
             if let Command::AppendNode {
                 session_id,
@@ -431,6 +446,7 @@ impl Fixture {
             pause_before_completion: AtomicBool::new(false),
             expected_custom_prompt_before_tool: Mutex::new(None),
             cancel_after_start: Mutex::new(None),
+            before_retry_schedule: Mutex::new(None),
         });
         let executor = Executor {
             journal: journal.clone(),
@@ -469,6 +485,8 @@ impl Fixture {
             permissions: None,
             permission_ceiling: None,
             coordinated: None,
+            retry_policy: None,
+            retry_clock: None,
         };
         Self {
             root,
@@ -602,6 +620,7 @@ async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
 }
 
 struct FakeServer {
+    address: std::net::SocketAddr,
     endpoint: EndpointConfig,
     sent: Arc<Notify>,
     sent_count: Arc<AtomicUsize>,
@@ -611,11 +630,9 @@ struct FakeServer {
 impl FakeServer {
     async fn start(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = EndpointConfig::new(&format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint =
+            EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap();
         let sent = Arc::new(Notify::new());
         let notify = sent.clone();
         let sent_count = Arc::new(AtomicUsize::new(0));
@@ -653,6 +670,7 @@ impl FakeServer {
             requests
         });
         Self {
+            address,
             endpoint,
             sent,
             sent_count,

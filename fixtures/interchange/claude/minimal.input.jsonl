@@ -1,0 +1,7 @@
+{"type":"session-owner","accountUuid":"acct-synthetic","organizationUuid":"org-synthetic"}
+{"type":"file-history-snapshot","messageId":"m0","snapshot":{},"isSnapshotUpdate":false}
+{"type":"user","uuid":"00000000-0000-4000-8000-000000000001","parentUuid":null,"sessionId":"5b0e8c1e-2f4a-4c1e-9a53-0d6f2c7e9b11","timestamp":"2026-12-01T10:00:00.000Z","cwd":"/work/demo","gitBranch":"main","version":"2.1.340","entrypoint":"cli","userType":"external","isSidechain":false,"message":{"role":"user","content":"List the files in src."}}
+{"type":"assistant","uuid":"00000000-0000-4000-8000-000000000002","parentUuid":"00000000-0000-4000-8000-000000000001","sessionId":"5b0e8c1e-2f4a-4c1e-9a53-0d6f2c7e9b11","timestamp":"2026-12-01T10:00:01.000Z","cwd":"/work/demo","gitBranch":"main","version":"2.1.340","entrypoint":"cli","userType":"external","isSidechain":false,"message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-5","content":[{"type":"text","text":"There are two files: main.rs and lib.rs."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}}
+{"type":"ai-title","aiTitle":"Listing source files"}
+{"type":"custom-title","customTitle":"Source listing"}
+{"type":"last-prompt","lastPrompt":"List the files in src.","leafUuid":"00000000-0000-4000-8000-000000000002"}

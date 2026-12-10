@@ -345,6 +345,44 @@ fn agents_inbox_unread_newest_with_state() {
     );
 }
 
+/// Agent commands follow the CLI's exit-code table: with no daemon
+/// listening, reads and changes alike exit 8 and say how to start one.
+#[test]
+fn agent_commands_exit_8_without_a_daemon() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.journal();
+    let root = journal.root;
+    let child = journal.spawn("Builder");
+    drop(journal);
+    let (root, child) = (root.to_string(), child.id.to_string());
+    for arguments in [
+        &["agents", &root, "list"][..],
+        &["agents", &root, "status", &child],
+        &["agents", &root, "inbox", "--unread", "--newest"],
+        &[
+            "agents",
+            &root,
+            "send",
+            &child,
+            "Are you there?",
+            "--kind",
+            "question",
+        ],
+        &["agents", &root, "wake", &child],
+        &["agents", &root, "wait", &child, "--timeout", "1"],
+        &["agents", &root, "pause", &child],
+        &["agents", &root, "reconcile", &child, "succeeded"],
+        &["run", "jobs"],
+    ] {
+        let output = fixture.run(arguments);
+        assert_eq!(output.status.code(), Some(8), "{arguments:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("quip daemon is unavailable"),
+            "{arguments:?}: {output:?}"
+        );
+    }
+}
+
 #[test]
 fn agents_wait_timeout() {
     let fixture = Fixture::new();

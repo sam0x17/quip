@@ -8,6 +8,7 @@ mod mail;
 mod model;
 mod output;
 mod preview;
+mod retry;
 mod skills;
 mod tools;
 
@@ -21,18 +22,20 @@ pub use coordinated::{
     NOT_RUN, coordinated_tool_definitions,
 };
 pub use journal::load_context;
+use model::{Compacted, has_partial, is_capacity};
 pub use model::{ImageSizes, context_costs};
-use model::{has_partial, is_capacity};
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
+use retry::{Decision, ModelFailure, RequestRetry, decide};
+pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use tools::{answer_permits, tool_effect};
 use tools::{latest_tool_group, pending_calls};
 
 use crate::{
-    bridge::{self, OpenAiSummarizer, RequestOptions, StoredArtifacts},
+    bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
     compaction::{
         self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, FixedContextCosts,
     },
@@ -224,6 +227,11 @@ pub struct Executor {
     /// Current global ceiling, sampled again immediately before tool dispatch.
     pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
+    /// Sampled at each model failure, so a changed setting applies to the next
+    /// one. `None` uses [`RetryPolicy::DISABLED`].
+    pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
+    /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
+    pub retry_clock: Option<Arc<dyn RetryClock>>,
 }
 
 pub struct LoadedContext {
@@ -246,6 +254,23 @@ enum Generation {
         partial: PartialResponse,
         error: ModelError,
     },
+}
+
+/// How one pass of the generation loop ended.
+enum Attempt {
+    Generated(Generation),
+    /// A summary request of in-turn compaction failed transiently. It leaves
+    /// no history node; the retried request plans compaction again.
+    Summary(ModelFailure),
+}
+
+/// The typed record of a failed model attempt kept as history.
+fn attempt_failure(error: &ModelError, retry_attempt: Option<u32>) -> AttemptFailure {
+    AttemptFailure {
+        message: bound_retry_error(&error.message),
+        cause: error.transient,
+        retry_attempt,
+    }
 }
 
 impl Executor {
@@ -338,11 +363,15 @@ impl Executor {
         // Set when unread mail continued the run at a final boundary, until
         // the response to that mail is appended.
         let mut continuing = false;
+        // Set once that mail is staged. A retried request carries the staged
+        // mail from the journal, so it needs no new mail to continue.
+        let mut continuation_staged = false;
         // An answer run first gives its calls that will not run a result,
         // stages its framing with its first mail, and bounds its requests.
         let mut unrun_settled = answer.is_none();
         let mut framed = false;
         let mut requests: u8 = answer.map_or(0, |mode| mode.requests);
+        let mut retry = RequestRetry::default();
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -616,6 +645,7 @@ impl Executor {
                 .await?
             {
                 framed = true;
+                continuation_staged = continuing;
                 loaded = match self.load_context(run.branch_id).await {
                     Ok(context) => context,
                     Err(ExecutorError::Invariant(reason)) => {
@@ -659,7 +689,7 @@ impl Executor {
                         Err(error) => return Err(error),
                     };
                 }
-            } else if continuing {
+            } else if continuing && !continuation_staged {
                 // Only this run consumes its mail, so the mail that continued
                 // it is still unread. A request without it would end in the
                 // final response the run already gave.
@@ -671,11 +701,12 @@ impl Executor {
                     )
                     .await;
             }
-            let mut recovered_capacity = false;
-            let generation = loop {
+            let attempt = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
+                // The route can change between retries, so the ceiling and
+                // the fixed prompt costs are recomputed on every pass.
                 let mut policy = self.policy;
                 policy.replay_thinking = self.request_options.replay_thinking;
                 policy = match policy
@@ -697,6 +728,38 @@ impl Executor {
                     drop(permit);
                     return self.block(lease, reason).await;
                 }
+                if retry.compact_first && !retry.recovered_capacity {
+                    retry.compact_first = false;
+                    progress.phase(TurnPhase::Compacting);
+                    match self
+                        .compact(
+                            (lease, provider),
+                            &loaded,
+                            policy,
+                            &costs,
+                            CompactionReason::CapacityRecovery,
+                            signals,
+                        )
+                        .await
+                    {
+                        Ok(Compacted::Committed) => {
+                            retry.recovered_capacity = true;
+                            loaded = self.load_context(run.branch_id).await?;
+                            continue;
+                        }
+                        // Nothing to remove under this route's ceiling: send
+                        // the request, and treat an overflow as usual.
+                        Ok(Compacted::Skipped) => {}
+                        Ok(Compacted::Transient(failure)) => {
+                            retry.compact_first = true;
+                            break Attempt::Summary(failure);
+                        }
+                        Err(error) => {
+                            drop(permit);
+                            return self.compaction_failure(lease, error, &cancellation).await;
+                        }
+                    }
+                }
                 let mut options = self.request_options.clone();
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;
@@ -707,9 +770,9 @@ impl Executor {
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
                         Err(error) => {
-                            if matches!(error, bridge::BridgeError::Limit(_)) && !recovered_capacity
+                            if matches!(error, bridge::BridgeError::Limit(_))
+                                && !retry.recovered_capacity
                             {
-                                recovered_capacity = true;
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
@@ -722,11 +785,16 @@ impl Executor {
                                     )
                                     .await
                                 {
-                                    Ok(true) => {
+                                    Ok(Compacted::Committed) => {
+                                        retry.recovered_capacity = true;
                                         loaded = self.load_context(run.branch_id).await?;
                                         continue;
                                     }
-                                    Ok(false) => {}
+                                    // Nothing to remove: the request blocks below.
+                                    Ok(Compacted::Skipped) => {}
+                                    Ok(Compacted::Transient(failure)) => {
+                                        break Attempt::Summary(failure);
+                                    }
                                     Err(error) => {
                                         drop(permit);
                                         return self
@@ -775,8 +843,7 @@ impl Executor {
                             }
                         }
                         Err(error) if error.kind == ErrorKind::Unsupported => {}
-                        Err(error) if is_capacity(&error) && !recovered_capacity => {
-                            recovered_capacity = true;
+                        Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
@@ -789,11 +856,15 @@ impl Executor {
                                 )
                                 .await
                             {
-                                Ok(true) => {
+                                Ok(Compacted::Committed) => {
+                                    retry.recovered_capacity = true;
                                     loaded = self.load_context(run.branch_id).await?;
                                     continue;
                                 }
-                                Ok(false) => {}
+                                Ok(Compacted::Skipped) => {}
+                                Ok(Compacted::Transient(failure)) => {
+                                    break Attempt::Summary(failure);
+                                }
                                 Err(error) => {
                                     drop(permit);
                                     return self
@@ -804,14 +875,18 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
+                        // Counting belongs to the request, so any other
+                        // failure is a failed attempt without output, kept
+                        // and retried or finished as a generation's would be.
                         Err(error) => {
-                            drop(permit);
-                            return self.block(lease, error.to_string()).await;
+                            break Attempt::Generated(Generation::Interrupted {
+                                partial: PartialResponse::default(),
+                                error,
+                            });
                         }
                     }
                 }
-                if input_tokens > policy.trigger_tokens() && !recovered_capacity {
-                    recovered_capacity = true;
+                if input_tokens > policy.trigger_tokens() && !retry.recovered_capacity {
                     let reason = if fallback > policy.trigger_tokens() {
                         CompactionReason::Threshold
                     } else {
@@ -822,11 +897,13 @@ impl Executor {
                         .compact((lease, provider), &loaded, policy, &costs, reason, signals)
                         .await
                     {
-                        Ok(true) => {
+                        Ok(Compacted::Committed) => {
+                            retry.recovered_capacity = true;
                             loaded = self.load_context(run.branch_id).await?;
                             continue;
                         }
-                        Ok(false) => {}
+                        Ok(Compacted::Skipped) => retry.recovered_capacity = true,
+                        Ok(Compacted::Transient(failure)) => break Attempt::Summary(failure),
                         Err(error) => {
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;
@@ -846,12 +923,12 @@ impl Executor {
                 request.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 requests = requests.saturating_add(1);
-                let attempt = self
+                let generation = self
                     .generate(provider, request, &stop, revoked, progress)
                     .await;
-                if let Generation::Interrupted { partial, error } = &attempt
+                if let Generation::Interrupted { partial, error } = &generation
                     && is_capacity(error)
-                    && !recovered_capacity
+                    && !retry.recovered_capacity
                 {
                     if has_partial(partial) {
                         self.persist_partial(
@@ -859,10 +936,10 @@ impl Executor {
                             &mut loaded.branch,
                             partial,
                             &error.to_string(),
+                            Some(attempt_failure(error, None)),
                         )
                         .await?;
                     }
-                    recovered_capacity = true;
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
@@ -875,13 +952,18 @@ impl Executor {
                         )
                         .await
                     {
-                        Ok(true) => {
+                        Ok(Compacted::Committed) => {
+                            retry.recovered_capacity = true;
                             loaded = self.load_context(run.branch_id).await?;
                             continue;
                         }
-                        Ok(false) => {
+                        Ok(Compacted::Skipped) => {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
+                        }
+                        Ok(Compacted::Transient(failure)) => {
+                            retry.compact_first = true;
+                            break Attempt::Summary(failure);
                         }
                         Err(error) => {
                             drop(permit);
@@ -889,11 +971,11 @@ impl Executor {
                         }
                     }
                 }
-                break attempt;
+                break Attempt::Generated(generation);
             };
             drop(permit);
-            match generation {
-                Generation::Complete(response) => {
+            let (partial, failure) = match attempt {
+                Attempt::Generated(Generation::Complete(response)) => {
                     if revoked.is_some_and(Cancellation::is_cancelled) {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                     }
@@ -923,8 +1005,17 @@ impl Executor {
                     }
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
+                    if retry.live {
+                        self.command(Command::RecordModelRetry {
+                            lease,
+                            update: ModelRetryUpdate::Succeeded,
+                        })
+                        .await?;
+                    }
+                    retry = RequestRetry::default();
                     steering_checked = false;
                     continuing = false;
+                    continuation_staged = false;
                     if !has_tools {
                         match self.final_boundary(lease).await? {
                             FinalBoundary::Steered => steering_checked = true,
@@ -932,26 +1023,99 @@ impl Executor {
                             FinalBoundary::Finished(outcome) => return Ok(outcome),
                         }
                     }
+                    continue;
                 }
-                Generation::Interrupted { partial, error } => {
+                Attempt::Generated(Generation::Interrupted { partial, error }) => {
+                    // A boundary pause stops the generation as the run's
+                    // cancellation does, and neither is retried.
+                    let cancelled = stop.is_cancelled();
                     let engine_stopped =
-                        !stop.is_cancelled() && revoked.is_some_and(Cancellation::is_cancelled);
-                    let reason = if engine_stopped {
-                        ENGINE_DISABLED_RUN_REASON.into()
-                    } else {
-                        error.to_string()
-                    };
-                    self.persist_partial(lease, &mut loaded.branch, &partial, &reason)
-                        .await?;
-                    return if stop.is_cancelled()
-                        || (!engine_stopped && error.kind == ErrorKind::Cancelled)
-                    {
-                        self.pause(lease, reason).await
-                    } else {
-                        self.block(lease, reason).await
-                    };
+                        !cancelled && revoked.is_some_and(Cancellation::is_cancelled);
+                    if cancelled || engine_stopped || error.kind == ErrorKind::Cancelled {
+                        let reason = if engine_stopped {
+                            ENGINE_DISABLED_RUN_REASON.into()
+                        } else {
+                            error.to_string()
+                        };
+                        self.persist_partial(lease, &mut loaded.branch, &partial, &reason, None)
+                            .await?;
+                        return if engine_stopped {
+                            self.block(lease, reason).await
+                        } else {
+                            self.pause(lease, reason).await
+                        };
+                    }
+                    let reason = error.to_string();
+                    (Some(partial), ModelFailure { error, reason })
                 }
+                Attempt::Summary(failure) => {
+                    if cancellation.is_cancelled() {
+                        return self.pause(lease, "compaction cancelled").await;
+                    }
+                    if stop.is_cancelled() {
+                        return self.pause(lease, BOUNDARY_PAUSE).await;
+                    }
+                    if revoked.is_some_and(Cancellation::is_cancelled) {
+                        return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
+                    }
+                    (None, failure)
+                }
+            };
+            let decision = decide(self.sample_retry_policy(), &retry, &failure.error);
+            let (attempt, max_attempts, delay_ms) = match decision {
+                Decision::Final { max_attempts } => {
+                    if let Some(partial) = &partial {
+                        self.persist_partial(
+                            lease,
+                            &mut loaded.branch,
+                            partial,
+                            &failure.reason,
+                            Some(attempt_failure(&failure.error, None)),
+                        )
+                        .await?;
+                    }
+                    return self
+                        .fail_request(lease, &retry, max_attempts, failure)
+                        .await;
+                }
+                Decision::Retry {
+                    attempt,
+                    max_attempts,
+                    delay_ms,
+                } => (attempt, max_attempts, delay_ms),
+            };
+            // Journal the schedule first, so the failed attempt names only a
+            // retry that the journal accepted.
+            let scheduled = self
+                .schedule_retry(lease, (attempt, max_attempts, delay_ms), &failure)
+                .await;
+            if let Some(partial) = &partial {
+                let retry_attempt = matches!(scheduled, Ok(None)).then_some(attempt);
+                self.persist_partial(
+                    lease,
+                    &mut loaded.branch,
+                    partial,
+                    &failure.reason,
+                    Some(attempt_failure(&failure.error, retry_attempt)),
+                )
+                .await?;
             }
+            // The failed attempt is durable history now; never draw it twice.
+            progress.clear_stream();
+            if let Some(refusal) = scheduled? {
+                return refusal.stop(self, lease).await;
+            }
+            let revoked = revoked.cloned();
+            // Release the engine assignment for the backoff.
+            drop(route);
+            if let Some(outcome) = self
+                .back_off(lease, delay_ms, (&cancellation, &stop, revoked), progress)
+                .await?
+            {
+                return Ok(outcome);
+            }
+            retry.attempt = attempt;
+            retry.live = true;
         }
     }
 

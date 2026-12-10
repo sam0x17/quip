@@ -600,6 +600,7 @@ fn answer(
             pause_reason: run.pause_reason.clone(),
             pause_requested: run.pause_requested,
             final_response: run.final_response,
+            model_retry: run.model_retry.clone(),
         }),
         after: branch(c, chat.active_branch)?.head,
         busy,

@@ -137,8 +137,14 @@ pub enum Command {
     /// Pause a coordinated run at its next boundary: its generation stops,
     /// started tools finish, and no further tool starts.
     RequestRunBoundaryPause { lease: RunLease, cause: PauseCause },
-    /// Acquires a new fencing epoch for a paused/blocked/interrupted run.
+    /// Acquires a new fencing epoch for a paused/blocked/interrupted run and
+    /// clears its automatic model-retry record.
     ResumeRun { run_id: RunId, expected_epoch: u64 },
+    /// Executor-only automatic retry of the run's failed model request.
+    RecordModelRetry {
+        lease: RunLease,
+        update: ModelRetryUpdate,
+    },
     PrepareTool {
         lease: RunLease,
         id: ToolInvocationId,

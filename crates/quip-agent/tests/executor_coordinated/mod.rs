@@ -832,6 +832,39 @@ fn tool_texts(request: &Value) -> Vec<String> {
         .collect()
 }
 
+/// An answer run retries a transient failure like any run, with its framing
+/// and mail staged once: the retried request is the failed one, and both
+/// count toward its request limit.
+#[tokio::test]
+async fn answer_run_retries_a_transient_failure_with_its_mail() {
+    use super::retry_execution::{TestClock, enable_retry, unavailable};
+    let server = FakeServer::start(vec![unavailable(), answer("I am paused; ask me later.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let mode = answer_run(&mut fixture, paused);
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(
+        requests[1]["messages"]
+            .to_string()
+            .matches("Where are you?")
+            .count(),
+        1
+    );
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert_eq!(run.model_retry, None, "the paused run had no retry record");
+    let store = fixture.journal.store.lock().unwrap();
+    let record = store.agent_turn(run.id).unwrap().unwrap().answer.unwrap();
+    assert_eq!(record.requests, 2);
+}
+
 #[tokio::test]
 async fn answer_run_skips_unstarted_and_unprepared_calls() {
     let server = FakeServer::start(vec![answer("I am paused before writing the file.")]).await;

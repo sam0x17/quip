@@ -2,6 +2,10 @@ use super::{
     BRANCH_PREFIX, BRANCH_SUFFIX, IssueKind, MessageGroup, ProjectionError, ProjectionIssue,
     SystemState, checkpoint_message,
     groups::{MessageShape, group_messages},
+    notices::{
+        IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, ImportNotice, is_import_start_notice,
+        split_import_notices,
+    },
     system::SystemAccumulator,
     user_shell_message,
 };
@@ -34,6 +38,14 @@ pub struct NativeProjection {
     /// The mail node the checkpoint shows as excerpts, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpted_mail: Option<NodeId>,
+    /// Import start notices in this context, which a checkpoint covering them
+    /// must keep (the compaction keep rule).
+    #[serde(default)]
+    pub import_notices: Vec<ImportNotice>,
+    /// Import end notices in this context: the projected message that
+    /// carries each, or `None` when the checkpoint summary keeps it.
+    #[serde(default)]
+    pub import_ends: Vec<Option<usize>>,
 }
 
 /// Staged agent mail that no model response has followed yet: the model has
@@ -113,6 +125,8 @@ impl ProjectionBuilder {
             issues: Vec::new(),
             unread_mail: None,
             excerpted_mail: None,
+            import_notices: Vec::new(),
+            import_ends: Vec::new(),
         };
         // A checkpoint that kept a mail node too large to keep whole shows
         // its messages as excerpts.
@@ -170,6 +184,16 @@ impl ProjectionBuilder {
                     ..
                 } if index == 0 => {
                     result.checkpoint_summary = Some(summary.clone());
+                    let kept = split_import_notices(summary);
+                    result
+                        .import_notices
+                        .extend(kept.starts.into_iter().map(|text| ImportNotice {
+                            message_index: None,
+                            text: text.to_owned(),
+                        }));
+                    if kept.end {
+                        result.import_ends.push(None);
+                    }
                     system = SystemAccumulator::default();
                     system.apply(system_checkpoint);
                     if summary.trim().is_empty() {
@@ -248,6 +272,19 @@ impl ProjectionBuilder {
                 // A model response reads all the mail before it.
                 if message.role == Role::Assistant {
                     unread = None;
+                }
+                if let NodePayload::CustomMessage { kind, .. } = &node.payload
+                    && kind == IMPORT_BOUNDARY_KIND
+                    && let [ContentBlock::Text { text }] = message.content.as_slice()
+                {
+                    if is_import_start_notice(text) {
+                        result.import_notices.push(ImportNotice {
+                            message_index: Some(result.messages.len()),
+                            text: text.clone(),
+                        });
+                    } else if text == IMPORT_END_NOTICE {
+                        result.import_ends.push(Some(result.messages.len()));
+                    }
                 }
             }
             let message_count = usize::from(message.is_some());

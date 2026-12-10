@@ -3,7 +3,9 @@
 mod common;
 
 use common::{Fixture, text};
-use quip_tools::{Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolError};
+use quip_tools::{
+    Cancellation, NativeTools, ObserverFuture, ProcessObserver, SESSION_ID_VARIABLE, ToolError,
+};
 use quip_types::ProcessIdentity;
 use serde_json::json;
 use std::{
@@ -53,6 +55,37 @@ async fn shell_uses_only_snapshot_environment_cwd_and_eof_stdin() {
     assert_eq!(process.process_group, Some(process.pid));
     assert!(!process.start_identity.is_empty() && !process.boot_identity.is_empty());
     assert_reaped(process.pid);
+}
+
+#[tokio::test]
+async fn the_chat_id_replaces_a_captured_one_for_tools_and_user_shell_commands() {
+    let mut fixture = Fixture::new();
+    // A client started inside another chat's shell captures that chat's id.
+    fixture.context.environment.push((
+        SESSION_ID_VARIABLE.into(),
+        "captured-from-the-client".into(),
+    ));
+    fixture.context.set_session_id("chat-0001");
+    fixture.context.set_session_id("chat-0002");
+    let named: Vec<_> = fixture
+        .context
+        .environment
+        .iter()
+        .filter(|(name, _)| name == SESSION_ID_VARIABLE)
+        .collect();
+    assert_eq!(named.len(), 1, "one value, never a duplicate");
+    let command = "printf '%s' \"$QUIP_SESSION_ID\"";
+    let result = fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "chat-0002");
+    let result = fixture
+        .tools
+        .user_shell(command.into(), &fixture.context, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "chat-0002");
 }
 
 #[tokio::test]

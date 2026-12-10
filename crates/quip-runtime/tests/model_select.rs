@@ -1,0 +1,225 @@
+#![cfg(feature = "client")]
+//! Model resolution against outputs captured from Pi 1.8's
+//! `model-resolver.js` over a synthetic catalog. The generator sits next to
+//! the fixture and names the source file and hash it ran. Quip's three
+//! documented differences are applied to Pi's expected messages here, so the
+//! fixture stays Pi's own output.
+
+use quip_runtime::model_select::{
+    NO_MODELS, Reference, Status, Suffix, locale_compare, resolve_cli_model,
+    resolve_model_reference,
+};
+use quip_types::{ChatModel, PiThinkingLevel, ReasoningLevel};
+use serde::Deserialize;
+use std::cmp::Ordering;
+
+#[derive(Deserialize)]
+struct Fixture {
+    source: Source,
+    collator_locale: String,
+    models: Vec<FixtureModel>,
+    cli: Vec<CliCase>,
+    references: Vec<ReferenceCase>,
+    collation: Collation,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    version: String,
+}
+
+#[derive(Deserialize)]
+struct FixtureModel {
+    provider: String,
+    id: String,
+    name: String,
+    reasoning: bool,
+}
+
+#[derive(Deserialize)]
+struct CliCase {
+    provider: Option<String>,
+    model: Option<String>,
+    thinking: Option<String>,
+    #[serde(default)]
+    empty_catalog: bool,
+    resolved: Option<String>,
+    thinking_level: Option<String>,
+    warning: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReferenceCase {
+    text: String,
+    suffix: String,
+    fuzzy: bool,
+    status: String,
+    resolved: Option<String>,
+    candidates: Vec<String>,
+    thinking_level: Option<String>,
+    warning: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Collation {
+    strings: Vec<String>,
+    sorted: Vec<String>,
+    comparisons: Vec<i8>,
+}
+
+fn fixture() -> Fixture {
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/pi-model-resolution.json")).unwrap();
+    assert_eq!(fixture.source.version, "1.8.0");
+    assert_eq!(fixture.collator_locale, "en-US");
+    fixture
+}
+
+fn catalog(fixture: &Fixture) -> Vec<ChatModel> {
+    fixture
+        .models
+        .iter()
+        .map(|model| ChatModel {
+            id: model.id.clone(),
+            name: model.name.clone(),
+            provider: model.provider.clone(),
+            thinking_levels: if model.reasoning {
+                vec![ReasoningLevel::Off, ReasoningLevel::High]
+            } else {
+                Vec::new()
+            },
+            ..ChatModel::default()
+        })
+        .collect()
+}
+
+fn name(model: &ChatModel) -> String {
+    format!("{}/{}", model.provider, model.id)
+}
+
+fn level(text: &Option<String>) -> Option<PiThinkingLevel> {
+    text.as_deref()
+        .map(|text| PiThinkingLevel::parse(text).unwrap())
+}
+
+/// Pi builds a custom model where Quip, which routes only configured models,
+/// reports the reference as not found; Quip's ambiguity omits the sentence
+/// about authenticated providers; and an empty catalog points to setup.
+fn quip_expectation(case: &CliCase) -> Result<Option<(String, Option<String>)>, String> {
+    let model = case.model.as_deref().unwrap_or_default();
+    if case.empty_catalog {
+        assert!(
+            case.error
+                .as_deref()
+                .unwrap()
+                .starts_with("No models available.")
+        );
+        return Err(NO_MODELS.into());
+    }
+    if let Some(warning) = &case.warning
+        && warning.ends_with("Using custom model id.")
+    {
+        return Err(format!(
+            "Model \"{model}\" not found. Use --list-models to see available models."
+        ));
+    }
+    assert_eq!(case.warning, None, "strict references never warn");
+    if let Some(error) = &case.error {
+        return Err(error.replace(" More than one matching provider is authenticated.", ""));
+    }
+    Ok(case
+        .resolved
+        .clone()
+        .map(|resolved| (resolved, case.thinking_level.clone())))
+}
+
+#[test]
+fn cli_models_resolve_as_pi_resolves_them() {
+    let fixture = fixture();
+    let models = catalog(&fixture);
+    let mut rewritten = 0;
+    for case in &fixture.cli {
+        let expected = quip_expectation(case);
+        rewritten += usize::from(expected.as_ref().err() != case.error.as_ref());
+        let catalog = if case.empty_catalog { &[][..] } else { &models };
+        let found = resolve_cli_model(case.provider.as_deref(), case.model.as_deref(), catalog)
+            .map(|found| {
+                found.map(|found| {
+                    assert_eq!(found.warning, None);
+                    (
+                        name(found.model),
+                        found.thinking.map(|level| level.to_string()),
+                    )
+                })
+            });
+        assert_eq!(
+            found, expected,
+            "--provider {:?} --model {:?} --thinking {:?}",
+            case.provider, case.model, case.thinking
+        );
+    }
+    // Pi's custom-model fallbacks, its ambiguity hints and its empty catalog.
+    assert!(rewritten >= 10, "{rewritten}");
+}
+
+#[test]
+fn every_suffix_rule_matches_pi() {
+    let fixture = fixture();
+    let models = catalog(&fixture);
+    for case in &fixture.references {
+        let suffix = match case.suffix.as_str() {
+            "none" => Suffix::None,
+            "lenient" => Suffix::Lenient,
+            "strict" => Suffix::Strict,
+            other => panic!("unknown suffix rule {other}"),
+        };
+        let resolution = resolve_model_reference(
+            Reference {
+                text: &case.text,
+                provider: None,
+                suffix,
+                fuzzy: case.fuzzy,
+            },
+            &models,
+        );
+        let context = format!("{:?} {} fuzzy={}", case.text, case.suffix, case.fuzzy);
+        match (&resolution.status, case.status.as_str()) {
+            (Status::Resolved(model), "resolved") => {
+                assert_eq!(Some(name(model)), case.resolved, "{context}");
+            }
+            (Status::Ambiguous(candidates), "ambiguous") => {
+                let names: Vec<String> = candidates.iter().map(|model| name(model)).collect();
+                assert_eq!(names, case.candidates, "{context}");
+            }
+            (Status::NotFound, "not-found") => {}
+            (status, expected) => panic!("{context}: {status:?} where Pi was {expected}"),
+        }
+        assert_eq!(
+            resolution.thinking,
+            level(&case.thinking_level),
+            "{context}"
+        );
+        assert_eq!(resolution.warning, case.warning, "{context}");
+    }
+}
+
+#[test]
+fn ascii_collation_matches_javascript_locale_compare() {
+    let fixture = fixture();
+    let strings = &fixture.collation.strings;
+    let mut sorted = strings.clone();
+    sorted.sort_by(|a, b| locale_compare(a, b));
+    assert_eq!(sorted, fixture.collation.sorted);
+    let mut comparisons = fixture.collation.comparisons.iter();
+    for a in strings {
+        for b in strings {
+            let expected = match comparisons.next().unwrap() {
+                -1 => Ordering::Less,
+                0 => Ordering::Equal,
+                _ => Ordering::Greater,
+            };
+            assert_eq!(locale_compare(a, b), expected, "{a:?} against {b:?}");
+        }
+    }
+}
