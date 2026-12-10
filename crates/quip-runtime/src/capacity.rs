@@ -14,6 +14,7 @@
 //! facts and the managed backends' requirements are in [`host`].
 
 mod fingerprint;
+pub mod gguf;
 pub mod host;
 mod records;
 mod stale;
