@@ -144,12 +144,21 @@ fn adapter(fixture: &Fixture, tool: &str) -> Arc<Discovering> {
 /// permissions section of its first patch and the system prompt its request
 /// carried.
 async fn first_section(configure: impl FnOnce(&mut Fixture)) -> (Option<String>, String) {
+    first_section_with(configure, None).await
+}
+
+/// [`first_section`] for a goal attempt with `goal` as its instructions,
+/// when given.
+async fn first_section_with(
+    configure: impl FnOnce(&mut Fixture),
+    goal: Option<&str>,
+) -> (Option<String>, String) {
     let server = FakeServer::start(vec![answer("Done.")]).await;
     let mut fixture = Fixture::with_system(server.endpoint.clone(), false);
     configure(&mut fixture);
     let outcome = fixture
         .executor
-        .execute(fixture.run.lease(), Cancellation::new())
+        .execute_with_goal_prompt(fixture.run.lease(), Cancellation::new(), goal)
         .await
         .unwrap();
     assert_eq!(outcome, TurnOutcome::Completed);
@@ -271,6 +280,108 @@ async fn a_restricted_chat_is_told_what_its_permissions_allow_and_what_restricts
             None => assert!(!prompt.contains("Agent permissions"), "{case}: {prompt}"),
         }
     }
+}
+
+/// A goal attempt whose settings turn something off is also told to name
+/// it in its report, by the keys of only what the settings turned off, so
+/// the goal can wait for the user to turn it on. A chat without a goal, and
+/// a goal attempt that the settings restrict in nothing, are not.
+#[tokio::test]
+async fn a_goal_attempt_is_told_to_report_what_the_settings_turned_off() {
+    const GOAL: &str = "Continue this persistent goal.";
+    let goto = format!("{LIGHTPANDA_TOOL_PREFIX}goto");
+    let waits = " The goal then waits until the user turns it on.";
+    let cases: Vec<(&str, Configure<'_>, Option<String>)> = vec![
+        (
+            "a root chat without the shell",
+            Box::new(|fixture: &mut Fixture| {
+                fixture.executor.permissions = Some(AgentPermissions::FULL);
+                Ceiling::install(fixture, NO_SHELL);
+            }),
+            Some(format!(
+                "Agent permissions now: reading files and file writes. Off: shell commands (Quip \
+                 settings).{OFF_TOOLS} In this goal, if the work needs something that is off in \
+                 Quip settings, end your message with a quip-goal block that names it by key \
+                 (shell for shell commands), for example {{\"revision\":1,\"needs\":[\"shell\"]}}.\
+                 {waits}"
+            )),
+        ),
+        (
+            "a root chat under research settings",
+            Box::new(|fixture: &mut Fixture| {
+                fixture.executor.permissions = Some(AgentPermissions::FULL);
+                Ceiling::install(fixture, AgentPermissions::RESEARCH);
+            }),
+            Some(format!(
+                "Agent permissions now: reading files. Off: file writes and shell commands (Quip \
+                 settings).{OFF_TOOLS} In this goal, if the work needs something that is off in \
+                 Quip settings, end your message with a quip-goal block that names it by key \
+                 (file_write for file writes and shell for shell commands), for example \
+                 {{\"revision\":1,\"needs\":[\"file_write\"]}}.{waits}"
+            )),
+        ),
+        (
+            "a research child without the browser in settings",
+            Box::new(|fixture: &mut Fixture| {
+                fixture.executor.permissions = Some(NO_SPAWN);
+                fixture.executor.research_workspace = true;
+                fixture.executor.coordinated = Some(Arc::new(NoAgents));
+                fixture.executor.browser = Some(adapter(fixture, &goto));
+                Ceiling::install(
+                    fixture,
+                    AgentPermissions {
+                        browser: false,
+                        ..AgentPermissions::FULL
+                    },
+                );
+            }),
+            Some(format!(
+                "Agent permissions now: reading files. Off: file writes and shell commands \
+                 (research workspace); sub-agents (your parent's assignment); browser tools (Quip \
+                 settings).{OFF_TOOLS} In this goal, if the work needs something that is off in \
+                 Quip settings, end your message with a quip-goal block that names it by key \
+                 (browser for browser tools), for example {{\"revision\":1,\"needs\":[\"browser\"]}}.\
+                 {waits}"
+            )),
+        ),
+        (
+            "a research child under full settings",
+            Box::new(|fixture: &mut Fixture| {
+                fixture.executor.permissions = Some(AgentPermissions::FULL);
+                fixture.executor.research_workspace = true;
+                Ceiling::install(fixture, AgentPermissions::FULL);
+            }),
+            Some(format!(
+                "Agent permissions now: reading files. Off: file writes and shell commands \
+                 (research workspace).{OFF_TOOLS}"
+            )),
+        ),
+        (
+            "a root chat under full access",
+            Box::new(|fixture: &mut Fixture| {
+                fixture.executor.permissions = Some(AgentPermissions::FULL);
+                fixture.executor.coordinated = Some(Arc::new(NoAgents));
+                Ceiling::install(fixture, AgentPermissions::FULL);
+            }),
+            None,
+        ),
+    ];
+    for (case, configure, expected) in cases {
+        let (section, prompt) = first_section_with(configure, Some(GOAL)).await;
+        assert_eq!(section, expected, "{case}");
+        assert!(prompt.contains(GOAL), "{case}: {prompt}");
+        match expected {
+            Some(text) => assert!(prompt.ends_with(&format!("\n\n{text}")), "{case}: {prompt}"),
+            None => assert!(!prompt.contains("Agent permissions"), "{case}: {prompt}"),
+        }
+    }
+    // Without a goal, the same chat is not told about reports.
+    let (section, _) = first_section(|fixture: &mut Fixture| {
+        fixture.executor.permissions = Some(AgentPermissions::FULL);
+        Ceiling::install(fixture, NO_SHELL);
+    })
+    .await;
+    assert!(!section.unwrap().contains("quip-goal"));
 }
 
 /// The note of a widening from research settings to full access.

@@ -142,6 +142,13 @@ pub(super) const RESEARCH_SECTION: &str = "Agent permissions now: reading files 
      say so. Sub-agents you start without a permissions argument get your permissions and follow \
      the same settings.";
 
+/// What the section of a goal attempt adds under research settings.
+pub(super) const RESEARCH_NEEDS: &str = " In this goal, if the work needs something that is \
+     off in Quip settings, end your message with a quip-goal block that names it by key \
+     (file_write for file writes and shell for shell commands), for example \
+     {\"revision\":1,\"needs\":[\"file_write\"]}. The goal then waits until the user turns it \
+     on.";
+
 /// The text `patch` gives the permissions section: `None` leaves it as it
 /// was, `Some(None)` removes it.
 pub(super) fn permissions_section(patch: &SystemPatch) -> Option<Option<&str>> {
@@ -155,10 +162,15 @@ pub(super) fn permissions_section(patch: &SystemPatch) -> Option<Option<&str>> {
 /// The first patch described research settings, and the last widened the
 /// tools to full access and removed that section, and nothing else changed.
 pub(super) fn assert_widened(patches: &[&SystemPatch]) {
+    assert_widened_from(patches, RESEARCH_SECTION);
+}
+
+/// [`assert_widened`] for a first patch whose section is `section`.
+fn assert_widened_from(patches: &[&SystemPatch], section: &str) {
     let [first, widening] = patches else {
         panic!("expected the first patch and one widening: {patches:?}");
     };
-    assert_eq!(permissions_section(first), Some(Some(RESEARCH_SECTION)));
+    assert_eq!(permissions_section(first), Some(Some(section)));
     let added: Vec<_> = widening
         .tools_added
         .iter()
@@ -319,9 +331,11 @@ async fn a_widening_while_a_goal_attempt_is_queued_reaches_its_first_request() {
     let (mut call, first) = request(&listener).await;
     assert!(first.to_string().contains(objective));
     assert!(advertised(&first, "write"));
-    assert_widened(&system_patches(
-        &history(&mut client, session.active_branch).await,
-    ));
+    // A goal attempt is also told how to report what the settings turned off.
+    assert_widened_from(
+        &system_patches(&history(&mut client, session.active_branch).await),
+        &format!("{RESEARCH_SECTION}{RESEARCH_NEEDS}"),
+    );
     reply(
         &mut call,
         &tool(

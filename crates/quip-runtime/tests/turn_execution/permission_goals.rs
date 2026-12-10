@@ -73,6 +73,11 @@ async fn a_goal_that_reports_it_needs_the_shell_waits_for_it() {
     let goal = create(&mut client, &session).await;
     let (mut call, first) = request(&listener).await;
     assert!(!advertised(&first, "bash") && advertised(&first, "write"));
+    let text = first.to_string();
+    assert!(text.contains(
+        "In this goal, if the work needs something that is off in Quip settings, end your \
+         message with a quip-goal block that names it by key (shell for shell commands)"
+    ));
     say(
         &mut call,
         &report(json!({"revision": 1, "needs": ["shell"]})),

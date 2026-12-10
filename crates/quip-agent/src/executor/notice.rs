@@ -27,6 +27,9 @@ use std::collections::HashSet;
 /// The system section that describes restricted permissions.
 pub(super) const SECTION: &str = "agent_permissions";
 
+/// The system section that carries a goal attempt's instructions.
+const GOAL_SECTION: &str = "active_goal";
+
 /// The kind of the hidden custom message that carries a note where no tool
 /// result can.
 pub const PERMISSIONS_NOTE: &str = "quip_permissions";
@@ -246,19 +249,21 @@ impl Executor {
     }
 
     /// The section for `permissions`, or `None` under full access and
-    /// whenever it would have nothing to say.
-    fn section(&self, permissions: Option<AgentPermissions>) -> Option<String> {
+    /// whenever it would have nothing to say. In a goal attempt (`goal`) it
+    /// also says how to report what the settings turned off.
+    fn section(&self, permissions: Option<AgentPermissions>, goal: bool) -> Option<String> {
         let effective = permissions?.intersect(AgentPermissions::FULL);
         if effective == AgentPermissions::FULL {
             return None;
         }
         let view = self.view(Some(effective));
         let off = view.0.contains(&Some(false));
-        (off || self.has_full_access_tools()).then(|| self.section_text(view))
+        (off || self.has_full_access_tools()).then(|| self.section_text(view, goal))
     }
 
-    /// The section's text for restricted permissions that allow `view`.
-    fn section_text(&self, view: View) -> String {
+    /// The section's text for restricted permissions that allow `view`, in
+    /// a goal attempt when `goal`.
+    fn section_text(&self, view: View, goal: bool) -> String {
         let labelled = |allowed: bool| {
             LISTED
                 .into_iter()
@@ -317,6 +322,25 @@ impl Executor {
             }
             text.push('.');
         }
+        // The goal reads what a report names, and waits for the settings to
+        // allow it. Only what the settings turned off can be named.
+        let settings_off: Vec<_> = labelled(false)
+            .filter(|capability| self.restricted_by(*capability) == "Quip settings")
+            .collect();
+        if goal && let Some(first) = settings_off.first() {
+            let keys: Vec<_> = settings_off
+                .iter()
+                .map(|capability| format!("{} for {}", capability.key(), capability.label()))
+                .collect();
+            text.push_str(&format!(
+                " In this goal, if the work needs something that is off in Quip settings, end your \
+                 message with a quip-goal block that names it by key ({}), for example \
+                 {{\"revision\":1,\"needs\":[\"{}\"]}}. The goal then waits until the user \
+                 turns it on.",
+                sentence_list(&keys.iter().map(String::as_str).collect::<Vec<_>>()),
+                first.key()
+            ));
+        }
         text
     }
 
@@ -333,7 +357,8 @@ impl Executor {
             .unwrap_or_else(|| self.offered(&system.tools))
     }
 
-    /// The view whose section is `text`, among those this chat can be told.
+    /// The view whose section is `text`, among those this chat can be told,
+    /// in a goal attempt or not.
     fn read_section(&self, text: &str) -> Option<View> {
         let listed: Vec<_> = (0..LISTED.len())
             .filter(|index| self.lists(LISTED[*index]))
@@ -346,7 +371,11 @@ impl Executor {
                 }
                 view
             })
-            .find(|view| self.section_text(*view) == text)
+            .find(|view| {
+                [false, true]
+                    .into_iter()
+                    .any(|goal| self.section_text(*view, goal) == text)
+            })
     }
 
     /// What `tools` show the model may use: a capability one of them needs.
@@ -530,6 +559,8 @@ impl Executor {
 
     /// Adds the section for `permissions` to `patch` when it differs from
     /// the one `projection` has, or removes it when they allow everything.
+    /// The context is a goal attempt's when it has the goal's section, or
+    /// `patch` adds it.
     pub(super) fn permissions_section_patch(
         &self,
         projection: &NativeProjection,
@@ -542,7 +573,22 @@ impl Executor {
             .iter()
             .find(|(name, _)| name == SECTION)
             .map(|(_, text)| text);
-        let desired = self.section(permissions);
+        let goal = patch
+            .sections
+            .iter()
+            .rev()
+            .find(|(name, _)| name == GOAL_SECTION)
+            .map_or_else(
+                || {
+                    projection
+                        .system
+                        .sections
+                        .iter()
+                        .any(|(name, _)| name == GOAL_SECTION)
+                },
+                |(_, text)| text.is_some(),
+            );
+        let desired = self.section(permissions, goal);
         if previous != desired.as_ref() {
             patch.sections.push((SECTION.into(), desired));
         }
