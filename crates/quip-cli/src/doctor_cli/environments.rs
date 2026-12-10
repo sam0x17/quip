@@ -5,9 +5,7 @@
 //! the settings, never a name or value from a snapshot.
 
 use super::{Report, Status};
-use quip_runtime::{
-    Client, EnvironmentStore, RuntimeError, RuntimePaths, Settings, settings::CredentialGap,
-};
+use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, Settings};
 use quip_types::*;
 use std::{
     collections::BTreeMap,
@@ -201,18 +199,14 @@ fn report_snapshots(report: &mut Report, snapshots: &Snapshots, now: TimestampMs
 }
 
 /// The enabled MCP servers that read their credential from a chat's
-/// environment, by name.
-fn credential_servers(
-    settings: &Settings,
-) -> Vec<(&str, &quip_runtime::settings::McpServerSettings)> {
+/// environment, by name, with the variable each reads it from.
+fn credential_servers(settings: &Settings) -> Vec<(&str, &str)> {
     settings
         .mcp
         .servers
         .iter()
-        // A server that reads its credential from the environment lacks it
-        // in an empty one.
-        .filter(|(_, server)| server.enabled() && server.credential_gap(&[]).is_some())
-        .map(|(name, server)| (name.as_str(), server))
+        .filter(|(_, server)| server.enabled())
+        .filter_map(|(name, server)| Some((name.as_str(), server.credential_variable()?)))
         .collect()
 }
 
@@ -222,7 +216,7 @@ fn credential_servers(
 /// and counts are reported.
 fn report_credentials(
     report: &mut Report,
-    servers: &[(&str, &quip_runtime::settings::McpServerSettings)],
+    servers: &[(&str, &str)],
     loaded: impl IntoIterator<Item = (u32, Vec<(OsString, OsString)>)>,
 ) {
     // (unset, not UTF-8) chat counts by server and variable.
@@ -230,12 +224,16 @@ fn report_credentials(
     let mut checked = 0_u32;
     for (chats, variables) in loaded {
         checked = checked.saturating_add(chats);
-        for (name, server) in servers {
-            if let Some((variable, gap)) = server.credential_gap(&variables) {
-                let counts = gaps.entry((name, variable)).or_default();
-                let slot = &mut counts[usize::from(gap == CredentialGap::NotUtf8)];
-                *slot = slot.saturating_add(chats);
-            }
+        for &(name, variable) in servers {
+            // The value is read only to see that it is UTF-8 text, as the
+            // server's connection does.
+            let slot = match variables.iter().find(|(key, _)| key == variable) {
+                None => 0,
+                Some((_, value)) if value.to_str().is_none() => 1,
+                Some(_) => continue,
+            };
+            let counts = gaps.entry((name, variable)).or_default();
+            counts[slot] = counts[slot].saturating_add(chats);
         }
     }
     if checked == 0 {
@@ -481,8 +479,8 @@ mod tests {
         servers.insert("search".into(), http(true, environment("SEARCH_TOKEN")));
         let servers = credential_servers(&settings);
         assert_eq!(
-            servers.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-            ["catalog", "search"]
+            servers,
+            [("catalog", "CATALOG_TOKEN"), ("search", "SEARCH_TOKEN")]
         );
         let secret = OsString::from("doctor-private-value");
         let binary = OsString::from_vec(vec![0xff, b'x']);
