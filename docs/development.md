@@ -240,6 +240,20 @@ interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
 
+### Agent permissions
+
+Agents have full access by default: file reads and writes, shell commands, the
+browser and sub-agents. Narrow it under **Agent permissions and coordination**
+in `/settings` or in `[agents.permissions]` in `~/.quip/settings.toml`. A
+change needs no restart and applies to running chats and goals. Quip checks
+the permissions when each tool call starts and again before each model
+request, so the model's next request lists only the tools they allow. That
+includes a request that was already waiting for an inference slot, a
+compaction or a token count when you saved. When the change allows the
+browser, MCP servers or extensions, that request gives up its place in the
+queue while Quip loads their tools, then queues again. A tool that has
+already started is not stopped.
+
 ### Lightpanda browser tools
 
 Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
