@@ -297,11 +297,7 @@ impl FixtureCache {
             let blobs = BlobStore::open(staging.join("blobs"))?;
             let environments = EnvironmentStore::open(staging)?;
             let mut sink = StoreSink::new(&mut store, &blobs, &environments, locations.clone());
-            // A profile that archives chats activates every step with its
-            // first archive.
-            if summary.stats.archived == 0 {
-                sink.activate_schema()?;
-            }
+            sink.activate_schema()?;
             let built = synth::generate(profile, summary.seed, &mut sink)?;
             (built, sink.commands())
         };

@@ -1,5 +1,6 @@
 //! Writes generated history through the journal's real command path.
 
+use super::session::MODEL;
 use super::{
     clock::{EPOCH_MS, IdClock},
     rng::SplitMix64,
@@ -7,17 +8,18 @@ use super::{
 };
 use crate::Error;
 use quip_runtime::EnvironmentStore;
-use quip_store::{BlobStore, Store};
+use quip_store::{AgentActor, AgentPolicy, BlobStore, Store};
 use quip_types::{
-    BranchId, Command, CommandId, CommandRequest, CommandResult, NodeId, NodePayload, Revision,
-    RunLease, RunState, SessionId, TimestampMs,
+    AgentCommand, AgentCommandResult, AgentPermissions, AgentRequest, AgentWorkspace, BranchId,
+    Command, CommandId, CommandRequest, CommandResult, NodeId, NodePayload, Revision, RunLease,
+    RunState, SessionId, SpawnAgent, TimestampMs,
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 
 /// Changes whenever [`StoreSink`] writes the same history differently: the
 /// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
 /// the history. Fixture keys include it.
-pub const SINK_VERSION: u32 = 2;
+pub const SINK_VERSION: u32 = 3;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
 /// Seeds the IDs of the chat [`StoreSink::activate_schema`] archives.
@@ -63,8 +65,8 @@ struct BranchState {
 /// A [`Sink`] over `Store::execute` that uses only `CreateSession`,
 /// `AppendNode` (with `expected_revision`), `ForkBranch`, `SendMail` and
 /// `ArchiveSession`, plus `BeginRun` and `SetRunState` around interrupted
-/// output, which the journal accepts only under its run's lease, and
-/// [`StoreSink::activate_schema`]. Blobs go to
+/// output, which the journal accepts only under its run's lease, and the
+/// agent spawn of [`StoreSink::activate_schema`]. Blobs go to
 /// the [`BlobStore`] and must hash to the references the generator computed;
 /// each appended node must get the parent the generator chose.
 pub struct StoreSink<'a> {
@@ -102,13 +104,15 @@ impl<'a> StoreSink<'a> {
         self.commands
     }
 
-    /// Creates and archives a chat, before any history, so the journal
-    /// activates its lazily added schema steps while it is nearly empty and
-    /// a daemon never migrates a copy of it. Archiving activates every step
-    /// up to the archive step; the fixture builder checks that the journal
-    /// reached `SCHEMA_VERSION`. The chat is a minute older than every
-    /// generated one, lists nowhere and records a directory outside the
-    /// project.
+    /// Creates a chat, starts a child agent under it and archives both,
+    /// before any history, so the journal activates its lazily added schema
+    /// steps while it is nearly empty and a daemon never migrates a copy of
+    /// it. The first agent takes the journal through every step, the foreign
+    /// import ledger and the agent communication steps included; archiving
+    /// the chat cancels the child before any turn, so nothing is left to run.
+    /// The fixture builder checks that the journal reached `SCHEMA_VERSION`.
+    /// The chat is a minute older than every generated one, lists nowhere and
+    /// records a directory outside the project.
     pub fn activate_schema(&mut self) -> Result<(), Error> {
         let mut clock = IdClock::new(EPOCH_MS - 60_000, SplitMix64::new(SCHEMA_CHAT_SEED));
         let id = SessionId(clock.uuid());
@@ -126,21 +130,55 @@ impl<'a> StoreSink<'a> {
             name: "Synthetic schema chat".into(),
             environment: None,
         };
-        let CommandResult::Session(created) = self.execute(command, clock.now())? else {
+        if !matches!(
+            self.execute(command, clock.now())?,
+            CommandResult::Session(_)
+        ) {
             return Err(mismatch("CreateSession returned another result".into()));
+        }
+        let spawn = AgentCommand::Spawn(Box::new(SpawnAgent {
+            id: SessionId(clock.uuid()),
+            parent_id: id,
+            branch_id: BranchId(clock.uuid()),
+            parent_goal: None,
+            name: "Synthetic schema agent".into(),
+            objective: "Nothing: the chat is archived before it starts.".into(),
+            model: None,
+            permissions: AgentPermissions::RESEARCH,
+            workspace: AgentWorkspace::Research,
+        }));
+        let at = clock.tick();
+        let request = AgentRequest {
+            id: self.command_id(at),
+            command: spawn,
         };
+        let policy = AgentPolicy::new(MODEL.into());
+        let outcome = self
+            .store
+            .execute_agent(&request, AgentActor::User, &policy, self.blobs, at)?
+            .outcome;
+        self.commands += 1;
+        if !matches!(outcome.result, AgentCommandResult::Agent(_)) {
+            return Err(mismatch("the agent spawn returned another result".into()));
+        }
+        // The spawn changed the chat's metadata revision.
+        let expected_revision = self.store.get_session(id)?.metadata_revision;
         let command = Command::ArchiveSession {
             session_id: id,
-            expected_revision: created.metadata_revision,
+            expected_revision,
         };
         self.execute(command, clock.tick())?;
         Ok(())
     }
 
-    fn execute(&mut self, command: Command, at: TimestampMs) -> Result<CommandResult, Error> {
+    fn command_id(&mut self, at: TimestampMs) -> CommandId {
         let mut random = [0; 10];
         self.ids.fill(&mut random);
-        let id = CommandId(uuid::Builder::from_unix_timestamp_millis(at, &random).into_uuid());
+        CommandId(uuid::Builder::from_unix_timestamp_millis(at, &random).into_uuid())
+    }
+
+    fn execute(&mut self, command: Command, at: TimestampMs) -> Result<CommandResult, Error> {
+        let id = self.command_id(at);
         let outcome = self.store.execute(&CommandRequest { id, command }, at)?;
         self.commands += 1;
         Ok(outcome.result)
@@ -489,6 +527,43 @@ mod tests {
         assert!(child_session.cwd.ends_with("other/project 7"));
         assert!(journal.store.get_session(lone.id).unwrap().archived);
         assert!(!journal.store.get_session(parent.id).unwrap().archived);
+    }
+
+    #[test]
+    fn schema_activation_reaches_the_current_schema_and_leaves_nothing_to_run() {
+        let mut journal = journal();
+        let mut sink = StoreSink::new(
+            &mut journal.store,
+            &journal.blobs,
+            &journal.environments,
+            journal.locations.clone(),
+        );
+        sink.activate_schema().unwrap();
+        assert_eq!(sink.commands(), 3);
+        let listed = journal.store.list_sessions(10).unwrap();
+        assert!(
+            listed.is_empty(),
+            "the schema chat lists nowhere: {listed:?}"
+        );
+        assert!(journal.store.agent_candidates(None, 10).unwrap().is_empty());
+        assert!(
+            journal
+                .store
+                .unfinished_agent_turns(None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        // Closing the only connection checkpoints the journal, so its header
+        // holds the version.
+        drop(journal.store);
+        let mut header = [0; 64];
+        std::io::Read::read_exact(
+            &mut std::fs::File::open(journal.state.join("journal.sqlite3")).unwrap(),
+            &mut header,
+        )
+        .unwrap();
+        let reached = u32::from_be_bytes(header[60..].try_into().unwrap());
+        assert_eq!(reached, quip_store::SCHEMA_VERSION);
     }
 
     #[test]
