@@ -1026,9 +1026,11 @@ instructions or the global `SYSTEM.md`, the custom system prompt, the
 global `APPEND_SYSTEM.md`, the project `APPEND_SYSTEM.md`, the instruction
 files, and then the user's task. Pi uses a single `APPEND_SYSTEM.md`, the
 project's in a trusted folder, where Quip applies both. Pi replaces its
-prompt with a whitespace-only `SYSTEM.md`, which Quip ignores. Edits to
-these files take effect when the chat next executes. Ctrl+O lists the
-selected system prompt files first under `[Context]`, as Pi does.
+prompt with a whitespace-only `SYSTEM.md` and adds a whitespace-only
+`APPEND_SYSTEM.md` as an addendum; Quip ignores both, although `[Context]`
+still lists them. Edits to these files take effect when the chat next
+executes. Ctrl+O lists the selected system prompt files first under
+`[Context]`, as Pi does.
 
 Save a template as `.quip/prompts/review.md` in the directory where you
 launch the chat. This example defines a `/review` command.
