@@ -8,6 +8,7 @@
 use crate::context::{CUSTOM_PROMPT_SECTION, SystemState};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A system prompt with its tool schemas is counted only when its estimate
 /// is above this many tokens. Smaller prompts keep the estimate, so their
@@ -17,6 +18,15 @@ pub const MEASURED_SYSTEM_TOKENS: u64 = 32_768;
 /// The counts a [`SystemTokenCache`] keeps. The least recently used goes
 /// first.
 pub const SYSTEM_TOKEN_CACHE_ENTRIES: usize = 32;
+
+/// How long a failed count of one prompt on one model keeps it from being
+/// sent again. Requests meanwhile charge the estimate.
+pub const SYSTEM_COUNT_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// The user message a system prompt is counted with when the backend
+/// refuses to count it alone, as chat templates that require a user query
+/// do. Its few tokens are charged with the prompt.
+pub const SYSTEM_COUNT_USER_MESSAGE: &str = ".";
 
 /// One system prompt with its tool schemas on one model: the model id and a
 /// SHA-256 digest of the rendered prompt and the tools' JSON.
@@ -83,6 +93,8 @@ pub struct SystemTokenCache(Arc<Mutex<Counts>>);
 struct Counts {
     /// The least recently used first.
     entries: Vec<Entry>,
+    /// Prompts whose count failed, with when, the oldest first.
+    failures: Vec<(SystemKey, Instant)>,
     revision: u64,
 }
 
@@ -114,6 +126,7 @@ impl SystemTokenCache {
     /// prompts the counted system prompt starts from.
     pub fn insert(&self, key: SystemKey, configured: ConfiguredPrompt, tokens: u64) {
         let mut counts = self.counts();
+        counts.failures.retain(|(failed, _)| *failed != key);
         counts.entries.retain(|entry| entry.key != key);
         counts.entries.push(Entry {
             key,
@@ -126,6 +139,30 @@ impl SystemTokenCache {
             .saturating_sub(SYSTEM_TOKEN_CACHE_ENTRIES);
         counts.entries.drain(..excess);
         counts.revision = counts.revision.wrapping_add(1);
+    }
+
+    /// Remember that counting `key` failed at `at`, so
+    /// [`failed_recently`](Self::failed_recently) keeps it from being sent
+    /// again for [`SYSTEM_COUNT_RETRY_AFTER`]. At most
+    /// [`SYSTEM_TOKEN_CACHE_ENTRIES`] failures are kept, the oldest dropped
+    /// first.
+    pub fn insert_failure(&self, key: SystemKey, at: Instant) {
+        let mut counts = self.counts();
+        counts.failures.retain(|(failed, _)| *failed != key);
+        counts.failures.push((key, at));
+        let excess = counts
+            .failures
+            .len()
+            .saturating_sub(SYSTEM_TOKEN_CACHE_ENTRIES);
+        counts.failures.drain(..excess);
+    }
+
+    /// Whether counting `key` failed less than [`SYSTEM_COUNT_RETRY_AFTER`]
+    /// before `now`.
+    pub fn failed_recently(&self, key: &SystemKey, now: Instant) -> bool {
+        self.counts().failures.iter().any(|(failed, at)| {
+            failed == key && now.saturating_duration_since(*at) < SYSTEM_COUNT_RETRY_AFTER
+        })
     }
 
     /// The most recently used count on `model` of a prompt configured as
@@ -219,6 +256,35 @@ mod tests {
         cache.insert(key(0), configured(), 7);
         assert_eq!(cache.get(&key(0)), Some(7));
         assert_eq!(cache.counts().entries.len(), SYSTEM_TOKEN_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn a_failed_count_is_not_sent_again_until_the_retry_interval_passes() {
+        let cache = SystemTokenCache::default();
+        let key = SystemKey::new("qwen", &system("Keep the tests green."));
+        let failed = Instant::now();
+        assert!(!cache.failed_recently(&key, failed));
+        cache.insert_failure(key.clone(), failed);
+        let before = failed + SYSTEM_COUNT_RETRY_AFTER - Duration::from_millis(1);
+        assert!(cache.failed_recently(&key, before));
+        assert!(!cache.failed_recently(&key, failed + SYSTEM_COUNT_RETRY_AFTER));
+        // Another model or prompt is counted as usual.
+        let other = SystemKey::new("other", &system("Keep the tests green."));
+        assert!(!cache.failed_recently(&other, failed));
+        // A failure keeps nothing to display.
+        assert_eq!(cache.revision(), 0);
+        assert_eq!(cache.get(&key), None);
+        // A later count clears it.
+        cache.insert(key.clone(), configured(), 41_210);
+        assert!(!cache.failed_recently(&key, failed));
+        // Only the newest failures are kept.
+        let key = |index: usize| SystemKey::new("qwen", &system(&format!("Prompt {index}.")));
+        for index in 0..=SYSTEM_TOKEN_CACHE_ENTRIES {
+            cache.insert_failure(key(index), failed);
+        }
+        assert_eq!(cache.counts().failures.len(), SYSTEM_TOKEN_CACHE_ENTRIES);
+        assert!(!cache.failed_recently(&key(0), failed));
+        assert!(cache.failed_recently(&key(1), failed));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 impl Executor {
     pub(super) async fn generate(
@@ -264,9 +265,13 @@ pub struct SystemCount<'a> {
 /// [`compaction::MEASURED_SYSTEM_TOKENS`] and the provider counts tokens.
 /// The count comes from the cache, or from counting a request that carries
 /// the projection's system prompt and tools without its messages, which is
-/// then cached. Smaller prompts keep the estimate, so their requests are
-/// unchanged. A failed count keeps the estimate too; the request's own
-/// count reports the failure.
+/// then cached. When the backend refuses that request, as a chat template
+/// that requires a user query does, the prompt is counted with the one user
+/// message [`compaction::SYSTEM_COUNT_USER_MESSAGE`]. Smaller prompts keep
+/// the estimate, so their requests are unchanged. A failed count keeps the
+/// estimate too, and is not sent again for
+/// [`compaction::SYSTEM_COUNT_RETRY_AFTER`]; the request's own count
+/// reports a failure that stops it.
 pub async fn measure_system_costs(
     costs: &mut ContextCosts,
     projection: &NativeProjection,
@@ -282,24 +287,48 @@ pub async fn measure_system_costs(
     let tokens = match count.cache.get(&key) {
         Some(tokens) => tokens,
         None => {
-            let Ok(request) = bridge::prepare_request_from(
-                projection,
-                projection.messages.len(),
-                blobs,
-                count.options,
-            ) else {
+            if count.cache.failed_recently(&key, Instant::now()) {
                 return;
-            };
-            let Ok(counted) = count.provider.count_tokens(&request).await else {
+            }
+            let Some(tokens) = count_system(projection, blobs, count).await else {
+                count.cache.insert_failure(key, Instant::now());
                 return;
             };
             let configured = compaction::ConfiguredPrompt::of(&projection.system);
-            count.cache.insert(key, configured, counted.input_tokens);
-            counted.input_tokens
+            count.cache.insert(key, configured, tokens);
+            tokens
         }
     };
     costs.fixed = costs.fixed.with_measured_system(tokens);
     costs.system_counted = true;
+}
+
+/// The backend's count of a request that carries the projection's system
+/// prompt and tools without its messages. A chat template that requires a
+/// user query, raising "No user query found in messages." without one,
+/// refuses such a request; when it is refused rather than failing in
+/// transit, a request with the one user message
+/// [`compaction::SYSTEM_COUNT_USER_MESSAGE`] is counted instead. That
+/// message's few tokens are charged with the prompt, so the count never
+/// falls short of the prompt's.
+async fn count_system(
+    projection: &NativeProjection,
+    blobs: &BlobStore,
+    count: SystemCount<'_>,
+) -> Option<u64> {
+    let mut request =
+        bridge::prepare_request_from(projection, projection.messages.len(), blobs, count.options)
+            .ok()?;
+    match count.provider.count_tokens(&request).await {
+        Ok(counted) => return Some(counted.input_tokens),
+        Err(error) if error.is_transient() => return None,
+        Err(_) => {}
+    }
+    request.messages.push(quip_models::RequestMessage::user(
+        compaction::SYSTEM_COUNT_USER_MESSAGE,
+    ));
+    let counted = count.provider.count_tokens(&request).await.ok()?;
+    Some(counted.input_tokens)
 }
 
 /// The result of an in-turn compaction.

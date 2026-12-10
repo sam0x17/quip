@@ -5,7 +5,10 @@
 
 use super::*;
 use quip_agent::{
-    compaction::{ContextCosts, ContextOverrides, FixedContextCosts, MEASURED_SYSTEM_TOKENS},
+    compaction::{
+        ContextCosts, ContextOverrides, FixedContextCosts, MEASURED_SYSTEM_TOKENS,
+        SYSTEM_COUNT_USER_MESSAGE,
+    },
     executor::AUTO_COMPACTION_OFF_REASON,
 };
 use std::collections::VecDeque;
@@ -98,10 +101,26 @@ fn checkpoints(fixture: &Fixture) -> usize {
 enum Sent {
     /// A count of the system prompt and tools alone.
     SystemCount(u64),
+    /// A count of the system prompt and tools with the one user message
+    /// Quip counts them with when they are refused alone.
+    UserCount(u64),
+    /// A count of the system prompt the tokenizer refused.
+    Refused,
     /// A count of a whole request.
     Count,
     Summary,
     Generation,
+}
+
+/// Which counts of the system prompt a tokenizer refuses, as a chat
+/// template that requires a user query does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refuse {
+    Nothing,
+    /// A request with no user message.
+    Alone,
+    /// The system prompt with or without Quip's one user message.
+    Both,
 }
 
 /// A backend whose tokenizer counts a quarter token per request byte, in a
@@ -115,6 +134,10 @@ struct MeasuringServer {
 
 impl MeasuringServer {
     async fn start(window: u64, extra: Vec<u64>) -> Self {
+        Self::refusing(window, extra, Refuse::Nothing).await
+    }
+
+    async fn refusing(window: u64, extra: Vec<u64>, refuse: Refuse) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
@@ -128,23 +151,41 @@ impl MeasuringServer {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (mut stream, request) = read_request(stream).await;
+                let mut status = "200 OK";
                 let (kind, content_type, bytes) = if request.get("add_generation_prompt").is_some()
                 {
-                    let alone = request["messages"].as_array().unwrap().len() == 1;
+                    let messages = request["messages"].as_array().unwrap();
+                    let alone = messages.len() == 1;
+                    let with_user = messages.len() == 2
+                        && messages[1]["content"][0]["text"] == SYSTEM_COUNT_USER_MESSAGE;
                     let mut count = request.to_string().len() as u64 / 4;
-                    if !alone {
+                    if !alone && !with_user {
                         count += extra.pop_front().unwrap_or(0);
                     }
                     let ids = "1,".repeat(count as usize - 1);
                     let body = format!(
                         r#"{{"count":{count},"tokens":[{ids}1],"max_model_len":{window}}}"#
                     );
-                    let kind = if alone {
-                        Sent::SystemCount(count)
+                    if (alone && refuse != Refuse::Nothing) || (with_user && refuse == Refuse::Both)
+                    {
+                        status = "400 Bad Request";
+                        let body = r#"{"error":{"message":"No user query found in messages."}}"#;
+                        (Sent::Refused, "application/json", body.as_bytes().to_vec())
+                    } else if alone {
+                        (
+                            Sent::SystemCount(count),
+                            "application/json",
+                            body.into_bytes(),
+                        )
+                    } else if with_user {
+                        (
+                            Sent::UserCount(count),
+                            "application/json",
+                            body.into_bytes(),
+                        )
                     } else {
-                        Sent::Count
-                    };
-                    (kind, "application/json", body.into_bytes())
+                        (Sent::Count, "application/json", body.into_bytes())
+                    }
                 } else if request.get("tools").is_none() {
                     (
                         Sent::Summary,
@@ -159,7 +200,7 @@ impl MeasuringServer {
                     )
                 };
                 recorded.lock().unwrap().push(kind);
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
                 stream.write_all(&bytes).await.unwrap();
             }
         });
@@ -350,4 +391,67 @@ async fn a_prompt_below_the_threshold_is_not_counted_on_its_own() {
     assert_eq!(run(&fixture).await, TurnOutcome::Completed);
     assert_eq!(server.take(), [Sent::Count, Sent::Generation]);
     assert!(fixture.executor.system_tokens.revision() == 0);
+}
+
+/// A chat template that requires a user query refuses to count the system
+/// prompt alone. The prompt is then counted with one short user message,
+/// once, and a chat whose estimate leaves no room to compact compacts on
+/// that count.
+#[tokio::test]
+async fn a_prompt_refused_alone_is_counted_with_one_user_message() {
+    let server = MeasuringServer::refusing(1_048_576, vec![0, 0, 900_000], Refuse::Alone).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    seed_prompt(&fixture, 900 * KIB);
+    let estimate = estimated_fixed(&fixture);
+    assert!(
+        CompactionPolicy::mac_qwen()
+            .check_fixed_fit(&ContextCosts::from(estimate))
+            .is_err(),
+        "the estimate alone could not compact"
+    );
+
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let sent = server.take();
+    let [
+        Sent::Refused,
+        Sent::UserCount(counted),
+        Sent::Count,
+        Sent::Generation,
+    ] = sent[..]
+    else {
+        panic!("unexpected requests: {sent:?}");
+    };
+    assert!(counted < estimate.system() / 4, "{counted}");
+    assert_eq!(fixture.executor.system_tokens.revision(), 1);
+
+    next_turn(&mut fixture, "Report again.");
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(server.take(), [Sent::Count, Sent::Generation]);
+
+    next_turn(&mut fixture, "Report once more.");
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(
+        server.take(),
+        [Sent::Count, Sent::Summary, Sent::Count, Sent::Generation]
+    );
+    assert_eq!(checkpoints(&fixture), 1);
+}
+
+/// A count the tokenizer refuses with and without the user message is not
+/// sent again with every request: the requests that follow charge the
+/// estimate until the retry interval passes.
+#[tokio::test]
+async fn a_refused_count_is_not_sent_again_with_the_next_request() {
+    let server = MeasuringServer::refusing(1_048_576, Vec::new(), Refuse::Both).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    seed_prompt(&fixture, 512 * KIB);
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(
+        server.take(),
+        [Sent::Refused, Sent::Refused, Sent::Count, Sent::Generation]
+    );
+    next_turn(&mut fixture, "Report again.");
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(server.take(), [Sent::Count, Sent::Generation]);
+    assert_eq!(fixture.executor.system_tokens.revision(), 0);
 }
