@@ -1175,9 +1175,14 @@ message and 24 per tool call or result. `QuipExact` plans with the
 conservative estimate; checking the plan with the engine's tokenizer is not
 wired yet.
 
-**Fitting.** A destination's budget is `min(usable, --budget-tokens or
-floor(usable × fill))`, where `usable = limit − overhead − first turn` and the
-destination is too small below 8,192 usable tokens. A local chat's default
+**Fitting.** Both directions plan over turns (`interchange::ir`), each
+opened by a genuine request. What comes before the first request forms a turn
+of its own only when the model reads it, such as a reply or a note; the model
+and effort a Codex rollout records before each prompt open no turn, so turn
+numbers and counts match the source's requests. A destination's budget is
+`min(usable, --budget-tokens or floor(usable × fill))`, where
+`usable = limit − overhead − first turn` and the destination is too small
+below 8,192 usable tokens. A local chat's default
 capacity is its compaction trigger under its context ceiling, its fixed prompt
 and tool costs, and 8,000 tokens for the first turn: a 184,320-token ceiling
 gives a 138,240-token trigger and, with 9,000 tokens of overhead, a budget of

@@ -41,7 +41,8 @@ pub struct Conversation {
     pub goals: Vec<String>,
     /// Turns before the materialization window or the source's compaction.
     pub unmaterialized: Vec<IndexedTurn>,
-    /// `turns[0]` may be a preamble without a prompt.
+    /// `turns[0]` may be a preamble without a prompt, when something the
+    /// model reads (a reply, a note) comes before the first request.
     pub turns: Vec<Turn>,
 }
 
@@ -175,10 +176,10 @@ impl Conversation {
             if matches!(node.payload, NodePayload::Compaction { .. }) {
                 continue;
             }
-            // A start notice before any turn opens no preamble.
-            if conversation.turns.is_empty()
-                && matches!(&node.payload, NodePayload::CustomMessage { kind, .. } if kind == IMPORT_BOUNDARY_KIND)
-            {
+            // A start notice, or a node the model never reads, before any
+            // turn opens no preamble: a Codex rollout records each turn's
+            // model and effort before its prompt, and that alone is no turn.
+            if conversation.turns.is_empty() && opens_no_preamble(&node.payload) {
                 continue;
             }
             let opens = matches!(
@@ -304,6 +305,26 @@ impl Conversation {
     /// The newest turn with a prompt is the anchor; turns are never split.
     pub fn anchor(&self) -> Option<usize> {
         self.turns.len().checked_sub(1)
+    }
+}
+
+/// A start notice, or a node that adds no message to the context and no item
+/// to a turn: imported metadata, system prompt changes, context edits,
+/// system messages, opaque imported entries and shell commands kept out of
+/// the context.
+fn opens_no_preamble(payload: &NodePayload) -> bool {
+    match payload {
+        NodePayload::CustomMessage { kind, .. } => kind == IMPORT_BOUNDARY_KIND,
+        NodePayload::Message(message) => message.role == Role::System,
+        NodePayload::UserShell(shell) => shell.exclude_from_context,
+        NodePayload::ImportedMetadata(_)
+        | NodePayload::SystemPatch(_)
+        | NodePayload::ContextEdit { .. }
+        | NodePayload::ImportedOpaque { .. } => true,
+        NodePayload::InterruptedAssistant { .. }
+        | NodePayload::Compaction { .. }
+        | NodePayload::BranchSummary { .. }
+        | NodePayload::AgentMail { .. } => false,
     }
 }
 
@@ -547,5 +568,74 @@ mod tests {
         assert_eq!(notes[1], "[user shell command] $ ls\nCargo.toml");
         assert_eq!(notes[2], "[assistant reply interrupted: cancelled]");
         assert_eq!(conversation.turns.len(), 1);
+    }
+
+    #[test]
+    fn metadata_before_the_first_request_opens_no_turn() {
+        let notice = || NodePayload::CustomMessage {
+            kind: IMPORT_BOUNDARY_KIND.into(),
+            content: vec![ContentBlock::text("[Imported history notice] start")],
+            display: true,
+        };
+        let model = || {
+            NodePayload::ImportedMetadata(ImportedMetadata::Model {
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+            })
+        };
+        let effort = || {
+            NodePayload::ImportedMetadata(ImportedMetadata::Reasoning {
+                level: "high".into(),
+            })
+        };
+        // A Codex rollout as the importer lays it out: each turn's model and
+        // effort come before its prompt.
+        let conversation = Conversation::from_nodes(&[
+            node(notice()),
+            node(model()),
+            node(effort()),
+            node(NodePayload::SystemPatch(SystemPatch::default())),
+            node(NodePayload::Message(Message::text(
+                Role::System,
+                "Be brief.",
+            ))),
+            node(NodePayload::Message(Message::text(Role::User, "First."))),
+            node(NodePayload::Message(Message::text(Role::Assistant, "One."))),
+            node(model()),
+            node(effort()),
+            node(NodePayload::Message(Message::text(Role::User, "Second."))),
+            node(NodePayload::Message(Message::text(Role::Assistant, "Two."))),
+        ]);
+        let prompts: Vec<&str> = conversation
+            .turns
+            .iter()
+            .map(|turn| turn.prompt.as_ref().map_or("", |prompt| &prompt.text))
+            .collect();
+        assert_eq!(prompts, ["First.", "Second."]);
+        assert_eq!(conversation.turns[0].nodes, 5..9);
+        assert_eq!(conversation.turns[0].prompt.as_ref().unwrap().node, 5);
+
+        // Something the model reads before the first request still opens a
+        // preamble.
+        let conversation = Conversation::from_nodes(&[
+            node(notice()),
+            node(model()),
+            node(NodePayload::Message(Message::text(
+                Role::Assistant,
+                "Hello.",
+            ))),
+            node(NodePayload::Message(Message::text(Role::User, "First."))),
+        ]);
+        assert_eq!(conversation.turns.len(), 2);
+        assert!(conversation.turns[0].prompt.is_none());
+        assert_eq!(conversation.turns[0].nodes, 2..3);
+        assert_eq!(conversation.turns[0].final_text(), Some("Hello."));
+
+        // Nothing but metadata is no conversation at all.
+        assert!(
+            Conversation::from_nodes(&[node(notice()), node(model())])
+                .turns
+                .is_empty()
+        );
     }
 }

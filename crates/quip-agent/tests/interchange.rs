@@ -1349,6 +1349,140 @@ fn a_large_import_fits_with_one_checkpoint_that_projects_cleanly() {
     );
 }
 
+/// A Codex rollout of `turns` turns, each recording its model and effort
+/// before its prompt as Codex does, with a call and a long output.
+fn codex_rollout(turns: usize) -> Vec<u8> {
+    let mut lines = vec![
+        json!({"timestamp": "2026-12-02T09:00:00.000Z", "type": "session_meta",
+               "payload": {"id": "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b", "cwd": "/work/demo",
+                           "originator": "codex_cli_rs", "cli_version": "0.175.0",
+                           "model_provider": "openai", "source": "cli"}}),
+        json!({"timestamp": "2026-12-02T09:00:00.000Z", "type": "response_item",
+               "payload": {"type": "message", "role": "developer",
+                           "content": [{"type": "input_text", "text": "<permissions instructions>synthetic</permissions instructions>"}]}}),
+    ];
+    for turn in 1..=turns {
+        let at = format!("2026-12-02T09:{:02}:00.000Z", turn % 60);
+        let mut item = |kind: &str, payload: Value| {
+            lines.push(json!({"timestamp": at, "type": kind, "payload": payload}));
+        };
+        item(
+            "event_msg",
+            json!({"type": "task_started", "turn_id": format!("turn-{turn}")}),
+        );
+        item(
+            "turn_context",
+            json!({"cwd": "/work/demo", "model": "gpt-test", "effort": "high"}),
+        );
+        item(
+            "response_item",
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": format!("Request number {turn}.")}]}),
+        );
+        item(
+            "response_item",
+            json!({"type": "function_call", "name": "exec_command", "call_id": format!("call_{turn}"),
+                   "arguments": json!({"cmd": format!("make step-{turn}")}).to_string()}),
+        );
+        item(
+            "response_item",
+            json!({"type": "function_call_output", "call_id": format!("call_{turn}"),
+                   "output": "build output line\n".repeat(300)}),
+        );
+        item(
+            "response_item",
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": format!("Finished request {turn}.")}]}),
+        );
+        item(
+            "event_msg",
+            json!({"type": "task_complete", "turn_id": format!("turn-{turn}")}),
+        );
+    }
+    lines
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+#[test]
+fn a_codex_import_counts_and_numbers_only_its_requests_as_turns() {
+    let turns = 40;
+    let blobs = BlobStore::in_memory();
+    let rollout = codex::read(&codex_rollout(turns), &codex::ReadOptions::default()).unwrap();
+    let prepared = prepare_codex(
+        &rollout,
+        source(ExternalAgent::Codex),
+        &blobs,
+        &ImportOptions::new(&KnownSecrets::default(), 1),
+    )
+    .unwrap();
+    let import = (prepared, blobs);
+    let capacity = default_local_capacity();
+    let mut tiered = 0;
+    for budget in [4_000, 8_000, 16_000, 32_000] {
+        let policy = FitPolicy {
+            budget_tokens: Some(budget),
+            ..FitPolicy::default()
+        };
+        let (fit, _) = fit_and_check(&import, &capacity, policy, 0);
+        let FitOutcome::Tiered {
+            full_turns,
+            conversation_turns,
+            elided_turns,
+            ..
+        } = fit.summary.outcome
+        else {
+            continue;
+        };
+        tiered += 1;
+        // The anchor, the older turns in full or condensed, and the elided
+        // ones are every request, and nothing more.
+        assert_eq!(
+            1 + full_turns + conversation_turns + elided_turns,
+            turns as u32,
+            "{budget}: {:?}",
+            fit.summary.outcome
+        );
+        let summary = fit.checkpoint.unwrap().summary;
+        let shown = summary
+            .lines()
+            .find(|line| line.starts_with("Shown: turns "))
+            .unwrap();
+        assert!(
+            shown.starts_with(&format!(
+                "Shown: turns {}–{turns} ",
+                turns as u32 - full_turns - conversation_turns
+            )),
+            "{budget}: {shown}"
+        );
+        if elided_turns > 0 {
+            assert!(
+                summary.contains(&format!("covers=\"turns 1–{elided_turns}\"")),
+                "{budget}: {summary}"
+            );
+            assert!(
+                summary.contains(&format!("Earlier requests ({elided_turns}):")),
+                "{budget}: {summary}"
+            );
+        }
+        // Every condensed turn shows its request under its own number.
+        let lines: Vec<&str> = summary.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            if let Some(heading) = line.strip_prefix("### Turn ") {
+                let number = heading.split(' ').next().unwrap();
+                assert_eq!(
+                    lines[index + 1],
+                    format!("User: Request number {number}."),
+                    "{budget}: {line}"
+                );
+            }
+        }
+    }
+    assert!(tiered >= 2, "the budgets reach a tiered fit");
+}
+
 /// What a chat's context costs: every projected message, images included.
 fn projected_tokens(nodes: &[ConversationNode], counter: TokenCounter, image_tokens: u64) -> u64 {
     let projection = project_native(nodes).unwrap();

@@ -912,6 +912,73 @@ fn a_chat_with_nothing_to_export_is_refused() {
 }
 
 #[test]
+fn metadata_before_the_first_request_is_not_exported_as_a_turn() {
+    // An imported Codex thread records each turn's model and effort before
+    // its prompt.
+    let metadata = || {
+        [
+            NodePayload::ImportedMetadata(ImportedMetadata::Model {
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+            }),
+            NodePayload::ImportedMetadata(ImportedMetadata::Reasoning {
+                level: "high".into(),
+            }),
+        ]
+    };
+    let mut chat = Chat::new();
+    for payload in metadata() {
+        chat.push(payload);
+    }
+    chat.user("Make the retry delay configurable.")
+        .reply("Done.");
+    for payload in metadata() {
+        chat.push(payload);
+    }
+    chat.user("Now document it.").reply("Documented.");
+    let secrets = KnownSecrets::default();
+    for (agent, capacity) in [
+        (ExternalAgent::ClaudeCode, claude_capacity()),
+        (ExternalAgent::Codex, codex_capacity()),
+    ] {
+        let rendered = render_export(&request(
+            agent,
+            &chat.nodes,
+            &capacity,
+            FitPolicy::default(),
+            &secrets,
+        ))
+        .unwrap();
+        assert_eq!(rendered.plan, Plan::Verbatim, "{agent:?}");
+        assert_eq!(rendered.stats.turns, 2, "{agent:?}");
+        if let ExportDocument::Codex(turns) = &rendered.document {
+            assert_eq!(turns.len(), 2);
+            assert!(
+                turns[0]
+                    .prompt
+                    .ends_with("Make the retry delay configurable.")
+            );
+        }
+    }
+
+    // Metadata alone is nothing to export.
+    let mut chat = Chat::new();
+    for payload in metadata() {
+        chat.push(payload);
+    }
+    let capacity = claude_capacity();
+    let error = render_export(&request(
+        ExternalAgent::ClaudeCode,
+        &chat.nodes,
+        &capacity,
+        FitPolicy::default(),
+        &secrets,
+    ))
+    .unwrap_err();
+    assert!(matches!(error, ExportError::Empty));
+}
+
+#[test]
 fn the_chat_name_is_redacted_and_kept_to_one_short_line() {
     let sentinel = "sk-ant-api03-SENTINELSENTINELSENTINEL0123456789";
     let secrets = KnownSecrets::from_vars([("ANTHROPIC_API_KEY", sentinel)]);
