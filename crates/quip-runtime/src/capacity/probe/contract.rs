@@ -689,11 +689,10 @@ pub fn linux_abort(contract: &LinuxContract, recent: &[LinuxSample]) -> Option<A
         recent,
         [
             (Reading::GpuProcesses, |sample| sample.gpu.is_none()),
+            // A sample without the GPU lacks its free memory too, so queries
+            // that fail on alternate samples still leave it unknown.
             (Reading::GpuMemory, |sample| {
-                sample
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|gpu| gpu.free_mib.is_none())
+                sample.gpu.as_ref().is_none_or(|gpu| gpu.free_mib.is_none())
             }),
             (Reading::SystemMemory, |sample| {
                 sample.available_kib().is_none()

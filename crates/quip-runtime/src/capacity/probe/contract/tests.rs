@@ -799,6 +799,24 @@ fn a_value_unreadable_in_two_samples_in_a_row_aborts_and_one_miss_does_not() {
     });
     linux_missing(Reading::SystemMemory, |sample| sample.memory = None);
     linux_missing(Reading::SwapCounters, |sample| sample.vmstat = None);
+
+    // The two nvidia-smi queries fail on alternate samples: the compute
+    // processes on even seconds and the usage on odd ones. Free GPU memory
+    // is unknown in both, so the step stops at the second sample.
+    let clock = Arc::new(ManualClock::default());
+    let (mut sampler, gpus, _proc) = linux_sampler(&clock, GpuFrame::idle());
+    let mut watch = LinuxWatch::new(LinuxContract::V1, sampler.sample());
+    let mut aborts = Vec::new();
+    for second in 1..=4_u64 {
+        clock.advance(sampler.interval());
+        gpus.script.change(|frame| {
+            frame.apps_fail = second % 2 == 0;
+            frame.usage_fail = second % 2 == 1;
+        });
+        aborts.push(watch.observe(sampler.sample()));
+    }
+    assert_eq!(aborts[0], None);
+    assert_eq!(aborts[1], Some(Abort::Unreadable(Reading::GpuMemory)));
     assert_eq!(
         Abort::Unreadable(Reading::GpuProcesses).to_string(),
         "Quip could not read the GPU's compute processes in 2 samples in a row"
