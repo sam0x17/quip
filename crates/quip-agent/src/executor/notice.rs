@@ -13,10 +13,6 @@
 //! as a hidden custom message after the user's message when a turn starts.
 //! Agent mail at the end of the context leaves nothing to extend, so the
 //! note waits for the next request.
-//!
-//! A final answer written while a widening arrived may say that the model
-//! could not do what it now can. The turn then goes on for one more request,
-//! whose note asks the model to continue if that was why it stopped.
 
 use super::*;
 use quip_types::AgentCapability;
@@ -27,10 +23,6 @@ pub(super) const SECTION: &str = "agent_permissions";
 /// The kind of the hidden custom message that carries a note where no tool
 /// result can.
 pub const PERMISSIONS_NOTE: &str = "quip_permissions";
-
-/// How a goal attempt's report begins. The goal settles a report as the
-/// model wrote it, so a widening during one does not continue the turn.
-const GOAL_REPORT: &str = "```quip-goal";
 
 /// The capabilities the section lists, in the order it lists them. Full
 /// access, which MCP and extension tools need, gets a sentence of its own.
@@ -83,9 +75,8 @@ impl Change {
         self.allowed.is_empty() && self.revoked.is_empty()
     }
 
-    /// The one line that tells the model of this change, or for a
-    /// `continuation`, of one made while it wrote its final answer.
-    fn note(&self, continuation: bool) -> String {
+    /// The one line that tells the model of this change.
+    fn note(&self) -> String {
         let labels = |capabilities: &[AgentCapability]| {
             capabilities
                 .iter()
@@ -93,22 +84,12 @@ impl Change {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let mut text = String::from("[Quip] Agent permissions changed");
-        if continuation {
-            text.push_str(" while you were writing your last message");
-        }
-        text.push('.');
+        let mut text = String::from("[Quip] Agent permissions changed.");
         if !self.allowed.is_empty() {
             text.push_str(&format!(" Now allowed: {}.", labels(&self.allowed)));
         }
         if !self.revoked.is_empty() {
             text.push_str(&format!(" No longer allowed: {}.", labels(&self.revoked)));
-        }
-        if continuation {
-            text.push_str(
-                " If you stopped because you lacked them, continue now; otherwise reply only \
-                 with \"OK\".",
-            );
         }
         text
     }
@@ -129,25 +110,6 @@ pub(super) struct Notice {
     telling: Option<View>,
     /// The note the next request carries, put there at an earlier pass.
     placed: Option<Placed>,
-    /// What the last request prepared let the model use.
-    prepared: Option<View>,
-    /// What a final answer was continued for, so that a change continues
-    /// one only once.
-    continued: Option<View>,
-    /// The turn goes on after a final answer, for a widening that arrived
-    /// while it was written.
-    continuing: bool,
-}
-
-/// What the boundary before a model request decided.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Told {
-    /// Send the request.
-    Send,
-    /// A continuation has nothing left to tell, since the widening it was
-    /// for was undone: the final answer stands, and the turn takes queued
-    /// follow-ups or ends as it would have at that answer.
-    Finish,
 }
 
 /// A note at the end of the context, not sent yet.
@@ -157,8 +119,6 @@ struct Placed {
     /// The tool result's content without the note; `None` for a custom
     /// message, which is only the note.
     original: Option<Vec<ContentBlock>>,
-    /// Whether it follows a final answer it asks the model to continue.
-    continuation: bool,
     text: String,
 }
 
@@ -169,7 +129,6 @@ impl Notice {
             self.told = Some(view);
         }
         self.placed = None;
-        self.continuing = false;
     }
 }
 
@@ -181,7 +140,7 @@ enum Tail {
         content: Vec<ContentBlock>,
     },
     /// A message of its own node, which a custom message can follow.
-    Message { node: NodeId, role: Role },
+    Message(NodeId),
     /// Agent mail, whose call and result come from one node, or nothing.
     Other,
 }
@@ -204,16 +163,13 @@ impl Tail {
                 content: message.content.clone(),
             },
             (Role::Tool, _) => Self::Other,
-            (role, _) => Self::Message {
-                node: source.node_id,
-                role,
-            },
+            _ => Self::Message(source.node_id),
         }
     }
 
     fn node(&self) -> Option<NodeId> {
         match self {
-            Self::Result { node, .. } | Self::Message { node, .. } => Some(*node),
+            Self::Result { node, .. } | Self::Message(node) => Some(*node),
             Self::Other => None,
         }
     }
@@ -395,81 +351,39 @@ impl Executor {
         }
     }
 
-    /// Whether a final answer without tool calls, whose text is `text`,
-    /// goes on in one more request: the permissions widened since its
-    /// request was prepared, so it may say that the model could not do what
-    /// it now can. Once for each set they widen to, and never after a goal
-    /// report.
-    pub(super) fn continues(&self, notice: &mut Notice, text: &str) -> bool {
-        let (Some(prepared), Ok(current)) = (notice.prepared, self.current_permissions()) else {
-            return false;
-        };
-        let current = self.view(current);
-        if text.contains(GOAL_REPORT)
-            || prepared.changes(current).allowed.is_empty()
-            || notice.continued == Some(current)
-        {
-            return false;
-        }
-        notice.continued = Some(current);
-        notice.continuing = true;
-        true
-    }
-
     /// At the boundary before a model request, once its tools are patched
     /// for `permissions`: puts a note of what changed since the model was
     /// last told at the end of the context, or revises the note an earlier
-    /// pass put there when they changed again. A continuation whose
-    /// widening was undone meanwhile has nothing to send.
+    /// pass put there when they changed again.
     pub(super) async fn tell(
         &self,
         lease: RunLease,
         loaded: &mut LoadedContext,
         notice: &mut Notice,
         permissions: Option<AgentPermissions>,
-    ) -> Result<Told, ExecutorError> {
+    ) -> Result<(), ExecutorError> {
         let now = self.view(permissions);
-        notice.prepared = Some(now);
         notice.telling = Some(now);
-        let change = notice
+        let note = notice
             .told
             .map(|told| told.changes(now))
-            .filter(|change| !change.is_empty());
+            .filter(|change| !change.is_empty())
+            .map(|change| change.note());
         if let Some(placed) = notice.placed.take()
             && Tail::of(&loaded.projection).node() == Some(placed.node)
         {
-            let note = change
-                .as_ref()
-                .map(|change| change.note(placed.continuation));
             if note.as_ref() == Some(&placed.text) {
                 notice.placed = Some(placed);
-                return Ok(Told::Send);
+                return Ok(());
             }
             // They changed again since it was put there: take it back.
             self.edit_tail(lease, loaded, placed.node, placed.original)
                 .await?;
         }
-        let tail = Tail::of(&loaded.projection);
-        // Only a final answer ends the context of a continuation, and only a
-        // note of what the model may now use gives it something to answer.
-        let continuation = notice.continuing
-            && matches!(
-                tail,
-                Tail::Message {
-                    role: Role::Assistant,
-                    ..
-                }
-            );
-        let change = match change {
-            Some(change) if !continuation || !change.allowed.is_empty() => change,
-            _ if continuation => {
-                notice.continuing = false;
-                return Ok(Told::Finish);
-            }
-            _ => return Ok(Told::Send),
+        let Some(text) = note else {
+            return Ok(());
         };
-        let text = change.note(continuation);
-        match tail {
+        match Tail::of(&loaded.projection) {
             Tail::Result { node, content } => {
                 let mut edited = content.clone();
                 edited.push(ContentBlock::text(text.clone()));
@@ -477,11 +391,10 @@ impl Executor {
                 notice.placed = Some(Placed {
                     node,
                     original: Some(content),
-                    continuation,
                     text,
                 });
             }
-            Tail::Message { .. } => {
+            Tail::Message(_) => {
                 let payload = NodePayload::CustomMessage {
                     kind: PERMISSIONS_NOTE.into(),
                     content: vec![ContentBlock::text(text.clone())],
@@ -493,7 +406,6 @@ impl Executor {
                     notice.placed = Some(Placed {
                         node,
                         original: None,
-                        continuation,
                         text,
                     });
                 }
@@ -501,7 +413,7 @@ impl Executor {
             // The note waits for a request it can go in.
             Tail::Other => notice.telling = None,
         }
-        Ok(Told::Send)
+        Ok(())
     }
 
     /// Replaces the content of `node` at the end of the context, or removes
@@ -553,27 +465,15 @@ mod tests {
         let now = View([Some(true), Some(true), Some(true), Some(true), Some(false)]);
         let change = before.changes(now);
         assert_eq!(
-            change.note(false),
+            change.note(),
             "[Quip] Agent permissions changed. Now allowed: file writes, shell commands. No \
              longer allowed: sub-agents."
         );
         assert!(now.changes(now).is_empty());
         assert_eq!(
-            now.changes(before).note(false),
+            now.changes(before).note(),
             "[Quip] Agent permissions changed. Now allowed: sub-agents. No longer allowed: file \
              writes, shell commands."
-        );
-    }
-
-    #[test]
-    fn a_continuation_note_asks_the_model_to_continue_or_say_ok() {
-        let before = View([Some(true), Some(true), Some(false), None, None]);
-        let now = View([Some(true), Some(true), Some(true), None, None]);
-        assert_eq!(
-            before.changes(now).note(true),
-            "[Quip] Agent permissions changed while you were writing your last message. Now \
-             allowed: shell commands. If you stopped because you lacked them, continue now; \
-             otherwise reply only with \"OK\"."
         );
     }
 

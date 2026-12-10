@@ -1,21 +1,16 @@
 //! A model is told what its agent permissions allow while settings restrict
 //! them, and told at its next request when the user changes them, mid-turn,
 //! between turns, during a goal and while it waits behind another chat. A
-//! widening during a final answer continues the turn. A full-access chat is
-//! told nothing.
+//! final answer written during a change ends its turn as written. A
+//! full-access chat is told nothing.
 use super::permissions_live::{
-    RESEARCH_SECTION, advertised, begin, follow_up, permissions_section, queued_for_model, saved,
-    say, set_permissions, start, system_patches,
+    NO_SHELL, RESEARCH_SECTION, advertised, begin, follow_up, permissions_section,
+    queued_for_model, saved, say, set_permissions, start, system_patches,
 };
 use super::*;
 
 /// The note of a widening from research settings to full access.
 const WIDENED: &str = "[Quip] Agent permissions changed. Now allowed: file writes, shell commands.";
-
-/// The note of that widening while the model wrote its final answer.
-const CONTINUE: &str = "[Quip] Agent permissions changed while you were writing your last \
-     message. Now allowed: file writes, shell commands. If you stopped because you lacked them, \
-     continue now; otherwise reply only with \"OK\".";
 
 fn messages(request: &Value) -> &[Value] {
     request["messages"].as_array().unwrap()
@@ -119,8 +114,7 @@ async fn a_widening_mid_turn_is_noted_in_the_tool_result_the_next_request_answer
 
 /// A widening made while a chat's next turn waits behind another chat for
 /// the only inference slot is noted in that turn's first request, after the
-/// user's message. The other chat, whose final answer was written during
-/// the widening, continues its turn, in whichever order the slot goes.
+/// user's message.
 #[tokio::test]
 async fn a_widening_while_the_next_turn_waits_behind_another_chat_is_noted_after_its_message() {
     let fixture = Fixture::new();
@@ -144,22 +138,9 @@ async fn a_widening_while_the_next_turn_waits_behind_another_chat_is_noted_after
     set_permissions(&store, AgentPermissions::FULL);
     say(&mut busy_call, "Done.").await;
 
-    let mut waited = None;
-    for _ in 0..2 {
-        let (mut call, request) = request(&listener).await;
-        assert!(advertised(&request, "write") && advertised(&request, "bash"));
-        assert!(!system_prompt(&request).contains("Agent permissions"));
-        let note = messages(&request).last().unwrap()["content"][0]["text"].clone();
-        if roles(&request).len() == 3 {
-            assert_eq!(messages(&request)[2]["content"], "Done.");
-            assert_eq!(note, CONTINUE);
-            say(&mut call, "OK").await;
-        } else {
-            waited = Some(request);
-            say(&mut call, "Written.").await;
-        }
-    }
-    let first = waited.expect("the waiting turn's request");
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, "write") && advertised(&first, "bash"));
+    assert!(!system_prompt(&first).contains("Agent permissions"));
     assert_eq!(roles(&first), ["user", "assistant", "user", "user"]);
     let messages = messages(&first);
     assert_eq!(messages[2]["content"], "I can only read files.");
@@ -171,6 +152,7 @@ async fn a_widening_while_the_next_turn_waits_behind_another_chat_is_noted_after
         messages[4]["content"],
         json!([{"type": "text", "text": WIDENED}])
     );
+    say(&mut call, "Written.").await;
     for id in [run.id, busy_run.id] {
         assert_eq!(
             finished_run(&mut client, id).await.state,
@@ -180,25 +162,6 @@ async fn a_widening_while_the_next_turn_waits_behind_another_chat_is_noted_after
     let nodes = history(&mut client, session.active_branch).await;
     assert_eq!(count(&nodes, is_note), 1);
     daemon.stop().await;
-}
-
-/// Creates a goal in `session` whose objective is `objective`.
-async fn create_goal(client: &mut Client, session: &Session, objective: &str) {
-    let create = GoalRequest {
-        id: CommandId::new(),
-        session_id: session.id,
-        command: GoalUserCommand::Create {
-            spec: GoalSpec {
-                objective: objective.into(),
-                criteria: vec!["summary.txt exists".into()],
-            },
-        },
-    };
-    let ServerResult::GoalCommand(_) =
-        ask(client, ClientAction::GoalCommand(Box::new(create))).await
-    else {
-        panic!("expected goal receipt");
-    };
 }
 
 /// A widening during a goal attempt's tool call is noted in the attempt's
@@ -211,7 +174,21 @@ async fn a_widening_during_a_goal_attempt_is_noted_in_its_next_request() {
     let (daemon, mut client) = start(&fixture, &store).await;
     let session = fixture.session(&mut client).await;
     let objective = "Write summary.txt with a one-line summary.";
-    create_goal(&mut client, &session, objective).await;
+    let create = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: objective.into(),
+                criteria: vec!["summary.txt exists".into()],
+            },
+        },
+    };
+    let ServerResult::GoalCommand(_) =
+        ask(&mut client, ClientAction::GoalCommand(Box::new(create))).await
+    else {
+        panic!("expected goal receipt");
+    };
     let (mut call, first) = request(&listener).await;
     assert!(first.to_string().contains(objective));
     assert!(system_prompt(&first).contains(RESEARCH_SECTION));
@@ -247,81 +224,74 @@ async fn a_widening_during_a_goal_attempt_is_noted_in_its_next_request() {
     daemon.stop().await;
 }
 
-/// A widening while the model writes a final answer continues the turn: the
-/// same run sends one more request, with the new tools and a note asking the
-/// model to continue, and the model goes on to use them.
-#[tokio::test]
-async fn a_widening_during_a_final_answer_continues_the_turn_with_the_new_tools() {
-    let fixture = Fixture::new();
-    let (listener, endpoint) = listener().await;
-    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
-    let (daemon, mut client) = start(&fixture, &store).await;
-    let session = fixture.session(&mut client).await;
-    let run = begin(&mut client, &session).await;
-    let (mut call, first) = request(&listener).await;
-    assert!(!advertised(&first, "write"));
-    set_permissions(&store, AgentPermissions::FULL);
-    say(
-        &mut call,
-        "I can only read files, so I cannot write output.txt.",
-    )
-    .await;
-    let (mut call, second) = request(&listener).await;
-    assert!(advertised(&second, "write") && advertised(&second, "bash"));
-    assert!(!system_prompt(&second).contains("Agent permissions"));
-    assert_eq!(roles(&second), ["user", "assistant", "user"]);
-    assert_eq!(
-        messages(&second)[3]["content"],
-        json!([{"type": "text", "text": CONTINUE}])
-    );
-    let write = json!({"path": "output.txt", "content": "Written.\n"});
-    reply(&mut call, &tool("write-it", "write", write)).await;
-    let (mut call, third) = request(&listener).await;
-    assert_eq!(
-        roles(&third),
-        ["user", "assistant", "user", "assistant", "tool"]
-    );
-    say(&mut call, "Wrote output.txt.").await;
-    assert_eq!(
-        finished_run(&mut client, run.id).await.state,
-        RunState::Completed
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.cwd.join("output.txt")).unwrap(),
-        "Written.\n"
-    );
-    let nodes = history(&mut client, session.active_branch).await;
-    assert_eq!(count(&nodes, is_note), 1);
-    daemon.stop().await;
+/// The agent record of `child` once it reaches `state`.
+async fn child_at(client: &mut Client, child: AgentId, state: AgentState) -> AgentRecord {
+    bounded(async {
+        loop {
+            let ServerResult::Agent(record) =
+                ask(client, ClientAction::GetAgent { agent_id: child }).await
+            else {
+                panic!("expected the child");
+            };
+            if record.state == state {
+                return *record;
+            }
+            assert!(!record.state.is_terminal(), "{record:?}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
-/// A goal attempt's report written during a widening ends the attempt as
-/// the model wrote it; the goal's next attempt is told of the change.
+/// A child's final answer written while the settings widen is its result:
+/// its turn ends there, with no further request and no note, so its parent
+/// gets the findings.
 #[tokio::test]
-async fn a_goal_report_written_during_a_widening_ends_its_attempt() {
+async fn a_childs_final_answer_written_during_a_widening_is_its_result() {
+    const FINDINGS: &str = "FINDINGS: the fixture has three files and all checks pass.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let store = saved(&fixture, endpoint, NO_SHELL);
     let (daemon, mut client) = start(&fixture, &store).await;
-    let session = fixture.session(&mut client).await;
-    create_goal(
-        &mut client,
-        &session,
-        "Write summary.txt with a one-line summary.",
-    )
-    .await;
-    let (mut call, _) = request(&listener).await;
-    set_permissions(&store, AgentPermissions::FULL);
-    let report =
-        "I could not write summary.txt.\n```quip-goal\n{\"revision\":1,\"criteria\":{}}\n```";
-    say(&mut call, report).await;
-    let (_call, next) = request(&listener).await;
-    assert!(advertised(&next, "write"));
-    let messages = messages(&next);
-    let [.., answer, note] = messages else {
-        panic!("expected the report and a note: {next}");
+    let parent = fixture.session(&mut client).await;
+    let spawn = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent.id,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            objective: "Check the fixture.".into(),
+            model: None,
+            name: None,
+            permissions: None,
+            workspace: Some(AgentWorkspaceChoice::Shared),
+        })),
     };
-    assert_eq!(answer["content"], report);
-    assert_eq!(note["content"], json!([{"type": "text", "text": WIDENED}]));
+    let ServerResult::AgentCommand(receipt) =
+        ask(&mut client, ClientAction::AgentCommand(Box::new(spawn))).await
+    else {
+        panic!("expected a spawn receipt");
+    };
+    let AgentCommandResult::Agent(child) = receipt.result else {
+        panic!("expected a child");
+    };
+    let (mut call, first) = request(&listener).await;
+    assert!(!advertised(&first, "bash"));
+    set_permissions(&store, AgentPermissions::FULL);
+    say(&mut call, FINDINGS).await;
+
+    let completed = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(completed.result.unwrap().summary, FINDINGS);
+    let nodes = history(&mut client, child.branch_id).await;
+    let answers: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => {
+                Some(message.content.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, [vec![ContentBlock::text(FINDINGS)]]);
+    assert_eq!(count(&nodes, is_note), 0);
+    assert_eq!(count(&nodes, is_edit), 0);
     daemon.stop().await;
 }

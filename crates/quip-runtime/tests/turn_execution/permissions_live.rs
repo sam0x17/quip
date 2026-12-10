@@ -10,7 +10,7 @@ use quip_runtime::{
     settings::{ExtensionSettings, McpServerSettings},
 };
 
-const NO_SHELL: AgentPermissions = AgentPermissions {
+pub(super) const NO_SHELL: AgentPermissions = AgentPermissions {
     shell: false,
     ..AgentPermissions::FULL
 };
@@ -176,50 +176,6 @@ pub(super) fn assert_widened(patches: &[&SystemPatch]) {
     assert!(widening.text.is_none());
 }
 
-/// Whether `request` continues a final answer written during a widening.
-fn is_continuation(request: &Value) -> bool {
-    request["messages"]
-        .as_array()
-        .and_then(|messages| messages.last())
-        .and_then(|last| last["content"][0]["text"].as_str())
-        .is_some_and(|text| {
-            text.starts_with("[Quip] Agent permissions changed while you were writing")
-        })
-}
-
-/// A chat that held the only inference slot when the settings widened. Its
-/// final answer was written during the widening, so it continues its turn
-/// once, in whichever order the slot goes.
-#[derive(Default)]
-struct Busy {
-    continued: bool,
-}
-
-impl Busy {
-    /// The next request of another chat. The busy chat's continuation is
-    /// answered on the way.
-    async fn past(&mut self, listener: &TcpListener) -> (TcpStream, Value) {
-        loop {
-            let (mut call, request) = request(listener).await;
-            if !is_continuation(&request) {
-                return (call, request);
-            }
-            assert!(!self.continued, "one continuation: {request}");
-            self.continued = true;
-            say(&mut call, "OK").await;
-        }
-    }
-
-    /// Answers the continuation, unless it came already.
-    async fn finish(self, listener: &TcpListener) {
-        if !self.continued {
-            let (mut call, request) = request(listener).await;
-            assert!(is_continuation(&request), "{request}");
-            say(&mut call, "OK").await;
-        }
-    }
-}
-
 /// A regression guard for checks that predate the re-check before each
 /// request: the tool dispatch check and the turn loop's own patch.
 #[tokio::test]
@@ -276,9 +232,8 @@ async fn a_widening_while_queued_behind_another_chat_reaches_its_first_request()
     queued_for_model(&mut client, run.id).await;
     set_permissions(&store, AgentPermissions::FULL);
     say(&mut busy_call, "Done.").await;
-    let mut busy_turn = Busy::default();
 
-    let (mut call, first) = busy_turn.past(&listener).await;
+    let (mut call, first) = request(&listener).await;
     assert!(advertised(&first, "write") && advertised(&first, "bash"));
     assert_widened(&system_patches(
         &history(&mut client, queued.active_branch).await,
@@ -292,13 +247,12 @@ async fn a_widening_while_queued_behind_another_chat_reaches_its_first_request()
         ),
     )
     .await;
-    let (mut call, _) = busy_turn.past(&listener).await;
+    let (mut call, _) = request(&listener).await;
     say(&mut call, "Saved.").await;
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
     );
-    busy_turn.finish(&listener).await;
     assert_eq!(
         finished_run(&mut client, busy_run.id).await.state,
         RunState::Completed
@@ -361,9 +315,8 @@ async fn a_widening_while_a_goal_attempt_is_queued_reaches_its_first_request() {
     queued_for_model(&mut client, attempt).await;
     set_permissions(&store, AgentPermissions::FULL);
     say(&mut busy_call, "Done.").await;
-    let mut busy_turn = Busy::default();
 
-    let (mut call, first) = busy_turn.past(&listener).await;
+    let (mut call, first) = request(&listener).await;
     assert!(first.to_string().contains(objective));
     assert!(advertised(&first, "write"));
     assert_widened(&system_patches(
@@ -378,7 +331,7 @@ async fn a_widening_while_a_goal_attempt_is_queued_reaches_its_first_request() {
         ),
     )
     .await;
-    let (mut call, second) = busy_turn.past(&listener).await;
+    let (mut call, second) = request(&listener).await;
     assert!(advertised(&second, "write"));
     assert_eq!(
         fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
@@ -389,7 +342,6 @@ async fn a_widening_while_a_goal_attempt_is_queued_reaches_its_first_request() {
     assert!(!tools[0].outcome.as_ref().unwrap().is_error);
     say(&mut call, "Wrote summary.txt.").await;
     finished_run(&mut client, attempt).await;
-    busy_turn.finish(&listener).await;
     assert_eq!(
         finished_run(&mut client, busy_run.id).await.state,
         RunState::Completed

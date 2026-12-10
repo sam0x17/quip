@@ -294,13 +294,9 @@ were. After a change, the model's next request says what changed in one line,
 such as `[Quip] Agent permissions changed. Now allowed: file writes, shell
 commands.` Mid-turn the line ends the last tool result, so no user message
 enters the turn and the model's replayed reasoning stays in its requests; at
-the start of a turn it follows your message as a hidden note. If you widen the
-permissions while the model writes a final answer without tool calls, the turn
-goes on for one more request, which asks the model to continue if it stopped
-for lack of them and otherwise to reply "OK". A steering message you sent
-meanwhile is answered first; a follow-up waits for the turn to end, as usual.
-The turn goes on once for each set the permissions widen to, and never after a
-narrowing or a goal report, which the goal settles as written.
+the start of a turn it follows your message as a hidden note. A final answer
+the model wrote while you changed them still ends its turn, so a child's result,
+`quip -p` and `/copy` keep that answer, and the next turn carries the note.
 
 Each turn reloads the skills its chat loaded whose files changed. A turn whose
 permissions allow no file reads offers no `load_skill` and reads no skill file:

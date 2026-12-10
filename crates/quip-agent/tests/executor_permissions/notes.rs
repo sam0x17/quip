@@ -110,7 +110,7 @@ const SUB_AGENTS: &str = " Sub-agents you start without a permissions argument g
 
 /// Coordinated-agent tools, which a chat that can start sub-agents has. The
 /// scripted models here never call them.
-pub(super) struct NoAgents;
+struct NoAgents;
 
 impl CoordinatedTools for NoAgents {
     fn call<'a>(
@@ -256,8 +256,7 @@ async fn a_restricted_chat_is_told_what_its_permissions_allow_and_what_restricts
 }
 
 /// The note of a widening from research settings to full access.
-pub(super) const WIDENED: &str =
-    "[Quip] Agent permissions changed. Now allowed: file writes, shell commands.";
+const WIDENED: &str = "[Quip] Agent permissions changed. Now allowed: file writes, shell commands.";
 
 /// A streamed response with `thinking`, when given, and `calls`.
 fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8> {
@@ -280,16 +279,16 @@ fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8>
     .concat()
 }
 
-pub(super) fn messages(request: &Value) -> &[Value] {
+fn messages(request: &Value) -> &[Value] {
     request["messages"].as_array().unwrap()
 }
 
-pub(super) fn system_prompt(request: &Value) -> &str {
+fn system_prompt(request: &Value) -> &str {
     messages(request)[0]["content"].as_str().unwrap()
 }
 
 /// The roles of a request's messages after its system prompt.
-pub(super) fn roles(request: &Value) -> Vec<&str> {
+fn roles(request: &Value) -> Vec<&str> {
     messages(request)[1..]
         .iter()
         .map(|message| message["role"].as_str().unwrap())
@@ -298,7 +297,7 @@ pub(super) fn roles(request: &Value) -> Vec<&str> {
 
 /// The custom messages carrying notes, and the context edits, in the
 /// journal.
-pub(super) fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<ConversationNode>) {
+fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<ConversationNode>) {
     let history = fixture.history();
     let notes = history
         .iter()
@@ -313,7 +312,7 @@ pub(super) fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<
 }
 
 /// Runs the fixture's turn against `script`, which plays the model.
-pub(super) async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = T>) -> T {
+async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = T>) -> T {
     let (outcome, result) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             fixture
@@ -329,7 +328,7 @@ pub(super) async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = 
 }
 
 /// A new root chat under research settings.
-pub(super) fn research_chat(model: &ScriptedModel) -> (Fixture, Ceiling) {
+fn research_chat(model: &ScriptedModel) -> (Fixture, Ceiling) {
     let mut fixture = Fixture::with_system(model.endpoint.clone(), false);
     fixture.executor.permissions = Some(AgentPermissions::FULL);
     let ceiling = Ceiling::install(&mut fixture, AgentPermissions::RESEARCH);
@@ -439,19 +438,21 @@ async fn notes_in_a_turn_keep_its_reasoning_replayed() {
     assert!(!tool_names(&third).contains("bash"));
 }
 
-/// A widening between turns is noted in the next turn's first request,
-/// after the user's message, in a hidden custom message; a turn with no
-/// change has no note.
+/// A widening while the model writes its final answer leaves that answer
+/// the end of its turn, with no further request. The next turn's first
+/// request notes it after the user's message, in a hidden custom message; a
+/// turn with no change has no note.
 #[tokio::test]
-async fn a_widening_between_turns_is_noted_after_the_next_user_message() {
+async fn a_widening_during_a_final_answer_is_noted_after_the_next_user_message() {
     let mut model = ScriptedModel::start(false).await;
     let (mut fixture, ceiling) = research_chat(&model);
     run_turn(&fixture, async {
         let (stream, _) = model.next().await;
+        ceiling.set(AgentPermissions::FULL);
         say(stream, "I can only read files.").await;
     })
     .await;
-    ceiling.set(AgentPermissions::FULL);
+    assert!(notes_and_edits(&fixture).0.is_empty());
     crate::skill_execution::begin_followup(&mut fixture, "Write it now.");
     let first = run_turn(&fixture, async {
         let (stream, first) = model.next().await;

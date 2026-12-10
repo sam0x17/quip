@@ -26,8 +26,8 @@ pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 pub use model::{ImageSizes, context_costs};
 use model::{has_partial, is_capacity};
+use notice::Notice;
 pub use notice::PERMISSIONS_NOTE;
-use notice::{Notice, Told};
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -265,7 +265,7 @@ impl Executor {
         let mut mail_staged = false;
         let mut steering_checked = false;
         let mut notice = Notice::default();
-        'turn: loop {
+        loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
             }
@@ -574,20 +574,8 @@ impl Executor {
                 };
                 // Where no tool call is pending, and before costs and the
                 // request are computed from the context.
-                if self
-                    .tell(lease, &mut loaded, &mut notice, prepared_permissions)
-                    .await?
-                    == Told::Finish
-                {
-                    drop(permit);
-                    match self.final_input(lease).await? {
-                        None => {
-                            steering_checked = true;
-                            continue 'turn;
-                        }
-                        Some(outcome) => return Ok(outcome),
-                    }
-                }
+                self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
+                    .await?;
                 let costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
@@ -803,9 +791,6 @@ impl Executor {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                     }
                     let has_tools = !response.tool_calls.is_empty();
-                    // A widening that arrived while the model wrote a final
-                    // answer gives the turn one more request.
-                    let continues = !has_tools && self.continues(&mut notice, &response.text);
                     let mut message =
                         match bridge::assistant_message(response, provider.profile().model.clone())
                         {
@@ -833,10 +818,15 @@ impl Executor {
                         .await?;
                     mail_staged = false;
                     steering_checked = false;
-                    if !has_tools && !continues {
-                        match self.final_input(lease).await? {
-                            None => steering_checked = true,
-                            Some(outcome) => return Ok(outcome),
+                    if !has_tools {
+                        match self.journal.advance_input(lease, true).await? {
+                            quip_store::InputAdvance::Appended => steering_checked = true,
+                            quip_store::InputAdvance::Finished(run) => return Self::completed(run),
+                            quip_store::InputAdvance::Empty => {
+                                return Err(ExecutorError::Invariant(
+                                    "final input boundary returned no run".into(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -859,18 +849,6 @@ impl Executor {
                     };
                 }
             }
-        }
-    }
-
-    /// Takes queued input where the turn would end, or ends it. Returns how
-    /// it ended, or `None` when queued input goes on with it.
-    async fn final_input(&self, lease: RunLease) -> Result<Option<TurnOutcome>, ExecutorError> {
-        match self.journal.advance_input(lease, true).await? {
-            quip_store::InputAdvance::Appended => Ok(None),
-            quip_store::InputAdvance::Finished(run) => Self::completed(run).map(Some),
-            quip_store::InputAdvance::Empty => Err(ExecutorError::Invariant(
-                "final input boundary returned no run".into(),
-            )),
         }
     }
 
