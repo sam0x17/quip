@@ -74,6 +74,18 @@ pub enum CapacitySource {
     User,
 }
 
+/// How a destination sizes images, for the image cost formula. Nothing
+/// exports images yet, so export targets leave it unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageTier {
+    /// Claude 4.7 and later: up to 2,576 px on the long edge.
+    AnthropicHighRes,
+    /// Earlier Claude models: up to 1,568 px on the long edge.
+    AnthropicStandard,
+    OpenAi,
+}
+
 /// What a destination can hold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetCapacity {
@@ -86,6 +98,10 @@ pub struct TargetCapacity {
     /// The most history items the destination accepts (Codex only).
     pub item_cap: Option<u32>,
     pub counter: TokenCounter,
+    /// How images are sized; `None` while images are exported as text
+    /// placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tier: Option<ImageTier>,
     pub source: CapacitySource,
 }
 
@@ -556,6 +572,7 @@ mod tests {
             first_turn_tokens: QUIP_FIRST_TURN_TOKENS,
             item_cap: None,
             counter: TokenCounter::QuipConservative,
+            image_tier: None,
             source: CapacitySource::ChatCeiling,
         }
     }

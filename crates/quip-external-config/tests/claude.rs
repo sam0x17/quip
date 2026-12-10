@@ -394,3 +394,72 @@ fn auto_compact_window_env_beats_settings_and_managed_beats_user() {
     );
     assert_eq!(capped_by_disable.working, 200_000);
 }
+
+#[test]
+fn claude_export_capacity_matches_the_worked_budgets() {
+    use quip_external_config::capacity::{CapacityTarget, target_capacity};
+    use quip_types::{BudgetError, CapacitySource, FitPolicy, TokenCounter};
+
+    let budget = |window: &claude::windows::ClaudeWindow| {
+        FitPolicy::default().budget(&target_capacity(CapacityTarget::Claude(window)))
+    };
+    let one_m = window_for("opus", "", "", &[]);
+    let capacity = target_capacity(CapacityTarget::Claude(&one_m));
+    assert_eq!(
+        (
+            capacity.limit_tokens,
+            capacity.overhead_tokens,
+            capacity.first_turn_tokens,
+            capacity.item_cap,
+            capacity.image_tier,
+        ),
+        (367_000, 30_000, 16_000, None, None)
+    );
+    assert_eq!(capacity.counter, TokenCounter::ClaudeEstimate);
+    assert_eq!(capacity.source, CapacitySource::Table);
+    assert_eq!(budget(&one_m), Ok(160_500));
+
+    let small = window_for("claude-haiku-4-5", "", "", &[]);
+    assert_eq!(budget(&small), Ok(60_500));
+    let disabled = window_for("opus", "", "", &[("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")]);
+    assert_eq!(budget(&disabled), Ok(60_500));
+
+    let wide = window_for(
+        "opus",
+        "",
+        "",
+        &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000")],
+    );
+    assert_eq!(budget(&wide), Ok(460_500));
+    assert_eq!(
+        target_capacity(CapacityTarget::Claude(&wide)).source,
+        CapacitySource::Env
+    );
+    let setting = window_for("opus", r#"{"autoCompactWindow":300000}"#, "", &[]);
+    assert_eq!(
+        target_capacity(CapacityTarget::Claude(&setting)).source,
+        CapacitySource::Setting
+    );
+
+    // Fill and an explicit budget (D-3).
+    let capacity = target_capacity(CapacityTarget::Claude(&one_m));
+    assert_eq!(
+        FitPolicy::with_fill(0.8, None).unwrap().budget(&capacity),
+        Ok(256_800)
+    );
+    assert_eq!(
+        FitPolicy::with_fill(0.5, Some(50_000))
+            .unwrap()
+            .budget(&capacity),
+        Ok(50_000)
+    );
+
+    // A window that leaves under 8,192 usable tokens is too small.
+    let tiny = window_for(
+        "some-gateway-model",
+        "",
+        "",
+        &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "85000")],
+    );
+    assert!(matches!(budget(&tiny), Err(BudgetError::TooSmall { .. })));
+}

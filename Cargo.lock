@@ -1824,6 +1824,7 @@ dependencies = [
 name = "quip-external-config"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "quip-types",
  "serde",
  "serde_json",
  "tempfile",

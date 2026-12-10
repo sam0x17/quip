@@ -83,6 +83,7 @@ pub fn quip_capacity(
         } else {
             TokenCounter::QuipConservative
         },
+        image_tier: None,
         source: CapacitySource::ChatCeiling,
     }
 }

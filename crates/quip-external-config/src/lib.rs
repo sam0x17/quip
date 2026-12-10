@@ -10,6 +10,7 @@
 //! credentials are skipped unread, and parse errors are reduced to
 //! [`ConfigError`] values that never carry source text.
 
+pub mod capacity;
 pub mod claude;
 pub mod codex;
 mod error;
