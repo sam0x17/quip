@@ -5,6 +5,9 @@ pub mod filename;
 pub mod index;
 pub mod read;
 pub mod summary;
+pub mod write;
+
+pub use write::rollout_path;
 
 use std::path::{Path, PathBuf};
 

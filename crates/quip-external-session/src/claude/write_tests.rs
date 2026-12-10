@@ -1,6 +1,6 @@
 use super::*;
 use crate::claude::read::{self, Body, ImageSource, ReadOptions, ResultBlock};
-use crate::golden;
+use crate::test_support::{Rng, golden};
 use serde_json::json;
 
 const SESSION: &str = "5b0e8c1e-2f4a-4c1e-9a53-0d6f2c7e9b11";
@@ -137,11 +137,11 @@ fn every_block() -> Vec<Entry> {
 
 #[test]
 fn goldens_cover_both_shapes_and_every_block_type() {
-    golden::check(
+    golden(
         "claude/verbatim.jsonl",
         &render(&header(), &verbatim()).unwrap().bytes,
     );
-    golden::check(
+    golden(
         "claude/compacted.jsonl",
         &render(&header(), &compacted()).unwrap().bytes,
     );
@@ -150,7 +150,7 @@ fn goldens_cover_both_shapes_and_every_block_type() {
     sdk.title = None;
     sdk.version = None;
     sdk.git_branch = None;
-    golden::check(
+    golden(
         "claude/blocks.jsonl",
         &render(&sdk, &every_block()).unwrap().bytes,
     );
@@ -397,44 +397,6 @@ fn validation_failures_name_the_entry_without_content() {
         render(&relative, &verbatim()).unwrap_err(),
         WriteError::CwdNotAbsolute
     );
-}
-
-/// SplitMix64: a small seeded generator for the property tests.
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub(crate) fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    pub(crate) fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    pub(crate) fn below(&mut self, bound: u64) -> u64 {
-        self.next() % bound
-    }
-
-    pub(crate) fn chance(&mut self, percent: u64) -> bool {
-        self.below(100) < percent
-    }
-
-    /// Text with the characters JSON has to escape, multi-byte ones, and
-    /// backticks, never empty or blank.
-    pub(crate) fn text(&mut self) -> String {
-        const PIECES: [&str; 12] = [
-            "word", " ", "\n", "\"q\"", "\\", "tab\t", "é", "日本", "```", "🙂", "<tag>", "\u{7f}",
-        ];
-        let mut text = String::from("t");
-        for _ in 0..self.below(12) {
-            text.push_str(PIECES[self.below(PIECES.len() as u64) as usize]);
-        }
-        text
-    }
 }
 
 fn random_session(rng: &mut Rng, case: u64) -> Vec<Entry> {

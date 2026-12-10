@@ -14,11 +14,11 @@ pub mod claude;
 pub mod codex;
 mod de;
 pub mod fs;
-#[cfg(test)]
-mod golden;
 pub mod lines;
 pub mod sanitize;
 pub mod scan;
+#[cfg(test)]
+mod test_support;
 
 pub use civil::{LocalDateTime, format_rfc3339_ms, parse_rfc3339_ms};
 
