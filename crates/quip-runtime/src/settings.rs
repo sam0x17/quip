@@ -18,7 +18,8 @@ pub(crate) use store::{SettingsActivation, SetupSettings};
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
+    ContextPreferences, GoalPreferences, ImagePreferences, SecurityPreferences,
+    ThinkingPreferences, UiPreferences, UntrustedContent,
 };
 use quip_types::{DaemonIdentity, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,9 @@ pub struct Settings {
     pub ui: UiPreferences,
     #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
     pub images: ImagePreferences,
+    /// Prompt-injection defenses; written only when not the default.
+    #[serde(default, skip_serializing_if = "SecurityPreferences::is_default")]
+    pub security: SecurityPreferences,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +149,7 @@ impl Default for Settings {
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
+            security: SecurityPreferences::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -840,6 +845,7 @@ impl Settings {
         replay_thinking: bool,
     ) {
         config.custom_system_prompt = self.system_prompt.clone();
+        config.security = self.security;
         config.agents = self.agents;
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;

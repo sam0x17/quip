@@ -232,6 +232,13 @@ pub struct Executor {
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
+    /// `[security]`, sampled before each model request and each tool
+    /// dispatch, so a change applies at the next check. `None` turns every
+    /// defense off (the 0.1.0 request bytes).
+    pub security: Option<Arc<dyn Fn() -> SecurityPreferences + Send + Sync>>,
+    /// The secret behind delimiter IDs. `None` uses a key made for this
+    /// process, so IDs change after a restart.
+    pub marker_key: Option<crate::untrusted::MarkerKey>,
 }
 
 pub struct LoadedContext {
@@ -358,6 +365,7 @@ impl Executor {
         }
         let mut image_sizes = ImageSizes::default();
         let mut initialized_permissions = None;
+        let mut initialized_security = None;
         let mut skills_refreshed = false;
         let mut steering_checked = false;
         // Set when unread mail continued the run at a final boundary, until
@@ -385,6 +393,7 @@ impl Executor {
                 Err(error) => return Err(error),
             };
             let permissions = self.current_permissions();
+            let security = self.current_security();
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -409,7 +418,9 @@ impl Executor {
                         .await;
                 }
             }
-            if initialized_permissions != Some(permissions) {
+            if initialized_permissions != Some(permissions)
+                || initialized_security != Some(security)
+            {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -420,6 +431,7 @@ impl Executor {
                     }
                 };
                 self.custom_prompt_patch(&loaded.projection, &mut patch);
+                untrusted_section_patch(&loaded.projection, &mut patch, &security);
                 let previous_goal = loaded
                     .projection
                     .system
@@ -440,6 +452,7 @@ impl Executor {
                 }
                 self.tool_scope_patch(&loaded.projection, &mut patch, permissions);
                 initialized_permissions = Some(permissions);
+                initialized_security = Some(security);
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -766,6 +779,7 @@ impl Executor {
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                self.mark_options(&mut options, &security, provider);
                 let request =
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
@@ -1227,6 +1241,39 @@ impl Executor {
         }
     }
 
+    /// `[security]` now: the sampler's value, or every defense off.
+    pub(crate) fn current_security(&self) -> SecurityPreferences {
+        self.security
+            .as_ref()
+            .map_or(SecurityPreferences::OFF, |current| current())
+    }
+
+    fn marker_key(&self) -> crate::untrusted::MarkerKey {
+        static PROCESS_KEY: std::sync::OnceLock<crate::untrusted::MarkerKey> =
+            std::sync::OnceLock::new();
+        self.marker_key.clone().unwrap_or_else(|| {
+            PROCESS_KEY
+                .get_or_init(crate::untrusted::MarkerKey::random)
+                .clone()
+        })
+    }
+
+    /// Adds data marking and control-token neutralisation to a request's
+    /// options under `[security]`.
+    fn mark_options(
+        &self,
+        options: &mut RequestOptions,
+        security: &SecurityPreferences,
+        provider: &OpenAiProvider,
+    ) {
+        options.marking = crate::untrusted::Marking::from_preferences(security, &self.marker_key());
+        options.control_tokens = if security.marks() {
+            provider.profile().control_tokens
+        } else {
+            None
+        };
+    }
+
     fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
         let previous = projection
             .system
@@ -1240,6 +1287,27 @@ impl Executor {
                 .sections
                 .push(("custom_prompt".into(), desired.cloned()));
         }
+    }
+}
+
+/// Reconciles the `untrusted_data` section with `[security]`.
+fn untrusted_section_patch(
+    projection: &NativeProjection,
+    patch: &mut SystemPatch,
+    security: &SecurityPreferences,
+) {
+    let name = crate::untrusted::SECTION_NAME;
+    let previous = projection
+        .system
+        .sections
+        .iter()
+        .find(|(section, _)| section == name)
+        .map(|(_, value)| value.as_str());
+    let desired = security
+        .section()
+        .then(|| crate::untrusted::section_text(security.marks()));
+    if previous != desired.as_deref() {
+        patch.sections.push((name.into(), desired));
     }
 }
 

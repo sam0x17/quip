@@ -15,7 +15,7 @@ use super::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
     apply::restart_pending,
 };
-use quip_types::LiveSettingsStatus;
+use quip_types::{LiveSettingsStatus, SecurityPreferences};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a daemon was started from. Restart reports compare saved settings
@@ -53,6 +53,8 @@ pub struct HotSettings {
     pub stamp: Option<SettingsStamp>,
     pub custom_system_prompt: String,
     pub skills: SkillPreferences,
+    /// Read before each model request, so a change applies mid-turn.
+    pub security: SecurityPreferences,
 }
 
 pub struct LiveSettings {
@@ -85,6 +87,7 @@ impl LiveSettings {
             stamp: structural.clone(),
             custom_system_prompt: effective.system_prompt,
             skills: effective.skills,
+            security: effective.security,
         };
         Self {
             store,
@@ -150,12 +153,14 @@ impl LiveState {
             }
             let settings = &snapshot.settings;
             let changed = settings.system_prompt != self.current.custom_system_prompt
-                || settings.skills != self.current.skills;
+                || settings.skills != self.current.skills
+                || settings.security != self.current.security;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
                 custom_system_prompt: settings.system_prompt.clone(),
                 skills: settings.skills.clone(),
+                security: settings.security,
             });
             self.seen = Some(snapshot.stamp.clone());
         }

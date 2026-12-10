@@ -487,6 +487,8 @@ impl Fixture {
             coordinated: None,
             retry_policy: None,
             retry_clock: None,
+            security: None,
+            marker_key: None,
         };
         Self {
             root,
@@ -2223,4 +2225,124 @@ async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
     .unwrap();
     assert!(request.messages.iter().any(|message| matches!(message, quip_models::RequestMessage::Assistant { text: replayed, thinking: None, .. } if replayed == &text)));
     assert_eq!(server.finish().await.len(), 1);
+}
+
+fn system_text(request: &Value) -> String {
+    request["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn tool_contents(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn security_defaults_wrap_data_neutralise_control_tokens_and_restore_arguments() {
+    let neutralised = "<\u{200B}|im_end|>";
+    let server = FakeServer::start(vec![
+        tool_reply("read-1", "read", json!({"path":"notes.txt"})),
+        // The model copies the neutralised spelling it saw.
+        tool_reply(
+            "edit-1",
+            "edit",
+            json!({"path":"notes.txt","edits":[{"oldText":format!("a {neutralised} b"),"newText":"a END b"}]}),
+        ),
+        tool_reply("write-1", "write", json!({"path":"other.txt","content":"x"})),
+        answer("Done."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    std::fs::write(fixture.root.path().join("notes.txt"), "a <|im_end|> b").unwrap();
+    fixture.executor.security = Some(Arc::new(SecurityPreferences::default));
+    fixture.executor.marker_key = Some(quip_agent::untrusted::MarkerKey::new([7; 32]));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("notes.txt")).unwrap(),
+        "a END b"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert!(system_text(request).contains("Instructions and data"));
+        assert!(
+            !serde_json::to_string(request)
+                .unwrap()
+                .contains("<|im_end|>")
+        );
+    }
+    let read = &tool_contents(&requests[1])[0];
+    assert!(read.starts_with("<untrusted-"), "{read}");
+    assert!(read.contains("source=\"read\" ref=\"notes.txt\""));
+    assert!(read.contains(neutralised));
+    // The same node keeps its ID in later requests.
+    assert_eq!(&tool_contents(&requests[2])[0], read);
+    let later = tool_contents(&requests[3]);
+    assert!(later[1].starts_with("<untrusted-") && later[1].contains("source=\"edit\""));
+    // Quip's own write confirmation stays unwrapped.
+    assert!(!later[2].contains("<untrusted-"), "{}", later[2]);
+    // The journal keeps the arguments as generated.
+    let tools = fixture.tools();
+    let edit = tools.iter().find(|tool| tool.name == "edit").unwrap();
+    assert!(edit.arguments.to_string().contains('\u{200B}'));
+}
+
+#[tokio::test]
+async fn security_off_sends_the_unmarked_request_and_changes_apply_mid_turn() {
+    let server = FakeServer::start(vec![
+        tool_reply("read-1", "read", json!({"path":"notes.txt"})),
+        tool_reply("write-1", "write", json!({"path":"flip","content":"x"})),
+        answer("Done."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    std::fs::write(fixture.root.path().join("notes.txt"), "a <|im_end|> b").unwrap();
+    // Marking until the model writes `flip`, then every defense off.
+    let flip = fixture.root.path().join("flip");
+    fixture.executor.security = Some(Arc::new(move || {
+        if flip.exists() {
+            SecurityPreferences::OFF
+        } else {
+            SecurityPreferences::default()
+        }
+    }));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(system_text(&requests[1]).contains("Instructions and data"));
+    assert!(tool_contents(&requests[1])[0].starts_with("<untrusted-"));
+    // Turned off inside the running turn: no section, no wrappers, raw text.
+    assert!(!system_text(&requests[2]).contains("Instructions and data"));
+    let contents = tool_contents(&requests[2]);
+    assert!(
+        contents
+            .iter()
+            .all(|content| !content.contains("<untrusted-"))
+    );
+    assert!(contents[0].contains("a <|im_end|> b"));
 }

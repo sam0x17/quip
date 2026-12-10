@@ -33,6 +33,9 @@ pub struct ResourceError(&'static str);
 #[derive(Clone, Default)]
 pub struct ProjectResources {
     instructions: String,
+    /// The same sections with `</project_instructions>` in a body escaped,
+    /// so a file cannot close its own tag (prompt-injection defenses on).
+    escaped_instructions: String,
     inventory: ResourceInventory,
     bodies: BTreeMap<String, String>,
 }
@@ -149,6 +152,10 @@ impl ProjectResources {
             let section = format!(
                 "{prefix}<project_instructions path=\"{attribute}\">\n{body}\n</project_instructions>"
             );
+            let escaped = format!(
+                "{prefix}<project_instructions path=\"{attribute}\">\n{}\n</project_instructions>",
+                escape_closing_tag(&body)
+            );
             // Journaled system sections use JSON. Include the escaping overhead
             // so a control-heavy file cannot exhaust the record budget.
             let bytes = serde_json::to_vec(&section)
@@ -160,6 +167,7 @@ impl ProjectResources {
             }
             remaining -= bytes;
             resources.instructions.push_str(&section);
+            resources.escaped_instructions.push_str(&escaped);
             resources.inventory.instructions.push(origin.into_owned());
         }
 
@@ -168,6 +176,12 @@ impl ProjectResources {
 
     pub fn instruction_prompt(&self) -> String {
         self.instructions.clone()
+    }
+
+    /// The instruction prompt with each body's `</project_instructions>`
+    /// escaped by a zero-width space.
+    pub fn escaped_instruction_prompt(&self) -> String {
+        self.escaped_instructions.clone()
     }
 
     pub fn manifest(&self) -> ResourceInventory {
@@ -435,4 +449,13 @@ fn nested_worktree<'a>(ancestors: &[&'a Path]) -> Option<(PathBuf, &'a Path)> {
         .copied()
         .find(|p| fs::canonicalize(p).ok().as_deref() == Some(main))?;
     Some((ancestor.to_owned(), root))
+}
+
+fn escape_closing_tag(body: &str) -> std::borrow::Cow<'_, str> {
+    const TAG: &str = "</project_instructions>";
+    if body.contains(TAG) {
+        std::borrow::Cow::Owned(body.replace(TAG, "</project_instructions\u{200B}>"))
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
 }

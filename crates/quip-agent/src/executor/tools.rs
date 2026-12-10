@@ -97,6 +97,16 @@ impl Executor {
                 .map(Some);
         }
         progress.tool(&tool.call_id, &name, &arguments);
+        // The model saw neutralised control-token spellings and may copy them
+        // into its arguments; the tool gets the raw text. The journal keeps
+        // the arguments as generated.
+        let mut arguments = arguments;
+        if self.current_security().marks() {
+            quip_models::control_tokens::restore_json(
+                &mut arguments,
+                quip_models::control_tokens::QWEN_CONTROL_TOKENS,
+            );
+        }
         let mut context = self.tool_context.clone();
         context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));
         context.process_observer = Arc::new(JournalObserver {

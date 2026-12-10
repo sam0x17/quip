@@ -117,9 +117,22 @@ impl ResourceRoots {
         }
     }
 
-    pub fn instructions(&self, cwd: &Path, config: &Path) -> Result<String, String> {
+    /// With `escape`, a body's `</project_instructions>` cannot close its
+    /// own tag.
+    pub fn instructions_escaped(
+        &self,
+        cwd: &Path,
+        config: &Path,
+        escape: bool,
+    ) -> Result<String, String> {
         ProjectResources::load_instructions(cwd, config, self.pi.as_deref())
-            .map(|resources| resources.instruction_prompt())
+            .map(|resources| {
+                if escape {
+                    resources.escaped_instruction_prompt()
+                } else {
+                    resources.instruction_prompt()
+                }
+            })
             .map_err(|e| e.to_string())
     }
 }

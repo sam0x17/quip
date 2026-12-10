@@ -9,6 +9,7 @@ use super::{
     system::SystemAccumulator,
     user_shell_message,
 };
+use crate::untrusted::{MessageOrigin, Provenance};
 use quip_types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +47,10 @@ pub struct NativeProjection {
     /// carries each, or `None` when the checkpoint summary keeps it.
     #[serde(default)]
     pub import_ends: Vec<Option<usize>>,
+    /// Where each message came from, parallel to `messages`. Runtime only:
+    /// it is derived from node payloads again at each projection.
+    #[serde(skip)]
+    pub provenance: Vec<Provenance>,
 }
 
 /// Staged agent mail that no model response has followed yet: the model has
@@ -115,6 +120,14 @@ impl ProjectionBuilder {
                 _ => None,
             })
             .collect();
+        let editors: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.payload {
+                NodePayload::ContextEdit { target, .. } => Some((*target, node.id)),
+                _ => None,
+            })
+            .collect();
         let mut result = NativeProjection {
             selected_node_ids: self.nodes.iter().map(|node| node.id).collect(),
             sources: Vec::new(),
@@ -127,7 +140,11 @@ impl ProjectionBuilder {
             excerpted_mail: None,
             import_notices: Vec::new(),
             import_ends: Vec::new(),
+            provenance: Vec::new(),
         };
+        // Whether the nodes are inside an import span: between an import
+        // start notice and the end notice.
+        let mut importing = false;
         // A checkpoint that kept a mail node too large to keep whole shows
         // its messages as excerpts.
         let excerpted = match self.nodes.first().map(|node| &node.payload) {
@@ -185,6 +202,7 @@ impl ProjectionBuilder {
                 } if index == 0 => {
                     result.checkpoint_summary = Some(summary.clone());
                     let kept = split_import_notices(summary);
+                    let kept_open = !kept.starts.is_empty() && !kept.end;
                     result
                         .import_notices
                         .extend(kept.starts.into_iter().map(|text| ImportNotice {
@@ -194,6 +212,7 @@ impl ProjectionBuilder {
                     if kept.end {
                         result.import_ends.push(None);
                     }
+                    importing = kept_open;
                     system = SystemAccumulator::default();
                     system.apply(system_checkpoint);
                     if summary.trim().is_empty() {
@@ -242,6 +261,15 @@ impl ProjectionBuilder {
                         node_id: node.id,
                         message_count: 2,
                     });
+                    let origin = if importing {
+                        MessageOrigin::Imported
+                    } else {
+                        MessageOrigin::Mail
+                    };
+                    result.provenance.extend([
+                        Provenance::new(MessageOrigin::Assistant),
+                        Provenance::new(origin),
+                    ]);
                     continue;
                 }
                 NodePayload::ImportedOpaque { .. } => {
@@ -284,6 +312,28 @@ impl ProjectionBuilder {
                         });
                     } else if text == IMPORT_END_NOTICE {
                         result.import_ends.push(Some(result.messages.len()));
+                    }
+                }
+            }
+            if let Some(message) = &message {
+                let mut provenance = Provenance::new(origin_of(node, message, importing));
+                if let Some(editor) = editors.get(&node.id)
+                    && matches!(
+                        node.payload,
+                        NodePayload::Message(_) | NodePayload::CustomMessage { .. }
+                    )
+                {
+                    provenance.edited_by = Some(*editor);
+                }
+                result.provenance.push(provenance);
+                if let NodePayload::CustomMessage { kind, .. } = &node.payload
+                    && kind == IMPORT_BOUNDARY_KIND
+                    && let [ContentBlock::Text { text }] = message.content.as_slice()
+                {
+                    if is_import_start_notice(text) {
+                        importing = true;
+                    } else if text == IMPORT_END_NOTICE {
+                        importing = false;
                     }
                 }
             }
@@ -347,6 +397,40 @@ impl ProjectionBuilder {
         result.issues.extend(issues);
         Ok(result)
     }
+}
+
+/// The origin of a node's message, from its payload, never its content.
+fn origin_of(node: &ConversationNode, message: &Message, importing: bool) -> MessageOrigin {
+    let origin = match &node.payload {
+        NodePayload::Message(_) => match message.role {
+            Role::Assistant => MessageOrigin::Assistant,
+            Role::Tool => MessageOrigin::ToolResult,
+            Role::User | Role::System => MessageOrigin::User,
+        },
+        NodePayload::UserShell(_) => MessageOrigin::UserShell,
+        NodePayload::Compaction { .. } => MessageOrigin::Checkpoint,
+        NodePayload::BranchSummary { .. } => MessageOrigin::BranchSummary,
+        NodePayload::CustomMessage { kind, .. } => {
+            if kind == IMPORT_BOUNDARY_KIND
+                || kind == crate::executor::ANSWER_FRAMING
+                || kind == crate::interchange::import::GOAL_CONTINUE_KIND
+            {
+                MessageOrigin::QuipNotice
+            } else {
+                MessageOrigin::ForeignCustom
+            }
+        }
+        _ => MessageOrigin::QuipNotice,
+    };
+    // Whoever wrote an imported file wrote everything in it, except the
+    // boundary notices Quip writes around it.
+    if importing && origin != MessageOrigin::QuipNotice {
+        if origin == MessageOrigin::Assistant {
+            return MessageOrigin::Assistant;
+        }
+        return MessageOrigin::Imported;
+    }
+    origin
 }
 
 /// How a mail node shows its messages.
