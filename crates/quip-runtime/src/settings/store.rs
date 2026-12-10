@@ -228,8 +228,9 @@ impl SettingsStore {
     /// Sets one leaf of the saved document in place, or removes it when
     /// `value` is `None`. `path` is a dotted TOML key, such as `ui.tui_mode`
     /// or `thinking.models."qwen3.5"`. `value` is read as a TOML literal when
-    /// the settings accept it that way, and otherwise as text. An unchanged
-    /// document keeps its revision.
+    /// the settings accept it that way, and otherwise as text. A default the
+    /// serializer leaves out removes the key instead, as `None` does. An
+    /// unchanged document keeps its revision.
     pub fn set(
         &self,
         expected: &SettingsStamp,
@@ -611,14 +612,38 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
         return Ok(removed);
     };
     let text = || edit(Some(toml_edit::value(value)));
-    match value.parse::<toml_edit::Value>() {
+    let set = match value.parse::<toml_edit::Value>() {
         // `true` for a prompt is text; `false` for a switch is a literal.
         Ok(mut literal) => {
             literal.decor_mut().clear();
             edit(Some(Item::Value(literal))).or_else(|error| text().map_err(|_| error))
         }
         Err(_) => text(),
+    }?;
+    // A value the serializer leaves out is a default that an older build may
+    // not know as a key, such as `skills.builtin = true`, so it is removed
+    // rather than written, as a whole-document save would.
+    let settings = Settings::from_toml(&set)?;
+    if omitted(&settings.to_toml()?, &keys)? {
+        let removed = edit(None)?;
+        if Settings::from_toml(&removed)? == settings {
+            return Ok(removed);
+        }
     }
+    Ok(set)
+}
+
+/// Whether the serialized `document` leaves out the key at `path`.
+fn omitted(document: &str, path: &[toml_edit::Key]) -> SettingsResult<bool> {
+    let document = parse_document(document)?;
+    let mut item = document.as_item();
+    for key in path {
+        match item.get(key.get()) {
+            Some(child) => item = child,
+            None => return Ok(true),
+        }
+    }
+    Ok(false)
 }
 
 fn absolute(path: &Path) -> SettingsResult<PathBuf> {
@@ -999,6 +1024,32 @@ mod cache_tests {
             set_leaf(base, "context.reserve_tokens", None).unwrap(),
             base
         );
+    }
+
+    /// `settings set` leaves out a default the serializer leaves out, so a
+    /// switch turned back on does not add a key older builds refuse.
+    #[test]
+    fn set_removes_a_default_the_serializer_leaves_out() {
+        let base = "schema_version = 1\nrevision = 2\nsystem_prompt = \"old\"\n\n[execution]\nmode = \"journal_only\"\n\n# Keep this comment.\n[skills]\nbuiltin = false\n";
+        let on = set_leaf(base, "skills.builtin", Some("true")).unwrap();
+        assert_eq!(
+            on,
+            "schema_version = 1\nrevision = 2\nsystem_prompt = \"old\"\n\n[execution]\nmode = \"journal_only\"\n\n# Keep this comment.\n[skills]\n"
+        );
+        assert!(Settings::from_toml(&on).unwrap().skills.builtin);
+        assert_eq!(set_leaf(&on, "skills.builtin", Some("true")).unwrap(), on);
+        let off = set_leaf(&on, "skills.builtin", Some("false")).unwrap();
+        assert!(off.ends_with("[skills]\nbuiltin = false\n"), "{off}");
+        // A default table is not created for a default value.
+        assert_eq!(
+            set_leaf(base, "context.auto_compaction", Some("true")).unwrap(),
+            base
+        );
+        // Defaults the serializer writes are still written.
+        let cleared = set_leaf(base, "system_prompt", Some("\"\"")).unwrap();
+        assert!(cleared.contains("system_prompt = \"\"\n"), "{cleared}");
+        let skills = set_leaf(base, "skills.codex", Some("true")).unwrap();
+        assert!(skills.contains("codex = true"), "{skills}");
     }
 
     #[test]

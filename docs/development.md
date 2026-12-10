@@ -152,6 +152,9 @@ configuration can also use `kind = "environment"` and a variable `name`.
 quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
 `5`, `"text"`) when the setting accepts it, and otherwise as text.
 `settings set PATH --unset` removes the key, which returns it to its default.
+Setting a key to a default the file leaves out, such as
+`settings set skills.builtin true`, removes it too, so a build that does not
+know the key still reads the file.
 It refuses a path that names a table, such as `mcp` or `agents`, so that a
 whole table and its comments are never removed by accident, and a path that
 names no setting, so that a misspelled key does not report success.
@@ -1766,6 +1769,9 @@ accepts (`name`, `description`, `license`, `compatibility`, string
 `metadata`). `builtin = false` stops both the writing and the offering, and
 `disabled_skills = ["conversation-transfer"]` hides it alone. Like the other
 roots, it is searched only for chats whose captured environment has `HOME`.
+The key is written only while it is `false`. A build from before the built-in
+skills refuses a file that has it, so turn it back on, or remove it, before
+rolling back to one.
 
 ### Project instructions and prompt templates
 
