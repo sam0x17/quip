@@ -1,10 +1,16 @@
 //! Tool selection: Pi's `--tools`, `--exclude-tools`, `--no-tools`,
-//! `--no-builtin-tools` and `--no-mcp` intent for one chat, and the global
-//! `[tools]` settings table.
+//! `--no-builtin-tools` and `--no-mcp` intent for one chat, the global
+//! `[tools]` settings table, and the filter that combines them for a chat and
+//! its ancestors.
 //!
 //! An entry without `*` matches only that exact name. An entry with `*` is
 //! anchored at both ends and each `*` matches any run of characters. Matching
 //! is case-sensitive, and an unknown name matches nothing.
+//!
+//! Quip's seven built-in tools are all enabled by default. Agent, Git, MCP,
+//! Lightpanda and native extension tools are extension-class: like Pi's
+//! extension tools, they stay enabled unless an allowlist or an exclusion
+//! filters them.
 
 use crate::Revision;
 use serde::{Deserialize, Serialize};
@@ -13,11 +19,17 @@ use std::collections::BTreeSet;
 /// Quip's built-in tools. Pi enables only the first four by default; Quip
 /// enables all seven.
 pub const BUILTIN_TOOL_NAMES: [&str; 7] = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+/// Enabled with `read` or `bash`, unless excluded or selected explicitly.
+pub const LOAD_SKILL_TOOL: &str = "load_skill";
+/// Never disabled for a child chat, so a child can always reach its parent.
+/// A chat that may spawn keeps them too, so it can answer its children.
+pub const CHANNEL_TOOLS: &[&str] = &["agent_send", "agent_wait", "agent_list", "agent_result"];
 /// The most entries one tool list may hold.
 pub const MAX_TOOL_ENTRIES: usize = 256;
 /// The longest tool list entry, in bytes.
 pub const MAX_TOOL_ENTRY_BYTES: usize = 256;
 
+const AGENT_SPAWN_TOOL: &str = "agent_spawn";
 const DEFAULT_NAMES_BUILT_IN: &str = concat!(
     "tools.default names built-in tools (read, bash, edit, write, grep, find, ls); ",
     "use tools.exclude for other tools"
@@ -75,6 +87,44 @@ pub struct ToolFlagRecord {
     pub flags: ToolFlags,
 }
 
+/// Tool families whose definitions come from servers or processes the daemon
+/// starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolFamily {
+    /// Configured MCP servers: `mcp__` names other than Lightpanda's.
+    Mcp,
+    /// Lightpanda's browser tools: `mcp__lightpanda__`.
+    Browser,
+    /// Native extensions: `ext__`.
+    Extension,
+}
+
+impl ToolFamily {
+    pub const ALL: [Self; 3] = [Self::Mcp, Self::Browser, Self::Extension];
+
+    /// The prefix every name in the family starts with. A Lightpanda name
+    /// also starts with the MCP prefix but belongs only to [`Self::Browser`].
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp__",
+            Self::Browser => "mcp__lightpanda__",
+            Self::Extension => "ext__",
+        }
+    }
+
+    pub fn of(name: &str) -> Option<Self> {
+        if name.starts_with(Self::Browser.prefix()) {
+            Some(Self::Browser)
+        } else if name.starts_with(Self::Mcp.prefix()) {
+            Some(Self::Mcp)
+        } else if name.starts_with(Self::Extension.prefix()) {
+            Some(Self::Extension)
+        } else {
+            None
+        }
+    }
+}
+
 /// Pi's tool name matcher: exact names, and anchored patterns in which `*`
 /// matches any run of characters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -112,6 +162,27 @@ impl ToolNameMatcher {
     pub fn is_empty(&self) -> bool {
         self.names.is_empty() && self.patterns.is_empty()
     }
+
+    /// Whether some entry matches every name in the family. Only patterns
+    /// ending in `*` that match the family prefix itself are recognized.
+    fn covers(&self, family: ToolFamily) -> bool {
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.ends_with('*') && pattern_matches(pattern, family.prefix()))
+    }
+
+    /// Whether some entry could match a name in the family. A pattern can when
+    /// its literal head before the first `*` and the family prefix are
+    /// prefixes of one another.
+    fn may_match(&self, family: ToolFamily) -> bool {
+        self.names
+            .iter()
+            .any(|name| ToolFamily::of(name) == Some(family))
+            || self.patterns.iter().any(|pattern| {
+                let head = pattern.split('*').next().unwrap_or_default();
+                family.prefix().starts_with(head) || head.starts_with(family.prefix())
+            })
+    }
 }
 
 /// Anchored match of a pattern containing `*` against a name.
@@ -134,6 +205,25 @@ fn pattern_matches(pattern: &str, name: &str) -> bool {
 
 fn is_modifier(entry: &str) -> bool {
     entry.starts_with('+') || entry.starts_with('-')
+}
+
+/// Pi's `applyToolModifiers`: `+name` appends a missing name and `-name`
+/// removes the first occurrence of a present one. Other entries are ignored.
+fn apply_modifiers(mut tools: Vec<String>, entries: &[String]) -> Vec<String> {
+    for entry in entries {
+        let Some(name) = entry.strip_prefix('+') else {
+            if let Some(name) = entry.strip_prefix('-')
+                && let Some(index) = tools.iter().position(|tool| tool == name)
+            {
+                tools.remove(index);
+            }
+            continue;
+        };
+        if !name.is_empty() && !tools.iter().any(|tool| tool == name) {
+            tools.push(name.to_owned());
+        }
+    }
+    tools
 }
 
 /// JavaScript's `String.prototype.trim` whitespace, which Pi trims tool list
@@ -291,11 +381,265 @@ impl ToolSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Pi's `resolveDefaultTools` over Quip's built-in tools.
+    fn default_tools(&self) -> Vec<String> {
+        let built_in = || BUILTIN_TOOL_NAMES.map(str::to_owned).to_vec();
+        let Some(entries) = &self.default else {
+            return built_in();
+        };
+        let plain: Vec<String> = entries
+            .iter()
+            .filter(|entry| !is_modifier(entry))
+            .cloned()
+            .collect();
+        let start = if !plain.is_empty() || entries.is_empty() {
+            plain
+        } else {
+            built_in()
+        };
+        apply_modifiers(start, entries)
+    }
+}
+
+/// What one level of a chat's ancestry enables.
+#[derive(Clone, Debug)]
+enum Selection {
+    /// Only names the allowlist matches, which may be none.
+    Allow(ToolNameMatcher),
+    /// Built-in tools in this list, and every extension-class tool.
+    Builtins(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+struct Level {
+    selection: Selection,
+    exclude: ToolNameMatcher,
+    no_mcp: bool,
+}
+
+impl Level {
+    /// Pi's resolution of `--tools`, `--no-tools` and `--no-builtin-tools`
+    /// over `base`, the built-in tools enabled without flags.
+    fn new(flags: &ToolFlags, base: Vec<String>) -> Self {
+        let defaults = if flags.no_tools.is_some() {
+            Vec::new()
+        } else {
+            base
+        };
+        let all_off = flags.no_tools == Some(NoTools::All);
+        let selection = match &flags.tools {
+            Some(tools) if !tools.is_empty() && tools.iter().all(|entry| is_modifier(entry)) => {
+                let selected = apply_modifiers(defaults, tools);
+                if all_off {
+                    Selection::Allow(ToolNameMatcher::new(&selected))
+                } else {
+                    Selection::Builtins(selected)
+                }
+            }
+            Some(tools) => Selection::Allow(ToolNameMatcher::new(tools)),
+            None if all_off => Selection::Allow(ToolNameMatcher::default()),
+            None => Selection::Builtins(defaults),
+        };
+        Self {
+            selection,
+            exclude: ToolNameMatcher::new(&flags.exclude),
+            no_mcp: flags.no_mcp,
+        }
+    }
+
+    fn excludes(&self, name: &str) -> bool {
+        self.exclude.matches(name) || (self.no_mcp && ToolFamily::of(name) == Some(ToolFamily::Mcp))
+    }
+
+    /// Whether the level's allowlist matches the tool or its `+name` entries
+    /// add it.
+    fn selects(&self, name: &str) -> bool {
+        match &self.selection {
+            Selection::Allow(allow) => allow.matches(name),
+            Selection::Builtins(active) => active.iter().any(|tool| tool == name),
+        }
+    }
+
+    fn enables(&self, name: &str) -> bool {
+        if self.excludes(name) {
+            return false;
+        }
+        if name == LOAD_SKILL_TOOL {
+            return self.selects(name) || self.enables("read") || self.enables("bash");
+        }
+        match &self.selection {
+            Selection::Allow(allow) => allow.matches(name),
+            Selection::Builtins(active) => {
+                !BUILTIN_TOOL_NAMES.contains(&name) || active.iter().any(|tool| tool == name)
+            }
+        }
+    }
+
+    fn may_enable_family(&self, family: ToolFamily) -> bool {
+        !(self.exclude.covers(family)
+            || (self.no_mcp && family == ToolFamily::Mcp)
+            || matches!(&self.selection, Selection::Allow(allow) if !allow.may_match(family)))
+    }
+}
+
+/// The tools a chat may use under the settings and its own and its
+/// ancestors' flags. Each ancestor's selection is a ceiling for its
+/// descendants.
+///
+/// Two filters are equal when they were resolved from equal settings and
+/// chains.
+#[derive(Clone, Debug)]
+pub struct ToolFilter {
+    settings: ToolSettings,
+    chain: Vec<Option<ToolFlags>>,
+    exclude: ToolNameMatcher,
+    levels: Vec<Level>,
+    unrestricted: bool,
+}
+
+impl PartialEq for ToolFilter {
+    fn eq(&self, other: &Self) -> bool {
+        self.settings == other.settings && self.chain == other.chain
+    }
+}
+
+impl Eq for ToolFilter {}
+
+impl Default for ToolFilter {
+    fn default() -> Self {
+        Self::resolve(&ToolSettings::default(), &[])
+    }
+}
+
+impl ToolFilter {
+    /// `chain` is the chat itself, then its parent, and so on to the root
+    /// chat; `None` means that level has no saved flags. An empty chain is a
+    /// root chat without flags.
+    ///
+    /// The root's selection starts from the settings' `default`; any other
+    /// level with flags starts from every built-in tool, and a level without
+    /// flags adds no limit of its own.
+    pub fn resolve(settings: &ToolSettings, chain: &[Option<ToolFlags>]) -> Self {
+        let root_flags = chain.last().cloned().flatten().unwrap_or_default();
+        let mut levels: Vec<Level> = chain
+            .iter()
+            .take(chain.len().saturating_sub(1))
+            .flatten()
+            .map(|flags| Level::new(flags, BUILTIN_TOOL_NAMES.map(str::to_owned).to_vec()))
+            .collect();
+        let root_base = settings.default_tools();
+        let unrestricted = settings.exclude.is_empty()
+            && BUILTIN_TOOL_NAMES
+                .iter()
+                .all(|name| root_base.iter().any(|tool| tool == name))
+            && chain.iter().flatten().all(ToolFlags::is_default);
+        levels.push(Level::new(&root_flags, root_base));
+        Self {
+            settings: settings.clone(),
+            chain: chain.to_vec(),
+            exclude: ToolNameMatcher::new(&settings.exclude),
+            levels,
+            unrestricted,
+        }
+    }
+
+    pub fn enables(&self, name: &str) -> bool {
+        if CHANNEL_TOOLS.contains(&name) && (self.is_child() || self.enables(AGENT_SPAWN_TOOL)) {
+            return true;
+        }
+        if self.exclude.matches(name) {
+            return false;
+        }
+        let levels = self.levels.iter().all(|level| level.enables(name));
+        if name == LOAD_SKILL_TOOL {
+            // Each level derives it from its own `read` and `bash`; across
+            // levels and the settings, one of them must also remain, unless a
+            // level names `load_skill` itself.
+            return levels
+                && (self.levels.iter().any(|level| level.selects(name))
+                    || self.enables("read")
+                    || self.enables("bash"));
+        }
+        levels
+    }
+
+    /// False only when no name in the family can be enabled, so its servers
+    /// or processes need not start. True when unsure.
+    pub fn may_enable_family(&self, family: ToolFamily) -> bool {
+        !self.exclude.covers(family)
+            && self
+                .levels
+                .iter()
+                .all(|level| level.may_enable_family(family))
+    }
+
+    /// True when every tool is enabled: default settings and no restricting
+    /// flags at any level.
+    pub fn is_unrestricted(&self) -> bool {
+        self.unrestricted
+    }
+
+    /// Whether the chat has a parent.
+    pub fn is_child(&self) -> bool {
+        self.chain.len() > 1
+    }
+
+    pub fn settings(&self) -> &ToolSettings {
+        &self.settings
+    }
+
+    /// The chain the filter was resolved from, the chat first.
+    pub fn chain(&self) -> &[Option<ToolFlags>] {
+        &self.chain
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every kind of tool name the filter distinguishes.
+    const UNIVERSE: &[&str] = &[
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "find",
+        "ls",
+        "load_skill",
+        "agent_spawn",
+        "agent_list",
+        "agent_send",
+        "agent_wait",
+        "agent_interrupt",
+        "agent_follow_up",
+        "agent_result",
+        "git_integrate",
+        "git_worktree",
+        "propose_plan",
+        "mcp__github__issues",
+        "mcp__lightpanda__goto",
+        "ext__hello__greet",
+    ];
+    const BUILT_IN: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
+    const CHANNEL: &[&str] = &["agent_list", "agent_send", "agent_wait", "agent_result"];
+    const EXTENSION_CLASS: &[&str] = &[
+        "agent_spawn",
+        "agent_list",
+        "agent_send",
+        "agent_wait",
+        "agent_interrupt",
+        "agent_follow_up",
+        "agent_result",
+        "git_integrate",
+        "git_worktree",
+        "propose_plan",
+        "mcp__github__issues",
+        "mcp__lightpanda__goto",
+        "ext__hello__greet",
+    ];
 
     fn strings(entries: &[&str]) -> Vec<String> {
         entries.iter().map(|entry| (*entry).to_owned()).collect()
@@ -332,6 +676,34 @@ mod tests {
         };
         settings.validate().unwrap();
         settings
+    }
+
+    fn enabled(filter: &ToolFilter) -> Vec<&'static str> {
+        UNIVERSE
+            .iter()
+            .copied()
+            .filter(|name| filter.enables(name))
+            .collect()
+    }
+
+    fn universe_except(names: &[&str]) -> Vec<&'static str> {
+        UNIVERSE
+            .iter()
+            .copied()
+            .filter(|name| !names.contains(name))
+            .collect()
+    }
+
+    fn only(names: &[&str]) -> Vec<&'static str> {
+        UNIVERSE
+            .iter()
+            .copied()
+            .filter(|name| names.contains(name))
+            .collect()
+    }
+
+    fn root(args: &[&str]) -> ToolFilter {
+        ToolFilter::resolve(&ToolSettings::default(), &[Some(cli(args))])
     }
 
     #[test]
@@ -415,6 +787,531 @@ mod tests {
         }
         assert!(ToolNameMatcher::new(Vec::<String>::new()).is_empty());
         assert!(!ToolNameMatcher::new(["*"]).is_empty());
+    }
+
+    #[test]
+    fn families_follow_the_tool_prefixes() {
+        assert_eq!(ToolFamily::of("mcp__github__issues"), Some(ToolFamily::Mcp));
+        assert_eq!(ToolFamily::of("mcp__lightpanda"), Some(ToolFamily::Mcp));
+        assert_eq!(
+            ToolFamily::of("mcp__lightpanda__goto"),
+            Some(ToolFamily::Browser)
+        );
+        assert_eq!(
+            ToolFamily::of("ext__hello__greet"),
+            Some(ToolFamily::Extension)
+        );
+        for name in ["read", "load_skill", "agent_spawn", "git_worktree", "ext_x"] {
+            assert_eq!(ToolFamily::of(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn default_selection_enables_every_tool() {
+        for filter in [
+            ToolFilter::default(),
+            ToolFilter::resolve(&ToolSettings::default(), &[None]),
+            root(&[]),
+            ToolFilter::resolve(
+                &settings(Some(BUILT_IN), &[]),
+                &[Some(ToolFlags::default()), None],
+            ),
+        ] {
+            assert_eq!(enabled(&filter), UNIVERSE);
+            assert!(filter.is_unrestricted());
+            for family in ToolFamily::ALL {
+                assert!(filter.may_enable_family(family));
+            }
+        }
+        assert!(!ToolFilter::default().is_child());
+        assert!(ToolFilter::resolve(&ToolSettings::default(), &[None, None]).is_child());
+    }
+
+    #[test]
+    fn root_flags_select_tools_as_pi_does() {
+        let cases: &[(&[&str], Vec<&str>)] = &[
+            // Built-ins and load_skill off; extension-class tools stay.
+            (&["-nbt"], only(EXTENSION_CLASS)),
+            // An empty allowlist: nothing, and a root that cannot spawn
+            // has no channel tools.
+            (&["-nt"], vec![]),
+            (&["--tools", ""], vec![]),
+            (&["--tools", " , "], vec![]),
+            // A plain allowlist hides unmatched MCP tools (D4).
+            (
+                &["--tools", "read,grep"],
+                only(&["read", "grep", "load_skill"]),
+            ),
+            (
+                &["--tools", "mcp__github__*,read"],
+                only(&["read", "load_skill", "mcp__github__issues"]),
+            ),
+            (&["--tools", "*"], UNIVERSE.to_vec()),
+            (&["--tools", "nosuch"], vec![]),
+            // Modifiers change the defaults.
+            (&["--tools", "-bash"], universe_except(&["bash"])),
+            (&["--tools", "+grep"], UNIVERSE.to_vec()),
+            (&["--tools", "+nosuch,-nosuch"], UNIVERSE.to_vec()),
+            // A -name outside the defaults has no effect, as in Pi.
+            (&["--tools", "-agent_spawn"], UNIVERSE.to_vec()),
+            (&["--tools", "-mcp__github__issues"], UNIVERSE.to_vec()),
+            // Modifiers with --no-tools make an allowlist of what they add.
+            (&["-nt", "--tools", "+read"], only(&["read", "load_skill"])),
+            (
+                &["-nt", "--tools", "+bash,+agent_spawn,-bash"],
+                only(&[
+                    "agent_spawn",
+                    "agent_list",
+                    "agent_send",
+                    "agent_wait",
+                    "agent_result",
+                ]),
+            ),
+            // With --no-builtin-tools they add built-ins back.
+            (
+                &["-nbt", "--tools", "+read"],
+                [&["read", "load_skill"][..], EXTENSION_CLASS].concat(),
+            ),
+            // --no-tools wins over --no-builtin-tools in either order.
+            (&["-nt", "-nbt"], vec![]),
+            (&["-nbt", "-nt"], vec![]),
+            // A plain allowlist ignores --no-builtin-tools, as in Pi.
+            (&["-nbt", "--tools", "edit"], only(&["edit"])),
+        ];
+        for (args, expected) in cases {
+            let expected: Vec<&str> = UNIVERSE
+                .iter()
+                .copied()
+                .filter(|name| expected.contains(name))
+                .collect();
+            let filter = root(args);
+            assert_eq!(enabled(&filter), expected, "{args:?}");
+            assert!(!filter.is_unrestricted(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn exclusions_apply_after_selection() {
+        let cases: &[(&[&str], Vec<&str>)] = &[
+            (&["-xt", "bash"], universe_except(&["bash"])),
+            (
+                &["--tools", "read,bash", "-xt", "bash"],
+                only(&["read", "load_skill"]),
+            ),
+            (
+                &["--tools", "+grep", "-xt", "grep,edit"],
+                universe_except(&["grep", "edit"]),
+            ),
+            (
+                &["-xt", "mcp__*"],
+                universe_except(&["mcp__github__issues", "mcp__lightpanda__goto"]),
+            ),
+            (&["-xt", "*"], vec![]),
+            (&["--tools", "*", "-xt", "*"], vec![]),
+            (
+                &["-xt", "agent_*"],
+                universe_except(&[
+                    "agent_spawn",
+                    "agent_list",
+                    "agent_send",
+                    "agent_wait",
+                    "agent_interrupt",
+                    "agent_follow_up",
+                    "agent_result",
+                ]),
+            ),
+            // Excluding spawn alone leaves the channel tools selected.
+            (&["-xt", "agent_spawn"], universe_except(&["agent_spawn"])),
+            // --no-mcp removes configured MCP tools but keeps Lightpanda.
+            (&["--no-mcp"], universe_except(&["mcp__github__issues"])),
+            (
+                &["--tools", "mcp__*", "--no-mcp"],
+                only(&["mcp__lightpanda__goto"]),
+            ),
+            (&["-xt", ""], UNIVERSE.to_vec()),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(enabled(&root(args)), *expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn load_skill_follows_read_and_bash_unless_excluded_or_selected() {
+        let on = |filter: &ToolFilter| filter.enables(LOAD_SKILL_TOOL);
+        // One level.
+        let cases: &[(&[&str], bool)] = &[
+            (&[], true),
+            (&["-xt", "read"], true),
+            (&["-xt", "bash"], true),
+            (&["-xt", "read,bash"], false),
+            (&["-xt", "load_skill"], false),
+            (&["-xt", "load_*"], false),
+            (&["--tools", "read"], true),
+            (&["--tools", "bash"], true),
+            (&["--tools", "grep"], false),
+            (&["--tools", "load_skill"], true),
+            (&["--tools", "load_*"], true),
+            (&["--tools", "read", "-xt", "load_skill"], false),
+            (&["--tools", "load_skill", "-xt", "load_skill"], false),
+            (&["--tools", "-read"], true),
+            (&["--tools", "-read,-bash"], false),
+            (&["--tools", "-load_skill"], true),
+            (&["-nbt"], false),
+            (&["-nbt", "--tools", "+bash"], true),
+            (&["-nbt", "--tools", "+load_skill"], true),
+            (&["-nt"], false),
+            (&["-nt", "--tools", "+load_skill"], true),
+            (&["-nt", "--tools", "+read"], true),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(on(&root(args)), *expected, "{args:?}");
+        }
+
+        let none = ToolSettings::default();
+        // The settings' exclusions remove read and bash for every level.
+        let excluded = settings(None, &["read", "bash"]);
+        assert!(!on(&ToolFilter::resolve(&excluded, &[])));
+        assert!(!on(&ToolFilter::resolve(&excluded, &[None, None])));
+        assert!(on(&ToolFilter::resolve(
+            &excluded,
+            &[Some(cli(&["--tools", "load_skill,read"]))]
+        )));
+        assert!(!on(&ToolFilter::resolve(
+            &settings(None, &["load_skill"]),
+            &[Some(cli(&["--tools", "load_skill"]))]
+        )));
+        // A root default without read or bash.
+        assert!(!on(&ToolFilter::resolve(
+            &settings(Some(&["grep"]), &[]),
+            &[]
+        )));
+        assert!(on(&ToolFilter::resolve(
+            &settings(Some(&["-read"]), &[]),
+            &[]
+        )));
+        // Read and bash each removed by a different level.
+        let split = [Some(cli(&["-xt", "read"])), Some(cli(&["--tools", "read"]))];
+        assert!(!ToolFilter::resolve(&none, &split).enables("read"));
+        assert!(!on(&ToolFilter::resolve(&none, &split)));
+        // A level that names load_skill keeps it while another level only
+        // derives it.
+        let named = [
+            Some(cli(&["-xt", "read"])),
+            Some(cli(&["--tools", "load_skill"])),
+        ];
+        assert!(on(&ToolFilter::resolve(&none, &named)));
+        // Any level turning it off wins.
+        let child_off = [Some(cli(&["-nbt"])), Some(cli(&["--tools", "load_skill"]))];
+        assert!(!on(&ToolFilter::resolve(&none, &child_off)));
+        let parent_off = [None, Some(cli(&["-xt", "load_skill"])), None];
+        assert!(!on(&ToolFilter::resolve(&none, &parent_off)));
+    }
+
+    #[test]
+    fn settings_exclude_applies_to_every_chat() {
+        let settings = settings(None, &["bash", "mcp__*"]);
+        let expected = universe_except(&["bash", "mcp__github__issues", "mcp__lightpanda__goto"]);
+        assert_eq!(enabled(&ToolFilter::resolve(&settings, &[])), expected);
+        assert_eq!(
+            enabled(&ToolFilter::resolve(
+                &settings,
+                &[Some(cli(&["--tools", "*"]))]
+            )),
+            expected
+        );
+        let child = ToolFilter::resolve(&settings, &[None, None]);
+        assert_eq!(enabled(&child), expected);
+        assert!(!child.is_unrestricted());
+        assert!(!child.may_enable_family(ToolFamily::Mcp));
+        assert!(!child.may_enable_family(ToolFamily::Browser));
+        assert!(child.may_enable_family(ToolFamily::Extension));
+    }
+
+    #[test]
+    fn settings_default_starts_only_the_root_selection() {
+        // Pi's defaultTools: plain names replace, modifiers apply in order,
+        // and duplicates follow Pi's list operations.
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["read", "+grep", "-read"], &["grep"]),
+            (&[], &[]),
+            (&["+grep"], BUILT_IN),
+            (
+                &["-bash", "-ls"],
+                &["read", "edit", "write", "grep", "find"],
+            ),
+            (&["read", "read", "-read"], &["read"]),
+            (&["-read", "edit", "+read"], &["edit", "read"]),
+            (BUILT_IN, BUILT_IN),
+        ];
+        for (default, built_in) in cases {
+            let settings = settings(Some(default), &[]);
+            let filter = ToolFilter::resolve(&settings, &[None]);
+            let expected: Vec<&str> = UNIVERSE
+                .iter()
+                .copied()
+                .filter(|name| {
+                    built_in.contains(name)
+                        || EXTENSION_CLASS.contains(name)
+                        || (*name == "load_skill"
+                            && (built_in.contains(&"read") || built_in.contains(&"bash")))
+                })
+                .collect();
+            assert_eq!(enabled(&filter), expected, "{default:?}");
+            assert_eq!(
+                filter.is_unrestricted(),
+                *built_in == BUILT_IN,
+                "{default:?}"
+            );
+        }
+
+        // The design's example: a root started with --tools read,edit may use
+        // edit under tools.default = ["read", "bash"], and so may its child.
+        let settings = settings(Some(&["read", "bash"]), &[]);
+        let root_flags = Some(cli(&["--tools", "read,edit"]));
+        for chain in [vec![root_flags.clone()], vec![None, root_flags.clone()]] {
+            let filter = ToolFilter::resolve(&settings, &chain);
+            assert!(filter.enables("edit"), "{chain:?}");
+            assert!(!filter.enables("bash"), "{chain:?}");
+        }
+        // A child's own flags start from every built-in tool, not the default.
+        let child = ToolFilter::resolve(
+            &settings,
+            &[Some(cli(&["-xt", "read"])), root_flags.clone()],
+        );
+        assert!(child.enables("edit"));
+        assert!(!child.enables("read"));
+        // A root without flags keeps the settings' default for its children.
+        let plain = ToolFilter::resolve(&settings, &[Some(ToolFlags::default()), None]);
+        assert!(!plain.enables("edit"));
+        assert!(plain.enables("bash"));
+    }
+
+    #[test]
+    fn every_ancestor_is_a_ceiling() {
+        let chain = [
+            Some(cli(&["--tools", "read,grep,edit"])),
+            Some(cli(&["-xt", "grep"])),
+            Some(cli(&["--tools", "read,grep,bash"])),
+        ];
+        let filter = ToolFilter::resolve(&ToolSettings::default(), &chain);
+        assert_eq!(
+            enabled(&filter),
+            only(&[
+                "read",
+                "load_skill",
+                "agent_list",
+                "agent_send",
+                "agent_wait",
+                "agent_result"
+            ])
+        );
+        assert_eq!(filter.chain(), chain.as_slice());
+
+        // A level without flags adds no limit, wherever it is.
+        let sparse = [None, Some(cli(&["-xt", "write"])), None, None];
+        assert_eq!(
+            enabled(&ToolFilter::resolve(&ToolSettings::default(), &sparse)),
+            universe_except(&["write"])
+        );
+        let rooted = [None, None, Some(cli(&["-nbt"]))];
+        assert_eq!(
+            enabled(&ToolFilter::resolve(&ToolSettings::default(), &rooted)),
+            only(EXTENSION_CLASS)
+        );
+    }
+
+    #[test]
+    fn children_keep_their_channel_tools() {
+        let none = ToolSettings::default();
+        // A child under a root's --no-tools.
+        let child = ToolFilter::resolve(&none, &[None, Some(cli(&["-nt"]))]);
+        assert_eq!(enabled(&child), only(CHANNEL));
+        let child = ToolFilter::resolve(&none, &[Some(cli(&["-nt"])), Some(cli(&["-nt"]))]);
+        assert_eq!(enabled(&child), only(CHANNEL));
+        // A root keeps them only while it may spawn.
+        assert_eq!(
+            enabled(&root(&["--tools", "read"])),
+            only(&["read", "load_skill"])
+        );
+        assert_eq!(
+            enabled(&root(&["--tools", "read,agent_spawn"])),
+            only(&[
+                "read",
+                "load_skill",
+                "agent_spawn",
+                "agent_list",
+                "agent_send",
+                "agent_wait",
+                "agent_result"
+            ])
+        );
+        // Settings exclusions cannot cut a child off from its parent.
+        let agents_off = settings(None, &["agent_*"]);
+        let root = ToolFilter::resolve(&agents_off, &[None]);
+        let child = ToolFilter::resolve(&agents_off, &[None, None]);
+        let non_agent: Vec<&str> = UNIVERSE
+            .iter()
+            .copied()
+            .filter(|name| !name.starts_with("agent_"))
+            .collect();
+        assert_eq!(enabled(&root), non_agent);
+        let mut with_channel = non_agent.clone();
+        with_channel.extend_from_slice(CHANNEL);
+        assert_eq!(enabled(&child), only(&with_channel));
+        assert!(!child.enables("agent_spawn"));
+        assert!(!child.enables("agent_interrupt"));
+    }
+
+    #[test]
+    fn family_gates_follow_exclusions_allowlists_and_no_mcp() {
+        let none = ToolSettings::default();
+        let gates =
+            |filter: &ToolFilter| ToolFamily::ALL.map(|family| filter.may_enable_family(family));
+        let cases: &[(&[&str], [bool; 3])] = &[
+            (&[], [true, true, true]),
+            (&["-nbt"], [true, true, true]),
+            (&["-nt"], [false, false, false]),
+            (&["--tools", "read"], [false, false, false]),
+            (&["--tools", "*"], [true, true, true]),
+            (&["--tools", "mcp__github__*"], [true, false, false]),
+            (&["--tools", "mcp__lightpanda__goto"], [false, true, false]),
+            (&["--tools", "m*"], [true, true, false]),
+            (&["--tools", "ext__hello__greet"], [false, false, true]),
+            (
+                &["-nt", "--tools", "+ext__hello__greet"],
+                [false, false, true],
+            ),
+            (&["--no-mcp"], [false, true, true]),
+            (&["-xt", "mcp__*"], [false, false, true]),
+            (&["-xt", "mcp__lightpanda__*"], [true, false, true]),
+            (&["-xt", "ext__*"], [true, true, false]),
+            (&["-xt", "*"], [false, false, false]),
+            (&["-xt", "m*c*"], [false, false, true]),
+            // Every family name contains `__`.
+            (&["-xt", "*__*"], [false, false, false]),
+            // Exact names, and patterns that need more than the prefix, leave
+            // the gate open.
+            (
+                &["-xt", "mcp__github__issues,*__x*,mcp__*x"],
+                [true, true, true],
+            ),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(gates(&root(args)), *expected, "{args:?}");
+        }
+        assert_eq!(
+            gates(&ToolFilter::resolve(&settings(None, &["ext__*"]), &[])),
+            [true, true, false]
+        );
+        assert_eq!(
+            gates(&ToolFilter::resolve(
+                &none,
+                &[None, Some(cli(&["--tools", "read"]))]
+            )),
+            [false, false, false]
+        );
+    }
+
+    /// Whenever a family gate is closed, no name of the family is enabled.
+    #[test]
+    fn closed_family_gates_never_hide_an_enabled_tool() {
+        const ENTRIES: &[&str] = &[
+            "read",
+            "*",
+            "**",
+            "mcp__*",
+            "mcp_*",
+            "m*",
+            "m*p*",
+            "mcp__github__*",
+            "mcp__lightpanda__*",
+            "mcp__lightpanda__goto",
+            "mcp__lightpanda*",
+            "mcp__github__issues",
+            "ext__*",
+            "e*",
+            "ext__hello__greet",
+            "*__*",
+            "*goto",
+            "x*",
+            "+read",
+            "-bash",
+            "+mcp__github__issues",
+            "+ext__hello__greet",
+        ];
+        const NAMES: &[&str] = &[
+            "mcp__github__issues",
+            "mcp__",
+            "mcp__x",
+            "mcp__lightpanda",
+            "mcp__lightpandax__goto",
+            "mcp__lightpanda__goto",
+            "mcp__lightpanda__",
+            "ext__hello__greet",
+            "ext__",
+            "ext__goto",
+        ];
+        let mut lists: Vec<Vec<String>> = vec![Vec::new()];
+        for (index, first) in ENTRIES.iter().enumerate() {
+            lists.push(strings(&[first]));
+            for second in &ENTRIES[index + 1..] {
+                lists.push(strings(&[first, second]));
+            }
+        }
+        let tools = std::iter::once(None).chain(lists.iter().cloned().map(Some));
+        let mut flags = Vec::new();
+        for tools in tools {
+            for exclude in lists.iter().filter(|list| list.len() < 2) {
+                for no_tools in [None, Some(NoTools::All), Some(NoTools::Builtin)] {
+                    for no_mcp in [false, true] {
+                        flags.push(ToolFlags {
+                            tools: tools.clone(),
+                            no_tools,
+                            exclude: exclude.clone(),
+                            no_mcp,
+                        });
+                    }
+                }
+            }
+        }
+        let check = |filter: &ToolFilter| {
+            for family in ToolFamily::ALL {
+                if filter.may_enable_family(family) {
+                    continue;
+                }
+                for name in NAMES
+                    .iter()
+                    .filter(|name| ToolFamily::of(name) == Some(family))
+                {
+                    assert!(
+                        !filter.enables(name),
+                        "{family:?} closed but {name} enabled by {:?} under {:?}",
+                        filter.chain(),
+                        filter.settings()
+                    );
+                }
+            }
+        };
+        let none = ToolSettings::default();
+        for flags in &flags {
+            check(&ToolFilter::resolve(&none, &[Some(flags.clone())]));
+        }
+        for exclude in &lists {
+            let settings = ToolSettings {
+                default: None,
+                exclude: exclude.clone(),
+            };
+            check(&ToolFilter::resolve(&settings, &[]));
+        }
+        // Two levels, over a smaller sample of flags.
+        for child in flags.iter().step_by(97) {
+            for root in flags.iter().step_by(89) {
+                check(&ToolFilter::resolve(
+                    &none,
+                    &[Some(child.clone()), Some(root.clone())],
+                ));
+            }
+        }
     }
 
     #[test]
@@ -593,5 +1490,28 @@ mod tests {
             ToolSettings::default()
         );
         assert!(serde_json::from_str::<ToolSettings>(r#"{"include":["read"]}"#).is_err());
+    }
+
+    #[test]
+    fn filters_compare_by_what_they_were_resolved_from() {
+        let none = ToolSettings::default();
+        let chain = [Some(cli(&["-xt", "bash"]))];
+        assert_eq!(
+            ToolFilter::resolve(&none, &chain),
+            ToolFilter::resolve(&none, &chain)
+        );
+        assert_ne!(
+            ToolFilter::resolve(&none, &chain),
+            ToolFilter::resolve(&settings(None, &["bash"]), &chain)
+        );
+        assert_ne!(
+            ToolFilter::resolve(&none, &chain),
+            ToolFilter::resolve(&none, &[Some(cli(&["-xt", "edit"]))])
+        );
+        assert_ne!(
+            ToolFilter::resolve(&none, &[None]),
+            ToolFilter::resolve(&none, &[None, None])
+        );
+        assert_eq!(ToolFilter::resolve(&none, &[]).settings(), &none);
     }
 }
