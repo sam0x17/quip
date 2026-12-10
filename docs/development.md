@@ -2197,8 +2197,9 @@ output retrieves the full final text from stored blobs when needed.
 
 Print mode prepares its turn with `quip_runtime::turn`, which the session RPC
 will share: it creates, binds or continues the chat and applies the model flags,
-expands a prompt template and freezes the result with the branch revision it
-read, uploads large text and images, and reads stored text back.
+giving `--name` only to the first chat a process opens, expands a prompt
+template and freezes the result with the branch revision it read, uploads large
+text and images, and reads stored text back.
 `turn::template_candidate` names the template a leading slash command could
 expand. Print mode, like the terminal, sends a prompt that names one of the
 terminal's built-in commands, such as `/model`, as written.

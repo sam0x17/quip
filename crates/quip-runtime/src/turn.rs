@@ -39,18 +39,23 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
 
 /// Creates the selected chat or finds it, binding the connection to a chat
 /// named by ID, then gives it the model and thinking level the flags chose,
-/// as one revision, and the flags' name. Returns the chat and whether it is
-/// ephemeral.
+/// as one revision. Returns the chat and whether it is ephemeral.
+///
+/// `first` marks the chat the process opened first, which alone gets the
+/// flags' name, as in [`chat_setup::apply`]. Print mode opens one chat, its
+/// first; a client that later switches to another chat passes `false`, so
+/// the chat it switches to keeps its own name.
 pub async fn select_session(
     client: &mut Client,
     paths: &RuntimePaths,
     selection: SessionSelection,
     setup: &PreparedSetup,
+    first: bool,
 ) -> Result<(Session, bool)> {
     let (session, ephemeral) = find_session(client, paths, selection).await?;
     tokio::time::timeout(
         REQUEST_TIMEOUT,
-        chat_setup::apply(client, session.id, setup, true),
+        chat_setup::apply(client, session.id, setup, first),
     )
     .await
     .map_err(|_| {

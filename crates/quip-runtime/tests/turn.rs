@@ -234,6 +234,7 @@ async fn continue_pages_to_the_newest_root_chat_in_the_directory() {
                     cwd: here.path().to_owned(),
                 },
                 &PreparedSetup::default(),
+                true,
             )
             .await
             .unwrap(),
@@ -265,6 +266,7 @@ async fn continue_without_a_chat_in_the_directory_says_so() {
                     cwd: here.path().to_owned(),
                 },
                 &PreparedSetup::default(),
+                true,
             )
             .await
             .err();
@@ -275,6 +277,74 @@ async fn continue_without_a_chat_in_the_directory_says_so() {
         error.unwrap().to_string(),
         "no previous chat exists for this working directory"
     );
+}
+
+#[tokio::test]
+async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
+    let chat = session(Path::new("/"), 1);
+    let setup = PreparedSetup {
+        name: Some("Foo".into()),
+        ..PreparedSetup::default()
+    };
+    let bound = || {
+        Ok(ServerResult::BoundSession {
+            session: chat.clone(),
+            ephemeral: false,
+        })
+    };
+    let select = |first| {
+        let setup = &setup;
+        let chat = &chat;
+        async move |client: &mut Client| {
+            let paths = RuntimePaths::new(Path::new("/tmp"), Path::new("/tmp/config")).unwrap();
+            let selected = turn::select_session(
+                client,
+                &paths,
+                SessionSelection::Existing(chat.id),
+                setup,
+                first,
+            )
+            .await
+            .unwrap();
+            assert_eq!(selected, (chat.clone(), false));
+        }
+    };
+
+    // A chat the process switches to later keeps its own name.
+    let seen = scripted(vec![bound()], select(false)).await;
+    assert!(matches!(
+        &seen[..],
+        [ClientAction::BindSession { session_id }] if *session_id == chat.id
+    ));
+
+    let mut renamed = chat.clone();
+    renamed.name = "Foo".into();
+    renamed.metadata_revision = 2;
+    let replies = vec![
+        bound(),
+        Ok(ServerResult::Session(chat.clone())),
+        Ok(ServerResult::Command(Box::new(CommandOutcome {
+            command_id: CommandId::new(),
+            first_event: 1,
+            last_event: 1,
+            result: CommandResult::Session(renamed),
+        }))),
+    ];
+    let seen = scripted(replies, select(true)).await;
+    let [
+        ClientAction::BindSession { .. },
+        ClientAction::GetSession { session_id },
+        ClientAction::Execute(rename),
+    ] = &seen[..]
+    else {
+        panic!("expected a bind, a read and a rename, got {seen:?}");
+    };
+    assert_eq!(*session_id, chat.id);
+    assert!(matches!(
+        &rename.command,
+        Command::RenameSession { session_id, expected_revision: 1, name }
+            if *session_id == chat.id && name == "Foo"
+    ));
 }
 
 fn blob(text: &str) -> BlobRef {

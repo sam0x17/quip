@@ -98,8 +98,9 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         result = crate::exit::connect(&paths) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
+    // Print mode opens one chat, so it is the first and takes `--name`.
     let (session, ephemeral) = tokio::select! {
-        result = turn::select_session(&mut client, &paths, options.selection, &options.setup) => result?,
+        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     let private_scope = ephemeral.then_some(session.id);
