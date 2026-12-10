@@ -1912,10 +1912,19 @@ ID and the problem (not bound, missing, unreadable, invalid, or a `SHELL` that
 is not an existing absolute file). Neither names a variable or value. A new
 chat or an import whose captured snapshot disappeared before its command is
 refused too, with a message to capture the environment again; only the file's
-metadata is read. A goal whose attempt is refused like this blocks on
-dependency 2 (its directory) or 3 (its snapshot), with the recovery as the
-next action, and a refresh or override that fixes the chat lets the goal run
-again without `/goal resume`. The terminal client's `/env refresh` and
+metadata is read. An ephemeral chat keeps its environment in the daemon's
+memory, so when its `SHELL` is unusable the message asks for a new ephemeral
+chat from a terminal with a valid `SHELL` instead of a refresh. A goal whose
+attempt is refused like this blocks on dependency 2 (its directory) or 3 (its
+snapshot), with the recovery as the next action, and a refresh or override
+that fixes the chat lets the goal run again without `/goal resume`, as does a
+repeat of that request. The daemon also checks such goals when it starts and
+every 30 seconds while one stays blocked, with the same checks a turn makes,
+so a directory that comes back (a volume mounted again) or a change committed
+while no daemon with a model ran lets the goal run too. Once a refresh or
+override has committed, its reply is the receipt: a goal the daemon cannot
+re-evaluate is reported on the daemon's standard error by its chat ID and the
+error kind only. The terminal client's `/env refresh` and
 `quip session refresh-env`, which the messages name, are still to come; until
 then, a client of the protocol sends the session environment request itself.
 
