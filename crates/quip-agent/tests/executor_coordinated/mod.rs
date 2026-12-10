@@ -1069,3 +1069,68 @@ async fn boundary_pause_stops_the_generation_but_not_started_tools() {
     assert_eq!(fixture.saved_run().state, RunState::Paused);
     drop(server);
 }
+
+#[tokio::test]
+async fn boundary_pause_while_queued_for_a_slot_stages_no_mail() {
+    // The run waits for the only inference slot with mail pending. A pause at
+    // its boundary stops it there: no request starts and the mail stays
+    // unread for whatever runs next.
+    let fixture = Fixture::with_storage(
+        EndpointConfig::new("http://127.0.0.1:1").unwrap(),
+        true,
+        true,
+    );
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    send_mail(
+        &mut fixture.journal.store.lock().unwrap(),
+        &fixture.executor.blobs,
+        (child, root),
+        MailKind::Question,
+        "Which file should I read?",
+    );
+    let slot = fixture.executor.admission.clone().try_acquire_owned().unwrap();
+    let cancellation = Cancellation::new();
+    let generation_stop = cancellation.child_token();
+    let stopper = generation_stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stopper.cancel();
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.executor.execute_with(
+            fixture.run.lease(),
+            cancellation.clone(),
+            RunOptions {
+                generation_stop: Some(generation_stop),
+                ..RunOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("the pause ends the wait for the slot")
+    .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Paused {
+            reason: "paused at its boundary".into()
+        }
+    );
+    assert!(!cancellation.is_cancelled());
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 0));
+    assert!(
+        !fixture
+            .history()
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::AgentMail { .. }))
+    );
+    drop(slot);
+}

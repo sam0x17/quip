@@ -801,3 +801,124 @@ async fn blocked_goal_gets_an_answer_run_and_reevaluates() {
     assert_eq!(cursor.consumed, cursor.accepted);
     daemon.stop().await;
 }
+
+/// Wait until the run's request is queued for the engine or a slot.
+async fn waiting_for_model(client: &mut Client, run_id: RunId) {
+    bounded(async {
+        loop {
+            let ServerResult::TurnPreview(preview) = ask(
+                client,
+                ClientAction::GetTurnPreview {
+                    run_id,
+                    after: None,
+                },
+            )
+            .await
+            else {
+                panic!("expected a preview");
+            };
+            if preview.is_some_and(|preview| preview.phase == TurnPhase::WaitingForModel) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// The child's next request is its answer run: it carries the question and
+/// the framing for a child the user paused. The child answers, its run
+/// returns to paused, and it reads everything it was sent.
+async fn answers_while_user_paused(
+    client: &mut Client,
+    listener: &TcpListener,
+    child: AgentId,
+    stopped: RunId,
+) {
+    let (mut call, body) = next_child_request(listener).await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+    assert!(
+        text(&body).contains("You are paused by the user. Quip woke you for one turn"),
+        "{}",
+        text(&body)
+    );
+    say(&mut call, "The value is 42.").await;
+    let returned = stopped_run(client, child).await;
+    assert_eq!((returned.id, returned.state), (stopped, RunState::Paused));
+    assert_eq!(
+        child_at(client, child, AgentState::Paused).await.paused_by(),
+        Some(PauseCause::User)
+    );
+    let cursor = bounded(async {
+        loop {
+            let cursor = mailbox(client, child).await;
+            if cursor.read == cursor.accepted {
+                break cursor;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(cursor.consumed, cursor.accepted);
+}
+
+/// U3 under the shipped single inference slot: a pause that reaches a child
+/// while its request waits for the slot stops it there, before it stages
+/// its mail, and the paused child then answers in one turn.
+#[tokio::test]
+async fn pause_while_queued_for_the_slot_stages_nothing_and_the_child_answers() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(s6_config(&endpoint, (64, 1))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    // The root's request holds the only slot.
+    start_turn(&mut client, &root).await;
+    let (mut root_call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let child_run = bounded(async {
+        loop {
+            if let ServerResult::ActiveRun(Some(run)) = ask(
+                &mut client,
+                ClientAction::GetActiveRun {
+                    session_id: child.id,
+                },
+            )
+            .await
+            {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    waiting_for_model(&mut client, child_run.id).await;
+    user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    user_pause(&mut client, root.id, child.id).await;
+    // The child stops while the root still holds the slot, with its mail
+    // unread and unstaged, and its answer run takes the child's place in the
+    // queue.
+    bounded(async {
+        while get_run(&mut client, child_run.id).await.epoch < child_run.epoch + 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let cursor = mailbox(&mut client, child.id).await;
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 0));
+
+    // The root's run reads the child's pause, in this run or the next.
+    say(&mut root_call, "Noted.").await;
+    answers_while_user_paused(&mut client, &listener, child.id, child_run.id).await;
+    settle_root(&mut client, &listener, root.id).await;
+    quiet(&listener).await;
+    daemon.stop().await;
+}

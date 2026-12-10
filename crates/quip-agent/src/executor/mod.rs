@@ -58,6 +58,10 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// Why a run stopped at its boundary: its generation ended or never began,
+/// and the tools it started finished.
+const BOUNDARY_PAUSE: &str = "paused at its boundary";
+
 pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T>> + Send + 'a>>;
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
@@ -325,7 +329,7 @@ impl Executor {
                 return self.pause(lease, "turn cancelled").await;
             }
             if stop.is_cancelled() {
-                return self.pause(lease, "paused at its boundary").await;
+                return self.pause(lease, BOUNDARY_PAUSE).await;
             }
             let mut loaded = match self.load_context(run.branch_id).await {
                 Ok(context) => context,
@@ -493,12 +497,16 @@ impl Executor {
                 return self.end_answer(lease).await;
             }
             progress.phase(TurnPhase::WaitingForModel);
+            // A boundary pause that arrives while the request waits for the
+            // engine or a slot stops it there, before it stages mail it would
+            // not answer.
             let route = match &self.inference_router {
                 Some(router) => tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
                         return self.pause(lease, "turn cancelled while waiting for the engine").await;
                     }
+                    _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     route = router.route(run.session_id, Some(run.id), self.private) => {
                         match route? {
                             Some(route) => Some(route),
@@ -539,6 +547,10 @@ impl Executor {
                     drop(inference_lease);
                     return self.pause(lease, "turn cancelled while waiting for model admission").await;
                 }
+                _ = stop.cancelled() => {
+                    drop(inference_lease);
+                    return self.pause(lease, BOUNDARY_PAUSE).await;
+                }
                 _ = wait_for_engine_revoke(revoked) => {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
@@ -550,6 +562,7 @@ impl Executor {
                     biased;
                     _ = cancellation.cancelled() =>
                         return self.pause(lease, "turn cancelled before model dispatch").await,
+                    _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     _ = wait_for_engine_revoke(revoked) =>
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
                     result = gate.check_dispatch() => result,
@@ -557,6 +570,10 @@ impl Executor {
                 if let Err(reason) = dispatch {
                     return self.block(lease, reason).await;
                 }
+            }
+            if stop.is_cancelled() {
+                drop(permit);
+                return self.pause(lease, BOUNDARY_PAUSE).await;
             }
             // Mail is staged here, after admission, so a message accepted
             // while this request waited for the engine is part of it. Queued
