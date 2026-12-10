@@ -782,7 +782,10 @@ impl Settings {
         )
         .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
         config.configure_chat_models("OpenAI-compatible", external.models());
-        config.capacity_target = Some(crate::capacity::CapacityTarget::external(external));
+        config.capacity_target = Some(crate::capacity::CapacityTarget::external(
+            external,
+            &crate::capacity::host::HostFacts::detect(),
+        ));
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         self.apply_execution_preferences(&mut config, external.replay_thinking);

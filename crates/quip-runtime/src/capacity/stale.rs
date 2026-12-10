@@ -59,7 +59,7 @@ pub fn staleness(
     report: Option<&CapacityProbeReport>,
     target: &CapacityTarget,
 ) -> Vec<StaleChange> {
-    staleness_with_facts(receipt, report, target, host_facts())
+    staleness_with_facts(receipt, report, target, &host_facts())
 }
 
 pub(super) fn staleness_with_facts(

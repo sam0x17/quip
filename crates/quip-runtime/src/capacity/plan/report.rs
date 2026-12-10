@@ -523,15 +523,6 @@ fn eligibility_section(eligibility: &Eligibility, free_mib: Option<u64>) -> Plan
     }
 }
 
-/// `target` on the plan's host. The constructors digest this process's
-/// cached host facts; the plan reports `context.facts`, so the receipt
-/// lookup and the staleness diff use their fingerprint instead of a second
-/// detection.
-fn on_plan_host(mut target: CapacityTarget, context: &PlanContext<'_>) -> CapacityTarget {
-    target.profile.host = fingerprint(&context.facts.fingerprint_facts());
-    target
-}
-
 /// The receipt section and whether the profile has a matching receipt.
 /// `facts` are the plan's host facts, which a stale receipt's report is
 /// compared with.
@@ -645,10 +636,9 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
     let entry = catalog_entry(&managed.model)?;
     let memory = context.facts.mac().and_then(|mac| mac.memory_bytes);
     let maximum = maximum_instances_for_memory(memory.unwrap_or(0)).max(1);
-    let target = on_plan_host(
-        CapacityTarget::omlx_with_maximum(managed, maximum)?,
-        context,
-    );
+    // The plan shows `context.facts`, so the receipt lookup and the
+    // staleness diff use them instead of a second detection.
+    let target = CapacityTarget::omlx_with_maximum(managed, maximum, context.facts)?;
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
@@ -780,14 +770,11 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         context.settings.execution,
         ExecutionSettings::ManagedLlamaCpp(_)
     );
-    let target = on_plan_host(
-        if saved {
-            CapacityTarget::for_installation(context.settings, context.config_dir)?
-        } else {
-            CapacityTarget::llama(managed, GgufTier::setup(entry))?
-        },
-        context,
-    );
+    let target = if saved {
+        CapacityTarget::for_installation_on(context.settings, context.config_dir, context.facts)?
+    } else {
+        CapacityTarget::llama(managed, GgufTier::setup(entry), context.facts)?
+    };
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
@@ -981,7 +968,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
 }
 
 fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> Option<ProbePlan> {
-    let target = on_plan_host(CapacityTarget::external(external), context);
+    let target = CapacityTarget::external(external, context.facts);
     let (receipt, _) = receipt_section(
         &target,
         target.lookup(context.state_dir),

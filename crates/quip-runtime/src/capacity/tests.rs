@@ -6,7 +6,7 @@ use std::{
 
 pub(super) fn profile() -> CapacityProfile {
     CapacityProfile {
-        host: host_fingerprint().into(),
+        host: host_fingerprint(),
         backend: "omlx".into(),
         backend_revision: "0.8.5 0123456789abcdef preset:01234567".into(),
         model: "qwen4-abliterated".into(),
@@ -37,7 +37,7 @@ pub(super) fn omlx_target(
     let mut managed = ManagedOmlxSettings::new("/fixture/python".into());
     managed.context_tokens = context;
     managed.instances = instances.and_then(NonZeroU32::new);
-    CapacityTarget::omlx_with_maximum(&managed, maximum).unwrap()
+    CapacityTarget::omlx_with_maximum(&managed, maximum, &HostFacts::detect()).unwrap()
 }
 
 fn llama_target(context: Option<u32>) -> CapacityTarget {
@@ -45,7 +45,7 @@ fn llama_target(context: Option<u32>) -> CapacityTarget {
         context_tokens: context,
         ..ManagedLlamaSettings::default()
     };
-    CapacityTarget::llama(&managed, setup_tier()).unwrap()
+    CapacityTarget::llama(&managed, setup_tier(), &HostFacts::detect()).unwrap()
 }
 
 /// The tier setup installs for the default Linux model.
@@ -409,7 +409,7 @@ fn an_external_endpoint_keeps_its_configured_limit_and_slot_count() {
         inference_slots: 2,
         ..ExternalQwenSettings::default()
     };
-    let target = CapacityTarget::external(&external);
+    let target = CapacityTarget::external(&external, &HostFacts::detect());
     assert!(!target.automatic);
     assert_eq!((target.configured, target.fallback), (200_000, 200_000));
     assert_eq!(target.model_limit, None);
@@ -591,7 +591,9 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
         },
     };
     let changed = |tier| {
-        let target = CapacityTarget::llama(&ManagedLlamaSettings::default(), tier).unwrap();
+        let target =
+            CapacityTarget::llama(&ManagedLlamaSettings::default(), tier, &HostFacts::detect())
+                .unwrap();
         ProfileChanges::between(&target.profile, &llama.profile, llama.instances).to_string()
     };
     assert_eq!(changed(other_tier), "backend revision and weights tier");

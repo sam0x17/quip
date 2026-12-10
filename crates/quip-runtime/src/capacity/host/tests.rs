@@ -396,7 +396,7 @@ fn two_processes_detect_the_same_host_facts() {
 fn this_host_detects_its_platform() {
     let facts = HostFacts::detect();
     assert_eq!(facts.os, std::env::consts::OS);
-    assert_eq!(facts, *HostFacts::current());
+    assert_eq!(facts, HostFacts::detect());
     if cfg!(target_os = "macos") {
         let mac = facts.mac().expect("Mac facts");
         assert!(mac.memory_bytes.is_some_and(|bytes| bytes >= 1 << 30));

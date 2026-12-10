@@ -502,7 +502,11 @@ mod tests {
     mod omlx_launches {
         use super::super::*;
         use crate::{
-            capacity::{CapacityProfile, CapacityReceipt, write_receipt},
+            capacity::{
+                CapacityProfile, CapacityReceipt, fingerprint,
+                host::{HostFacts, MacFacts, PlatformFacts, ReadHostFacts},
+                write_receipt,
+            },
             engine::omlx::tests::mock_python,
             settings::ManagedOmlxSettings,
         };
@@ -525,6 +529,11 @@ mod tests {
             /// A Mac with room for three instances whose instance count is
             /// `instances`, or automatic.
             fn new(instances: Option<u32>) -> (Self, EnginePlan) {
+                Self::on_host(instances, Arc::new(HostFacts::detect))
+            }
+
+            /// [`Self::new`] on a Mac whose facts `host` reads.
+            fn on_host(instances: Option<u32>, host: ReadHostFacts) -> (Self, EnginePlan) {
                 let root = tempfile::tempdir().unwrap();
                 let private = |name: &str| {
                     let path = root.path().join(name);
@@ -534,7 +543,7 @@ mod tests {
                 let (state, config) = (private("state"), private("config"));
                 let mut managed = ManagedOmlxSettings::new(mock_python(&private("python")));
                 managed.instances = instances.and_then(NonZeroU32::new);
-                let plan = ManagedOmlxPlan::fixture(managed, &config, 256 << 30);
+                let plan = ManagedOmlxPlan::fixture(managed, &config, 256 << 30).with_host(host);
                 let target = plan.capacity_target().unwrap();
                 let fixture = Self {
                     _root: root,
@@ -549,7 +558,13 @@ mod tests {
 
             /// Save a measurement of `tokens` with `instances` instances.
             fn measure(&self, instances: u32, tokens: u64) {
+                self.measure_on(&self.profile.host.clone(), instances, tokens);
+            }
+
+            /// [`Self::measure`] on the host with fingerprint `host`.
+            fn measure_on(&self, host: &str, instances: u32, tokens: u64) {
                 let profile = CapacityProfile {
+                    host: host.into(),
                     instances,
                     ..self.profile.clone()
                 };
@@ -729,6 +744,67 @@ mod tests {
                 .unwrap();
             assert!(!routes.is_available());
             assert_eq!(routes.capacity().capacity.limit, 131_072);
+        }
+
+        /// An M5 Max with 256 GiB whose GPU wired limit is `wired_limit_mb`.
+        fn m5_max(wired_limit_mb: u64) -> HostFacts {
+            HostFacts {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                platform: PlatformFacts::Mac(MacFacts {
+                    model: Some("Mac17,6".into()),
+                    chip: Some("Apple M5 Max".into()),
+                    memory_bytes: Some(256 << 30),
+                    os_version: Some("27.2.1".into()),
+                    wired_limit_mb: Some(wired_limit_mb),
+                    translated: false,
+                }),
+            }
+        }
+
+        /// `sudo sysctl iogpu.wired_limit_mb=…` changes the host a receipt
+        /// was measured on without a reboot. The next engine restart reads
+        /// the facts again, as `quip doctor` does, so the earlier receipt
+        /// stops applying and one measured after the change applies.
+        #[tokio::test]
+        async fn a_changed_gpu_wired_limit_applies_at_the_next_engine_restart() {
+            let wired = Arc::new(Mutex::new(0));
+            let reader = wired.clone();
+            let (fixture, plan) =
+                Fixture::on_host(None, Arc::new(move || m5_max(*reader.lock().unwrap())));
+            let paths = &fixture.paths;
+            fixture.measure(1, 262_144);
+            let ((mut controller, config), first) = fixture
+                .launch(async || {
+                    EngineController::initialize(paths, Some(plan), None)
+                        .await
+                        .unwrap()
+                })
+                .await;
+            let routes = config.unwrap().engine_routes.clone().unwrap();
+            assert_eq!(staged(&first).1, [262_144].into());
+            assert_eq!(routes.capacity().capacity.limit, 262_144);
+
+            *wired.lock().unwrap() = 110_000;
+            let ((), second) = fixture
+                .launch(async || restart(&mut controller, paths).await)
+                .await;
+            assert_eq!(staged(&second).1, [MODEL_LIMIT].into());
+            let capacity = routes.capacity();
+            assert_eq!(capacity.capacity.limit, MODEL_LIMIT);
+            assert!(capacity.capacity.ignored.is_some());
+
+            let changed = fingerprint(&m5_max(110_000).fingerprint_facts());
+            fixture.measure_on(&changed, 1, 196_608);
+            let ((), third) = fixture
+                .launch(async || restart(&mut controller, paths).await)
+                .await;
+            assert_eq!(staged(&third).1, [196_608].into());
+            assert_eq!(routes.capacity().capacity.limit, 196_608);
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
         }
 
         #[tokio::test]

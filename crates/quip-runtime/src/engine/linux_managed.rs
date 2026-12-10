@@ -9,7 +9,7 @@ use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
     capacity::{
         CapacityTarget, ContextCapacity,
-        host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi},
+        host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi, ReadHostFacts},
         plan::OverheadEstimate,
     },
     settings::{
@@ -37,6 +37,9 @@ pub struct ManagedLlamaPlan {
     tier: GgufTier,
     /// What the host check noted without refusing the host.
     host_notices: Vec<String>,
+    /// Reads the host facts at each launch, since a driver can change while
+    /// the daemon runs.
+    host: ReadHostFacts,
 }
 
 impl ManagedLlamaPlan {
@@ -70,6 +73,7 @@ impl ManagedLlamaPlan {
             exec_helper,
             tier: GgufTier::setup(catalog),
             host_notices: host.notices,
+            host: std::sync::Arc::new(HostFacts::detect),
         };
         plan.tier = plan.verified_inputs()?.1.tier;
         Ok(Some(plan))
@@ -103,9 +107,10 @@ impl ManagedLlamaPlan {
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))
     }
 
-    /// The capacity profile of these settings with the weights of `tier`.
+    /// The capacity profile of these settings with the weights of `tier` on
+    /// this host as it is now.
     pub(crate) fn capacity_target(&self, tier: GgufTier) -> Option<CapacityTarget> {
-        CapacityTarget::llama(&self.managed, tier)
+        CapacityTarget::llama(&self.managed, tier, &(self.host)())
     }
 
     /// The capacity a launch with the weights verified at preflight
@@ -345,6 +350,7 @@ mod tests {
             exec_helper: "/fixture/quip-exec".into(),
             tier: GgufTier::setup(catalog),
             host_notices: Vec::new(),
+            host: std::sync::Arc::new(HostFacts::detect),
         };
         (plan, settings)
     }
@@ -370,7 +376,7 @@ mod tests {
         );
         assert_eq!(
             installed,
-            CapacityTarget::llama(&managed, verified.tier).unwrap()
+            CapacityTarget::llama(&managed, verified.tier, &HostFacts::detect()).unwrap()
         );
 
         // Changed weights fail verification, and the plan refuses them.
@@ -442,5 +448,61 @@ mod tests {
         let (plan, _) = fixture_plan(&private(root.path().join("pinned")), pinned);
         measure(&plan, 184_320);
         assert_eq!(stage(&plan), "ctx-size = 184320\npredict = 1024");
+    }
+
+    /// An RTX 4090 host with NVIDIA driver `driver`.
+    fn rtx_4090_host(driver: &str) -> HostFacts {
+        use crate::capacity::host::{LinuxFacts, PlatformFacts, linux::KernelGpu};
+        HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(65_536 * 1024),
+                cpu: Some("AMD Ryzen 9 7950X 16-Core Processor".into()),
+                gpus: vec![KernelGpu {
+                    model: "NVIDIA GeForce RTX 4090".into(),
+                    uuid: Some("GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192".into()),
+                }],
+                driver: Some(driver.into()),
+            }),
+        }
+    }
+
+    /// Each launch reads the host facts when it starts. A driver change
+    /// while the daemon runs makes the receipt measured before it stale at
+    /// the next engine start, as `quip doctor` reports it, and a receipt
+    /// measured on the changed host applies at the one after.
+    #[test]
+    fn each_launch_resolves_its_receipt_on_the_host_facts_read_when_it_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut plan, _) = fixture_plan(
+            &private(root.path().join("host")),
+            ManagedLlamaSettings::default(),
+        );
+        let facts = std::sync::Arc::new(std::sync::Mutex::new(rtx_4090_host("595.91.07")));
+        let reader = facts.clone();
+        plan.host = std::sync::Arc::new(move || reader.lock().unwrap().clone());
+        let measure = |tokens| {
+            let profile = plan.capacity_target(plan.tier).unwrap().profile;
+            crate::capacity::write_receipt(
+                &plan.state_dir,
+                &crate::capacity::CapacityReceipt::new(profile, tokens, 1, "fixture probe"),
+            )
+            .unwrap();
+        };
+        measure(184_320);
+        assert_eq!(plan.resolve(&plan.state_dir).limit, 184_320);
+
+        *facts.lock().unwrap() = rtx_4090_host("600.12.01");
+        let capacity = plan.resolve(&plan.state_dir);
+        assert_eq!(capacity.limit, 32_768);
+        assert_eq!(
+            capacity.cause(),
+            "conservative automatic limit; the saved measurement is for another host or profile \
+             (host changed)"
+        );
+
+        measure(180_224);
+        assert_eq!(plan.resolve(&plan.state_dir).limit, 180_224);
     }
 }

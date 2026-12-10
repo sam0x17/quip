@@ -944,7 +944,7 @@ fn a_matched_or_stale_receipt_is_explained() {
     // And a receipt for this test machine's own facts is for another host.
     let local = CapacityReceipt::new(
         CapacityProfile {
-            host: crate::capacity::host_fingerprint().into(),
+            host: crate::capacity::host_fingerprint(),
             ..target.profile.clone()
         },
         180_224,

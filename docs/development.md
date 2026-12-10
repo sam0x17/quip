@@ -207,7 +207,11 @@ driver's `/proc/driver/nvidia/gpus/*/information` files. Without a persistence
 daemon, the driver lists a UUID only once something has opened the GPU since
 boot. When one is missing, Quip opens that GPU's device file once, as
 `nvidia-smi` does, and reads the file again, so the doctor and the daemon
-digest the same facts. A process's cgroup memory limits are not host facts:
+digest the same facts. The daemon reads the facts again each time it starts
+an engine, because some change without a reboot: after `sudo sysctl
+iogpu.wired_limit_mb=…`, the next engine start treats a receipt measured
+before the change as stale, as the doctor does. Each process opens a GPU's
+device file at most once. A process's cgroup memory limits are not host facts:
 the doctor runs in the terminal's cgroup and the daemon in its service's, so
 the limits would make every receipt look stale from one of them. They are read
 per process, as inputs to a memory budget. Inside a container with its own

@@ -4,10 +4,13 @@
 //! Every process on a host must compute the same facts, because the doctor
 //! checks receipts in its own process and the daemon in the service's. Facts
 //! that differ between processes, such as a cgroup memory limit, stay out.
+//! Some facts change while a process runs: `sudo sysctl
+//! iogpu.wired_limit_mb=…` raises a Mac's GPU wired limit without a reboot.
+//! So nothing caches them; the daemon reads them again each time it builds a
+//! capacity target, at every engine launch.
 
 use super::host::HostFacts;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
 
 /// The fact set and digest version. Receipts from earlier versions are stale.
 pub const HOST_FINGERPRINT_SCHEMA: &str = "quip-capacity-host-v2";
@@ -95,19 +98,17 @@ impl HostFact {
     }
 }
 
-/// This host's facts, read once per process from [`HostFacts::current`].
-pub fn host_facts() -> &'static [HostFact] {
-    static FACTS: OnceLock<Vec<HostFact>> = OnceLock::new();
-    FACTS.get_or_init(|| HostFacts::current().fingerprint_facts())
+/// This host's facts, read now with [`HostFacts::detect`].
+pub fn host_facts() -> Vec<HostFact> {
+    HostFacts::detect().fingerprint_facts()
 }
 
-/// A stable digest of [`host_facts`]: the platform, memory, processor, OS
-/// major version and GPU wired limit on a Mac, and the memory, processor,
-/// GPU models and UUIDs and NVIDIA driver on Linux. It omits host names and
-/// user identities.
-pub fn host_fingerprint() -> &'static str {
-    static FINGERPRINT: OnceLock<String> = OnceLock::new();
-    FINGERPRINT.get_or_init(|| fingerprint(host_facts()))
+/// A stable digest of this host's facts, read now: the platform, memory,
+/// processor, OS major version and GPU wired limit on a Mac, and the memory,
+/// processor, GPU models and UUIDs and NVIDIA driver on Linux. It omits host
+/// names and user identities.
+pub fn host_fingerprint() -> String {
+    fingerprint(&host_facts())
 }
 
 /// The digest of a fact list under [`HOST_FINGERPRINT_SCHEMA`].
@@ -172,25 +173,22 @@ mod tests {
 
     #[test]
     fn this_host_has_a_stable_fingerprint_of_its_facts() {
-        assert_eq!(host_fingerprint(), fingerprint(host_facts()));
+        let facts = host_facts();
+        assert_eq!(host_fingerprint(), fingerprint(&facts));
         assert!(host_fingerprint().starts_with("sha256:"));
         assert_eq!(host_fingerprint().len(), "sha256:".len() + 64);
-        assert!(valid_facts(host_facts()));
-        // A fresh detection digests the same facts as this process's cached
-        // ones. `two_processes_detect_the_same_host_facts` checks another
-        // process.
-        assert_eq!(HostFacts::detect().fingerprint_facts(), host_facts());
+        assert!(valid_facts(&facts));
+        // Each detection digests the same facts while the hardware is
+        // unchanged. `two_processes_detect_the_same_host_facts` checks
+        // another process.
+        assert_eq!(HostFacts::detect().fingerprint_facts(), facts);
         let memory = if cfg!(target_os = "linux") {
             "memory_gib"
         } else {
             "hw.memsize"
         };
         if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert!(
-                host_facts().iter().any(|fact| fact.name == memory),
-                "{:?}",
-                host_facts()
-            );
+            assert!(facts.iter().any(|fact| fact.name == memory), "{facts:?}");
         }
     }
 }

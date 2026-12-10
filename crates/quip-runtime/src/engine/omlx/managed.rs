@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
-    capacity::{CapacityTarget, ContextCapacity},
+    capacity::{
+        CapacityTarget, ContextCapacity,
+        host::{HostFacts, ReadHostFacts},
+    },
     engine::generations,
     settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
 };
@@ -43,6 +46,10 @@ pub struct ManagedOmlxPlan {
     exec_helper: PathBuf,
     weights: PathBuf,
     host_memory_bytes: u64,
+    /// Reads the host facts at each launch: `sudo sysctl
+    /// iogpu.wired_limit_mb=…` changes the GPU wired limit while the daemon
+    /// runs.
+    host: ReadHostFacts,
 }
 
 impl ManagedOmlxPlan {
@@ -75,15 +82,17 @@ impl ManagedOmlxPlan {
             exec_helper,
             weights,
             host_memory_bytes: memory,
+            host: Arc::new(HostFacts::detect),
         })
     }
 
-    /// The capacity profile of these settings on this Mac, whose memory
-    /// bounds an automatic instance count.
+    /// The capacity profile of these settings on this Mac as it is now,
+    /// whose memory bounds an automatic instance count.
     pub(crate) fn capacity_target(&self) -> Option<CapacityTarget> {
         CapacityTarget::omlx_with_maximum(
             &self.managed,
             maximum_instances_for_memory(self.host_memory_bytes).max(1),
+            &(self.host)(),
         )
     }
 
@@ -228,7 +237,14 @@ impl ManagedOmlxPlan {
             exec_helper: "/fixture/quip-exec".into(),
             weights,
             host_memory_bytes,
+            host: Arc::new(HostFacts::detect),
         }
+    }
+
+    /// Read the host facts with `host` instead of detecting them.
+    pub(crate) fn with_host(mut self, host: ReadHostFacts) -> Self {
+        self.host = host;
+        self
     }
 }
 
@@ -242,7 +258,7 @@ fn host_memory() -> Result<u64, OmlxError> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Err(OmlxError::UnsupportedPlatform);
     }
-    crate::capacity::host::HostFacts::current()
+    crate::capacity::host::HostFacts::detect()
         .mac()
         .and_then(|mac| mac.memory_bytes)
         .filter(|bytes| *bytes > 0)

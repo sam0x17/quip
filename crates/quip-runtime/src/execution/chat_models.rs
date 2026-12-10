@@ -506,6 +506,7 @@ mod tests {
             let target = CapacityTarget::omlx_with_maximum(
                 &ManagedOmlxSettings::new("/fixture/python".into()),
                 3,
+                &crate::capacity::host::HostFacts::detect(),
             )
             .unwrap();
             let lookup = measured.map_or(ReceiptLookup::Missing, |tokens| {

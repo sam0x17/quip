@@ -66,11 +66,11 @@ impl LinuxRoot {
     }
 
     /// The hardware facts. Unreadable sources are left out. A GPU listed
-    /// without a UUID is opened once so the driver records it (see
-    /// [`LinuxRoot::facts_with`]).
+    /// without a UUID is opened so the driver records it (see
+    /// [`LinuxRoot::facts_with`]), at most once per process.
     pub fn facts(&self) -> LinuxFacts {
         #[cfg(target_os = "linux")]
-        let open = open_nvidia_device;
+        let open = open_nvidia_device_once;
         #[cfg(not(target_os = "linux"))]
         let open = |_: u32| false;
         self.facts_with(open)
@@ -489,6 +489,21 @@ fn gpu_information(root: &Path, open: impl Fn(u32) -> bool) -> Vec<String> {
             Some(opened.then(|| read(&path)).flatten().unwrap_or(info))
         })
         .collect()
+}
+
+/// [`open_nvidia_device`], at most once per device in this process. The
+/// daemon detects the facts at each engine launch. After one open the driver
+/// keeps the UUID until its module is unloaded, and a driver that does not
+/// answer would otherwise cost every launch the timeout and a stuck thread.
+#[cfg(target_os = "linux")]
+fn open_nvidia_device_once(minor: u32) -> bool {
+    static ATTEMPTED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let first = ATTEMPTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(minor);
+    first && open_nvidia_device(minor)
 }
 
 /// Open and close `/dev/nvidia<minor>`, which makes the driver initialize

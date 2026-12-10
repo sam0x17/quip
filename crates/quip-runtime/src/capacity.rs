@@ -8,8 +8,9 @@
 //! earlier releases for now, so no existing installation changes its limit
 //! before Quip can measure it. A probe writes receipts with
 //! [`write_receipt`]. The daemon resolves a managed engine's receipt each
-//! time it launches an engine generation, which stages the resolved ceiling
-//! and instance count, and an external endpoint's receipt when it starts.
+//! time it launches an engine generation, against the host facts read at
+//! that launch, and stages the resolved ceiling and instance count. It
+//! resolves an external endpoint's receipt when it starts.
 //!
 //! The probe's private records, its report, run, candidate and applied
 //! records, live beside the receipts under `<state>/capacity/`. The host's
@@ -37,6 +38,7 @@ pub use records::{
 pub use stale::{StaleChange, StaleField, staleness};
 
 use crate::{
+    capacity::host::HostFacts,
     engine::llama_weights::GgufTier,
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
@@ -222,28 +224,43 @@ pub struct CapacityTarget {
 }
 
 impl CapacityTarget {
-    /// The target for saved settings. Managed llama.cpp names the
-    /// quantization tier setup installs; [`Self::for_installation`] reads the
-    /// tier of the verified weights instead, as the daemon does.
+    /// The target for saved settings on this host as it is now. Managed
+    /// llama.cpp names the quantization tier setup installs;
+    /// [`Self::for_installation`] reads the tier of the verified weights
+    /// instead, as the daemon does.
     pub fn for_settings(settings: &Settings) -> Option<Self> {
+        Self::for_settings_on(settings, &HostFacts::detect())
+    }
+
+    fn for_settings_on(settings: &Settings, host: &HostFacts) -> Option<Self> {
         match &settings.execution {
             ExecutionSettings::JournalOnly => None,
-            ExecutionSettings::ExternalQwen(external) => Some(Self::external(external)),
-            ExecutionSettings::ManagedOmlx(managed) => Self::omlx(managed),
+            ExecutionSettings::ExternalQwen(external) => Some(Self::external(external, host)),
+            ExecutionSettings::ManagedOmlx(managed) => Self::omlx(managed, host),
             ExecutionSettings::ManagedLlamaCpp(managed) => {
                 let entry = quip_models::catalog::catalog_entry(&managed.model)?;
-                Self::llama(managed, GgufTier::setup(entry))
+                Self::llama(managed, GgufTier::setup(entry), host)
             }
         }
     }
 
-    /// The target the daemon resolves for these settings and installation:
-    /// managed llama.cpp names the quantization tier of the verified weights
-    /// under `config_dir`. Without verified weights it names the tier setup
-    /// installs, because the engine cannot start until setup verifies them.
+    /// The target the daemon resolves for these settings and installation
+    /// on this host as it is now: managed llama.cpp names the quantization
+    /// tier of the verified weights under `config_dir`. Without verified
+    /// weights it names the tier setup installs, because the engine cannot
+    /// start until setup verifies them.
     pub fn for_installation(settings: &Settings, config_dir: &Path) -> Option<Self> {
+        Self::for_installation_on(settings, config_dir, &HostFacts::detect())
+    }
+
+    /// [`Self::for_installation`] on a host with the facts `host`.
+    pub(crate) fn for_installation_on(
+        settings: &Settings,
+        config_dir: &Path,
+        host: &HostFacts,
+    ) -> Option<Self> {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
-            return Self::for_settings(settings);
+            return Self::for_settings_on(settings, host);
         };
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let tier = settings
@@ -255,14 +272,15 @@ impl CapacityTarget {
                     .ok()
             })
             .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
-        Self::llama(managed, tier)
+        Self::llama(managed, tier, host)
     }
 
-    pub(crate) fn external(external: &ExternalQwenSettings) -> Self {
+    /// The external endpoint's target on a host with the facts `host`.
+    pub(crate) fn external(external: &ExternalQwenSettings, host: &HostFacts) -> Self {
         let slots = external.inference_slots.try_into().unwrap_or(u32::MAX);
         Self {
             profile: CapacityProfile {
-                host: host_fingerprint().into(),
+                host: fingerprint(&host.fingerprint_facts()),
                 backend: "external".into(),
                 // The endpoint can carry private query parameters.
                 backend_revision: format!("endpoint {}", &digest(&[&external.endpoint])[..23]),
@@ -279,15 +297,19 @@ impl CapacityTarget {
         }
     }
 
-    pub(crate) fn omlx(managed: &ManagedOmlxSettings) -> Option<Self> {
+    pub(crate) fn omlx(managed: &ManagedOmlxSettings, host: &HostFacts) -> Option<Self> {
         // Hosts whose memory Quip cannot read run at most one instance.
         let maximum = crate::engine::omlx::maximum_instances().unwrap_or(1).max(1);
-        Self::omlx_with_maximum(managed, maximum)
+        Self::omlx_with_maximum(managed, maximum, host)
     }
 
-    /// The managed oMLX target on a host that runs at most `maximum`
-    /// instances.
-    pub(crate) fn omlx_with_maximum(managed: &ManagedOmlxSettings, maximum: u32) -> Option<Self> {
+    /// The managed oMLX target on a host with the facts `host` that runs at
+    /// most `maximum` instances.
+    pub(crate) fn omlx_with_maximum(
+        managed: &ManagedOmlxSettings,
+        maximum: u32,
+        host: &HostFacts,
+    ) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let artifact = entry.mac_artifact;
         let environment = crate::engine::omlx::provision::environment_identity();
@@ -295,7 +317,7 @@ impl CapacityTarget {
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
         Some(Self {
             profile: CapacityProfile {
-                host: host_fingerprint().into(),
+                host: fingerprint(&host.fingerprint_facts()),
                 backend: "omlx".into(),
                 backend_revision: format!(
                     "{} {} preset:{}",
@@ -319,16 +341,21 @@ impl CapacityTarget {
         })
     }
 
-    /// `tier` is the installed quantization tier of `managed.model`. Its id
-    /// names the weights, and its files feed the preset digest.
-    pub(crate) fn llama(managed: &ManagedLlamaSettings, tier: GgufTier) -> Option<Self> {
+    /// The managed llama.cpp target on a host with the facts `host`. `tier`
+    /// is the installed quantization tier of `managed.model`. Its id names
+    /// the weights, and its files feed the preset digest.
+    pub(crate) fn llama(
+        managed: &ManagedLlamaSettings,
+        tier: GgufTier,
+        host: &HostFacts,
+    ) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let candidate = entry.linux_candidate;
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
         Some(Self {
             profile: CapacityProfile {
-                host: host_fingerprint().into(),
+                host: fingerprint(&host.fingerprint_facts()),
                 backend: candidate.backend.into(),
                 backend_revision: format!(
                     "{} bin:{} cuda:{} preset:{}",

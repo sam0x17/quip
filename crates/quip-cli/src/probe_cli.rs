@@ -34,15 +34,14 @@ pub(crate) fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         Err(SettingsError::Missing) => Settings::default(),
         Err(error) => return Err(error.into()),
     };
-    // The facts this process reads once, as every capacity record lookup in
-    // it does.
-    let facts = HostFacts::current();
+    // The plan shows these facts and looks up receipts with them.
+    let facts = HostFacts::detect();
     let gpus = NvidiaSmi::system();
     let plan = ProbePlan::build(&PlanContext {
         settings: &settings,
         state_dir: &paths.state,
         config_dir: &paths.config,
-        facts,
+        facts: &facts,
         gpus: &gpus,
         options: EligibilityOptions::default(),
         quip_process: &|pid| runs_managed_llama(&paths.state, pid),

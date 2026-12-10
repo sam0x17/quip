@@ -4,7 +4,8 @@
 //! same way: sysctl values on a Mac, and `/proc` files on Linux. The host
 //! fingerprint digests them, so a daemon and a later `quip doctor` agree
 //! about a receipt. Detection runs no subprocess and never creates a CUDA
-//! context.
+//! context. It is cheap, so callers detect again instead of caching: a Mac's
+//! GPU wired limit can change while the daemon runs.
 //!
 //! Facts that differ between processes or over time are read separately,
 //! as inputs to a budget: a process's cgroup memory limits, free memory,
@@ -29,7 +30,11 @@ pub use linux::{LinuxFacts, LinuxRoot};
 pub use mac::{MacFacts, MacSysctls};
 
 use super::HostFact;
-use std::sync::OnceLock;
+
+/// How a long-running process reads the host facts each time it builds a
+/// capacity target: [`HostFacts::detect`] in the daemon's engine plans, and
+/// facts that change between launches in tests.
+pub(crate) type ReadHostFacts = std::sync::Arc<dyn Fn() -> HostFacts + Send + Sync>;
 
 /// The hardware facts of this host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +54,8 @@ pub enum PlatformFacts {
 }
 
 impl HostFacts {
-    /// Read the facts now.
+    /// Read the facts now. A Mac reads six sysctl values and Linux a few
+    /// `/proc` files, so callers detect again whenever they need the facts.
     pub fn detect() -> Self {
         #[cfg(target_os = "macos")]
         let platform = PlatformFacts::Mac(MacFacts::from_sysctls(&MacSysctls::read()));
@@ -62,13 +68,6 @@ impl HostFacts {
             arch: std::env::consts::ARCH.into(),
             platform,
         }
-    }
-
-    /// The facts read once per process. Hardware changes appear at the next
-    /// process start.
-    pub fn current() -> &'static Self {
-        static FACTS: OnceLock<HostFacts> = OnceLock::new();
-        FACTS.get_or_init(Self::detect)
     }
 
     pub fn mac(&self) -> Option<&MacFacts> {
