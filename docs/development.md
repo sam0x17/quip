@@ -236,6 +236,19 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 
+The doctor's `environment_snapshots` check lists the environment snapshots
+through the running daemon, or, while none runs, from the bound state directory
+itself, as `quip env list --offline` does. It gives a notice for each chat whose
+snapshot file is gone, with the `quip session refresh-env CHAT_ID` command that
+binds it again (ten at most, then a count), and a line with the number of
+snapshot files and how many of them no chat names and were last modified over
+an hour ago, the ones `quip env purge` deletes. The `mcp_credentials` check
+reads the snapshots of root chats, the chats that connect to MCP servers, and
+gives a notice for each enabled MCP server whose bearer token variable they do
+not set, with the number of chats and `/env refresh` as the fix. Both name
+snapshots and chats by ID, and servers and variables by the names in the
+settings; neither shows a snapshot's variable names or values.
+
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The
 effective ceiling is the smallest of the model limit, the backend's launch
@@ -446,6 +459,12 @@ auth = { kind = "file", path = "/absolute/path/to/private-bearer-token" }
 HTTP bearer credentials can come from a private file or a variable in the
 chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
+When a chat's snapshot does not set the variable, the server is not connected
+for that chat and its tools are not offered; nothing falls back to the daemon's
+own environment. The server's last error then names the variable, as in
+`MCP server catalog: CATALOG_TOKEN is not set in this chat's environment
+snapshot. Run /env refresh from a terminal that sets it.`, and `quip doctor`
+counts the chats whose snapshot lacks it.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last
@@ -2124,11 +2143,33 @@ statuses with Pi 1.8.0 at 80 and 50 columns, in both modes, with temporary
 directories and a journal-only daemon.
 
 ```sh
+quip env list                     # the first 100 snapshots, through the daemon
+quip env list --after ID          # the page after ID, the previous page's next
+quip env list --offline           # without the daemon
 quip env purge --dry-run          # what would be deleted
 quip env purge                    # through the running daemon
 quip env purge --older-than 2d    # keep anything modified in the last two days
 quip env purge --offline          # while no daemon runs
 ```
+
+`quip env list` prints the snapshots in ID order as a JSON page. Each item is
+a snapshot file with its size in bytes, its last modification time in
+milliseconds since the Unix epoch, and how many chats name it: live chats,
+agent chats included (`sessions`), the root chats among them (`root_sessions`)
+and deleted chats (`archived_sessions`). A snapshot no chat names is one a
+purge deletes once it is old enough. `missing` lists the snapshots on the page
+that chats name but whose file is gone, with the chats to refresh: a refresh
+rebinds the agent chats that share the refreshed chat's snapshot, so those are
+left out. Such chats cannot run tools until `quip session refresh-env
+CHAT_ID`, or `/env refresh` in the chat, binds them again. `--limit` takes 1
+to 500 (100 by default); when more follow, `next` is the last ID on the page
+and `--after` takes it. Only private snapshot files of this user are listed,
+from their metadata: no file is opened, and no other name in the directory is
+shown. The running daemon lists by default. `--offline` reads the journal
+read-only and the directory itself, changing neither, so it works while no
+daemon runs; it is refused for a state directory without a binding or bound
+to other directories, and when the journal is missing or empty. Without a
+running daemon, `quip env list` exits 8 and names `--offline`.
 
 Snapshots are deleted only on request. `quip env purge` deletes the snapshot
 files in `<state>/environments` that no chat names, deleted and agent chats
