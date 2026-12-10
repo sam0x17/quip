@@ -108,7 +108,8 @@ pub enum DecidedBy {
     /// `quip trust`.
     Cli,
     /// A baseline under the trusted folder it names: it applies only while
-    /// that folder has an explicit trusted record.
+    /// that folder has an explicit trusted record and no folder between them
+    /// is explicitly untrusted.
     Parent(String),
 }
 
@@ -647,26 +648,63 @@ impl StoreFile {
         })
     }
 
-    /// How many derived records follow `parent`. They apply only while
-    /// `parent` has an explicit trusted record.
-    pub fn derived_following(&self, parent: &str) -> usize {
-        self.records
-            .values()
-            .filter(|record| record.parent() == Some(parent))
+    /// How many derived records that apply in this file no longer apply in
+    /// `after`, the same file after a change. `quip trust deny --parent` and
+    /// `revoke --parent` report it.
+    pub fn derived_stopped(&self, after: &StoreFile) -> usize {
+        let still = after.applying_derived();
+        self.applying_derived()
+            .into_iter()
+            .filter(|path| !still.contains(path))
             .count()
     }
 
-    /// Whether `record`, saved in this file, applies: an explicit record
-    /// always does, and a derived one while its parent folder has an
-    /// explicit trusted record.
-    pub fn applies(&self, record: &Record) -> bool {
-        match record.parent() {
-            None => true,
-            Some(parent) => self
-                .records
-                .get(parent)
-                .is_some_and(|parent| parent.is_explicit() && parent.trusted),
+    /// The folders whose derived records apply.
+    fn applying_derived(&self) -> BTreeSet<&str> {
+        self.records
+            .iter()
+            .filter(|(path, record)| !record.is_explicit() && self.applies(path, record))
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
+    /// Whether `record`, saved in this file for the folder `path`, applies.
+    /// An explicit record always does. A derived one applies while its
+    /// parent folder has an explicit trusted record, and no folder between
+    /// the two has an explicit untrusted record: the closest decision wins,
+    /// as in Pi.
+    pub fn applies(&self, path: &str, record: &Record) -> bool {
+        let (mut path, mut record) = (path, record);
+        while let Some(parent) = record.parent() {
+            let below = Path::new(path);
+            // A file's records follow folders above them; a change checks
+            // this only when it is written.
+            if below == Path::new(parent)
+                || !below.starts_with(parent)
+                || self.denied_between(parent, path)
+            {
+                return false;
+            }
+            match self.records.get_key_value(parent) {
+                Some((key, next)) if next.trusted && next.is_explicit() => {
+                    (path, record) = (key, next)
+                }
+                _ => return false,
+            }
         }
+        true
+    }
+
+    /// Whether a folder strictly between `upper` and `lower`, below it, has
+    /// an explicit untrusted record.
+    fn denied_between(&self, upper: &str, lower: &str) -> bool {
+        let upper = Path::new(upper);
+        Path::new(lower)
+            .ancestors()
+            .skip(1)
+            .take_while(|ancestor| *ancestor != upper)
+            .filter_map(|ancestor| self.records.get(ancestor.to_str()?))
+            .any(|record| record.is_explicit() && !record.trusted)
     }
 }
 

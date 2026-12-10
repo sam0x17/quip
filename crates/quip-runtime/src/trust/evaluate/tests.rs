@@ -527,14 +527,15 @@ fn trust_parent_folder_applies_only_while_the_parent_stays_explicitly_trusted() 
     assert_eq!(evaluation.saved, saved(&fixture.top, true, true));
 
     // Revoking the parent stops the derived record from applying.
-    fixture
+    let stopped = fixture
         .store
         .update(&unknown, |change| {
-            assert_eq!(change.file().derived_following(parent), 1);
+            let before = change.file().clone();
             change.remove_record(parent);
-            Ok(())
+            Ok(before.derived_stopped(change.file()))
         })
         .unwrap();
+    assert_eq!(stopped, 1);
     let revoked = fixture.ask();
     assert_eq!(state(&revoked, NOTES), NEW);
     assert_eq!(revoked.prompt, Some(TrustPromptReason::FirstSeen));
@@ -547,6 +548,93 @@ fn trust_parent_folder_applies_only_while_the_parent_stays_explicitly_trusted() 
     // Trusting the parent again restores it.
     fixture.record(&fixture.top, true, None);
     assert_eq!(state(&fixture.ask(), NOTES), APPROVED);
+}
+
+#[test]
+fn a_record_that_follows_a_parent_stops_applying_under_a_nearer_untrusted_folder() {
+    let fixture = Fixture::new();
+    let sub = fixture.root.join("sub");
+    project(&sub);
+    let top = fixture.top.to_str().unwrap();
+    fixture.record(&fixture.top, true, None);
+    let session = SessionId::new();
+    let scan = fixture.scan_at(&sub);
+    let outcome = baseline_new_chat(
+        &fixture.store,
+        &BaselineChat {
+            session_id: session,
+            root_id: session,
+            scan: &scan,
+            ephemeral_grant: None,
+        },
+        &|| false,
+        &unknown,
+    )
+    .unwrap();
+    assert_eq!(outcome, BaselineOutcome::Written { parent: top.into() });
+    let evaluate_sub = |fixture: &Fixture| {
+        evaluate(
+            &fixture.scan_at(&sub),
+            None,
+            &fixture.store.snapshot(),
+            DefaultProjectTrust::Ask,
+        )
+    };
+    assert_eq!(state(&evaluate_sub(&fixture), NOTES), APPROVED);
+
+    // Do not trust for the folder between them is the closest decision, and
+    // `deny --parent` would count the record that stops applying.
+    let stopped = fixture
+        .store
+        .update(&unknown, |change| {
+            let before = change.file().clone();
+            change.set_record(&fixture.root_text(), false, DecidedBy::Cli, None);
+            Ok(before.derived_stopped(change.file()))
+        })
+        .unwrap();
+    assert_eq!(stopped, 1);
+    let denied = evaluate_sub(&fixture);
+    assert_eq!(state(&denied, NOTES), DISABLED);
+    assert_eq!(denied.decision, Some(false));
+    assert_eq!(denied.prompt, None);
+    assert_eq!(denied.saved, saved(&fixture.root, false, true));
+    let source = DecisionSource::Inherited {
+        path: fixture.root_text(),
+    };
+    assert_eq!(
+        denied.folder,
+        FolderDecision {
+            trusted: false,
+            source: source.clone()
+        }
+    );
+    assert_eq!(
+        folder_decision(
+            sub.to_str().unwrap(),
+            None,
+            &fixture.store.snapshot(),
+            DefaultProjectTrust::Always
+        ),
+        FolderDecision {
+            trusted: false,
+            source
+        }
+    );
+
+    // A trusted decision between them leaves it applying, and so does
+    // removing the untrusted one.
+    fixture.record(&fixture.root, true, None);
+    assert_eq!(state(&evaluate_sub(&fixture), NOTES), APPROVED);
+    fixture
+        .store
+        .update(&unknown, |change| {
+            change.remove_record(&fixture.root_text());
+            Ok(())
+        })
+        .unwrap();
+    let restored = evaluate_sub(&fixture);
+    assert_eq!(state(&restored, NOTES), APPROVED);
+    assert_eq!(restored.saved, saved(&fixture.top, true, true));
 }
 
 #[test]

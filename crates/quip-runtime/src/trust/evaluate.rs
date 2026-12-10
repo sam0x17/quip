@@ -128,7 +128,7 @@ impl Evaluation {
 #[derive(Clone, Copy)]
 enum Saved<'a> {
     /// The record at the discovery root: an explicit one, or a derived one
-    /// whose parent folder is explicitly trusted.
+    /// that applies.
     Root(&'a Record),
     /// The nearest explicit record above the discovery root.
     Ancestor(&'a str, &'a Record),
@@ -203,7 +203,7 @@ fn resolve<'a>(root: &str, grant: Option<&'a Grant>, file: &'a StoreFile) -> Res
 
 fn saved_record<'a>(root: &str, file: &'a StoreFile) -> Option<Saved<'a>> {
     if let Some(record) = file.records.get(root)
-        && file.applies(record)
+        && file.applies(root, record)
     {
         return Some(Saved::Root(record));
     }

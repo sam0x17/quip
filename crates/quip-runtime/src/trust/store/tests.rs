@@ -938,14 +938,20 @@ fn derived_records_apply_only_while_their_parent_is_explicitly_trusted() {
     let mut derived = record(true, 3, DecidedBy::Parent("/p".into()));
     derived.approved = Some(manifest(0, 0));
     file.records.insert("/p/q".into(), derived.clone());
-    assert!(!file.applies(&derived), "no record for /p");
+    assert!(!file.applies("/p/q", &derived), "no record for /p");
     file.records
         .insert("/p".into(), record(false, 4, DecidedBy::Tui));
-    assert!(!file.applies(&derived), "/p is untrusted");
+    assert!(!file.applies("/p/q", &derived), "/p is untrusted");
+    let before = file.clone();
     file.records
         .insert("/p".into(), record(true, 5, DecidedBy::Tui));
-    assert!(file.applies(&derived));
-    assert_eq!(file.derived_following("/p"), 1);
+    assert!(file.applies("/p/q", &derived));
+    assert_eq!(file.derived_stopped(&before), 1);
+    assert_eq!(before.derived_stopped(&file), 0);
+    assert!(
+        !file.applies("/elsewhere/q", &derived),
+        "a record that follows a folder not above it"
+    );
     assert_eq!(
         file.nearest_explicit_ancestor("/p/q/r")
             .map(|(path, _)| path),
@@ -956,6 +962,38 @@ fn derived_records_apply_only_while_their_parent_is_explicitly_trusted() {
         file.nearest_explicit_ancestor("/p").map(|(path, _)| path),
         None
     );
+}
+
+#[test]
+fn a_derived_record_stops_applying_under_a_nearer_untrusted_folder() {
+    let mut file = file_with(9);
+    file.records
+        .insert("/p".into(), record(true, 1, DecidedBy::Tui));
+    let mut derived = record(true, 2, DecidedBy::Parent("/p".into()));
+    derived.approved = Some(manifest(0, 0));
+    file.records.insert("/p/q/r/s".into(), derived.clone());
+    assert!(file.applies("/p/q/r/s", &derived));
+    // Derived and trusted folders between them leave it applying.
+    let mut between = derived.clone();
+    between.decided_by = DecidedBy::Parent("/p".into());
+    file.records.insert("/p/q/r".into(), between);
+    file.records
+        .insert("/p/q".into(), record(true, 3, DecidedBy::Cli));
+    assert!(file.applies("/p/q/r/s", &derived));
+    // An explicit untrusted folder between them is the closest decision.
+    let before = file.clone();
+    file.records
+        .insert("/p/q".into(), record(false, 4, DecidedBy::Cli));
+    assert!(!file.applies("/p/q/r/s", &derived));
+    assert_eq!(before.derived_stopped(&file), 2, "/p/q/r and /p/q/r/s");
+    // Folders beside or below it do not count.
+    let mut file = before.clone();
+    for path in ["/p/x", "/p/q/r/s/t"] {
+        file.records
+            .insert(path.into(), record(false, 5, DecidedBy::Cli));
+    }
+    assert!(file.applies("/p/q/r/s", &derived));
+    assert_eq!(before.derived_stopped(&file), 0);
 }
 
 #[test]
