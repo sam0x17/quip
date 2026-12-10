@@ -741,8 +741,9 @@ pub enum Mode {
 
 /// The provider checks of EP §8.2, in order: `cli`, `version`,
 /// `credential` (or `guard` for a refused destination), `login`,
-/// `reachable` (only with a usable credential), `project`, `managed`, `tls`
-/// and `config`.
+/// `reachable` (only with a usable credential), then the notices: `project`,
+/// `managed`, `tls`, `guard` for a gateway that answered with subscription
+/// headers (EP §4.1.7), and `config`.
 pub async fn claude_checks(
     report: &mut ClaudeReport,
     spawner: &dyn Spawner,
@@ -878,6 +879,7 @@ pub async fn claude_checks(
             | "claude.allowed_providers"
             | "claude.model_not_available" => "providers.claude.managed",
             "claude.plain_http" => "providers.claude.tls",
+            "claude.subscription_gateway" => "providers.claude.guard",
             _ => "providers.claude.config",
         };
         push(name, Level::Notice, notice.text.clone());

@@ -1583,6 +1583,10 @@ quip provider check [claude] [--cwd DIR]
   `.project`, `.managed`, `.tls` and `.config`. Reachability is one free
   `GET /v1/models?limit=1` with a 5 second timeout: 200 is reachable, 404 is
   reachable without a Models API, and 401 or 403 is a rejected credential.
+  An answer from a host other than Anthropic's that carries
+  `anthropic-ratelimit-unified-*` headers adds a `.guard` notice that the
+  gateway appears to serve a subscription login upstream; nothing is
+  refused.
   It exits 3 when Claude is unusable or off in settings, 8 when the endpoint
   does not answer and 9 when it rejects the credential; a 5xx is a notice.
   With Claude off, `quip provider check` alone prints that it is disabled

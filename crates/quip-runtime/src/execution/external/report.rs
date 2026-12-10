@@ -19,6 +19,7 @@ use quip_external_config::{
         models::{self, ModelSource},
         settings,
     },
+    guidance::CLAUDE_SUBSCRIPTION_GATEWAY,
     spawn::{claude_version, find_program},
 };
 use quip_models::wire::anthropic::{AnthropicProvider, AnthropicSettings, Reachability};
@@ -412,9 +413,25 @@ impl ClaudeReport {
     /// Whether a ready endpoint answers and accepts the credential, with
     /// one free `GET /v1/models?limit=1` (EP §8.1). `None` when there is no
     /// endpoint to ask.
-    pub async fn probe(&self) -> Option<Result<Reachability, String>> {
+    ///
+    /// A non-first-party answer with subscription rate-limit headers adds the
+    /// `claude.subscription_gateway` notice (EP §4.1.7, §19 D1: a notice,
+    /// not a refusal).
+    pub async fn probe(&mut self) -> Option<Result<Reachability, String>> {
         let provider = self.provider.as_ref()?;
-        Some(provider.probe().await.map_err(|error| error.message))
+        let result = provider.probe().await.map_err(|error| error.message);
+        if provider.memory().take_subscription_notice() {
+            let host = self
+                .endpoint
+                .as_ref()
+                .map_or("the endpoint", |endpoint| endpoint.host.as_str());
+            let notice = Notice {
+                code: CLAUDE_SUBSCRIPTION_GATEWAY.code,
+                text: CLAUDE_SUBSCRIPTION_GATEWAY.render(&[("host", host)]),
+            };
+            self.notices.push(notice);
+        }
+        Some(result)
     }
 }
 

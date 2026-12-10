@@ -398,6 +398,50 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
     assert_eq!(fake.requests().len(), before);
 }
 
+/// A gateway whose answer carries Claude subscription rate-limit headers
+/// gets EP §4.1.7's notice, and nothing is refused (§19 D1).
+#[test]
+fn provider_check_and_doctor_notice_a_gateway_with_subscription_headers() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+    let subscription = || {
+        Scripted::json(200, json!({ "data": [] }))
+            .header("anthropic-ratelimit-unified-status", "allowed")
+            .header("anthropic-ratelimit-unified-reset", "1767225600")
+    };
+    let notice = "[notice] providers.claude.guard  127.0.0.1 appears to serve a subscription \
+                  login upstream; Quip supports gateways that hold their own API credentials.\n";
+
+    fake.push(subscription());
+    let check = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    assert_no_secret(&check);
+    let text = stdout(&check);
+    assert!(
+        text.ends_with(&format!(
+            "[ok] providers.claude.reachable  GET /v1/models 200\n{notice}"
+        )),
+        "{text}"
+    );
+
+    fake.push(subscription());
+    let doctor = fixture.run(&["doctor"], &env);
+    assert!(stdout(&doctor).contains(notice), "{}", stdout(&doctor));
+
+    // Without the headers there is no notice.
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let plain = fixture.run(&["provider", "check", "claude"], &env);
+    assert!(
+        !stdout(&plain).contains("subscription"),
+        "{}",
+        stdout(&plain)
+    );
+}
+
 /// Off in settings, a ready configuration is still not what a chat lists:
 /// `show` and `check` exit 3. `check` alone runs no `claude` and sends
 /// nothing; `check claude` checks it anyway.
