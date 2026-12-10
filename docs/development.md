@@ -380,10 +380,60 @@ no command runs them yet:
   not entirely on the GPU, and reads the router's memory figures. A worker
   that exits during a request reports its exit code. A dropped connection is
   a disconnect on both.
+- Samplers that read the host while a probe measures. A Mac sample, every
+  250 ms, has the free level (`kern.memorystatus_level`), swap use, the
+  probe engine's footprint and lifetime peak from `proc_pid_rusage`, and the
+  status of another local oMLX backend such as qwen-pi's, through a reader
+  the probe supplies. A Linux sample, every second, has the selected GPU's
+  free memory, utilization and compute processes from `nvidia-smi`, split
+  into the probe router's process group and every other process,
+  `MemAvailable`, memory pressure, the swap-in and swap-out counters, and
+  the probe worker's resident memory and `/proc/<pid>/io` `read_bytes`. The
+  worker is known by its start time, so a reused PID is never read as it. A
+  value that cannot be read is left out of the sample. Samples hold numbers,
+  PIDs and command names only.
+- Start gates over at least three samples spanning 10 seconds. A Mac probe
+  needs at least 50% of memory free with the model unloaded, the other
+  backend idle or absent, and swap grown by at most 64 MiB. A Linux probe
+  needs no other compute process on the GPU, utilization under 10%, at least
+  16 GiB of `MemAvailable` and memory pressure `some avg10` under 5 in every
+  sample; a kernel without pressure information skips that condition. An
+  automatic probe also needs `fincore` to find at least 90% of the weights
+  in the page cache, and unknown residency counts as cold. A refusal lists
+  every unmet condition once, with its worst value.
+- Abort rules for each new sample. A Mac step stops when the free level
+  falls under 12%, the footprint peak passes the budget `B`, swap grows by
+  more than 1 GiB, or the other backend loads a model. `B` is the smaller of
+  total memory less 16 GiB and 5%, and 88% of total memory less what other
+  processes used when the probe started. The peak is the kernel's lifetime
+  maximum when it rose during the step, which also catches a spike between
+  two samples, and otherwise the largest sampled footprint. A Linux step
+  stops when another compute process appears, free GPU memory falls under
+  the 1,024 MiB reserve, `MemAvailable` falls under 8 GiB, memory pressure
+  `full avg10` rises over 5, or swap-in stays above 2,048 pages a second
+  for 10 seconds. Swap-out alone never stops a step, since cold loads in the
+  qualification swapped out up to 5 GiB while over 37 GiB stayed available.
+  A value unreadable in two samples in a row stops a step; one failed read
+  does not. Another compute process stops the probe engine at once; every
+  other abort cancels the request and stops the engine only if its memory
+  keeps rising for 2 seconds.
+- Load costs. Before a Linux load, `fincore` predicts it warm, with at least
+  90% of the files in the page cache, cold, or unknown. After it, the
+  worker's `read_bytes` decides: a load that read at least 10% of the files
+  from storage was cold. The report's load step keeps both, with the load's
+  duration and swap traffic. A probe plans 90 seconds for a cold or unknown
+  load and 5 for a warm one until it measures one of that kind. Before a
+  load that may be cold, it says how much the load may read and how much
+  swap the last cold load caused. Its time budget runs on a clock that tests
+  control: 20 minutes soft and 45 hard on a Mac, and 8 and 20 per
+  quantization tier on Linux.
 
 `tests/capacity_probe.rs` runs the recall request and the oMLX oracle against
 an in-process fake oMLX server that applies the guard's estimate and refusal
-body, and the llama.cpp oracle's tests use the fake router.
+body, and the llama.cpp oracle's tests use the fake router. The samplers'
+tests read a fake `/proc` tree, a scripted GPU inventory and a scripted Mac
+reader on a manual clock, and also this host's own files on Linux and
+macOS.
 
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
