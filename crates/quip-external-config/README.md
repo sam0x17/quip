@@ -4,14 +4,15 @@ Pure resolvers for what the user's Claude Code and Codex would pick up.
 
 Every function works over injected inputs: an `Fs` for file reads, an
 `EnvView` snapshot of the environment, and a `Spawner` for the only commands
-Quip may run (`claude --version`, `codex --version` and
+of these CLIs Quip may run (`claude --version`, `codex --version` and
 `codex debug models --bundled`, each with a fresh, empty, owner-only temporary
 home). One more command, `claude auth status --json`, runs with the user's
 real configuration, so it is explicit-only: a spawner runs it only when built
 with `allow_explicit_queries`, which only explicit checks such as `quip
 provider check` and doctor do, and its stderr is scrubbed with the
 resolution's known secrets (`Scrubber`) and cut to 512 bytes.
-The crate has no Tokio, no HTTP, no clock and reads no environment of its own.
+The crate has no Tokio and no HTTP and reads no environment of its own; only
+process timeouts and the credential cache (below) read a clock.
 
 - Claude Code: the config directory, the user and managed settings layers as
   Claude Code 2.1.340 reads them (a wrong-typed `model`, `availableModels`,
@@ -35,7 +36,7 @@ enabled. Parse errors become `ConfigError` values that carry a file label, a
 line, a column and a kind, never the library's message, because those messages
 can quote the offending line.
 
-The `credentials` feature adds Claude credential selection for the external
+The `credentials` feature adds credential selection for the external
 providers. The credential, endpoint and transport `env` entries of the user and
 managed settings are read straight into `Secret` values, which zero their
 buffer on drop and have no `Display`, `Clone` or `Serialize`; their `Debug` is
@@ -47,3 +48,18 @@ from user settings, for which a Claude-session transport loads them. Only `quip-
 external HTTP layer may call `Secret::expose`; the workspace `clippy.toml`
 refuses it elsewhere. Clients (the runtime's `client` module and the TUI) must
 not enable the feature; CI checks that, and the tests run with it on and off.
+
+The feature also adds the credential commands (`command`): Claude Code's
+`apiKeyHelper`, which fills each header slot the environment leaves empty, a
+Codex provider's `[auth]` command, and `ant auth print-credentials
+--access-token` for an Anthropic profile. Resolution only describes them as
+a `CredentialValue::Command`; the HTTP layer runs one when a request needs
+its value. A run gets stdin from `/dev/null`, its own process group, which
+the timeout kills whole, `PATH` without empty, `.` or relative entries and a
+fixed working directory (`$HOME`, or the Codex table's `cwd`, else
+`CODEX_HOME`). Standard output, at most 64 KiB, goes straight into a
+`Secret`; standard error is scrubbed and cut to 512 bytes, and only one line
+of it reaches an error. `CredentialCache` keeps each command's value for its
+TTL, refresh interval or JWT `exp`, runs it again after a rejection, runs one
+process at a time per command and environment, stops a helper after three
+failed runs, and remembers the last four values for redaction.

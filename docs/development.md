@@ -828,8 +828,8 @@ use it). The CLI calls them through `quip_runtime::interchange_client`.
 
 Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
 stand-ins that answer only `claude --version`, `codex --version` and
-`codex debug models --bundled`, the only commands Quip may spawn, plus the
-explicit-only `claude auth status --json` and `codex login status`. The fake
+`codex debug models --bundled`, the only commands of these CLIs Quip may
+spawn, plus the explicit-only `claude auth status --json` and `codex login status`. The fake
 `codex login status` prints Codex 0.175's line for `FAKE_CODEX_LOGIN`
 (`chatgpt`, `apikey`, `token`, `pat`, `bedrock` or `error`; anything else is
 signed out); Quip keeps only its leading phrase. They log their arguments and home to
@@ -840,7 +840,14 @@ Code 2.1.340 (`fixtures/claude-2.1.340`, with its capture method) and fails
 unless nonessential traffic is off and no child-session variable is set. Like
 the real one, the fake `codex` prints a catalog larger than 64 KiB, which is
 why the bundled query may print up to 16 MiB while a version query may print
-64 KiB.
+64 KiB. `fixtures/fake-cli/ant` answers only `ant auth print-credentials
+--access-token`, with a sentinel token from `FAKE_ANT_TOKEN_FILE` or
+`FAKE_ANT_TOKEN`, or fails with `FAKE_ANT_FAIL` on standard error, and logs
+its folder and arguments to `$FAKE_CLI_LOG`. The credential-command tests
+(`crates/quip-external-config/tests/credential_commands.rs`,
+`crates/quip-models/tests/credential_commands.rs`) run small `/bin/sh`
+helpers and these fakes in temporary homes; none runs a real helper, `ant`
+or Codex auth command, or reads or refreshes a real token.
 
 The external-provider tests never leave loopback. With
 `QUIP_TEST_DENY_EGRESS=1` (set for every CI job), or once a test starts a fake
@@ -1494,11 +1501,41 @@ max_concurrent_requests = 4
 
 - **Per chat.** A chat resolves from its own captured environment and
   working directory, as a `claude` started there would. The direct Messages
-  API path takes an API key, a bearer token or a gateway; a claude.ai login
-  is reported as unavailable until the Claude-session transport lands.
+  API path takes an API key, a bearer token, a gateway, `apiKeyHelper` or an
+  Anthropic profile's `ant` token; a claude.ai login is reported as
+  unavailable until the Claude-session transport lands.
   Resolutions are cached by snapshot, directory and settings generation for
   at most 15 seconds, so an edited Claude Code settings file applies within
   that, and a saved Quip setting at the chat's next model request.
+- **Credential commands.** `apiKeyHelper` from the managed or user settings
+  (managed wins) fills each header slot that `ANTHROPIC_AUTH_TOKEN` and
+  `ANTHROPIC_API_KEY` leave empty, as Claude Code does. With both slots
+  empty, an Anthropic profile (`ANTHROPIC_PROFILE`, the federation
+  variables or an active profile) takes a bearer token from
+  `ant auth print-credentials --access-token`; without `ant` in an absolute
+  `PATH` entry the chat is `claude.ant_missing`. Listing, resolving and
+  `quip provider show` run neither command; a chat's request, and the
+  reachability check of `quip provider check` and the doctor, do. A helper
+  runs as `/bin/sh -c <helper>` from `$HOME`, never from the chat's folder
+  (`claude.command_no_home` without an absolute `HOME`), and one whose first
+  word is a relative path such as `./get-key` is refused
+  (`claude.helper_relative`). Each run gets the chat's environment with the
+  settings `env` values Quip reads (credential, endpoint and model
+  variables and `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`), `PATH` without empty,
+  `.` or relative entries, no standard input and its own process group,
+  which the timeout kills whole: 60 seconds for a helper, 30 for `ant`. A
+  helper still running after 10 seconds writes "quip: waiting for
+  apiKeyHelper in user settings to print a credential" to the daemon log.
+  The trimmed standard output, at most 64 KiB, is the credential and stays
+  in memory. It is reused for 5 minutes (a helper's
+  `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` overrides that) or until a JWT's `exp`;
+  concurrent requests share one run; and a 401, or a 403 for a helper, runs
+  the command again and sends the request once more. Each new value meets
+  the subscription-token guard before it is sent. A helper that fails three
+  runs in a row, or `ant` once, fails the request with `Authentication`,
+  the guidance (`claude.helper_failed`, `claude.ant_failed`) and one line of
+  its standard error, scrubbed and cut to 512 bytes; the next message runs
+  it again.
 - **Rows.** Claude models are `claude/<wire id>` with `display_id` set to
   the wire id, the badge `Claude`, efforts instead of thinking levels, and
   their own context choices: a 1M model offers 200K, 400K (the default) and
@@ -1532,8 +1569,11 @@ max_concurrent_requests = 4
   headers that carry a credential count; a routing header such as
   `x-portkey-provider` does not, since tool output can hold a file the model
   edits next. A credential added to the settings during a run is redacted
-  from then on. Full raw output saved as a blob is kept as captured; reading
-  it back goes through the same redaction.
+  from then on. The daemon keeps the last four values each credential
+  command printed, so a value is redacted (`<redacted:apiKeyHelper>`,
+  `<redacted:ant>`) after the command has printed a newer one. Full raw
+  output saved as a blob is kept as captured; reading it back goes through
+  the same redaction.
 - **Children.** A child that `agent_spawn` starts without naming a model
   runs on its parent's selected model, with the parent's thinking, effort
   and ceiling for it, written as the child's own model settings when it is
@@ -1591,12 +1631,32 @@ max_concurrent_requests = 4
   `base_url` (or `openai_base_url` for `openai`), `http_headers`,
   `env_http_headers`, `query_params`, `wire_api`, `requires_openai_auth`,
   and the credential: `env_key`, `experimental_bearer_token` (even empty),
-  none when `requires_openai_auth = false`, Quip's `credential_env`, then
-  `CODEX_API_KEY`. A FedRAMP key (`sk-proj-fedramp-` or
-  `sk-svcacct-fedramp-`) adds `X-OpenAI-Fedramp: true` and, for a provider
-  named `OpenAI` without its own base URL, goes to
+  the `[auth]` command, none when `requires_openai_auth = false`, Quip's
+  `credential_env`, then `CODEX_API_KEY`. A FedRAMP key (`sk-proj-fedramp-`
+  or `sk-svcacct-fedramp-`) adds `X-OpenAI-Fedramp: true` and, for a
+  provider named `OpenAI` without its own base URL, goes to
   `https://gov.api.openai.com/v1`, as in Codex. Values are read into memory
   only, and each value's source names the layer that set it.
+- **Auth commands.** A provider's `[model_providers.<id>.auth]` table is
+  merged key by key over the layers, as Codex merges it, and read as Codex
+  0.175 reads it: `command` (required, not blank), `args`, `timeout_ms`
+  (default 5,000), `refresh_interval_ms` (default 300,000; 0 never expires
+  the token by age) and `cwd` (relative to the file that sets it, with `~`
+  expanded; default `CODEX_HOME`). Other keys are ignored, as Codex ignores
+  them without `--strict-config`. An absolute `command` runs as it is, one
+  with a `/` from `cwd`, and a bare name from `PATH`. The command runs only
+  when a request needs a token, with the chat's environment, `PATH`
+  without empty, `.` or relative entries, no standard input and its own
+  process group, which `timeout_ms` kills whole. Its trimmed standard
+  output is the bearer, reused until `refresh_interval_ms` passes or the
+  endpoint answers 401, which runs it again and sends the request once
+  more; concurrent requests share one run. Each new token meets the ChatGPT
+  token guard before it is sent. A failed run fails the request with
+  `Authentication` and `codex.auth_command_failed`, with one line of its
+  standard error, scrubbed and cut to 512 bytes. The command and its
+  arguments are held as secrets and scrubbed from error text, and tool
+  output is redacted of the last four tokens the command printed
+  (`<redacted:auth.command>`).
 - **Refusals.** What makes Codex 0.175 refuse to start makes Quip use
   nothing from the configuration: a layer, trusted project layer or
   `requirements.toml` it can't read or parse, or a key of the wrong type

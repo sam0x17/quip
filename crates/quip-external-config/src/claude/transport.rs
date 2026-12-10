@@ -55,8 +55,9 @@ pub enum SessionProfile {
 }
 
 /// Whether this release records the live smoke for the opt-in kinds
-/// (`keychain_key`, `helper_not_yet`, `profile_not_yet`). Until it does,
-/// `enabled = "auto"` leaves them to guidance.
+/// (`keychain_key`, and before EP slice 3 `helper_not_yet` and
+/// `profile_not_yet`). Until it does, `enabled = "auto"` leaves them to
+/// guidance.
 pub const OPT_IN_SMOKE_RECORDED: bool = false;
 
 /// Quip's transport settings, from its user settings only.
@@ -89,7 +90,11 @@ pub enum LoginKind {
     Subscription,
     SetupToken,
     KeychainKey,
+    /// `claude.helper_not_yet`, which no resolution gives since EP slice 3
+    /// runs `apiKeyHelper`.
     HelperNotYet,
+    /// `claude.profile_not_yet`, which no resolution gives since EP slice 3
+    /// takes a profile's token from `ant`.
     ProfileNotYet,
     /// `claude.no_usable_credential` before an explicit check.
     NoUsableCredential,
