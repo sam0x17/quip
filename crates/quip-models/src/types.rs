@@ -70,6 +70,18 @@ impl ModelError {
     pub fn is_transient(&self) -> bool {
         self.transient.is_some()
     }
+
+    /// Whether a credential command (`apiKeyHelper`, the `ant` token or a
+    /// Codex `[auth]` command) failed, so nothing was sent. Another request
+    /// of the same turn would run it again and fail the same way (EP
+    /// §4.2.5).
+    pub fn is_credential_command_failure(&self) -> bool {
+        self.kind == ErrorKind::Authentication
+            && self
+                .provider_code
+                .as_deref()
+                .is_some_and(|code| quip_external_config::command::FAILURE_CODES.contains(&code))
+    }
 }
 
 impl fmt::Display for ModelError {

@@ -724,6 +724,15 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
+                        // A credential command that failed would fail the
+                        // request too, after running again: the turn ends
+                        // here, after the command's own attempts (EP §4.2.5).
+                        Err(error) if on_demand && error.is_credential_command_failure() => {
+                            break Attempt::Generated(Generation::Interrupted {
+                                partial: PartialResponse::default(),
+                                error,
+                            });
+                        }
                         // Otherwise an external model's failed count falls
                         // back to the estimate (EP §5.5).
                         Err(error) if error.kind == ErrorKind::Unsupported || on_demand => {}

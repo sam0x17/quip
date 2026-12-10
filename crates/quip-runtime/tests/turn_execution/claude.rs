@@ -948,3 +948,66 @@ async fn a_failing_helper_blocks_the_turn_without_its_output() {
     assert!(!journaled.contains(PRINTED), "{journaled}");
     daemon.stop().await;
 }
+
+/// On the first-party endpoint an unanchored turn counts its request first.
+/// A failing helper fails that count, and the turn ends there: three runs
+/// per message, as for a gateway, not three for the count and three more
+/// for the request (EP §4.2.5, §5.5).
+#[tokio::test]
+async fn a_failing_helper_runs_three_times_per_message_on_the_first_party_endpoint() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let home = home(&fixture, "first-party failing helper home");
+    let runs = home.join("helper-runs.log");
+    let helper = format!("echo run >> '{}'; echo locked >&2; exit 3", runs.display());
+    // No ANTHROPIC_BASE_URL: api.anthropic.com, which counts unanchored
+    // requests. Nothing reaches it, since the helper fails first.
+    fs::write(
+        home.join(".claude/settings.json"),
+        json!({"apiKeyHelper": helper}).to_string(),
+    )
+    .unwrap();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(&mut client, environment(&home, &[]))
+        .await;
+    let initial = state(&mut client, session.id).await;
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    let expected_reason = "Authentication: apiKeyHelper in user settings failed 3 times in a \
+                           row (exited with status 3: locked).";
+    let run = turn(&mut client, &session, "hello").await;
+    let blocked = finished_run(&mut client, run.id).await;
+    assert_eq!(blocked.state, RunState::Blocked);
+    let reason = blocked.reason.clone().unwrap_or_default();
+    assert!(reason.starts_with(expected_reason), "{reason}");
+    assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 3);
+    // Trying again runs the helper three more times.
+    let resumed = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+                run_id: blocked.id,
+                expected_epoch: blocked.epoch,
+            }))),
+        )
+        .await,
+    ));
+    let again = bounded(async {
+        loop {
+            let run = get_run(&mut client, resumed.id).await;
+            if run.epoch > blocked.epoch && run.state == RunState::Blocked {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let reason = again.reason.unwrap_or_default();
+    assert!(reason.starts_with(expected_reason), "{reason}");
+    assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 6);
+    daemon.stop().await;
+}

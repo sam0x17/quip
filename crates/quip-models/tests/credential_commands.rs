@@ -413,6 +413,7 @@ async fn a_failing_command_fails_the_request_with_its_guidance_and_no_value() {
          ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in this environment."
     );
     assert!(!error.is_transient());
+    assert!(error.is_credential_command_failure());
     assert_eq!(script.runs(), 3, "three failures in a row end the refresh");
     assert!(fake.requests().is_empty());
     // The next message tries again.

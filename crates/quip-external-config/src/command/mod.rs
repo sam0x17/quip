@@ -399,6 +399,14 @@ impl fmt::Debug for CredentialValue {
     }
 }
 
+/// The reason codes of a failed refresh, one per [`CommandKind`]: a request
+/// error with one of them sent nothing.
+pub const FAILURE_CODES: [&str; 3] = [
+    guidance::CLAUDE_HELPER_FAILED.code,
+    guidance::CODEX_AUTH_COMMAND_FAILED.code,
+    guidance::CLAUDE_ANT_FAILED.code,
+];
+
 /// The reason code and guidance for a refresh that failed (EP §4.5): labels,
 /// what went wrong and at most one scrubbed line of standard error.
 pub fn failure_reason(spec: &CommandSpec, failure: &CommandFailure) -> (&'static str, String) {
