@@ -206,8 +206,10 @@ pub(super) fn send_due(
         if relayed(c, &question)? {
             continue;
         }
-        // A finished agent waits on nobody.
+        // A finished or paused agent waits on nobody, and neither does a
+        // root the user stopped.
         if matches!(state, None | Some(AgentState::Waiting))
+            && commands::live_run(c, question.owner)?.is_none()
             && depends_on(c, question.owner, question.asker)?
         {
             cycle(c, limits, &question, now)?;
@@ -218,16 +220,19 @@ pub(super) fn send_due(
     Ok(next)
 }
 
-/// Whether `owner` settled with nothing left to run: no live run or
-/// unsettled turn, and nothing that would wake it. An agent must be waiting
-/// or finished. Returns the agent's state, `None` inside for a root chat.
+/// Whether `owner` settled with nothing left to run: no executing run or
+/// unsettled turn, and nothing that would wake it. An agent must be waiting,
+/// finished or paused; a paused agent reads a reminder in a one-turn answer
+/// run, and a root the user stopped shows its reminders to the user. Returns
+/// the agent's state, `None` inside for a root chat.
 fn settled_idle(
     c: &Connection,
     limits: &MailLimits,
     owner: SessionId,
 ) -> Result<Option<Option<AgentState>>> {
     let state = find_agent(c, owner)?.map(|agent| agent.state);
-    if commands::live_run(c, owner)?.is_some()
+    if commands::live_run(c, owner)?
+        .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
         || c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_turns WHERE session_id = ?1 AND settled = 0)",
             [owner.to_string()],
@@ -236,7 +241,10 @@ fn settled_idle(
         || state.is_some_and(|state| {
             !matches!(
                 state,
-                AgentState::Waiting | AgentState::Complete | AgentState::Failed
+                AgentState::Waiting
+                    | AgentState::Paused
+                    | AgentState::Complete
+                    | AgentState::Failed
             )
         })
         || turns::wake_pending(c, limits, owner)?

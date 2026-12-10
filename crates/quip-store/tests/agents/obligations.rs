@@ -852,6 +852,35 @@ fn a_root_owner_is_reminded_on_the_user_surface() {
     assert_eq!(fixture.store.send_due_agent_notices(900_002).unwrap(), None);
 }
 
+/// A root the user stopped after it read a waited-for question shows the
+/// reminders to the user, as an idle root does; the stopped run stays as it
+/// was.
+#[test]
+fn a_stopped_root_owner_is_reminded_on_the_user_surface() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (_, question) = super::child_awaiting_answer(&mut fixture);
+    let lease = fixture.run(root, fixture.branch);
+    consume_question(&mut fixture, lease, question.item.sequence);
+    run_state(&mut fixture, lease, RunState::Paused);
+    assert_eq!(
+        fixture.store.send_due_agent_notices(10_000).unwrap(),
+        Some(300_002)
+    );
+    fixture.store.send_due_agent_notices(300_002).unwrap();
+    let reminder = newest(&fixture, root);
+    let context = reminder.context.as_ref().unwrap();
+    assert!(context.quiet, "{reminder:?}");
+    assert!(matches!(
+        context.event,
+        Some(MailEvent::Reminder { notice: 1, .. })
+    ));
+    assert_eq!(
+        fixture.store.get_run(lease.run_id).unwrap().state,
+        RunState::Paused
+    );
+}
+
 /// A reminder a full mailbox drops is tried again a reminder interval later;
 /// the notice pass never asks to run again at a time already past.
 #[test]

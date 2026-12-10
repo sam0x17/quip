@@ -1509,3 +1509,75 @@ async fn prose_answer_to_a_question_staged_before_the_stop_is_captured() {
     quiet(&listener).await;
     daemon.stop().await;
 }
+
+/// A paused child whose answer run did not answer a question its parent
+/// waits on is reminded like an idle one, and reads the reminder in another
+/// one-turn answer run, where it answers. It stays paused throughout.
+#[tokio::test]
+async fn paused_child_is_reminded_in_an_answer_run() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = concurrent_config(&endpoint);
+    config.mail_limits.reminder_ms = 200;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (child_call, _) = request(&listener).await;
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let interrupt = json!({"agent_id": child.id});
+    reply(&mut call, &tool("interrupt", "agent_interrupt", interrupt)).await;
+    let (mut call, _) = request(&listener).await;
+    child_at(&mut client, child.id, AgentState::Paused).await;
+    let stopped = stopped_run(&mut client, child.id).await;
+    drop(child_call);
+    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
+    reply(&mut call, &send_call("ask", ask)).await;
+    let ((mut root_call, _), (mut child_call, _)) = parent_and_child(&listener).await;
+    let question = newest_mail(&mut client, child.id).await.item.mail.id;
+    wait_for_answer(&mut root_call, question).await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+
+    // The answer run tells the parent something else and ends without an
+    // answer; the root reads that and keeps waiting.
+    let checking = json!({"recipient": root.id, "kind": "update", "body": "Checking."});
+    reply(&mut child_call, &send_call("update", checking)).await;
+    let (mut child_call, _) = next_child_request(&listener).await;
+    say(&mut child_call, "I will look into it.").await;
+
+    // The reminder starts another answer run, which answers.
+    let (mut child_call, body) = next_child_request(&listener).await;
+    let reminded = text(&body);
+    assert!(
+        reminded.contains("Reminder:") && reminded.contains(&question.to_string()),
+        "{reminded}"
+    );
+    assert!(
+        reminded.contains("You are paused by your parent. Quip woke you for one turn"),
+        "{reminded}"
+    );
+    let answer = json!({"kind": "answer", "reply_to": question, "body": ANSWER});
+    reply(&mut child_call, &send_call("answer", answer)).await;
+    let ((root_call, root_body), (mut child_call, _)) = parent_and_child(&listener).await;
+    assert_model_mail(&root_body, ANSWER, AgentMailOrigin::Agent);
+    say(&mut child_call, "Answered.").await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, root_call, &run).await;
+    let returned = stopped_run(&mut client, child.id).await;
+    assert_eq!(
+        (returned.id, returned.state),
+        (stopped.id, RunState::Paused)
+    );
+    assert_eq!(
+        child_at(&mut client, child.id, AgentState::Paused)
+            .await
+            .paused_by(),
+        Some(PauseCause::Parent)
+    );
+    quiet(&listener).await;
+    daemon.stop().await;
+}
