@@ -10,7 +10,9 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Saves `appearance.hide_thinking` in the background, one save at a time and
 /// the latest choice last. Like Pi's, a failed save is silent: the choice
-/// still holds for this terminal.
+/// still holds for this terminal. Without a settings file nothing is saved:
+/// creating one would write every default, and from then on the daemon and
+/// `quip doctor` would read them as configured.
 #[derive(Default)]
 pub(super) struct ThinkingSave {
     latest: Option<watch::Sender<bool>>,
@@ -36,6 +38,9 @@ impl ThinkingSave {
                 else {
                     continue;
                 };
+                if !snapshot.session.exists() {
+                    continue;
+                }
                 // Change only this field of the settings as saved now.
                 let mut draft = snapshot.draft;
                 if draft.appearance.hide_thinking != hide {
@@ -71,6 +76,7 @@ mod tests {
         saved: Mutex<Draft>,
         saves: Mutex<Vec<Draft>>,
         fail: bool,
+        exists: bool,
     }
 
     struct Host(Arc<Settings>);
@@ -91,6 +97,10 @@ mod tests {
             Ok(())
         }
 
+        fn exists(&self) -> bool {
+            self.exists
+        }
+
         fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
             Box::pin(async move {
                 let draft = draft.expect("a draft");
@@ -108,6 +118,10 @@ mod tests {
     }
 
     fn app(fail: bool) -> (App, Arc<Settings>) {
+        with_file(fail, true)
+    }
+
+    fn with_file(fail: bool, exists: bool) -> (App, Arc<Settings>) {
         let settings = Arc::new(Settings {
             saved: Mutex::new(Draft {
                 model_alias: Some("local-qwen4".into()),
@@ -120,6 +134,7 @@ mod tests {
             }),
             saves: Mutex::new(Vec::new()),
             fail,
+            exists,
         });
         let mut app = App {
             paths: Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap()),
@@ -171,6 +186,16 @@ mod tests {
         toggle(&mut app);
         app.thinking_save.finish().await;
         assert!(settings.saves.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ctrl_t_creates_no_settings_file_and_the_choice_still_holds() {
+        let (mut app, settings) = with_file(false, false);
+        toggle(&mut app);
+        assert!(!app.thinking);
+        app.thinking_save.finish().await;
+        assert!(settings.saves.lock().unwrap().is_empty());
+        assert!(!app.thinking);
     }
 
     #[tokio::test]

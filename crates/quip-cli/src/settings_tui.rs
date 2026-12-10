@@ -117,6 +117,10 @@ impl Session for EditSession {
         self.candidate(draft).map(|_| ())
     }
 
+    fn exists(&self) -> bool {
+        self.stamp.is_some()
+    }
+
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
         self.save_with_progress(draft, SaveControl::new().0)
     }
@@ -511,6 +515,20 @@ mod tests {
     use super::*;
     use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
     use std::num::NonZeroU32;
+
+    #[test]
+    fn a_session_says_whether_a_settings_file_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert!(!SettingsSource.open(&paths).unwrap().session.exists());
+        assert!(!paths.config.join("settings.toml").exists());
+        SettingsStore::open(&paths.config)
+            .unwrap()
+            .initialize(Settings::default())
+            .unwrap();
+        assert!(SettingsSource.open(&paths).unwrap().session.exists());
+    }
 
     #[tokio::test]
     async fn browser_only_edit_saves_without_service_restart() {

@@ -59,6 +59,13 @@ pub struct Snapshot {
 pub trait Session: Send + Sync {
     fn validate(&self, draft: &Draft) -> Result<(), String>;
 
+    /// Whether a settings file exists. Without one the draft holds the
+    /// defaults, and a save creates the file with all of them, which only
+    /// an explicit `/settings` save should do.
+    fn exists(&self) -> bool {
+        true
+    }
+
     /// `None` applies the saved revision without revising it.
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture;
 

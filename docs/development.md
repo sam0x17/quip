@@ -158,7 +158,9 @@ mode also accepts clicks. Choose **Save and apply changes** to save the draft.
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client. Ctrl-T also saves its choice as the thinking default, as
 Pi saves `hideThinkingBlock`: only that field changes, the latest choice is
-saved last, and a failed save is silent. Ctrl-O is not saved, as in Pi.
+saved last, and a failed save is silent. Without a settings file, Ctrl-T
+creates none, since a new file would hold every default; its choice holds for
+the current client. Ctrl-O is not saved, as in Pi.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
