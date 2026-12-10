@@ -1,0 +1,279 @@
+//! Finding Claude Code sessions: by id, the latest for a folder, or all.
+//!
+//! Sessions are `projects/<slug>/<uuid>.jsonl`, one level below the projects
+//! root. Subagent transcripts (`<uuid>/subagents/…`) sit deeper and are never
+//! visited; a file whose first chain line is a sidechain is skipped too.
+//! Symlinked directories and files are skipped.
+
+use super::{ProjectsDir, SlugError, is_session_id, projects_dir, projects_root, summary};
+use crate::{DiscoveryLimits, Scope, recorded_cwd_matches, scan::ScanStats};
+use std::{
+    fs::{self, DirEntry},
+    io,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+/// One `<uuid>.jsonl` file in a projects directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeSessionFile {
+    pub session_id: String,
+    pub path: PathBuf,
+    /// The projects directory's name (the slug, possibly hash-suffixed).
+    pub project_dir: String,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+/// A listed session: the file and what its head and tail say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeListed {
+    pub file: ClaudeSessionFile,
+    pub summary: summary::LineSummary,
+    pub stats: ScanStats,
+}
+
+/// The result of a listing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeListing {
+    /// Newest first.
+    pub sessions: Vec<ClaudeListed>,
+    /// More sessions matched than were returned, or a walk limit was hit.
+    pub truncated: bool,
+    /// Files that could not be read (permissions, races with a writer).
+    pub unreadable: u32,
+    /// The projects directories that were searched.
+    pub searched: Vec<PathBuf>,
+}
+
+/// Why a listing failed.
+#[derive(Debug)]
+pub enum ListError {
+    /// The folder has no slug.
+    Slug(SlugError),
+    /// The projects root exists but cannot be read.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Slug(error) => error.fmt(f),
+            Self::Io(error) => write!(f, "cannot read the projects directory ({})", error.kind()),
+        }
+    }
+}
+
+impl std::error::Error for ListError {}
+
+impl From<SlugError> for ListError {
+    fn from(error: SlugError) -> Self {
+        Self::Slug(error)
+    }
+}
+
+impl From<io::Error> for ListError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// A session id found in one or more projects directories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundById {
+    /// The newest copy by modification time.
+    pub newest: ClaudeSessionFile,
+    /// Older copies of the same id in other projects directories.
+    pub others: Vec<ClaudeSessionFile>,
+}
+
+/// Finds `projects/*/<id>.jsonl`, matching the stem exactly. When several
+/// projects directories hold the id, the newest modification time wins.
+pub fn find_by_id(
+    config_dir: &Path,
+    id: &str,
+    limits: DiscoveryLimits,
+) -> io::Result<Option<FoundById>> {
+    if !is_session_id(id) {
+        return Ok(None);
+    }
+    let root = projects_root(config_dir);
+    let mut found = Vec::new();
+    let file_name = format!("{id}.jsonl");
+    for directory in project_dirs(&root, limits)?.0 {
+        let path = directory.join(&file_name);
+        if let Some(file) = session_file(&path, &directory) {
+            found.push(file);
+        }
+    }
+    sort_newest_first(&mut found);
+    let mut found = found.into_iter();
+    Ok(found.next().map(|newest| FoundById {
+        newest,
+        others: found.collect(),
+    }))
+}
+
+/// The newest non-subagent session recorded in `cwd`, if any.
+pub fn latest_for_cwd(
+    config_dir: &Path,
+    cwd: &Path,
+    limits: DiscoveryLimits,
+) -> Result<Option<ClaudeListed>, ListError> {
+    Ok(list(config_dir, &Scope::Cwd(cwd.to_path_buf()), 1, limits)?
+        .sessions
+        .into_iter()
+        .next())
+}
+
+/// Lists sessions newest first, at most `limit` of them.
+///
+/// For [`Scope::Cwd`], the folder's projects directory is searched; when its
+/// slug is longer than 200 characters the directories sharing the prefix are
+/// searched and each session's recorded cwd must match. A missing projects
+/// root is an empty listing; the caller decides whether a missing config
+/// directory is an error.
+pub fn list(
+    config_dir: &Path,
+    scope: &Scope,
+    limit: usize,
+    limits: DiscoveryLimits,
+) -> Result<ClaudeListing, ListError> {
+    let root = projects_root(config_dir);
+    let mut listing = ClaudeListing::default();
+    let (directories, cwd_filter) = match scope {
+        Scope::All => {
+            let (directories, truncated) = project_dirs(&root, limits)?;
+            listing.truncated |= truncated;
+            (directories, None)
+        }
+        Scope::Cwd(cwd) => {
+            let dir = projects_dir(config_dir, cwd)?;
+            let canonical =
+                fs::canonicalize(cwd).map_err(|error| SlugError::Canonicalize(error.kind()))?;
+            let filter = matches!(dir, ProjectsDir::Existing { .. }).then_some(canonical);
+            (dir.candidates(), filter)
+        }
+    };
+    let mut files = Vec::new();
+    for directory in &directories {
+        if files.len() >= limits.max_files {
+            listing.truncated = true;
+            break;
+        }
+        match session_files(directory, limits.max_files - files.len()) {
+            Ok((found, truncated)) => {
+                listing.truncated |= truncated;
+                files.extend(found);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => listing.unreadable += 1,
+        }
+    }
+    listing.searched = directories;
+    sort_newest_first(&mut files);
+    for (scans, file) in files.into_iter().enumerate() {
+        if listing.sessions.len() >= limit || scans >= limits.max_scans {
+            listing.truncated = true;
+            break;
+        }
+        let Ok(scanned) = summary::summarize(&file.path) else {
+            listing.unreadable += 1;
+            continue;
+        };
+        let lines = scanned.lines;
+        if !lines.has_chain || lines.sidechain {
+            continue;
+        }
+        if let Some(canonical) = &cwd_filter
+            && !recorded_cwd_matches(lines.cwd.as_deref(), canonical)
+        {
+            continue;
+        }
+        listing.sessions.push(ClaudeListed {
+            file: ClaudeSessionFile {
+                size: scanned.size,
+                modified_ms: scanned.modified_ms,
+                ..file
+            },
+            summary: lines,
+            stats: scanned.stats,
+        });
+    }
+    Ok(listing)
+}
+
+/// The real (non-symlink) directories under the projects root, sorted.
+fn project_dirs(root: &Path, limits: DiscoveryLimits) -> io::Result<(Vec<PathBuf>, bool)> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(error) => return Err(error),
+    };
+    let mut directories = Vec::new();
+    let mut truncated = false;
+    for entry in entries.filter_map(Result::ok) {
+        if directories.len() >= limits.max_directories {
+            truncated = true;
+            break;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            directories.push(entry.path());
+        }
+    }
+    directories.sort();
+    Ok((directories, truncated))
+}
+
+/// The `<uuid>.jsonl` regular files directly in `directory`.
+fn session_files(directory: &Path, max: usize) -> io::Result<(Vec<ClaudeSessionFile>, bool)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory)?.filter_map(Result::ok) {
+        if files.len() >= max {
+            return Ok((files, true));
+        }
+        if let Some(file) = entry_file(&entry, directory) {
+            files.push(file);
+        }
+    }
+    Ok((files, false))
+}
+
+fn entry_file(entry: &DirEntry, directory: &Path) -> Option<ClaudeSessionFile> {
+    if !entry.file_type().ok()?.is_file() {
+        return None;
+    }
+    session_file(&entry.path(), directory)
+}
+
+fn session_file(path: &Path, directory: &Path) -> Option<ClaudeSessionFile> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
+    if !is_session_id(stem) {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(ClaudeSessionFile {
+        session_id: stem.to_owned(),
+        path: path.to_path_buf(),
+        project_dir: directory.file_name()?.to_string_lossy().into_owned(),
+        size: metadata.len(),
+        modified_ms: metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            }),
+    })
+}
+
+fn sort_newest_first(files: &mut [ClaudeSessionFile]) {
+    files.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}

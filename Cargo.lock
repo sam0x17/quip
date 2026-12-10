@@ -1828,6 +1828,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "quip-external-session"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "quip-hello-extension"
 version = "0.1.0-alpha.1"
 dependencies = [
