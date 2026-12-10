@@ -996,7 +996,7 @@ fn update(
         ));
     }
     if let Some(text) = &reason {
-        validate_text(text, 4_096, "agent status reason")?;
+        validate_text(text, AGENT_REASON_BYTES, "agent status reason")?;
     }
     if let Some(result) = &result {
         if actor != AgentActor::Controller || !state.is_terminal() {

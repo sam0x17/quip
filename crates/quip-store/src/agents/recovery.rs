@@ -245,7 +245,7 @@ fn original_command(
             })))
         }
         ("agent_interrupt", AgentCommandResult::Agent(child)) => {
-            let args: AgentTarget = arguments(invocation)?;
+            let args: AgentInterrupt = arguments(invocation)?;
             if child.id != args.agent_id
                 || child.parent_id != run.session_id
                 || child.state != AgentState::Paused
@@ -256,7 +256,7 @@ fn original_command(
                 id: child.id,
                 expected_revision: child.revision.checked_sub(1)?,
                 state: AgentState::Paused,
-                reason: Some("requested pause".into()),
+                reason: Some(args.reason.unwrap_or_else(|| REQUESTED_PAUSE_REASON.into())),
                 result: None,
             })
         }
@@ -317,8 +317,10 @@ fn arguments<T: DeserializeOwned>(invocation: &ToolInvocation) -> Option<T> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AgentTarget {
+struct AgentInterrupt {
     agent_id: AgentId,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]

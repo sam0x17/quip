@@ -1422,6 +1422,86 @@ async fn parent_interrupted_child_prose(update: bool) {
     daemon.stop().await;
 }
 
+/// The reason a parent gives agent_interrupt stays on the child's pause
+/// record, and the child reads it when it next answers mail. A reason
+/// longer than an agent reason may be is refused, and nothing is paused.
+#[tokio::test]
+async fn parent_interrupt_reason_reaches_the_paused_child() {
+    const WHY: &str = "Wait: the schema is changing.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (child_call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let long = json!({"agent_id": child.id, "reason": "x".repeat(AGENT_REASON_BYTES + 1)});
+    reply(&mut call, &tool("long", "agent_interrupt", long)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(
+        text(&body).contains(
+            "Not paused: agent status reason is empty, too long, or contains NUL. Nothing was changed."
+        ),
+        "{}",
+        text(&body)
+    );
+    assert_eq!(
+        agent(&mut client, child.id).await.state,
+        AgentState::Running
+    );
+    let interrupt = json!({"agent_id": child.id, "reason": WHY});
+    reply(&mut call, &tool("interrupt", "agent_interrupt", interrupt)).await;
+    let (mut call, _) = request(&listener).await;
+    let paused = child_at(&mut client, child.id, AgentState::Paused).await;
+    assert_eq!(paused.paused_by(), Some(PauseCause::Parent));
+    assert_eq!(paused.reason.as_deref(), Some(WHY));
+    let stopped = stopped_run(&mut client, child.id).await;
+    drop(child_call);
+
+    // The parent asks; the child's answer run opens with the reason.
+    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
+    reply(&mut call, &send_call("ask", ask)).await;
+    let ((mut root_call, _), (mut child_call, child_body)) = parent_and_child(&listener).await;
+    assert_model_mail(&child_body, QUESTION, AgentMailOrigin::Agent);
+    let framing = text(&child_body);
+    assert!(
+        framing.contains(
+            "You are paused by your parent. Quip woke you for one turn to read and answer the mail below. Your parent gave this reason for the pause (JSON string): "
+        ) && framing.contains(WHY),
+        "{framing}"
+    );
+    let question = newest_mail(&mut client, child.id).await.item.mail.id;
+    wait_for_answer(&mut root_call, question).await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+    say(&mut child_call, ANSWER).await;
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body), "the captured answer wakes the root");
+    assert_captured(&mut client, (root.id, child.id), question).await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    let returned = stopped_run(&mut client, child.id).await;
+    assert_eq!(
+        (returned.id, returned.state),
+        (stopped.id, RunState::Paused)
+    );
+    let still = child_at(&mut client, child.id, AgentState::Paused).await;
+    assert_eq!(
+        (still.paused_by(), still.reason.as_deref()),
+        (Some(PauseCause::Parent), Some(WHY))
+    );
+    quiet(&listener).await;
+    daemon.stop().await;
+}
+
 /// A child the user paused with Esc answers its parent's question in prose
 /// in one turn; the prose is the answer the parent waits for.
 #[tokio::test]

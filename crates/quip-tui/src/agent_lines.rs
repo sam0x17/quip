@@ -474,6 +474,18 @@ mod tests {
                 "waiting for the directory"
             )
         );
+        // A note after the first sentences, such as a parent's reason for
+        // its pause, leaves the label as it is.
+        assert_eq!(
+            answer_run(&AnswerCause::Paused {
+                why: "paused by your parent".into()
+            }
+            .framing_with("agent_send", Some("Your parent gave this reason for the pause (JSON string): \"You are not done. Wait.\"."))),
+            (
+                "Woken for one turn to answer mail (paused by parent)".into(),
+                "paused"
+            )
+        );
         assert_eq!(
             answer_run("Read the mail below."),
             ("Woken for one turn to answer mail".into(), "where it was")

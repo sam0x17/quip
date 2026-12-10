@@ -663,7 +663,9 @@ async fn started_wait(fixture: &Fixture, lease: RunLease, wait: AgentWait) -> To
 /// children, which model input cannot make the store refuse.
 #[tokio::test]
 async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
-    use quip_agent::executor::{AgentFollowUpArgs, AgentTargetArgs, CoordinatedCall};
+    use quip_agent::executor::{
+        AgentFollowUpArgs, AgentInterruptArgs, AgentTargetArgs, CoordinatedCall,
+    };
     timeout(Duration::from_secs(10), async {
         let mut fixture = Fixture::new().await;
         let run = fixture.begin().await;
@@ -705,7 +707,10 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
             (
                 "interrupt",
                 ToolInvocationId::new(),
-                CoordinatedCall::Interrupt(AgentTargetArgs { agent_id: stranger }),
+                CoordinatedCall::Interrupt(AgentInterruptArgs {
+                    agent_id: stranger,
+                    reason: Some("Wait for the schema.".into()),
+                }),
             ),
             (
                 "result",
@@ -754,7 +759,7 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
 /// its refusal must suit both.
 #[tokio::test]
 async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
-    use quip_agent::executor::{AgentTargetArgs, CoordinatedCall};
+    use quip_agent::executor::{AgentInterruptArgs, AgentTargetArgs, CoordinatedCall};
     timeout(Duration::from_secs(10), async {
         let mut fixture = Fixture::new().await;
         let run = fixture.begin().await;
@@ -773,7 +778,10 @@ async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
             ),
             (
                 "Not paused",
-                CoordinatedCall::Interrupt(AgentTargetArgs { agent_id: child }),
+                CoordinatedCall::Interrupt(AgentInterruptArgs {
+                    agent_id: child,
+                    reason: None,
+                }),
             ),
         ] {
             let Err(ToolError::Refused(text)) = tools

@@ -1364,11 +1364,13 @@ fn restart_recovers_committed_coordinated_calls_without_redispatch() {
             )
             .unwrap();
     }
+    // The parent's reason for its pause is part of the intent the receipt
+    // matches.
     let interrupt = tool_call(
         &mut fixture,
         lease,
         "agent_interrupt",
-        serde_json::json!({"agent_id": child}),
+        serde_json::json!({"agent_id": child, "reason": "Wait for the schema."}),
         EffectKind::Mutating,
     );
     fixture
@@ -1380,7 +1382,7 @@ fn restart_recovers_committed_coordinated_calls_without_redispatch() {
                     id: child,
                     expected_revision: 1,
                     state: AgentState::Paused,
-                    reason: Some("requested pause".into()),
+                    reason: Some("Wait for the schema.".into()),
                     result: None,
                 },
             },
@@ -1422,9 +1424,10 @@ fn restart_recovers_committed_coordinated_calls_without_redispatch() {
     );
     assert_eq!(fixture.store.agent_wait(root).unwrap(), Some(dependency));
     assert_eq!(fixture.store.mailbox_cursor(child).unwrap().accepted, 2);
+    let paused = fixture.store.get_agent(child).unwrap();
     assert_eq!(
-        fixture.store.get_agent(child).unwrap().state,
-        AgentState::Paused
+        (paused.state, paused.reason.as_deref()),
+        (AgentState::Paused, Some("Wait for the schema."))
     );
     let event = fixture.store.last_event_sequence().unwrap();
     assert!(fixture.store.recover_interrupted(14).unwrap().is_empty());

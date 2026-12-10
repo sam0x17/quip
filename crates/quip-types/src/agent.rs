@@ -220,6 +220,13 @@ pub struct SentFrom {
     pub chain: u8,
 }
 
+/// The longest reason an agent's record keeps for its state, in bytes, such
+/// as the reason a parent gives for pausing its child.
+pub const AGENT_REASON_BYTES: usize = 4_096;
+
+/// The reason a requested pause records when its requester gave none.
+pub const REQUESTED_PAUSE_REASON: &str = "requested pause";
+
 /// Why an agent was paused, from the strongest to the weakest claim on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -543,8 +550,15 @@ impl AnswerCause {
     /// stopped, that it answers in one turn, and `tools`, the tools it may
     /// use.
     pub fn framing(&self, tools: &str) -> String {
+        self.framing_with(tools, None)
+    }
+
+    /// Like `framing`, with `note`, such as why the agent's parent paused
+    /// it, after the sentence that says it answers in one turn.
+    pub fn framing_with(&self, tools: &str, note: Option<&str>) -> String {
+        let note = note.map(|note| format!(" {note}")).unwrap_or_default();
         format!(
-            "{}{} Do not continue your task. You can use {tools}. End your turn when you have replied.",
+            "{}{}{note} Do not continue your task. You can use {tools}. End your turn when you have replied.",
             self.sentence(),
             Self::WOKEN
         )

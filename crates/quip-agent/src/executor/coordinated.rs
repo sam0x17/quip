@@ -1,9 +1,9 @@
 use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
 use quip_tools::native::Cancellation;
 use quip_types::{
-    AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
-    AgentWorkspaceChange, AgentWorkspaceChangeKind, MailId, RunLease, SystemPatch, ToolDefinition,
-    ToolInvocation, ToolInvocationId,
+    AGENT_REASON_BYTES, AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs,
+    AgentWait, AgentWorkspaceChange, AgentWorkspaceChangeKind, MailId, RunLease, SystemPatch,
+    ToolDefinition, ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ pub enum CoordinatedCall {
     List(AgentListArgs),
     Send(AgentSendArgs),
     Wait(AgentWait),
-    Interrupt(AgentTargetArgs),
+    Interrupt(AgentInterruptArgs),
     FollowUp(AgentFollowUpArgs),
     Result(AgentTargetArgs),
     MailRead(AgentMailReadArgs),
@@ -62,6 +62,16 @@ pub struct AgentListArgs {
 #[serde(deny_unknown_fields)]
 pub struct AgentTargetArgs {
     pub agent_id: AgentId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInterruptArgs {
+    pub agent_id: AgentId,
+    /// Why the parent pauses the child, which the child reads when it next
+    /// answers mail.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,8 +230,9 @@ impl ModelTool {
                 &["kind"],
             ),
             Self::Interrupt => schema(
-                "Pause a direct child at its next boundary: its model response stops, a tool it started finishes, and it starts nothing new. It still answers mail in one turn. Resume it with agent_follow_up.",
-                json!({"agent_id": id()}),
+                "Pause a direct child at its next boundary: its model response stops, a tool it started finishes, and it starts nothing new. It still answers mail in one turn, and reads your reason then. Resume it with agent_follow_up.",
+                json!({"agent_id": id(), "reason": {"type": "string", "minLength": 1,
+                    "maxLength": AGENT_REASON_BYTES}}),
                 &["agent_id"],
             ),
             Self::FollowUp => schema(

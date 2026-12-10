@@ -331,8 +331,8 @@ pub(in crate::agents) fn record_responded(c: &Connection, run: RunId, failed: bo
 }
 
 /// The opening of an answer run's mail: why the agent is stopped, that it
-/// answers in one turn, and the tools it may use. A `busy` run says that the
-/// chat's directory is busy.
+/// answers in one turn, the reason its parent gave for pausing it, and the
+/// tools it may use. A `busy` run says that the chat's directory is busy.
 pub(in crate::agents) fn framing(
     c: &Connection,
     id: SessionId,
@@ -370,6 +370,17 @@ pub(in crate::agents) fn framing(
             },
         },
     };
+    // A parent that gave a reason for its pause has the child read it.
+    let note = agent
+        .filter(|agent| !record.busy && agent.paused_by() == Some(PauseCause::Parent))
+        .and_then(|agent| agent.reason.as_deref())
+        .filter(|reason| *reason != REQUESTED_PAUSE_REASON)
+        .map(|reason| {
+            format!(
+                "Your parent gave this reason for the pause (JSON string): {}.",
+                serde_json::Value::String(reason.to_owned())
+            )
+        });
     let tools = match record.tools {
         AnswerTools::ReadAndMail => {
             "read, grep, find, ls, load_skill, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
@@ -378,7 +389,7 @@ pub(in crate::agents) fn framing(
             "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read"
         }
     };
-    Ok(cause.framing(tools))
+    Ok(cause.framing_with(tools, note.as_deref()))
 }
 
 /// End the answer run in `run`: restore the stopped run it resumed, or

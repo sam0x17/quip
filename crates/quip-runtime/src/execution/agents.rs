@@ -454,17 +454,28 @@ fn change_request(
     expected_revision: Revision,
     state: AgentState,
 ) -> AgentRequest {
+    let reason = match state {
+        AgentState::Paused => Some(REQUESTED_PAUSE_REASON.into()),
+        AgentState::Cancelled => Some("requested cancellation".into()),
+        _ => None,
+    };
+    update_request(operation, id, expected_revision, state, reason)
+}
+
+fn update_request(
+    operation: CommandId,
+    id: AgentId,
+    expected_revision: Revision,
+    state: AgentState,
+    reason: Option<String>,
+) -> AgentRequest {
     AgentRequest {
         id: operation,
         command: AgentCommand::Update {
             id,
             expected_revision,
             state,
-            reason: match state {
-                AgentState::Paused => Some("requested pause".into()),
-                AgentState::Cancelled => Some("requested cancellation".into()),
-                _ => None,
-            },
+            reason,
             result: None,
         },
     }
@@ -612,10 +623,19 @@ impl CoordinatedTools for ModelCoordination {
                         .await
                         .map_err(|error| refused(Act::Pause, &error))?;
                     let policy = coordination.policy(coordination.settings());
+                    // The parent's reason, bounded as any agent reason is,
+                    // stays on the pause record for the child to read.
+                    let reason = args.reason.unwrap_or_else(|| REQUESTED_PAUSE_REASON.into());
                     let outcome = coordination
                         .apply_known(
                             actor,
-                            change_request(operation, child.id, child.revision, AgentState::Paused),
+                            update_request(
+                                operation,
+                                child.id,
+                                child.revision,
+                                AgentState::Paused,
+                                Some(reason),
+                            ),
                             policy,
                             Act::Pause,
                         )

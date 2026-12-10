@@ -438,6 +438,66 @@ fn redirect_to_a_paused_child_starts_an_answer_run_without_resuming() {
     );
 }
 
+/// The reason a parent gives for its pause stays on the child's record, and
+/// the child reads it when it answers mail; the default reason of a pause
+/// without one adds nothing there.
+#[test]
+fn a_parents_reason_for_its_pause_opens_the_childs_answer_run() {
+    const WHY: &str = "The schema is \"changing\"; wait.";
+    for (reason, note) in [
+        (
+            WHY,
+            Some(
+                r#"Your parent gave this reason for the pause (JSON string): "The schema is \"changing\"; wait.". Do not continue"#,
+            ),
+        ),
+        (REQUESTED_PAUSE_REASON, None),
+    ] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let (child, child_lease, _) = running(&mut fixture);
+        let parent = parent(&mut fixture);
+        let mut pause = change(&child, AgentState::Paused);
+        let AgentCommand::Update { reason: given, .. } = &mut pause.command else {
+            unreachable!();
+        };
+        *given = Some(reason.into());
+        fixture.operation(parent, &pause).unwrap();
+        stop_at_boundary(&mut fixture, child_lease);
+        let paused = fixture.store.get_agent(child.id).unwrap();
+        assert_eq!(paused.reason.as_deref(), Some(reason));
+        assert_eq!(paused.paused_by(), Some(PauseCause::Parent));
+        fixture
+            .operation(
+                parent,
+                &send(root, child.id, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap();
+        let answer = claim(&mut fixture, child.id, 9).expect("an answer run");
+        let framing = fixture
+            .store
+            .answer_framing(answer.run.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            framing.starts_with(
+                "You are paused by your parent. Quip woke you for one turn to read and answer the mail below. "
+            ),
+            "{framing}"
+        );
+        match note {
+            Some(note) => assert!(framing.contains(note), "{framing}"),
+            None => assert!(!framing.contains("reason"), "{framing}"),
+        }
+        assert_eq!(
+            framed(&fixture, answer.run.id),
+            Some(AnswerCause::Paused {
+                why: "paused by your parent".into()
+            })
+        );
+    }
+}
+
 #[test]
 fn question_to_a_finished_child_starts_an_answer_run() {
     let mut fixture = Fixture::new();
