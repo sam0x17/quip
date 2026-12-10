@@ -14,7 +14,8 @@ use super::{
 };
 use crate::{DiscoveryLimits, Scope, scan::ScanStats};
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Ordering,
+    collections::{HashMap, hash_map::Entry},
     fs, io,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -178,8 +179,19 @@ impl Walk {
     }
 }
 
-/// Finds the rollout files of `thread_id`. With several (rewrites), the
-/// newest name time wins, then the newest modification time.
+/// Orders one thread's files, the file that represents it first: the newest
+/// name time (a `_<rollout id>` rewrite is newer), then the newest
+/// modification time, then the path. Lookup by id and listing both use it,
+/// so a listed row is the file an import by that id reads.
+pub fn newest_first(a: &CodexRolloutFile, b: &CodexRolloutFile) -> Ordering {
+    b.name
+        .local
+        .cmp(&a.name.local)
+        .then(b.modified_ms.cmp(&a.modified_ms))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+/// Finds the rollout files of `thread_id`, ordered by [`newest_first`].
 pub fn find_by_id(
     home: &Path,
     thread_id: &str,
@@ -191,13 +203,7 @@ pub fn find_by_id(
         .into_iter()
         .filter(|file| file.name.thread_id.eq_ignore_ascii_case(thread_id))
         .collect();
-    found.sort_by(|a, b| {
-        b.name
-            .local
-            .cmp(&a.name.local)
-            .then(b.modified_ms.cmp(&a.modified_ms))
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    found.sort_by(newest_first);
     let mut found = found.into_iter();
     Ok(found.next().map(|newest| FoundById {
         newest,
@@ -224,8 +230,9 @@ pub fn latest_for_cwd(
     .next())
 }
 
-/// Lists rollouts newest first by modification time, one row per thread id,
-/// at most `limit` rows. Missing roots are empty.
+/// Lists rollouts newest first by modification time, one row per thread id
+/// (its first file by [`newest_first`]), at most `limit` rows. Missing roots
+/// are empty.
 pub fn list(
     home: &Path,
     scope: &Scope,
@@ -233,7 +240,7 @@ pub fn list(
     limit: usize,
     limits: DiscoveryLimits,
 ) -> io::Result<CodexListing> {
-    let (mut files, truncated) = rollout_files(home, include_archived, limits)?;
+    let (files, truncated) = rollout_files(home, include_archived, limits)?;
     let mut listing = CodexListing {
         truncated,
         searched: roots(home, include_archived)
@@ -251,19 +258,29 @@ pub fn list(
         Scope::Cwd(cwd) => Some(fs::canonicalize(cwd)?),
         Scope::All => None,
     };
+    let mut threads: HashMap<String, CodexRolloutFile> = HashMap::new();
+    for file in files {
+        match threads.entry(file.name.thread_id.to_ascii_lowercase()) {
+            Entry::Occupied(mut slot) => {
+                if newest_first(&file, slot.get()) == Ordering::Less {
+                    slot.insert(file);
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(file);
+            }
+        }
+    }
+    let mut files: Vec<CodexRolloutFile> = threads.into_values().collect();
     files.sort_by(|a, b| {
         b.modified_ms
             .cmp(&a.modified_ms)
             .then(b.name.local.cmp(&a.name.local))
             .then_with(|| a.path.cmp(&b.path))
     });
-    let mut seen = HashSet::new();
     let mut cwd_matches = HashMap::new();
     let mut scans = 0;
     for file in files {
-        if !seen.insert(file.name.thread_id.to_ascii_lowercase()) {
-            continue;
-        }
         if listing.sessions.len() >= limit {
             listing.truncated = true;
             break;

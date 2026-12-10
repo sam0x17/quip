@@ -393,3 +393,35 @@ fn a_prompt_after_long_developer_context_still_titles_the_thread() {
     assert_eq!(meta_only.cwd.as_deref(), Some("/w"));
     assert_eq!(meta_only.first_prompt, None);
 }
+
+#[test]
+fn a_listed_thread_is_the_file_an_import_by_id_reads() {
+    let (_dir, root) = temp();
+    let home = root.join("codex");
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let original = rollout(&home, "2026/12/09", "2026-12-09T09-00-00", THREAD_A);
+    write_lines(&original, &[meta(THREAD_A, &work), user_item("hello")]);
+    let rewrite = sessions_root(&home)
+        .join("2026/12/09")
+        .join(format!("rollout-2026-12-09T10-00-00-{THREAD_A}_r1.jsonl"));
+    write_lines(&rewrite, &[meta(THREAD_A, &work), user_item("rewritten")]);
+    // The original was touched after the rewrite was written.
+    set_mtime(&rewrite, 1_000);
+    set_mtime(&original, 2_000);
+    let limits = DiscoveryLimits::default();
+    let found = discover::find_by_id(&home, THREAD_A, false, limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.newest.path, rewrite);
+    for scope in [Scope::All, Scope::Cwd(work.clone())] {
+        let listing = discover::list(&home, &scope, false, 10, limits).unwrap();
+        assert_eq!(listing.sessions.len(), 1);
+        let row = &listing.sessions[0];
+        assert_eq!(row.file.path, found.newest.path);
+        assert_eq!(
+            row.title,
+            Some(("rewritten".into(), CodexTitleSource::FirstPrompt))
+        );
+    }
+}
