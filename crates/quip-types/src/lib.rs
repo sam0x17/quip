@@ -19,6 +19,7 @@ mod preferences;
 mod protocol;
 mod retry;
 mod transfer;
+pub mod untrusted;
 
 pub use agent::*;
 pub use appearance::Appearance;
