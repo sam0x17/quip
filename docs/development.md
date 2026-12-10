@@ -847,6 +847,18 @@ engines, Linux provisioning and MCP) don't consult it. `FakeAnthropic` in
 rendered output, error and captured request for the whole sentinel and its
 first and last eight characters.
 
+The Anthropic provider's request goldens are in
+`crates/quip-models/tests/fixtures/external/anthropic/`: a synthetic
+conversation, one entry per row of the thinking table, the cache settings,
+`max_tokens` and betas, and images per tier. A golden compares key order too,
+because the request body is what the prompt cache sees. After an intended
+change to a request, rewrite them and review the diff:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test anthropic_provider --locked
+git diff crates/quip-models/tests/fixtures/external/anthropic
+```
+
 ### Persistent goals
 
 Use `quip session list` to find the chat ID, then set an objective and any
