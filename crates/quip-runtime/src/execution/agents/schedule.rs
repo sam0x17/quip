@@ -280,10 +280,11 @@ impl Supervisor {
                     return store.settle_agent_turn(run_id, now);
                 }
                 // An answer run never changes its agent. A restart leaves it
-                // interrupted to resume as it began; otherwise it ends and
-                // returns its run to the state it resumed it from.
+                // interrupted to resume as it began, unless it already ended;
+                // otherwise it ends and returns its run to the state it
+                // resumed it from.
                 if answer.is_some() {
-                    if recover {
+                    if recover && !store.answer_run_ended(run_id)? {
                         if run.state == RunState::Paused {
                             store.execute(
                                 &CommandRequest::new(Command::SetRunState {

@@ -539,6 +539,82 @@ async fn restart_during_an_answer_run_resumes_it_and_returns_to_paused() {
     daemon.stop().await;
 }
 
+/// An answer run that ended before a stop, whose turn the controller had
+/// not settled, is settled at the restart; its run keeps the user's pause.
+#[tokio::test]
+async fn restart_after_an_answer_run_ended_keeps_the_pause() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (_child_call, _) = request(&listener).await;
+    user_pause(&mut client, root.id, child.id).await;
+    child_at(&mut client, child.id, AgentState::Paused).await;
+    settle_root(&mut client, &listener, root.id).await;
+    let paused_run = stopped_run(&mut client, child.id).await;
+    user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let pending = request(&listener).await;
+    assert!(from_child(&pending.1));
+    let model = agent(&mut client, child.id).await.model;
+    drop(client);
+    daemon.stop().await;
+    drop(pending);
+
+    // The answer run's executor answered and ended it; the stop came before
+    // the controller settled its turn.
+    {
+        let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+        let quip_store::AgentClaim::Started(answer) =
+            store.try_claim_agent_turn(child.id, &model, 1).unwrap()
+        else {
+            panic!("expected the interrupted answer run");
+        };
+        assert_eq!(answer.run.id, paused_run.id);
+        let branch = store.get_branch(child.branch_id).unwrap();
+        for command in [
+            Command::AppendNode {
+                session_id: child.id,
+                branch_id: child.branch_id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::Assistant, "The value is 42.")),
+                lease: Some(answer.run.lease()),
+                consume_mail: None,
+            },
+            Command::EndAnswerRun {
+                lease: answer.run.lease(),
+            },
+        ] {
+            store.execute(&CommandRequest::new(command), 2).unwrap();
+        }
+        assert_eq!(store.get_run(paused_run.id).unwrap().state, RunState::Paused);
+    }
+
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    quiet(&listener).await;
+    let run = get_run(&mut client, paused_run.id).await;
+    assert_eq!(
+        (run.state, run.pause_reason.as_deref()),
+        (RunState::Paused, Some("user"))
+    );
+    let paused = agent(&mut client, child.id).await;
+    assert_eq!(paused.paused_by(), Some(PauseCause::User));
+    let cursor = mailbox(&mut client, child.id).await;
+    assert_eq!(cursor.read, cursor.accepted);
+    daemon.stop().await;
+}
+
 /// The user's pause of a root stops its running child at the child's next
 /// boundary, and the user's resume of the root signals the scheduler, which
 /// resumes the child.

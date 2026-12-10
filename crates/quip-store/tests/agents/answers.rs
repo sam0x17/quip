@@ -986,3 +986,59 @@ fn answer_runs_on_one_paused_run_count_toward_the_hourly_cap() {
     let answer = claim(&mut fixture, child.id, 10 + HOUR).expect("an answer run after the hour");
     assert_eq!(answer.run.id, child_lease.run_id);
 }
+
+/// An answer run that ended, and that a restart then resumed again, ends as
+/// it did: its run returns to the state it resumed it from.
+#[test]
+fn an_answer_run_resumed_after_it_ended_restores_its_run() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, child_lease, _) = running(&mut fixture);
+    fixture
+        .operation(AgentActor::User, &change(&child, AgentState::Paused))
+        .unwrap();
+    stop_at_boundary(&mut fixture, child_lease);
+    fixture
+        .store
+        .settle_agent_turn(child_lease.run_id, 9)
+        .unwrap();
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Question, None, "Which file?"),
+        )
+        .unwrap();
+    let answer = claim(&mut fixture, child.id, 10).expect("an answer run");
+    stage(&mut fixture, &child, answer.run.lease());
+    let end = |fixture: &mut Fixture, lease: RunLease, at: u64| {
+        let receipt = fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::EndAnswerRun { lease }),
+                at,
+            )
+            .unwrap();
+        let CommandResult::Run(ended) = receipt.result else {
+            panic!("expected the ended run");
+        };
+        ended
+    };
+    let ended = end(&mut fixture, answer.run.lease(), 11);
+    assert_eq!(ended.state, RunState::Paused);
+    assert!(fixture.store.answer_run_ended(ended.id).unwrap());
+    // A restart before the controller settled the turn once interrupted the
+    // restored run, and the claim resumed it in answer mode.
+    run_state(&mut fixture, ended.lease(), RunState::Interrupted);
+    let again = claim(&mut fixture, child.id, 12).expect("the answer run resumes");
+    assert_eq!(again.answer, answer.answer);
+    let ended = end(&mut fixture, again.run.lease(), 13);
+    assert_eq!(
+        (ended.state, ended.pause_reason.as_deref()),
+        (RunState::Paused, Some("user"))
+    );
+    fixture.store.settle_agent_turn(ended.id, 13).unwrap();
+    assert_eq!(
+        fixture.store.get_agent(child.id).unwrap().paused_by(),
+        Some(PauseCause::User)
+    );
+}

@@ -528,6 +528,13 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the answer run in `run_id` already ended, as its executor's
+    /// end records: the run it resumed is restored, or the run it began is
+    /// complete, and only its turn is left to settle.
+    pub fn answer_run_ended(&self, run_id: RunId) -> Result<bool> {
+        answers::ended(&self.connection, run_id)
+    }
+
     /// End the answer run in the stopped run `run_id`, as its executor
     /// would have: restore the run it resumed, or complete the run it began.
     pub fn end_stopped_answer_run(&mut self, run_id: RunId, now: TimestampMs) -> Result<Run> {

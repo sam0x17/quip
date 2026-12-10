@@ -326,24 +326,35 @@ pub(in crate::agents) fn framing(
 /// End the answer run in `run`: restore the stopped run it resumed, or
 /// complete the run it began. The user's own pause during the answer run
 /// keeps the run paused and makes the agent's pause the user's.
+/// Whether the answer run in `run` ended: its executor's end, or the
+/// controller's, recorded whether it responded.
+pub(in crate::agents) fn ended(c: &Connection, run: RunId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_turns
+             WHERE run_id = ?1 AND kind = 'answer' AND responded IS NOT NULL)",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Result<Run> {
     let Some(record) = answer_record(c, run.id)? else {
         return Ok(run);
     };
-    // The executor's end already restored the run: the controller's end
-    // after it changes nothing.
-    let ended = c.query_row(
-        "SELECT responded IS NOT NULL FROM agent_turns WHERE run_id = ?1",
-        [run.id.to_string()],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if ended {
+    let executing = matches!(run.state, RunState::Running | RunState::Waiting);
+    let ended = ended(c, run.id)?;
+    if ended && !executing {
+        // The executor's end already restored the run: the controller's end
+        // after it changes nothing.
         emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
         return Ok(run);
     }
-    let executing = matches!(run.state, RunState::Running | RunState::Waiting);
-    // A run its executor stopped without the user's pause failed.
-    record_responded(c, run.id, !executing && !run.pause_requested)?;
+    // An answer run that ended and was resumed again, as a restart could
+    // once do, ends as it did: what it recorded then stands.
+    if !ended {
+        // A run its executor stopped without the user's pause failed.
+        record_responded(c, run.id, !executing && !run.pause_requested)?;
+    }
     if executing {
         commands::mark_started_unknown(c, &run, now)?;
         run.epoch = increment(run.epoch)?;
