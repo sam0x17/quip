@@ -303,9 +303,16 @@ impl EnvironmentStore {
     /// of this user, as [`Self::load`] requires.
     #[cfg(feature = "server")]
     pub(crate) fn check_file(state: &Path, id: EnvironmentId) -> Result<()> {
-        check_private(
-            &state.join("environments").join(format!("{id}.json")),
-            false,
+        check_private(&snapshot_path(state, id), false)
+    }
+
+    /// Whether snapshot `id` is gone from the store in `state`, by the
+    /// file's metadata alone. A snapshot that exists but cannot be used is
+    /// not missing; [`Self::load`] says why it cannot.
+    pub fn is_missing(state: &Path, id: EnvironmentId) -> bool {
+        matches!(
+            fs::symlink_metadata(snapshot_path(state, id)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
     }
 
@@ -384,6 +391,11 @@ impl NameDiff {
 /// or replace.
 const NOT_PRIVATE: &str = "environment storage must be private and owned by this user";
 
+/// Where the store in state directory `state` keeps snapshot `id`.
+fn snapshot_path(state: &Path, id: EnvironmentId) -> PathBuf {
+    state.join("environments").join(format!("{id}.json"))
+}
+
 fn check_private(path: &Path, directory: bool) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.uid() != rustix::process::geteuid().as_raw()
@@ -453,6 +465,26 @@ mod tests {
         .permissions()
         .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn only_an_absent_snapshot_file_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = directory.path();
+        // No store yet.
+        assert!(EnvironmentStore::is_missing(state, EnvironmentId::new()));
+        let store = EnvironmentStore::open(state).unwrap();
+        let id = store
+            .save([(OsString::from("KEY"), OsString::from("value"))])
+            .unwrap();
+        assert!(!EnvironmentStore::is_missing(state, id));
+        // A file that cannot be used still exists; a turn reports it.
+        let path = state.join("environments").join(format!("{id}.json"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!EnvironmentStore::is_missing(state, id));
+        store.discard(id).unwrap();
+        assert!(EnvironmentStore::is_missing(state, id));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 mod agents;
 pub(crate) mod binding;
 mod directory;
+mod environment;
 mod extensions;
 mod goals;
 mod picker;
@@ -1686,6 +1687,11 @@ impl Worker {
         })
         .await;
         self.directory_shown(id).await;
+        if !ephemeral
+            && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
+        {
+            self.emit(Update::Status(warning.into())).await;
+        }
         if let Some(error) = setup_error {
             // As in Pi, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.

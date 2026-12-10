@@ -704,4 +704,24 @@ mod tests {
         assert!(app.extension_running.is_none());
         assert_eq!(app.editor.text(), "/hello Ada");
     }
+
+    #[test]
+    fn a_chat_continued_without_an_environment_shows_pis_status_and_the_binding_hint() {
+        let mut app = attached();
+        let session = app.session.clone().unwrap();
+        show(&mut app, session, None);
+        app.update(Update::StatusNotice("Resumed session in /here".into()));
+        app.update(Update::Status(
+            "This chat has no captured environment. Use /env refresh to bind this terminal's environment."
+                .into(),
+        ));
+        let shown = drawn_screen(&mut app, 110, 24);
+        assert!(shown.contains("Resumed session in /here"), "{shown}");
+        assert!(
+            shown.contains(
+                "This chat has no captured environment. Use /env refresh to bind this terminal's environment."
+            ),
+            "{shown}"
+        );
+    }
 }

@@ -2144,6 +2144,10 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
         let _ = worker.attach(id).await;
         server.await.unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        // The chat has no snapshot; the refusal that follows wins the status.
+        assert!(
+            matches!(rx.recv().await, Some(Update::Status(status)) if status == environment::NOT_BOUND)
+        );
         assert!(
             matches!(rx.recv().await, Some(Update::Error { message, draft: None }) if message.contains("fixture refusal"))
         );
@@ -2257,6 +2261,9 @@ async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused
         drop(worker);
         server.await.unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(
+            matches!(rx.recv().await, Some(Update::Status(status)) if status == environment::NOT_BOUND)
+        );
         assert!(matches!(
             rx.recv().await,
             Some(Update::SubmittingAttachments(session_id, files))
@@ -3306,4 +3313,99 @@ fn a_refused_command_returns_as_the_text_the_user_typed() {
     assert_eq!(shell(true).draft(), "!!git status");
     assert_eq!(extension("").draft(), "/hello");
     assert_eq!(extension(" Ada ").draft(), "/hello  Ada ");
+}
+
+/// The worker's updates from the shown chat's `Attached` on, and the
+/// statuses among them.
+fn statuses_after_attach(updates: &[Update]) -> Vec<&str> {
+    let attached = updates
+        .iter()
+        .position(|update| matches!(update, Update::Attached { .. }))
+        .expect("the chat is shown");
+    updates[attached..]
+        .iter()
+        .filter_map(|update| match update {
+            Update::Status(status) => Some(status.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Shows the directory case's current chat, bound to `environment`.
+async fn attach_bound(
+    case: &mut DirectoryCase,
+    id: SessionId,
+    environment: Option<EnvironmentId>,
+) -> Vec<Update> {
+    case.daemon.lock().unwrap().chats[1].0.environment = environment;
+    case.worker.attach(id).await.unwrap();
+    drain(&mut case.updates)
+}
+
+#[tokio::test]
+async fn a_chat_shown_without_a_usable_snapshot_file_says_how_to_bind_one() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        let here = case.daemon.lock().unwrap().chats[1].0.id;
+        let state = case.worker.paths.state.clone();
+
+        // No environment, as for an imported chat never bound.
+        let updates = attach_bound(&mut case, here, None).await;
+        assert_eq!(statuses_after_attach(&updates), [environment::NOT_BOUND]);
+        assert_eq!(
+            environment::NOT_BOUND,
+            "This chat has no captured environment. Use /env refresh to bind this terminal's environment."
+        );
+
+        // A snapshot whose file is gone.
+        let updates = attach_bound(&mut case, here, Some(EnvironmentId::new())).await;
+        assert_eq!(
+            statuses_after_attach(&updates),
+            [environment::SNAPSHOT_MISSING]
+        );
+        assert_eq!(
+            environment::SNAPSHOT_MISSING,
+            "This chat's environment snapshot is missing. Use /env refresh to capture this terminal's environment."
+        );
+
+        // A snapshot that exists needs nothing.
+        let snapshot = EnvironmentStore::open(&state)
+            .unwrap()
+            .save([("KEY".into(), "value".into())])
+            .unwrap();
+        let updates = attach_bound(&mut case, here, Some(snapshot)).await;
+        assert!(statuses_after_attach(&updates).is_empty());
+
+        // An ephemeral chat keeps its environment in the daemon.
+        case.daemon.lock().unwrap().ephemeral.push(here);
+        let updates = attach_bound(&mut case, here, None).await;
+        assert!(statuses_after_attach(&updates).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn continuing_an_unbound_chat_whose_directory_is_gone_then_asks_for_a_binding() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        assert!(case.gone.environment.is_none());
+        let updates = case.answer(DirectoryChoice::Continue).await;
+        assert_eq!(
+            notices(&updates),
+            [format!("Resumed session in {}", case.here)]
+        );
+        // After Pi's status, so neither replaces the other.
+        let notice = updates
+            .iter()
+            .position(|update| matches!(update, Update::StatusNotice(_)))
+            .unwrap();
+        let warning = updates
+            .iter()
+            .position(|update| matches!(update, Update::Status(status) if status == environment::NOT_BOUND))
+            .unwrap();
+        assert!(notice < warning);
+    })
+    .await
+    .unwrap();
 }
