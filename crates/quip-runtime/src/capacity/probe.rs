@@ -15,10 +15,12 @@
 //! only whether the markers were recalled and numbers.
 //!
 //! While a probe measures, a [`Sampler`] watches the host and the probe
-//! engine ([`sample`]). [`cost`] accounts for what loads cost and how long a
-//! probe may take, on a [`Clock`] that tests control.
+//! engine ([`sample`]), and the resource [`contract`] decides whether a probe
+//! may start and when a step must stop. [`cost`] accounts for what loads cost
+//! and how long a probe may take, on a [`Clock`] that tests control.
 
 mod clock;
+pub mod contract;
 pub mod cost;
 mod image;
 mod recall;
@@ -27,6 +29,11 @@ pub mod sample;
 mod tests;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use contract::{
+    Abort, AbortAction, GateFailure, GateRefusal, LinuxContract, LinuxWatch, MacBudget,
+    MacContract, MacWatch, ProbeTrigger, linux_abort, linux_start_gate, mac_abort,
+    mac_probe_budget, mac_start_gate,
+};
 pub use cost::{LoadCost, LoadCosts, LoadKind, LoadMeter, LoadPrediction, TimeBudget};
 pub use image::ProbeImage;
 pub use recall::{

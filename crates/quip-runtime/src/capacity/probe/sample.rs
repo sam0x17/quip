@@ -12,8 +12,10 @@
 //!   `/proc/meminfo`, memory pressure, `/proc/vmstat` swap counters, and the
 //!   probe worker's file-backed RSS and storage reads.
 //!
-//! Samples hold numbers, process IDs and command names only, and a probe
-//! keeps them in bounded windows and step summaries, never as traces.
+//! The start gates and abort rules that judge the samples are in
+//! [`contract`](super::contract). Samples hold numbers, process IDs and
+//! command names only, and a probe keeps them in bounded windows and step
+//! summaries, never as traces.
 
 mod linux;
 mod mac;
