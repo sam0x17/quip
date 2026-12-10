@@ -1,0 +1,454 @@
+#![cfg(feature = "client")]
+//! The requests the shared turn preparation makes, against a scripted
+//! daemon: which slash commands it expands as templates, what it freezes in
+//! the turn, how it finds the chat to continue, and how it reads a text blob.
+
+use quip_runtime::{
+    Client, RuntimeError, RuntimePaths,
+    chat_setup::{ModelChoice, PreparedSetup},
+    prompt::UserPrompt,
+    turn::{self, SessionSelection},
+};
+use quip_types::*;
+use std::{path::Path, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+type Reply = Result<ServerResult, ProtocolError>;
+
+/// Answers each request with the next scripted reply and returns the
+/// requests it saw.
+async fn scripted(
+    replies: Vec<Reply>,
+    exercise: impl AsyncFnOnce(&mut Client),
+) -> Vec<ClientAction> {
+    let directory = tempfile::Builder::new()
+        .prefix("quip-turn-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = RuntimePaths::new(directory.path(), directory.path().join("config")).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream: BufReader<UnixStream> = BufReader::new(stream);
+        let mut seen = Vec::new();
+        for result in replies {
+            let mut frame = Vec::new();
+            assert!(stream.read_until(b'\n', &mut frame).await.unwrap() > 0);
+            let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+            seen.push(request.action);
+            let mut bytes = serde_json::to_vec(&ServerResponse {
+                version: PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result,
+            })
+            .unwrap();
+            bytes.push(b'\n');
+            stream.get_mut().write_all(&bytes).await.unwrap();
+        }
+        seen
+    });
+    timeout(Duration::from_secs(10), async {
+        let mut client = Client::connect(&paths).await.unwrap();
+        exercise(&mut client).await;
+        drop(client);
+        server.await.unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn session(cwd: &Path, updated_at: TimestampMs) -> Session {
+    let id = SessionId::new();
+    Session {
+        id,
+        root_id: id,
+        parent_id: None,
+        copied_from: None,
+        cwd: cwd.to_str().unwrap().to_owned(),
+        name: String::new(),
+        environment: None,
+        active_branch: BranchId::new(),
+        metadata_revision: 1,
+        created_at: updated_at,
+        updated_at,
+        archived: false,
+    }
+}
+
+fn branch(session: &Session, context_revision: Revision) -> Branch {
+    Branch {
+        id: session.active_branch,
+        session_id: session.id,
+        head: None,
+        context_revision,
+    }
+}
+
+fn begun(command: &CommandRequest) -> (Revision, &Message) {
+    let Command::BeginTurn {
+        expected_revision,
+        message,
+        ..
+    } = &command.command
+    else {
+        panic!("expected a BeginTurn, got {command:?}");
+    };
+    (*expected_revision, message)
+}
+
+fn only_text(message: &Message) -> &str {
+    let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
+        panic!("expected one text block, got {:?}", message.content);
+    };
+    text
+}
+
+#[tokio::test]
+async fn a_template_candidate_is_expanded_and_frozen_with_the_branch_revision() {
+    let chat = session(Path::new("/"), 1);
+    let replies = vec![
+        Ok(ServerResult::Branch(branch(&chat, 7))),
+        Ok(ServerResult::ExpandedPrompt(Some("Pause politely.".into()))),
+    ];
+    let mut turn = None;
+    let seen = scripted(replies, async |client| {
+        turn = Some(
+            turn::prepare_turn(
+                client,
+                &chat,
+                RunId::new(),
+                UserPrompt::from("/pause now"),
+                turn::template_candidate,
+            )
+            .await
+            .unwrap(),
+        );
+    })
+    .await;
+    assert!(matches!(
+        &seen[..],
+        [ClientAction::GetBranch { branch_id }, ClientAction::ExpandPromptTemplate { session_id, input }]
+            if *branch_id == chat.active_branch && *session_id == chat.id && input == "/pause now"
+    ));
+    let turn = turn.unwrap();
+    let (revision, message) = begun(&turn);
+    assert_eq!(revision, 7);
+    assert_eq!(only_text(message), "Pause politely.");
+}
+
+#[tokio::test]
+async fn a_narrower_template_check_sends_the_prompt_as_written() {
+    let chat = session(Path::new("/"), 1);
+    let replies = vec![Ok(ServerResult::Branch(branch(&chat, 3)))];
+    let mut turn = None;
+    let seen = scripted(replies, async |client| {
+        turn = Some(
+            turn::prepare_turn(
+                client,
+                &chat,
+                RunId::new(),
+                UserPrompt::from("/pause now"),
+                |input| turn::template_candidate(input).filter(|name| *name != "pause"),
+            )
+            .await
+            .unwrap(),
+        );
+    })
+    .await;
+    assert!(matches!(&seen[..], [ClientAction::GetBranch { .. }]));
+    let turn = turn.unwrap();
+    let (revision, message) = begun(&turn);
+    assert_eq!(revision, 3);
+    assert_eq!(only_text(message), "/pause now");
+}
+
+#[tokio::test]
+async fn an_empty_expansion_or_a_foreign_branch_refuses_the_turn() {
+    let chat = session(Path::new("/"), 1);
+    let replies = vec![
+        Ok(ServerResult::Branch(branch(&chat, 1))),
+        Ok(ServerResult::ExpandedPrompt(Some(" \n".into()))),
+    ];
+    let mut error = None;
+    scripted(replies, async |client| {
+        error = turn::prepare_turn(
+            client,
+            &chat,
+            RunId::new(),
+            "/review".into(),
+            turn::template_candidate,
+        )
+        .await
+        .err();
+    })
+    .await;
+    assert_eq!(error.unwrap().to_string(), "expanded prompt is empty");
+
+    let other = session(Path::new("/"), 1);
+    let replies = vec![Ok(ServerResult::Branch(branch(&other, 1)))];
+    let mut error = None;
+    scripted(replies, async |client| {
+        error = turn::prepare_turn(
+            client,
+            &chat,
+            RunId::new(),
+            "hello".into(),
+            turn::template_candidate,
+        )
+        .await
+        .err();
+    })
+    .await;
+    assert_eq!(
+        error.unwrap().to_string(),
+        "daemon returned a branch outside the selected chat"
+    );
+}
+
+#[tokio::test]
+async fn continue_pages_to_the_newest_root_chat_in_the_directory() {
+    let here = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut deleted = session(here.path(), 9);
+    deleted.archived = true;
+    let mut child = session(here.path(), 8);
+    child.parent_id = Some(deleted.id);
+    let other = session(elsewhere.path(), 7);
+    let wanted = session(here.path(), 6);
+    let replies = vec![
+        Ok(ServerResult::Sessions(vec![deleted, child, other.clone()])),
+        Ok(ServerResult::Sessions(vec![wanted.clone()])),
+    ];
+    let mut found = None;
+    let seen = scripted(replies, async |client| {
+        let paths = RuntimePaths::new(here.path(), here.path().join("config")).unwrap();
+        found = Some(
+            turn::select_session(
+                client,
+                &paths,
+                SessionSelection::Continue {
+                    cwd: here.path().to_owned(),
+                },
+                &PreparedSetup::default(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+    })
+    .await;
+    assert_eq!(found, Some((wanted, false)));
+    assert!(matches!(
+        &seen[..],
+        [
+            ClientAction::ListSessionPage { before: None, limit: 128 },
+            ClientAction::ListSessionPage { before: Some(cursor), limit: 128 },
+        ] if cursor.id == other.id && cursor.updated_at == other.updated_at
+    ));
+}
+
+#[tokio::test]
+async fn continue_without_a_chat_in_the_directory_says_so() {
+    let here = tempfile::tempdir().unwrap();
+    let mut error = None;
+    scripted(
+        vec![Ok(ServerResult::Sessions(Vec::new()))],
+        async |client| {
+            let paths = RuntimePaths::new(here.path(), here.path().join("config")).unwrap();
+            error = turn::select_session(
+                client,
+                &paths,
+                SessionSelection::Continue {
+                    cwd: here.path().to_owned(),
+                },
+                &PreparedSetup::default(),
+                true,
+            )
+            .await
+            .err();
+        },
+    )
+    .await;
+    assert_eq!(
+        error.unwrap().to_string(),
+        "no previous chat exists for this working directory"
+    );
+}
+
+#[tokio::test]
+async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
+    let chat = session(Path::new("/"), 1);
+    let setup = PreparedSetup {
+        name: Some("Foo".into()),
+        ..PreparedSetup::default()
+    };
+    let bound = || {
+        Ok(ServerResult::BoundSession {
+            session: chat.clone(),
+            ephemeral: false,
+        })
+    };
+    let select = |first| {
+        let setup = &setup;
+        let chat = &chat;
+        async move |client: &mut Client| {
+            let paths = RuntimePaths::new(Path::new("/tmp"), Path::new("/tmp/config")).unwrap();
+            let selected = turn::select_session(
+                client,
+                &paths,
+                SessionSelection::Existing(chat.id),
+                setup,
+                first,
+            )
+            .await
+            .unwrap();
+            assert_eq!(selected, (chat.clone(), false));
+        }
+    };
+
+    // A chat the process switches to later keeps its own name.
+    let seen = scripted(vec![bound()], select(false)).await;
+    assert!(matches!(
+        &seen[..],
+        [ClientAction::BindSession { session_id }] if *session_id == chat.id
+    ));
+
+    let mut renamed = chat.clone();
+    renamed.name = "Foo".into();
+    renamed.metadata_revision = 2;
+    let replies = vec![
+        bound(),
+        Ok(ServerResult::Session(chat.clone())),
+        Ok(ServerResult::Command(Box::new(CommandOutcome {
+            command_id: CommandId::new(),
+            first_event: 1,
+            last_event: 1,
+            result: CommandResult::Session(renamed),
+        }))),
+    ];
+    let seen = scripted(replies, select(true)).await;
+    let [
+        ClientAction::BindSession { .. },
+        ClientAction::GetSession { session_id },
+        ClientAction::Execute(rename),
+    ] = &seen[..]
+    else {
+        panic!("expected a bind, a read and a rename, got {seen:?}");
+    };
+    assert_eq!(*session_id, chat.id);
+    assert!(matches!(
+        &rename.command,
+        Command::RenameSession { session_id, expected_revision: 1, name }
+            if *session_id == chat.id && name == "Foo"
+    ));
+}
+
+#[tokio::test]
+async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
+    let missing = SessionId::new();
+    let setup = PreparedSetup {
+        models: ModelChoice {
+            model: Some("local/model".into()),
+            thinking: Some(PiThinkingLevel::High),
+        },
+        name: Some("Foo".into()),
+    };
+    let refused = Err(ProtocolError {
+        code: ErrorCode::NotFound,
+        message: "This chat was deleted.".into(),
+    });
+    let mut error = None;
+    let seen = scripted(vec![refused], async |client| {
+        let paths = RuntimePaths::new(Path::new("/tmp"), Path::new("/tmp/config")).unwrap();
+        error = turn::select_session(
+            client,
+            &paths,
+            SessionSelection::Existing(missing),
+            &setup,
+            true,
+        )
+        .await
+        .err();
+    })
+    .await;
+    assert!(
+        matches!(
+            &error,
+            Some(RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::NotFound,
+                ..
+            }))
+        ),
+        "{error:?}"
+    );
+    assert!(matches!(
+        &seen[..],
+        [ClientAction::BindSession { session_id }] if *session_id == missing
+    ));
+}
+
+fn blob(text: &str) -> BlobRef {
+    BlobRef {
+        sha256: "0".repeat(64),
+        byte_length: text.len() as u64,
+        media_type: "text/plain".into(),
+    }
+}
+
+fn chunk(source: &BlobRef, offset: u64, bytes: &[u8]) -> Reply {
+    Ok(ServerResult::BlobChunk {
+        reference: source.clone(),
+        offset,
+        bytes: bytes.to_vec(),
+    })
+}
+
+#[tokio::test]
+async fn a_text_blob_is_read_in_order_across_a_split_character() {
+    let text = "naïve λ";
+    let source = blob(text);
+    let bytes = text.as_bytes();
+    // The first chunk ends inside the two-byte "ï".
+    let replies = vec![
+        chunk(&source, 0, &bytes[..3]),
+        chunk(&source, 3, &bytes[3..]),
+    ];
+    let mut read = None;
+    let seen = scripted(replies, async |client| {
+        read = Some(turn::read_text_blob(client, &source).await.unwrap());
+    })
+    .await;
+    assert_eq!(read.as_deref(), Some(text));
+    let offsets: Vec<u64> = seen
+        .iter()
+        .map(|action| match action {
+            ClientAction::ReadBlob {
+                reference,
+                offset,
+                length,
+            } if *reference == source && *length == MAX_BLOB_CHUNK_BYTES => *offset,
+            other => panic!("unexpected request {other:?}"),
+        })
+        .collect();
+    assert_eq!(offsets, [0, 3]);
+}
+
+#[tokio::test]
+async fn a_blob_chunk_at_the_wrong_offset_or_past_the_end_is_refused() {
+    let source = blob("hello");
+    for reply in [chunk(&source, 1, b"ello"), chunk(&source, 0, b"hello!")] {
+        let mut error = None;
+        scripted(vec![reply], async |client| {
+            error = turn::read_text_blob(client, &source).await.err();
+        })
+        .await;
+        assert!(
+            matches!(&error, Some(RuntimeError::State(message)) if message == "daemon returned an invalid assistant-output chunk"),
+            "{error:?}"
+        );
+    }
+}

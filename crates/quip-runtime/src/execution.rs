@@ -311,6 +311,8 @@ struct ActiveRun {
     generation_stop: Cancellation,
     task: Id,
     goal: Option<GoalId>,
+    /// For a goal attempt, the settings ceiling its checks last read.
+    last_ceiling: Option<Arc<goals::LastCeiling>>,
 }
 
 struct PreparedExecution {
@@ -333,6 +335,9 @@ struct TurnSettings {
 
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
+    /// The settings and state directories and the Lightpanda program a
+    /// restricted agent may not write.
+    protected_paths: quip_agent::executor::QuipPaths,
     /// The daemon's directories, canonical, which a `quip` run by a chat's
     /// processes connects to.
     quip_paths: RuntimePaths,
@@ -362,7 +367,16 @@ pub(crate) struct Supervisor {
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
+    /// Notified when a turn adds a chat to the MCP or extension table.
+    tool_signal: Arc<tokio::sync::Notify>,
     coordination: Arc<agents::Coordination>,
+    /// Set while a scheduler held back a turn because the agent settings
+    /// cannot be read, until the daemon's watch finds them readable.
+    settings_watch: bool,
+    /// While goal work waits for a permission, what the last check of that
+    /// work read of the settings. A change at the watch's tick checks the
+    /// work again.
+    permission_watch: Option<goals::PermissionWatch>,
     jobs: Arc<jobs::JobMonitor>,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
@@ -411,6 +425,12 @@ impl Supervisor {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
         let tools = Arc::new(NativeTools::new());
+        let tool_signal = Arc::new(tokio::sync::Notify::new());
+        // One set of settings readers, so every check knows what the others
+        // last found, starting from the settings the daemon started with.
+        let settings = crate::SettingsStore::open(&paths.config)
+            .map_err(|error| RuntimeError::State(error.to_string()))?;
+        settings.start_with(config.agents);
         let builtin_skills = std::sync::OnceLock::new();
         if config.skill_settings.enabled && config.skill_settings.builtin {
             let _ = builtin_skills.set(write_builtin_skills(&paths.state));
@@ -421,9 +441,20 @@ impl Supervisor {
             paths,
             tools.clone(),
             &config,
-        )?);
+            &settings,
+        ));
         Ok(Self {
             resource_config_dir: paths.config.clone(),
+            protected_paths: quip_agent::executor::QuipPaths {
+                config: paths.config.clone(),
+                state: paths.state.clone(),
+                worktrees: agents::workspace::worktrees(&paths.state),
+                programs: config
+                    .lightpanda
+                    .iter()
+                    .map(|browser| browser.executable.clone())
+                    .collect(),
+            },
             // `new` resolves the existing directories to canonical paths.
             quip_paths: RuntimePaths::new(&paths.state, &paths.config)?,
             state_dir: paths.state.clone(),
@@ -442,6 +473,8 @@ impl Supervisor {
                 Arc::new(StoredArtifacts(blobs.clone())),
             ),
             coordination,
+            settings_watch: false,
+            permission_watch: None,
             blobs,
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
@@ -451,10 +484,17 @@ impl Supervisor {
             browsers: config
                 .lightpanda
                 .clone()
-                .map(|browser| Browsers::new(browser, paths, config.agents_from_settings))
+                .map(|browser| {
+                    Browsers::new(browser, settings.clone(), config.agents_from_settings)
+                })
                 .transpose()?,
-            mcp: McpServers::new(paths, config.agents_from_settings)?,
-            extensions: Extensions::new(paths, config.agents_from_settings)?,
+            mcp: McpServers::new(
+                settings.clone(),
+                config.agents_from_settings,
+                tool_signal.clone(),
+            ),
+            extensions: Extensions::new(settings, config.agents_from_settings, tool_signal.clone()),
+            tool_signal,
             config,
             journal,
             active: HashMap::new(),
@@ -497,12 +537,68 @@ impl Supervisor {
             || self.extensions.has_chats()
     }
 
+    /// Notified when a turn adds a chat to the MCP or extension table, from
+    /// its own task, so the daemon evaluates [`Supervisor::has_tool_sessions`]
+    /// again.
+    pub fn tool_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.tool_signal.clone()
+    }
+
     pub fn reap_tool_sessions(&mut self) {
         if let Some(browsers) = &mut self.browsers {
             browsers.reap_idle();
         }
         self.mcp.reap();
         self.extensions.reap();
+    }
+
+    /// Whether the agent settings cannot be read, so the schedulers start
+    /// no turn. Arms the daemon's settings watch while they cannot.
+    fn settings_held(&mut self) -> bool {
+        let held = matches!(
+            self.coordination.ceiling(),
+            quip_agent::executor::Ceiling::Held { .. }
+        );
+        self.settings_watch |= held;
+        held
+    }
+
+    /// Reports the keys that hold turns while the agent settings cannot be
+    /// read, for the status of a goal whose work waits.
+    pub fn settings_hold(&self) -> goals::SettingsHold {
+        let coordination = self.coordination.clone();
+        Arc::new(move || match coordination.ceiling() {
+            quip_agent::executor::Ceiling::Held { keys } => Some(keys),
+            _ => None,
+        })
+    }
+
+    /// Whether the daemon should watch the settings for the schedulers or
+    /// for goal work that waits for a permission.
+    pub fn watching_settings(&self) -> bool {
+        self.settings_watch || self.permission_watch.is_some()
+    }
+
+    /// Runs every 500 ms while the settings watch is armed. Once the agent
+    /// settings read again, both schedulers run, so the turns they held
+    /// back start. Once the settings file, or the permissions it reads as,
+    /// change while goal work waits for a permission, that work is checked
+    /// again.
+    pub async fn watch_settings(&mut self) -> Result<()> {
+        if self.settings_watch
+            && !matches!(
+                self.coordination.ceiling(),
+                quip_agent::executor::Ceiling::Held { .. }
+            )
+        {
+            self.settings_watch = false;
+            self.notify_agent_scheduler();
+            self.goal_wake_at = Some(crate::now_ms());
+        }
+        if self.permission_settings_changed() {
+            self.wake_permission_goals().await?;
+        }
+        Ok(())
     }
 
     pub fn cancel_all(&self) {
@@ -605,9 +701,14 @@ impl Supervisor {
         } else {
             self.previews.finish(lease);
         }
+        let last = run.last_ceiling.as_ref().and_then(|ceiling| ceiling.get());
         self.active.remove(&id);
-        if let Some(goal) = goal {
-            self.settle_goal(goal, lease).await?;
+        // Work that now waits for a permission the user granted during the
+        // attempt is readied at once.
+        if let Some(goal) = goal
+            && self.settle_goal(goal, lease, last).await?
+        {
+            self.wake_permission_goals().await?;
         }
         if coordinated_turn {
             self.finish_agent_turn(id, self.stopping).await?;
@@ -1062,22 +1163,32 @@ impl Supervisor {
             ));
         }
         let goal_id = goal.as_ref().map(|(id, _)| *id);
+        // What a goal attempt's checks last read decides whether the
+        // settings held it back when it settles.
+        let last_ceiling = goal_id.map(|_| Arc::new(goals::LastCeiling::default()));
         let prompt = match (goal.map(|(_, prompt)| prompt), wake_prompt) {
             (Some(goal), Some(wake)) => Some(format!("{goal}\n\n{wake}")),
             (goal, wake) => goal.or(wake),
         };
         let lease = run.lease();
-        // Only roots receive these adapters. Discovery and dispatch both require full access.
+        // Only roots receive these adapters, even with nothing enabled, so a
+        // server or extension enabled later reaches the turn's next request.
+        // Discovery and dispatch both require full access.
         let (mcp, extensions) = if root_session {
             (
-                self.mcp.for_turn(
+                Some(self.mcp.for_turn(
                     run.session_id,
                     lease,
                     &tool_context.environment,
                     ephemeral.is_some(),
-                ),
-                self.extensions
-                    .for_turn(run.session_id, lease, &tool_context, ephemeral.is_some()),
+                )),
+                Some(self.extensions.for_turn(
+                    run.session_id,
+                    lease,
+                    &tool_context.cwd,
+                    &tool_context.environment,
+                    ephemeral.is_some(),
+                )),
             )
         } else {
             (None, None)
@@ -1086,6 +1197,9 @@ impl Supervisor {
         let permissions = child
             .as_ref()
             .map_or(AgentPermissions::FULL, |child| child.permissions);
+        let research_workspace = child
+            .as_ref()
+            .is_some_and(|child| child.workspace == AgentWorkspace::Research);
         let coordination = self.coordination.clone();
         // A coordinated child's durable mailbox and worktree belong to a persistent chat.
         let coordinated = ephemeral
@@ -1135,7 +1249,18 @@ impl Supervisor {
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
-            permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),
+            research_workspace,
+            permission_ceiling: Some({
+                let last = last_ceiling.clone();
+                Arc::new(move || {
+                    let ceiling = coordination.ceiling();
+                    if let Some(last) = &last {
+                        last.record(&ceiling);
+                    }
+                    ceiling
+                })
+            }),
+            quip_paths: Some(self.protected_paths.clone()),
             coordinated,
             browser: self
                 .browsers
@@ -1234,6 +1359,7 @@ impl Supervisor {
                 generation_stop,
                 task: task.id(),
                 goal: goal_id,
+                last_ceiling,
             },
         );
     }

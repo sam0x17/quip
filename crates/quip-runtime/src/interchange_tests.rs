@@ -39,7 +39,7 @@ impl Fixture {
         let services = TransferServices {
             database,
             staging: crate::transfer::prepare_staging(&state).unwrap(),
-            journal: JournalHandle(sender, None),
+            journal: JournalHandle::new(sender),
             blobs: Arc::new(BlobStore::open(state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),

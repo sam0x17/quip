@@ -640,7 +640,7 @@ mod tests {
         // `apply` never reaches the journal.
         let (sender, _) = tokio::sync::mpsc::channel(1);
         ChatInference {
-            journal: JournalHandle(sender, None),
+            journal: JournalHandle::new(sender),
             models: models.into(),
             default_reasoning: Some(ReasoningLevel::High),
             context: ContextChoices::new(&config, &NativeTools::new(), ""),

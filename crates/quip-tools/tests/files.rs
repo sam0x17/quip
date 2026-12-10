@@ -2,7 +2,7 @@
 
 mod common;
 use common::*;
-use quip_tools::{Cancellation, ToolError};
+use quip_tools::{Cancellation, ToolError, real_path, write_target};
 use quip_types::ContentBlock;
 use serde_json::json;
 use std::{
@@ -516,4 +516,52 @@ async fn legacy_and_string_encoded_edit_arguments_preserve_baseline_workflows() 
         fixture.call("edit", arguments).await.unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "after");
     }
+}
+
+/// A write's target is the file it changes, with every symlink followed,
+/// also for a file or directories it creates.
+#[tokio::test]
+async fn a_write_target_follows_symlinks_and_places_what_the_write_creates() {
+    let fixture = Fixture::new();
+    let cwd = &fixture.context.cwd;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(elsewhere.path()).unwrap();
+    fs::write(real.join("settings.toml"), "old").unwrap();
+    symlink(elsewhere.path(), cwd.join("linked")).unwrap();
+    symlink(real.join("settings.toml"), cwd.join("settings-link.toml")).unwrap();
+    symlink(real.join("missing"), cwd.join("dangling")).unwrap();
+    let target = |path: &str| write_target(&fixture.context, path).unwrap();
+    assert_eq!(target("linked/settings.toml"), real.join("settings.toml"));
+    assert_eq!(target("@linked/settings.toml"), real.join("settings.toml"));
+    assert_eq!(target("settings-link.toml"), real.join("settings.toml"));
+    assert_eq!(target("linked/new/dir/file"), real.join("new/dir/file"));
+    assert_eq!(target("linked/new/../x"), real.join("x"));
+    assert_eq!(target("new/../linked/./x"), real.join("x"));
+    // `..` leaves the directory a symlink leads to, as the system does.
+    assert_eq!(
+        target("linked/../sibling"),
+        real.parent().unwrap().join("sibling")
+    );
+    assert_eq!(target("~/linked/settings.toml"), real.join("settings.toml"));
+    assert_eq!(
+        target(&format!("{}/settings.toml", elsewhere.path().display())),
+        real.join("settings.toml")
+    );
+    // A write through a dangling symlink fails, so it changes nothing there.
+    assert_eq!(target("dangling/file"), cwd.join("dangling/file"));
+    assert!(
+        fixture
+            .call("write", json!({"path":"dangling/file","content":"new"}))
+            .await
+            .is_err()
+    );
+    assert!(!real.join("missing").exists());
+    assert!(write_target(&fixture.context, "").is_err());
+    // What the tools then change is that target.
+    fixture
+        .call("write", json!({"path":"linked/new/../x","content":"new"}))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(real.join("x")).unwrap(), "new");
+    assert_eq!(real_path(&cwd.join("new/../linked")), real);
 }

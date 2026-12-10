@@ -1,4 +1,5 @@
 use super::coordinated::{ModelTool, preserve_wait_marker, refusal, wait_registered};
+use super::refusal::{Dispatch, answer_run_refusal};
 use super::*;
 
 #[derive(Default)]
@@ -16,7 +17,7 @@ impl Executor {
         branch: &mut Branch,
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
-        cancellation: Cancellation,
+        (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
@@ -79,6 +80,48 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        // Decided before the start, so a refused call never reaches the
+        // dispatch boundary: it settles from prepared, and a crash first
+        // leaves it prepared, to be decided again. An answer run's own
+        // limits come first and keep their text. A call that only the
+        // settings can decide while they cannot be read neither starts nor
+        // is refused until they read again.
+        if let Some(tools) = answer
+            && !answer_permits(tools, &name, &arguments)
+        {
+            let refused = answer_run_refusal(answer_refusal(tools));
+            self.settle(lease, branch, tool.id, bridge::tool_outcome(refused))
+                .await?;
+            return Ok(None);
+        }
+        loop {
+            let Some(decided) = self
+                .check_before_start(&name, &arguments, &cancellation)
+                .await?
+            else {
+                return self
+                    .pause(lease, "turn cancelled before tool dispatch")
+                    .await
+                    .map(Some);
+            };
+            match decided {
+                Dispatch::Run => break,
+                Dispatch::Refuse(result) => {
+                    self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
+                        .await?;
+                    return Ok(None);
+                }
+                // Nothing has started, so a boundary pause ends the wait.
+                Dispatch::Hold { keys, .. } => {
+                    if let Some(outcome) = self
+                        .hold(lease, keys, (&cancellation, Some(stop), None), progress)
+                        .await?
+                    {
+                        return Ok(Some(outcome));
+                    }
+                }
+            }
+        }
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
             .await?
@@ -124,14 +167,25 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = if let Some(tools) = answer
+                // Again, for a change in the moment since the check above.
+                // An answer run's own limits come first, as they did there.
+                let refused = if let Some(tools) = answer
                     && !answer_permits(tools, &name, &arguments)
                 {
-                    Err(ToolError::Refused(answer_refusal(tools)))
-                } else if !owner.tool_permitted(&name, owner.current_permissions()) {
-                    Err(ToolError::Refused(format!(
-                        "Tool {name} exceeds this agent's permissions."
-                    )))
+                    Some(answer_run_refusal(answer_refusal(tools)))
+                } else {
+                    match owner.dispatch_check(&name, &arguments) {
+                        Dispatch::Run => None,
+                        Dispatch::Refuse(result) => Some(result),
+                        Dispatch::Hold { capability, keys } => Some(permission_refusal(
+                            &name,
+                            capability,
+                            &Cause::SettingsUnreadable(keys),
+                        )),
+                    }
+                };
+                let result = if let Some(refused) = refused {
+                    Ok(refused)
                 } else if let Some(model_tool) = ModelTool::named(&name) {
                     owner
                         .coordinated_call(

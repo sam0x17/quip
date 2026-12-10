@@ -29,6 +29,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with(|_, _| {}).await
+    }
+
+    /// A fixture whose paths and configuration `configure` adjusts first.
+    async fn with(configure: impl FnOnce(&RuntimePaths, &mut ExecutionConfig)) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(
             directory.path().join("state"),
@@ -37,7 +42,7 @@ impl Fixture {
         .unwrap();
         drop(StateGuard::acquire(&paths).unwrap());
         let (sender, mut receiver) = mpsc::channel::<Job>(64);
-        let journal = JournalHandle(sender, None);
+        let journal = JournalHandle::new(sender);
         let drop_job_after = Arc::new(AtomicUsize::new(0));
         let discard = drop_job_after.clone();
         let completed_jobs = Arc::new(AtomicUsize::new(0));
@@ -72,7 +77,7 @@ impl Fixture {
                 }
             }
         });
-        let config = ExecutionConfig::qwen(
+        let mut config = ExecutionConfig::qwen(
             "http://127.0.0.1:9/v1/chat/completions",
             "supervisor-test",
             std::env::current_exe().unwrap(),
@@ -80,6 +85,7 @@ impl Fixture {
             1024,
         )
         .unwrap();
+        configure(&paths, &mut config);
         let supervisor = Supervisor::new(config, &paths, journal.clone(), None).unwrap();
         let model_admission = supervisor.admission.clone().acquire_owned().await.unwrap();
         Self {
@@ -179,6 +185,7 @@ impl Fixture {
                 generation_stop: cancellation.child_token(),
                 cancellation,
                 task: task.id(),
+                last_ceiling: None,
             },
         );
     }
@@ -232,6 +239,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
                 cancellation: Cancellation::new(),
                 generation_stop: Cancellation::new(),
                 task: task.id(),
+                last_ceiling: None,
             },
         );
 
@@ -352,6 +360,7 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
                 cancellation: Cancellation::new(),
                 generation_stop: Cancellation::new(),
                 task: task.id(),
+                last_ceiling: None,
             },
         );
         let completion = fixture.supervisor.next_completion().await.unwrap();
@@ -433,6 +442,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
                 generation_stop: cancellation.child_token(),
                 cancellation,
                 task: task.id(),
+                last_ceiling: None,
             },
         );
     }
@@ -597,6 +607,448 @@ fn image_token_estimates_follow_the_backend_quip_manages() {
         ),
         ImageTokenProfile::Qwen4LlamaCpp
     );
+}
+
+/// Whether `signal` holds a notification, which this takes.
+async fn take_notification(signal: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        biased;
+        () = signal.notified() => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+/// A root chat's MCP and extension adapters exist with nothing enabled, but
+/// add the chat to the daemon's tables, which keep its reap tick running,
+/// only once a definition list finds a server or extension enabled. Each
+/// addition wakes the daemon's loop, since a turn adds it from its own task.
+#[tokio::test]
+async fn root_chats_join_the_tool_tables_only_once_something_is_enabled() {
+    use crate::settings::{ExtensionSettings, McpServerSettings};
+    const SERVER: &str = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+    const EXTENSION: &str = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"type":"hello"'*)
+        printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
+      *'"type":"describe"'*)
+        printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"echo","description":"Echo","parameters":{"type":"object"}}],"commands":[]}}\n' "$id";;
+      *'"type":"shutdown"'*)
+        exit 0;;
+    esac
+done
+"#;
+    let mut fixture = Fixture::new().await;
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    let environment = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+    let (session, lease) = (
+        SessionId::new(),
+        RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        },
+    );
+    let cancellation = Cancellation::new();
+    let mcp = fixture
+        .supervisor
+        .mcp
+        .for_turn(session, lease, &environment, false);
+    let extensions =
+        fixture
+            .supervisor
+            .extensions
+            .for_turn(session, lease, &cwd, &environment, false);
+    for tools in [&mcp, &extensions] {
+        assert!(tools.definitions(&cancellation).await.is_empty());
+        assert_eq!(tools.revision(), None);
+    }
+    assert!(!fixture.supervisor.has_tool_sessions());
+    let signal = fixture.supervisor.tool_signal();
+    assert!(!take_notification(&signal).await);
+
+    let mut settings = crate::Settings::default();
+    settings.mcp.servers.insert(
+        "notes".into(),
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: "/bin/sh".into(),
+            cwd: cwd.clone(),
+            args: vec!["-c".into(), SERVER.into()],
+            inherit_environment: None,
+        },
+    );
+    let mut extension = ExtensionSettings::new("/bin/sh");
+    extension.enabled = true;
+    extension.args = vec!["-c".into(), EXTENSION.into()];
+    settings.extensions.insert("fake", extension);
+    let store = crate::SettingsStore::open(fixture.directory.path().join("config")).unwrap();
+    let snapshot = store.initialize(settings).unwrap();
+    let revisions = (mcp.revision(), extensions.revision());
+    assert!(revisions.0.is_some() && revisions.1.is_some());
+    let mut settings = snapshot.settings;
+    settings.system_prompt = "Answer briefly.".into();
+    store.update(&snapshot.stamp, settings).unwrap();
+    assert_eq!(
+        (mcp.revision(), extensions.revision()),
+        revisions,
+        "an unrelated save"
+    );
+    assert!(
+        !fixture.supervisor.has_tool_sessions(),
+        "a revision is read from settings and starts nothing"
+    );
+
+    let names = |tools: Vec<ToolDefinition>| -> Vec<String> {
+        tools.into_iter().map(|tool| tool.name).collect()
+    };
+    assert_eq!(
+        names(mcp.definitions(&cancellation).await),
+        ["mcp__notes__write_note"]
+    );
+    assert!(fixture.supervisor.mcp.has_chats());
+    assert!(take_notification(&signal).await, "the MCP entry");
+    assert!(!fixture.supervisor.extensions.has_chats());
+    assert_eq!(
+        names(extensions.definitions(&cancellation).await),
+        ["ext__fake__echo"]
+    );
+    assert!(fixture.supervisor.extensions.has_chats());
+    assert!(take_notification(&signal).await, "the extension entry");
+    mcp.definitions(&cancellation).await;
+    extensions.definitions(&cancellation).await;
+    assert!(
+        !take_notification(&signal).await,
+        "a chat already in the table"
+    );
+
+    drop((mcp, extensions));
+    fixture.supervisor.mcp.shutdown().await.unwrap();
+    fixture.supervisor.extensions.shutdown().await.unwrap();
+    assert!(!fixture.supervisor.has_tool_sessions());
+    fixture.stop().await;
+}
+
+const NO_SHELL: AgentPermissions = AgentPermissions {
+    shell: false,
+    ..AgentPermissions::FULL
+};
+
+/// Saves `permissions` as the agent permissions in the settings in `config`.
+fn save_permissions(config: &std::path::Path, permissions: AgentPermissions) {
+    let store = crate::SettingsStore::open(config).unwrap();
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.agents.permissions = permissions;
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// A chat with a goal, under saved settings that keep shell commands from
+/// it.
+struct PermissionGoal {
+    fixture: Fixture,
+    session: SessionId,
+    goal: GoalId,
+}
+
+impl PermissionGoal {
+    async fn new() -> Self {
+        let mut fixture = Fixture::with(|paths, config| {
+            crate::SettingsStore::open(&paths.config)
+                .unwrap()
+                .initialize(crate::Settings {
+                    agents: AgentSettings {
+                        permissions: NO_SHELL,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            config.agents_from_settings = true;
+        })
+        .await;
+        let CommandResult::Session(session) = fixture
+            .command(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: fixture.directory.path().to_str().unwrap().into(),
+                name: "permission watch".into(),
+                environment: None,
+            })
+            .await
+        else {
+            panic!("create_session did not return a session");
+        };
+        let id = CommandId::new();
+        fixture
+            .supervisor
+            .control_goal(GoalRequest {
+                id,
+                session_id: session.id,
+                command: GoalUserCommand::Create {
+                    spec: GoalSpec {
+                        objective: "Run the checks.".into(),
+                        criteria: Vec::new(),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        Self {
+            fixture,
+            session: session.id,
+            goal: GoalId(id.0),
+        }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.fixture.directory.path().join("config")
+    }
+
+    /// Blocks the goal's first work item on shell commands, as a settlement
+    /// would.
+    async fn block(&self) {
+        let (blobs, goal) = (self.fixture.supervisor.blobs.clone(), self.goal);
+        self.fixture
+            .journal
+            .call(move |store| {
+                goals::block_work(
+                    store,
+                    &blobs,
+                    goal,
+                    quip_agent::goals::BlockReason::Permission {
+                        permission: "shell".into(),
+                        next_action: "Needs shell commands.".into(),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Gives the goal a second work item, ready to run.
+    async fn add_work(&self) {
+        let (blobs, goal) = (self.fixture.supervisor.blobs.clone(), self.goal);
+        self.fixture
+            .journal
+            .call(move |store| goals::register_work(store, &blobs, goal))
+            .await
+            .unwrap();
+    }
+
+    async fn view(&self) -> GoalView {
+        let (blobs, session, goal) = (
+            self.fixture.supervisor.blobs.clone(),
+            self.session,
+            self.goal,
+        );
+        self.fixture
+            .journal
+            .call(move |store| Ok(goals::get_goal(store, &blobs, session, Some(goal))?.unwrap()))
+            .await
+            .unwrap()
+    }
+
+    async fn status(&self) -> GoalStatusKind {
+        self.view().await.record.checkpoint.status
+    }
+
+    /// Whether each work item waits for a permission, in their order.
+    async fn waiting(&self) -> Vec<bool> {
+        let (blobs, goal) = (self.fixture.supervisor.blobs.clone(), self.goal);
+        let work = self
+            .fixture
+            .journal
+            .call(move |store| goals::work_availability(store, &blobs, goal))
+            .await
+            .unwrap();
+        work.iter()
+            .map(|availability| {
+                matches!(
+                    availability,
+                    quip_agent::goals::WorkAvailability::Blocked {
+                        reason: quip_agent::goals::BlockReason::Permission { .. }
+                    }
+                )
+            })
+            .collect()
+    }
+
+    /// Applies the user's `command` to the goal as it is now.
+    async fn control(&mut self, command: impl FnOnce(GoalTarget) -> GoalUserCommand) {
+        let record = self.view().await.record;
+        let target = GoalTarget {
+            id: record.id,
+            revision: record.revision,
+        };
+        self.fixture
+            .supervisor
+            .control_goal(GoalRequest {
+                id: CommandId::new(),
+                session_id: self.session,
+                command: command(target),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn watching(&self) -> bool {
+        self.fixture.supervisor.watching_settings()
+    }
+
+    async fn tick(&mut self) {
+        self.fixture.supervisor.watch_settings().await.unwrap();
+    }
+}
+
+/// A grant saved right after the wake check read the settings, which the
+/// check does not see, readies the work at the watch's next tick: the file's
+/// key differs from the one read before the check, and the permissions it
+/// reads as differ from those the check read. The test saves it there and
+/// runs the check and the tick itself, so no timer decides.
+#[tokio::test]
+async fn a_grant_right_after_a_permission_wake_check_read_the_settings_readies_the_work_at_the_next_tick()
+ {
+    let mut goal = PermissionGoal::new().await;
+    goal.block().await;
+    // The check after a settlement leaves the work waiting and arms the
+    // watch, which a tick without a change leaves armed.
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    assert!(goal.watching());
+    goal.tick().await;
+    assert!(goal.watching());
+    assert_eq!(goal.status().await, GoalStatusKind::Blocked);
+
+    let config = goal.config();
+    goal.fixture
+        .supervisor
+        .check_permission_goals(|| save_permissions(&config, AgentPermissions::FULL))
+        .await
+        .unwrap();
+    assert_eq!(
+        goal.status().await,
+        GoalStatusKind::Blocked,
+        "the check read the settings before the grant"
+    );
+    assert!(goal.watching());
+    goal.tick().await;
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+    assert!(!goal.watching());
+    assert!(goal.fixture.supervisor.goal_wake_at.is_some());
+}
+
+/// No watch sees a grant made while the goal was cancelled, so reopening
+/// it checks its work against the settings.
+#[tokio::test]
+async fn a_grant_while_a_goal_is_cancelled_readies_its_work_when_it_reopens() {
+    let mut goal = PermissionGoal::new().await;
+    goal.block().await;
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    assert!(goal.watching());
+    goal.control(|target| GoalUserCommand::Cancel { target })
+        .await;
+    save_permissions(&goal.config(), AgentPermissions::FULL);
+    goal.tick().await;
+    assert!(!goal.watching(), "a cancelled goal waits for nothing");
+    goal.control(|target| GoalUserCommand::Reopen { target })
+        .await;
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+    assert_eq!(goal.waiting().await, [false]);
+    assert!(!goal.watching());
+}
+
+/// A paused goal stays paused after a grant. Resuming it checks its work
+/// against the settings even when other work runs, so work that waited for
+/// the grant runs too, and work that still waits arms the watch again.
+#[tokio::test]
+async fn a_grant_while_a_goal_is_paused_readies_its_work_when_it_resumes() {
+    let mut goal = PermissionGoal::new().await;
+    goal.add_work().await;
+    goal.block().await;
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    assert!(goal.watching());
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+
+    goal.control(|target| GoalUserCommand::Pause { target })
+        .await;
+    goal.control(|target| GoalUserCommand::Resume {
+        target,
+        retry_item: None,
+    })
+    .await;
+    assert_eq!(goal.waiting().await, [true, false]);
+    assert!(goal.watching(), "work that still waits arms the watch");
+
+    goal.control(|target| GoalUserCommand::Pause { target })
+        .await;
+    save_permissions(&goal.config(), AgentPermissions::FULL);
+    goal.tick().await;
+    assert_eq!(goal.status().await, GoalStatusKind::Paused);
+    assert!(!goal.watching(), "a paused goal waits for nothing");
+    goal.control(|target| GoalUserCommand::Resume {
+        target,
+        retry_item: None,
+    })
+    .await;
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+    assert_eq!(goal.waiting().await, [false, false]);
+    assert!(!goal.watching());
+}
+
+/// Removing the settings file brings back the defaults, full access, once
+/// it has been gone for a second. The file's key changes only when it goes,
+/// so the watch also compares the permissions the settings read as.
+#[tokio::test]
+async fn removing_the_settings_file_readies_the_work_once_the_defaults_apply() {
+    let mut goal = PermissionGoal::new().await;
+    goal.block().await;
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    let removed = std::time::Instant::now();
+    std::fs::remove_file(goal.config().join("settings.toml")).unwrap();
+    goal.tick().await;
+    if removed.elapsed() < Duration::from_millis(900) {
+        // An editor that renames the file away writes it again in less.
+        assert_eq!(goal.status().await, GoalStatusKind::Blocked);
+        assert!(goal.watching());
+    }
+    timeout(Duration::from_secs(5), async {
+        while goal.status().await != GoalStatusKind::Running {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            goal.tick().await;
+        }
+    })
+    .await
+    .expect("the defaults ready the work");
+    assert!(!goal.watching());
 }
 
 /// A child the user spawned for `run`'s session, for coordination tests.

@@ -1,10 +1,9 @@
 //! The default Cargo Git installation tracks the official main branch. Cargo
 //! retains the original package ID when Quip atomically replaces its launcher.
+use crate::cargo_install::{self, CargoInstall, PACKAGE};
 use rustix::process::{Pid, Signal, kill_process_group};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -21,25 +20,6 @@ use tokio::{
 const REPOSITORY: &str = "https://github.com/sam0x17/quip";
 const MAIN_REF: &str = "refs/heads/main";
 
-#[derive(Deserialize)]
-struct CargoTracker {
-    installs: BTreeMap<String, CargoInstall>,
-}
-
-#[derive(Clone, Deserialize)]
-struct CargoInstall {
-    bins: Vec<String>,
-    version_req: Option<String>,
-    #[serde(default)]
-    features: Vec<String>,
-    #[serde(default)]
-    all_features: bool,
-    #[serde(default)]
-    no_default_features: bool,
-    profile: Option<String>,
-    target: Option<String>,
-}
-
 pub(crate) struct Installation {
     config: PathBuf,
     cargo: CargoInstall,
@@ -55,15 +35,9 @@ pub(crate) struct Candidate {
 
 impl Installation {
     pub(crate) fn detect(launcher: &Path, config: &Path) -> io::Result<Option<Self>> {
-        if !launcher.ends_with("bin/quip") {
+        let Some(root) = cargo_install::root_of(launcher) else {
             return Ok(None);
-        }
-        let root = launcher.parent().and_then(Path::parent).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the launcher has no Cargo root",
-            )
-        })?;
+        };
         let Some((source, cargo)) = cargo_install(root)? else {
             return Ok(None);
         };
@@ -123,33 +97,12 @@ impl Installation {
             .prefix("quip-build-")
             .tempdir_in(&self.config)?;
         let root = build.path();
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(root)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("CARGO_TARGET_DIR", root.join("target"))
-            .args([
-                "install", "--quiet", "--locked", "--git", REPOSITORY, "--rev", revision, "--root",
-            ])
-            .arg(root)
-            .args(["--bin", "quip"]);
-        if let Some(profile) = &self.cargo.profile {
-            command.arg("--profile").arg(profile);
-        }
-        if let Some(target) = &self.cargo.target {
-            command.arg("--target").arg(target);
-        }
-        if self.cargo.all_features {
-            command.arg("--all-features");
-        }
-        if self.cargo.no_default_features {
-            command.arg("--no-default-features");
-        }
-        if !self.cargo.features.is_empty() {
-            command.arg("--features").arg(self.cargo.features.join(","));
-        }
-        command.arg("quip-cli");
-        run(command, "cargo install", None).await?;
+        run(
+            build_command(&self.cargo, root, revision),
+            "cargo install",
+            None,
+        )
+        .await?;
         let built = cargo_install(root)?
             .ok_or_else(|| io::Error::other("Cargo did not record the built Quip binary"))?;
         let expected = format!("git+{REPOSITORY}?rev={revision}#{revision}");
@@ -184,28 +137,40 @@ impl Installation {
     }
 }
 
+/// Build `revision` into the temporary Cargo root `root` with the flags of
+/// the original install.
+fn build_command(cargo: &CargoInstall, root: &Path, revision: &str) -> Command {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .args([
+            "install", "--quiet", "--locked", "--git", REPOSITORY, "--rev", revision, "--root",
+        ])
+        .arg(root)
+        .args(["--bin", "quip"])
+        .args(cargo.flags())
+        .arg(PACKAGE);
+    command
+}
+
 fn cargo_install(root: &Path) -> io::Result<Option<(String, CargoInstall)>> {
-    let file = match File::open(root.join(".crates2.json")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    Ok(cargo_install::quip_owner(root)?
+        .filter(|tracked| tracked.name == PACKAGE)
+        .map(|tracked| (tracked.source, tracked.install)))
+}
+
+/// Whether the launcher's Cargo root records a Git install that follows the
+/// official main branch. This is the part of [`Installation::detect`] that
+/// reads only the tracker, so it never hashes the launcher.
+pub(crate) fn follows_main(launcher: &Path) -> io::Result<bool> {
+    let Some(root) = cargo_install::root_of(launcher) else {
+        return Ok(false);
     };
-    let tracker: CargoTracker = serde_json::from_reader(io::BufReader::new(file))?;
-    let mut owners = tracker
-        .installs
-        .into_iter()
-        .filter(|(_, install)| install.bins.iter().any(|name| name == "quip"));
-    let Some((id, install)) = owners.next() else {
-        return Ok(None);
-    };
-    if owners.next().is_some() {
-        return Ok(None);
-    }
-    let source = id
-        .strip_prefix("quip-cli ")
-        .and_then(|id| id.split_once(" ("))
-        .and_then(|(_, rest)| rest.strip_suffix(')'));
-    Ok(source.map(|source| (source.to_owned(), install)))
+    Ok(cargo_install(root)?.is_some_and(|(source, cargo)| {
+        tracking_revision(&source).is_some() && cargo.version_req.is_none()
+    }))
 }
 
 fn tracking_revision(source: &str) -> Option<&str> {
@@ -249,7 +214,7 @@ fn validate_revision(value: &str) -> io::Result<&str> {
     }
 }
 
-fn sha256(path: &Path) -> io::Result<String> {
+pub(crate) fn sha256(path: &Path) -> io::Result<String> {
     let mut file = File::options()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
@@ -306,7 +271,11 @@ async fn output(mut stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     Ok(kept)
 }
 
-async fn run(mut command: Command, step: &str, timeout: Option<Duration>) -> io::Result<Vec<u8>> {
+pub(crate) async fn run(
+    mut command: Command,
+    step: &str,
+    timeout: Option<Duration>,
+) -> io::Result<Vec<u8>> {
     let mut child = command
         .process_group(0)
         .kill_on_drop(true)
@@ -365,6 +334,107 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    /// The owner's install depends on this argv; it must not change when
+    /// the flag builder is shared with crates.io updates.
+    #[test]
+    fn builds_a_git_revision_with_the_same_cargo_arguments_as_before() {
+        let cargo: CargoInstall = serde_json::from_value(serde_json::json!({
+            "bins": ["quip"],
+            "features": ["a", "b"],
+            "all_features": true,
+            "no_default_features": true,
+            "profile": "release",
+            "target": "aarch64-apple-darwin",
+        }))
+        .unwrap();
+        let root = Path::new("/build/root");
+        let command = build_command(&cargo, root, NEW);
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "cargo");
+        assert_eq!(command.get_current_dir(), Some(root));
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "install",
+                "--quiet",
+                "--locked",
+                "--git",
+                REPOSITORY,
+                "--rev",
+                NEW,
+                "--root",
+                "/build/root",
+                "--bin",
+                "quip",
+                "--profile",
+                "release",
+                "--target",
+                "aarch64-apple-darwin",
+                "--all-features",
+                "--no-default-features",
+                "--features",
+                "a,b",
+                "quip-cli",
+            ]
+        );
+        let environment: Vec<_> = command.get_envs().collect();
+        assert_eq!(
+            environment,
+            [
+                (
+                    std::ffi::OsStr::new("CARGO_TARGET_DIR"),
+                    Some(std::ffi::OsStr::new("/build/root/target"))
+                ),
+                (
+                    std::ffi::OsStr::new("GIT_TERMINAL_PROMPT"),
+                    Some(std::ffi::OsStr::new("0"))
+                ),
+            ]
+        );
+        let plain: CargoInstall =
+            serde_json::from_value(serde_json::json!({ "bins": ["quip"] })).unwrap();
+        let command = build_command(&plain, root, NEW);
+        let arguments: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            arguments[arguments.len() - 3..],
+            ["--bin", "quip", "quip-cli"]
+        );
+    }
+
+    #[test]
+    fn follows_main_only_for_an_unpinned_official_git_install() {
+        let temp = TempDir::new().unwrap();
+        let launcher = temp.path().join("bin/quip");
+        assert!(!follows_main(&launcher).unwrap());
+        cargo_source(temp.path(), "");
+        assert!(follows_main(&launcher).unwrap());
+        assert!(!follows_main(&temp.path().join("bin/quip-dev")).unwrap());
+        cargo_source(temp.path(), "?branch=main");
+        assert!(follows_main(&launcher).unwrap());
+        cargo_source(temp.path(), &format!("?rev={OLD}"));
+        assert!(!follows_main(&launcher).unwrap());
+        crate::cargo_install::tests::write_tracker(
+            temp.path(),
+            &[(
+                "quip-cli 0.1.0 (sparse+https://index.crates.io/)",
+                serde_json::json!({ "bins": ["quip"] }),
+            )],
+        );
+        assert!(!follows_main(&launcher).unwrap());
+        crate::cargo_install::tests::write_tracker(
+            temp.path(),
+            &[(
+                &format!("quip-cli 0.1.0 (git+{REPOSITORY}#{OLD})"),
+                serde_json::json!({ "bins": ["quip"], "version_req": "*" }),
+            )],
+        );
+        assert!(!follows_main(&launcher).unwrap());
     }
 
     #[test]

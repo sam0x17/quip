@@ -1,8 +1,10 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+mod clipboard;
 mod extensions;
 mod goals;
+mod images;
 mod picker;
 mod shell;
 mod tree;
@@ -36,6 +38,9 @@ pub(crate) enum Action {
     Picker,
     CheckEphemeral,
     ReloadResources(SessionId),
+    /// Lists the chat's extension commands again after the agent permissions
+    /// changed, without reloading them.
+    RefreshExtensionCommands(SessionId),
     /// Runs on a separate connection; the outcome arrives as an update.
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
@@ -111,6 +116,9 @@ pub(crate) enum Action {
         session: Session,
         action: crate::agents::Action,
         draft: String,
+        /// The settings' agent permissions, read for a list when it was
+        /// asked for, so it shows what each child can use now.
+        ceiling: Option<AgentPermissions>,
     },
     Pause(RunLease),
     Resume(Run),
@@ -133,6 +141,12 @@ pub(crate) enum Action {
     CommitImport,
     /// Discard the staged import.
     CancelImport,
+    /// Read the dimensions of tool-result images from their stored headers.
+    /// The reads run beside a pending chat command.
+    ImageDimensions(Vec<BlobRef>),
+    /// Copy text the client already holds, such as a fullscreen mouse
+    /// selection. It needs no daemon, so it runs beside a pending command.
+    CopyText(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +201,11 @@ pub(crate) enum Update {
         /// `Err` means the client could not ask the daemon.
         result: Result<ExtensionCommandList, String>,
     },
+    /// The chat's commands, listed again after the agent permissions changed.
+    ExtensionCommandsRefreshed {
+        session_id: SessionId,
+        result: Result<ExtensionCommandList, String>,
+    },
     ExtensionCommand {
         session_id: SessionId,
         command: String,
@@ -217,7 +236,12 @@ pub(crate) enum Update {
         mutation: TreeMutation,
         draft: Option<String>,
     },
-    Clipboard(String),
+    /// A copy of chat text finished. `copied` is set when the text reached
+    /// the clipboard; `message` reports the outcome either way.
+    Clipboard {
+        message: String,
+        copied: bool,
+    },
     Shell(Box<UserShellRecord>),
     ShellProblem {
         request: UserShellRequest,
@@ -267,6 +291,13 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
+    /// Image dimensions by SHA-256. `None` means the header named none, the
+    /// daemon refused the read, or the read lost its connection three times in
+    /// a row. Images a lost connection left come in a later update, once the
+    /// worker reaches the daemon again.
+    ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
+    /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
+    Copied(Result<(), String>),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -419,6 +450,8 @@ pub(crate) async fn work(
         deferred_tree: None,
         summary: None,
         shell: None,
+        unread_images: Default::default(),
+        clipboard: Default::default(),
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
@@ -457,7 +490,11 @@ pub(crate) async fn work(
                 } else {
                     worker.refresh().await
                 };
-                if result.is_ok() { worker.poll_shell().await } else { result }
+                let result = if result.is_ok() { worker.poll_shell().await } else { result };
+                if result.is_ok() {
+                    worker.retry_image_dimensions().await;
+                }
+                result
             },
         };
         if let Err(error) = result {
@@ -496,6 +533,8 @@ struct Worker {
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
+    unread_images: images::Unread,
+    clipboard: clipboard::Queue,
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
@@ -785,6 +824,14 @@ impl Worker {
             self.staged_import = None;
             return Ok(());
         }
+        if let Action::ImageDimensions(sources) = action {
+            self.image_dimensions(sources).await;
+            return Ok(());
+        }
+        if let Action::CopyText(text) = action {
+            self.copy_selection(text).await;
+            return Ok(());
+        }
         // Extension commands use their own connections and never wait for a
         // chat command receipt.
         if let Action::RunExtensionCommand(request) = action {
@@ -793,6 +840,10 @@ impl Worker {
         }
         if let Action::CancelExtensionCommand(session_id) = action {
             self.cancel_extension_command(session_id).await;
+            return Ok(());
+        }
+        if let Action::RefreshExtensionCommands(session_id) = action {
+            self.refresh_extension_commands(session_id);
             return Ok(());
         }
         let model_session = match &action {
@@ -945,12 +996,15 @@ impl Worker {
                     .await;
                 }
             },
-            Action::CancelImport => unreachable!("handled before action admission"),
+            Action::CancelImport | Action::ImageDimensions(_) | Action::CopyText(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
             | Action::RunExtensionCommand(_)
-            | Action::CancelExtensionCommand(_) => {
+            | Action::CancelExtensionCommand(_)
+            | Action::RefreshExtensionCommands(_) => {
                 unreachable!("handled before action admission")
             }
             Action::ReloadResources(id) => {
@@ -1224,6 +1278,7 @@ impl Worker {
                 session,
                 action,
                 draft,
+                ceiling,
             } => {
                 if self
                     .attached
@@ -1237,7 +1292,9 @@ impl Worker {
                         Some(draft),
                     )
                     .await;
-                } else if let Err(error) = self.agent_activity(session, action, &draft).await {
+                } else if let Err(error) =
+                    self.agent_activity(session, action, &draft, ceiling).await
+                {
                     self.error(error, Some(draft)).await;
                 }
             }

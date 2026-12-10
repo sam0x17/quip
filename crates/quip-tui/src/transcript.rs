@@ -7,8 +7,8 @@ mod tool;
 use crate::markdown::{MarkdownOptions, render_markdown};
 
 use quip_types::{
-    AnswerRun, ContentBlock, ConversationNode, MailEnvelope, MailStaging, NodeId, NodePayload,
-    Role, SessionId, TextBlobKind,
+    AnswerRun, BlobRef, ContentBlock, ConversationNode, MailEnvelope, MailStaging, NodeId,
+    NodePayload, Role, SessionId, TextBlobKind, image::ImageDimensions,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -28,22 +28,27 @@ const MAX_NODE_BYTES: usize = 16 * 1024;
 const MAX_SCAN_BYTES: usize = 64 * 1024;
 const MAX_BLOCKS: usize = 128;
 const MAX_ROWS: usize = 4096;
+/// Remembered image sizes above which those the window no longer shows are forgotten.
+const MAX_IMAGE_SIZES: usize = 512;
 const TRUNCATED: &str = "\n[Preview truncated; full content remains in saved history.]";
 const HISTORY_NOTICE: &str = "[Earlier saved history is outside this view.]";
 const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchanged.]";
 
+/// Expand hints draw in the terminal's faint text.
 const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
-const THINKING: Style = MUTED.add_modifier(Modifier::ITALIC);
-const ACCENT: Style = Style::new().fg(Color::Magenta);
-const WARNING: Style = Style::new().fg(Color::Yellow);
-const ERROR: Style = Style::new().fg(Color::Red);
 
-/// Styles shared by journal entries and the live preview. Default styles use
-/// Pi's ANSI palette fallback when the terminal cannot report its colors.
+/// Styles shared by journal entries and the live preview, from the installed theme's tokens.
+/// Before the terminal reports its colors, they are Pi's ANSI palette fallbacks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranscriptTheme {
+    /// The [`crate::palette::generation`] these styles came from. Rows that look tokens up as
+    /// they draw, such as Markdown, are cached, so a new generation redraws them.
+    pub(crate) generation: u64,
     pub(crate) user: Style,
+    /// The background of custom message cards, which every row of a card carries.
     pub(crate) custom: Style,
+    /// Pi's `customMessageText`: the text of custom message cards. Labels do not inherit it.
+    pub(crate) custom_text: Style,
     pub(crate) tool_pending: Style,
     pub(crate) tool_success: Style,
     pub(crate) tool_error: Style,
@@ -51,26 +56,67 @@ pub(crate) struct TranscriptTheme {
     pub(crate) tool_output: Style,
     pub(crate) tool_title: Style,
     pub(crate) accent: Style,
+    pub(crate) muted: Style,
+    /// Pi's bold `customMessageLabel`: the `[label]` of custom messages, skills and panels.
+    pub(crate) custom_label: Style,
+    pub(crate) dim: Style,
     pub(crate) error: Style,
     pub(crate) warning: Style,
 }
 
-impl Default for TranscriptTheme {
-    fn default() -> Self {
+impl TranscriptTheme {
+    /// The styles of the installed theme.
+    pub(crate) fn current() -> Self {
+        use crate::palette::role;
         Self {
-            user: Style::new(),
-            custom: Style::new(),
-            tool_pending: Style::new(),
-            tool_success: Style::new(),
-            tool_error: Style::new(),
-            thinking: THINKING,
-            tool_output: MUTED,
-            tool_title: Style::new().add_modifier(Modifier::BOLD),
-            accent: ACCENT,
-            error: ERROR,
-            warning: WARNING,
+            generation: crate::palette::generation(),
+            user: role("userMessageBg").patch(role("userMessageText")),
+            custom: role("customMessageBg"),
+            custom_text: role("customMessageText"),
+            tool_pending: role("toolPendingBg"),
+            tool_success: role("toolSuccessBg"),
+            tool_error: role("toolErrorBg"),
+            thinking: role("thinkingText").add_modifier(Modifier::ITALIC),
+            tool_output: role("toolOutput"),
+            tool_title: role("toolTitle").add_modifier(Modifier::BOLD),
+            accent: role("accent"),
+            muted: role("muted"),
+            custom_label: role("customMessageLabel").add_modifier(Modifier::BOLD),
+            dim: role("dim"),
+            error: role("error"),
+            warning: role("warning"),
         }
     }
+
+    fn tone(&self, tone: Tone) -> Style {
+        match tone {
+            Tone::Default => Style::new().fg(Color::Reset),
+            Tone::Dim => self.dim,
+            Tone::Thinking => self.thinking,
+            Tone::Warning => self.warning,
+            Tone::Error => self.error,
+            Tone::CustomLabel => self.custom_label,
+        }
+    }
+}
+
+impl Default for TranscriptTheme {
+    fn default() -> Self {
+        Self::current()
+    }
+}
+
+/// A section's color as a theme token. Sections keep the token rather than a color, so saved
+/// entries repaint when the theme changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    /// The terminal's default foreground.
+    Default,
+    Dim,
+    Thinking,
+    Warning,
+    Error,
+    CustomLabel,
 }
 
 #[derive(Debug)]
@@ -87,7 +133,10 @@ struct Section {
     title: String,
     body: String,
     kind: Kind,
-    color: Color,
+    tone: Tone,
+    /// A tool-result image, whose body is Pi's fallback line. The line gains the image's
+    /// dimensions once the client reads them from its stored header.
+    image: Option<BlobRef>,
 }
 
 #[derive(Debug)]
@@ -183,9 +232,12 @@ enum NoticeContent {
     Text(String),
     Status(String),
     Error(String),
+    Warning(String),
     Panel(Panel),
     /// Whether the fullscreen keys apply.
     Hotkeys(bool),
+    /// The path `/debug` wrote.
+    DebugLog(String),
 }
 
 /// A declarative extension panel, shown like Pi's custom message card.
@@ -209,6 +261,13 @@ pub(crate) struct Transcript {
     cached_prompts: Vec<usize>,
     /// Which prompt-injection notices to show.
     security: quip_types::SecurityPreferences,
+    /// Dimensions of tool-result images by SHA-256, read from the first chunk of each stored
+    /// image. `None` records a header that named none or a read the daemon refused.
+    image_sizes: HashMap<String, Option<ImageDimensions>>,
+    /// Images whose first chunk is being read.
+    reading_images: HashSet<String>,
+    /// Whether the window may hold images whose dimensions are unknown and not being read.
+    unread_images: bool,
 }
 
 impl Default for Transcript {
@@ -225,6 +284,9 @@ impl Default for Transcript {
             cached_rows: Vec::new(),
             cached_prompts: Vec::new(),
             security: quip_types::SecurityPreferences::default(),
+            image_sizes: HashMap::new(),
+            reading_images: HashSet::new(),
+            unread_images: false,
         }
     }
 }
@@ -254,7 +316,12 @@ impl Transcript {
         if self.entries.is_empty() && node.parent.is_some() {
             self.earlier_history = true;
         }
-        let entry = preview(node);
+        let mut entry = preview(node);
+        size_images(&mut entry, &self.image_sizes);
+        self.unread_images |= entry.images().any(|source| {
+            !self.image_sizes.contains_key(&source.sha256)
+                && !self.reading_images.contains(&source.sha256)
+        });
         self.bytes += entry.bytes;
         self.entries.push_back(entry);
         while self.entries.len() > MAX_NODES || self.bytes > MAX_WINDOW_BYTES {
@@ -271,6 +338,59 @@ impl Transcript {
         if self.security != security {
             self.security = security;
             self.cached_width = None;
+        }
+    }
+
+    /// Up to `limit` tool-result images in the window, newest first, whose dimensions are
+    /// neither known nor being read. They count as being read until
+    /// [`Self::set_image_dimensions`] reports them, and none are returned while any is.
+    pub(crate) fn image_reads(&mut self, limit: usize) -> Vec<BlobRef> {
+        if !self.unread_images || !self.reading_images.is_empty() {
+            return Vec::new();
+        }
+        let mut reads = Vec::new();
+        let mut more = false;
+        for source in self.entries.iter().rev().flat_map(Entry::images) {
+            if self.image_sizes.contains_key(&source.sha256)
+                || self.reading_images.contains(&source.sha256)
+            {
+                continue;
+            }
+            if reads.len() == limit {
+                more = true;
+                break;
+            }
+            self.reading_images.insert(source.sha256.clone());
+            reads.push(source.clone());
+        }
+        self.unread_images = more;
+        reads
+    }
+
+    /// Record what the stored headers said, and redraw the image lines they name. The worker
+    /// reports each image it was asked to read, and those a lost connection left once it reaches
+    /// the daemon again, so a batch stays outstanding until its last image is reported.
+    pub(crate) fn set_image_dimensions(&mut self, read: Vec<(String, Option<ImageDimensions>)>) {
+        for (sha256, dimensions) in read {
+            self.reading_images.remove(&sha256);
+            self.image_sizes.insert(sha256, dimensions);
+        }
+        for entry in &mut self.entries {
+            let before = entry.bytes;
+            if size_images(entry, &self.image_sizes) {
+                self.bytes = self.bytes.saturating_sub(before) + entry.bytes;
+                self.cached_width = None;
+            }
+        }
+        if self.image_sizes.len() > MAX_IMAGE_SIZES {
+            let shown: HashSet<&str> = self
+                .entries
+                .iter()
+                .flat_map(Entry::images)
+                .map(|source| source.sha256.as_str())
+                .collect();
+            self.image_sizes
+                .retain(|sha256, _| shown.contains(sha256.as_str()));
         }
     }
 
@@ -292,7 +412,7 @@ impl Transcript {
         let mut rows = Rows::new(self.theme);
         let mut builder = Builder::new();
         builder.reasoning("", thinking, 2048, 0);
-        builder.section("", text, Kind::Markdown, Color::Reset);
+        builder.section("", text, Kind::Markdown, Tone::Default);
         let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
         entry.render(&mut rows, width, show_thinking, false, |_| None);
         rows.finish(width)
@@ -341,7 +461,8 @@ impl Transcript {
         rows.finish(width)
     }
 
-    // The terminal may discover theme colors after the first frame.
+    /// Redraw cached rows when the styles or their generation change. The terminal may report
+    /// its colors after the first frame.
     pub(crate) fn set_theme(&mut self, theme: TranscriptTheme) {
         if self.theme != theme {
             self.theme = theme;
@@ -403,9 +524,29 @@ impl Transcript {
         self.push_notice(NoticeContent::Hotkeys(fullscreen));
     }
 
+    /// Pi's notice after `/debug`: a padded check line in `accent` and the log's path in `muted`.
+    pub(crate) fn add_debug_log(&mut self, path: &str) {
+        self.push_notice(NoticeContent::DebugLog(safe_text(path)));
+    }
+
     /// Pi shows command and extension failures as error-colored lines.
     pub(crate) fn add_error(&mut self, message: String) {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
+    }
+
+    /// Pi's `showWarning`: a `Warning: ` line in the warning color.
+    pub(crate) fn add_warning(&mut self, message: String) {
+        self.push_notice(NoticeContent::Warning(safe_text(&message)));
+    }
+
+    /// Removes the warning lines [`Transcript::add_warning`] added for
+    /// `message`.
+    pub(crate) fn remove_warning(&mut self, message: &str) {
+        let message = safe_text(message);
+        self.notices.retain(
+            |notice| !matches!(&notice.content, NoticeContent::Warning(text) if *text == message),
+        );
+        self.cached_width = None;
     }
 
     /// Panel lines are untrusted display text; each is sanitized and kept on one row.
@@ -444,41 +585,47 @@ impl Transcript {
             // URL or config key stays on one row when it fits.
             match &notice.content {
                 NoticeContent::Status(message) | NoticeContent::Text(message) => {
-                    rows.padded(
-                        message,
-                        width,
-                        crate::palette::role("dim"),
-                        Style::default(),
-                        true,
-                    );
+                    rows.padded(message, width, rows.theme.dim, Style::default(), true);
                 }
                 NoticeContent::Error(message) => {
                     rows.padded(message, width, rows.theme.error, Style::default(), true);
                 }
+                NoticeContent::Warning(message) => {
+                    let message = format!("Warning: {message}");
+                    rows.padded(&message, width, rows.theme.warning, Style::default(), true);
+                }
                 NoticeContent::Panel(panel) => {
-                    let style = rows.theme.custom;
-                    rows.blank(style);
+                    let (card, text) = (rows.theme.custom, rows.theme.custom_text);
+                    rows.blank(card);
                     let mut title = vec![Span::styled(
                         format!("[{}]", panel.label),
-                        rows.theme.accent.add_modifier(Modifier::BOLD),
+                        rows.theme.custom_label,
                     )];
                     if !panel.title.is_empty() {
                         title.push(Span::styled(
                             format!(" {}", panel.title),
-                            style.add_modifier(Modifier::BOLD),
+                            text.add_modifier(Modifier::BOLD),
                         ));
                     }
-                    rows.styled(&title, width, style, true);
+                    rows.styled(&title, width, card, true);
                     if !panel.lines.is_empty() {
-                        rows.blank(style);
+                        rows.blank(card);
                     }
                     for line in &panel.lines {
-                        rows.padded(line, width, style, style, true);
+                        rows.padded(line, width, text, card, true);
                     }
-                    rows.blank(style);
+                    rows.blank(card);
                 }
                 NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
                 NoticeContent::Session(info) => info.render(rows, width),
+                // Pi's `Text` with one row of padding above and below.
+                NoticeContent::DebugLog(path) => {
+                    rows.push(Line::raw(""));
+                    let (accent, muted) = (rows.theme.accent, rows.theme.muted);
+                    rows.padded("✓ Debug log written", width, accent, Style::default(), true);
+                    rows.padded(path, width, muted, Style::default(), true);
+                    rows.push(Line::raw(""));
+                }
             }
         }
     }
@@ -489,7 +636,8 @@ impl Transcript {
         if self.cached_width != Some(width) {
             let mut rows = Rows::new(self.theme);
             if self.earlier_history {
-                rows.wrapped(HISTORY_NOTICE, width, Style::default().fg(Color::DarkGray));
+                let dim = rows.theme.dim;
+                rows.wrapped(HISTORY_NOTICE, width, dim);
             }
             if !self.earlier_history {
                 self.render_notices(&mut rows, width, None);
@@ -710,6 +858,12 @@ impl Transcript {
 }
 
 impl Entry {
+    fn images(&self) -> impl Iterator<Item = &BlobRef> {
+        self.sections
+            .iter()
+            .filter_map(|section| section.image.as_ref())
+    }
+
     fn render<'a>(
         &self,
         rows: &mut Rows,
@@ -779,23 +933,20 @@ impl Entry {
                         }
                         Kind::Skill => {
                             rows.blank(base);
-                            let style = rows.theme.custom;
-                            rows.blank(style);
+                            let (card, text) = (rows.theme.custom, rows.theme.custom_text);
+                            rows.blank(card);
                             let mut label = vec![
-                                Span::styled(
-                                    "[skill] ",
-                                    rows.theme.accent.add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw(section.title.as_str()),
+                                Span::styled("[skill] ", rows.theme.custom_label),
+                                Span::styled(section.title.as_str(), text),
                             ];
                             if !tools {
-                                label.push(Span::styled(" (ctrl+o to expand)", MUTED));
+                                label.push(Span::styled(" (ctrl+o to expand)", text.patch(MUTED)));
                             }
-                            rows.styled(&label, width, style, true);
+                            rows.styled(&label, width, card, true);
                             if tools {
-                                rows.padded(&section.body, width, style, style, true);
+                                rows.padded(&section.body, width, text, card, true);
                             }
-                            rows.blank(style);
+                            rows.blank(card);
                             needs_spacer = true;
                         }
                         Kind::Markdown | Kind::Plain => {
@@ -806,7 +957,7 @@ impl Entry {
                                 rows.blank(base);
                             }
                             needs_spacer = false;
-                            let style = Style::new().fg(section.color);
+                            let style = rows.theme.tone(section.tone);
                             if !section.title.is_empty() {
                                 rows.padded(
                                     &section.title,
@@ -846,32 +997,28 @@ impl Entry {
                 }
             }
             EntryKind::Custom { collapsed } => {
-                let style = rows.theme.custom;
+                let (card, text) = (rows.theme.custom, rows.theme.custom_text);
                 rows.blank(base);
-                rows.blank(style);
+                rows.blank(card);
                 for section in &self.sections {
                     if !section.title.is_empty() {
-                        rows.padded(
-                            &section.title,
-                            width,
-                            rows.theme.accent.add_modifier(Modifier::BOLD),
-                            style,
-                            true,
-                        );
-                        rows.blank(style);
+                        rows.padded(&section.title, width, rows.theme.custom_label, card, true);
+                        rows.blank(card);
                     }
                     if let Some(label) = collapsed.filter(|_| !tools) {
                         let spans = [
-                            Span::raw(label),
-                            Span::styled("ctrl+o", MUTED),
-                            Span::raw(" to expand)"),
+                            Span::styled(label, text),
+                            Span::styled("ctrl+o", text.patch(MUTED)),
+                            Span::styled(" to expand)", text),
                         ];
-                        rows.styled(&spans, width, style, true);
+                        rows.styled(&spans, width, card, true);
                         break;
                     }
-                    rows.markdown(&section.body, width, style, false);
+                    // Pi colors a card's Markdown text, not its headings, quotes or code.
+                    let options = MarkdownOptions::default().text(text);
+                    rows.markdown_with(&section.body, width, card, options);
                 }
-                rows.blank(style);
+                rows.blank(card);
             }
             EntryKind::Tool { id, .. } => {
                 let call = ToolPreview {
@@ -960,7 +1107,7 @@ impl Rows {
         if cfg!(target_os = "macos") {
             bindings = bindings.replace("Alt+", "Option+");
         }
-        if crate::terminal::windows_keybindings() {
+        if crate::keymap::Platform::detect().wsl {
             // Pi 1.8.0 binds fewer fullscreen keys on Windows and WSL.
             for (key, windows) in [
                 ("Ctrl+Up/Ctrl+Shift+Up", "Ctrl+Up"),
@@ -976,13 +1123,17 @@ impl Rows {
     }
 
     fn markdown(&mut self, text: &str, width: u16, style: Style, user: bool) {
-        let pad = width >= 4;
-        let content_width = if pad { width - 2 } else { width };
         let options = if user {
             MarkdownOptions::user()
         } else {
             MarkdownOptions::default()
         };
+        self.markdown_with(text, width, style, options);
+    }
+
+    fn markdown_with(&mut self, text: &str, width: u16, style: Style, options: MarkdownOptions) {
+        let pad = width >= 4;
+        let content_width = if pad { width - 2 } else { width };
         for mut line in render_markdown(text, content_width, style, options) {
             line.style = style.patch(line.style);
             if line.spans.is_empty() {
@@ -1104,8 +1255,7 @@ impl Rows {
                 dropped += 1;
             }
             let notice = clip_columns(ROW_NOTICE, usize::from(width));
-            self.rows
-                .push_front(Line::styled(notice, Style::default().fg(Color::DarkGray)));
+            self.rows.push_front(Line::styled(notice, self.theme.dim));
             shift = 1;
         }
         let marks = self
@@ -1138,6 +1288,8 @@ struct Builder {
     reasoning_remaining: usize,
     reasoning_scan_remaining: usize,
     omitted: bool,
+    /// Draw images as Pi's tool-result fallback lines rather than Quip's blob marker.
+    tool_result: bool,
 }
 
 impl Builder {
@@ -1149,6 +1301,7 @@ impl Builder {
             reasoning_remaining: 4 * 1024,
             reasoning_scan_remaining: 16 * 1024,
             omitted: false,
+            tool_result: false,
         }
     }
 
@@ -1156,8 +1309,8 @@ impl Builder {
         (MAX_NODE_BYTES - TRUNCATED.len()).saturating_sub(self.bytes)
     }
 
-    fn section(&mut self, title: &str, body: &str, kind: Kind, color: Color) {
-        self.limited_section(title, body, kind, color, (usize::MAX, MAX_SCAN_BYTES));
+    fn section(&mut self, title: &str, body: &str, kind: Kind, tone: Tone) {
+        self.limited_section(title, body, kind, tone, (usize::MAX, MAX_SCAN_BYTES));
     }
 
     fn limited_section(
@@ -1165,7 +1318,7 @@ impl Builder {
         title: &str,
         body: &str,
         kind: Kind,
-        color: Color,
+        tone: Tone,
         limits: (usize, usize),
     ) {
         if self.remaining() < 64 || self.scan_remaining == 0 {
@@ -1184,7 +1337,8 @@ impl Builder {
             title,
             body,
             kind,
-            color,
+            tone,
+            image: None,
         });
     }
 
@@ -1203,7 +1357,7 @@ impl Builder {
             title,
             body,
             Kind::Reasoning,
-            Color::DarkGray,
+            Tone::Thinking,
             (available, self.reasoning_scan_remaining.min(8 * 1024)),
         );
         self.reasoning_remaining = self.reasoning_remaining.saturating_sub(self.bytes - before);
@@ -1212,40 +1366,47 @@ impl Builder {
             .saturating_sub(scan_before - self.scan_remaining);
     }
 
-    fn content(
-        &mut self,
-        blocks: &[ContentBlock],
-        markdown: bool,
-        color: Color,
-        interrupted: bool,
-    ) {
+    fn content(&mut self, blocks: &[ContentBlock], markdown: bool, tone: Tone, interrupted: bool) {
+        let text_kind = || {
+            if markdown {
+                Kind::Markdown
+            } else {
+                Kind::Plain
+            }
+        };
         let mut pending_calls = blocks
             .iter()
             .take(MAX_BLOCKS)
             .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
             .count();
+        // Pi's getTextOutput lists a tool result's images after all of its text, so their lines go
+        // right after the last text. Lines Pi lacks, such as resource references, keep their place.
+        let images: Vec<&BlobRef> = blocks
+            .iter()
+            .take(MAX_BLOCKS)
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } if self.tool_result => Some(source),
+                _ => None,
+            })
+            .collect();
+        let mut text_end = self.sections.len();
         for block in blocks.iter().take(MAX_BLOCKS) {
-            let kind = if markdown {
-                Kind::Markdown
-            } else {
-                Kind::Plain
-            };
-
+            let kind = text_kind();
             if self.remaining() < 64 || self.scan_remaining == 0 {
                 self.omitted = true;
                 break;
             }
-            // Retain request metadata even when a preceding answer is large.
-            let reserved = pending_calls.min(8) * 256;
+            // Retain request metadata and image lines even when a preceding answer is large.
+            let reserved = (pending_calls.min(8) + images.len().min(8)) * 256;
             let scan_limit = self
                 .scan_remaining
-                .saturating_sub(pending_calls.min(8) * 512);
+                .saturating_sub(pending_calls.min(8) * 512 + images.len().min(8) * 128);
             match block {
                 ContentBlock::Text { text } => self.limited_section(
                     "",
                     text,
                     kind,
-                    color,
+                    tone,
                     (self.remaining().saturating_sub(reserved), scan_limit),
                 ),
                 ContentBlock::TextBlob {
@@ -1271,13 +1432,13 @@ impl Builder {
                             "",
                             preview,
                             kind,
-                            color,
+                            tone,
                             (
                                 self.remaining().saturating_sub(reserved + reference.len()),
                                 scan_limit,
                             ),
                         );
-                        self.section("", &reference, Kind::Plain, color);
+                        self.section("", &reference, Kind::Plain, tone);
                     }
                 }
                 ContentBlock::Thinking { text } => {
@@ -1331,7 +1492,7 @@ impl Builder {
                         &title,
                         &json,
                         kind,
-                        Color::Yellow,
+                        Tone::Warning,
                         (
                             body_limit,
                             self.scan_remaining
@@ -1339,6 +1500,7 @@ impl Builder {
                         ),
                     );
                 }
+                ContentBlock::Image { .. } if self.tool_result => {}
                 ContentBlock::Image { source } => {
                     let body = format!(
                         "[Image: {}, {} bytes, blob {}]",
@@ -1346,7 +1508,7 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section("", &body, kind, color);
+                    self.section("", &body, kind, tone);
                 }
                 ContentBlock::Resource {
                     source,
@@ -1359,7 +1521,7 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section("", &body, kind, color);
+                    self.section("", &body, kind, tone);
                 }
                 ContentBlock::Skill {
                     name,
@@ -1372,10 +1534,32 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section(&fragment(name), &body, Kind::Skill, color);
+                    self.section(&fragment(name), &body, Kind::Skill, tone);
                 }
             }
+            if matches!(
+                block,
+                ContentBlock::Text { .. } | ContentBlock::TextBlob { .. }
+            ) {
+                text_end = self.sections.len();
+            }
         }
+        let first_image = self.sections.len();
+        for source in images {
+            let sections = self.sections.len();
+            self.section(
+                "",
+                &image_fallback(&source.media_type, None),
+                text_kind(),
+                tone,
+            );
+            if let Some(section) = self.sections.get_mut(sections) {
+                section.image = Some(source.clone());
+                self.bytes += source.sha256.len() + source.media_type.len();
+            }
+        }
+        let image_lines = self.sections.len() - first_image;
+        self.sections[text_end..].rotate_right(image_lines);
         self.omitted |= blocks.len() > MAX_BLOCKS;
     }
 
@@ -1385,7 +1569,8 @@ impl Builder {
                 title: String::new(),
                 body: TRUNCATED.trim_start_matches('\n').into(),
                 kind: Kind::Plain,
-                color: Color::DarkGray,
+                tone: Tone::Dim,
+                image: None,
             });
             self.bytes += TRUNCATED.len();
         }
@@ -1479,22 +1664,23 @@ fn entry(node: &ConversationNode) -> Entry {
         NodePayload::Message(message) => match message.role {
             Role::User => {
                 kind = EntryKind::User;
-                builder.content(&message.content, true, Color::Reset, false);
+                builder.content(&message.content, true, Tone::Default, false);
             }
             Role::Assistant => {
                 kind = EntryKind::Assistant;
-                builder.content(&message.content, true, Color::Reset, false);
+                builder.content(&message.content, true, Tone::Default, false);
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
                 let failed = matches!(message.content.first(), Some(ContentBlock::Text { text })
                     if text.trim_end_matches('\n') == "Tool reported an error:");
                 builder.bytes += id.as_ref().map_or(0, String::len);
+                builder.tool_result = true;
                 kind = EntryKind::Tool { id, failed };
                 builder.content(
                     &message.content[usize::from(failed)..],
                     false,
-                    Color::Reset,
+                    Tone::Default,
                     false,
                 );
                 let text: String = message
@@ -1530,15 +1716,15 @@ fn entry(node: &ConversationNode) -> Entry {
                 "Interrupted assistant output (not executed)",
                 reason,
                 Kind::Plain,
-                Color::Red,
+                Tone::Error,
             );
-            builder.content(content, true, Color::Reset, true);
+            builder.content(content, true, Tone::Default, true);
             if !partial_response.is_null() {
                 builder.section(
                     "",
                     "Incomplete provider details remain in saved history.",
                     Kind::Plain,
-                    Color::DarkGray,
+                    Tone::Dim,
                 );
             }
         }
@@ -1547,13 +1733,13 @@ fn entry(node: &ConversationNode) -> Entry {
             kind = EntryKind::Custom {
                 collapsed: Some("Context compacted ("),
             };
-            builder.section("[compaction]", summary, Kind::Markdown, Color::Reset);
+            builder.section("[compaction]", summary, Kind::Markdown, Tone::Default);
         }
         NodePayload::BranchSummary { summary, .. } => {
             kind = EntryKind::Custom {
                 collapsed: Some("Branch summary ("),
             };
-            builder.section("[branch]", summary, Kind::Markdown, Color::Reset);
+            builder.section("[branch]", summary, Kind::Markdown, Tone::Default);
         }
         NodePayload::CustomMessage {
             kind: custom_kind,
@@ -1566,16 +1752,16 @@ fn entry(node: &ConversationNode) -> Entry {
                     &format!("[{}]", fragment(custom_kind)),
                     "",
                     Kind::Plain,
-                    Color::Magenta,
+                    Tone::CustomLabel,
                 );
-                builder.content(content, true, Color::Reset, false);
+                builder.content(content, true, Tone::Default, false);
             }
         }
         NodePayload::AgentMail {
             items, envelope, ..
         } => {
             kind = EntryKind::Custom { collapsed: None };
-            builder.section("Agent activity", "", Kind::Plain, Color::Magenta);
+            builder.section("Agent activity", "", Kind::Plain, Tone::CustomLabel);
             for item in items.iter().take(MAX_BLOCKS) {
                 if builder.remaining() < 64 || builder.scan_remaining == 0 {
                     builder.omitted = true;
@@ -1604,7 +1790,7 @@ fn entry(node: &ConversationNode) -> Entry {
                 if context.is_some_and(|context| context.sent_from.is_some()) {
                     title.push_str(" · sent from a one-turn answer run");
                 }
-                builder.section(&title, &mail.body, Kind::Markdown, Color::Reset);
+                builder.section(&title, &mail.body, Kind::Markdown, Tone::Default);
             }
             builder.omitted |= items.len() > MAX_BLOCKS;
         }
@@ -1616,23 +1802,49 @@ fn entry(node: &ConversationNode) -> Entry {
                 fragment(source_format)
             ),
             Kind::Plain,
-            Color::DarkGray,
+            Tone::Dim,
         ),
     }
     builder.finish(node.id, kind)
+}
+
+/// Pi's `imageFallback` for a tool-result image, without a file name.
+fn image_fallback(media_type: &str, dimensions: Option<ImageDimensions>) -> String {
+    let media_type = fragment(media_type);
+    match dimensions {
+        Some(ImageDimensions { width, height }) => {
+            format!("[Image: [{media_type}] {width}x{height}]")
+        }
+        None => format!("[Image: [{media_type}]]"),
+    }
+}
+
+/// Name the known dimensions in an entry's image lines. Returns whether a line changed.
+fn size_images(entry: &mut Entry, sizes: &HashMap<String, Option<ImageDimensions>>) -> bool {
+    let mut changed = false;
+    for section in &mut entry.sections {
+        let Some(source) = &section.image else {
+            continue;
+        };
+        let body = image_fallback(
+            &source.media_type,
+            sizes.get(&source.sha256).copied().flatten(),
+        );
+        if section.body != body {
+            entry.bytes = entry.bytes.saturating_sub(section.body.len()) + body.len();
+            section.body = body;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// A label between entries for a turn that agent mail started or a one-turn
 /// answer run.
 fn turn_label(rows: &mut Rows, text: &str, width: u16) {
     rows.push(Line::raw(""));
-    rows.padded(
-        &fragment(text),
-        width,
-        crate::palette::role("accent"),
-        Style::default(),
-        true,
-    );
+    let accent = rows.theme.accent;
+    rows.padded(&fragment(text), width, accent, Style::default(), true);
 }
 
 fn fragment(text: &str) -> String {
@@ -1670,7 +1882,7 @@ pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'stati
 pub(crate) fn wrap_preview(text: &str, width: u16) -> Vec<Line<'static>> {
     let width = width.max(1);
     let mut rows = Rows::default();
-    rows.wrapped(&safe_text(text), width, Style::default().fg(Color::White));
+    rows.wrapped(&safe_text(text), width, crate::palette::role("text"));
     rows.finish(width)
 }
 
@@ -2421,6 +2633,241 @@ mod tests {
         assert!(!output.contains("hidden title"));
     }
 
+    fn image(sha: char, media_type: &str) -> BlobRef {
+        BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length: 120,
+            media_type: media_type.into(),
+        }
+    }
+
+    fn tool_result(call_id: &str, content: Vec<ContentBlock>) -> ConversationNode {
+        let mut message = Message::text(Role::Tool, "");
+        message.content = content;
+        message.tool_call_id = Some(call_id.into());
+        node(NodePayload::Message(message))
+    }
+
+    fn read_calls(paths: &[&str]) -> ConversationNode {
+        let mut request = Message::text(Role::Assistant, "");
+        request.content = paths
+            .iter()
+            .map(|path| ContentBlock::ToolCall {
+                call_id: (*path).into(),
+                name: "read".into(),
+                arguments: serde_json::json!({ "path": path }),
+            })
+            .collect();
+        node(NodePayload::Message(request))
+    }
+
+    #[test]
+    fn tool_result_images_show_pi_fallback_text_and_gain_their_dimensions_once_read() {
+        let png = image('a', "image/png");
+        let jpeg = image('c', "image/jpeg");
+        let mut user = Message::text(Role::User, "describe this");
+        user.content.push(ContentBlock::Image {
+            source: image('e', "image/png"),
+        });
+        let nodes = [
+            node(NodePayload::Message(user)),
+            read_calls(&["chart.png", "photo.jpg", "again.png"]),
+            tool_result(
+                "chart.png",
+                vec![
+                    ContentBlock::text("Read image file"),
+                    ContentBlock::Image {
+                        source: png.clone(),
+                    },
+                ],
+            ),
+            tool_result(
+                "photo.jpg",
+                vec![ContentBlock::Image {
+                    source: jpeg.clone(),
+                }],
+            ),
+            tool_result(
+                "again.png",
+                vec![ContentBlock::Image {
+                    source: png.clone(),
+                }],
+            ),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        transcript.set_visibility(true, true);
+        let before = lines(&mut transcript, 160);
+        // User messages keep Quip's marker; Pi shows only their text.
+        assert!(
+            before.contains(&format!(
+                "[Image: image/png, 120 bytes, blob {}]",
+                "e".repeat(64)
+            )),
+            "{before}"
+        );
+        assert!(
+            before.contains("read chart.png\n \n Read image file\n [Image: [image/png]]"),
+            "{before}"
+        );
+        assert!(before.contains("read photo.jpg\n \n [Image: [image/jpeg]]"));
+        assert!(before.contains("read again.png\n \n [Image: [image/png]]"));
+        assert!(!before.contains("blob aaaa"));
+
+        // Each image is read once, newest first, and not again while the read is outstanding.
+        assert_eq!(transcript.image_reads(8), [png.clone(), jpeg.clone()]);
+        assert!(transcript.image_reads(8).is_empty());
+        let cached = transcript.rows(160).as_ptr();
+        transcript.set_image_dimensions(vec![
+            (
+                png.sha256.clone(),
+                Some(ImageDimensions {
+                    width: 64,
+                    height: 32,
+                }),
+            ),
+            (jpeg.sha256.clone(), None),
+        ]);
+        assert_ne!(cached, transcript.rows(160).as_ptr());
+        let after = lines(&mut transcript, 160);
+        assert!(after.contains("Read image file\n [Image: [image/png] 64x32]"));
+        assert!(after.contains("read photo.jpg\n \n [Image: [image/jpeg]]\n"));
+        assert!(after.contains("read again.png\n \n [Image: [image/png] 64x32]"));
+        assert!(transcript.image_reads(8).is_empty());
+
+        // Rebuilt entries take the known dimensions without reading again.
+        transcript.replace(&nodes);
+        assert_eq!(lines(&mut transcript, 160), after);
+        assert!(transcript.image_reads(8).is_empty());
+        let bytes: usize = transcript.entries.iter().map(|entry| entry.bytes).sum();
+        assert_eq!(transcript.bytes, bytes);
+    }
+
+    #[test]
+    fn tool_result_images_follow_all_of_the_result_text_as_in_pi() {
+        let first = image('a', "image/png");
+        let second = image('b', "image/gif");
+        let nodes = [
+            read_calls(&["native.png", "chart.png", "long.png"]),
+            // Quip's native read: the image and its full-output reference, with no text.
+            tool_result(
+                "native.png",
+                vec![
+                    ContentBlock::Image {
+                        source: second.clone(),
+                    },
+                    ContentBlock::Resource {
+                        source: second.clone(),
+                        description: "Full tool output".into(),
+                    },
+                ],
+            ),
+            tool_result(
+                "chart.png",
+                vec![
+                    ContentBlock::Image {
+                        source: first.clone(),
+                    },
+                    ContentBlock::text("caption"),
+                    ContentBlock::Image {
+                        source: second.clone(),
+                    },
+                    ContentBlock::text("notes"),
+                    ContentBlock::Resource {
+                        source: first.clone(),
+                        description: "Full tool output".into(),
+                    },
+                ],
+            ),
+            // Text longer than the preview keeps room for the image lines after it.
+            tool_result(
+                "long.png",
+                vec![
+                    ContentBlock::Image {
+                        source: first.clone(),
+                    },
+                    ContentBlock::text("x".repeat(2 * MAX_NODE_BYTES)),
+                ],
+            ),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        transcript.set_visibility(true, true);
+        let shown = lines(&mut transcript, 160);
+        assert!(
+            shown.contains(&format!(
+                "read native.png\n \n [Image: [image/gif]]\n [Resource: Full tool output; image/gif, 120 bytes; blob {}]\n",
+                "b".repeat(64)
+            )),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!(
+                "read chart.png\n \n caption\n notes\n [Image: [image/png]]\n [Image: [image/gif]]\n [Resource: Full tool output; image/png, 120 bytes; blob {}]\n",
+                "a".repeat(64)
+            )),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!(
+                "x\n [Image: [image/png]]\n {}\n",
+                TRUNCATED.trim_start_matches('\n')
+            )),
+            "{shown}"
+        );
+        // Newest first, then content order within a result.
+        assert_eq!(transcript.image_reads(8), [first, second]);
+    }
+
+    #[test]
+    fn image_reads_come_in_batches_and_wait_until_the_last_batch_is_reported() {
+        let oldest = image('a', "image/png");
+        let older = image('b', "image/gif");
+        let newer = image('c', "image/webp");
+        let mut nodes = vec![read_calls(&["oldest.png", "older.gif", "newer.webp"])];
+        for (path, source) in [
+            ("oldest.png", &oldest),
+            ("older.gif", &older),
+            ("newer.webp", &newer),
+        ] {
+            nodes.push(tool_result(
+                path,
+                vec![ContentBlock::Image {
+                    source: source.clone(),
+                }],
+            ));
+        }
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        assert_eq!(transcript.image_reads(2), [newer.clone(), older.clone()]);
+        assert!(transcript.image_reads(2).is_empty());
+        // The connection was lost before the worker read the second header. It reports that
+        // image once it reaches the daemon again, and the batch is outstanding until then, even
+        // as the window changes.
+        transcript.set_image_dimensions(vec![(newer.sha256.clone(), None)]);
+        assert!(transcript.image_reads(2).is_empty());
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "done",
+        ))));
+        assert!(transcript.image_reads(2).is_empty());
+        transcript.set_image_dimensions(vec![(older.sha256.clone(), None)]);
+        assert_eq!(transcript.image_reads(2), std::slice::from_ref(&oldest));
+        transcript.set_image_dimensions(vec![(
+            oldest.sha256.clone(),
+            Some(ImageDimensions {
+                width: 800,
+                height: 600,
+            }),
+        )]);
+        assert!(transcript.image_reads(2).is_empty());
+        transcript.set_visibility(true, true);
+        let shown = lines(&mut transcript, 100);
+        assert!(shown.contains("[Image: [image/png] 800x600]"), "{shown}");
+        assert!(shown.contains("[Image: [image/gif]]"), "{shown}");
+        assert!(shown.contains("[Image: [image/webp]]"), "{shown}");
+    }
+
     /// Mail from `from` to `to`, named in a format 2 envelope.
     fn named_mail(
         (from, from_name): (SessionId, &str),
@@ -2838,6 +3285,155 @@ mod tests {
         transcript.replace(&[]);
         assert!(transcript.is_empty());
         assert!(transcript.rows(80).is_empty());
+    }
+
+    #[test]
+    fn markdown_rows_redraw_when_the_palette_generation_changes() {
+        use crate::palette::{self, ActiveStyles, fixtures, role};
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "# Heading",
+        ))));
+        let theme = TranscriptTheme {
+            generation: 1,
+            ..TranscriptTheme::default()
+        };
+        transcript.set_theme(theme);
+        let heading = |transcript: &mut Transcript| {
+            transcript
+                .rows(40)
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains("Heading"))
+                .map(|span| span.style)
+                .unwrap()
+        };
+        let fallback = heading(&mut transcript);
+        assert_eq!(fallback.fg, role("mdHeading").fg);
+        palette::with_styles(ActiveStyles::system(&fixtures::dark(), true), || {
+            let solved = role("mdHeading").fg;
+            assert_ne!(solved, fallback.fg);
+            // The same styles from the same generation keep the cached rows.
+            transcript.set_theme(theme);
+            assert_eq!(heading(&mut transcript), fallback);
+            transcript.set_theme(TranscriptTheme {
+                generation: 2,
+                ..theme
+            });
+            assert_eq!(heading(&mut transcript).fg, solved);
+        });
+    }
+
+    #[test]
+    fn notices_and_labels_draw_with_pi_theme_tokens() {
+        use crate::palette::{self, ActiveStyles, fixtures, role};
+        // Each row Quip once drew in a fixed color uses the token of its Pi counterpart, both
+        // with the ANSI fallback and with colors solved from the terminal's reports.
+        let check = || {
+            let bold = |name| role(name).add_modifier(Modifier::BOLD);
+            let mut skill = Message::text(Role::Assistant, "long ".repeat(MAX_NODE_BYTES));
+            skill.content.insert(
+                0,
+                ContentBlock::Skill {
+                    name: "fix-slop".into(),
+                    source_path: "/skills/fix-slop/SKILL.md".into(),
+                    source: BlobRef {
+                        sha256: "b".repeat(64),
+                        byte_length: 10,
+                        media_type: "text/plain".into(),
+                    },
+                },
+            );
+            let mut transcript = Transcript::new();
+            transcript.append(&node(NodePayload::Message(skill)));
+            transcript.append(&node(named_mail(
+                (SessionId::new(), "Builder"),
+                SessionId::new(),
+                MailKind::Update,
+                "Mailbody with `mailcode`.",
+                None,
+                None,
+            )));
+            transcript.append(&node(NodePayload::CustomMessage {
+                kind: "note".into(),
+                content: vec![ContentBlock::text(
+                    "# Masthead\n\nBodytext with `snippet`.\n\n> Quoted",
+                )],
+                display: true,
+            }));
+            transcript.add_panel("hello", "Greeting", &["panel line".into()]);
+            transcript.add_notice("Saved.".into(), true);
+            let rows = transcript.rows(80).to_vec();
+            // A cell takes its row's style, then its span's.
+            let cell = |text: &str| {
+                rows.iter()
+                    .find_map(|line| {
+                        let span = line.spans.iter().find(|span| span.content.contains(text))?;
+                        Some(line.style.patch(span.style))
+                    })
+                    .unwrap_or_else(|| panic!("{text:?} was not drawn"))
+            };
+            // Card rows carry only the card's background. Labels are bold customMessageLabel,
+            // never faint card text, and Markdown headings, code and quotes keep their own
+            // styles, as in Pi's Box with a Markdown default text color.
+            let card = |style: Style| role("customMessageBg").patch(style);
+            let text = role("customMessageText");
+            assert_eq!(cell("[skill]"), card(bold("customMessageLabel")));
+            assert_eq!(cell("fix-slop"), card(text));
+            assert_eq!(cell("Agent activity"), card(bold("customMessageLabel")));
+            // Each mail's title is a card label, and its body is card Markdown.
+            assert_eq!(
+                cell("Agent update from Builder"),
+                card(bold("customMessageLabel"))
+            );
+            assert_eq!(cell("Mailbody"), card(text));
+            assert_eq!(cell("mailcode"), card(role("mdCode")));
+            // The label of a turn that mail started stays outside the card, in the accent.
+            assert_eq!(cell("Woken by mail from Builder"), role("accent"));
+            assert_eq!(cell("[note]"), card(bold("customMessageLabel")));
+            assert_eq!(
+                cell("Masthead"),
+                card(bold("mdHeading").add_modifier(Modifier::UNDERLINED))
+            );
+            assert_eq!(cell("Bodytext"), card(text));
+            assert_eq!(cell("snippet"), card(role("mdCode")));
+            assert_eq!(
+                cell("Quoted"),
+                card(role("mdQuote").add_modifier(Modifier::ITALIC))
+            );
+            assert_eq!(cell("[hello]"), card(bold("customMessageLabel")));
+            // A panel's title is bold card text, as Pi draws a `**title**` in a card.
+            assert_eq!(cell("Greeting"), card(text.add_modifier(Modifier::BOLD)));
+            assert_eq!(cell("panel line"), card(text));
+            assert_eq!(cell("[Preview truncated"), role("text").patch(role("dim")));
+            assert_eq!(cell("Saved."), role("dim"));
+
+            let preview = wrap_preview("plain status", 40);
+            assert_eq!(preview[0].spans[0].style, role("text"));
+            // One column keeps a single character of the omitted-rows notice.
+            let omitted = wrap_preview(&"x".repeat(2 * MAX_ROWS), 1);
+            assert_eq!(omitted[0].to_string(), "[");
+            assert_eq!(omitted[0].style, role("dim"));
+
+            let mut transcript = Transcript::new();
+            let mut first = node(NodePayload::Message(Message::text(Role::User, "later")));
+            first.parent = Some(NodeId::new());
+            transcript.append(&first);
+            assert_eq!(transcript.rows(80)[0].spans[0].style, role("dim"));
+        };
+        check();
+        palette::with_styles(ActiveStyles::system(&fixtures::midpoint(), true), || {
+            assert!(matches!(role("dim").fg, Some(Color::Rgb(..))));
+            assert!(matches!(role("text").fg, Some(Color::Rgb(..))));
+            check();
+        });
+        // Pi's themes share colors between some tokens; a theme with one color per token tells
+        // custom labels from the accent and dim text from muted text.
+        palette::with_styles(fixtures::distinct(), || {
+            assert_ne!(role("customMessageLabel"), role("accent"));
+            check();
+        });
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub(super) struct Cache {
     staging: File,
     // A blocking writer retains the cache Arc, including this lock, even if
     // its asynchronous caller has been dropped.
-    _lock: File,
+    lock: File,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,12 +155,13 @@ impl Cache {
                 error.into()
             }
         })?;
-        verify_name(&staging, "lock", &lock)?;
-        Ok(Self {
+        let cache = Self {
             root,
             staging,
-            _lock: lock,
-        })
+            lock,
+        };
+        verify_name(&cache.staging, "lock", &cache.lock)?;
+        Ok(cache)
     }
 
     pub(super) fn prepare(
@@ -226,6 +227,15 @@ impl Cache {
         };
         partial.recover(artifact, token)?;
         Ok(Some(partial))
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // Unlock before closing. A process another thread is starting holds a
+        // copy of this descriptor until its exec, close-on-exec or not, so a
+        // close alone could leave the destination busy for a moment.
+        let _ = fs2::FileExt::unlock(&self.lock);
     }
 }
 
@@ -530,5 +540,32 @@ fn remove(parent: &File, name: &str) -> Result<(), DownloadError> {
     match rustix::fs::unlinkat(parent, name, AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process that another thread starts while the cache is open shares
+    /// its lock's open file description until the process execs. A duplicate
+    /// descriptor stands in for that child's copy: dropping the cache frees
+    /// the destination anyway.
+    #[test]
+    fn a_dropped_cache_frees_its_destination_while_a_starting_process_shares_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let destination = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let cache = Cache::open(destination.path()).unwrap();
+        assert!(matches!(
+            Cache::open(destination.path()),
+            Err(DownloadError::Busy)
+        ));
+        let shared = cache.lock.try_clone().unwrap();
+        drop(cache);
+        assert!(Cache::open(destination.path()).is_ok());
+        drop(shared);
     }
 }

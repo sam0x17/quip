@@ -33,6 +33,9 @@ use tokio::{
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
 
+#[path = "executor_permissions/mod.rs"]
+mod permission_execution;
+
 #[path = "executor_prompts/mod.rs"]
 mod prompt_execution;
 
@@ -483,7 +486,9 @@ impl Fixture {
             mcp: None,
             extensions: None,
             permissions: None,
+            research_workspace: false,
             permission_ceiling: None,
+            quip_paths: None,
             coordinated: None,
             retry_policy: None,
             retry_clock: None,
@@ -2017,12 +2022,19 @@ async fn observer_receives_bounded_utf8_snapshots_before_partial_tools_can_execu
                 assert!(snapshot.thinking.len() <= PREVIEW_THINKING_BYTES);
                 assert!(text.ends_with(&snapshot.text));
                 assert!(thinking.ends_with(&snapshot.thinking));
+                // Each offset counts exactly the bytes its tail dropped.
+                assert_eq!(&text[snapshot.text_offset as usize..], snapshot.text);
+                assert_eq!(
+                    &thinking[snapshot.thinking_offset as usize..],
+                    snapshot.thinking
+                );
                 assert!(!snapshot.text.contains('\u{fffd}'));
                 assert!(!snapshot.thinking.contains('\u{fffd}'));
                 for tool in &snapshot.tools {
                     assert_eq!(tool.name, "write");
                     assert!(tool.arguments.len() <= PREVIEW_ARGUMENT_BYTES);
                     assert!(arguments.ends_with(&tool.arguments));
+                    assert_eq!(&arguments[tool.arguments_offset as usize..], tool.arguments);
                     assert!(!tool.arguments.contains('\u{fffd}'));
                     assert!(serde_json::from_str::<Value>(&tool.arguments).is_err());
                 }
@@ -2108,6 +2120,92 @@ async fn observer_revisions_increase_across_capacity_recovery_and_terminal_state
         assert_eq!(terminal.snapshot.text, "Completed after recovery.");
     }
     assert_eq!(server.finish().await.len(), 3);
+}
+
+/// What the journal held when the executor published each snapshot.
+struct CommittedBefore {
+    journal: Arc<MemoryJournal>,
+    branch: BranchId,
+    seen: Mutex<Vec<(TurnPreview, usize, usize)>>,
+}
+
+impl TurnObserver for CommittedBefore {
+    fn observe(&self, snapshot: &TurnPreview) {
+        // A test observer may wait: the executor holds no journal lock here.
+        let history = self
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .read_branch(self.branch, None, 100)
+            .unwrap();
+        let count = |role| {
+            history
+                .iter()
+                .filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == role))
+                .count()
+        };
+        self.seen.lock().unwrap().push((
+            snapshot.clone(),
+            count(Role::Assistant),
+            count(Role::Tool),
+        ));
+    }
+}
+
+/// The session RPC's long-poll reads a run's preview before the journal and
+/// relies on this order: a stream's message, and the results of its tool
+/// calls, are committed before the next stream's first snapshot.
+#[tokio::test]
+async fn each_streams_message_and_tool_results_are_committed_before_the_next_stream_begins() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"ordered.txt","content":"first\n"}),
+        ),
+        tool_reply("read-1", "read", json!({"path":"ordered.txt"})),
+        answer("Read it back."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let observer = Arc::new(CommittedBefore {
+        journal: fixture.journal.clone(),
+        branch: fixture.run.branch_id,
+        seen: Mutex::new(Vec::new()),
+    });
+    fixture.executor.observer = Some(observer.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(server.finish().await.len(), 3);
+    let seen = observer.seen.lock().unwrap();
+    let mut streams: Vec<&str> = Vec::new();
+    for (snapshot, assistants, results) in seen.iter() {
+        if snapshot.phase == TurnPhase::Generating
+            && !streams.contains(&snapshot.stream_id.as_str())
+        {
+            // Every earlier stream's message and its one tool result.
+            let earlier = streams.len();
+            assert!(
+                *assistants >= earlier && *results >= earlier,
+                "stream {earlier} began with {assistants} messages and {results} results"
+            );
+            streams.push(&snapshot.stream_id);
+        }
+        if snapshot.phase == TurnPhase::ExecutingTool {
+            // A tool runs only once the message that called it is saved.
+            assert_eq!(*assistants, streams.len());
+        }
+    }
+    assert_eq!(streams.len(), 3);
 }
 
 #[tokio::test]
