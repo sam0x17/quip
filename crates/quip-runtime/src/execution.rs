@@ -854,7 +854,7 @@ impl Supervisor {
                 })?;
                 (
                     self.environments.load(id).map_err(|error| {
-                        environment::unavailable(&session, environment::problem(&error))
+                        environment::unavailable(&session, EnvironmentStore::problem(&error))
                     })?,
                     self.blobs.clone(),
                 )

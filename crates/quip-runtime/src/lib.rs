@@ -71,7 +71,7 @@ pub mod update_queue;
 pub use browser::LightpandaConfig;
 #[cfg(feature = "client")]
 pub use client::{Client, proxy_rpc};
-pub use environment::{EnvironmentStore, SessionCreation};
+pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
 pub use execution::ExecutionConfig;
 pub use lifecycle::read_shutdown_receipt;

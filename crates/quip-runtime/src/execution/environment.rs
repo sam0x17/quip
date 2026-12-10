@@ -4,7 +4,7 @@
 //! snapshot loads and that its `SHELL` is usable; they never reach a reply.
 
 use crate::{
-    EnvironmentStore, RuntimeError,
+    EnvironmentStore,
     execution::{Supervisor, goals, protocol, store_error},
     journal::JournalHandle,
 };
@@ -74,7 +74,7 @@ pub(crate) async fn check_command(
             .with_detail(ErrorDetail::EnvironmentUnavailable {
                 session_id,
                 environment: Some(environment),
-                problem: problem(&error),
+                problem: EnvironmentStore::problem(&error),
             }),
             None => protocol(
                 ErrorCode::InvalidRequest,
@@ -160,7 +160,7 @@ fn check_snapshot(
     let variables = EnvironmentStore::open(state)
         .and_then(|store| store.load(environment))
         .map_err(|error| {
-            let problem = problem(&error);
+            let problem = EnvironmentStore::problem(&error);
             let state = match problem {
                 EnvironmentProblem::Missing => "is missing",
                 EnvironmentProblem::Invalid => "is not a snapshot this build can read",
@@ -357,20 +357,6 @@ pub(crate) fn missing_directory(session: &Session) -> ProtocolError {
         cwd: session.cwd.clone(),
         cwd_override,
     })
-}
-
-/// What kept a snapshot from loading, from the store's error. The store's
-/// messages never hold a value.
-pub(crate) fn problem(error: &RuntimeError) -> EnvironmentProblem {
-    match error {
-        RuntimeError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            EnvironmentProblem::Missing
-        }
-        RuntimeError::State(message) if message != crate::environment::NOT_PRIVATE => {
-            EnvironmentProblem::Invalid
-        }
-        _ => EnvironmentProblem::Unreadable,
-    }
 }
 
 fn canonical_directory(cwd: &str) -> bool {
