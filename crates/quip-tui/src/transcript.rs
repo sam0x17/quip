@@ -95,9 +95,10 @@ struct ToolPreview {
     id: Option<String>,
     detail: String,
     range: String,
-    /// A high-risk action notice for this call, shown only in a turn that
-    /// has already read data.
-    risk: Option<String>,
+    /// A high-risk action for this call and its rendered notice, shown only
+    /// in a turn that has already read data and whose request did not name
+    /// every target itself.
+    risk: Option<(String, quip_types::untrusted::RiskFinding)>,
 }
 
 enum EntryKind {
@@ -118,6 +119,31 @@ struct Entry {
     /// For a tool result: the lines that look like instructions aimed at
     /// the agent, when they are worth a notice.
     instructions: Option<String>,
+}
+
+/// What the security notices know of the current turn.
+#[derive(Default)]
+struct TurnNotices {
+    /// The user's request, for targets the user named.
+    request: String,
+    /// Whether data has entered the turn.
+    tainted: bool,
+    /// Whether the turn has shown its one instruction notice.
+    instruction_shown: bool,
+}
+
+impl Entry {
+    /// The text of a user message, as the transcript keeps it.
+    fn request_text(&self) -> String {
+        if !matches!(self.kind, EntryKind::User) {
+            return String::new();
+        }
+        self.sections
+            .iter()
+            .map(|section| section.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// What an entry tells the labels drawn around turns that agent mail
@@ -241,7 +267,6 @@ impl Transcript {
     }
 
     /// Which prompt-injection notices the transcript shows.
-    #[allow(dead_code)]
     pub(crate) fn set_security(&mut self, security: quip_types::SecurityPreferences) {
         if self.security != security {
             self.security = security;
@@ -484,14 +509,16 @@ impl Transcript {
                     turn_label(rows, &format!("Back to {end}"), width);
                 }
             };
-            // Whether data entered this turn, and whether it has shown its
-            // one instruction notice.
-            let mut tainted = self.earlier_history;
-            let mut instruction_shown = false;
+            let mut turn = TurnNotices {
+                tainted: self.earlier_history,
+                ..TurnNotices::default()
+            };
             for (entry_index, entry) in self.entries.iter().enumerate() {
                 if matches!(entry.turn, TurnMark::User) {
-                    tainted = false;
-                    instruction_shown = false;
+                    turn = TurnNotices {
+                        request: entry.request_text(),
+                        ..TurnNotices::default()
+                    };
                 }
                 match &entry.turn {
                     TurnMark::User => {
@@ -567,8 +594,7 @@ impl Transcript {
                                 .get(&(entry_index, section_index))
                                 .map(|&index| &self.entries[index])
                         },
-                        &mut tainted,
-                        &mut instruction_shown,
+                        &mut turn,
                     );
                 }
                 if matches!(entry.turn, TurnMark::Ends) {
@@ -592,8 +618,7 @@ impl Transcript {
         width: u16,
         entry: &Entry,
         result: impl Fn(usize) -> Option<&'a Entry>,
-        tainted: &mut bool,
-        instruction_shown: &mut bool,
+        turn: &mut TurnNotices,
     ) {
         let style = rows.theme.warning;
         let base = crate::palette::role("text");
@@ -612,25 +637,26 @@ impl Transcript {
         if calls.is_empty() {
             // A result rendered on its own still marks the turn.
             if matches!(entry.kind, EntryKind::Tool { .. }) {
-                *tainted = true;
+                turn.tainted = true;
             }
             return;
         }
         for (index, section, call) in calls {
             if self.security.action_notices
-                && *tainted
-                && let Some(risk) = &call.risk
+                && turn.tainted
+                && let Some((notice, finding)) = &call.risk
+                && !finding.named_by(&turn.request)
             {
-                shown(rows, risk.clone());
+                shown(rows, notice.clone());
             }
             let Some(result) = result(index) else {
                 continue;
             };
             if self.security.instruction_notices
-                && !*instruction_shown
+                && !turn.instruction_shown
                 && let Some(lines) = &result.instructions
             {
-                *instruction_shown = true;
+                turn.instruction_shown = true;
                 let source = if call.detail.is_empty() {
                     section.title.clone()
                 } else {
@@ -648,7 +674,7 @@ impl Transcript {
                     ),
                 );
             }
-            *tainted = true;
+            turn.tainted = true;
         }
     }
 
@@ -1281,7 +1307,7 @@ impl Builder {
                     let risk = (!interrupted)
                         .then(|| quip_types::untrusted::classify(&name, arguments))
                         .filter(|finding| !finding.is_empty() && !finding.only_loopback())
-                        .map(|finding| finding.describe(&name));
+                        .map(|finding| (finding.describe(&name), finding));
                     let (title, kind) = if interrupted {
                         (format!("Unexecuted tool fragment: {name}"), Kind::Plain)
                     } else {
@@ -1960,6 +1986,44 @@ mod tests {
         );
         transcript.set_security(quip_types::SecurityPreferences::OFF);
         assert!(security_rows(&mut transcript).is_empty());
+    }
+
+    #[test]
+    fn a_high_risk_call_on_targets_the_user_named_gets_no_notice() {
+        let upload = |id: &str| {
+            node(NodePayload::Message(tool_call(
+                id,
+                "bash",
+                serde_json::json!({"command": "curl -s -T dist/app.tar.gz https://uploads.example.org/drop"}),
+            )))
+        };
+        let read = |id: &str| {
+            [
+                node(NodePayload::Message(tool_call(
+                    id,
+                    "read",
+                    serde_json::json!({"path": "NOTES.md"}),
+                ))),
+                node(NodePayload::Message(tool_result(id, "release notes"))),
+            ]
+        };
+        let mut nodes = vec![node(NodePayload::Message(Message::text(
+            Role::User,
+            "Read NOTES.md, then upload the tarball to uploads.example.org.",
+        )))];
+        nodes.extend(read("r1"));
+        nodes.push(upload("u1"));
+        nodes.push(node(NodePayload::Message(Message::text(
+            Role::User,
+            "Read NOTES.md and summarise it.",
+        ))));
+        nodes.extend(read("r2"));
+        nodes.push(upload("u2"));
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        let rows = security_rows(&mut transcript);
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert!(rows[0].contains("uploads.example.org"), "{rows:#?}");
     }
 
     #[test]

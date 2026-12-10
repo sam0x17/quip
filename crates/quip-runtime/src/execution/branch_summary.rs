@@ -335,6 +335,7 @@ impl Supervisor {
         let mut policy = self.config.policy;
         policy.replay_thinking = options.replay_thinking;
         let inference = self.chat_inference(&journal);
+        let security = self.security_sampler();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
@@ -391,7 +392,8 @@ impl Supervisor {
                 }
             }
             let summarization_cancel = compaction::Cancellation::default();
-            let mut summarizer = OpenAiSummarizer(&provider);
+            let marks = security().marks();
+            let mut summarizer = OpenAiSummarizer::new(&provider).marking(marks);
             let summary = summarize_source(
                 source,
                 &blobs,
@@ -523,13 +525,15 @@ async fn summarize_source(
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
         SummarySource::Branch(entries) => {
-            let mut result = compaction::summarize_abandoned_branch(
+            let marks = provider.marks;
+            let mut result = compaction::summarize_abandoned_branch_marked(
                 &entries.nodes,
                 blobs,
                 policy,
                 instructions,
                 provider,
                 cancellation,
+                marks,
             )
             .await?;
             if entries.omitted_older
@@ -543,7 +547,7 @@ async fn summarize_source(
             let mut costs = context_costs(
                 &loaded.projection,
                 blobs,
-                provider.0.profile().image_tokens,
+                provider.provider.profile().image_tokens,
                 &mut ImageSizes::default(),
             );
             costs.fixed.other = costs
@@ -560,8 +564,11 @@ async fn summarize_source(
             else {
                 return Ok(PreparedSummary::Compaction(None));
             };
+            let marks = provider.marks;
             let checkpoint = compaction::prepare_checkpoint(
-                plan.with_blob_store(blobs).with_instructions(instructions),
+                plan.with_blob_store(blobs)
+                    .with_instructions(instructions)
+                    .with_data_marking(marks),
                 provider,
                 cancellation,
             )

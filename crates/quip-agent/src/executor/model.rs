@@ -89,9 +89,12 @@ impl Executor {
         let Some(plan) = plan else {
             return Ok(Compacted::Skipped);
         };
-        let plan = plan.with_blob_store(&self.blobs);
+        // The summarizer's input is marked like an agent request, so data
+        // cannot forge its turns or pass as the user's request.
+        let marks = self.current_security().marks();
+        let plan = plan.with_blob_store(&self.blobs).with_data_marking(marks);
         let summary_cancellation = compaction::Cancellation::default();
-        let mut summarizer = InTurnSummarizer::new(provider);
+        let mut summarizer = InTurnSummarizer::new(provider).marking(marks);
         let prepared = {
             let preparation =
                 compaction::prepare_checkpoint(plan, &mut summarizer, &summary_cancellation);

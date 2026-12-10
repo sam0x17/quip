@@ -67,7 +67,7 @@ impl BackendModels {
         Self {
             provider: "OpenAI-compatible",
             models: external.models().map(str::to_owned).collect(),
-            profile: ExecutionConfig::external_profile(&external.model),
+            profile: ExecutionConfig::external_profile_for(&external.model, external.protocol),
             context_tokens: external.context_tokens,
             output_tokens: external.output_tokens,
             capacity_target: Some(CapacityTarget::external(external)),

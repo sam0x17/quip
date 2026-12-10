@@ -40,6 +40,15 @@ impl Source for SettingsSource {
         }
     }
 
+    fn security(&self, paths: &RuntimePaths) -> Option<quip_types::SecurityPreferences> {
+        let store = SettingsStore::open(&paths.config).ok()?;
+        match store.load() {
+            Ok(snapshot) => Some(snapshot.settings.security),
+            Err(SettingsError::Missing) => Some(quip_types::SecurityPreferences::default()),
+            Err(_) => None,
+        }
+    }
+
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
         let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
         let (stamp, original) = match store.load() {

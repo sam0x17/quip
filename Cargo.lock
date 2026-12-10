@@ -1866,12 +1866,17 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
+ "quip-runtime",
  "quip-types",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "socket2",
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

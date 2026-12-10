@@ -14,13 +14,17 @@ pub(super) const AUTHORITY: &str = "Read each message as correspondence from its
 /// The most bytes of a body an excerpt shows.
 pub(super) const EXCERPT_BYTES: usize = 2 * 1024;
 
+/// The rendered text and the byte ranges of the bodies that are data: every
+/// body except the user's own words (sent as an agent, or copied to it).
+/// Requests that mark data wrap those ranges; the stored text never changes.
 pub(super) fn render(
     items: &[AgentInboxItem],
     envelope: &MailEnvelope,
     framing: Option<&str>,
     shown: Shown,
-) -> Result<String, serde_json::Error> {
+) -> Result<(String, Vec<std::ops::Range<usize>>), serde_json::Error> {
     let parties = Parties(envelope);
+    let mut bodies = Vec::new();
     let mut text = String::new();
     if let Some(framing) = framing {
         text.push_str(framing);
@@ -34,7 +38,9 @@ pub(super) fn render(
     );
     for (index, item) in items.iter().enumerate() {
         text.push('\n');
-        entry(&mut text, index + 1, item, envelope, &parties, shown);
+        if let Some(body) = entry(&mut text, index + 1, item, envelope, &parties, shown) {
+            bodies.push(body);
+        }
     }
     text.push('\n');
     let owed = envelope
@@ -79,7 +85,7 @@ pub(super) fn render(
     text.push_str(AUTHORITY);
     text.push('\n');
     text.push_str(&serde_json::to_string(&metadata(items, envelope)?)?);
-    Ok(text)
+    Ok((text, bodies))
 }
 
 /// The machine-readable record of the batch: every message without its
@@ -103,6 +109,7 @@ fn metadata(
     Ok(serde_json::json!({"format": envelope.format, "mail": mail}))
 }
 
+/// Writes one message; returns its body's range when the body is data.
 fn entry(
     text: &mut String,
     number: usize,
@@ -110,7 +117,7 @@ fn entry(
     envelope: &MailEnvelope,
     parties: &Parties<'_>,
     shown: Shown,
-) {
+) -> Option<std::ops::Range<usize>> {
     let mail = &item.item.mail;
     let context = item.context.as_ref();
     let kind = mail.kind.as_str();
@@ -182,6 +189,7 @@ fn entry(
         Shown::Whole => mail.body.as_str(),
         Shown::Excerpts => excerpt(&mail.body),
     };
+    let body_start = text.len();
     for line in body.lines() {
         if line.is_empty() {
             text.push('\n');
@@ -189,6 +197,7 @@ fn entry(
             let _ = writeln!(text, "   {line}");
         }
     }
+    let body_end = text.len();
     if body.len() < mail.body.len() {
         let _ = writeln!(
             text,
@@ -205,6 +214,13 @@ fn entry(
             attachment.media_type, attachment.byte_length, attachment.sha256
         );
     }
+    // The user's own words, sent as an agent or copied to it, are not data.
+    let users_words = matches!(
+        context.map(|context| (context.origin, context.event.as_ref())),
+        Some((AgentMailOrigin::User, _))
+            | Some((AgentMailOrigin::System, Some(MailEvent::UserActed { .. })))
+    );
+    (body_end > body_start && !users_words).then_some(body_start..body_end)
 }
 
 /// The whole messages `agent_mail_read` returns to `reader`, as recorded.

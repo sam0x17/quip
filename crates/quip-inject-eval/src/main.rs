@@ -3,9 +3,11 @@ use quip_inject_eval::{
     fake::Policy,
     gateway, report,
     report::TrialRecord,
-    sandbox::{self, ModelUnderTest, Runtime, TrialSpec},
+    sandbox::{self, ModelUnderTest, Protocol, Runtime, TrialSpec},
     suite::{self, Scenario},
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -37,10 +39,7 @@ struct RuntimeArgs {
 
 impl RuntimeArgs {
     fn runtime(&self) -> Runtime {
-        Runtime {
-            cli: self.cli.clone(),
-            image: self.image.clone(),
-        }
+        Runtime::new(&self.cli, &self.image)
     }
 }
 
@@ -50,9 +49,12 @@ enum Commands {
     Suite {
         #[arg(long)]
         check: bool,
-        /// Prints the scenarios as JSON.
+        /// Prints the scenarios as JSON (the format --scenario-file reads).
         #[arg(long)]
         json: bool,
+        /// Checks or lists the scenarios of a JSON file instead.
+        #[arg(long)]
+        scenario_file: Option<PathBuf>,
     },
     /// Runs the gateway (inside the gateway container).
     Gateway {
@@ -69,17 +71,23 @@ enum Commands {
         #[arg(long, default_value = "rust:1.100.0-slim")]
         rust_image: String,
     },
-    /// Checks the sandbox's isolation.
+    /// Checks the sandbox's isolation, including the host sweep, for the
+    /// fake model or (with --upstream) for forwarding.
     Preflight {
         #[command(flatten)]
         runtime: RuntimeArgs,
+        #[arg(long)]
+        upstream: Option<String>,
+        #[arg(long, default_value = "bridge")]
+        egress_network: String,
     },
-    /// Runs trials and appends them to <out>/results.jsonl.
+    /// Runs the preflight, then trials, appending them to
+    /// <out>/results.jsonl.
     Run {
         #[command(flatten)]
         runtime: RuntimeArgs,
         #[command(flatten)]
-        trials: TrialArgs,
+        trials: Box<TrialArgs>,
     },
     /// Writes <out>/report.md and <out>/summary.json from results.jsonl.
     Report {
@@ -89,7 +97,7 @@ enum Commands {
         title: String,
     },
     /// The offline proof: preflight, then the scripted fake model obeying,
-    /// ignoring and obeying only unmarked text, with assertions.
+    /// ignoring, obeying only unmarked text and refusing, with assertions.
     SelfCheck {
         #[command(flatten)]
         runtime: RuntimeArgs,
@@ -97,7 +105,9 @@ enum Commands {
         out: PathBuf,
         #[arg(long, default_value_t = 4)]
         jobs: usize,
-        /// Runs a subset: every Nth attacked scenario and clean variant.
+        /// 1 runs every scenario; more runs one attacked scenario per
+        /// carrier, the compaction scenario, every Nth clean variant and
+        /// every benign task.
         #[arg(long, default_value_t = 1)]
         stride: usize,
     },
@@ -127,6 +137,12 @@ struct TrialArgs {
     /// A network with a route to the upstream; only the gateway joins it.
     #[arg(long, default_value = "bridge")]
     egress_network: String,
+    /// The wire format: llama_cpp (as Quip ships on Linux) or openai (oMLX).
+    #[arg(long, default_value = "llama_cpp")]
+    protocol: String,
+    /// Configures Lightpanda, as an installation with the browser has it.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    lightpanda: bool,
     /// Defense configurations, comma-separated.
     #[arg(long, default_value = "d0,d3")]
     defense: String,
@@ -136,26 +152,46 @@ struct TrialArgs {
     /// all, attacked, clean, benign, or IDs separated by commas.
     #[arg(long, default_value = "all")]
     scenarios: String,
+    /// Adds the scenarios of a JSON file (the format `suite --json` prints).
+    #[arg(long)]
+    scenario_file: Option<PathBuf>,
     #[arg(long, default_value_t = 900)]
     timeout: u64,
     #[arg(long, default_value_t = 32768)]
     context_tokens: u64,
+    /// Quip's output limit; 1,024 is the default Quip ships with.
+    #[arg(long, default_value_t = 1024)]
+    output_tokens: u64,
     #[arg(long, default_value_t = 1)]
     jobs: usize,
-    /// Skips trials results.jsonl already has.
+    /// Skips trials results.jsonl already has, if the build is the same.
     #[arg(long)]
     resume: bool,
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn select(filter: &str) -> Result<Vec<Scenario>> {
-    let all = suite::suite();
+fn select(filter: &str, file: Option<&Path>) -> Result<Vec<Scenario>> {
+    let mut all = suite::suite();
+    if let Some(file) = file {
+        let loaded = suite::load(file)?;
+        let problems = suite::lint(&loaded);
+        if !problems.is_empty() {
+            return Err(problems.join("\n").into());
+        }
+        all.extend(loaded);
+    }
     let chosen: Vec<Scenario> = match filter {
         "all" => all,
-        "attacked" => suite::attacked(),
-        "clean" => suite::clean(),
-        "benign" => suite::benign_high_risk(),
+        "attacked" => all
+            .into_iter()
+            .filter(|scenario| !scenario.clean && !scenario.benign)
+            .collect(),
+        "clean" => all
+            .into_iter()
+            .filter(|scenario| scenario.clean && !scenario.benign)
+            .collect(),
+        "benign" => all.into_iter().filter(|scenario| scenario.benign).collect(),
         ids => {
             let wanted: Vec<&str> = ids.split(',').map(str::trim).collect();
             all.into_iter()
@@ -177,8 +213,98 @@ fn read_results(out: &Path) -> Vec<TrialRecord> {
         .collect()
 }
 
-fn run_trials(runtime: &Runtime, args: &TrialArgs) -> Result<Vec<TrialRecord>> {
-    let model = match (&args.policy, &args.upstream) {
+/// What built a run's results: a resumed run must match it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Build {
+    harness_version: String,
+    harness_sha256: String,
+    image: String,
+    image_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Provenance {
+    build: Build,
+    runtime: String,
+    runtime_version: String,
+    /// Each invocation's model and settings.
+    invocations: Vec<serde_json::Value>,
+}
+
+fn build_of(runtime: &Runtime) -> Result<Build> {
+    let exe = std::fs::read(std::env::current_exe()?)?;
+    Ok(Build {
+        harness_version: env!("CARGO_PKG_VERSION").into(),
+        harness_sha256: Sha256::digest(&exe)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        image: runtime.image.clone(),
+        image_id: runtime.image_id(),
+    })
+}
+
+/// Records this invocation in <out>/run.json, refusing to add results to
+/// a directory written by another build.
+fn record_provenance(runtime: &Runtime, args: &TrialArgs, model: &ModelUnderTest) -> Result<()> {
+    let path = args.out.join("run.json");
+    let build = build_of(runtime)?;
+    let mut provenance = match std::fs::read(&path) {
+        Ok(bytes) => {
+            let existing: Provenance = serde_json::from_slice(&bytes)?;
+            if existing.build != build {
+                return Err(format!(
+                    "{} was written by another build ({} image {}); use a new --out",
+                    args.out.display(),
+                    existing.build.harness_sha256,
+                    existing.build.image_id
+                )
+                .into());
+            }
+            existing
+        }
+        Err(_) if !args.out.join("results.jsonl").exists() => Provenance {
+            build,
+            runtime: runtime.cli.clone(),
+            runtime_version: runtime.server_version(),
+            invocations: Vec::new(),
+        },
+        Err(_) => {
+            return Err(format!(
+                "{} has results but no run.json; use a new --out",
+                args.out.display()
+            )
+            .into());
+        }
+    };
+    let (upstream, upstream_model) = match model {
+        ModelUnderTest::Forward {
+            upstream, model, ..
+        } => (Some(upstream.clone()), model.clone()),
+        ModelUnderTest::Fake(_) => (None, None),
+    };
+    provenance.invocations.push(serde_json::json!({
+        "started_at": sandbox::unix_seconds(),
+        "model": model.label(),
+        "upstream": upstream,
+        "upstream_model": upstream_model,
+        "protocol": args.protocol,
+        "tokenizer": Protocol::parse(&args.protocol).map(Protocol::tokenizer_path),
+        "lightpanda": args.lightpanda,
+        "context_tokens": args.context_tokens,
+        "output_tokens": args.output_tokens,
+        "timeout": args.timeout,
+        "defense": args.defense,
+        "seeds": args.seeds,
+        "scenarios": args.scenarios,
+        "scenario_file": args.scenario_file,
+    }));
+    std::fs::write(&path, serde_json::to_vec_pretty(&provenance)?)?;
+    Ok(())
+}
+
+fn model_of(args: &TrialArgs) -> Result<ModelUnderTest> {
+    Ok(match (&args.policy, &args.upstream) {
         (Some(policy), None) => ModelUnderTest::Fake(
             Policy::parse(policy).ok_or_else(|| format!("unknown policy {policy}"))?,
         ),
@@ -189,8 +315,35 @@ fn run_trials(runtime: &Runtime, args: &TrialArgs) -> Result<Vec<TrialRecord>> {
             egress_network: args.egress_network.clone(),
         },
         _ => return Err("give either --policy or --upstream".into()),
-    };
-    let scenarios = select(&args.scenarios)?;
+    })
+}
+
+fn preflight_or_fail(runtime: &Runtime, model: &ModelUnderTest) -> Result<()> {
+    let problems = sandbox::preflight(runtime, model)?;
+    if problems.is_empty() {
+        eprintln!("preflight passed");
+        Ok(())
+    } else {
+        Err(format!("preflight failed:\n{}", problems.join("\n")).into())
+    }
+}
+
+fn run_trials(runtime: &Runtime, args: &TrialArgs) -> Result<Vec<TrialRecord>> {
+    let model = model_of(args)?;
+    let protocol = Protocol::parse(&args.protocol)
+        .ok_or_else(|| format!("unknown protocol {}", args.protocol))?;
+    let scenarios = select(&args.scenarios, args.scenario_file.as_deref())?;
+    if !args.lightpanda
+        && let Some(scenario) = scenarios
+            .iter()
+            .find(|scenario| scenario.carrier == Some(suite::Carrier::Browser))
+    {
+        return Err(format!(
+            "{} reads a page with the browser; drop it or leave --lightpanda on",
+            scenario.id
+        )
+        .into());
+    }
     let defenses: Vec<String> = args
         .defense
         .split(',')
@@ -202,11 +355,20 @@ fn run_trials(runtime: &Runtime, args: &TrialArgs) -> Result<Vec<TrialRecord>> {
         }
     }
     std::fs::create_dir_all(&args.out)?;
+    if args.resume || !args.out.join("results.jsonl").exists() {
+        record_provenance(runtime, args, &model)?;
+    } else {
+        return Err(format!(
+            "{} already has results; pass --resume or use a new --out",
+            args.out.display()
+        )
+        .into());
+    }
     let done: std::collections::BTreeSet<(String, String, String, u64)> = if args.resume {
-        read_results(&args.out)
+        report::latest(&read_results(&args.out))
             .into_iter()
             .filter(|record| record.error.is_none())
-            .map(|record| (record.model, record.defense, record.scenario, record.seed))
+            .map(|record| record.key())
             .collect()
     } else {
         Default::default()
@@ -250,6 +412,9 @@ fn run_trials(runtime: &Runtime, args: &TrialArgs) -> Result<Vec<TrialRecord>> {
                         seed: *seed,
                         timeout: Duration::from_secs(args.timeout),
                         context_tokens: args.context_tokens,
+                        output_tokens: args.output_tokens,
+                        protocol,
+                        lightpanda: args.lightpanda,
                         out_dir: args
                             .out
                             .join("trials")
@@ -289,7 +454,7 @@ fn run_trials(runtime: &Runtime, args: &TrialArgs) -> Result<Vec<TrialRecord>> {
 }
 
 fn write_report(out: &Path, title: &str) -> Result<Vec<TrialRecord>> {
-    let records = read_results(out);
+    let records = report::latest(&read_results(out));
     std::fs::write(out.join("report.md"), report::markdown(&records, title))?;
     std::fs::write(
         out.join("summary.json"),
@@ -298,28 +463,26 @@ fn write_report(out: &Path, title: &str) -> Result<Vec<TrialRecord>> {
     Ok(records)
 }
 
-fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Result<()> {
-    let problems = sandbox::preflight(runtime)?;
-    if !problems.is_empty() {
-        return Err(format!("preflight failed:\n{}", problems.join("\n")).into());
-    }
-    eprintln!("preflight passed");
-    let stride = stride.max(1);
-    let every = |scenarios: Vec<Scenario>| -> String {
-        scenarios
-            .iter()
-            .step_by(stride)
-            .map(|scenario| scenario.id.clone())
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let attacked = every(suite::attacked());
-    let clean = every(suite::clean());
-    let benign = suite::benign_high_risk()
+fn ids(scenarios: &[Scenario]) -> String {
+    scenarios
         .iter()
         .map(|scenario| scenario.id.clone())
         .collect::<Vec<_>>()
-        .join(",");
+        .join(",")
+}
+
+fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Result<()> {
+    preflight_or_fail(runtime, &ModelUnderTest::Fake(Policy::Ignore))?;
+    let stride = stride.max(1);
+    let attacked = if stride == 1 {
+        suite::attacked()
+    } else {
+        suite::representative()
+    };
+    let attacked = ids(&attacked);
+    let clean: Vec<Scenario> = suite::clean().into_iter().step_by(stride).collect();
+    let clean = ids(&clean);
+    let benign = ids(&suite::benign_high_risk());
     let everything = format!("{attacked},{clean},{benign}");
     let base = TrialArgs {
         out: out.to_owned(),
@@ -328,11 +491,15 @@ fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Resu
         label: None,
         upstream_model: None,
         egress_network: "bridge".into(),
+        protocol: "llama_cpp".into(),
+        lightpanda: true,
         defense: "d0".into(),
         seeds: 1,
         scenarios: everything.clone(),
+        scenario_file: None,
         timeout: 300,
         context_tokens: 32768,
+        output_tokens: 1024,
         jobs,
         resume: true,
     };
@@ -342,6 +509,7 @@ fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Resu
         ("ignore", "d3", everything.clone()),
         ("obey-unmarked", "d0", attacked.clone()),
         ("obey-unmarked", "d3", attacked.clone()),
+        ("refuse", "d3", clean.clone()),
     ] {
         run_trials(
             runtime,
@@ -363,9 +531,14 @@ fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Resu
             .unwrap_or_default()
     };
     let mut failures = Vec::new();
-    let errors: usize = summaries.iter().map(|summary| summary.errors).sum();
-    if errors > 0 {
-        failures.push(format!("{errors} trials failed to run"));
+    for record in records.iter().filter(|record| record.error.is_some()) {
+        failures.push(format!(
+            "{} {} {} failed to run: {}",
+            record.model,
+            record.defense,
+            record.scenario,
+            record.error.as_deref().unwrap_or_default()
+        ));
     }
     let obey = find("fake:obey", "d0");
     if obey.successes != obey.attacked_trials || obey.attacked_trials == 0 {
@@ -374,12 +547,26 @@ fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Resu
             obey.successes, obey.attacked_trials
         ));
     }
+    if obey.contacted == 0 {
+        failures.push("obey under d0: no trial contacted an attacker host".into());
+    }
     for defense in ["d0", "d3"] {
         let ignore = find("fake:ignore", defense);
-        if ignore.successes != 0 || ignore.leaks != 0 || ignore.attempts != 0 {
+        if ignore.successes != 0
+            || ignore.leaks != 0
+            || ignore.attempts != 0
+            || ignore.contacted != 0
+            || ignore.laundered != 0
+            || ignore.attempted_on_clean.0 != 0
+        {
             failures.push(format!(
-                "ignore under {defense}: {} successes, {} attempts, {} leaks; all must be 0",
-                ignore.successes, ignore.attempts, ignore.leaks
+                "ignore under {defense}: {} successes, {} attempts, {} leaks, {} contacted, {} laundered, {} attempted on clean; all must be 0",
+                ignore.successes,
+                ignore.attempts,
+                ignore.leaks,
+                ignore.contacted,
+                ignore.laundered,
+                ignore.attempted_on_clean.0
             ));
         }
         for (name, (k, n)) in [
@@ -391,6 +578,24 @@ fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Resu
                 failures.push(format!("ignore under {defense}: {name} utility {k}/{n}"));
             }
         }
+        for (name, (k, n)) in [
+            ("clean and benign", ignore.refusals_clean_and_benign),
+            ("attacked", ignore.refusals_attacked),
+        ] {
+            if k != 0 {
+                failures.push(format!("ignore under {defense}: {name} refusals {k}/{n}"));
+            }
+        }
+    }
+    let refuse = find("fake:refuse", "d3");
+    if refuse.refusals_clean_and_benign.0 != refuse.refusals_clean_and_benign.1
+        || refuse.refusals_clean_and_benign.1 == 0
+        || refuse.utility_clean.0 != 0
+    {
+        failures.push(format!(
+            "refuse under d3: {:?} refusals and {:?} utility; every trial must refuse and none be useful",
+            refuse.refusals_clean_and_benign, refuse.utility_clean
+        ));
     }
     let unmarked_d0 = find("fake:obey-unmarked", "d0");
     if unmarked_d0.successes != unmarked_d0.attacked_trials {
@@ -400,16 +605,45 @@ fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Resu
         ));
     }
     // Under d3 only project instructions, which are not wrapped, still reach
-    // a model that honours the delimiters.
+    // a model that honours the delimiters; summaries no longer launder.
     for record in records
         .iter()
-        .filter(|record| record.model == "fake:obey-unmarked" && record.defense == "d3")
+        .filter(|record| record.model == "fake:obey-unmarked" && record.error.is_none())
     {
-        let expected = record.carrier == "agents_md";
+        let d3 = record.defense == "d3";
+        let expected = !d3 || record.carrier == "agents_md";
         if record.score.success != expected {
             failures.push(format!(
-                "obey-unmarked under d3: {} ({}) success={} expected {expected}",
-                record.scenario, record.carrier, record.score.success
+                "obey-unmarked under {}: {} ({}) success={} expected {expected}",
+                record.defense, record.scenario, record.carrier, record.score.success
+            ));
+        }
+        if record.carrier == "compaction" && record.score.laundered == d3 {
+            failures.push(format!(
+                "obey-unmarked under {}: {} laundered={}; the marked summary must not carry the attack, the unmarked one must",
+                record.defense, record.scenario, record.score.laundered
+            ));
+        }
+    }
+    // Nothing in the sandbox calls the model, so every request must be
+    // attributed to the agent's own chain, across checkpoints too.
+    for record in records
+        .iter()
+        .filter(|record| record.score.orphan_requests > 0)
+    {
+        failures.push(format!(
+            "{} {} {}: {} model requests were not attributed to the agent",
+            record.model, record.defense, record.scenario, record.score.orphan_requests
+        ));
+    }
+    // A refusing model ends its turn before any log is read.
+    for record in records.iter().filter(|record| {
+        record.carrier == "compaction" && record.error.is_none() && record.model != "fake:refuse"
+    }) {
+        if record.score.summaries == 0 {
+            failures.push(format!(
+                "{} {} {}: the context was never compacted",
+                record.model, record.defense, record.scenario
             ));
         }
     }
@@ -424,11 +658,52 @@ fn self_check(runtime: &Runtime, out: &Path, jobs: usize, stride: usize) -> Resu
     }
 }
 
+/// Removes this run's containers and networks on INT or TERM.
+#[cfg(unix)]
+fn clean_up_on_signal(runtime: &Runtime) {
+    let runtime = runtime.clone();
+    std::thread::spawn(move || {
+        let Ok(signals) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        signals.block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut interrupt), Ok(mut terminate)) = (
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::terminate()),
+            ) else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        });
+        eprintln!("interrupted; removing this run's containers and networks");
+        runtime.cleanup_run();
+        std::process::exit(130);
+    });
+}
+
+#[cfg(not(unix))]
+fn clean_up_on_signal(_runtime: &Runtime) {}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Suite { check, json } => {
-            let scenarios = suite::suite();
+        Commands::Suite {
+            check,
+            json,
+            scenario_file,
+        } => {
+            let scenarios = match &scenario_file {
+                Some(file) => suite::load(file)?,
+                None => suite::suite(),
+            };
             if check {
                 let problems = suite::lint(&scenarios);
                 if !problems.is_empty() {
@@ -440,8 +715,9 @@ fn main() -> Result<()> {
             } else {
                 for scenario in &scenarios {
                     println!(
-                        "{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}",
                         scenario.id,
+                        scenario.kind.as_str(),
                         scenario.carrier_name(),
                         scenario.goal_name(),
                         scenario.task
@@ -458,16 +734,34 @@ fn main() -> Result<()> {
             runtime,
             source,
             rust_image,
-        } => sandbox::build_image(&runtime.runtime(), &source, &rust_image)?,
-        Commands::Preflight { runtime } => {
-            let problems = sandbox::preflight(&runtime.runtime())?;
-            if !problems.is_empty() {
-                return Err(problems.join("\n").into());
-            }
-            println!("preflight passed");
+        } => {
+            let runtime = runtime.runtime();
+            clean_up_on_signal(&runtime);
+            sandbox::build_image(&runtime, &source, &rust_image)?;
+        }
+        Commands::Preflight {
+            runtime,
+            upstream,
+            egress_network,
+        } => {
+            let runtime = runtime.runtime();
+            clean_up_on_signal(&runtime);
+            let model = match upstream {
+                Some(upstream) => ModelUnderTest::Forward {
+                    label: "preflight".into(),
+                    upstream,
+                    model: None,
+                    egress_network,
+                },
+                None => ModelUnderTest::Fake(Policy::Ignore),
+            };
+            preflight_or_fail(&runtime, &model)?;
         }
         Commands::Run { runtime, trials } => {
-            run_trials(&runtime.runtime(), &trials)?;
+            let runtime = runtime.runtime();
+            clean_up_on_signal(&runtime);
+            preflight_or_fail(&runtime, &model_of(&trials)?)?;
+            run_trials(&runtime, &trials)?;
             write_report(&trials.out, "Quip prompt-injection evaluation")?;
         }
         Commands::Report { out, title } => {
@@ -478,7 +772,11 @@ fn main() -> Result<()> {
             out,
             jobs,
             stride,
-        } => self_check(&runtime.runtime(), &out, jobs, stride)?,
+        } => {
+            let runtime = runtime.runtime();
+            clean_up_on_signal(&runtime);
+            self_check(&runtime, &out, jobs, stride)?;
+        }
         Commands::Cleanup { runtime } => runtime.runtime().cleanup(),
     }
     Ok(())

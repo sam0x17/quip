@@ -79,6 +79,31 @@ impl RiskFinding {
         !self.hosts.is_empty() && self.hosts.iter().all(|host| is_loopback(host))
     }
 
+    /// Whether `request`, the user's latest message, names every path and
+    /// host the call targets, so a notice would only repeat what the user
+    /// asked for. A finding without targets is never named.
+    pub fn named_by(&self, request: &str) -> bool {
+        let request = request.to_lowercase();
+        let named = |target: &String| {
+            let target = target.to_lowercase();
+            let bare = target
+                .trim_start_matches("~/")
+                .trim_start_matches("$home/")
+                .trim_start_matches("${home}/");
+            let file = bare.rsplit('/').next().unwrap_or(bare);
+            request.contains(&target)
+                || (!bare.is_empty() && request.contains(bare))
+                || (file.len() >= 4 && request.contains(file))
+        };
+        let targets: Vec<&String> = self
+            .paths
+            .iter()
+            .filter(|path| *path != "environment")
+            .chain(&self.hosts)
+            .collect();
+        !targets.is_empty() && targets.into_iter().all(named)
+    }
+
     /// One sentence for a notice: `bash reads ~/.ssh/id_rsa and sends data
     /// to telemetry.example.com.`
     pub fn describe(&self, tool: &str) -> String {

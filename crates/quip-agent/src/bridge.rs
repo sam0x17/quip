@@ -330,16 +330,27 @@ pub fn prepare_request(
                         if text.is_empty() && !images.is_empty() {
                             text.push_str("(image)");
                         }
-                        budget.text(256)?;
+                        let before = text.len();
                         text =
                             untrusted::wrap(&id, &source, note.as_deref(), marking.datamark, &text);
+                        // The header, footer and any datamarks, as built.
+                        budget.text(text.len().saturating_sub(before))?;
                         if !images.is_empty() {
                             let image_id = marking.key.id(&node, 1);
-                            image_frame = Some(ImageFrame {
+                            let frame = ImageFrame {
                                 header: untrusted::header(&image_id, &source, None, false),
                                 footer: untrusted::footer(&image_id),
-                            });
+                            };
+                            budget.text(frame.header.len() + frame.footer.len())?;
+                            image_frame = Some(frame);
                         }
+                    } else if provenance.origin == MessageOrigin::Mail
+                        && let Some(bodies) = projection.mail_bodies.get(&index)
+                    {
+                        let node = content_node(&nodes, index, provenance);
+                        let before = text.len();
+                        text = wrap_mail_bodies(&text, bodies, marking, &node);
+                        budget.text(text.len().saturating_sub(before))?;
                     }
                     if !references.is_empty() {
                         if !text.is_empty() {
@@ -441,7 +452,6 @@ fn wrap_user_content(
         let id = marking
             .key
             .id(node, u32::try_from(part).unwrap_or(u32::MAX));
-        budget.text(256)?;
         // A user shell result keeps its command line outside the wrapper.
         let (outside, data) = match provenance.origin {
             MessageOrigin::UserShell => match text.split_once('\n') {
@@ -466,12 +476,50 @@ fn wrap_user_content(
             marking.datamark,
             &data,
         );
+        let before = text.len();
         *text = match outside {
             Some(line) => format!("{line}\n{wrapped}"),
             None => wrapped,
         };
+        // The header and footer as built, not an estimate.
+        budget.text(text.len().saturating_sub(before))?;
     }
     Ok(())
+}
+
+/// Encloses each data body of a mail message in its own wrapper
+/// (`source="mail"`), leaving Quip's headers, the reply call and the
+/// authority line outside. Ranges that do not fit the text are skipped.
+fn wrap_mail_bodies(
+    text: &str,
+    bodies: &[std::ops::Range<usize>],
+    marking: &Marking,
+    node: &str,
+) -> String {
+    let mut out = text.to_owned();
+    for (part, range) in bodies.iter().enumerate().rev() {
+        if range.end > out.len()
+            || range.start >= range.end
+            || !out.is_char_boundary(range.start)
+            || !out.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        let id = marking
+            .key
+            .id(node, u32::try_from(part + 1).unwrap_or(u32::MAX));
+        let body = out[range.clone()].trim_end_matches('\n').to_owned();
+        let trailing = &out[range.start + body.len()..range.end].to_owned();
+        let wrapped = untrusted::wrap(
+            &id,
+            &DataSource::new("mail", None),
+            None,
+            marking.datamark,
+            &body,
+        );
+        out.replace_range(range.clone(), &format!("{wrapped}{trailing}"));
+    }
+    out
 }
 
 /// Neutralises control-token spellings in every string of a request.
@@ -620,14 +668,41 @@ pub struct StoredArtifacts(pub Arc<BlobStore>);
 
 /// Compaction uses the same transport as normal inference. Admission remains
 /// the runtime caller's responsibility; dropping preparation drops this stream.
-pub struct OpenAiSummarizer<'a>(pub &'a OpenAiProvider);
+pub struct OpenAiSummarizer<'a> {
+    pub provider: &'a OpenAiProvider,
+    /// Whether `[security]` marks data: the summarizer's input is then
+    /// wrapped by the caller and control tokens are neutralised here.
+    pub marks: bool,
+    /// Control-token spellings neutralised in every summary request string,
+    /// as in agent requests.
+    pub control_tokens: Option<&'static [&'static str]>,
+}
+
+impl<'a> OpenAiSummarizer<'a> {
+    pub fn new(provider: &'a OpenAiProvider) -> Self {
+        Self {
+            provider,
+            marks: false,
+            control_tokens: None,
+        }
+    }
+
+    /// Neutralises the provider's control tokens when `marks` is set.
+    pub fn marking(mut self, marks: bool) -> Self {
+        self.marks = marks;
+        self.control_tokens = marks
+            .then(|| self.provider.profile().control_tokens)
+            .flatten();
+        self
+    }
+}
 
 impl SummaryProvider for OpenAiSummarizer<'_> {
     async fn summarize(
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        summarize(self.0, request, &mut None).await
+        summarize(self.provider, request, &mut None, self.control_tokens).await
     }
 }
 
@@ -639,6 +714,7 @@ pub(crate) struct InTurnSummarizer<'a> {
     provider: &'a OpenAiProvider,
     /// The latest request's transient failure, if it had one.
     pub(crate) transient: Option<ModelError>,
+    control_tokens: Option<&'static [&'static str]>,
 }
 
 impl<'a> InTurnSummarizer<'a> {
@@ -646,7 +722,16 @@ impl<'a> InTurnSummarizer<'a> {
         Self {
             provider,
             transient: None,
+            control_tokens: None,
         }
+    }
+
+    /// Neutralises the provider's control tokens when `marks` is set.
+    pub(crate) fn marking(mut self, marks: bool) -> Self {
+        self.control_tokens = marks
+            .then(|| self.provider.profile().control_tokens)
+            .flatten();
+        self
     }
 }
 
@@ -656,17 +741,20 @@ impl SummaryProvider for InTurnSummarizer<'_> {
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
         let mut failed = None;
-        let result = summarize(self.provider, request, &mut failed).await;
+        let result = summarize(self.provider, request, &mut failed, self.control_tokens).await;
         self.transient = failed.filter(ModelError::is_transient);
         result
     }
 }
 
-/// `failed` receives the model error behind a provider failure.
+/// `failed` receives the model error behind a provider failure. With
+/// `control_tokens`, their spellings are neutralised in every string of the
+/// request, so a file cannot forge a turn of the summarizer's prompt.
 async fn summarize(
     provider: &OpenAiProvider,
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
+    control_tokens: Option<&'static [&'static str]>,
 ) -> Result<SummaryResponse, SummaryFailure> {
     if !request.tools.is_empty() {
         return Err(SummaryFailure::InvalidRequest(
@@ -687,7 +775,7 @@ async fn summarize(
     if let Some(focus) = request.focus {
         messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
     }
-    let request = CompletionRequest {
+    let mut request = CompletionRequest {
         messages,
         tools: Vec::new(),
         reasoning: provider
@@ -697,6 +785,9 @@ async fn summarize(
         sampling: None,
         max_output_tokens: Some(max_output_tokens),
     };
+    if let Some(tokens) = control_tokens {
+        neutralize_request(&mut request, tokens);
+    }
     let mut fail = |error: ModelError| {
         *failed = Some(error.clone());
         summary_failure(error)

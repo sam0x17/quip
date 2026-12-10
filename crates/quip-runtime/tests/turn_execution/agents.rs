@@ -167,11 +167,15 @@ fn mail_entries(content: &str) -> Vec<(Value, String)> {
     let record: Value = serde_json::from_str(json).unwrap();
     assert_eq!(record["format"], 2, "{content}");
     // Each message is its numbered header, how to reply, then its body
-    // indented by three spaces.
+    // indented by three spaces. An agent's body is data, wrapped in
+    // `<untrusted-ID source="mail">` delimiters on lines of their own.
     let mut entries: Vec<Vec<&str>> = Vec::new();
     for line in text.lines() {
         if line.starts_with("You owe answers to:") {
             break;
+        }
+        if line.starts_with("<untrusted-") || line.starts_with("</untrusted-") {
+            continue;
         }
         let numbered = line
             .split_once(". ")

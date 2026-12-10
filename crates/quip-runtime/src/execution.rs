@@ -136,6 +136,22 @@ impl ExecutionConfig {
         }
     }
 
+    /// An external endpoint's profile for its configured wire format. A
+    /// llama.cpp server gets the managed backend's request fields; images are
+    /// still charged conservatively, since Quip does not pin that server.
+    pub(crate) fn external_profile_for(
+        model: &str,
+        protocol: crate::settings::ExternalProtocol,
+    ) -> ProviderProfile {
+        match protocol {
+            crate::settings::ExternalProtocol::OpenAi => Self::external_profile(model),
+            crate::settings::ExternalProtocol::LlamaCpp => ProviderProfile {
+                image_tokens: ImageTokenProfile::Qwen4Conservative,
+                ..ProviderProfile::qwen_llama_cpp(model)
+            },
+        }
+    }
+
     /// The managed oMLX server, whose image preprocessing Quip pins.
     #[cfg(test)]
     pub(crate) fn omlx_with_endpoint(

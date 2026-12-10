@@ -130,6 +130,7 @@ pub(crate) async fn run(
     {
         app.apply_appearance(snapshot.draft.appearance);
     }
+    app.refresh_security();
     let mut palette = Probe::query();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
@@ -536,6 +537,16 @@ impl App {
         });
     }
 
+    /// Reads `[security]` so its notice toggles apply from the next prompt,
+    /// as the runtime applies them from the next model request.
+    fn refresh_security(&mut self) {
+        if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths)
+            && let Some(security) = source.security(paths)
+        {
+            self.transcript.set_security(security);
+        }
+    }
+
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
@@ -565,6 +576,7 @@ impl App {
             if let Some(appearance) = appearance {
                 self.apply_appearance(appearance);
             }
+            self.refresh_security();
             self.notice(safe_text(&outcome.message));
         }
         true
@@ -1527,6 +1539,7 @@ impl App {
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
+        self.refresh_security();
         let text = self.editor.text().to_owned();
         if text.trim().is_empty() {
             return false;

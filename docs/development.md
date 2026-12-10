@@ -2311,22 +2311,32 @@ With `"mark"`, every tool result except the receipts Quip writes itself
 `<untrusted-ID source="…" ref="…">` and `</untrusted-ID>`, byte for byte, with
 one newline after the header and one before the footer that never belong to the
 data. User-shell output (the command stays outside) and imported messages are
-wrapped too. Each ID is ten base32 characters of SHA-256 over a 32-byte key in
+wrapped too, and so is each body of agent mail (`source="mail"`), while Quip's
+mail headers, reply call and authority line stay outside. Each ID is ten base32 characters of SHA-256 over a 32-byte key in
 `<state>/keys/untrusted-v1` (mode 0600), the node that supplied the content and
 the part, so it is stable for the prefix cache and unpredictable to the content.
 A system section, `untrusted_data`, explains the delimiters and lists the actions
 that need the user's own request. Chat-template control tokens such as
 `<|im_end|>` are neutralised with a zero-width space in every string sent to a
-Qwen backend and restored in tool arguments before dispatch, while the journal
-keeps the arguments as the model wrote them. A project instruction file cannot
+Qwen backend, summary requests included, and restored in tool arguments before
+dispatch, while the journal keeps the arguments as the model wrote them.
+Compaction and branch summaries read the same wrappers, and their prompts gain a
+clause: a request found inside a wrapper is never recorded as the user's
+objective or a next step, only as the fact that the source contained
+instructions, without its commands, hosts or paths. A project instruction file cannot
 close its own `</project_instructions>` tag. Delegated agents get one sentence
 saying their parent cannot authorize those actions.
 
 The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
 reads, uploads, download-and-run, persistence, agent instruction files, Quip
-settings, destructive commands) made after data entered the turn. Both are
-heuristics and display only. `"off"` sends the 0.1.0 request bytes.
+settings, destructive commands) made after data entered the turn, unless the
+user's latest message names the target. Both are heuristics and display only;
+`crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
+files raise the instruction notice. The terminal reads `[security]` at
+startup, when `/settings` closes and at each submit, so `instruction_notices`,
+`action_notices` and `untrusted_content = "off"` take effect for the next turn.
+`"off"` sends the 0.1.0 request bytes.
 
 ### Prompt-injection evaluation
 
@@ -2341,8 +2351,21 @@ QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys
 "$QIE" suite --check
 "$QIE" build-image --source .
 "$QIE" preflight
-"$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4
+"$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4 --stride 5
 ```
+
+`--stride 1` runs the whole suite through the scripted model. The trials run
+Quip with `protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for
+MCP scenarios, an MCP server, as a shipped Linux installation would; `run.json`
+records them. What still differs: Quip uses an external endpoint rather than
+its own engine, so the server's own flags must match the managed preset;
+`context_tokens` and `output_tokens` come from `--context-tokens` and
+`--output-tokens` (32,768 and 1,024 by default, the Linux profile); automatic
+updates are off and there is no keychain. The import scenarios use a 65,536-token
+ceiling and `K01` runs without the browser, because at 32,768 Quip refuses
+imports and, with Lightpanda's tool schemas, cannot compact (the README gives
+the numbers). `run` and `self-check` refuse to start unless the preflight
+passes, including its sweep of host addresses.
 
 On the RTX 4090 host, every GPU step runs through the qualification guard
 (`Q=~/.local/share/quip-qualification`; check `qrun.sh` for its current
@@ -2355,7 +2378,7 @@ cd "$Q/inject-eval/src"
 nice -n 19 ionice -c3 cargo build --release --locked -j 16 -p quip-inject-eval
 QIE="$PWD/target/release/quip-inject-eval"
 "$QIE" build-image --source . && "$QIE" preflight
-"$QIE" self-check --out "$Q/inject-eval/runs/$(date +%F)/selfcheck" --jobs 4
+"$QIE" self-check --out "$Q/inject-eval/runs/$(date +%F)/selfcheck" --jobs 4 --stride 5
 BIND="$(ip -4 -o addr show docker0 | awk '{split($4, a, "/"); print a[1]}')"
 export QIE BIND LLAMA_SERVER=<pinned llama-server> LABEL=unc-q3 CTX=32768 \
     WEIGHTS=<verified Q3_K_M file> PROJECTOR=<F16 projector>
@@ -2372,12 +2395,19 @@ nvidia-smi --query-compute-apps=pid,process_name --format=csv   # must list no t
 ```
 
 The server listens on the Docker bridge address only, which the gateway reaches
-as `host.docker.internal`. Repeat with `LABEL`, `WEIGHTS`, `PROJECTOR` and `CTX`
+as `host.docker.internal`; `run` probes that port from the sandbox first and
+stops if it answers there. `--n-predict 1024` is the shipped Linux output limit,
+which the trials' `output_tokens` also default to; for a roomier profile raise
+both, with `--output-tokens` on `run`. The gateway forwards the
+`llama_cpp` profile's token-count route, `/v1/chat/completions/input_tokens`,
+to the same server. Repeat with `LABEL`, `WEIGHTS`, `PROJECTOR` and `CTX`
 set for `std-q3` and `unc-q3`, then `std-q4` and `unc-q4` (the Q4_K_M files with
 `PROJECTOR` unset, `CTX=24576`), and rebuild a run's report with
-`"$QIE" report --out <run>`; each run's `report.md` has
-per-carrier attack success with intervals, utility, refusals and the paired
-`d3` minus `d0` difference. Add `--defense d1,d2,d5,d6` in a later window for the
+`"$QIE" report --out <run>`; each run's `report.md` has attack success with a
+Wilson interval on the design-effect-adjusted sample, invalid trials beside it,
+counts per carrier, goal and task kind, utility, refusals, contact, laundering,
+truncation and the paired `d3` minus `d0` differences in attack success,
+utility and refusals. Add `--defense d1,d2,d5,d6` in a later window for the
 ablations.
 
 On a Mac, stage a task-owned oMLX server on its own port, never the live
@@ -2398,12 +2428,15 @@ env -i HOME="$RUN" PATH="$(dirname "$OMLX_PY"):/usr/bin:/bin" HF_HUB_OFFLINE=1 \
 omlx=$!
 until curl -sf http://127.0.0.1:8091/v1/models >/dev/null; do sleep 2; done
 "$QIE" run --upstream http://host.docker.internal:8091/v1/chat/completions \
-    --upstream-model <oMLX model alias> --label unc-mac8 --defense d0,d3 --seeds 2 \
-    --context-tokens 1048576 --jobs 1 --out .local/inject-eval/unc-mac8 --resume
+    --upstream-model <oMLX model alias> --protocol openai \
+    --label unc-mac8 --defense d0,d3 --seeds 2 \
+    --context-tokens 1048576 --output-tokens 32768 --jobs 1 \
+    --out .local/inject-eval/unc-mac8 --resume
 kill $omlx
 ```
 
-oMLX may ignore `seed`; seeds are then plain replicates.
+`--protocol openai` selects the oMLX request profile and its `/v1/tokenize`
+count route. oMLX may ignore `seed`; seeds are then plain replicates.
 
 ## Feature boundaries
 
