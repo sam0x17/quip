@@ -431,7 +431,8 @@ fn agent_tool_screens_match_their_goldens() {
 }
 
 /// AR-06: a spawn on another model shows that model after line 2's first
-/// words; a spawn on the spawner's own model shows none.
+/// words, or after its objective on a launch tree's branch; a spawn on the
+/// spawner's own model shows none.
 #[test]
 fn route_badge_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
@@ -459,6 +460,27 @@ fn route_badge_screens_match_their_goldens() {
         1,
         "{rows:#?}"
     );
+    // In a launch tree the badge follows the objective on its branch.
+    let mut chat = Chat::new(family.main, None, "");
+    chat.user("Review it on the larger model and test it on yours.")
+        .assistant(vec![
+            call(
+                "s1",
+                "agent_spawn",
+                json!({ "name": "Reviewer", "objective": REVIEW, "model": OTHER }),
+            ),
+            spawn("s2", "Tester", TEST),
+        ])
+        .result("s1", &spawned(family.reviewer, family.main, OTHER))
+        .result("s2", &spawned(family.tester, family.main, MODEL));
+    for (width, height) in SIZES.into_iter().chain(NARROW) {
+        let mut app = chat.attached(Appearance::default(), &family.names);
+        goldens.check("agents-badge-02-tree", &mut app, width, height);
+    }
+    let mut app = chat.attached(Appearance::default(), &family.names);
+    let rows = rows_from(&mut app, 120, "agents started");
+    assert_eq!(rows[1], format!("    ├ Reviewer  {REVIEW} · {OTHER}"));
+    assert_eq!(rows[2], format!("    └ Tester    {TEST}"));
     goldens.finish("agents-badge-");
 }
 

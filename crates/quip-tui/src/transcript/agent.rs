@@ -39,6 +39,9 @@ const TEXT_LIMIT: usize = 8 * 1024;
 const NAME_LIMIT: usize = 64;
 /// The widest name column of a launch tree.
 const TREE_NAME_COLUMNS: usize = 16;
+/// The columns a branch's objective is cut to before its route badge is
+/// dropped.
+const MIN_OBJECTIVE: usize = 8;
 /// The lines a question's body shows under its row: Pi's failure cap.
 const QUESTION_LINES: usize = 10;
 /// The largest result a receipt is read from.
@@ -721,13 +724,15 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
 
 /// A row's parts, fitted to the columns it has: the lead is kept, the tail
 /// is cut with `…`, `after` follows the tail, and the optional parts after
-/// it are dropped first, in order.
+/// it are dropped in order: before the tail is cut, or, with `tail_min`,
+/// once the tail is cut to that many columns.
 #[derive(Default)]
 struct Fit {
     lead: Vec<Span<'static>>,
     tail: Option<Span<'static>>,
     after: Vec<Span<'static>>,
     optional: Vec<Vec<Span<'static>>>,
+    tail_min: Option<usize>,
 }
 
 impl Fit {
@@ -736,9 +741,10 @@ impl Fit {
         let columns = usize::from(width.max(1)) - if pad { 2 } else { 0 };
         let width_of = |spans: &[Span<'_>]| spans.iter().map(Span::width).sum::<usize>();
         let tail = self.tail.as_ref().map_or(0, Span::width);
+        let kept = self.tail_min.map_or(tail, |min| tail.min(min));
         let fixed = width_of(&self.lead) + width_of(&self.after);
         let mut optional: usize = self.optional.iter().map(|part| width_of(part)).sum();
-        while fixed + optional + tail > columns && !self.optional.is_empty() {
+        while fixed + optional + kept > columns && !self.optional.is_empty() {
             optional -= width_of(&self.optional.remove(0));
         }
         let room = columns.saturating_sub(fixed + optional);
@@ -826,17 +832,8 @@ fn spawn_block(rows: &mut Rows, width: u16, call: &CallView<'_>) {
         ..Fit::default()
     }
     .push(rows, width);
-    let child = match call.receipt() {
-        Some(Receipt::Agent { model, .. }) => model.as_ref(),
-        _ => None,
-    }
-    .or(model.as_ref());
-    let badge = child.filter(|child| {
-        call.spawner
-            .is_some_and(|spawner| spawner != child.as_str())
-    });
     let mut optional = Vec::new();
-    if let Some(badge) = badge {
+    if let Some(badge) = badge(call, model.as_ref()) {
         optional.push(vec![styles.text(format!(" · {badge}"))]);
     }
     optional.push(vec![styles.text(format!(" · {MANAGE}"))]);
@@ -849,8 +846,23 @@ fn spawn_block(rows: &mut Rows, width: u16, call: &CallView<'_>) {
     .push(rows, width);
 }
 
+/// The route badge of a spawn: the child's model, as recorded or else as
+/// asked, when it is not the spawner's.
+fn badge<'a>(call: &'a CallView<'_>, asked: Option<&'a String>) -> Option<&'a String> {
+    let child = match call.receipt() {
+        Some(Receipt::Agent { model, .. }) => model.as_ref(),
+        _ => None,
+    }
+    .or(asked);
+    child.filter(|child| {
+        call.spawner
+            .is_some_and(|spawner| spawner != child.as_str())
+    })
+}
+
 /// `⏺ 2 agents started (/agents to manage)`, then each child's name and
-/// objective on a branch of the tree.
+/// objective on a branch of the tree, with its route badge after the
+/// objective, which is cut first.
 fn launch_tree(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
     let styles = Styles::of(rows);
     Fit {
@@ -863,25 +875,29 @@ fn launch_tree(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
         ..Fit::default()
     }
     .push(rows, width);
-    let children: Vec<(String, String)> = calls
+    let children: Vec<(String, String, Option<&String>)> = calls
         .iter()
         .map(|call| match call.agent() {
             Some(AgentCall::Spawn {
-                name, objective, ..
+                name,
+                objective,
+                model,
+                ..
             }) => (
                 cut(name.as_deref().unwrap_or("Agent"), TREE_NAME_COLUMNS),
                 first_line(objective),
+                badge(call, model.as_ref()),
             ),
-            _ => ("Agent".into(), String::new()),
+            _ => ("Agent".into(), String::new(), None),
         })
         .collect();
     let column = children
         .iter()
-        .map(|(name, _)| unicode_width::UnicodeWidthStr::width(name.as_str()))
+        .map(|(name, ..)| unicode_width::UnicodeWidthStr::width(name.as_str()))
         .max()
         .unwrap_or(0)
         + 2;
-    for (index, (name, objective)) in children.iter().enumerate() {
+    for (index, (name, objective, badge)) in children.iter().enumerate() {
         let branch = if index + 1 == children.len() {
             "└ "
         } else {
@@ -896,6 +912,11 @@ fn launch_tree(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
                 styles.text(" ".repeat(padding)),
             ],
             tail: Some(styles.text(objective.clone())),
+            optional: badge
+                .iter()
+                .map(|badge| vec![styles.text(format!(" · {badge}"))])
+                .collect(),
+            tail_min: Some(MIN_OBJECTIVE),
             ..Fit::default()
         }
         .push(rows, width);

@@ -906,7 +906,9 @@ a launch block, `⏺ Reviewer(<the objective's first line>)` over `⎿  Started
 in the background · /agents to manage`, with the child's model between the two
 when it is not the model that made the call. Spawns of one message share a
 launch tree, `⏺ 2 agents started (/agents to manage)`, with each child's name
-and objective on a branch. While a later spawn of the message is still
+and objective on a branch, and after the objective the child's model when it
+is not the spawner's; the objective is cut to eight columns before that model
+is dropped. While a later spawn of the message is still
 starting, the spawns before it that have started wait below the drawn rows
 with the running calls, each as its launch block, so the tree is drawn once,
 complete. Spawns of separate messages are separate blocks even with nothing

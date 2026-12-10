@@ -395,6 +395,55 @@ fn the_route_badge_shows_only_a_model_other_than_the_spawners() {
             "   ⎿  Started in the background · /agents to manage".to_owned(),
         ]
     );
+
+    // In a launch tree the badge follows the branch's objective, which is
+    // cut first, to eight columns, before the badge is dropped.
+    let mut chat = Chat::default();
+    chat.user("Review it on the larger model and test it on yours.")
+        .assistant(vec![
+            call(
+                "s1",
+                "agent_spawn",
+                json!({ "name": "Reviewer", "objective": REVIEW, "model": OTHER }),
+            ),
+            spawn("s2", "Tester", TEST),
+        ])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, OTHER, "pending"),
+            false,
+        )
+        .result(
+            "s2",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    for (width, reviewer, tester) in [
+        (
+            120,
+            format!("    ├ Reviewer  {REVIEW} · {OTHER}"),
+            format!("    └ Tester    {TEST}"),
+        ),
+        (
+            60,
+            format!("    ├ Reviewer  Review the migration in cra… · {OTHER}"),
+            "    └ Tester    Run the store tests and report failures".to_owned(),
+        ),
+        (
+            40,
+            format!("    ├ Reviewer  Review… · {OTHER}"),
+            "    └ Tester    Run the store tests an…".to_owned(),
+        ),
+        (
+            39,
+            "    ├ Reviewer  Review the migration…".to_owned(),
+            "    └ Tester    Run the store tests a…".to_owned(),
+        ),
+    ] {
+        let rows = shown(&mut transcript, width, "agents started");
+        assert_eq!(rows[1..], [reviewer, tester], "at {width}");
+    }
 }
 
 /// 4.8: line 1 is cut to one row with `…`; line 2 drops the badge, then
