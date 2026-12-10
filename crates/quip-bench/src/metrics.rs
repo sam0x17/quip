@@ -8,9 +8,12 @@
 //! hosts, shells) are measured separately and reported as excluded, by
 //! command name.
 //!
-//! Linux values come from `/proc/<pid>/smaps_rollup`, `status` and `stat`.
-//! The `/proc` readers take the directory as an argument, so they are tested
-//! on every platform against captured files.
+//! macOS values come from `proc_pid_rusage` (`RUSAGE_INFO_V4`): the physical
+//! footprint, resident size, lifetime maximum footprint, and user and system
+//! time in Mach ticks, converted with `hw.tbfrequency`. Linux values come from
+//! `/proc/<pid>/smaps_rollup`, `status` and `stat`. The `/proc` readers take
+//! the directory as an argument, so they are tested on every platform against
+//! captured files.
 
 use crate::{Error, report};
 use std::{fs, path::Path, time::Duration};
@@ -155,7 +158,55 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use libproc::{
+        libproc::pid_rusage::{RUsageInfoV4, pidrusage},
+        processes::{ProcFilter, pids_by_type},
+    };
+    use std::sync::OnceLock;
+
+    /// `hw.tbfrequency`: Mach ticks per second (24 MHz on Apple silicon,
+    /// 10^9 on Intel, whose ticks are nanoseconds).
+    fn timebase() -> Option<u64> {
+        static FREQUENCY: OnceLock<Option<u64>> = OnceLock::new();
+        *FREQUENCY.get_or_init(|| crate::hostinfo::sysctl_number("hw.tbfrequency"))
+    }
+
+    pub(super) fn sample(pid: u32) -> Result<ProcessSample, Error> {
+        let raw = i32::try_from(pid).map_err(|_| gone(pid))?;
+        let usage = pidrusage::<RUsageInfoV4>(raw).map_err(|_| gone(pid))?;
+        let time = |ticks: u64| mach_ticks(ticks, timebase()?);
+        Ok(ProcessSample {
+            pid,
+            phys_footprint: Some(usage.ri_phys_footprint),
+            rss: Some(usage.ri_resident_size),
+            peak: Some(usage.ri_lifetime_max_phys_footprint),
+            user_time: time(usage.ri_user_time),
+            system_time: time(usage.ri_system_time),
+            ..ProcessSample::default()
+        })
+    }
+
+    pub(super) fn command_name(pid: u32) -> Option<String> {
+        let name = libproc::proc_pid::name(i32::try_from(pid).ok()?).ok()?;
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub(super) fn children(pid: u32) -> Vec<u32> {
+        let mut children: Vec<u32> = pids_by_type(ProcFilter::ByParentProcess { ppid: pid })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|child| *child != 0 && *child != pid)
+            .collect();
+        children.sort_unstable();
+        children.dedup();
+        children
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
 
@@ -170,6 +221,12 @@ mod platform {
     pub(super) fn children(_: u32) -> Vec<u32> {
         Vec::new()
     }
+}
+
+/// Mach ticks as a duration: ticks × 10^9 / `frequency`.
+pub fn mach_ticks(ticks: u64, frequency: u64) -> Option<Duration> {
+    let nanos = u128::from(ticks) * 1_000_000_000 / u128::from(frequency.max(1));
+    (frequency > 0).then(|| Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)))
 }
 
 /// Reads one process from a `/proc` directory. `smaps_rollup` is optional
@@ -511,8 +568,28 @@ Threads:\t9
     /// Measures this test process and a child it starts, on the platforms
     /// that report them.
     #[test]
+    fn mach_ticks_convert_with_the_timebase() {
+        // Apple silicon: 24 MHz.
+        assert_eq!(
+            mach_ticks(36_000_000, 24_000_000),
+            Some(Duration::from_millis(1_500))
+        );
+        assert_eq!(mach_ticks(1, 24_000_000), Some(Duration::from_nanos(41)));
+        // Intel: ticks are nanoseconds.
+        assert_eq!(
+            mach_ticks(2_500, 1_000_000_000),
+            Some(Duration::from_nanos(2_500))
+        );
+        assert_eq!(mach_ticks(5, 0), None);
+        assert_eq!(
+            mach_ticks(u64::MAX, 1),
+            Some(Duration::from_nanos(u64::MAX))
+        );
+    }
+
+    #[test]
     fn this_process_and_its_children_are_measured() {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return;
         }
         let mut child = std::process::Command::new("sleep")

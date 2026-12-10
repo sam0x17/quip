@@ -53,5 +53,7 @@ tokio.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Process footprint, CPU time and children.
+libproc = "0.15.0"
 # Memory pressure and the timebase, read without starting a process.
 sysctl = "0.7.1"
