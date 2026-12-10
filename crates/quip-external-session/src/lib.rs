@@ -13,6 +13,7 @@ mod civil;
 pub mod claude;
 pub mod codex;
 mod de;
+pub mod fs;
 pub mod lines;
 pub mod sanitize;
 pub mod scan;
