@@ -7,11 +7,13 @@
 
 mod groups;
 mod native;
+pub mod notices;
 pub mod pi;
 mod system;
 
 pub use groups::MessageGroup;
 pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
+pub use notices::ImportNotice;
 pub use system::SystemState;
 
 use quip_types::{Message, Role, UserShellResult};

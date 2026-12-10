@@ -4,7 +4,11 @@
 //! checkpoint with a compare-and-swap against `source_revision`. Dropping the
 //! preparation future cancels its in-flight summary future and creates no result.
 
-use crate::context::{NativeProjection, SystemState, compaction_message, user_shell_message};
+use crate::context::{
+    NativeProjection, SystemState, compaction_message,
+    notices::{split_import_notices, with_import_notices},
+    user_shell_message,
+};
 use quip_store::BlobStore;
 use quip_types::{
     BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
@@ -479,6 +483,7 @@ pub struct CompactionPlan<'a> {
     pub maximum_summary_tokens: u64,
     messages: &'a [Message],
     previous_summary: &'a str,
+    import_notices: Vec<String>,
     system_checkpoint: SystemPatch,
     blob_store: Option<&'a BlobStore>,
     instructions: Option<&'a str>,
@@ -490,6 +495,11 @@ impl<'a> CompactionPlan<'a> {
     }
     pub fn previous_summary(&self) -> &'a str {
         self.previous_summary
+    }
+    /// Import start notices the checkpoint covers; the prepared summary
+    /// starts with them verbatim.
+    pub fn import_notices(&self) -> &[String] {
+        &self.import_notices
     }
     /// Deferred bodies are verified only when their source is reached. Retained
     /// messages and later chunks are not opened while constructing the plan.
@@ -538,15 +548,18 @@ pub fn estimate_messages_for_context(messages: &[Message], replay_thinking: bool
     TokenEstimate::new(
         messages
             .iter()
-            .map(|message| {
-                let bytes = Fragments::messages(std::slice::from_ref(message))
-                    .with_replay_thinking(replay_thinking)
-                    .map(|piece| piece.byte_length())
-                    .fold(0_u64, u64::saturating_add);
-                byte_tokens(bytes)
-            })
+            .map(|message| byte_tokens(message_bytes(message, replay_thinking)))
             .fold(0_u64, u64::saturating_add),
     )
+}
+
+/// The bytes of one message as the estimate renders it, which every token
+/// counter in [`crate::context::counters`] starts from.
+pub fn message_bytes(message: &Message, replay_thinking: bool) -> u64 {
+    Fragments::messages(std::slice::from_ref(message))
+        .with_replay_thinking(replay_thinking)
+        .map(|piece| piece.byte_length())
+        .fold(0_u64, u64::saturating_add)
 }
 
 fn summary_fixed_tokens() -> u64 {
@@ -624,10 +637,22 @@ pub fn plan_compaction<'a>(
     if count == 0 {
         return Ok(None);
     }
+    // Start notices the checkpoint may have to keep are charged up front.
+    let all_notices: Vec<&str> = projection
+        .import_notices
+        .iter()
+        .map(|notice| notice.text.as_str())
+        .collect();
+    let notice_tokens = if all_notices.is_empty() {
+        0
+    } else {
+        estimate_text(&with_import_notices(&all_notices, "")).tokens
+    };
     let available = policy
         .trigger_tokens()
         .checked_sub(fixed.total())
         .and_then(|value| value.checked_sub(estimate_messages(&[compaction_message("")]).tokens))
+        .and_then(|value| value.checked_sub(notice_tokens))
         .ok_or(CompactionError::FixedContextTooLarge)?;
     let summary_room = policy
         .context_window
@@ -642,7 +667,9 @@ pub fn plan_compaction<'a>(
     if summary_limit == 0 {
         return Err(CompactionError::FixedContextTooLarge);
     }
-    let prior = projection.checkpoint_summary.as_deref().unwrap_or("");
+    // The summarizer sees the earlier summary without its kept notices,
+    // which the new checkpoint carries verbatim instead.
+    let prior = split_import_notices(projection.checkpoint_summary.as_deref().unwrap_or("")).1;
     // A previous summary can be larger than this profile's output limit and
     // still fit as request input. When it cannot fit, or has no later messages,
     // stream its already projected checkpoint message through bounded chunks.
@@ -714,6 +741,12 @@ pub fn plan_compaction<'a>(
             return Ok(None);
         }
     }
+    let import_notices = projection
+        .import_notices
+        .iter()
+        .filter(|notice| notice.message_index.is_none_or(|index| index < keep))
+        .map(|notice| notice.text.clone())
+        .collect();
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
@@ -724,6 +757,7 @@ pub fn plan_compaction<'a>(
         maximum_summary_tokens: summary_limit,
         messages: &projection.messages[start..keep],
         previous_summary,
+        import_notices,
         system_checkpoint: projection.system.checkpoint(),
         blob_store: None,
         instructions: None,
@@ -855,7 +889,8 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         progress,
     )
     .await?;
-    let checkpoint_tokens = estimate_messages(&[compaction_message(&result.text)]).tokens;
+    let summary = with_import_notices(&plan.import_notices, &result.text);
+    let checkpoint_tokens = estimate_messages(&[compaction_message(&summary)]).tokens;
     let checkpoint_limit = plan
         .policy
         .trigger_tokens()
@@ -871,7 +906,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     Ok(PreparedCheckpoint {
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
-        summary: result.text,
+        summary,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,
         summarized_bytes: result.progress.summarized_bytes,
