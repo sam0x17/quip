@@ -1895,6 +1895,7 @@ dependencies = [
 name = "quip-test-support"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "quip-models",
  "serde_json",
  "tempfile",
  "tokio",

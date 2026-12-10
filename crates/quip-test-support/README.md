@@ -27,6 +27,14 @@ Base modules:
   Unexpected, oversized or unrequested exchanges fail `finish`.
   `refused_endpoint` reserves a port that refuses connections until a server
   takes it.
+- `sse`: OpenAI chat-completions event builders and complete replies: answers,
+  tool calls, reasoning, usage, context overflow, memory admission, a
+  transient 503, malformed JSON, UTF-8 split across chunks, a duplicate end
+  marker, and a partial tool call followed by a wire fault.
+- `provider`: `FakeProvider`, a fake model endpoint on
+  `/v1/chat/completions` with an optional oMLX-style `/v1/tokenize` route. It
+  exposes the request bodies, which are the model context, and counts requests
+  that contain a string.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)

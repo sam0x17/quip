@@ -24,3 +24,7 @@ default = []
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+# The provider self-tests drive the fakes with Quip's own streaming client.
+quip-models.workspace = true

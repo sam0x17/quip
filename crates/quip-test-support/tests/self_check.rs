@@ -9,6 +9,8 @@ mod dirs;
 mod http;
 #[path = "self_check/manifest.rs"]
 mod manifest;
+#[path = "self_check/provider.rs"]
+mod provider;
 
 /// The panic message of a task that panicked.
 fn panic_message(error: tokio::task::JoinError) -> String {
