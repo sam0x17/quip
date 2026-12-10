@@ -12,8 +12,42 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{ExtensionInfo, PromptTemplateInfo, SkillInfo};
+use ratatui::style::Color;
 
 type Expected = &'static [&'static [(&'static str, &'static str)]];
+
+/// The roles the listing draws with.
+const ROLES: [&str; 7] = [
+    "accent",
+    "dim",
+    "error",
+    "mdHeading",
+    "mdLink",
+    "success",
+    "warning",
+];
+
+/// The listing's palette under test: a style of its own for each role, so a
+/// row drawn with the wrong role fails even where the terminal's fallback
+/// palette draws both roles alike.
+pub(super) fn role(name: &str) -> Style {
+    let index = ROLES
+        .iter()
+        .position(|role| *role == name)
+        .unwrap_or_else(|| panic!("the listing does not draw with {name}"));
+    Style::new().fg(Color::Indexed(16 + index as u8))
+}
+
+#[test]
+fn listing_roles_are_distinct_palette_roles() {
+    for (index, name) in ROLES.iter().enumerate() {
+        assert_ne!(crate::palette::role(name), Style::default(), "{name}");
+        assert!(
+            ROLES[..index].iter().all(|other| role(other) != role(name)),
+            "{name}"
+        );
+    }
+}
 
 const HOME: &str = "/home/u";
 const CWD: &str = "/home/u/proj";

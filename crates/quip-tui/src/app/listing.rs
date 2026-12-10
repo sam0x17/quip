@@ -6,7 +6,7 @@
 //! See ../PI-LICENSE for the upstream MIT notice.
 
 use super::{App, collate::locale_compare};
-use crate::{palette::role, transcript::safe_text};
+use crate::transcript::safe_text;
 use quip_types::{
     DiagnosticSeverity, ResourceCollision, ResourceDiagnostic, ResourceInventory, ResourceScope,
 };
@@ -20,6 +20,13 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+#[cfg(not(test))]
+use crate::palette::role;
+// The tests give each role a style of its own, since the fallback palette
+// draws some alike, such as `mdHeading` and `warning`.
+#[cfg(test)]
+use tests::role;
 
 #[cfg(test)]
 mod tests;
