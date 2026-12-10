@@ -251,6 +251,44 @@ async fn the_most_deliberate_restriction_names_a_refusal() {
     }
 }
 
+/// While part of the settings file cannot be read, a refusal by the
+/// settings says that a change allowing more waits, and on which keys: the
+/// user may already have turned the shell on.
+#[tokio::test]
+async fn a_refusal_under_settings_read_in_part_says_a_widening_waits() {
+    let mut model = ScriptedModel::start(false).await;
+    let (fixture, ceiling) = refusal_fixture(
+        &model,
+        Some(AgentPermissions::FULL),
+        false,
+        AgentPermissions::FULL,
+    );
+    *ceiling.0.lock().unwrap() = executor::Ceiling::Limited {
+        permissions: NO_SHELL,
+        unread: "agents.permission is unknown".into(),
+    };
+    let (tool, _) = refused(
+        &fixture,
+        &mut model,
+        (&ceiling, None),
+        ("bash", json!({"command": "touch ran"})),
+    )
+    .await;
+    assert_eq!(
+        refusal_text(&tool),
+        "Shell commands are turned off in Quip's agent permissions. The user can turn them on \
+         at any time in /settings, under Agent permissions and coordination; bash then appears \
+         in your tool list. Part of Quip's settings file cannot be read (settings.toml: \
+         agents.permission is unknown), so a change that allows more waits until the user \
+         fixes it; quip doctor shows the problem."
+    );
+    assert_eq!(
+        denied(&tool),
+        &json!({"capability": "shell", "source": "settings"})
+    );
+    assert!(!fixture.root.path().join("ran").exists());
+}
+
 /// A tool the chat does not have is refused before it starts, without
 /// naming a permission.
 #[tokio::test]

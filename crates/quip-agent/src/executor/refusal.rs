@@ -255,7 +255,17 @@ impl Executor {
             let Some(&capability) = excluded.first() else {
                 continue;
             };
-            let text = refusal_text(name, &excluded, &cause);
+            let mut text = refusal_text(name, &excluded, &cause);
+            // A widening the user saved may be what waits.
+            if cause == Cause::Settings
+                && let Some(Ceiling::Limited { unread, .. }) = &ceiling
+            {
+                text.push_str(&format!(
+                    " Part of Quip's settings file cannot be read (settings.toml: {unread}), so \
+                     a change that allows more waits until the user fixes it; quip doctor shows \
+                     the problem."
+                ));
+            }
             return Dispatch::Refuse(permission_refusal_with(text, capability, &cause));
         }
         match (ceiling, needs.first()) {
