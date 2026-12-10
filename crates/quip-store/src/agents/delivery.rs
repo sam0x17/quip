@@ -365,10 +365,26 @@ pub(in crate::agents) fn decide(
             format!("Sent and held: {text}"),
         )
     };
+    let queued = |text: String| delivery(DeliveryDecision::Queued, format!("Sent. {text}"));
+    // Past the limit on update-only exchanges, an update neither continues
+    // the recipient's live turn at its final response nor starts one.
+    let exchanged = (chatter_kind(mail, context.origin, context.event.as_ref())
+        && chatter(c, mail.from, mail.to)? >= limits.chatter_limit)
+        .then(|| {
+            format!(
+                "You and {name} have exchanged {} update-only turns in a row, so updates no longer wake {name}",
+                limits.chatter_limit
+            )
+        });
     if let Some(run) = &live
         && matches!(run.state, RunState::Running | RunState::Waiting)
         && !run.pause_requested
     {
+        if let Some(exchanged) = exchanged {
+            return Ok(queued(format!(
+                "{exchanged} or continue its turn; it reads this at its next model request, which may come only in a later turn. Send a question if you need a reply."
+            )));
+        }
         return Ok(delivery(
             DeliveryDecision::Boundary,
             format!("Sent. {subject} sees it before its next model request."),
@@ -386,7 +402,6 @@ pub(in crate::agents) fn decide(
             format!("Sent. It starts no turn by itself; {name} reads it at its next turn."),
         ));
     }
-    let queued = |text: String| delivery(DeliveryDecision::Queued, format!("Sent. {text}"));
     match &agent {
         None => {
             if let Some(run) = &live {
@@ -456,17 +471,17 @@ pub(in crate::agents) fn decide(
             }
         },
     }
-    if chatter_kind(mail, context.origin, context.event.as_ref())
-        && chatter(c, mail.from, mail.to)? >= limits.chatter_limit
-    {
+    if let Some(exchanged) = exchanged {
         return Ok(queued(format!(
-            "You and {name} have exchanged {} update-only turns in a row, so updates no longer wake {name}; it reads this at its next turn. Send a question if you need a reply.",
-            limits.chatter_limit
+            "{exchanged}; it reads this at its next turn. Send a question if you need a reply."
         )));
     }
+    // A wait that this message resolves, or that is already resolved, starts
+    // its turn at once: rate limits apply only to turns that mail starts.
     if context.origin != AgentMailOrigin::User
         && agent.is_none_or(|agent| agent.state == AgentState::Waiting)
         && goals::active_id(c, mail.to)?.is_none()
+        && !turns::wait_resolved_by(c, mail)?
         && let Some(until) = deferral(c, limits, mail.to, now)?
     {
         return Ok(delivery(

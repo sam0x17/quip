@@ -909,3 +909,166 @@ fn reports_that_need_the_parent_wake_it_past_the_limit() {
         );
     }
 }
+
+/// Past the limit, an update to a recipient with a live turn does not
+/// continue that turn at its final response, and its sender is told so
+/// rather than that the recipient sees it at its next request.
+#[test]
+fn an_update_past_the_limit_tells_its_sender_it_will_not_continue_a_live_turn() {
+    let mut fixture = Fixture::new();
+    fixture.store.set_mail_limits(MailLimits {
+        spacing_ms: 0,
+        ..MailLimits::default()
+    });
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, actor) = running_child(&mut fixture);
+    for round in 1..=4 {
+        update(&mut fixture, actor, child.id, &format!("Progress {round}."));
+        acknowledge(&mut fixture, 10 * round);
+    }
+    // The user starts a turn in the root, and the child sends another update.
+    let lease = fixture.run(root, branch);
+    let held = update(&mut fixture, actor, child.id, "Progress 5.");
+    assert_eq!(
+        delivery(&held),
+        &MailDelivery {
+            decision: DeliveryDecision::Queued,
+            text: "Sent. You and your parent have exchanged 4 update-only turns in a row, so updates no longer wake your parent or continue its turn; it reads this at its next model request, which may come only in a later turn. Send a question if you need a reply.".into(),
+        }
+    );
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: root,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::Assistant, "Done.")),
+                lease: Some(lease),
+                consume_mail: None,
+            }),
+            60,
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture.store.advance_input(lease, true, 60).unwrap(),
+        InputAdvance::Finished(_)
+    ));
+    let cursor = fixture.store.mailbox_cursor(root).unwrap();
+    assert_eq!(cursor.accepted - cursor.consumed, 1);
+    assert!(!candidates(&fixture).contains(&root));
+}
+
+/// An answer that resolves its recipient's registered wait starts that turn
+/// at once, because rate limits apply only to turns that mail starts, so its
+/// sender is not told it is deferred. Other mail to the same agent is.
+#[test]
+fn an_answer_to_a_registered_wait_is_not_reported_as_deferred() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let child = fixture.spawn(root);
+    let first = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 1)
+        .unwrap()
+        .unwrap();
+    settle_waiting(&mut fixture, child.id, &first.run, "waiting for its parent");
+    let root_lease = fixture.run(root, branch);
+    let parent = AgentActor::Session {
+        id: root,
+        lease: root_lease,
+    };
+
+    // The parent's update starts a mail turn, in which the child asks and
+    // waits for the answer.
+    let nudge = accepted(
+        fixture
+            .operation(
+                parent,
+                &send(root, child.id, MailKind::Update, None, "Start now."),
+            )
+            .unwrap(),
+    );
+    assert_eq!(delivery(&nudge).decision, DeliveryDecision::Wake);
+    let turn = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 2)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(turn.trigger, AgentTurnTrigger::Mailbox { .. }));
+    let lease = turn.run.lease();
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease,
+                },
+                &send(child.id, root, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 2)
+            .unwrap()
+    );
+    settle_wait_call(&mut fixture, lease, invocation);
+    settle_waiting(&mut fixture, child.id, &turn.run, "awaiting answer");
+
+    // Spacing defers another update, but not the answer the wait names.
+    let more = accepted(
+        fixture
+            .operation(
+                parent,
+                &send(root, child.id, MailKind::Update, None, "Take your time."),
+            )
+            .unwrap(),
+    );
+    assert!(matches!(
+        delivery(&more).decision,
+        DeliveryDecision::Deferred { .. }
+    ));
+    let answer = accepted(
+        fixture
+            .operation(
+                parent,
+                &send(
+                    root,
+                    child.id,
+                    MailKind::Answer,
+                    Some(question.context.id),
+                    "fixture.txt",
+                ),
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        delivery(&answer),
+        &MailDelivery {
+            decision: DeliveryDecision::Wake,
+            text: "Sent.".into(),
+        }
+    );
+    let AgentClaim::Started(claim) = fixture
+        .store
+        .try_claim_agent_turn(child.id, "fixture-qwen", 4)
+        .unwrap()
+    else {
+        panic!("expected the answer to start the child's turn at once");
+    };
+    assert_eq!(claim.trigger, AgentTurnTrigger::WaitResolved { wait });
+}

@@ -373,6 +373,22 @@ pub(super) fn resolved(c: &Connection, wait: &StoredWait) -> Result<bool> {
     resolved_on(c, wait.dependency, &wait.condition)
 }
 
+/// Whether the live wait of `mail`'s recipient is resolved once `mail` is
+/// accepted: it is the answer the wait names, or the wait already resolved.
+/// Either way the recipient's next claim starts a turn for the wait.
+pub(in crate::agents) fn resolved_by(c: &Connection, mail: &AgentMail) -> Result<bool> {
+    let Some(wait) = stored(c, mail.to)? else {
+        return Ok(false);
+    };
+    if let AgentWait::Answer { correlation_id } = wait.condition
+        && mail.kind == MailKind::Answer
+        && mail.reply_to == Some(correlation_id)
+    {
+        return Ok(true);
+    }
+    resolved(c, &wait)
+}
+
 fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> Result<bool> {
     // The answer's authenticated correlation and participants were checked when
     // accepting it. A terminated recipient can no longer answer the question.

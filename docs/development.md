@@ -770,18 +770,21 @@ counts update-only turns on each parent/child edge: a turn, or a continuation
 of one, that began with mail from the other side, read only updates that no
 user wrote and status mail about pauses and resumes by the user, and sent at
 most updates back. After four in a row, on either side, such mail on that edge
-no longer starts or continues a turn. The recipient reads it at its next turn
-for another reason, and the sender's `agent_send` result says why. A question,
-answer, redirect or result, a message the user writes, a report that the child
-completed, failed, was cancelled or was paused by Quip, or that mail will not
-be read, or a turn that does other work on the edge resets the count, and so
-does `quip agents SESSION_ID wake AGENT_ID`, or `/agents wake AGENT_ID` in the
+no longer starts or continues a turn. The recipient reads it in its next model
+request, which may come only in a turn that starts for another reason, and the
+sender's `agent_send` result says so. A question, answer, redirect or result,
+a message the user writes, a report that the child completed, failed, was
+cancelled or was paused by Quip, or that mail will not be read, or a turn that
+does other work on the edge resets the count, and so does
+`quip agents SESSION_ID wake AGENT_ID`, or `/agents wake AGENT_ID` in the
 terminal.
 
 Turns that agent mail starts are rate limited per session: each starts at least
 2 seconds after the previous one settled, and at most 240 start in any hour. A
 deferred turn starts when the limit allows, and the sender's result gives the
 time. The limits never drop mail, and mail the user writes is exempt from both.
+An answer to a registered `agent_wait` ends the wait, and a turn that a wait
+starts is not rate limited, so that answer's result says `Sent.`.
 
 Quip reports on each child to its parent with `status` mail, written in the
 journal transaction that changes the child: its completion, failure or
