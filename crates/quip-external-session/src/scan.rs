@@ -92,15 +92,21 @@ pub fn modified_ms(metadata: &Metadata) -> u64 {
 /// Reads the complete lines of `path`'s head and tail windows.
 pub fn scan_file(path: &Path, limits: ScanLimits) -> io::Result<Scanned> {
     let (file, metadata) = open_regular(path)?;
-    let size = metadata.len();
+    scan_open(&file, metadata.len(), modified_ms(&metadata), limits)
+}
+
+/// Scans an open file as `size` bytes long, the length when it was opened.
+/// Every read stays inside `size`, so bytes a live writer appends meanwhile
+/// are never read and cannot push a window past the end.
+fn scan_open(file: &File, size: u64, modified_ms: u64, limits: ScanLimits) -> io::Result<Scanned> {
     let mut scanned = Scanned {
         size,
-        modified_ms: modified_ms(&metadata),
+        modified_ms,
         ..Scanned::default()
     };
     let windows = limits.head as u64 + limits.tail as u64;
     if size <= windows {
-        let bytes = read_at(&file, 0, size as usize)?;
+        let bytes = read_at(file, 0, size as usize)?;
         scanned.stats.complete = true;
         scanned.head = head_lines(&bytes, true, &mut scanned.stats)
             .into_iter()
@@ -108,9 +114,13 @@ pub fn scan_file(path: &Path, limits: ScanLimits) -> io::Result<Scanned> {
             .collect();
         return Ok(scanned);
     }
-    let mut head = read_at(&file, 0, limits.head)?;
+    let mut head = read_at(file, 0, limits.head)?;
     if !head.contains(&b'\n') && limits.first_line > limits.head {
-        let more = read_at(&file, head.len() as u64, limits.first_line - limits.head)?;
+        let room = size.saturating_sub(head.len() as u64);
+        let extra = usize::try_from(room).map_or(limits.first_line - limits.head, |room| {
+            room.min(limits.first_line - limits.head)
+        });
+        let more = read_at(file, head.len() as u64, extra)?;
         let end = more
             .iter()
             .position(|byte| *byte == b'\n')
@@ -123,8 +133,9 @@ pub fn scan_file(path: &Path, limits: ScanLimits) -> io::Result<Scanned> {
         .collect();
     let start = size
         .saturating_sub(limits.tail as u64)
-        .max(head.len() as u64);
-    let tail = read_at(&file, start, (size - start) as usize)?;
+        .max(head.len() as u64)
+        .min(size);
+    let tail = read_at(file, start, (size - start) as usize)?;
     scanned.tail = tail_lines(
         &tail,
         start == head.len() as u64 && head.ends_with(b"\n"),
@@ -173,13 +184,14 @@ pub fn head_lines<'a>(buffer: &'a [u8], at_eof: bool, stats: &mut ScanStats) -> 
 
 /// The complete, non-blank lines of a buffer read up to the end of a file.
 /// Unless `at_line_start`, the first segment began before the window and is
-/// dropped as truncated. A last segment without a newline is partial.
+/// dropped as truncated. A last segment without a newline is partial. An
+/// empty window has no lines and cuts none.
 pub fn tail_lines<'a>(
     buffer: &'a [u8],
     at_line_start: bool,
     stats: &mut ScanStats,
 ) -> Vec<&'a [u8]> {
-    let body = if at_line_start {
+    let body = if at_line_start || buffer.is_empty() {
         buffer
     } else {
         match buffer.iter().position(|byte| *byte == b'\n') {
@@ -218,6 +230,39 @@ mod tests {
         let mut stats = ScanStats::default();
         assert!(head_lines(b"", true, &mut stats).is_empty());
         assert_eq!(stats, ScanStats::default());
+    }
+
+    #[test]
+    fn a_writer_appending_after_open_never_moves_a_window_past_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growing.jsonl");
+        // Opened at 65 KiB, still without a newline; the writer then reached
+        // 70 KiB before the first line was extended.
+        let stale = 65 * 1024;
+        std::fs::write(&path, vec![b'x'; 70 * 1024]).unwrap();
+        let file = File::open(&path).unwrap();
+        let limits = ScanLimits {
+            head: HEAD_BYTES,
+            tail: 0,
+            first_line: 1024 * 1024,
+        };
+        let scanned = scan_open(&file, stale, 0, limits).unwrap();
+        assert_eq!(scanned.size, stale);
+        assert!(scanned.head.is_empty() && scanned.tail.is_empty());
+        assert_eq!(scanned.stats.truncated, 1);
+
+        // With a tail window too, and a newline only past the stale size.
+        let mut bytes = vec![b'x'; 70 * 1024];
+        bytes.extend_from_slice(b"\n{}\n");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let limits = ScanLimits {
+            head: 16 * 1024,
+            tail: 16 * 1024,
+            first_line: 1024 * 1024,
+        };
+        let scanned = scan_open(&file, stale, 0, limits).unwrap();
+        assert!(scanned.head.is_empty() && scanned.tail.is_empty());
     }
 
     #[test]
