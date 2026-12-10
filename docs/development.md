@@ -989,6 +989,21 @@ one model. `/effort` opens the same panel on the effort row, and
 `/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
 selector. Ctrl+P and Shift+Tab still cycle models and levels.
 
+The launch flags choose a model and level before the chat's first turn, as
+Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
+that matches one of the daemon's models, with an optional `:LEVEL` suffix.
+`--provider NAME` narrows the search and needs `--model`. `--thinking LEVEL`
+takes Pi's levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
+`max`, and overrides the suffix. Without `--model` it applies to the chat's
+current model. A level is clamped to the levels the model offers. The last of
+each flag wins, including after `resume` or `continue`. The flags apply to the
+chat that `quip`, `resume`, `continue`, `--session` or `--print` opens, or to
+the first chat chosen in the picker, as one saved change. An unknown model,
+or `--provider` without `--model`, prints Pi's error and exits 1 before the
+terminal changes or piped input is read. An invalid level prints Pi's warning
+and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
+is a different option, which names the endpoint's model.
+
 Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
@@ -1026,6 +1041,7 @@ turn can return its partial assistant text with a nonzero exit status.
 ```sh
 "$QUIP_DEV_BIN" --print 'Explain this project'
 "$QUIP_DEV_BIN" --print --session SESSION_ID 'Check the latest change'
+"$QUIP_DEV_BIN" --print --model ID --thinking low 'Explain this project'
 "$QUIP_DEV_BIN" --json 'Explain this project'
 printf 'A failing test log\n' | "$QUIP_DEV_BIN" 'Find the cause'
 ```

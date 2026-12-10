@@ -16,7 +16,7 @@ mod transfer;
 mod tree;
 
 use crate::{
-    LaunchMode, TerminalMode, TuiError, agents,
+    Launch, LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
     network::{self, Action, PickerRow, Update},
@@ -44,7 +44,7 @@ const WHEEL_ROWS: isize = 3;
 
 pub(crate) async fn run(
     paths: RuntimePaths,
-    mode: LaunchMode,
+    launch: Launch,
     terminal_mode: TerminalMode,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
 ) -> Result<(), TuiError> {
@@ -75,13 +75,13 @@ pub(crate) async fn run(
     };
     drop(client);
     let ephemeral = matches!(
-        mode,
+        launch.mode,
         LaunchMode::New {
             ephemeral: true,
             ..
         }
     );
-    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
+    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
     let mut layout = if standalone_picker {
         TerminalMode::Regular
     } else {
@@ -92,7 +92,7 @@ pub(crate) async fn run(
     let mut terminal = TerminalGuard::enter(layout)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
-    let worker = tokio::spawn(network::work(paths.clone(), mode, action_rx, updates));
+    let worker = tokio::spawn(network::work(paths.clone(), launch, action_rx, updates));
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
         fn drop(&mut self) {

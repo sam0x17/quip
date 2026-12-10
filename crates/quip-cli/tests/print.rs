@@ -1172,6 +1172,9 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
 #[path = "print/ephemeral.rs"]
 mod ephemeral;
 
+#[path = "print/model_flags.rs"]
+mod model_flags;
+
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
     for (input, query, expansion) in [

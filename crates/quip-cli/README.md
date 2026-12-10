@@ -9,6 +9,10 @@ selects print mode automatically, and `--json` emits JSONL events and model
 preview snapshots. The daemon owns execution after acceptance, so disconnecting
 a client leaves work running. In print mode, Ctrl-C requests a durable pause.
 
+`--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's
+model and thinking level before its first turn, with Pi's matching rules and
+messages.
+
 On Apple Silicon with macOS 15 or later and at least 96 GiB of unified memory,
 run `quip setup` to prepare the default Qwen model, oMLX and Lightpanda, and
 start the daemon. Check the service and settings with `quip doctor`.

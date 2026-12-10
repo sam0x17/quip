@@ -45,14 +45,14 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn error(message: impl Into<String>) -> Self {
+    pub fn error(message: impl Into<String>) -> Self {
         Self {
             kind: DiagnosticKind::Error,
             message: message.into(),
         }
     }
 
-    fn warning(message: impl Into<String>) -> Self {
+    pub fn warning(message: impl Into<String>) -> Self {
         Self {
             kind: DiagnosticKind::Warning,
             message: message.into(),
@@ -119,6 +119,14 @@ impl ModelRequest {
     }
 }
 
+impl ChatSetup {
+    /// Whether resolving the setup needs the daemon's catalog, which it does
+    /// only when `--model` names a model.
+    pub fn needs_catalog(&self) -> bool {
+        self.models.names_a_model()
+    }
+}
+
 impl ModelChoice {
     /// The change that gives a chat this choice, or `None` when its saved
     /// preferences already match. The level is clamped to the chosen model,
@@ -176,7 +184,7 @@ pub async fn prepare(
     client: &mut Client,
     setup: &ChatSetup,
 ) -> Result<(PreparedSetup, Vec<Diagnostic>)> {
-    let catalog = if setup.models.names_a_model() {
+    let catalog = if setup.needs_catalog() {
         let ServerResult::ChatModelCatalog(catalog) =
             client.request(ClientAction::ListChatModels).await?
         else {
@@ -186,14 +194,21 @@ pub async fn prepare(
     } else {
         Vec::new()
     };
-    let (models, diagnostics) = setup.models.resolve(&catalog);
-    Ok((
+    Ok(resolve(setup, &catalog))
+}
+
+/// [`prepare`] against a catalog the caller already has, such as the one
+/// `--list-models` prints, or none when [`ChatSetup::needs_catalog`] is
+/// false.
+pub fn resolve(setup: &ChatSetup, catalog: &[ChatModel]) -> (PreparedSetup, Vec<Diagnostic>) {
+    let (models, diagnostics) = setup.models.resolve(catalog);
+    (
         PreparedSetup {
             models,
             name: setup.name.clone(),
         },
         diagnostics,
-    ))
+    )
 }
 
 /// Applies a prepared setup to one chat. `first` marks the chat the process

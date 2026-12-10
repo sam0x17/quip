@@ -34,6 +34,7 @@ quip resume                  # Cross-project session picker
 quip resume SESSION_ID       # Attach to a saved or running chat
 quip continue                # Most recent root chat in this directory
 quip --ephemeral             # Keep this chat in daemon memory
+quip --model ID:low          # Start with another model and thinking level
 quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
@@ -49,6 +50,8 @@ Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its histo
 Open **Agent permissions and coordination** in `/settings` to change file, shell, browser, and subagent access for all chats. Saved permissions take effect on the next tool call. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents.
 
 Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, when one has been recorded. `quip doctor` reports the limit and why it has that value.
+
+At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level as Pi's flags do, before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints Pi's error and exits before the chat opens. [Launch flags](docs/development.md#terminal-controls)
 
 Native extensions add model tools, slash commands, and transcript panels. Add one under `[extensions.NAME]` in `~/.quip/settings.toml`, then turn it on with `quip extension enable NAME`. [Native extensions](docs/development.md#native-extensions) explains the settings, and [hello-extension](examples/hello-extension) is a small example.
 
