@@ -272,9 +272,23 @@ struct InferenceProbe {
     saw_tool: AtomicBool,
     deny: bool,
     deny_dispatch: AtomicBool,
+    /// Wait in the dispatch check until the check is dropped, like a GPU
+    /// wait.
+    hold_dispatch: bool,
+    dispatch_waiting: Notify,
+    dispatch_dropped: AtomicBool,
 }
 
 struct ProbeLease(Arc<AtomicUsize>);
+
+/// Sets its flag when the future holding it is dropped.
+struct DropFlag<'a>(&'a AtomicBool);
+
+impl Drop for DropFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 impl Drop for ProbeLease {
     fn drop(&mut self) {
@@ -299,6 +313,11 @@ impl InferenceGate for InferenceProbe {
         Box::pin(async {
             if self.deny_dispatch.load(Ordering::SeqCst) {
                 return Err("host occupied during the wait".into());
+            }
+            if self.hold_dispatch {
+                let _dropped = DropFlag(&self.dispatch_dropped);
+                self.dispatch_waiting.notify_one();
+                std::future::pending::<()>().await;
             }
             Ok(())
         })
@@ -1743,6 +1762,50 @@ async fn host_becoming_busy_in_the_model_queue_blocks_before_dispatch() {
         fixture.saved_run().reason.as_deref(),
         Some("host occupied during the wait")
     );
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_dispatch_that_waits_for_the_gpu_pauses_without_settling_the_run() {
+    let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    let gate = Arc::new(InferenceProbe {
+        hold_dispatch: true,
+        ..InferenceProbe::default()
+    });
+    fixture.executor.inference_gate = Some(gate.clone());
+    let cancellation = Cancellation::new();
+    let cancel = async {
+        gate.dispatch_waiting.notified().await;
+        // A waiting dispatch keeps the run running, so no attempt of a goal
+        // is settled while it waits.
+        assert_eq!(fixture.saved_run().state, RunState::Running);
+        assert_eq!(gate.active.load(Ordering::SeqCst), 1);
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            cancel
+        )
+    })
+    .await
+    .expect("cancellation must end the wait promptly");
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "turn cancelled before model dispatch".into()
+        }
+    );
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert_eq!(
+        run.reason.as_deref(),
+        Some("turn cancelled before model dispatch")
+    );
+    assert!(gate.dispatch_dropped.load(Ordering::SeqCst));
     assert_eq!(gate.active.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.executor.admission.available_permits(), 1);
 }

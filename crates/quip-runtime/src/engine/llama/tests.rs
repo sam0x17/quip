@@ -33,6 +33,7 @@ fn fixture(root: &Path) -> LlamaConfig {
         placement: WeightPlacement {
             gpu_bytes: 17_157_345_792,
             host_bytes: 12_071_609_728,
+            projector_bytes: 899_263_424,
         },
         backend: "fixture-backend".into(),
         working_directory: directory(&state.join("generation-1")),
@@ -435,15 +436,11 @@ mod linux {
         }
     }
 
-    async fn launch_router(config: LlamaConfig, check_gpu: LlamaGpuCheck) -> LlamaEngine {
-        launch_router_on(config, None, check_gpu).await
+    async fn launch_router(config: LlamaConfig) -> LlamaEngine {
+        launch_router_on(config, None).await
     }
 
-    async fn launch_router_on(
-        config: LlamaConfig,
-        device: Option<GpuDevice>,
-        check_gpu: LlamaGpuCheck,
-    ) -> LlamaEngine {
+    async fn launch_router_on(config: LlamaConfig, device: Option<GpuDevice>) -> LlamaEngine {
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(
             "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
@@ -454,29 +451,15 @@ mod linux {
         fs::write(&config.executable, wrapper).unwrap();
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
 
-        LlamaEngine::launch(config, device, check_gpu)
-            .await
-            .unwrap()
+        LlamaEngine::launch(config, device).await.unwrap()
     }
 
     #[tokio::test]
-    async fn ownership_admission_and_busy_stop_are_enforced_by_the_router() {
+    async fn ownership_and_busy_stop_are_enforced_by_the_router() {
         let root = private_temp();
         let config = fixture(root.path());
         let generation = config.working_directory.clone();
-        let foreign = Arc::new(AtomicBool::new(false));
-        let flag = foreign.clone();
-        let mut engine = launch_router(
-            config,
-            Arc::new(move |_| {
-                if flag.load(Ordering::Acquire) {
-                    Err("foreign job".into())
-                } else {
-                    Ok(())
-                }
-            }),
-        )
-        .await;
+        let mut engine = launch_router(config).await;
         let address = engine.control.address;
         assert!(owns_listener(engine.pid(), address).unwrap());
         assert!(!owns_listener(std::process::id(), address).unwrap());
@@ -499,12 +482,6 @@ mod linux {
         assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
         assert!(matches!(engine.stop(true).await, Err(LlamaError::Busy)));
 
-        foreign.store(true, Ordering::Release);
-        assert_eq!(
-            gate.check_dispatch().await.err().as_deref(),
-            Some("foreign job")
-        );
-        foreign.store(false, Ordering::Release);
         assert!(gate.check_dispatch().await.is_ok());
         drop(lease);
         fs::write(generation.join("model-state"), "loading").unwrap();
@@ -567,6 +544,27 @@ mod linux {
         }
     }
 
+    /// Run a dispatch check until it waits for the GPU, then cancel it.
+    async fn waiting_dispatch(engine: &LlamaEngine, gate: &dyn InferenceGate) -> String {
+        let mut dispatch = gate.check_dispatch();
+        let message = timeout(Duration::from_secs(15), async {
+            loop {
+                tokio::select! {
+                    result = &mut dispatch => panic!("the dispatch must wait, not end with {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                if let Some(message) = engine.gpu_wait() {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("the dispatch never waited");
+        drop(dispatch);
+        assert_eq!(engine.gpu_wait(), None);
+        message
+    }
+
     async fn wait_for_state(engine: &mut LlamaEngine, expected: EngineActivity) {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -613,7 +611,7 @@ mod linux {
         let mut config = fixture(root.path());
         config.idle_timeout_seconds = 1;
         let generation = config.working_directory.clone();
-        let mut engine = launch_router(config, Arc::new(|_| Ok(()))).await;
+        let mut engine = launch_router(config).await;
         let idle = "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n";
         fs::write(generation.join("metrics"), idle).unwrap();
         let loaded = EngineActivity {
@@ -674,7 +672,7 @@ mod linux {
         let root = private_temp();
         let config = fixture(root.path());
         let generation = config.working_directory.clone();
-        let mut engine = launch_router(config, Arc::new(|_| Ok(()))).await;
+        let mut engine = launch_router(config).await;
         let gate = engine.gate();
         let lease = gate.acquire().unwrap();
         fs::write(generation.join("model-state"), "loading").unwrap();
@@ -693,17 +691,28 @@ mod linux {
         let root = private_temp();
         let config = fixture(root.path());
         let generation = config.working_directory.clone();
-        // Production wiring: a GPU device turns on the placement check, the
-        // event stream reader and the GPU reading. The driver reports no
-        // per-process VRAM here, so nothing is recorded.
-        let gpu = device(Arc::new(|_| {
+        // Production wiring: a GPU device turns on GPU admission, the
+        // placement check, the event stream reader and the GPU reading. The
+        // driver reports no per-process VRAM here, so nothing is recorded.
+        let foreign = Arc::new(AtomicBool::new(false));
+        let python = foreign.clone();
+        let gpu = device(Arc::new(move |_| {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
-                free_mib: 1_162,
-                ..Default::default()
+                free_mib: 24_066,
+                owned: Vec::new(),
+                foreign: if python.load(Ordering::Acquire) {
+                    vec![gpu::ComputeApp {
+                        pid: 48_213,
+                        name: Some("python3".into()),
+                        used_mib: Some(600),
+                    }]
+                } else {
+                    Vec::new()
+                },
             })
         }));
-        let mut engine = launch_router_on(config, Some(gpu), Arc::new(|_| Ok(()))).await;
+        let mut engine = launch_router_on(config, Some(gpu)).await;
         let gate = engine.gate();
         // The worker's memory report puts the expert tensors of one layer
         // (330 MiB) on the host instead of CUDA0.
@@ -716,14 +725,25 @@ mod linux {
         )
         .unwrap();
 
+        // Another compute job holds the dispatch before any load.
         let lease = gate.acquire().unwrap();
-        let error = gate.check_dispatch().await.unwrap_err();
+        foreign.store(true, Ordering::Release);
         assert_eq!(
-            error,
+            waiting_dispatch(&engine, gate.as_ref()).await,
+            "Another compute job is using the GPU. Process 48213 (python3) uses 600 MiB."
+        );
+        // The router never saw a load.
+        assert!(!generation.join("model-state").exists());
+        foreign.store(false, Ordering::Release);
+
+        // A spilled load is unloaded, and the dispatch waits.
+        assert_eq!(
+            waiting_dispatch(&engine, gate.as_ref()).await,
             "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
              router reports 16,032 MiB of weights on the GPU; full offload puts at least 16,198 \
              MiB there), so Quip unloaded it. The weights and the 4,096-token context must fit \
-             in free GPU memory; free GPU memory or lower context_tokens"
+             in free GPU memory; free GPU memory or lower context_tokens. Waiting for GPU \
+             memory; Quip loads it again at most once every 5 minutes."
         );
         let first = model_pid(&generation);
         assert_eq!(unloads(&generation), 1);
@@ -770,9 +790,7 @@ mod linux {
             }
         }
         let generation = config.working_directory.clone();
-        let mut engine = LlamaEngine::launch(config, None, Arc::new(|_| Ok(())))
-            .await
-            .unwrap();
+        let mut engine = LlamaEngine::launch(config, None).await.unwrap();
         let address = engine.control.address;
         let response = engine
             .control

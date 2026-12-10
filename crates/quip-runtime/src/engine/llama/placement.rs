@@ -68,6 +68,9 @@ pub struct WeightPlacement {
     pub gpu_bytes: u64,
     /// File bytes that stay in host memory, an upper bound on host tensors.
     pub host_bytes: u64,
+    /// Tensor bytes of the projector, which full offload also puts on the
+    /// GPU. The router's memory report leaves them out.
+    pub projector_bytes: u64,
 }
 
 impl WeightPlacement {
@@ -76,11 +79,17 @@ impl WeightPlacement {
     /// tensors without speculative decoding: on the RTX 4090 it reported 17,157,376,512 `CUDA0` bytes for
     /// the Q3_K_M weights, 30,720 bytes of buffer padding above their
     /// 17,157,345,792 tensor bytes outside the MTP block.
-    pub fn full_offload(bytes: LinuxFileBytes) -> Self {
+    pub fn full_offload(bytes: LinuxFileBytes, projector: LinuxFileBytes) -> Self {
         Self {
             gpu_bytes: bytes.gpu_resident_without_mtp(),
             host_bytes: bytes.host_resident(),
+            projector_bytes: projector.gpu_resident,
         }
+    }
+
+    /// The weights and projector on the GPU, in whole MiB.
+    pub fn gpu_mib(self) -> u64 {
+        (self.gpu_bytes + self.projector_bytes).div_ceil(MIB)
     }
 
     // GPU buffers only pad tensors up, and both Q3_K_M variants have the same

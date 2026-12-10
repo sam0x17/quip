@@ -1,4 +1,5 @@
 use super::LlamaError;
+use crate::capacity::grouped;
 use rustix::process::{Pid, getpgid};
 use std::{
     fs, io,
@@ -73,17 +74,6 @@ impl NvidiaGpu {
         &self.driver
     }
 
-    pub(super) fn admit(&self, router_pid: u32) -> Result<(), String> {
-        let state = self.state(router_pid)?;
-        if state.available_ram_kib < MINIMUM_AVAILABLE_RAM_KIB {
-            return Err("llama.cpp needs 16 GiB of available system memory".into());
-        }
-        if !state.foreign.is_empty() {
-            return Err("another compute job is using the NVIDIA GPU".into());
-        }
-        Ok(())
-    }
-
     /// Available system memory, free GPU memory and the compute processes on
     /// the selected GPU, split by whether they belong to the router's process
     /// group. Any unreadable fact fails the whole reading.
@@ -130,6 +120,80 @@ impl NvidiaGpu {
             foreign,
         })
     }
+}
+
+/// What the host allows a dispatch to do now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Admission {
+    Admit,
+    /// Wait and look again; the message says what Quip waits for.
+    Wait(String),
+    /// A condition Quip does not wait out.
+    Refuse(String),
+}
+
+/// The free GPU memory a load needs: the worker's expected VRAM plus the
+/// reserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LoadNeed {
+    pub context_tokens: u32,
+    pub mib: u64,
+}
+
+/// At most this many foreign compute processes are named in a message.
+const LISTED_PROCESSES: usize = 4;
+
+/// Decide a dispatch from one reading. `need` is set only when the dispatch
+/// must load the model first. Quip never competes with another compute job,
+/// and never starts a load the free GPU memory cannot hold.
+pub(super) fn admission(state: &GpuState, need: Option<LoadNeed>) -> Admission {
+    if state.available_ram_kib < MINIMUM_AVAILABLE_RAM_KIB {
+        return Admission::Refuse("llama.cpp needs 16 GiB of available system memory".into());
+    }
+    let short = need.filter(|need| state.free_mib < need.mib);
+    if state.foreign.is_empty() && short.is_none() {
+        return Admission::Admit;
+    }
+    let mut message = match short {
+        Some(need) => format!(
+            "GPU has {} MiB free; the {}-token context needs {} MiB.",
+            grouped(state.free_mib),
+            grouped(u64::from(need.context_tokens)),
+            grouped(need.mib)
+        ),
+        None => String::from("Another compute job is using the GPU."),
+    };
+    if state.foreign.is_empty() {
+        let releasing: u64 = state.owned.iter().filter_map(|app| app.used_mib).sum();
+        if state.owned.is_empty() {
+            message.push_str(
+                " No compute process accounts for the memory in use: it is non-compute GPU \
+                 memory use (display or graphics).",
+            );
+        } else {
+            message.push_str(&format!(
+                " The previous llama.cpp worker still holds {} MiB.",
+                grouped(releasing)
+            ));
+        }
+    }
+    for app in state.foreign.iter().take(LISTED_PROCESSES) {
+        message.push_str(&format!(" Process {}", app.pid));
+        if let Some(name) = &app.name {
+            message.push_str(&format!(" ({name})"));
+        }
+        match app.used_mib {
+            Some(used) => message.push_str(&format!(" uses {} MiB.", grouped(used))),
+            None => message.push_str(" is using the GPU."),
+        }
+    }
+    if state.foreign.len() > LISTED_PROCESSES {
+        message.push_str(&format!(
+            " {} more compute processes are using the GPU.",
+            state.foreign.len() - LISTED_PROCESSES
+        ));
+    }
+    Admission::Wait(message)
 }
 
 /// A process's command name from `/proc`, with anything but printable ASCII
@@ -319,6 +383,98 @@ mod tests {
         assert_eq!(free_memory_mib(rows, "GPU-selected"), Some(1162));
         assert_eq!(free_memory_mib(rows, "GPU-missing"), None);
         assert_eq!(free_memory_mib("GPU-selected, [N/A]", "GPU-selected"), None);
+    }
+
+    fn app(pid: u32, name: Option<&str>, used_mib: Option<u64>) -> ComputeApp {
+        ComputeApp {
+            pid,
+            name: name.map(str::to_owned),
+            used_mib,
+        }
+    }
+
+    fn reading(free_mib: u64, foreign: Vec<ComputeApp>) -> GpuState {
+        GpuState {
+            available_ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
+            free_mib,
+            owned: Vec::new(),
+            foreign,
+        }
+    }
+
+    const NEED: LoadNeed = LoadNeed {
+        context_tokens: 184_320,
+        mib: 23_968,
+    };
+
+    #[test]
+    fn a_load_waits_for_the_free_memory_it_needs() {
+        assert_eq!(
+            admission(&reading(23_968, vec![]), Some(NEED)),
+            Admission::Admit
+        );
+        // A loaded model needs no free memory.
+        assert_eq!(admission(&reading(1_122, vec![]), None), Admission::Admit);
+        assert_eq!(
+            admission(&reading(21_300, vec![]), Some(NEED)),
+            Admission::Wait(
+                "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. No compute \
+                 process accounts for the memory in use: it is non-compute GPU memory use \
+                 (display or graphics)."
+                    .into()
+            )
+        );
+        let mut exiting = reading(1_200, vec![]);
+        exiting.owned = vec![app(7, None, Some(22_900))];
+        assert_eq!(
+            admission(&exiting, Some(NEED)),
+            Admission::Wait(
+                "GPU has 1,200 MiB free; the 184,320-token context needs 23,968 MiB. The previous \
+                 llama.cpp worker still holds 22,900 MiB."
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn another_compute_job_is_waited_out_and_named() {
+        let python = app(48_213, Some("python3"), Some(2_600));
+        assert_eq!(
+            admission(&reading(21_300, vec![python.clone()]), Some(NEED)),
+            Admission::Wait(
+                "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. Process \
+                 48213 (python3) uses 2,600 MiB."
+                    .into()
+            )
+        );
+        // Even a loaded model does not compete with it.
+        assert_eq!(
+            admission(&reading(20_000, vec![python, app(51, None, None)]), None),
+            Admission::Wait(
+                "Another compute job is using the GPU. Process 48213 (python3) uses 2,600 MiB. \
+                 Process 51 is using the GPU."
+                    .into()
+            )
+        );
+        let many = (1..=6).map(|pid| app(pid, None, Some(10))).collect();
+        let Admission::Wait(message) = admission(&reading(20_000, many), None) else {
+            panic!("six compute jobs must wait");
+        };
+        assert!(message.contains("Process 4 uses 10 MiB."), "{message}");
+        assert!(!message.contains("Process 5"), "{message}");
+        assert!(
+            message.ends_with(" 2 more compute processes are using the GPU."),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn low_system_memory_is_refused_rather_than_waited_out() {
+        let mut low = reading(24_000, vec![]);
+        low.available_ram_kib = MINIMUM_AVAILABLE_RAM_KIB - 1;
+        let refused = Admission::Refuse("llama.cpp needs 16 GiB of available system memory".into());
+        assert_eq!(admission(&low, Some(NEED)), refused);
+        assert_eq!(admission(&low, None), refused);
     }
 
     #[test]

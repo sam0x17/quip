@@ -10,6 +10,7 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const EXPECTED: WeightPlacement = WeightPlacement {
     gpu_bytes: 17_157_345_792,
     host_bytes: 29_715_747_712 - 17_644_137_984,
+    projector_bytes: 899_263_424,
 };
 
 fn gib(value: f64) -> u64 {
@@ -112,8 +113,12 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
             entry.linux_candidate.backend_source_revision,
             RULES_BACKEND_REVISION
         );
-        let bytes = linux_model_files(&entry).weights_bytes;
-        let placement = WeightPlacement::full_offload(bytes);
+        let files = linux_model_files(&entry);
+        let bytes = files.weights_bytes;
+        let placement = WeightPlacement::full_offload(bytes, files.projector_bytes);
+        assert_eq!(placement.projector_bytes, EXPECTED.projector_bytes);
+        // 16,362.6 MiB of weights and 857.6 MiB of projector.
+        assert_eq!(placement.gpu_mib(), 17_221);
         // No MTP tensors are allocated with spec-type none, and they are not
         // in host memory either.
         assert_eq!(placement.gpu_bytes, 17_157_345_792);

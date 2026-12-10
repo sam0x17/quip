@@ -68,7 +68,6 @@ pub struct LlamaConfig {
     pub working_directory: PathBuf,
 }
 
-type LlamaGpuCheck = Arc<dyn Fn(u32) -> Result<(), String> + Send + Sync>;
 type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Reads the host and GPU for a router process ID.
 type GpuRead = Arc<dyn Fn(u32) -> Result<gpu::GpuState, String> + Send + Sync>;
@@ -167,7 +166,6 @@ struct LlamaGate {
     pid: u32,
     /// Confirms the listener still belongs to the owned router.
     owned: ListenerCheck,
-    check_gpu: LlamaGpuCheck,
     activity: Arc<idle::Activity>,
     loader: load::Loader,
 }
@@ -193,14 +191,10 @@ impl InferenceGate for LlamaGate {
             if !self.accepting.load(Ordering::Acquire) || !(self.owned)() {
                 return Err("the managed llama.cpp listener is unavailable".into());
             }
-            let pid = self.pid;
-            let check_gpu = self.check_gpu.clone();
-            tokio::task::spawn_blocking(move || check_gpu(pid))
-                .await
-                .map_err(|_| "could not verify NVIDIA GPU admission".to_owned())??;
-            // Token counts and generation both follow this check, and the
-            // router never loads the model on its own, so no request reaches
-            // a worker whose placement is unchecked.
+            // The loader admits the dispatch against the GPU and waits while
+            // it is busy. Token counts and generation both follow this check,
+            // and the router never loads the model on its own, so no request
+            // reaches a worker whose placement is unchecked.
             self.loader
                 .ensure_loaded()
                 .await
@@ -243,25 +237,16 @@ impl LlamaEngine {
             .await
             .map_err(|_| LlamaError::GpuUnavailable)??;
         let gpu = Arc::new(gpu);
-        let (admission, reader) = (gpu.clone(), gpu.clone());
+        let reader = gpu.clone();
         let device = GpuDevice {
             uuid: gpu.uuid().to_owned(),
             driver: gpu.driver().to_owned(),
             read: Arc::new(move |pid| reader.state(pid)),
         };
-        Self::launch(
-            config,
-            Some(device),
-            Arc::new(move |pid| admission.admit(pid)),
-        )
-        .await
+        Self::launch(config, Some(device)).await
     }
 
-    async fn launch(
-        config: LlamaConfig,
-        device: Option<GpuDevice>,
-        check_gpu: LlamaGpuCheck,
-    ) -> Result<Self, LlamaError> {
+    async fn launch(config: LlamaConfig, device: Option<GpuDevice>) -> Result<Self, LlamaError> {
         let Prepared {
             mut command,
             api_key,
@@ -320,7 +305,6 @@ impl LlamaEngine {
                 accepting: AtomicBool::new(false),
                 pid,
                 owned: owned.clone(),
-                check_gpu,
                 activity: idle::Activity::new(),
                 loader,
             }),
@@ -378,6 +362,11 @@ impl LlamaEngine {
 
     pub fn pid(&self) -> u32 {
         self.gate.pid
+    }
+
+    /// Why a dispatch is waiting for the GPU, while one is.
+    pub fn gpu_wait(&self) -> Option<String> {
+        self.gate.loader.wait_status()
     }
 
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {

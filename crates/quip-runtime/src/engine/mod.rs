@@ -90,6 +90,14 @@ impl ManagedEngine {
         }
     }
 
+    /// Why a dispatch is waiting for the GPU, while one is.
+    pub(crate) fn gpu_wait(&self) -> Option<String> {
+        match self {
+            Self::Omlx(_) => None,
+            Self::Llama(engine) => engine.gpu_wait(),
+        }
+    }
+
     pub(crate) async fn force_stop(&mut self) -> Result<()> {
         match self {
             Self::Omlx(engine) => engine.stop(true).await.map_err(state_error),

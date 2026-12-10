@@ -270,6 +270,7 @@ impl EngineController {
                     process_id: None,
                     activity: None,
                     affected_runs: Vec::new(),
+                    gpu_wait: None,
                 })
             } else {
                 Err(protocol(
@@ -388,6 +389,7 @@ impl Managed {
                 activity
             }),
             affected_runs,
+            gpu_wait: self.process.as_ref().and_then(ManagedEngine::gpu_wait),
         })
     }
 }

@@ -27,6 +27,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
             queued_requests: 0,
         }),
         affected_runs: Vec::new(),
+        gpu_wait: None,
     };
     let external = EngineStatus {
         backend: EngineBackend::External,
@@ -34,6 +35,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         process_id: None,
         activity: None,
         affected_runs: Vec::new(),
+        gpu_wait: None,
     };
     let refuses_external_control = ProtocolError {
         code: ErrorCode::InvalidRequest,

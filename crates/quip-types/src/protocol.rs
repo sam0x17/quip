@@ -62,6 +62,10 @@ pub struct EngineStatus {
     pub process_id: Option<u32>,
     pub activity: Option<EngineActivity>,
     pub affected_runs: Vec<RunId>,
+    /// Why a dispatch is waiting for GPU memory or for another compute job
+    /// to finish, while one is. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

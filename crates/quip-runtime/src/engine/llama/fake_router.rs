@@ -139,6 +139,8 @@ pub(super) struct RouterState {
     pub proc: Option<FakeProc>,
     pub sse_connections: usize,
     pub gpu: FakeGpu,
+    /// GPU readings taken so far.
+    pub gpu_reads: usize,
 }
 
 impl RouterState {
@@ -196,6 +198,7 @@ impl Default for RouterState {
             proc: None,
             sse_connections: 0,
             gpu: FakeGpu::default(),
+            gpu_reads: 0,
         }
     }
 }
@@ -289,7 +292,12 @@ impl FakeRouter {
     /// Reads the fake GPU for any router process ID.
     pub fn gpu_read(&self) -> GpuRead {
         let router = self.clone();
-        Arc::new(move |_| router.with(|state| state.gpu_state()))
+        Arc::new(move |_| {
+            router.with(|state| {
+                state.gpu_reads += 1;
+                state.gpu_state()
+            })
+        })
     }
 
     /// Send a `/models/sse` event to every open stream.
