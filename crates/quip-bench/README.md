@@ -133,9 +133,10 @@ the snapshot's search path. A generator, serialization, timing, sink,
 template, location or schema change therefore builds a new fixture. A change
 to how `StoreSink` writes a history (the commands it issues, their IDs or
 what it adds beside the history) bumps `SINK_VERSION`. A manifest that does
-not match, a journal without a SQLite header, at an earlier schema step or of
-another length than the manifest records, or a missing part also rebuilds
-it, and `cache.rebuild(profile, seed)` forces a build.
+not match (including project and home paths other than the ones the cache
+root and key give), a journal without a SQLite header, at an earlier schema
+step or of another length than the manifest records, or a missing part also
+rebuilds it, and `cache.rebuild(profile, seed)` forces a build.
 
 A builder holds the key's lock exclusively, builds into
 `<key>.tmp-<random>` through `StoreSink`, checks that the stored history has
@@ -146,7 +147,8 @@ place. Concurrent builders in threads
 or processes produce one fixture. The returned `Fixture` holds the lock
 shared until it is dropped; `reset_cwd` takes it exclusively while it
 recreates the project directory from the template, so a run starts from the
-same files and Git state. `copy_state(destination)` copies the journal, blobs
+same files and Git state. It computes that directory from the cache root and
+key, never from the manifest, and asks the guard before removing it. `copy_state(destination)` copies the journal, blobs
 and snapshots into an empty state directory for one run and marks it as the
 harness's. A fixture never contains `binding.json`; the run's daemon writes
 its own.

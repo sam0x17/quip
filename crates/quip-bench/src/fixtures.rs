@@ -142,6 +142,8 @@ pub struct Fixture {
     pub directory: PathBuf,
     /// Whether this call built the fixture rather than finding it.
     pub built: bool,
+    /// The cache root, from which the project and home paths follow.
+    root: PathBuf,
     guard: Guard,
     lock: File,
 }
@@ -230,7 +232,7 @@ impl FixtureCache {
             .open(self.root.join(format!("{key}.lock")))?;
         if !rebuild {
             fs2::FileExt::lock_shared(&lock)?;
-            if let Some(manifest) = valid(&directory, &key, &summary) {
+            if let Some(manifest) = valid(&self.root, &key, &summary) {
                 return Ok(self.held(manifest, directory, false, lock));
             }
             fs2::FileExt::unlock(&lock)?;
@@ -240,7 +242,7 @@ impl FixtureCache {
             None
         } else {
             // Another builder may have finished while this one waited.
-            valid(&directory, &key, &summary)
+            valid(&self.root, &key, &summary)
         };
         let (manifest, built) = match found {
             Some(manifest) => (manifest, false),
@@ -256,6 +258,7 @@ impl FixtureCache {
             manifest,
             directory,
             built,
+            root: self.root.clone(),
             guard: self.guard.clone(),
             lock,
         }
@@ -283,12 +286,9 @@ impl FixtureCache {
         fs::set_permissions(staging, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         write_template(&staging.join(TEMPLATE))?;
 
-        let cwd = self.root.join("cwd").join(key);
-        let locations = Locations {
-            project: cwd.join(PROJECT),
-            elsewhere: cwd.join("elsewhere"),
-            home: cwd.join("home"),
-        };
+        let locations = locations(&self.root, key);
+        self.guard.check_directory(&locations.project)?;
+        self.guard.check_directory(&locations.home)?;
         reset_project(&staging.join(TEMPLATE), &locations)?;
 
         let profile: Profile = summary.profile.parse()?;
@@ -391,14 +391,17 @@ impl Fixture {
 
     /// Recreates the project directory from the template, under the
     /// exclusive lock, so a run starts from the same files and Git state.
+    /// The paths follow from the cache root and key, never from the
+    /// manifest, and the guard checks them before anything is removed.
     pub fn reset_cwd(&mut self) -> Result<(), Error> {
+        let expected = locations(&self.root, &self.manifest.key);
+        let locations = Locations {
+            project: self.guard.check_directory(&expected.project)?,
+            elsewhere: PathBuf::new(),
+            home: self.guard.check_directory(&expected.home)?,
+        };
         fs2::FileExt::unlock(&self.lock)?;
         fs2::FileExt::lock_exclusive(&self.lock)?;
-        let locations = Locations {
-            project: self.manifest.project.clone(),
-            elsewhere: PathBuf::new(),
-            home: self.manifest.home.clone(),
-        };
         let result = reset_project(&self.directory.join(TEMPLATE), &locations);
         fs2::FileExt::unlock(&self.lock)?;
         fs2::FileExt::lock_shared(&self.lock)?;
@@ -432,9 +435,22 @@ impl Fixture {
     }
 }
 
-/// A manifest that matches the key and the content, beside a journal at
-/// the current schema step and of the length the builder left.
-fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
+/// Where the sessions of fixture `key` under `root` say they run.
+fn locations(root: &Path, key: &str) -> Locations {
+    let cwd = root.join("cwd").join(key);
+    Locations {
+        project: cwd.join(PROJECT),
+        elsewhere: cwd.join("elsewhere"),
+        home: cwd.join("home"),
+    }
+}
+
+/// A manifest under `root` that matches the key, the content and the
+/// fixture's locations, beside a journal at the current schema step and of
+/// the length the builder left.
+fn valid(root: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
+    let directory = root.join(key);
+    let expected = locations(root, key);
     let manifest: Manifest =
         serde_json::from_slice(&fs::read(directory.join(MANIFEST)).ok()?).ok()?;
     let mut journal = File::open(directory.join(JOURNAL)).ok()?;
@@ -456,6 +472,8 @@ fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
         && header.starts_with(SQLITE_HEADER)
         && schema == SCHEMA_VERSION
         && length == manifest.journal_bytes
+        && manifest.project == expected.project
+        && manifest.home == expected.home
         && complete)
         .then_some(manifest)
 }

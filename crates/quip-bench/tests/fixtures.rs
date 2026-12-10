@@ -313,6 +313,40 @@ fn a_damaged_fixture_is_rebuilt() {
 }
 
 #[test]
+fn a_manifest_cannot_point_a_reset_elsewhere() {
+    let cache = cache();
+    let first = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let directory = first.directory.clone();
+    let manifest = first.manifest.clone();
+    drop(first);
+    let victim = cache.base.join("victim");
+    std::fs::create_dir(&victim).unwrap();
+    std::fs::write(victim.join("keep"), "keep").unwrap();
+    let moved = [
+        quip_bench::fixtures::Manifest {
+            project: victim.clone(),
+            ..manifest.clone()
+        },
+        quip_bench::fixtures::Manifest {
+            home: victim.clone(),
+            ..manifest.clone()
+        },
+    ];
+    for moved in moved {
+        std::fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&moved).unwrap(),
+        )
+        .unwrap();
+        let mut rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
+        assert!(rebuilt.built);
+        assert_eq!(rebuilt.manifest, manifest);
+        rebuilt.reset_cwd().unwrap();
+        assert!(victim.join("keep").is_file());
+    }
+}
+
+#[test]
 fn concurrent_threads_build_one_fixture() {
     let cache = cache();
     let barrier = Arc::new(Barrier::new(2));
