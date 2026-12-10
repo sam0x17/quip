@@ -701,3 +701,71 @@ fn a_small_import_fits_verbatim() {
     assert_eq!(fit.plan, Plan::Verbatim);
     assert!(fit.checkpoint.is_none());
 }
+
+#[test]
+fn images_are_admitted_by_signature_and_bad_ones_leave_a_placeholder() {
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest-of-image");
+    let bytes = chain(vec![(
+        json!({"role": "user", "content": [
+            {"type": "text", "text": "Look at these."},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": png}},
+            {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}
+        ]}),
+        json!({}),
+    )]);
+    let (prepared, blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let prompt = messages(&prepared)[0];
+    let images: Vec<&BlobRef> = prompt
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image { source } => Some(source),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].media_type, "image/png");
+    assert!(blobs.read_range(images[0], 0, 8).is_ok());
+    assert_eq!(prepared.findings.rejected_images, 2);
+}
+
+#[test]
+fn hostile_transcripts_import_without_panicking() {
+    let mut state: u64 = 0x1234_5678_9abc_def1;
+    let alphabet = b"{}[]\":,\\ntrue0123456789.-eE uuidparentUuidtypemessagecontenttool_use \n";
+    for round in 0..40 {
+        let mut soup = Vec::new();
+        for _ in 0..4_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            soup.push(alphabet[(state % alphabet.len() as u64) as usize]);
+        }
+        if round % 2 == 0 {
+            let (prepared, _blobs) = import_claude(&soup, &KnownSecrets::default());
+            assert!(prepared.issue_counts.is_empty());
+        } else {
+            let prepared = import_codex(&soup);
+            assert!(prepared.issue_counts.is_empty());
+        }
+    }
+    // Odd but valid shapes: a result before any call, calls with
+    // non-object input, and an output whose call never appears.
+    let bytes = chain(vec![
+        result("toolu_early", "early"),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "", "name": "Bash", "input": "not an object"}]),
+        ),
+        result("", "empty id output"),
+    ]);
+    let (prepared, _blobs) = import_claude(&bytes, &KnownSecrets::default());
+    assert!(
+        prepared.issue_counts.is_empty(),
+        "{:?}",
+        prepared.issue_counts
+    );
+    assert_eq!(prepared.findings.lossy_arguments, 1);
+}
