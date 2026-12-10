@@ -1242,6 +1242,10 @@ role:point[/qualifier]=action[@hit][~scope]
 Build plans with `FaultPlan` rather than by hand: `to_env()` gives the
 variables for a child process, and `quip_test_support::fault::wait_reached`
 returns the PID of the process that paused, ready for `process::sigkill`.
+It returns each process once per point, so a restarted daemon can reuse the
+markers directory: the next wait finds the new process, not the killed one's
+marker. Give a fresh directory to a process that follows one killed without
+such a wait.
 Environment snapshots never capture `QUIP_FAULTS` or `QUIP_FAULT_MARKERS`, so
 a plan never reaches the tools, MCP servers and extensions a chat launches, or
 a `quip` command one of them runs.

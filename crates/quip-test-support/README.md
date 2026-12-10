@@ -48,10 +48,12 @@ Base modules:
   process, its group or `init`.
 - `fault`: the `quip_types::fault` plan types, and `wait_reached`, which
   waits for the `<point>.<pid>.reached` marker of a paused or hung process
-  and returns its PID. This package does not enable
-  `quip-types/fault-injection`; a crate whose tests inject faults enables it
-  in its own development dependencies, and without it installing or passing
-  a plan panics.
+  and returns its PID. It returns each process once per point, so after a
+  test kills a paused daemon and restarts it with the same markers directory,
+  the next wait finds the new daemon, not the old marker. This package does
+  not enable `quip-types/fault-injection`; a crate whose tests inject faults
+  enables it in its own development dependencies, and without it installing
+  or passing a plan panics.
 - `provider`: `FakeProvider`, a fake model endpoint on
   `/v1/chat/completions` with an optional oMLX-style `/v1/tokenize` route. It
   exposes the request bodies, which are the model context, and counts requests

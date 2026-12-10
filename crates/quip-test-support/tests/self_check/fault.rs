@@ -90,7 +90,9 @@ fn a_paused_process_leaves_a_marker_and_dies_by_sigkill_at_the_point() {
     .unwrap();
     let pid = fault::wait_reached_blocking(&markers, POINT, Duration::from_secs(10));
     assert_eq!(pid, child.id());
-    assert_eq!(fault::reached(&markers, POINT), Some(pid));
+    // The marker stays, but the wait has reported its process.
+    assert!(markers.join(format!("{POINT}.{pid}.reached")).is_file());
+    assert_eq!(fault::reached(&markers, POINT), None);
     assert_eq!(fault::reached(&markers, "tool.settle.after_commit"), None);
     // Paused at the second pass: the first was logged, the second never is.
     std::thread::sleep(Duration::from_millis(50));
@@ -123,6 +125,80 @@ async fn the_asynchronous_wait_names_the_paused_process() {
     assert_eq!(pid, child.id());
     drop(child);
     assert!(!root.path().join("passes").exists());
+}
+
+#[test]
+fn a_restarted_process_is_waited_for_not_the_one_it_replaced() {
+    let root = scratch();
+    let markers = root.path().join("markers");
+    fs::create_dir(&markers).unwrap();
+    let plan = FaultPlan::new().markers(&markers).cli(POINT, Action::Pause);
+    let spawn = || {
+        ChildGuard::spawn(
+            quip_test_support::reexec!(fault_plan_helper)
+                .envs(plan.to_env())
+                .env(OUTPUT, root.path())
+                .stdout(Stdio::null()),
+        )
+        .unwrap()
+    };
+    let mut first = spawn();
+    let killed = fault::wait_reached_blocking(&markers, POINT, Duration::from_secs(10));
+    assert_eq!(killed, first.id());
+    quip_test_support::process::sigkill(killed);
+    first.wait_within(Duration::from_secs(10));
+
+    // The killed process's marker is still there, and is not returned again.
+    assert!(markers.join(format!("{POINT}.{killed}.reached")).is_file());
+    let second = spawn();
+    let pid = fault::wait_reached_blocking(&markers, POINT, Duration::from_secs(10));
+    assert_eq!(pid, second.id());
+    assert_ne!(pid, killed);
+}
+
+#[test]
+fn waits_report_each_marker_once_lowest_pid_first() {
+    let root = scratch();
+    let markers = root.path();
+    let mark = |pid: u32| fs::write(markers.join(format!("{POINT}.{pid}.reached")), b"").unwrap();
+    assert_eq!(fault::reached(&markers.join("missing"), POINT), None);
+    mark(300);
+    mark(200);
+    fs::write(markers.join("tool.settle.after_commit.100.reached"), b"").unwrap();
+    fs::write(markers.join(format!("{POINT}.100.reported")), b"").unwrap();
+    // Reading reports nothing; waiting reports the lowest PID first.
+    assert_eq!(fault::reached(markers, POINT), Some(200));
+    assert_eq!(fault::reached(markers, POINT), Some(200));
+    assert_eq!(
+        fault::wait_reached_blocking(markers, POINT, Duration::from_secs(1)),
+        200
+    );
+    assert_eq!(fault::reached(markers, POINT), Some(300));
+    assert_eq!(
+        fault::wait_reached_blocking(markers, POINT, Duration::from_secs(1)),
+        300
+    );
+    // A thread of a reported process that marks the point again before the
+    // process dies is not reported twice.
+    fs::remove_file(markers.join(format!("{POINT}.200.reached"))).unwrap();
+    mark(200);
+    assert_eq!(fault::reached(markers, POINT), None);
+    let waited = std::panic::catch_unwind(|| {
+        fault::wait_reached_blocking(markers, POINT, Duration::from_millis(20))
+    })
+    .unwrap_err();
+    let message = waited.downcast_ref::<String>().unwrap();
+    assert!(
+        message.starts_with(&format!(
+            "no process reached fault point {POINT} within 20ms"
+        )),
+        "{message}"
+    );
+    // Another point's markers are its own.
+    assert_eq!(
+        fault::reached(markers, "tool.settle.after_commit"),
+        Some(100)
+    );
 }
 
 #[test]
