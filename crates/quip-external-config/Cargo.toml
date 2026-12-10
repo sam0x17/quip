@@ -7,7 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Resolves what the user's Claude Code and Codex configuration selects, without reading credentials"
+description = "Resolves what the user's Claude Code and Codex configuration selects; credentials only with the credentials feature"
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 
@@ -22,8 +22,10 @@ zeroize = { workspace = true, optional = true }
 
 [features]
 default = []
-# Credential selection for the external providers. It adds no code yet; the
-# non-credential views never deserialize credential keys either way.
+# Credential selection for the external providers: `Secret`,
+# `claude::credentials` and the credential settings pass. The non-credential
+# views never deserialize credential keys either way, and client builds never
+# enable it.
 credentials = ["dep:zeroize"]
 
 [dev-dependencies]

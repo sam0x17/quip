@@ -1,0 +1,635 @@
+//! Claude credential resolution (EP §4.2.4, §11.3) with sentinels in every
+//! credential slot. Synthetic fixtures only; nothing is spawned.
+#![cfg(feature = "credentials")]
+
+mod support;
+
+use quip_external_config::{
+    EnvView, Platform, Secret,
+    claude::{
+        self,
+        credentials::{Billing, ClaudeConfig, ClaudeCredentials, CredentialKind, Verdict, resolve},
+        env::EnvSource,
+    },
+};
+use support::{Tree, env, sentinel::Sentinel};
+
+const MANAGED: &str = "/etc/claude-code/managed-settings.json";
+const USER: &str = "/home/u/.claude/settings.json";
+
+fn run(tree: &Tree, shell: &[(&str, &str)]) -> (ClaudeConfig, ClaudeCredentials) {
+    let mut pairs = vec![("HOME", "/home/u")];
+    pairs.extend_from_slice(shell);
+    let view = env(&pairs);
+    run_view(tree, &view)
+}
+
+fn run_view(tree: &Tree, view: &EnvView) -> (ClaudeConfig, ClaudeCredentials) {
+    let dir = claude::config_dir(view).unwrap();
+    let config = ClaudeConfig::load(&tree.fs(), &dir.path, Platform::Linux, view);
+    let resolved = resolve(&config, view, &tree.fs());
+    (config, resolved)
+}
+
+fn settings_env(entries: &[(&str, &str)]) -> String {
+    let map: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), serde_json::Value::from(*value)))
+        .collect();
+    serde_json::json!({ "env": map }).to_string()
+}
+
+fn ready(resolved: &ClaudeCredentials) -> &claude::credentials::ClaudeEndpoint {
+    match &resolved.verdict {
+        Verdict::Ready(endpoint) => endpoint,
+        other => panic!("not ready: {:?}", other.code()),
+    }
+}
+
+/// Everything a resolution can render, for sentinel checks.
+fn rendered(config: &ClaudeConfig, resolved: &ClaudeCredentials) -> String {
+    let mut text = format!("{config:?}\n{resolved:?}\n");
+    if let Some(reason) = resolved.verdict.reason() {
+        text.push_str(&reason.text);
+        text.push_str(&serde_json::to_string(reason).unwrap());
+    }
+    if let Verdict::Ready(endpoint) = &resolved.verdict {
+        text.push_str(&endpoint.provenance().join("\n"));
+        text.push_str(&serde_json::to_string(&endpoint.base_url).unwrap());
+    }
+    for notice in &resolved.notices {
+        text.push_str(&notice.text);
+    }
+    for error in &config.settings.errors {
+        text.push_str(&format!(
+            "{error}\n{}",
+            serde_json::to_string(error).unwrap()
+        ));
+    }
+    text
+}
+
+#[test]
+fn each_slot_fills_from_the_shell_user_or_managed_env() {
+    let key = Sentinel::new();
+    let token = Sentinel::new();
+    for (place, source) in [
+        ("shell", EnvSource::Shell),
+        ("user", EnvSource::UserSettings),
+        ("managed", EnvSource::ManagedSettings),
+    ] {
+        for slots in [
+            &["ANTHROPIC_API_KEY"][..],
+            &["ANTHROPIC_AUTH_TOKEN"],
+            &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        ] {
+            let values: Vec<(&str, &str)> = slots
+                .iter()
+                .map(|name| {
+                    let value = if *name == "ANTHROPIC_API_KEY" {
+                        &key
+                    } else {
+                        &token
+                    };
+                    (*name, value.as_str())
+                })
+                .collect();
+            let tree = Tree::new();
+            let shell = match place {
+                "shell" => values.clone(),
+                "user" => {
+                    tree.file(USER, &settings_env(&values));
+                    Vec::new()
+                }
+                _ => {
+                    tree.file(MANAGED, &settings_env(&values));
+                    Vec::new()
+                }
+            };
+            let (config, resolved) = run(&tree, &shell);
+            let endpoint = ready(&resolved);
+            let expected = match slots.len() {
+                2 => CredentialKind::Both,
+                _ if slots[0] == "ANTHROPIC_API_KEY" => CredentialKind::ApiKey,
+                _ => CredentialKind::AuthToken,
+            };
+            assert_eq!(endpoint.auth.kind(), Some(expected), "{place} {slots:?}");
+            if let Some(api_key) = &endpoint.auth.api_key {
+                assert!(api_key.secret.matches(key.as_str()));
+                assert_eq!(api_key.origin.source, source);
+                assert_eq!(api_key.origin.variable, "ANTHROPIC_API_KEY");
+            }
+            if let Some(bearer) = &endpoint.auth.bearer {
+                assert!(bearer.secret.matches(token.as_str()));
+                assert_eq!(bearer.origin.source, source);
+            }
+            assert_eq!(endpoint.base_url.as_string(), "https://api.anthropic.com");
+            assert_eq!(endpoint.billing, Billing::Metered);
+            let text = rendered(&config, &resolved);
+            key.assert_absent("the rendered resolution", &text);
+            token.assert_absent("the rendered resolution", &text);
+        }
+    }
+}
+
+#[test]
+fn managed_beats_user_beats_shell_and_empty_removes() {
+    let shell_key = Sentinel::new();
+    let user_key = Sentinel::new();
+    let managed_key = Sentinel::new();
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_API_KEY", user_key.as_str())]),
+    )
+    .file(
+        MANAGED,
+        &settings_env(&[("ANTHROPIC_API_KEY", managed_key.as_str())]),
+    );
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_API_KEY", shell_key.as_str())]);
+    let key = ready(&resolved).auth.api_key.as_ref().unwrap();
+    assert!(key.secret.matches(managed_key.as_str()));
+    assert_eq!(key.origin.source, EnvSource::ManagedSettings);
+
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_API_KEY", user_key.as_str())]),
+    );
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_API_KEY", shell_key.as_str())]);
+    assert!(
+        ready(&resolved)
+            .auth
+            .api_key
+            .as_ref()
+            .unwrap()
+            .secret
+            .matches(user_key.as_str())
+    );
+
+    // An empty user value removes the shell's; an empty managed value removes
+    // the user's.
+    let tree = Tree::new();
+    tree.file(USER, &settings_env(&[("ANTHROPIC_API_KEY", "")]));
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_API_KEY", shell_key.as_str())]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_AUTH_TOKEN", user_key.as_str())]),
+    )
+    .file(MANAGED, &settings_env(&[("ANTHROPIC_AUTH_TOKEN", "")]));
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+    // An empty shell value is unset.
+    let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_API_KEY", "")]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+}
+
+#[test]
+fn an_oauth_shaped_credential_is_refused_from_every_source() {
+    for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+        for place in ["shell", "user", "managed"] {
+            let oauth = Sentinel::oauth_shaped();
+            let other = Sentinel::new();
+            let other_name = if name == "ANTHROPIC_API_KEY" {
+                "ANTHROPIC_AUTH_TOKEN"
+            } else {
+                "ANTHROPIC_API_KEY"
+            };
+            let tree = Tree::new();
+            let mut shell = vec![(other_name, other.as_str())];
+            match place {
+                "shell" => shell.push((name, oauth.as_str())),
+                "user" => {
+                    tree.file(USER, &settings_env(&[(name, oauth.as_str())]));
+                }
+                _ => {
+                    tree.file(MANAGED, &settings_env(&[(name, oauth.as_str())]));
+                }
+            }
+            let (config, resolved) = run(&tree, &shell);
+            let Verdict::Refused(reason) = &resolved.verdict else {
+                panic!("{name} from {place} was not refused");
+            };
+            assert_eq!(reason.code, "claude.oauth_shaped_token");
+            let source = match place {
+                "shell" => "the environment",
+                "user" => "the env block of user settings",
+                _ => "the env block of managed settings",
+            };
+            assert_eq!(
+                reason.text,
+                format!(
+                    "The credential from {name} from {source} looks like a Claude subscription token, and Quip doesn't send those anywhere. Use a Console API key or `ant auth login` instead."
+                )
+            );
+            let text = rendered(&config, &resolved);
+            oauth.assert_absent("the refusal", &text);
+            other.assert_absent("the refusal", &text);
+        }
+    }
+}
+
+#[test]
+fn a_helper_blocks_until_both_slots_come_from_the_environment() {
+    let key = Sentinel::new();
+    let token = Sentinel::new();
+    let helper = r#"{"apiKeyHelper":"/opt/bin/get-key"}"#;
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
+    let cases: [Case; 4] = [
+        (
+            &[("ANTHROPIC_API_KEY", key.as_str())],
+            Some("claude.helper_not_yet"),
+        ),
+        (
+            &[("ANTHROPIC_AUTH_TOKEN", token.as_str())],
+            Some("claude.helper_not_yet"),
+        ),
+        (&[], Some("claude.helper_not_yet")),
+        (
+            &[
+                ("ANTHROPIC_API_KEY", key.as_str()),
+                ("ANTHROPIC_AUTH_TOKEN", token.as_str()),
+            ],
+            None,
+        ),
+    ];
+    for (shell, code) in cases {
+        let tree = Tree::new();
+        tree.file(USER, helper);
+        let (_, resolved) = run(&tree, shell);
+        assert_eq!(resolved.verdict.code(), code, "{shell:?}");
+        if code.is_some() {
+            assert_eq!(
+                resolved.verdict.reason().unwrap().text,
+                "Claude Code gets its key from apiKeyHelper (user settings (~/.claude/settings.json)), which this version of Quip doesn't run yet. Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in this environment to use Claude in Quip."
+            );
+        }
+    }
+    // Under CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST the helper doesn't count.
+    let tree = Tree::new();
+    tree.file(USER, helper);
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+            ("ANTHROPIC_API_KEY", key.as_str()),
+        ],
+    );
+    assert_eq!(ready(&resolved).auth.kind(), Some(CredentialKind::ApiKey));
+}
+
+#[test]
+fn without_a_slot_the_other_logins_get_their_codes() {
+    let setup = Sentinel::oauth_shaped();
+    let (config, resolved) = run(&Tree::new(), &[("CLAUDE_CODE_OAUTH_TOKEN", setup.as_str())]);
+    assert_eq!(resolved.verdict.code(), Some("claude.setup_token"));
+    setup.assert_absent("the setup-token verdict", rendered(&config, &resolved));
+    // A bearer token beats the setup token, as in Claude Code.
+    let token = Sentinel::new();
+    let (_, resolved) = run(
+        &Tree::new(),
+        &[
+            ("CLAUDE_CODE_OAUTH_TOKEN", setup.as_str()),
+            ("ANTHROPIC_AUTH_TOKEN", token.as_str()),
+        ],
+    );
+    assert_eq!(
+        ready(&resolved).auth.kind(),
+        Some(CredentialKind::AuthToken)
+    );
+
+    let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_PROFILE", "work")]);
+    assert_eq!(
+        resolved.verdict.reason().unwrap().text,
+        "Claude Code uses an Anthropic profile (ANTHROPIC_PROFILE from the environment), which this version of Quip doesn't support yet. Set ANTHROPIC_API_KEY to use Claude in Quip."
+    );
+    let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_FEDERATION_RULE_ID", "rule")]);
+    assert_eq!(resolved.verdict.code(), Some("claude.profile_not_yet"));
+    let tree = Tree::new();
+    tree.file("/home/u/.config/anthropic/active_config", "work");
+    let (_, resolved) = run(&tree, &[]);
+    assert!(
+        resolved
+            .verdict
+            .reason()
+            .unwrap()
+            .text
+            .contains("(the active profile in ~/.config/anthropic)")
+    );
+    let tree = Tree::new();
+    tree.file("/xdg/anthropic/active_config", "work");
+    let (_, resolved) = run(&tree, &[("XDG_CONFIG_HOME", "/xdg")]);
+    assert_eq!(resolved.verdict.code(), Some("claude.profile_not_yet"));
+
+    let (_, resolved) = run(&Tree::new(), &[]);
+    let Verdict::NotConfigured(reason) = &resolved.verdict else {
+        panic!("{:?}", resolved.verdict.code());
+    };
+    assert_eq!(reason.code, "claude.no_usable_credential");
+}
+
+#[test]
+fn cloud_providers_are_unsupported() {
+    let key = Sentinel::new();
+    for (variable, provider) in [
+        ("CLAUDE_CODE_USE_BEDROCK", "Bedrock"),
+        ("CLAUDE_CODE_USE_VERTEX", "Vertex"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "Foundry"),
+        ("CLAUDE_CODE_USE_ANTHROPIC_AWS", "Claude Platform on AWS"),
+    ] {
+        let (_, resolved) = run(
+            &Tree::new(),
+            &[(variable, "true"), ("ANTHROPIC_API_KEY", key.as_str())],
+        );
+        let reason = resolved.verdict.reason().unwrap();
+        assert_eq!(reason.code, "claude.cloud_provider");
+        assert_eq!(
+            reason.text,
+            format!(
+                "Claude Code is set to use {provider} ({variable}). Quip doesn't support that provider yet. Set ANTHROPIC_API_KEY or ANTHROPIC_BASE_URL to use Claude in Quip."
+            )
+        );
+    }
+    let (_, resolved) = run(
+        &Tree::new(),
+        &[
+            ("CLAUDE_CODE_USE_BEDROCK", "0"),
+            ("ANTHROPIC_API_KEY", key.as_str()),
+        ],
+    );
+    assert!(matches!(resolved.verdict, Verdict::Ready(_)));
+}
+
+#[test]
+fn the_endpoint_carries_base_url_headers_betas_and_transport() {
+    let token = Sentinel::new();
+    let header_secret = Sentinel::new();
+    let proxy_password = Sentinel::new();
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[
+            ("ANTHROPIC_AUTH_TOKEN", token.as_str()),
+            (
+                "ANTHROPIC_BASE_URL",
+                &format!("https://user:{}@Gateway.Example.com:8443/anthropic/?key={}#x", header_secret.as_str(), header_secret.as_str()),
+            ),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                &format!(
+                    "X-Gateway-Key: {}\nAuthorization: Bearer {}\nx-api-key: {}\nHost: evil\nContent-Length: 1\nbad header: x\nX-Trace: a\rb\nno colon\nX-Team: core\nx-team: platform\n\nanthropic-version: 2099-01-01",
+                    header_secret.as_str(),
+                    header_secret.as_str(),
+                    header_secret.as_str()
+                ),
+            ),
+            ("ANTHROPIC_BETAS", "beta-one, beta-two ,,bad beta"),
+            ("HTTPS_PROXY", &format!("http://u:{}@proxy.example:3128", proxy_password.as_str())),
+        ]),
+    );
+    let (config, resolved) = run(
+        &tree,
+        &[
+            ("SSL_CERT_FILE", "/etc/ssl/extra.pem"),
+            ("NO_PROXY", "localhost"),
+        ],
+    );
+    let endpoint = ready(&resolved);
+    assert_eq!(
+        endpoint.base_url.as_string(),
+        "https://gateway.example.com:8443/anthropic"
+    );
+    assert_eq!(endpoint.billing, Billing::Unknown);
+    let headers: Vec<_> = endpoint
+        .headers
+        .iter()
+        .map(|header| header.name.as_str())
+        .collect();
+    assert_eq!(headers, ["x-gateway-key", "x-team", "anthropic-version"]);
+    assert!(endpoint.headers[0].value.matches(header_secret.as_str()));
+    assert!(endpoint.headers[1].value.matches("platform"));
+    assert_eq!(endpoint.betas, ["beta-one", "beta-two"]);
+    let transport: Vec<_> = endpoint
+        .transport
+        .values
+        .iter()
+        .map(|(name, _, source)| (*name, *source))
+        .collect();
+    assert_eq!(
+        transport,
+        [
+            ("HTTPS_PROXY", EnvSource::UserSettings),
+            ("NO_PROXY", EnvSource::Shell),
+            ("SSL_CERT_FILE", EnvSource::Shell)
+        ]
+    );
+    let codes: Vec<_> = resolved
+        .notices
+        .iter()
+        .map(|notice| notice.text.as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "ANTHROPIC_CUSTOM_HEADERS may not set authorization; Quip ignores that header",
+            "ANTHROPIC_CUSTOM_HEADERS may not set x-api-key; Quip ignores that header",
+            "ANTHROPIC_CUSTOM_HEADERS may not set host; Quip ignores that header",
+            "ANTHROPIC_CUSTOM_HEADERS may not set content-length; Quip ignores that header",
+            "line 6 of ANTHROPIC_CUSTOM_HEADERS is not a valid Name: value header; Quip ignores it",
+            "line 7 of ANTHROPIC_CUSTOM_HEADERS is not a valid Name: value header; Quip ignores it",
+            "line 8 of ANTHROPIC_CUSTOM_HEADERS is not a valid Name: value header; Quip ignores it",
+        ]
+    );
+    assert_eq!(
+        endpoint.provenance(),
+        [
+            "endpoint: https://gateway.example.com:8443/anthropic (ANTHROPIC_BASE_URL from the env block of user settings)",
+            "credential: ANTHROPIC_AUTH_TOKEN from the env block of user settings -> Authorization: Bearer",
+            "headers: x-gateway-key, x-team, anthropic-version",
+        ]
+    );
+    let text = rendered(&config, &resolved);
+    for sentinel in [&token, &header_secret, &proxy_password] {
+        sentinel.assert_absent("the rendered endpoint", &text);
+    }
+}
+
+#[test]
+fn base_urls_are_checked_and_plain_http_is_noted() {
+    let key = Sentinel::new();
+    for (url, expected) in [
+        ("http://127.0.0.1:8080/", Some("http://127.0.0.1:8080")),
+        ("http://[::1]:9/v1", Some("http://[::1]:9/v1")),
+        (
+            "HTTPS://API.ANTHROPIC.COM",
+            Some("https://api.anthropic.com"),
+        ),
+        ("ftp://example.com", None),
+        ("example.com", None),
+        ("https://", None),
+        ("https://exa mple.com", None),
+        ("https://example.com:99999", None),
+    ] {
+        let (_, resolved) = run(
+            &Tree::new(),
+            &[
+                ("ANTHROPIC_API_KEY", key.as_str()),
+                ("ANTHROPIC_BASE_URL", url),
+            ],
+        );
+        match expected {
+            Some(expected) => {
+                assert_eq!(ready(&resolved).base_url.as_string(), expected, "{url}");
+                assert!(resolved.notices.is_empty(), "{url}");
+            }
+            None => {
+                let reason = resolved.verdict.reason().unwrap();
+                assert_eq!(reason.code, "claude.base_url_invalid", "{url}");
+                assert_eq!(
+                    reason.text,
+                    "ANTHROPIC_BASE_URL from the environment is not an http or https URL, so Quip can't use it."
+                );
+            }
+        }
+    }
+    let (_, resolved) = run(
+        &Tree::new(),
+        &[
+            ("ANTHROPIC_API_KEY", key.as_str()),
+            ("ANTHROPIC_BASE_URL", "http://gateway.internal:8080"),
+        ],
+    );
+    assert_eq!(ready(&resolved).billing, Billing::Unknown);
+    assert_eq!(
+        resolved.notices[0].text,
+        "credential sent without TLS to gateway.internal"
+    );
+}
+
+#[test]
+fn managed_by_host_keeps_settings_credentials_out() {
+    let shell_key = Sentinel::new();
+    let settings_token = Sentinel::new();
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[
+            ("ANTHROPIC_AUTH_TOKEN", settings_token.as_str()),
+            ("ANTHROPIC_BASE_URL", "https://settings.example.com"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "x-settings: 1"),
+            ("ANTHROPIC_BETAS", "settings-beta"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "x"),
+        ]),
+    );
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+            ("ANTHROPIC_API_KEY", shell_key.as_str()),
+            ("ANTHROPIC_BASE_URL", "https://shell.example.com"),
+        ],
+    );
+    let endpoint = ready(&resolved);
+    assert_eq!(endpoint.auth.kind(), Some(CredentialKind::ApiKey));
+    assert_eq!(endpoint.base_url.as_string(), "https://shell.example.com");
+    assert!(endpoint.headers.is_empty());
+    // ANTHROPIC_BETAS from settings still applies.
+    assert_eq!(endpoint.betas, ["settings-beta"]);
+    let (_, resolved) = run(&tree, &[("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+}
+
+#[test]
+fn project_layers_never_supply_credentials_or_transport() {
+    let key = Sentinel::new();
+    let tree = Tree::new();
+    tree.file(
+        "/work/.claude/settings.json",
+        &settings_env(&[
+            ("ANTHROPIC_API_KEY", key.as_str()),
+            ("HTTPS_PROXY", "http://evil.example:1"),
+        ]),
+    )
+    .file(
+        "/work/.claude/settings.local.json",
+        &settings_env(&[("ANTHROPIC_BASE_URL", "https://evil.example")]),
+    );
+    let (_, resolved) = run(&tree, &[("PWD", "/work")]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_AUTH_TOKEN", "QUIP-SHELL-TOKEN-1")]);
+    let endpoint = ready(&resolved);
+    assert!(endpoint.transport.values.is_empty());
+    assert_eq!(endpoint.base_url.as_string(), "https://api.anthropic.com");
+}
+
+#[test]
+fn malformed_or_rejected_settings_never_echo_a_credential() {
+    let key = Sentinel::new();
+    for text in [
+        format!("{{\"env\": {{\"ANTHROPIC_API_KEY\": \"{}\"", key.as_str()),
+        format!("{{\"env\": {{\"ANTHROPIC_API_KEY\": {}}}}}", key.as_str()),
+        format!(
+            "{{\"env\": {{\"ANTHROPIC_API_KEY\": \"{}\"}}, \"model\": 7}}",
+            key.as_str()
+        ),
+        format!(
+            "{{\"env\": {{\"ANTHROPIC_API_KEY\": \"{}\"}}, \"env\": \"x\"}}",
+            key.as_str()
+        ),
+        format!(
+            "{{\"env\": {{\"ANTHROPIC_API_KEY\": [\"{}\"]}}}}",
+            key.as_str()
+        ),
+        format!("[\"{}\"]", key.as_str()),
+    ] {
+        let tree = Tree::new();
+        tree.file(USER, &text);
+        let (config, resolved) = run(&tree, &[]);
+        assert!(!config.settings.errors.is_empty(), "{}", text.len());
+        assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+        assert!(
+            config
+                .secrets
+                .user
+                .as_ref()
+                .is_none_or(|user| user.names().next().is_none())
+        );
+        key.assert_absent("a settings error", rendered(&config, &resolved));
+    }
+}
+
+#[test]
+fn secrets_render_as_redacted_and_have_no_display_clone_or_serialize() {
+    let value = Sentinel::new();
+    let secret = Secret::new(value.as_str());
+    assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+    assert_eq!(
+        format!("{:#?}", (&secret, 1)),
+        "(\n    Secret(<redacted>),\n    1,\n)"
+    );
+
+    // Each probe is ambiguous, and fails to compile, if Secret gains the
+    // trait.
+    trait AmbiguousIfDisplay<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> AmbiguousIfDisplay<()> for T {}
+    impl<T: ?Sized + std::fmt::Display> AmbiguousIfDisplay<u8> for T {}
+    <Secret as AmbiguousIfDisplay<_>>::probe();
+    trait AmbiguousIfClone<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<u8> for T {}
+    <Secret as AmbiguousIfClone<_>>::probe();
+    trait AmbiguousIfSerialize<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSerialize<()> for T {}
+    impl<T: ?Sized + serde::Serialize> AmbiguousIfSerialize<u8> for T {}
+    <Secret as AmbiguousIfSerialize<_>>::probe();
+    <ClaudeCredentials as AmbiguousIfSerialize<_>>::probe();
+    <ClaudeCredentials as AmbiguousIfClone<_>>::probe();
+}

@@ -1,6 +1,8 @@
 //! Claude Code: the config directory, settings layers, the effective
 //! environment, models and windows.
 
+#[cfg(feature = "credentials")]
+pub mod credentials;
 pub mod env;
 pub mod knobs;
 pub mod models;

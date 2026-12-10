@@ -9,22 +9,26 @@
 //! Configuration files are read through allowlists. Keys that can hold
 //! credentials are skipped unread, and parse errors are reduced to
 //! [`ConfigError`] values that never carry source text.
+//!
+//! The `credentials` feature adds credential selection for the external
+//! providers: `Secret`, `claude::credentials` and the settings pass that
+//! reads credential `env` entries straight into secrets. Client builds (the
+//! TUI and the runtime's `client` feature) never enable it.
 
 pub mod claude;
 pub mod codex;
 mod error;
 pub mod guidance;
 mod io;
-pub mod spawn;
-
-// The `credentials` feature reserves `zeroize` for the external providers'
-// secret type. Nothing uses it yet; this keeps the dependency declared
-// without an unused-dependency warning.
+pub mod scrub;
 #[cfg(feature = "credentials")]
-use zeroize as _;
+pub mod secret;
+pub mod spawn;
 
 pub use error::{ConfigError, ConfigErrorKind, HomeError, PathLabel, ProfileLabel};
 pub use io::{EnvView, FileKind, Fs, Platform, ReadError, RealFs, RootedFs};
+#[cfg(feature = "credentials")]
+pub use secret::Secret;
 pub use spawn::{CliQuery, ProcessSpawner, SpawnError, SpawnOutput, Spawner};
 
 use std::path::{Path, PathBuf};

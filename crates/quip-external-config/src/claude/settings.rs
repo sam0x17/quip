@@ -127,12 +127,37 @@ pub struct ParsedSettings {
 /// allowlisted key, or on an allowlisted `env` entry, drops that value and is
 /// reported.
 pub fn parse(bytes: &[u8], file: &PathLabel) -> Result<ParsedSettings, ConfigError> {
+    parse_into(bytes, file, Sink::default())
+}
+
+/// Credential `env` entries go here during a parse (`credentials` feature).
+/// Without the feature, or with `None`, credential names are skipped unread.
+#[cfg(feature = "credentials")]
+type Sink<'a> = Option<&'a mut super::credentials::SecretEnv>;
+#[cfg(not(feature = "credentials"))]
+type Sink<'a> = std::marker::PhantomData<&'a ()>;
+
+#[cfg(feature = "credentials")]
+fn reborrow<'a>(sink: &'a mut Sink<'_>) -> Sink<'a> {
+    sink.as_deref_mut()
+}
+#[cfg(not(feature = "credentials"))]
+fn reborrow<'a>(_: &'a mut Sink<'_>) -> Sink<'a> {
+    std::marker::PhantomData
+}
+
+fn parse_into(
+    bytes: &[u8],
+    file: &PathLabel,
+    secrets: Sink<'_>,
+) -> Result<ParsedSettings, ConfigError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let mut wrong = Vec::new();
     let mut rejected = Vec::new();
     let view = RootSeed {
         wrong: &mut wrong,
         rejected: &mut rejected,
+        secrets,
     }
     .deserialize(&mut deserializer)
     .and_then(|view| deserializer.end().map(|()| view))
@@ -194,23 +219,55 @@ impl ClaudeSettings {
     pub fn load(fs: &dyn Fs, config_dir: &Path, platform: Platform, env: &EnvView) -> Self {
         let home = home_dir(env);
         let mut settings = Self::default();
-        let user = config_dir.join("settings.json");
-        settings.user = load_layer(
-            fs,
-            &user,
-            ClaudeLayerKind::User,
-            home.as_deref(),
-            &mut settings,
-        );
-        let managed = PathBuf::from(managed_settings_path(platform));
-        settings.managed = load_layer(
-            fs,
-            &managed,
-            ClaudeLayerKind::Managed,
-            home.as_deref(),
-            &mut settings,
-        );
+        for (kind, path) in layer_paths(config_dir, platform) {
+            let layer = load_layer(
+                fs,
+                &path,
+                kind,
+                home.as_deref(),
+                &mut settings,
+                Sink::default(),
+            );
+            settings.set(kind, layer);
+        }
         settings
+    }
+
+    /// [`Self::load`] that also reads each applied layer's credential `env`
+    /// entries into secrets, in the same single read of each file.
+    #[cfg(feature = "credentials")]
+    pub fn load_with_secrets(
+        fs: &dyn Fs,
+        config_dir: &Path,
+        platform: Platform,
+        env: &EnvView,
+    ) -> (Self, super::credentials::SecretLayers) {
+        let home = home_dir(env);
+        let mut settings = Self::default();
+        let mut secrets = super::credentials::SecretLayers::default();
+        for (kind, path) in layer_paths(config_dir, platform) {
+            let mut layer_secrets = super::credentials::SecretEnv::default();
+            let layer = load_layer(
+                fs,
+                &path,
+                kind,
+                home.as_deref(),
+                &mut settings,
+                Some(&mut layer_secrets),
+            );
+            if layer.is_some() {
+                secrets.set(kind, layer_secrets);
+            }
+            settings.set(kind, layer);
+        }
+        (settings, secrets)
+    }
+
+    fn set(&mut self, kind: ClaudeLayerKind, layer: Option<ClaudeLayer>) {
+        match kind {
+            ClaudeLayerKind::User => self.user = layer,
+            ClaudeLayerKind::Managed => self.managed = layer,
+        }
     }
 
     /// The layers from lowest to highest precedence.
@@ -296,7 +353,18 @@ pub fn managed_settings_path(platform: Platform) -> &'static str {
     }
 }
 
-/// The macOS managed-settings drop-in folder for `platform`.
+/// The layers' files, lowest precedence first.
+fn layer_paths(config_dir: &Path, platform: Platform) -> [(ClaudeLayerKind, PathBuf); 2] {
+    [
+        (ClaudeLayerKind::User, config_dir.join("settings.json")),
+        (
+            ClaudeLayerKind::Managed,
+            PathBuf::from(managed_settings_path(platform)),
+        ),
+    ]
+}
+
+/// The managed-settings drop-in folder for `platform`.
 pub fn managed_drop_ins_path(platform: Platform) -> &'static str {
     match platform {
         Platform::MacOs => MANAGED_DROP_INS_MACOS,
@@ -310,6 +378,7 @@ fn load_layer(
     kind: ClaudeLayerKind,
     home: Option<&Path>,
     settings: &mut ClaudeSettings,
+    secrets: Sink<'_>,
 ) -> Option<ClaudeLayer> {
     let file = PathLabel::new(path, home);
     let bytes = match fs.read(path, MAX_SETTINGS_BYTES) {
@@ -321,7 +390,7 @@ fn load_layer(
             return None;
         }
     };
-    match parse(&bytes, &file) {
+    match parse_into(&bytes, &file, secrets) {
         Ok(parsed) => {
             settings.errors.extend(parsed.problems);
             Some(ClaudeLayer {
@@ -517,6 +586,7 @@ struct RootSeed<'a> {
     /// Keys whose wrong type rejects the whole file. A later occurrence of
     /// the same key replaces the earlier one, so it clears the entry.
     rejected: &'a mut Vec<&'static str>,
+    secrets: Sink<'a>,
 }
 
 impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
@@ -533,7 +603,7 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
         f.write_str("a settings object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut view = ClaudeSettingsView::default();
         while let Some(key) = map.next_key_seed(RootKeySeed)? {
             if key == RootKey::Other {
@@ -547,10 +617,15 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                 RootKey::Env => {
                     // The last `env` object wins, as in JavaScript.
                     view.env.clear();
+                    #[cfg(feature = "credentials")]
+                    if let Some(secrets) = self.secrets.as_deref_mut() {
+                        secrets.clear();
+                    }
                     self.wrong.retain(|wrong| !wrong.starts_with("env."));
                     map.next_value_seed(EnvSeed {
                         env: &mut view.env,
                         wrong: self.wrong,
+                        secrets: reborrow(&mut self.secrets),
                     })?
                 }
                 RootKey::Model => match map.next_value::<serde_json::Value>()? {
@@ -670,6 +745,7 @@ impl<'de> Visitor<'de> for StringPresence {
 struct EnvSeed<'a> {
     env: &'a mut BTreeMap<&'static str, String>,
     wrong: &'a mut Vec<String>,
+    secrets: Sink<'a>,
 }
 
 impl<'de> DeserializeSeed<'de> for EnvSeed<'_> {
@@ -687,11 +763,22 @@ impl<'de> Visitor<'de> for EnvSeed<'_> {
         f.write_str("an env object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        while let Some(name) = map.next_key_seed(EnvKeySeed)? {
-            let Some(name) = name else {
-                map.next_value::<IgnoredAny>()?;
-                continue;
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
+        #[cfg(feature = "credentials")]
+        let credentials = self.secrets.is_some();
+        #[cfg(not(feature = "credentials"))]
+        let credentials = false;
+        while let Some(key) = map.next_key_seed(EnvKeySeed { credentials })? {
+            let name = match key {
+                EnvKey::Allowed(name) => name,
+                EnvKey::Credential(name) => {
+                    store_secret(&mut self.secrets, name, &mut map, self.wrong)?;
+                    continue;
+                }
+                EnvKey::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
             };
             let path = format!("env.{name}");
             self.wrong.retain(|wrong| *wrong != path);
@@ -742,16 +829,81 @@ impl<'de> Visitor<'de> for EnvSeed<'_> {
     }
 }
 
-struct EnvKeySeed;
+/// How an `env` name is read.
+enum EnvKey {
+    Allowed(&'static str),
+    /// A credential name, produced only when a credential pass asked for it.
+    Credential(&'static str),
+    Other,
+}
+
+struct EnvKeySeed {
+    credentials: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for EnvKeySeed {
-    type Value = Option<&'static str>;
+    type Value = EnvKey;
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_str(KeyVisitor(|key: &str| {
-            ENV_ALLOWLIST
+        let credentials = self.credentials;
+        deserializer.deserialize_str(KeyVisitor(move |key: &str| {
+            if let Some(name) = ENV_ALLOWLIST
                 .iter()
                 .copied()
                 .find(|allowed| *allowed == key)
+            {
+                return EnvKey::Allowed(name);
+            }
+            match credential_name(key) {
+                Some(name) if credentials => EnvKey::Credential(name),
+                _ => EnvKey::Other,
+            }
         }))
     }
+}
+
+#[cfg(feature = "credentials")]
+fn credential_name(key: &str) -> Option<&'static str> {
+    super::credentials::CREDENTIAL_ENV_NAMES
+        .iter()
+        .copied()
+        .find(|name| *name == key)
+}
+#[cfg(not(feature = "credentials"))]
+fn credential_name(_: &str) -> Option<&'static str> {
+    None
+}
+
+/// Reads one credential `env` value straight into a secret. Strings,
+/// numbers and booleans are kept, as Claude Code converts them; anything
+/// else drops the entry and is reported.
+#[cfg(feature = "credentials")]
+fn store_secret<'de, A: MapAccess<'de>>(
+    sink: &mut Sink<'_>,
+    name: &'static str,
+    map: &mut A,
+    wrong: &mut Vec<String>,
+) -> Result<(), A::Error> {
+    let value = map.next_value_seed(super::credentials::SecretSeed)?;
+    let Some(secrets) = sink.as_deref_mut() else {
+        return Ok(());
+    };
+    let path = format!("env.{name}");
+    wrong.retain(|wrong| *wrong != path);
+    match value {
+        Some(secret) => secrets.insert(name, secret),
+        None => {
+            secrets.remove(name);
+            wrong.push(path);
+        }
+    }
+    Ok(())
+}
+#[cfg(not(feature = "credentials"))]
+fn store_secret<'de, A: MapAccess<'de>>(
+    _: &mut Sink<'_>,
+    _: &'static str,
+    map: &mut A,
+    _: &mut Vec<String>,
+) -> Result<(), A::Error> {
+    map.next_value::<IgnoredAny>().map(|_| ())
 }

@@ -1,9 +1,8 @@
 //! Reason codes and the exact guidance text every surface renders.
 //!
-//! `<…>` marks a substituted label (a path, a profile label or a directory),
-//! never a value read from configuration. The external-providers work adds
-//! its own codes here; this module holds the ones the non-credential
-//! resolvers produce.
+//! `<…>` marks a substituted label (a path, a profile label, a directory, a
+//! variable name or a host), never a value read from configuration. The
+//! texts of the provider codes are EP §4.5's, word for word.
 
 /// A reason code and its guidance template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +42,112 @@ pub const CODEX_LEGACY_PROFILE_PROVIDER: &str =
 /// The interchange export surface's sentence after [`CODEX_LEGACY_PROFILE`].
 pub const CODEX_LEGACY_PROFILE_EXPORT: &str =
     "Export again after fixing it; until then `codex resume` would fail too.";
+
+/// Claude Code is signed in with a claude.ai subscription.
+pub const CLAUDE_SUBSCRIPTION: Guidance = Guidance {
+    code: "claude.subscription",
+    text: "Claude Code is signed in with a Claude subscription. Subscription logins can only be used by Claude Code itself. To use Claude in Quip, set an API key (ANTHROPIC_API_KEY), sign in with `ant auth login` (Console billing), or point ANTHROPIC_BASE_URL at a gateway that holds its own API credentials.",
+};
+
+/// `CLAUDE_CODE_OAUTH_TOKEN` is the only credential.
+pub const CLAUDE_SETUP_TOKEN: Guidance = Guidance {
+    code: "claude.setup_token",
+    text: "CLAUDE_CODE_OAUTH_TOKEN is a Claude subscription token for running Claude Code itself, so Quip doesn't use it. Set ANTHROPIC_API_KEY or sign in with `ant auth login`.",
+};
+
+/// A credential starts with `sk-ant-oat`.
+pub const CLAUDE_OAUTH_SHAPED_TOKEN: Guidance = Guidance {
+    code: "claude.oauth_shaped_token",
+    text: "The credential from <source> looks like a Claude subscription token, and Quip doesn't send those anywhere. Use a Console API key or `ant auth login` instead.",
+};
+
+/// A Console key stored by Claude Code's `/login`.
+pub const CLAUDE_KEYCHAIN_KEY: Guidance = Guidance {
+    code: "claude.keychain_key",
+    text: "Claude Code keeps this API key in its own credential store, which Quip doesn't read. Export it as ANTHROPIC_API_KEY or add it to the env block of <config dir>/settings.json.",
+};
+
+/// Bedrock, Vertex, Foundry or Claude Platform on AWS.
+pub const CLAUDE_CLOUD_PROVIDER: Guidance = Guidance {
+    code: "claude.cloud_provider",
+    text: "Claude Code is set to use <Bedrock/Vertex/Foundry> (<variable>). Quip doesn't support that provider yet. Set ANTHROPIC_API_KEY or ANTHROPIC_BASE_URL to use Claude in Quip.",
+};
+
+/// No credential in the environment or the settings.
+pub const CLAUDE_NO_USABLE_CREDENTIAL: Guidance = Guidance {
+    code: "claude.no_usable_credential",
+    text: "Quip found no Claude credential it can use in this chat's environment or your Claude settings. Set ANTHROPIC_API_KEY, or ANTHROPIC_BASE_URL with ANTHROPIC_AUTH_TOKEN for a gateway. Run `quip provider check claude` for details.",
+};
+
+/// `claude auth status` reports no credential either.
+pub const CLAUDE_NONE: Guidance = Guidance {
+    code: "claude.none",
+    text: "Claude Code has no credentials Quip can use. Set ANTHROPIC_API_KEY, or ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN for a gateway.",
+};
+
+/// `apiKeyHelper` would fill a slot (slices 1-2).
+pub const CLAUDE_HELPER_NOT_YET: Guidance = Guidance {
+    code: "claude.helper_not_yet",
+    text: "Claude Code gets its key from apiKeyHelper (<layer>), which this version of Quip doesn't run yet. Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in this environment to use Claude in Quip.",
+};
+
+/// An Anthropic profile or federation (slices 1-2).
+pub const CLAUDE_PROFILE_NOT_YET: Guidance = Guidance {
+    code: "claude.profile_not_yet",
+    text: "Claude Code uses an Anthropic profile (<source>), which this version of Quip doesn't support yet. Set ANTHROPIC_API_KEY to use Claude in Quip.",
+};
+
+/// A relative `apiKeyHelper` (slice 3).
+pub const CLAUDE_HELPER_RELATIVE: Guidance = Guidance {
+    code: "claude.helper_relative",
+    text: "apiKeyHelper in <layer> is a relative path. Quip runs helpers from your home directory; use an absolute path.",
+};
+
+/// `ANTHROPIC_PROFILE` without the `ant` CLI (slice 3).
+pub const CLAUDE_ANT_MISSING: Guidance = Guidance {
+    code: "claude.ant_missing",
+    text: "ANTHROPIC_PROFILE is set but the `ant` CLI was not found on PATH. Install it or set ANTHROPIC_API_KEY.",
+};
+
+/// Project credential keys waiting for an approval (slice 4).
+pub const CLAUDE_PROJECT_CREDENTIALS_PENDING: Guidance = Guidance {
+    code: "claude.project_credentials_pending",
+    text: "Project Claude settings in <dir> set <keys>. Approve them in the Quip TUI (/model) or with `quip provider approve claude --cwd <dir>` in a terminal.",
+};
+
+/// A non-first-party host answered with subscription headers (EP §4.1.7).
+pub const CLAUDE_SUBSCRIPTION_GATEWAY: Guidance = Guidance {
+    code: "claude.subscription_gateway",
+    text: "<host> appears to serve a subscription login upstream; Quip supports gateways that hold their own API credentials.",
+};
+
+/// The sentence after an eligible kind's guidance when the Claude-session
+/// transport doesn't serve it (CT §3.2).
+pub const CLAUDE_SESSION_HINT: &str = "Quip can use your Claude Code login through the Claude-session transport; see `quip provider session claude`.";
+
+/// `ANTHROPIC_BASE_URL` is not an http or https URL.
+pub const CLAUDE_BASE_URL_INVALID: Guidance = Guidance {
+    code: "claude.base_url_invalid",
+    text: "ANTHROPIC_BASE_URL from <source> is not an http or https URL, so Quip can't use it.",
+};
+
+/// A credential would go to a non-loopback host without TLS (EP §5.1).
+pub const CLAUDE_PLAIN_HTTP: Guidance = Guidance {
+    code: "claude.plain_http",
+    text: "credential sent without TLS to <host>",
+};
+
+/// `ANTHROPIC_CUSTOM_HEADERS` tries to set a credential or framing header.
+pub const CLAUDE_HEADER_REFUSED: Guidance = Guidance {
+    code: "claude.header_refused",
+    text: "ANTHROPIC_CUSTOM_HEADERS may not set <name>; Quip ignores that header",
+};
+
+/// A malformed `ANTHROPIC_CUSTOM_HEADERS` line.
+pub const CLAUDE_HEADER_INVALID: Guidance = Guidance {
+    code: "claude.header_invalid",
+    text: "line <line> of ANTHROPIC_CUSTOM_HEADERS is not a valid Name: value header; Quip ignores it",
+};
 
 /// Project `.claude/settings*.json` files hold keys Quip does not apply yet.
 pub const CLAUDE_PROJECT_SETTINGS_IGNORED: Guidance = Guidance {
