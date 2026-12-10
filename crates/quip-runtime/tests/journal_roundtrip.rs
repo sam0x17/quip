@@ -642,6 +642,9 @@ async fn requests_with_unknown_actions_are_answered_with_their_request_id() {
         assert_eq!(response.version, PROTOCOL_VERSION);
         let error = response.result.unwrap_err();
         assert_eq!(error.code, code, "{}", error.message);
+        // Clients tell this refusal from a check the daemon made after
+        // reading a request.
+        assert!(quip_runtime::refused_unread(&error), "{}", error.message);
         if code == ErrorCode::InvalidRequest {
             assert!(
                 error.message.contains("frobnicate_session"),

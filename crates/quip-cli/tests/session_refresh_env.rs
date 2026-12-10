@@ -389,10 +389,20 @@ fn answer(
     request: &ClientRequest,
     result: Result<ServerResult, ProtocolError>,
 ) {
+    answer_as(stream, request, PROTOCOL_VERSION, result);
+}
+
+/// Answers as a daemon on protocol `version` would.
+fn answer_as(
+    stream: &mut BufReader<UnixStream>,
+    request: &ClientRequest,
+    version: u32,
+    result: Result<ServerResult, ProtocolError>,
+) {
     serde_json::to_writer(
         stream.get_mut(),
         &ServerResponse {
-            version: PROTOCOL_VERSION,
+            version,
             request_id: request.request_id,
             result,
         },
@@ -545,4 +555,145 @@ fn a_refusal_from_the_daemon_deletes_the_new_snapshot() {
     });
     refused(&output, 3, "expected revision 4, current revision is 6");
     assert!(fixture.snapshots().is_empty());
+}
+
+/// A daemon's answer to a request it cannot decode, as `undecodable` in the
+/// daemon's server words it.
+fn unreadable() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "the daemon cannot read this request (unknown variant `session_environment`); if Quip was updated, run `quip restart` so the daemon matches this client",
+    )
+}
+
+/// Runs a refresh against a fake daemon that drops the first connection
+/// without a reply when `drop_first` is set, then answers the next attempt
+/// with `refusal` as a daemon on protocol `version`. Returns the output and
+/// the command ID of every attempt; no further attempt may follow.
+fn refused_after(
+    fixture: &Fixture,
+    drop_first: bool,
+    version: u32,
+    refusal: ProtocolError,
+) -> (Output, Vec<CommandId>) {
+    let listener = listen(fixture);
+    let id = SessionId::new();
+    let result = thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            fixture.quip(
+                &["session", "refresh-env", &id.to_string(), "--revision", "4"],
+                &[],
+            )
+        });
+        let mut commands = Vec::new();
+        if drop_first {
+            let mut stream = accept(&listener);
+            commands.push(read_refresh(&mut stream).1);
+        }
+        let mut stream = accept(&listener);
+        let (request, command) = read_refresh(&mut stream);
+        commands.push(command);
+        assert!(fixture.snapshot(requested_environment(&request)).is_file());
+        answer_as(&mut stream, &request, version, Err(refusal));
+        (client.join().unwrap(), commands)
+    });
+    assert!(listener.accept().is_err(), "a further attempt followed");
+    result
+}
+
+#[test]
+fn a_daemon_that_cannot_read_a_retry_leaves_the_refresh_unconfirmed_and_keeps_the_snapshot() {
+    let newer = format!(
+        "protocol {PROTOCOL_VERSION} is unsupported; daemon uses {}; upgrade client/daemon together",
+        PROTOCOL_VERSION + 1
+    );
+    let older = format!(
+        "protocol {PROTOCOL_VERSION} is unsupported; daemon uses {}; upgrade client/daemon together",
+        PROTOCOL_VERSION - 1
+    );
+    for (version, refusal, reported) in [
+        // The daemon restarted into an update.
+        (
+            PROTOCOL_VERSION + 1,
+            ProtocolError::new(ErrorCode::VersionMismatch, newer.clone()),
+            format!("VersionMismatch: {newer}"),
+        ),
+        // The daemon restarted into an older build, which says to restart it.
+        (
+            PROTOCOL_VERSION - 1,
+            ProtocolError::new(ErrorCode::VersionMismatch, older.clone()),
+            format!(
+                "VersionMismatch: {older}; the daemon is older than this client: if Quip was updated, run `quip restart`"
+            ),
+        ),
+        // An older build on this protocol, without the request.
+        (
+            PROTOCOL_VERSION,
+            unreadable(),
+            format!("InvalidRequest: {}", unreadable().message),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let (output, commands) = refused_after(&fixture, true, version, refusal);
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0], commands[1]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = stderr(&output);
+        assert!(
+            stderr.contains("is unconfirmed") && stderr.contains(&reported),
+            "{stderr}"
+        );
+        // The first attempt may have bound the chat to it.
+        assert_eq!(fixture.snapshots().len(), 1);
+    }
+}
+
+#[test]
+fn a_refusal_of_the_first_attempt_or_a_check_after_a_lost_reply_deletes_the_snapshot() {
+    let mismatch = format!(
+        "protocol {PROTOCOL_VERSION} is unsupported; daemon uses {}; upgrade client/daemon together",
+        PROTOCOL_VERSION + 1
+    );
+    for (drop_first, version, refusal, message) in [
+        // Nothing reached a daemon that could have committed it.
+        (
+            false,
+            PROTOCOL_VERSION + 1,
+            ProtocolError::new(ErrorCode::VersionMismatch, mismatch.clone()),
+            mismatch.as_str(),
+        ),
+        (
+            false,
+            PROTOCOL_VERSION,
+            unreadable(),
+            "the daemon cannot read this request",
+        ),
+        // The daemon read the retry and replays a committed command before it
+        // checks one, so its check shows the lost attempt did not commit.
+        (
+            true,
+            PROTOCOL_VERSION,
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "This terminal's SHELL is not an existing absolute file; the environment was not refreshed.",
+            ),
+            "SHELL is not an existing absolute file",
+        ),
+        (
+            true,
+            PROTOCOL_VERSION,
+            ProtocolError::new(
+                ErrorCode::Conflict,
+                "expected revision 4, current revision is 6",
+            ),
+            "current revision is 6",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let (output, commands) = refused_after(&fixture, drop_first, version, refusal);
+        assert!(commands.iter().all(|command| *command == commands[0]));
+        refused(&output, 3, message);
+        assert!(fixture.snapshots().is_empty(), "{message}");
+    }
 }

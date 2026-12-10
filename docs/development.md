@@ -1990,11 +1990,16 @@ snapshot the command captured and exits 3; an unknown chat exits 7, and a
 `--cwd` that does not exist exits 7 before anything is captured. After a lost
 reply, a timeout, a busy daemon or an internal error, the command sends the
 same request again, up to three times in all, so a refresh that committed
-returns its receipt. If none answers, it keeps the snapshot, since the chat
-may now be bound to it, and exits 1, or 8 when no daemon runs; check
-`quip session show CHAT_ID` before refreshing again. The command refuses to run
-where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it will
-mark the processes a chat's tools start.
+returns its receipt. If none answers, it keeps the snapshot, since the chat may
+now be bound to it, and exits 1, or 8 when no daemon runs; check
+`quip session show CHAT_ID` before refreshing again. A daemon that cannot read
+the request (a protocol mismatch, or a build without the request) refuses it
+before it looks for a committed command. That refusal deletes the snapshot only
+on the first attempt. After an unanswered attempt, as when the daemon restarted
+into another build, the command keeps the snapshot and exits 1 with the
+daemon's message, which says when `quip restart` helps. The command refuses to
+run where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it
+will mark the processes a chat's tools start.
 
 The first refresh or override takes the environment-binding schema step and
 saves a verified backup of the previous schema; a refused change takes no step

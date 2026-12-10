@@ -70,7 +70,7 @@ pub mod update_queue;
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc};
+pub use client::{Client, proxy_rpc, refused_unread};
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
 pub use execution::ExecutionConfig;

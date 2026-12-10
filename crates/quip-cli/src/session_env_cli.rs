@@ -2,8 +2,8 @@
 //!
 //! The command captures this process's environment into a new snapshot and
 //! asks the daemon to bind the chat to it from its next turn. The daemon
-//! checks the snapshot before the change commits. A refusal the daemon gave
-//! is definite, so the new snapshot is deleted; after a lost reply or a
+//! checks the snapshot before the change commits. A refusal that shows the
+//! change did not commit deletes the new snapshot; after a lost reply or a
 //! timeout the same command is sent again, and a change that had committed
 //! answers with its receipt. A snapshot is never deleted while the outcome is
 //! unknown; `quip env purge` removes what is left.
@@ -177,6 +177,9 @@ enum Sent {
 async fn send(paths: &RuntimePaths, client: Client, request: &CommandRequest) -> Sent {
     let mut client = Some(client);
     let mut failure = (String::new(), false);
+    // Whether an earlier attempt reached the daemon and its outcome stayed
+    // unknown: a lost reply, a timeout, a busy daemon or an internal error.
+    let mut unanswered = false;
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(RETRY_DELAY).await;
@@ -194,27 +197,41 @@ async fn send(paths: &RuntimePaths, client: Client, request: &CommandRequest) ->
         let action = ClientAction::SessionEnvironment(Box::new(request.clone()));
         match tokio::time::timeout(REQUEST_TIMEOUT, connection.request(action)).await {
             Ok(Ok(result)) => return Sent::Receipt(Box::new(result)),
-            Ok(Err(RuntimeError::Remote(error))) if definite(&error) => {
+            Ok(Err(RuntimeError::Remote(error))) if definite(&error, unanswered) => {
                 return Sent::Refused(error);
+            }
+            // A daemon on another build, as after a restart into an update,
+            // cannot read the retry, and sending it again changes nothing.
+            Ok(Err(RuntimeError::Remote(error))) if quip_runtime::refused_unread(&error) => {
+                return Sent::Unknown {
+                    error: RuntimeError::Remote(error).to_string(),
+                    unreachable: false,
+                };
             }
             Ok(Err(error)) => failure = (error.to_string(), false),
             Err(_) => failure = ("the daemon did not answer in time".into(), false),
         }
+        unanswered = true;
     }
     let (error, unreachable) = failure;
     Sent::Unknown { error, unreachable }
 }
 
-/// A refusal that the daemon gave before anything committed: a failed check,
-/// a revision conflict, an unknown chat, or a request it could not read.
-fn definite(error: &ProtocolError) -> bool {
-    matches!(
-        error.code,
+/// Whether a refusal shows that the refresh did not commit. The daemon looks
+/// the command up before it checks it, and the journal never runs a command
+/// ID twice, so a failed check, a revision conflict or an unknown chat means
+/// that no attempt committed. A daemon that cannot read the request (another
+/// protocol version, an action it cannot decode) refuses before that lookup,
+/// so its refusal is definite only while no earlier attempt went
+/// `unanswered`.
+fn definite(error: &ProtocolError, unanswered: bool) -> bool {
+    match error.code {
         ErrorCode::InvalidRequest
-            | ErrorCode::Conflict
-            | ErrorCode::NotFound
-            | ErrorCode::VersionMismatch
-    )
+        | ErrorCode::Conflict
+        | ErrorCode::NotFound
+        | ErrorCode::VersionMismatch => !(unanswered && quip_runtime::refused_unread(error)),
+        ErrorCode::Busy | ErrorCode::Internal => false,
+    }
 }
 
 /// A daemon refusal as this command exits with it: 7 for an unknown chat,
@@ -296,10 +313,29 @@ mod tests {
             (ErrorCode::Internal, false, ExitCode::Error),
         ] {
             let error = ProtocolError::new(code, "refused");
-            assert_eq!(definite(&error), definite_refusal, "{code:?}");
+            assert_eq!(definite(&error, false), definite_refusal, "{code:?}");
+            // The daemon read the request, so an unanswered attempt before
+            // it would have been replayed.
+            if code != ErrorCode::VersionMismatch {
+                assert_eq!(definite(&error, true), definite_refusal, "{code:?}");
+            }
             let refused = refusal(error);
             assert_eq!(crate::exit::code_for(refused.as_ref()), exit, "{code:?}");
             assert_eq!(refused.to_string(), "refused");
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_cannot_read_a_retry_leaves_an_unanswered_attempt_unknown() {
+        for error in [
+            ProtocolError::new(ErrorCode::VersionMismatch, "protocol 5 is unsupported"),
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "the daemon cannot read this request (unknown variant)",
+            ),
+        ] {
+            assert!(definite(&error, false), "{error}");
+            assert!(!definite(&error, true), "{error}");
         }
     }
 
