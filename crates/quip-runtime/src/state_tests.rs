@@ -155,9 +155,56 @@ impl Installations {
     }
 }
 
+/// Write `config/service/owner.json` as an installed service records it.
+fn install_manifest(config: &Path, owner: &BoundPaths) {
+    let service = config.join("service");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&service)
+        .unwrap();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(service.join("owner.json"))
+        .unwrap();
+    file.write_all(
+        &serde_json::to_vec(&serde_json::json!({
+            "application": "quip",
+            "version": 1,
+            "identity": {"state": owner.state, "config": owner.config},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 fn install_registration(file: &Path) {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(file, "fixture registration").unwrap();
+}
+
+fn create_chat(store: &mut quip_store::Store, cwd: &Path) -> quip_types::Session {
+    let quip_types::CommandResult::Session(chat) = store
+        .execute(
+            &quip_types::CommandRequest::new(quip_types::Command::CreateSession {
+                id: quip_types::SessionId::new(),
+                branch_id: quip_types::BranchId::new(),
+                parent_id: None,
+                cwd: cwd.to_str().unwrap().into(),
+                name: "Agent".into(),
+                environment: None,
+            }),
+            1,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected a session");
+    };
+    chat
 }
 
 /// Hold the state lock as a daemon started on the directory would, across
@@ -398,18 +445,39 @@ fn the_previous_binding_service_registration_must_be_removed_first() {
             registration.display()
         )
     };
+    let installed = format!(
+        "the user service for the previous binding ({}, {}) is still installed at {}. Remove it \
+         with these commands, then rerun this command:\n{commands}",
+        old.state.display(),
+        old.config.display(),
+        registration.display(),
+    );
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        installed
+    );
+
+    // Every service step is named at once, the registration first.
+    install_manifest(
+        &old.config,
+        &BoundPaths {
+            state: old.state.clone(),
+            config: old.config.clone(),
+        },
+    );
     assert_eq!(
         refusal_text(rebind(&paths, &installations.options())),
         format!(
-            "the user service for the previous binding ({}, {}) is still installed at {}. Remove \
-             it with:\n{commands}\nthen rerun this command.",
+            "rebind refused:\n- {installed}\n- {} belongs to the binding ({}, {}). Rename it \
+             aside, then run `quip daemon install` after rebinding.",
+            old.config.join("service").display(),
             old.state.display(),
             old.config.display(),
-            registration.display(),
         )
     );
 
     fs::remove_file(&registration).unwrap();
+    fs::rename(old.config.join("service"), old.config.join("service.old")).unwrap();
     assert!(rebind(&paths, &installations.options()).unwrap().rebound);
 }
 
@@ -458,6 +526,52 @@ fn a_busy_moved_directory_names_the_command_that_stops_its_daemon() {
     assert!(
         refusal_text(rebind(&paths, &installations.options()))
             .starts_with("the user service for the previous binding")
+    );
+}
+
+#[test]
+fn refusals_without_a_way_forward_come_before_any_service_step() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    fs::write(old.config.join("settings.toml"), "schema_version = 1\n").unwrap();
+    let mut store = quip_store::Store::open(old.database()).unwrap();
+    let finished = create_chat(
+        &mut store,
+        &old.state.join("agent-workspaces/worktrees/finished"),
+    );
+    drop(store);
+    install_registration(&installations.registration(&old.state));
+    install_manifest(
+        &old.config,
+        &BoundPaths {
+            state: old.state.clone(),
+            config: old.config.clone(),
+        },
+    );
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+
+    let stranded = format!(
+        "1 finished or deleted chat has working directories under the previous state directory \
+         {}: {}. Rebinding would leave them pointing there; move the state directory back to \
+         keep using them.",
+        old.state.display(),
+        finished.id,
+    );
+    let paths = installations.paths("new-state", "config");
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        stranded
+    );
+    // Every refusal that leaves the service alone is named at once.
+    let other = installations.paths("new-state", "other-config");
+    assert_eq!(
+        refusal_text(rebind(&other, &installations.options())),
+        format!(
+            "rebind refused:\n- {} has no settings.toml, but the previous config {} does. Move \
+             or copy the config directory first, or pass --allow-empty-config.\n- {stranded}",
+            other.config.display(),
+            old.config.display(),
+        )
     );
 }
 

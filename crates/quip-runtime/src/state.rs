@@ -238,33 +238,35 @@ fn rebind_with(
     };
     let state_changed = previous.state != paths.state;
     let copy = state_changed && bound_to_itself(&previous.state, &paths.state);
+    let mut refusals = Vec::new();
+    if copy && !options.independent_copy {
+        refusals.push(Refusal::Blocking(format!(
+            "the previous state directory {old} still exists and is bound to itself, so {new} \
+             is a copy of it. Pass --independent-copy to make the copy a separate \
+             installation; it then shares the repositories' agent worktree registrations \
+             and branch names with {old}.",
+            old = previous.state.display(),
+            new = paths.state.display(),
+        )));
+    }
+    refusals.extend(lost_settings(&previous, &paths, options)?);
+    if state_changed {
+        refusals.extend(stranded_chats(&previous.state, &paths)?);
+    }
+    // A copy leaves the previous binding valid, so its service is not stranded.
+    if !copy {
+        refusals.extend(installed_service(name, &previous, &options.home)?);
+    }
+    refusals.extend(service_directory(&paths)?);
+    refuse(refusals)?;
     let mut warnings = Vec::new();
     if copy {
-        if !options.independent_copy {
-            return Err(refusal(format!(
-                "the previous state directory {old} still exists and is bound to itself, so {new} \
-                 is a copy of it. Pass --independent-copy to make the copy a separate \
-                 installation; it then shares the repositories' agent worktree registrations \
-                 and branch names with {old}.",
-                old = previous.state.display(),
-                new = paths.state.display(),
-            )));
-        }
         warnings.push(format!(
             "{} and {} are separate installations that share the repositories' agent worktree \
              registrations and branch names.",
             paths.state.display(),
             previous.state.display()
         ));
-    }
-    refuse_lost_settings(&previous, &paths, options)?;
-    // A copy leaves the previous binding valid, so its service is not stranded.
-    if !copy {
-        refuse_installed_service(name, &previous, &options.home)?;
-    }
-    refuse_foreign_service_directory(&paths)?;
-    if state_changed {
-        refuse_stranded_chats(&previous.state, &paths)?;
     }
     let change = RebindChange {
         previous: previous.clone(),
@@ -306,8 +308,35 @@ fn no_binding() -> RuntimeError {
     RuntimeError::State("this state directory has no binding yet; start the daemon normally".into())
 }
 
-fn refusal(message: String) -> RuntimeError {
-    RuntimeError::State(message)
+/// Why a rebind cannot happen yet.
+enum Refusal {
+    /// The way out leaves every user service alone.
+    Blocking(String),
+    /// The way out removes or sets aside a user service.
+    ServiceStep(String),
+}
+
+/// Report every refusal in one message. Service steps wait until nothing
+/// else stands in the way, so no service is removed for a rebind that would
+/// still be refused.
+fn refuse(refusals: Vec<Refusal>) -> Result<()> {
+    let (blocking, steps): (Vec<_>, Vec<_>) = refusals
+        .into_iter()
+        .partition(|refusal| matches!(refusal, Refusal::Blocking(_)));
+    let shown: Vec<String> = if blocking.is_empty() { steps } else { blocking }
+        .into_iter()
+        .map(|refusal| match refusal {
+            Refusal::Blocking(text) | Refusal::ServiceStep(text) => text,
+        })
+        .collect();
+    match shown.as_slice() {
+        [] => Ok(()),
+        [only] => Err(RuntimeError::State(only.clone())),
+        all => Err(RuntimeError::State(format!(
+            "rebind refused:\n- {}",
+            all.join("\n- ")
+        ))),
+    }
 }
 
 /// The state lock is held. A daemon starts only on the directories its
@@ -447,102 +476,106 @@ fn still_bound(bound: &BoundPaths) -> bool {
             .is_some_and(|binding| binding.state == bound.state && binding.config == bound.config)
 }
 
-fn refuse_lost_settings(
+fn lost_settings(
     previous: &BoundPaths,
     paths: &RuntimePaths,
     options: &RebindOptions,
-) -> Result<()> {
+) -> Result<Option<Refusal>> {
     if previous.config == paths.config
         || options.allow_empty_config
         || paths.config.join("settings.toml").try_exists()?
         || !previous.config.join("settings.toml").try_exists()?
     {
-        return Ok(());
+        return Ok(None);
     }
-    Err(refusal(format!(
+    Ok(Some(Refusal::Blocking(format!(
         "{new} has no settings.toml, but the previous config {old} does. Move or copy the config \
          directory first, or pass --allow-empty-config.",
         new = paths.config.display(),
         old = previous.config.display(),
-    )))
+    ))))
 }
 
 /// A registration left for the previous binding would start a daemon on
 /// paths that no longer match. Quip's own service commands cannot reach it
 /// once the binding changes, so the refusal prints the platform commands.
-fn refuse_installed_service(
+fn installed_service(
     name: InstallationName,
     previous: &BoundPaths,
     home: &Path,
-) -> Result<()> {
+) -> Result<Option<Refusal>> {
     let registration = Registration::of(name, &previous.state, home);
     if !registration.installed()? {
-        return Ok(());
+        return Ok(None);
     }
-    Err(refusal(format!(
+    Ok(Some(Refusal::ServiceStep(format!(
         "the user service for the previous binding ({}, {}) is still installed at {}. Remove it \
-         with:\n{}\nthen rerun this command.",
+         with these commands, then rerun this command:\n{}",
         previous.state.display(),
         previous.config.display(),
         registration.file.display(),
         registration.removal_commands(),
-    )))
+    ))))
 }
 
-fn refuse_foreign_service_directory(paths: &RuntimePaths) -> Result<()> {
-    let recorded = service::manifest_binding(&paths.config).map_err(|_| {
-        refusal(format!(
-            "{} has a service manifest this build cannot read. Rename it aside, then run \
-             `quip daemon install` after rebinding.",
-            paths.config.join("service").display()
-        ))
-    })?;
+fn service_directory(paths: &RuntimePaths) -> Result<Option<Refusal>> {
+    let directory = paths.config.join("service");
+    let recorded = match service::manifest_binding(&paths.config) {
+        Ok(recorded) => recorded,
+        Err(_) => {
+            return Ok(Some(Refusal::ServiceStep(format!(
+                "{} has a service manifest this build cannot read. Rename it aside, then run \
+                 `quip daemon install` after rebinding.",
+                directory.display()
+            ))));
+        }
+    };
     match recorded {
         Some((state, config)) if state != paths.state || config != paths.config => {
-            Err(refusal(format!(
-                "{} belongs to the binding ({}, {}). Rename it aside, then run \
-                 `quip daemon install` after rebinding.",
-                paths.config.join("service").display(),
+            Ok(Some(Refusal::ServiceStep(format!(
+                "{} belongs to the binding ({}, {}). Rename it aside, then run `quip daemon \
+                 install` after rebinding.",
+                directory.display(),
                 state.display(),
                 config.display(),
-            )))
+            ))))
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
 /// Chats that work under the previous state directory, such as agents in
 /// its worktrees, would be left pointing at it.
-fn refuse_stranded_chats(old: &Path, paths: &RuntimePaths) -> Result<()> {
+fn stranded_chats(old: &Path, paths: &RuntimePaths) -> Result<Option<Refusal>> {
     let uses = quip_store::sessions_under(&paths.database(), old).map_err(|error| {
         RuntimeError::State(format!(
             "the journal cannot be read to check for chats under {}: {error}",
             old.display()
         ))
     })?;
+    if uses.is_empty() {
+        return Ok(None);
+    }
     let active: Vec<_> = uses.iter().filter(|chat| chat.active).collect();
     if !active.is_empty() {
-        return Err(refusal(format!(
+        return Ok(Some(Refusal::Blocking(format!(
             "{} still running in directories under the previous state directory {}: {}. Finish \
              or cancel these agents from the old location first.",
             chats(active.len()),
             old.display(),
             listed(active.iter().map(|chat| chat.session_id)),
-        )));
+        ))));
     }
-    if !uses.is_empty() {
-        return Err(refusal(format!(
-            "{} working directories under the previous state directory {}: {}. Rebinding would \
-             leave them pointing there; move the state directory back to keep using them.",
-            match uses.len() {
-                1 => "1 finished or deleted chat has".to_owned(),
-                count => format!("{count} finished or deleted chats have"),
-            },
-            old.display(),
-            listed(uses.iter().map(|chat| chat.session_id)),
-        )));
-    }
-    Ok(())
+    Ok(Some(Refusal::Blocking(format!(
+        "{} working directories under the previous state directory {}: {}. Rebinding would \
+         leave them pointing there; move the state directory back to keep using them.",
+        match uses.len() {
+            1 => "1 finished or deleted chat has".to_owned(),
+            count => format!("{count} finished or deleted chats have"),
+        },
+        old.display(),
+        listed(uses.iter().map(|chat| chat.session_id)),
+    ))))
 }
 
 fn chats(count: usize) -> String {
