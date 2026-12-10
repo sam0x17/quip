@@ -736,15 +736,17 @@ pub fn plan_compaction<'a>(
         }
     }
     // Compaction that must make room still keeps the newest mail the model
-    // has not read: whole when it fits, otherwise as excerpts. Mail that
-    // starts the selection is summarized as before, since a checkpoint
-    // needs something to summarize.
+    // has not read: whole when it fits, otherwise as excerpts. Mail right
+    // after a carried summary keeps its place too, as when an earlier
+    // recovery kept it: the summary is summarized again instead. Mail that
+    // starts the projection is summarized as before, since a checkpoint needs
+    // something to summarize.
     let mut excerpted_mail = None;
     if matches!(
         reason,
         CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
     ) && let Some(unread) = &projection.unread_mail
-        && unread.start > start
+        && (unread.start > start || (carry_prior && unread.start == start))
         && unread.start < keep
         && unread.start + 2 <= count
         && boundaries.contains(&unread.start)
@@ -769,6 +771,10 @@ pub fn plan_compaction<'a>(
             keep = unread.start;
             retained = tokens;
             excerpted_mail = Some(unread.node_id);
+        }
+        if keep == start {
+            start = 0;
+            previous_summary = "";
         }
     }
     // Mail an earlier checkpoint showed as excerpts stays so while kept: the

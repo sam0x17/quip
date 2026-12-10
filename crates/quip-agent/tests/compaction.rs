@@ -1505,6 +1505,54 @@ async fn compaction_keeps_the_newest_unread_mail() {
     assert_eq!(plan.first_kept, None);
 }
 
+/// A second recovery right after the first, when the retried request still
+/// does not fit, keeps the mail the first one kept: the earlier summary is
+/// summarized again in its place.
+#[tokio::test]
+async fn a_second_capacity_recovery_keeps_the_unread_mail() {
+    let (read, _) = mail_batch(&["An older result the model already read.".into()]);
+    let (unread, _) = mail_batch(&["The newest result: the build passed on λ.".into()]);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        read,
+        NodePayload::Message(Message::text(Role::Assistant, "I read it.".repeat(100))),
+        unread,
+    ]);
+    let mail = history[3].id;
+    let recover = |projection| {
+        plan_compaction(
+            projection,
+            41,
+            CompactionPolicy::mac_qwen(),
+            FixedContextCosts::default(),
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let first = project_native(&history).unwrap();
+    append(&mut history, checkpoint(recover(&first)).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.unread_mail.as_ref().unwrap().start, 1);
+
+    let plan = recover(&after);
+    assert_eq!(plan.first_kept, Some(mail));
+    assert_eq!(plan.previous_summary(), "");
+    let summarized = transcript(plan.messages_to_summarize());
+    assert!(
+        summarized.contains("The user set a goal and the older work is done."),
+        "{summarized}"
+    );
+    assert!(!summarized.contains("The newest result"), "{summarized}");
+    append(&mut history, checkpoint(plan).await);
+    let again = project_native(&history).unwrap();
+    assert_eq!(again.messages[1..], first.messages[4..]);
+    assert_eq!(again.unread_mail.map(|unread| unread.node_id), Some(mail));
+}
+
 #[test]
 fn request_limit_compaction_keeps_the_newest_unread_mail() {
     let (unread, _) = mail_batch(&["The child found the failing test.".into()]);
