@@ -652,7 +652,9 @@ fn replay() -> (Chat, AgentNames) {
 }
 
 /// AR-07: every agent row is drawn from the journal and the names alone,
-/// so a restarted TUI draws the same rows, at once or node by node.
+/// so the history as it arrived, one node at a time, draws the rows a
+/// restarted TUI draws at once. That no drawn row changes on the way is
+/// tested node by node in the transcript's tests.
 #[test]
 fn replay_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
@@ -662,9 +664,6 @@ fn replay_screens_match_their_goldens() {
     goldens.check("agents-replay-01", &mut app, 120, 40);
     goldens.check("agents-replay-01-tall", &mut app, 120, 120);
     let before = transcript_text(&mut app, 120);
-    // A restart: a new app, attached to the same history.
-    let mut restarted = chat.attached(Appearance::default(), &names);
-    assert_eq!(transcript_text(&mut restarted, 120), before);
     // The history as it arrived, one node at a time.
     let mut live = Chat::new(chat.session.id, None, "").attached(Appearance::default(), &names);
     for count in 1..=chat.nodes.len() {

@@ -1285,8 +1285,9 @@ fn mail_cards_show_origin_kind_sender_and_short_id() {
 }
 
 /// AR-07: rows depend on the journal and names alone, so a chat drawn
-/// again after a restart, piece by piece or at once, reads the same; a
-/// reopened child and forty children over time included.
+/// piece by piece reads the same as one drawn at once after a restart, and
+/// so does every click; a reopened child and forty children over time
+/// included.
 #[test]
 fn agent_rows_read_the_same_on_replay_and_piece_by_piece() {
     let family = Family::new();
@@ -1344,10 +1345,6 @@ fn agent_rows_read_the_same_on_replay_and_piece_by_piece() {
         for width in [20, 80, 120] {
             let mut fresh = chat.transcript(appearance, &names);
             let rows = fresh.rows(width).to_vec();
-            assert_eq!(fresh.rows(width), rows, "{appearance:?} at {width}");
-            let mut restarted = chat.transcript(appearance, &names);
-            assert_eq!(restarted.rows(width), rows, "{appearance:?} at {width}");
-
             let mut incremental = Transcript::new();
             incremental.set_visibility(!appearance.hide_thinking, false);
             incremental.set_collapse(appearance.collapse);
@@ -1380,6 +1377,178 @@ fn agent_rows_read_the_same_on_replay_and_piece_by_piece() {
     assert_eq!(rows[1], "    ├ Worker 0  Task 0");
     assert!(
         rows.contains(&" ⏺ Reopened Worker 0: Do it again.".to_owned()),
+        "{rows:#?}"
+    );
+}
+
+/// AR-02, AR-07 and 3.10: a drawn agent row never changes. Fed node by
+/// node while a run is live, the rows each draw leaves above the live calls
+/// begin every later draw: a spawn that settles while a later spawn of its
+/// message is pending waits among the live calls until the launch tree is
+/// complete, and spawns of separate messages never share a tree.
+#[test]
+fn drawn_agent_rows_never_change_as_nodes_arrive() {
+    let family = Family::new();
+    let builder = SessionId::new();
+    let mut names = family.names.clone();
+    names.insert(builder, "Builder".into());
+    let mut chat = Chat::default();
+    chat.user("Review and test the store.")
+        .assistant(vec![
+            ContentBlock::text("Starting a reviewer and a tester."),
+            spawn("s1", "Reviewer", REVIEW),
+            spawn("s2", "Tester", TEST),
+            call(
+                "w1",
+                "agent_wait",
+                json!({ "kind": "child", "agent_id": family.tester }),
+            ),
+        ])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, SPAWNER, "pending"),
+            false,
+        )
+        .result(
+            "s2",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        )
+        .result("w1", r#"{"waiting":true,"dependency":{}}"#, false);
+    chat.mail(
+        family.tester,
+        MailKind::Result,
+        "All tests pass.",
+        Some(AgentMailOrigin::Agent),
+    );
+    // Two spawns in separate messages, nothing visible between them.
+    chat.assistant(vec![spawn("s3", "Builder", "Build the release")])
+        .result("s3", &agent_record(builder, OTHER, "pending"), false)
+        .assistant(vec![spawn("s4", "Tester", TEST)])
+        .result(
+            "s4",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        )
+        .assistant(vec![call(
+            "m1",
+            "agent_send",
+            json!({ "recipient": family.reviewer, "kind": "question", "body": "Done yet?" }),
+        )])
+        .result("m1", &delivered(MailId::new()), false)
+        .assistant(vec![ContentBlock::text("All started.")]);
+    for appearance in [Appearance::default(), Appearance::pi()] {
+        for width in [40, 120] {
+            let mut transcript = Transcript::new();
+            transcript.set_visibility(!appearance.hide_thinking, false);
+            transcript.set_collapse(appearance.collapse);
+            transcript.set_agent_names(&names);
+            transcript.set_live(true);
+            let mut drawn: Vec<Vec<String>> = Vec::new();
+            for (count, node) in chat.nodes.iter().enumerate() {
+                transcript.append(node);
+                let rows = text(&mut transcript, width);
+                let at = transcript.live_row().unwrap_or(rows.len());
+                for (step, earlier) in drawn.iter().enumerate() {
+                    assert!(
+                        rows.starts_with(earlier),
+                        "{appearance:?} at {width}: node {count} changed what node {step} drew:\n{}\n---\n{}",
+                        earlier.join("\n"),
+                        rows.join("\n")
+                    );
+                }
+                drawn.push(rows[..at].to_vec());
+            }
+            transcript.set_live(false);
+            let rows = text(&mut transcript, width);
+            assert_eq!(rows, text(&mut chat.transcript(appearance, &names), width));
+        }
+    }
+    let mut transcript = chat.transcript(Appearance::default(), &names);
+    assert_eq!(
+        shown(&mut transcript, 120, "⏺"),
+        [
+            " ⏺ 2 agents started (/agents to manage)".to_owned(),
+            format!("    ├ Reviewer  {REVIEW}"),
+            format!("    └ Tester    {TEST}"),
+            " ⏺ Wait for Tester".to_owned(),
+            " ⏺ Tester reported its result: All tests pass.".to_owned(),
+            " ⏺ Builder(Build the release)".to_owned(),
+            format!("   ⎿  Started in the background · {OTHER} · /agents to manage"),
+            format!(" ⏺ Tester({TEST})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+            " ⏺ Asked Reviewer: Done yet?".to_owned(),
+            " All started.".to_owned(),
+        ]
+    );
+}
+
+/// While a later spawn of its message is pending, a settled spawn waits
+/// among the live calls as its launch block, which a click opens into its
+/// box; once every spawn has settled, the tree is drawn once.
+#[test]
+fn a_settled_spawn_waits_with_the_live_calls_for_its_tree() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Review and test the store.")
+        .assistant(vec![
+            spawn("s1", "Reviewer", REVIEW),
+            spawn("s2", "Tester", TEST),
+        ])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, SPAWNER, "pending"),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    transcript.set_live(true);
+    let rows = with_live(&mut transcript, 120);
+    let start = rows.iter().position(|row| row.contains('⏺')).unwrap();
+    assert_eq!(
+        rows[start..],
+        [
+            format!(" ⏺ Reviewer({REVIEW})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+            " ⠋ Starting Tester… · 3s".to_owned(),
+        ]
+    );
+    assert_eq!(transcript.live_calls(), ["s1", "s2"]);
+    // Only the pending spawn has a time to keep.
+    assert_eq!(
+        transcript
+            .live_call_rows()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["s2"]
+    );
+    // A click on the waiting block opens its box, and another closes it.
+    let row = transcript.live_row().unwrap() + 1;
+    assert!(transcript.click(row, 3, 120));
+    let rows = with_live(&mut transcript, 120);
+    assert!(
+        rows.contains(&" agent_spawn Reviewer".to_owned()),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.contains(&" ⠋ Starting Tester… · 3s".to_owned()),
+        "{rows:#?}"
+    );
+    // Under Ctrl+O both are boxes.
+    transcript.set_visibility(false, true);
+    let rows = with_live(&mut transcript, 120);
+    assert!(
+        rows.contains(&" agent_spawn Reviewer".to_owned()),
+        "{rows:#?}"
+    );
+    assert!(!rows.iter().any(|row| row.contains('⠋')), "{rows:#?}");
+    // With the run over, a pending spawn is no reason to wait.
+    transcript.set_visibility(false, false);
+    transcript.set_live(false);
+    let rows = text(&mut transcript, 120);
+    assert!(transcript.live_calls().is_empty());
+    assert!(
+        rows.contains(&format!(" ⏺ Reviewer({REVIEW})")),
         "{rows:#?}"
     );
 }

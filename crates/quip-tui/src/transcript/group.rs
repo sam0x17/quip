@@ -463,23 +463,40 @@ impl Group {
         })
     }
 
-    /// Whether a call of `shape` and `kind` joins the group: any activity
+    /// Whether `member`, a call of `shape`, joins the group: any activity
     /// call joins an activity row, an edit joins a row of edits of its path,
-    /// and a spawn joins a launch tree of spawns.
-    fn takes(&self, shape: Shape, kind: ToolKind, path: Option<&String>) -> bool {
+    /// and a spawn joins a launch tree of the spawns before it in its
+    /// message. Spawns of separate messages never share a tree: the first
+    /// is drawn before the next message exists, and a drawn agent row never
+    /// changes (design 3.10).
+    fn takes(&self, shape: Shape, member: &Member) -> bool {
+        let Member::Call {
+            call, kind, path, ..
+        } = member
+        else {
+            return false;
+        };
         if shape != self.shape {
             return false;
         }
         let last = self.members.iter().rev().find_map(|member| match member {
-            Member::Call { kind, path, .. } => Some((*kind, path.as_ref())),
+            Member::Call {
+                call, kind, path, ..
+            } => Some((call.node, *kind, path.as_ref())),
             Member::Thinking(_) => None,
         });
         match shape {
             Shape::Activity => true,
             Shape::Change => {
-                kind == ToolKind::Edit && path.is_some() && last == Some((ToolKind::Edit, path))
+                *kind == ToolKind::Edit
+                    && path.is_some()
+                    && last.is_some_and(|(_, last, last_path)| {
+                        last == ToolKind::Edit && last_path == path.as_ref()
+                    })
             }
-            Shape::Agent => kind == ToolKind::Spawn && last == Some((ToolKind::Spawn, None)),
+            Shape::Agent => {
+                *kind == ToolKind::Spawn && last == Some((call.node, ToolKind::Spawn, None))
+            }
             Shape::Box => false,
         }
     }
@@ -581,13 +598,10 @@ impl Grouping<'_> {
 
     /// Add a folded call, after the hidden thinking its message absorbed.
     fn fold(&mut self, member: Member, shape: Shape, thinking: Option<NodeId>) {
-        let Member::Call { kind, ref path, .. } = member else {
-            return;
-        };
         if !self
             .group
             .as_ref()
-            .is_some_and(|group| group.takes(shape, kind, path.as_ref()))
+            .is_some_and(|group| group.takes(shape, &member))
         {
             self.flush();
             self.group = Some(Group {
@@ -675,18 +689,55 @@ impl Transcript {
                 Some(!results.contains_key(&(entry_index, section_index)) && !unknown)
             })
             .collect();
-        let first = unsettled.iter().position(|unsettled| *unsettled)?;
+        let mut first = unsettled.iter().position(|unsettled| *unsettled)?;
         if !unsettled[first..].iter().all(|unsettled| *unsettled) {
             return None;
         }
-        let section = entry
+        let calls: Vec<(usize, &Section)> = entry
             .sections
             .iter()
             .enumerate()
             .filter(|(_, section)| matches!(section.kind, Kind::Tool(_)))
-            .nth(first)?
-            .0;
-        Some((entry_index, section))
+            .collect();
+        // Spawns that settled while a later spawn of their message is still
+        // pending wait with it, so the launch tree they share is drawn once,
+        // complete, and never redrawn (design 3.10).
+        let spawn = |section: &Section| ToolKind::of(&section.title) == ToolKind::Spawn;
+        if spawn(calls[first].1) {
+            while first > 0 && {
+                let (section_index, section) = calls[first - 1];
+                spawn(section) && self.started(entry_index, section_index, results)
+            } {
+                first -= 1;
+            }
+        }
+        Some((entry_index, calls[first].0))
+    }
+
+    /// Whether the spawn at `section` of the entry settled into a launch
+    /// block: it succeeded and its outcome is known.
+    fn started(
+        &self,
+        entry_index: usize,
+        section: usize,
+        results: &HashMap<(usize, usize), usize>,
+    ) -> bool {
+        let Some(result) = results
+            .get(&(entry_index, section))
+            .map(|&index| &self.entries[index])
+        else {
+            return false;
+        };
+        let failed = matches!(result.kind, EntryKind::Tool { failed: true, .. });
+        let unknown = match &self.entries[entry_index].sections[section].kind {
+            Kind::Tool(preview) => preview
+                .id
+                .as_ref()
+                .and_then(|id| self.summaries.get(id))
+                .is_some_and(|summary| summary.uncertain),
+            _ => false,
+        };
+        !failed && !unknown
     }
 
     /// The window's pieces, in the order they are drawn after the notices
@@ -1052,7 +1103,9 @@ impl Transcript {
     /// Draw a call that has not settled (design 3.6): a live row while its
     /// kind folds and Ctrl+O is off, otherwise Pi's pending box. `row` is
     /// the call's row in the window, which a click opens into the box;
-    /// `elapsed`, how long the call has run. Returns whether it drew a live
+    /// `elapsed`, how long the call has run. A spawn that settled while a
+    /// later spawn of its message is pending is its launch block, or its
+    /// box, until the tree they share is drawn. Returns whether it drew a
     /// row.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn live_call(
@@ -1073,7 +1126,11 @@ impl Transcript {
                 rows.blank(Style::default());
             }
             let start = rows.pushed;
-            compact::live(rows, width, view, spinner, elapsed);
+            if view.result.is_some() {
+                agent::rows(rows, width, std::slice::from_ref(view));
+            } else {
+                compact::live(rows, width, view, spinner, elapsed);
+            }
             if let Some(row) = row {
                 rows.region(start..rows.pushed, false, row, false);
             }
@@ -1105,17 +1162,18 @@ impl Transcript {
         ) else {
             return (Vec::new(), Overlay::default());
         };
-        // The calls are the last message's.
+        // The calls are the last message's, and the spawns among them that
+        // wait for a later one have results after it.
+        let position = |node: NodeId| {
+            let entry = self.entries.iter().rposition(|entry| entry.id == node)?;
+            Some((node, entry))
+        };
         let index: HashMap<NodeId, usize> = calls
             .first()
-            .and_then(|call| {
-                let entry = self
-                    .entries
-                    .iter()
-                    .rposition(|entry| entry.id == call.node)?;
-                Some((call.node, entry))
-            })
+            .map(|call| call.node)
             .into_iter()
+            .chain(calls.iter().filter_map(|call| call.result))
+            .filter_map(position)
             .collect();
         let mut rows = Rows::new(self.theme);
         let (mut spaced, mut ends_with_row) = (*spaced, false);
@@ -1128,7 +1186,8 @@ impl Transcript {
                 node: call.node,
                 section: call.section,
             };
-            let id = view.preview.id.as_deref();
+            // A settled spawn waiting for its tree has no spinner or time.
+            let id = view.preview.id.as_deref().filter(|_| view.result.is_none());
             // A live row follows the blank row that spaces it.
             if let Some(id) = id {
                 starts.push((id.to_owned(), rows.pushed + usize::from(spaced)));
