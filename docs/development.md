@@ -997,7 +997,9 @@ Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
 A session-level RPC modeled on Pi's `--mode rpc` is in development. Its records,
 error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
-separately from the daemon's local protocol.
+separately from the daemon's local protocol. Unlike Pi, which repeats any `id`
+and runs the command, it refuses an `id` that is not a string of at most 256
+bytes with an `invalid_request` failure that names the command but has no `id`.
 
 | Print exit code | Meaning |
 | --- | --- |

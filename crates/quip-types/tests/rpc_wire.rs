@@ -251,6 +251,7 @@ fn command_headers_without_a_string_type_fail_with_the_id_repeated() {
     ] {
         let error = RpcCommandHeader::read(&record).unwrap_err();
         assert_eq!(error.id.as_deref(), Some("r1"));
+        assert_eq!(error.command, None);
         assert_golden(
             &error.into_response(),
             r#"{"id":"r1","type":"response","success":false,"error":"Command type is required","code":"invalid_request","retryable":false}"#,
@@ -263,7 +264,7 @@ fn command_headers_without_a_string_type_fail_with_the_id_repeated() {
         json!(7),
     ] {
         let error = RpcCommandHeader::read(&record).unwrap_err();
-        assert_eq!(error.id, None);
+        assert_eq!((error.id, error.command), (None, None));
         assert_eq!(error.error.message, "Command type is required");
     }
 }
@@ -276,16 +277,27 @@ fn command_ids_are_strings_of_at_most_256_bytes() {
     let header = RpcCommandHeader::read(&json!({"id": longest, "type": "ping"})).unwrap();
     assert_eq!(header.id.as_deref(), Some(longest.as_str()));
 
+    // An ID that cannot be repeated fails without one, but names the
+    // command, which is not run.
     let too_long = format!("{longest}x");
     let error = RpcCommandHeader::read(&json!({"id": too_long, "type": "ping"})).unwrap_err();
     assert_eq!(error.id, None);
+    assert_eq!(error.command.as_deref(), Some("ping"));
     assert_eq!(error.error.code, RpcErrorCode::InvalidRequest);
     assert_eq!(error.error.message, "Command id is longer than 256 bytes");
 
-    for id in [json!(1), json!(true), json!({"id": "r1"}), json!(["r1"])] {
-        let error = RpcCommandHeader::read(&json!({"id": id, "type": "ping"})).unwrap_err();
-        assert_eq!(error.id, None);
-        assert_eq!(error.error.message, "Command id must be a string");
+    for id in [json!(5), json!(true), json!({"id": "r1"}), json!(["r1"])] {
+        let error = RpcCommandHeader::read(&json!({"id": id, "type": "set_model"})).unwrap_err();
+        assert_golden(
+            &error.into_response(),
+            r#"{"type":"response","command":"set_model","success":false,"error":"Command id must be a string","code":"invalid_request","retryable":false}"#,
+        );
+        // Without a string type there is no command to name.
+        for record in [json!({"id": id}), json!({"id": id, "type": 3})] {
+            let error = RpcCommandHeader::read(&record).unwrap_err();
+            assert_eq!((error.id, error.command), (None, None));
+            assert_eq!(error.error.message, "Command id must be a string");
+        }
     }
     assert!(serde_json::from_str::<RpcCommandHeader>(r#"{"id":1,"type":"ping"}"#).is_err());
 }

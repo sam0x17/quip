@@ -178,11 +178,21 @@ pub struct RpcCommandHeader {
 impl RpcCommandHeader {
     /// Reads the envelope of one parsed input line. A missing or null `id`
     /// is no ID. An `id` that is not a string or is longer than
-    /// [`MAX_RPC_ID_BYTES`] cannot be repeated, so its failure has no ID. A
-    /// record without a string `type` fails with the `id` repeated.
+    /// [`MAX_RPC_ID_BYTES`] fails without an ID, naming the command when
+    /// `type` is a string. A record without a string `type` fails with the
+    /// `id` repeated.
+    ///
+    /// Pi 1.8 checks neither the type nor the length of `id`: it repeats
+    /// whatever it reads and runs the command. Quip keys requests in flight,
+    /// `cancel` and the response by a string `id`, as Pi documents it, and
+    /// does not run a command it could not answer by that ID.
     pub fn read(record: &Value) -> Result<Self, RpcHeaderError> {
         let Some(record) = record.as_object() else {
-            return Err(RpcHeaderError::new(None, RpcError::type_required()));
+            return Err(RpcHeaderError::new(None, None, RpcError::type_required()));
+        };
+        let command = match record.get("type") {
+            Some(Value::String(command)) => Some(command.clone()),
+            _ => None,
         };
         let id = match record.get("id") {
             None | Some(Value::Null) => None,
@@ -190,6 +200,7 @@ impl RpcCommandHeader {
             Some(Value::String(_)) => {
                 return Err(RpcHeaderError::new(
                     None,
+                    command,
                     RpcError::invalid_request(format!(
                         "Command id is longer than {MAX_RPC_ID_BYTES} bytes"
                     )),
@@ -198,37 +209,36 @@ impl RpcCommandHeader {
             Some(_) => {
                 return Err(RpcHeaderError::new(
                     None,
+                    command,
                     RpcError::invalid_request("Command id must be a string"),
                 ));
             }
         };
-        match record.get("type") {
-            Some(Value::String(command)) => Ok(Self {
-                id,
-                command: command.clone(),
-            }),
-            _ => Err(RpcHeaderError::new(id, RpcError::type_required())),
+        match command {
+            Some(command) => Ok(Self { id, command }),
+            None => Err(RpcHeaderError::new(id, None, RpcError::type_required())),
         }
     }
 }
 
-/// An input line whose envelope cannot be read, with the ID its failure
-/// response repeats.
+/// An input line whose envelope cannot be read, with the ID and command its
+/// failure response repeats.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{error}")]
 pub struct RpcHeaderError {
     pub id: Option<String>,
+    /// The line's `type`, when it is a string.
+    pub command: Option<String>,
     pub error: RpcError,
 }
 
 impl RpcHeaderError {
-    pub fn new(id: Option<String>, error: RpcError) -> Self {
-        Self { id, error }
+    pub fn new(id: Option<String>, command: Option<String>, error: RpcError) -> Self {
+        Self { id, command, error }
     }
 
-    /// The failure response, which names no command.
     pub fn into_response(self) -> RpcResponse {
-        RpcResponse::failure(self.id, None, self.error)
+        RpcResponse::failure(self.id, self.command, self.error)
     }
 }
 
