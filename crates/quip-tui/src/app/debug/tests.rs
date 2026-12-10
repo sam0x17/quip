@@ -769,3 +769,61 @@ fn without_a_chat_neither_the_key_nor_debug_writes_the_log() {
     }
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn renaming_another_chat_in_the_picker_leaves_its_name_out_of_the_open_chat() {
+    let (mut app, state) = chat_with_state();
+    let current = app.session.clone().unwrap();
+    let scratch = other_chat(&app, "");
+    app.update(Update::Picker(vec![
+        picker_row(current.clone(), false, "Prompt about opal"),
+        picker_row(scratch.clone(), true, "scratch prompt"),
+    ]));
+    app.picker_all = true;
+    app.selected = app
+        .filtered_rows()
+        .iter()
+        .position(|row| row.session.id == scratch.id)
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &tx);
+    app.editor.set_text("Secret name").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let Action::Rename {
+        session,
+        name,
+        ephemeral,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected a rename");
+    };
+    assert!(ephemeral);
+    let renamed = Session { name, ..session };
+    app.update(Update::Renamed(renamed));
+    app.update(Update::Accepted);
+    assert_eq!(app.rows[1].session.name, "Secret name");
+    // As in Pi, a rename from the picker adds nothing to the open chat.
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.screen == super::super::Screen::Chat);
+    assert!(
+        !transcript_text(&mut app)
+            .iter()
+            .any(|row| row.contains("Secret name"))
+    );
+    submit_debug(&mut app, &tx);
+    let log = read_log(&state);
+    assert!(log.contains("opal"), "{log}");
+    assert!(!log.contains("Secret name"), "{log}");
+
+    // Renaming the open chat itself still says so.
+    app.update(Update::Renamed(Session {
+        name: "New name".into(),
+        ..current
+    }));
+    assert!(
+        transcript_text(&mut app)
+            .iter()
+            .any(|row| row.contains("Chat renamed to New name"))
+    );
+    assert!(rx.try_recv().is_err());
+}

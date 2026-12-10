@@ -981,10 +981,18 @@ impl App {
                 }
             }
             Update::Renamed(session) => {
-                self.transcript.add_notice(
-                    format!("Chat renamed to {}", safe_text(&session.name)),
-                    true,
-                );
+                // Pi's picker renames another chat without a word in the open one, which keeps
+                // an ephemeral chat's new name out of a persistent chat's debug log.
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|current| current.id == session.id)
+                {
+                    self.transcript.add_notice(
+                        format!("Chat renamed to {}", safe_text(&session.name)),
+                        true,
+                    );
+                }
                 self.update_session_metadata(session);
                 self.rename_dialog = None;
                 self.finish_picker_rename();
