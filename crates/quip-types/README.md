@@ -82,7 +82,9 @@ for execution to use while the stored `cwd` stays the chat's identity. A chat
 without a binding is at revision 1, with a source derived from its parent.
 `RefreshSessionEnvironment` and `SetSessionCwdOverride` change the binding, and
 `SessionEnvironmentBound` and `SessionDirectoryChanged` record each change.
-None of these types holds environment names or values.
+Clients send the two commands inside `ClientAction::SessionEnvironment`, which
+the daemon checks before they commit. None of these types holds environment
+names or values.
 
 A `ProtocolError` can carry an `ErrorDetail` that a client acts on beyond the
 message: `MissingWorkingDirectory` names the chat and the stored directory and

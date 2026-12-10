@@ -7,9 +7,12 @@ Daemon and local client transport for Quip.
 Terminal, print, and RPC clients use the same private Unix-socket protocol.
 Accepted work belongs to the daemon and continues after its client disconnects.
 
-Tools use the session's captured environment and working directory. Skill
-discovery derives its global directories from that same environment and provides
-metadata first, with instruction bodies loaded through `load_skill`. Inference,
+Tools use the session's captured environment and working directory, or its
+directory override when one is set. A missing directory or an unusable snapshot
+refuses the work with a typed `ErrorDetail` before anything commits; the daemon
+never substitutes its own environment. Skill discovery derives its global
+directories from that same environment and provides metadata first, with
+instruction bodies loaded through `load_skill`. Inference,
 token counting, and compaction share admission. Run leases fence writes from
 retired executors.
 

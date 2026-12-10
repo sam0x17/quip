@@ -398,9 +398,11 @@ A rebind that moves chats gives each one a `SessionDirectoryChanged` event
 in the journal. Clients from before environment bindings cannot read that
 event, so a page of journal events that holds one, such as `quip events`
 returns, fails for them. Environment bindings therefore use local protocol 5,
-and such a client gets a version mismatch instead. Update every `quip` that
-talks to the daemon, and run `quip restart`, before rebinding with
-`--rewrite-worktrees`.
+and such a client gets a version mismatch instead. Protocol 5 also carries the
+session environment request and the typed details of a refusal. A client reads
+a detail kind it does not know as unknown and still shows the message.
+Update every `quip` that talks to the daemon, and run `quip restart`, before
+rebinding with `--rewrite-worktrees`.
 
 ### Lightpanda browser tools
 
@@ -1875,22 +1877,54 @@ skills refuses a file that has it, so turn it back on, or remove it, before
 rolling back to one.
 
 Each chat records the revision of its environment snapshot, starting at 1, and
-`quip session show` prints it once it changes. The journal can already replace
-a chat's snapshot, optionally moving its stored directory, and record a
-directory override for a chat whose stored directory is missing. Both can
-carry the chat's agent chats along. No client sends these changes yet, and
-execution still runs every chat in its stored directory. The refresh and
-missing-directory commands, and execution in the override directory, are still
-to come. Once the journal holds bindings, `quip migration bind-session` binds
-an imported chat the way a refresh into the new directory does, agent chats
-included. Before that, it changes only the chat and records no revision.
+`quip session show` prints it once it changes. A chat runs in its directory
+override when it has one, as after Pi's "Continue in", and otherwise in its
+stored directory, which the override leaves as it was. The `bash` tool, `!`
+commands, extensions, project instructions, prompt templates and skill
+discovery all use that directory; MCP servers keep the directory their
+settings name. A refresh replaces the chat's snapshot, optionally moving its
+stored directory, and an override sets or clears the directory the chat runs
+in. Both can carry the chat's agent chats along. Clients send either one as a
+session environment request; the daemon refuses them as plain journal
+commands. Before the change commits, the daemon loads a refresh's snapshot
+without returning or logging any of it, refuses a `SHELL` that is set but is
+not an existing absolute file (an unset `SHELL` is fine), and refuses a
+directory that does not exist or is not named by its canonical path. Repeating
+a request that committed returns its first receipt without the checks, even
+after the snapshot was deleted.
+
+A refresh during a turn applies from the chat's next turn or `!` command. The
+running turn, its tools and its MCP servers keep the snapshot they started
+with, and the receipt says that a turn was running (`live_run`). The next turn
+starts MCP servers again with the new values. A daemon restart keeps the
+snapshot, the directory and the revision. Once the journal holds bindings,
+`quip migration bind-session` binds an imported chat the way a refresh into
+the new directory does, agent chats included. Before that, it changes only the
+chat and records no revision.
+
+A turn, `!` command or goal attempt whose directory is missing, or whose
+snapshot is missing, not a private file of this user, or not a snapshot this
+build can read, is refused before anything is committed. The daemon never runs
+it in its own environment instead. The message names the recovery, and the
+refusal carries a typed detail for clients: `MissingWorkingDirectory` with the
+stored directory and override, or `EnvironmentUnavailable` with the snapshot
+ID and the problem (not bound, missing, unreadable, invalid, or a `SHELL` that
+is not an existing absolute file). Neither names a variable or value. A new
+chat or an import whose captured snapshot disappeared before its command is
+refused too, with a message to capture the environment again; only the file's
+metadata is read. A goal whose attempt is refused like this blocks on
+dependency 2 (its directory) or 3 (its snapshot), with the recovery as the
+next action, and a refresh or override that fixes the chat lets the goal run
+again without `/goal resume`. The terminal client's `/env refresh` and
+`quip session refresh-env`, which the messages name, are still to come; until
+then, a client of the protocol sends the session environment request itself.
 
 The first refresh or override takes the environment-binding schema step and
 saves a verified backup of the previous schema; a refused change takes no step
 and writes no backup. A build from before environment bindings refuses the
-journal by its schema version. This build accepts it but ignores overrides, so
-once a newer build has set an override, roll back only to a build that runs
-chats in their override directory, or restore the backup.
+journal by its schema version, so roll back past them only by restoring that
+backup. From this build on, every build that reads the binding schema runs
+each chat in its override directory.
 
 ### Project instructions and prompt templates
 
