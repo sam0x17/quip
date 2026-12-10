@@ -8,6 +8,13 @@
 //! file atomically with the next store revision. Reads are cached by the
 //! file's status, so an unchanged file is never parsed twice.
 //!
+//! Grants and records are ordered by revision, and an ephemeral chat's grant
+//! is never written, so revisions must keep rising when the file is moved
+//! aside or replaced by an older copy. A write's revision is therefore past
+//! the file's and every revision this process has seen, and at least the
+//! current time in microseconds: a decision saved after a move or a restore,
+//! by this process or another, is newer than every grant made before it.
+//!
 //! A file that cannot be read or is invalid is never a narrowing and never
 //! overwritten: readers keep the last good parse of this process, or no saved
 //! decision at all, and every write is refused until the file is moved aside.
@@ -50,7 +57,9 @@ const LOCK: &str = "lock";
 #[serde(deny_unknown_fields)]
 pub struct StoreFile {
     pub version: u32,
-    /// Incremented by every write.
+    /// Raised by every write: past the file's revision and every revision
+    /// the writing process has seen, and to at least the current time in
+    /// microseconds.
     pub revision: u64,
     /// Decisions by canonical folder.
     #[serde(default)]
@@ -297,6 +306,10 @@ struct Cache {
     seen: Option<Seen>,
     snapshot: Arc<Snapshot>,
     last_good: Option<Arc<StoreFile>>,
+    /// The highest store revision this process has read or written. A write
+    /// never takes a revision at or below it, even after the file was moved
+    /// aside or replaced by an older copy.
+    high_water: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +343,7 @@ impl TrustStore {
                 seen: None,
                 snapshot: Arc::new(Snapshot::empty()),
                 last_good: None,
+                high_water: 0,
             }),
         }
     }
@@ -353,6 +367,7 @@ impl TrustStore {
         cache.seen = if after == seen { seen } else { None };
         cache.snapshot = Arc::new(match read {
             Ok(file) => {
+                cache.high_water = cache.high_water.max(file.revision);
                 let file = Arc::new(file);
                 cache.last_good = Some(file.clone());
                 Snapshot {
@@ -407,10 +422,13 @@ impl TrustStore {
             Err(_) => return Err(invalid()),
         };
         let before = file.clone();
+        let seen = self.lock_cache().high_water;
         let revision = file
             .revision
+            .max(seen)
             .checked_add(1)
-            .ok_or_else(|| TrustError::Io("the store revision is exhausted".into()))?;
+            .ok_or_else(|| TrustError::Io("the store revision is exhausted".into()))?
+            .max(now_us());
         let mut change_state = Change {
             file: &mut file,
             revision,
@@ -432,6 +450,7 @@ impl TrustStore {
         directory.write(FILE, &bytes, || Ok(())).map_err(io_error)?;
         let seen = self.stat();
         let mut cache = self.lock_cache();
+        cache.high_water = cache.high_water.max(revision);
         let file = Arc::new(file);
         cache.last_good = Some(file.clone());
         cache.snapshot = Arc::new(Snapshot {
@@ -938,6 +957,17 @@ fn io_error(error: SettingsError) -> TrustError {
         SettingsError::Conflict => TrustError::Io("the trust directory was replaced".to_owned()),
         other => TrustError::Io(other.to_string()),
     }
+}
+
+/// The current time in microseconds, the least revision a write takes. A
+/// write lasts far longer than a microsecond, so a later write by any
+/// process reads a later time.
+fn now_us() -> u64 {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    u64::try_from(micros).unwrap_or(u64::MAX)
 }
 
 fn nanoseconds(seconds: i64, nanoseconds: i64) -> i128 {

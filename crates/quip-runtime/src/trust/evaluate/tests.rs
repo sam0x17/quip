@@ -290,10 +290,11 @@ fn an_undecided_folder_follows_the_policy() {
 fn trust_approves_the_current_resources_and_do_not_trust_disables_them() {
     let fixture = Fixture::with_project();
     let session = SessionId::new();
-    assert_eq!(
-        fixture.choose(session, ProjectTrustChoice::Trust),
-        ChoiceOutcome::Saved { revision: 1 }
-    );
+    let ChoiceOutcome::Saved { revision } = fixture.choose(session, ProjectTrustChoice::Trust)
+    else {
+        panic!("not saved");
+    };
+    assert_eq!(fixture.store.snapshot().file.revision, revision);
     let trusted = fixture.ask();
     assert_eq!(state(&trusted, NOTES), APPROVED);
     assert_eq!(state(&trusted, LINT), APPROVED);
@@ -711,7 +712,8 @@ fn an_ephemeral_chats_grant_stays_in_memory() {
         panic!("not an ephemeral grant");
     };
     assert_eq!(fixture.store_bytes(), before);
-    assert_eq!(grant.revision, 1);
+    let made_at = fixture.store.snapshot().file.revision;
+    assert_eq!(grant.revision, made_at);
     assert_eq!(grant.root, fixture.root_text());
     let evaluation = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
     assert_eq!(state(&evaluation, NOTES), APPROVED);
@@ -720,7 +722,7 @@ fn an_ephemeral_chats_grant_stays_in_memory() {
     // A choice saved for the folder is written, and replaces the grant.
     assert!(matches!(
         choose(ProjectTrustChoice::Untrust),
-        ChoiceOutcome::Saved { revision: 2 }
+        ChoiceOutcome::Saved { revision } if revision > made_at
     ));
     let evaluation = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
     assert_eq!(state(&evaluation, NOTES), DISABLED);
@@ -738,6 +740,84 @@ fn an_ephemeral_chats_grant_stays_in_memory() {
     );
     assert_eq!(state(&evaluation, NOTES), APPROVED);
     assert!(evaluation.store_problem.is_some());
+}
+
+#[test]
+fn a_decision_saved_after_the_store_was_moved_aside_or_restored_replaces_an_ephemeral_grant() {
+    let fixture = Fixture::with_project();
+    let session = SessionId::new();
+    let scan = fixture.scan();
+    let trust_session = |fixture: &Fixture| {
+        let outcome = apply_choice(
+            &fixture.store,
+            &ChoiceChat {
+                session_id: session,
+                root_id: session,
+                ephemeral: true,
+                scan: &scan,
+            },
+            &ProjectTrustUpdate {
+                session_id: session,
+                choice: ProjectTrustChoice::TrustSession,
+                root: fixture.root_text(),
+                expected_manifest_digest: scan.manifest_digest.clone(),
+            },
+            Decider::Tui,
+            &unknown,
+        )
+        .unwrap();
+        let ChoiceOutcome::EphemeralGrant(grant) = outcome else {
+            panic!("not an ephemeral grant");
+        };
+        grant
+    };
+    // `quip trust deny` from another process, with a store of its own.
+    let deny = |fixture: &Fixture| {
+        TrustStore::new(&fixture.top.join("state"))
+            .update(&unknown, |change| {
+                change.set_record(&fixture.root_text(), false, DecidedBy::Cli, None);
+                Ok(())
+            })
+            .unwrap();
+    };
+    for path in ["/elsewhere/a", "/elsewhere/b"] {
+        fixture.record(Path::new(path), true, None);
+    }
+    let old = fixture.store_bytes().unwrap();
+    fixture.record(Path::new("/elsewhere/c"), true, None);
+
+    // Moved aside, as the refusal of an invalid store tells the user to do.
+    let grant = trust_session(&fixture);
+    assert_eq!(
+        state(
+            &fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask),
+            NOTES
+        ),
+        APPROVED
+    );
+    fs::rename(
+        fixture.store.path(),
+        fixture.top.join("projects.json.aside"),
+    )
+    .unwrap();
+    deny(&fixture);
+    let evaluation = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
+    assert_eq!(state(&evaluation, NOTES), DISABLED);
+    assert_eq!(
+        evaluation.folder.source,
+        DecisionSource::Record {
+            path: fixture.root_text()
+        }
+    );
+
+    // Replaced by an older copy, as restoring a backup does.
+    fs::remove_file(fixture.store.path()).unwrap();
+    fixture.record(Path::new("/elsewhere/d"), true, None);
+    let grant = trust_session(&fixture);
+    fs::write(fixture.store.path(), old).unwrap();
+    deny(&fixture);
+    let evaluation = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
+    assert_eq!(state(&evaluation, NOTES), DISABLED);
 }
 
 #[test]
@@ -1301,6 +1381,9 @@ fn the_view_carries_the_evaluation() {
             (NOTES, ProjectResourceKind::McpStdio, "./server.sh --stdio"),
         ]
     );
-    assert_eq!(evaluation.store_revision, 1);
+    assert_eq!(
+        evaluation.store_revision,
+        fixture.store.snapshot().file.revision
+    );
     assert_eq!(parent_text("/"), None);
 }

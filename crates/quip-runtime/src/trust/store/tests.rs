@@ -112,7 +112,6 @@ fn decisions_round_trip_through_a_private_file() {
             Ok(change.revision())
         })
         .unwrap();
-    assert_eq!(revision, 1);
     assert_eq!(mode(&state.path().join("trust")), 0o700);
     assert_eq!(mode(&store.path()), 0o600);
     assert!(state.path().join("trust/lock").exists());
@@ -121,9 +120,10 @@ fn decisions_round_trip_through_a_private_file() {
     let snapshot = fresh.snapshot();
     assert_eq!(snapshot.problem, None);
     let file = &snapshot.file;
-    assert_eq!((file.version, file.revision), (1, 1));
+    assert_eq!((file.version, file.revision), (1, revision));
     assert_eq!(file.records["/work"].decided_by, DecidedBy::Tui);
-    assert_eq!(file.records["/work"].revision, 1);
+    assert_eq!(file.records["/work"].revision, revision);
+    assert_eq!(file.sessions[&session].revision, revision);
     assert_eq!(
         file.records["/work/foo"]
             .approved
@@ -157,16 +157,20 @@ fn decisions_round_trip_through_a_private_file() {
 }
 
 #[test]
-fn every_write_takes_the_next_revision_and_an_unchanged_one_writes_nothing() {
+fn every_write_takes_a_higher_revision_and_an_unchanged_one_writes_nothing() {
     let (_state, store) = new_store();
-    for expected in 1..=3 {
+    let mut revisions = Vec::new();
+    for index in 1..=3 {
+        let earliest = now_us();
         let revision = store
             .update(&unknown, |change| {
-                change.set_record(&format!("/p{expected}"), true, DecidedBy::Cli, None);
+                change.set_record(&format!("/p{index}"), true, DecidedBy::Cli, None);
                 Ok(change.revision())
             })
             .unwrap();
-        assert_eq!(revision, expected);
+        assert!(revision >= earliest, "at least the time of the write");
+        assert!(revisions.last().is_none_or(|last| revision > *last));
+        revisions.push(revision);
     }
     let before = fs::read(store.path()).unwrap();
     store
@@ -176,7 +180,7 @@ fn every_write_takes_the_next_revision_and_an_unchanged_one_writes_nothing() {
         })
         .unwrap();
     assert_eq!(fs::read(store.path()).unwrap(), before);
-    assert_eq!(store.snapshot().file.revision, 3);
+    assert_eq!(store.snapshot().file.revision, revisions[2]);
     // Each record keeps the revision of the write that set it.
     let file = store.snapshot().file.clone();
     assert_eq!(
@@ -184,8 +188,70 @@ fn every_write_takes_the_next_revision_and_an_unchanged_one_writes_nothing() {
             .values()
             .map(|r| r.revision)
             .collect::<Vec<_>>(),
-        [1, 2, 3]
+        revisions
     );
+
+    // A file whose revision is ahead of the clock still rises by one.
+    let ahead = u64::MAX - 1;
+    plant(&store, &file_with(ahead));
+    let revision = store
+        .update(&unknown, |change| {
+            change.set_record("/q", true, DecidedBy::Cli, None);
+            Ok(change.revision())
+        })
+        .unwrap();
+    assert_eq!(revision, u64::MAX);
+    assert_eq!(
+        store
+            .update(&unknown, |change| {
+                change.set_record("/r", true, DecidedBy::Cli, None);
+                Ok(())
+            })
+            .unwrap_err(),
+        TrustError::Io("the store revision is exhausted".into())
+    );
+}
+
+#[test]
+fn a_write_after_the_file_was_moved_aside_or_restored_is_newer_than_every_earlier_revision() {
+    let (state, store) = new_store();
+    let write = |store: &TrustStore, path: &str| {
+        store
+            .update(&unknown, |change| {
+                change.set_record(path, false, DecidedBy::Cli, None);
+                Ok(change.revision())
+            })
+            .unwrap()
+    };
+    write(&store, "/a");
+    let backup = fs::read(store.path()).unwrap();
+    let mut latest = 0;
+    for path in ["/b", "/c", "/d"] {
+        latest = write(&store, path);
+    }
+
+    // Moved aside: this process and a fresh one both write past it.
+    fs::rename(store.path(), state.path().join("projects.json.aside")).unwrap();
+    let moved = write(&store, "/e");
+    assert!(moved > latest);
+    fs::rename(store.path(), state.path().join("projects.json.aside-2")).unwrap();
+    let fresh = write(&TrustStore::new(state.path()), "/f");
+    assert!(fresh > moved, "{fresh} > {moved}");
+
+    // Replaced by an older copy, as a backup restore does.
+    plant_bytes(&store, &backup);
+    let restored = write(&TrustStore::new(state.path()), "/g");
+    assert!(restored > fresh);
+    plant_bytes(&store, &backup);
+    assert!(write(&store, "/h") > restored);
+
+    // A revision this process read ahead of the clock still bounds its
+    // writes once the file is gone.
+    let ahead = now_us() + 3_600_000_000;
+    plant(&store, &file_with(ahead));
+    assert_eq!(store.snapshot().file.revision, ahead);
+    fs::remove_file(store.path()).unwrap();
+    assert!(write(&store, "/i") > ahead);
 }
 
 #[test]
@@ -205,16 +271,20 @@ fn a_write_applies_on_top_of_another_writers_change() {
             Ok(())
         })
         .unwrap();
-    // `first` cached revision 1 but reads the file again under the lock.
-    first
+    // `first` cached the first revision but reads the file again under the
+    // lock.
+    let second_revision = second.snapshot().file.revision;
+    let third_revision = first
         .update(&unknown, |change| {
-            assert_eq!(change.file().revision, 2);
+            assert_eq!(change.file().revision, second_revision);
+            assert!(change.file().records.contains_key("/b"));
             change.set_record("/c", true, DecidedBy::Tui, None);
-            Ok(())
+            Ok(change.revision())
         })
         .unwrap();
     let file = second.snapshot().file.clone();
-    assert_eq!(file.revision, 3);
+    assert!(third_revision > second_revision);
+    assert_eq!(file.revision, third_revision);
     assert_eq!(
         file.records.keys().map(String::as_str).collect::<Vec<_>>(),
         ["/a", "/b", "/c"]
@@ -616,7 +686,7 @@ fn grants_of_missing_chats_and_moved_folders_are_collected() {
     };
     assert_eq!(store.collect_garbage(&chats).unwrap(), 2);
     let file = store.snapshot().file.clone();
-    assert_eq!(file.revision, 2);
+    assert!(file.revision > 1);
     assert_eq!(
         file.sessions.keys().copied().collect::<BTreeSet<_>>(),
         BTreeSet::from([live, archived, unknown_chat])
