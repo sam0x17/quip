@@ -26,7 +26,8 @@ pub enum SettingsAction {
     Update(Update),
     /// Set one setting, preserving the others. Supported:
     /// execution.qwen4_ple_ssd_offload (true or false), the Model memory row
-    /// of /settings.
+    /// of /settings; capacity.auto_probe (prompt, idle or off); and
+    /// capacity.allow_partial_offload (true or false).
     Set(Set),
 }
 
@@ -41,17 +42,45 @@ pub struct Set {
 }
 
 /// The settings `quip settings set` changes.
-const SETTABLE: &[&str] = &["execution.qwen4_ple_ssd_offload"];
+const SETTABLE: &[&str] = &[
+    "execution.qwen4_ple_ssd_offload",
+    "capacity.auto_probe",
+    "capacity.allow_partial_offload",
+];
+
+fn boolean(key: &str, value: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("{key} is true or false, not {value:?}").into()),
+    }
+}
 
 /// `settings` with `key` set to `value`.
 fn set(mut settings: Settings, key: &str, value: &str) -> Result<Settings> {
     match key {
+        "capacity.auto_probe" => {
+            settings.capacity.auto_probe = quip_types::AutoProbe::parse(value)
+                .ok_or_else(|| format!("{key} is prompt, idle or off, not {value:?}"))?;
+        }
+        "capacity.allow_partial_offload" => {
+            let allowed = boolean(key, value)?;
+            if allowed
+                && !matches!(
+                    settings.execution,
+                    quip_runtime::ExecutionSettings::ManagedLlamaCpp(_)
+                )
+            {
+                return Err(format!(
+                    "{key} applies to managed llama.cpp, which can put part of the model on \
+                     the CPU; it changes nothing for this backend"
+                )
+                .into());
+            }
+            settings.capacity.allow_partial_offload = allowed;
+        }
         "execution.qwen4_ple_ssd_offload" => {
-            let enabled = match value {
-                "true" => true,
-                "false" => false,
-                _ => return Err(format!("{key} is true or false, not {value:?}").into()),
-            };
+            let enabled = boolean(key, value)?;
             match &mut settings.execution {
                 quip_runtime::ExecutionSettings::ManagedOmlx(managed) => {
                     managed.qwen4_ple_ssd_offload = enabled;
@@ -348,7 +377,8 @@ mod tests {
         assert!(
             unknown.to_string().starts_with(
                 "quip settings set does not change execution.instances; it changes \
-                     execution.qwen4_ple_ssd_offload."
+                     execution.qwen4_ple_ssd_offload, capacity.auto_probe, \
+                     capacity.allow_partial_offload."
             ),
             "{unknown}"
         );
@@ -363,6 +393,78 @@ mod tests {
                 .contains("SSD-backed embeddings are always on"),
             "{refused}"
         );
+    }
+
+    /// The `[capacity]` keys change only their value, the table disappears
+    /// again at the defaults, and partial offload is refused where nothing
+    /// can be offloaded in part.
+    #[tokio::test]
+    async fn settings_set_changes_the_capacity_table() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store
+            .initialize(Settings {
+                execution: quip_runtime::ExecutionSettings::ManagedLlamaCpp(Default::default()),
+                system_prompt: "keep me".into(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let set_key = |key: &str, value: &str| {
+            SettingsAction::Set(Set {
+                key: key.into(),
+                value: value.into(),
+                expected: Expected::default(),
+            })
+        };
+        run(paths.clone(), set_key("capacity.auto_probe", "idle"))
+            .await
+            .unwrap();
+        run(
+            paths.clone(),
+            set_key("capacity.allow_partial_offload", "true"),
+        )
+        .await
+        .unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.settings.capacity.auto_probe,
+            quip_types::AutoProbe::Idle
+        );
+        assert!(saved.settings.capacity.allow_partial_offload);
+        assert_eq!(saved.settings.system_prompt, "keep me");
+        assert!(saved.toml.contains("[capacity]"), "{}", saved.toml);
+
+        let refused = run(paths.clone(), set_key("capacity.auto_probe", "always"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "capacity.auto_probe is prompt, idle or off, not \"always\""
+        );
+        run(paths.clone(), set_key("capacity.auto_probe", "prompt"))
+            .await
+            .unwrap();
+        run(
+            paths.clone(),
+            set_key("capacity.allow_partial_offload", "false"),
+        )
+        .await
+        .unwrap();
+        let saved = store.load().unwrap();
+        assert!(!saved.toml.contains("[capacity]"), "{}", saved.toml);
+
+        let mac = Settings {
+            execution: quip_runtime::ExecutionSettings::ManagedOmlx(
+                quip_runtime::ManagedOmlxSettings::new("/fixture/python".into()),
+            ),
+            ..Settings::default()
+        };
+        let refused = set(mac.clone(), "capacity.allow_partial_offload", "true").unwrap_err();
+        assert!(
+            refused.to_string().contains("applies to managed llama.cpp"),
+            "{refused}"
+        );
+        assert!(set(mac, "capacity.allow_partial_offload", "false").is_ok());
     }
 
     #[tokio::test]

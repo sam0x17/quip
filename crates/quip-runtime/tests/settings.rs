@@ -597,6 +597,76 @@ fn the_unqualified_gpu_choice_is_saved_only_when_set() {
     );
 }
 
+/// The `[capacity]` table is written only when a value differs from its
+/// default, so files at the defaults stay readable by builds before it, and
+/// a value this build does not know is refused by name rather than read as
+/// another mode.
+#[test]
+fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
+    use quip_runtime::CapacitySettings;
+    use quip_types::AutoProbe;
+    let defaults = Settings::default().to_toml().unwrap();
+    assert!(!defaults.contains("[capacity]"), "{defaults}");
+    assert!(!defaults.contains("auto_probe"), "{defaults}");
+    assert_eq!(
+        Settings::from_toml(&defaults).unwrap().capacity,
+        CapacitySettings::default()
+    );
+    assert_eq!(CapacitySettings::default().auto_probe, AutoProbe::Prompt);
+    assert!(!CapacitySettings::default().allow_partial_offload);
+
+    for capacity in [
+        CapacitySettings {
+            auto_probe: AutoProbe::Idle,
+            allow_partial_offload: false,
+        },
+        CapacitySettings {
+            auto_probe: AutoProbe::Off,
+            allow_partial_offload: true,
+        },
+        CapacitySettings {
+            auto_probe: AutoProbe::Prompt,
+            allow_partial_offload: true,
+        },
+    ] {
+        let encoded = Settings {
+            capacity,
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap();
+        assert!(encoded.contains("[capacity]"), "{encoded}");
+        assert_eq!(
+            encoded.contains("auto_probe"),
+            capacity.auto_probe != AutoProbe::Prompt,
+            "{encoded}"
+        );
+        assert_eq!(
+            encoded.contains("allow_partial_offload = true"),
+            capacity.allow_partial_offload,
+            "{encoded}"
+        );
+        assert_eq!(Settings::from_toml(&encoded).unwrap().capacity, capacity);
+    }
+
+    // An explicit default reads as the default.
+    let explicit = format!("{defaults}\n[capacity]\nauto_probe = \"prompt\"\n");
+    assert_eq!(
+        Settings::from_toml(&explicit).unwrap().capacity,
+        CapacitySettings::default()
+    );
+    let unknown_mode = format!("{defaults}\n[capacity]\nauto_probe = \"sometimes\"\n");
+    assert!(matches!(
+        Settings::from_toml(&unknown_mode),
+        Err(SettingsError::Invalid(message)) if message.contains("auto_probe")
+    ));
+    let unknown_key = format!("{defaults}\n[capacity]\nprobe_interval = 3\n");
+    assert!(matches!(
+        Settings::from_toml(&unknown_key),
+        Err(SettingsError::UnknownSetting(name)) if name == "probe_interval"
+    ));
+}
+
 #[test]
 fn malformed_or_unsupported_documents_leave_the_previous_file_unchanged() {
     let fixture = Fixture::new();

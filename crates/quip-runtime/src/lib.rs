@@ -70,9 +70,10 @@ pub use quip_types::AgentSettings;
 pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_with_options};
 #[cfg(feature = "server")]
 pub use settings::{
-    AppliedSettings, AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings,
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings, SettingsError,
-    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    AppliedSettings, AuthReference, CapacitySettings, CredentialMode, ExecutionSettings,
+    ExternalQwenSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings,
+    Settings, SettingsError, SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore,
+    SkillPreferences,
 };
 #[cfg(feature = "server")]
 pub use state::StateGuard;

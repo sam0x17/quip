@@ -118,6 +118,52 @@ pub enum CapacityTrigger {
     Automatic,
 }
 
+/// What the daemon does when the host's capacity is not measured: the
+/// `[capacity] auto_probe` setting (design section 6.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoProbe {
+    /// Say so in doctor, `quip status` and a TUI banner, and run nothing.
+    #[default]
+    Prompt,
+    /// Also probe once the daemon has been idle for ten minutes, the GPU or
+    /// memory is free and no automatic probe was deferred in the last day.
+    Idle,
+    /// Say so only in doctor.
+    Off,
+    /// A mode from a later build. Settings refuse it; a client treats it as
+    /// [`AutoProbe::Prompt`].
+    #[serde(other)]
+    Unknown,
+}
+
+impl AutoProbe {
+    /// The setting's value as `settings.toml` spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Idle => "idle",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The mode a setting's value names, or `None` for another value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "prompt" => Some(Self::Prompt),
+            "idle" => Some(Self::Idle),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Clients and the TUI show an unmeasured host's notice outside doctor.
+    pub fn notifies(self) -> bool {
+        self != Self::Off
+    }
+}
+
 /// A probe run's phase, as `probe-run.json` records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

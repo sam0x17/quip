@@ -98,6 +98,8 @@ pub struct Settings {
         skip_serializing_if = "lightpanda_default_timeout"
     )]
     pub lightpanda_idle_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "CapacitySettings::is_default")]
+    pub capacity: CapacitySettings,
 }
 
 impl Default for Settings {
@@ -119,8 +121,48 @@ impl Default for Settings {
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
+            capacity: CapacitySettings::default(),
         }
     }
+}
+
+/// How the daemon keeps the engine's capacity measured (design sections
+/// 5.5a, 6.5 and 6.6). The table is written only when a value differs from
+/// its default. Builds before it refuse a file that has it, so remove the
+/// `[capacity]` table before rolling back to one.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CapacitySettings {
+    /// What happens when the receipt is stale or missing: `prompt` says so,
+    /// `idle` also probes once the daemon is idle, `off` says so only in
+    /// doctor.
+    #[serde(skip_serializing_if = "is_prompt")]
+    pub auto_probe: quip_types::AutoProbe,
+    /// Keep a llama.cpp load that put part of the model on the CPU, with a
+    /// persistent notice, instead of unloading it and waiting for GPU
+    /// memory. Production then lets llama.cpp fit the model to the free GPU
+    /// memory, and a context pin may exceed the full-offload measurement.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_partial_offload: bool,
+}
+
+impl CapacitySettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> SettingsResult<()> {
+        if self.auto_probe == quip_types::AutoProbe::Unknown {
+            return Err(SettingsError::Invalid(
+                "capacity.auto_probe must be prompt, idle or off",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_prompt(mode: &quip_types::AutoProbe) -> bool {
+    *mode == quip_types::AutoProbe::Prompt
 }
 
 fn appearance_is_default(appearance: &Appearance) -> bool {
@@ -686,6 +728,7 @@ impl Settings {
             ));
         }
         self.model_storage.validate()?;
+        self.capacity.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;
         if !self.agents.valid() {
