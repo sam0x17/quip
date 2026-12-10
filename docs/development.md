@@ -1152,7 +1152,10 @@ Below the startup header, the terminal lists the chat's resources as Pi
 does. `[Context]` names the instruction files in the order they are read,
 relative to the working directory when they are inside it. `[Skills]` names
 the skills the chat's next turn offers the model, `[Prompts]` the template
-commands, and `[Extensions]` the enabled extensions, each in sorted order.
+commands, and `[Extensions]` the enabled extensions its turns may start,
+each in sorted order. Extensions start only in root chats and only while the
+agent permissions are full, so a child chat, a chat under restricted
+permissions and a daemon without inference list none.
 An extension is labelled by the shortest end of its executable's path that
 no other extension's path shares, as Pi labels its extension files, so two
 extensions that run the same interpreter both show its whole path. Ctrl+O

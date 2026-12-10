@@ -87,6 +87,13 @@ pub(crate) fn may_launch(extension: &DiscoveredExtension) -> bool {
     }
 }
 
+/// Whether the agent permissions in `settings` keep every extension from
+/// running. They decide only for a daemon that reads its agent settings from
+/// the file, and are read at each check, so a change applies at the next one.
+pub(crate) fn restricted(settings: &Settings, agents_from_settings: bool) -> bool {
+    agents_from_settings && settings.agents.permissions != quip_types::AgentPermissions::FULL
+}
+
 fn load(settings: &SettingsStore) -> std::result::Result<Vec<DiscoveredExtension>, SettingsError> {
     match settings.load() {
         Ok(snapshot) => Ok(discover(&snapshot.settings)),
@@ -518,9 +525,7 @@ impl ChatScope {
         else {
             return Access::Unavailable;
         };
-        if self.agents_from_settings
-            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
-        {
+        if restricted(&snapshot.settings, self.agents_from_settings) {
             return Access::Restricted;
         }
         Access::Allowed(extension)

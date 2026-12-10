@@ -34,7 +34,9 @@ pub struct ResourceInventory {
     pub skill_diagnostics: Vec<ResourceDiagnostic>,
     /// The `[Extensions]` section, and its only source: every extension that
     /// may launch in the chat, from global settings (`User`) and admitted
-    /// project manifests (`Project`), whether started yet or not.
+    /// project manifests (`Project`), whether started yet or not. A child
+    /// chat, a root whose agent permissions are not full and a daemon
+    /// without inference have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ExtensionInfo>,
 }

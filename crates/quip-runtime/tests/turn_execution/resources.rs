@@ -1,5 +1,8 @@
 use super::*;
-use quip_runtime::{Settings, SettingsStore, settings::ExtensionSettings};
+use quip_runtime::{
+    CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+    settings::ExtensionSettings,
+};
 
 fn write(path: &std::path::Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -530,6 +533,69 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
     let resources = inventory(&mut client, homeless.id).await;
     assert!(resources.skills.is_empty() && resources.skill_diagnostics.is_empty());
     assert_eq!(resources.extensions.len(), 1);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn extensions_are_listed_only_in_chats_where_they_may_launch() {
+    let f = Fixture::new();
+    let store = settings_with_extensions(&f, Vec::new());
+    let (_provider, endpoint) = listener().await;
+    let saved = store.load().unwrap();
+    let mut settings = saved.settings;
+    settings.execution = ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+        endpoint,
+        model: "fixture-qwen".into(),
+        ..ExternalQwenSettings::default()
+    });
+    settings.agents.permissions.shell = false;
+    let restricted = store.update(&saved.stamp, settings).unwrap();
+    let config = restricted
+        .settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap();
+    let (daemon, mut client) = f.start_config(config).await;
+    let root = f.session(&mut client).await;
+    let response = ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: Some(root.id),
+            cwd: f.cwd.to_str().unwrap().into(),
+            name: "child".into(),
+            environment: root.environment,
+        }))),
+    )
+    .await;
+    let CommandResult::Session(child) = command(response).result else {
+        panic!("expected the child chat");
+    };
+    let names = |inventory: ResourceInventory| {
+        inventory
+            .extensions
+            .into_iter()
+            .map(|extension| extension.name)
+            .collect::<Vec<_>>()
+    };
+    // A root under restricted agent permissions runs no extension, and a
+    // child never does.
+    assert!(names(inventory(&mut client, root.id).await).is_empty());
+    assert!(names(inventory(&mut client, child.id).await).is_empty());
+
+    // Widened permissions apply at the next inventory, to the root only.
+    let mut widened = restricted.settings;
+    widened.agents.permissions = AgentPermissions::FULL;
+    store.update(&restricted.stamp, widened).unwrap();
+    assert_eq!(names(inventory(&mut client, root.id).await), ["notes"]);
+    assert!(names(inventory(&mut client, child.id).await).is_empty());
+    drop(client);
+    daemon.stop().await;
+
+    // A daemon without inference runs no extension.
+    let (daemon, mut client) = f.start_config(None).await;
+    assert!(names(inventory(&mut client, root.id).await).is_empty());
     drop(client);
     daemon.stop().await;
 }

@@ -24,10 +24,28 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// What a daemon with inference gives its chats' turns, so a chat's
+/// inventory lists what its next turn is offered.
+pub(crate) struct TurnResources {
+    skills: TurnSkills,
+    /// Whether the agent permissions in settings decide if extensions run,
+    /// as they do for every daemon started from settings.
+    agents_from_settings: bool,
+}
+
+impl TurnResources {
+    pub fn new(config: &ExecutionConfig) -> Self {
+        Self {
+            skills: TurnSkills::new(config),
+            agents_from_settings: config.agents_from_settings,
+        }
+    }
+}
+
 /// The skill discovery a chat's turns run, so the inventory lists the
 /// skills the chat's next turn offers the model.
 #[derive(Clone)]
-pub(crate) struct TurnSkills {
+struct TurnSkills {
     settings: SkillSettings,
     /// Explicit paths, which override the chat's captured `HOME`,
     /// `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
@@ -36,7 +54,7 @@ pub(crate) struct TurnSkills {
 }
 
 impl TurnSkills {
-    pub fn new(config: &ExecutionConfig) -> Self {
+    fn new(config: &ExecutionConfig) -> Self {
         Self {
             settings: config.skill_settings.clone(),
             paths: config.skill_paths.clone(),
@@ -73,15 +91,15 @@ impl TurnSkills {
 pub(crate) struct SessionResources {
     paths: RuntimePaths,
     /// `None` without inference.
-    skills: Option<Arc<TurnSkills>>,
+    turns: Option<Arc<TurnResources>>,
     admission: Arc<Semaphore>,
 }
 
 impl SessionResources {
-    pub fn new(paths: &RuntimePaths, skills: Option<TurnSkills>) -> Self {
+    pub fn new(paths: &RuntimePaths, turns: Option<TurnResources>) -> Self {
         Self {
             paths: paths.clone(),
-            skills: skills.map(Arc::new),
+            turns: turns.map(Arc::new),
             admission: Arc::new(Semaphore::new(4)),
         }
     }
@@ -104,7 +122,8 @@ impl SessionResources {
             .await
             .map_err(store_error)?;
         let paths = self.paths.clone();
-        let skills = self.skills.clone();
+        let turns = self.turns.clone();
+        let root = session.parent_id.is_none();
         let environment = chat.map(|chat| chat.environment.clone());
         preparation::readonly(
             self.admission.clone(),
@@ -141,7 +160,8 @@ impl SessionResources {
                         paths: &paths,
                         environment: &environment,
                         settings,
-                        skills: skills.as_deref(),
+                        root,
+                        turns: turns.as_deref(),
                         cancelled,
                     }
                     .build()
@@ -185,7 +205,10 @@ struct Inventory<'a> {
     /// The global settings, `None` without a file, or why they could not be
     /// read.
     settings: Result<Option<Settings>, String>,
-    skills: Option<&'a TurnSkills>,
+    /// Whether the chat is a root chat, the only kind that runs extensions.
+    root: bool,
+    /// `None` without inference.
+    turns: Option<&'a TurnResources>,
     cancelled: &'a AtomicBool,
 }
 
@@ -217,15 +240,23 @@ impl Inventory<'_> {
                 },
             );
         }
-        let turn = match (self.skills, &self.settings) {
-            (Some(turn), _) => Some(turn.clone()),
+        let turn = match (self.turns, &self.settings) {
+            (Some(turns), _) => Some(turns.skills.clone()),
             (None, Ok(settings)) => Some(TurnSkills::from_settings(settings.as_ref())),
             (None, Err(_)) => None,
         };
         if let Some(turn) = turn {
             omitted.skill_diagnostics = self.list_skills(&turn, &mut inventory)?;
         }
-        if let Some(settings) = valid {
+        // Extensions start only in a root chat's turns, and only while the
+        // agent permissions in settings allow them, so a daemon without
+        // inference, a child chat and a restricted root list none. The
+        // extension command list names the restriction under
+        // `[Extension issues]`.
+        if let (Some(settings), Some(turns)) = (valid, self.turns)
+            && self.root
+            && !extensions::restricted(settings, turns.agents_from_settings)
+        {
             inventory.extensions = extensions::discover(settings)
                 .into_iter()
                 .filter(extensions::may_launch)

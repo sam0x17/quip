@@ -222,8 +222,8 @@ async fn serve_inner(
                 automatic_compaction: true,
             })
         });
-        // Taken before the supervisor owns the config, so inventories list the skills turns offer.
-        let turn_skills = execution.as_ref().map(crate::resources::TurnSkills::new);
+        // Taken before the supervisor owns the config, so inventories list what turns offer.
+        let turns = execution.as_ref().map(crate::resources::TurnResources::new);
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
@@ -247,7 +247,7 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
-        let resources = crate::resources::SessionResources::new(&paths, turn_skills);
+        let resources = crate::resources::SessionResources::new(&paths, turns);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
