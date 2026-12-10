@@ -74,6 +74,14 @@ limit can shorten a page. Continue branch history from the last returned node
 sequence. `list_sessions` currently returns a bounded recent window without a
 pagination cursor.
 
+`read_session_events` pages one session's events through the
+`events_session` index, and `session_head` gives the sequence of its newest
+event. `session_heads_since(after)` names each session with events after a
+sequence and its newest one, reading only the rows after the cursor. A caller
+that keeps the `last_event_sequence` it read after each transaction learns
+which sessions later commits touched. Only committed rows are reported; the
+next commit can reuse the sequence numbers of a transaction that rolled back.
+
 `list_runs` and `list_run_tools` page in ascending ID order with exclusive cursors.
 Their indexes avoid sorting record payloads before the byte limit is applied.
 IDs do not establish chronology, and pages are not a snapshot: a concurrent insert
