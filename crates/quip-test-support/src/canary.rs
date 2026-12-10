@@ -187,7 +187,7 @@ pub struct Hit {
     pub canary: String,
     /// The encoding found, as in [`Canary::labeled_variants`].
     pub encoding: &'static str,
-    /// The file path, or the label of a byte source.
+    /// The file's canonical path, or the label of a byte source.
     pub source: String,
     /// The byte offset of the occurrence in the source.
     pub offset: u64,
@@ -273,11 +273,11 @@ impl SecretScan {
         self
     }
 
-    /// Leaves `path` and everything below it out of directory scans.
+    /// Leaves `path` and everything below it out of directory scans. The path
+    /// is resolved when the scan runs, so it may name a file or directory
+    /// that the test creates later.
     pub fn exclude(mut self, path: impl AsRef<Path>) -> Self {
-        let path = path.as_ref();
-        self.excluded
-            .push(fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()));
+        self.excluded.push(path.as_ref().to_owned());
         self
     }
 
@@ -305,6 +305,7 @@ impl SecretScan {
                     })
             })
             .collect();
+        let excluded: Vec<PathBuf> = self.excluded.iter().map(|path| resolve(path)).collect();
         let mut hits = Vec::new();
         let mut paged = Vec::new();
         let mut note = |head: &[u8], source: &str, path: Option<&Path>| {
@@ -326,7 +327,8 @@ impl SecretScan {
                     let mut file = File::open(path).unwrap_or_else(|error| {
                         panic!("cannot open scan source {path:?}: {error}")
                     });
-                    let label = path.to_string_lossy();
+                    let label = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+                    let label = label.to_string_lossy();
                     let head = scan(&mut file, &label, &needles, &mut hits)
                         .unwrap_or_else(|error| panic!("cannot read {path:?}: {error}"));
                     note(&head, &label, Some(path));
@@ -337,7 +339,7 @@ impl SecretScan {
                     });
                     assert!(root.is_dir(), "scan source {path:?} is not a directory");
                     let mut files = Vec::new();
-                    self.walk(&root, &mut files);
+                    Self::walk(&root, &excluded, &mut files);
                     for file in files {
                         // A file removed since the listing (a SQLite -shm, a
                         // temporary) can no longer leak anything.
@@ -386,17 +388,26 @@ impl SecretScan {
     }
 
     /// Panics unless every canary appears in the source named `label`: a byte
-    /// source's label, or a file or directory path. This is the positive
-    /// control that shows the scan could see the secret.
+    /// source's label, or a file or directory path, which may name the scanned
+    /// files through symbolic links. This is the positive control that shows
+    /// the scan could see the secret.
     pub fn assert_present(&self, canaries: &[Canary], label: &str) {
         let hits = self.hits(canaries);
+        let canonical = fs::canonicalize(label).ok();
+        let names_source = |source: &str| {
+            let source = Path::new(source);
+            source == Path::new(label)
+                || source.starts_with(label)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|canonical| source.starts_with(canonical))
+        };
         let missing: Vec<&str> = canaries
             .iter()
             .filter(|canary| {
-                !hits.iter().any(|hit| {
-                    hit.canary == canary.name
-                        && (hit.source == label || Path::new(&hit.source).starts_with(label))
-                })
+                !hits
+                    .iter()
+                    .any(|hit| hit.canary == canary.name && names_source(&hit.source))
             })
             .map(|canary| canary.name.as_str())
             .collect();
@@ -407,12 +418,9 @@ impl SecretScan {
         );
     }
 
-    fn walk(&self, path: &Path, files: &mut Vec<PathBuf>) {
-        if self
-            .excluded
-            .iter()
-            .any(|excluded| path.starts_with(excluded))
-        {
+    /// Lists the regular files below `path`, in name order, outside `excluded`.
+    fn walk(path: &Path, excluded: &[PathBuf], files: &mut Vec<PathBuf>) {
+        if excluded.iter().any(|excluded| path.starts_with(excluded)) {
             return;
         }
         let metadata = match fs::symlink_metadata(path) {
@@ -430,7 +438,7 @@ impl SecretScan {
             };
             children.sort();
             for child in children {
-                self.walk(&path.join(child), files);
+                Self::walk(&path.join(child), excluded, files);
             }
         } else if metadata.is_file() {
             files.push(path.to_owned());
@@ -443,6 +451,24 @@ fn lines(hits: &[Hit]) -> String {
         .map(|hit| format!("  {hit}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `path` as a directory scan reports it: canonical when it exists, and
+/// otherwise its nearest existing ancestor made canonical with the remaining
+/// components appended.
+fn resolve(path: &Path) -> PathBuf {
+    let probe = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    if let Ok(canonical) = fs::canonicalize(probe) {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolve(parent).join(name),
+        _ => path.to_owned(),
+    }
 }
 
 /// Searches `reader` in chunks that overlap by one byte less than the longest

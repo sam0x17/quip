@@ -466,3 +466,56 @@ fn absence_is_not_claimed_for_sqlite_files_that_can_split_a_value() {
     assert!(message.contains("1 canary occurrence(s)"), "{message}");
     assert!(message.contains("journal.sqlite3 at byte"), "{message}");
 }
+
+#[test]
+fn labels_and_exclusions_match_the_canonical_paths_that_scans_report() {
+    let dirs = RuntimeDirs::new("canary-paths");
+    let canary = Canary::new("paths");
+    // A link to the state directory stands in for macOS's /tmp, which is a
+    // link to /private/tmp.
+    let link = dirs.cwd.join("state link");
+    symlink(&dirs.state, &link).unwrap();
+    let sessions = dirs.state.join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    fs::write(sessions.join("leak.txt"), &canary.value).unwrap();
+
+    let found = SecretScan::new()
+        .dir(&link)
+        .hits(std::slice::from_ref(&canary));
+    assert_eq!(
+        found
+            .iter()
+            .map(|hit| hit.source.as_str())
+            .collect::<Vec<_>>(),
+        [sessions.join("leak.txt").to_str().unwrap()]
+    );
+    // Labels may name the tree through the link, as a file or a directory.
+    for label in [link.join("sessions"), link.join("sessions/leak.txt")] {
+        SecretScan::new()
+            .dir(&link)
+            .assert_present(std::slice::from_ref(&canary), label.to_str().unwrap());
+    }
+    // A file source reports its canonical path too.
+    let found = SecretScan::new()
+        .file(link.join("sessions/leak.txt"))
+        .hits(std::slice::from_ref(&canary));
+    assert_eq!(found[0].source, sessions.join("leak.txt").to_str().unwrap());
+
+    // An exclusion named through the link, for a directory that does not
+    // exist yet, applies once a test creates it.
+    let scan = SecretScan::new()
+        .dir(&dirs.state)
+        .exclude(link.join("sessions"))
+        .exclude(link.join("later/blobs"));
+    let later = dirs.state.join("later/blobs");
+    fs::create_dir_all(&later).unwrap();
+    fs::write(later.join("leak.txt"), &canary.value).unwrap();
+    scan.assert_absent(std::slice::from_ref(&canary));
+    let message = refusal(|| {
+        SecretScan::new()
+            .dir(&dirs.state)
+            .exclude(link.join("sessions"))
+            .assert_absent(std::slice::from_ref(&canary))
+    });
+    assert!(message.contains("later/blobs/leak.txt"), "{message}");
+}
