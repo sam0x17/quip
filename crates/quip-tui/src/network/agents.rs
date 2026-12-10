@@ -160,7 +160,8 @@ impl Worker {
                     rows.push(if all {
                         "No agent mail on this page.".into()
                     } else {
-                        "No unread agent mail. /agents inbox all shows read mail.".into()
+                        "No unread agent mail or open questions. /agents inbox all shows read mail."
+                            .into()
                     });
                 }
                 if let Some(last) = items

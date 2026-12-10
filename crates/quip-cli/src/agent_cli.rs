@@ -48,7 +48,8 @@ enum AgentAction {
     Inbox {
         #[arg(long, default_value_t = 0)]
         after: MailSequence,
-        /// Only mail the chat's model has not read yet.
+        /// Only mail the chat's model has not read yet, and the questions it
+        /// has not answered.
         #[arg(long)]
         unread: bool,
         /// Newest first.

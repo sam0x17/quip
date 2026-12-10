@@ -27,7 +27,8 @@ pub struct InboxQuery {
     pub after: MailSequence,
     pub before: Option<MailSequence>,
     pub limit: u32,
-    /// Only mail its recipient's model has not answered after reading.
+    /// Only mail its recipient's model has not answered after reading, and
+    /// the questions it still owes answers to, read or not.
     pub unread_only: bool,
     pub newest_first: bool,
 }
@@ -53,10 +54,12 @@ impl Store {
             return self.read_agent_inbox(id, query.after, query.limit);
         }
         let cursor = mailbox(&snapshot, id)?;
-        let after = if query.unread_only {
-            query.after.max(cursor.read)
+        // Unread mail, and the questions the chat owes answers to however
+        // long ago it read them. A chat that ended owes none.
+        let (read, owed) = if query.unread_only {
+            (cursor.read, ended(&snapshot, id)?.is_none())
         } else {
-            query.after
+            (0, false)
         };
         let before = query.before.unwrap_or(i64::MAX as u64).min(i64::MAX as u64);
         let mut items: Vec<AgentInboxItem> = page_records(
@@ -68,9 +71,11 @@ impl Store {
             },
             params![
                 id.to_string(),
-                sql_integer(after)?,
+                sql_integer(query.after)?,
                 sql_integer(before)?,
-                query.limit
+                query.limit,
+                sql_integer(read)?,
+                owed
             ],
         )?;
         let unread = Unread::new(&snapshot, id, view, &self.limits, now)?;
@@ -186,17 +191,34 @@ impl Store {
     }
 }
 
-const INBOX_OLDEST: &str = "SELECT json_object('item', json(m.record), 'context', json(a.record),
-                                   'accepted_at', a.accepted_at)
-     FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
-     WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence < ?3
-     ORDER BY m.sequence LIMIT ?4";
+/// Mail to `?1` after `?2` and before `?3`, at most `?4` messages: those
+/// after `?5`, and with `?6` also the questions it owes answers to whose
+/// asker can still read one.
+macro_rules! inbox_page {
+    ($order:literal) => {
+        concat!(
+            "SELECT json_object('item', json(m.record), 'context', json(a.record),
+                                'accepted_at', a.accepted_at)
+             FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+             WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence < ?3
+               AND (m.sequence > ?5
+                    OR (?6 AND a.id IS NOT NULL AND EXISTS(
+                        SELECT 1 FROM mail q WHERE q.id = m.id
+                          AND json_extract(q.record, '$.mail.kind') = 'question' AND ",
+            unanswered!(),
+            " AND NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.sender AND qs.archived = 1)
+              AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.sender
+                                                      AND qr.state = 'cancelled'))))
+             ORDER BY m.sequence ",
+            $order,
+            " LIMIT ?4"
+        )
+    };
+}
 
-const INBOX_NEWEST: &str = "SELECT json_object('item', json(m.record), 'context', json(a.record),
-                                   'accepted_at', a.accepted_at)
-     FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
-     WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence < ?3
-     ORDER BY m.sequence DESC LIMIT ?4";
+const INBOX_OLDEST: &str = inbox_page!("ASC");
+
+pub(super) const INBOX_NEWEST: &str = inbox_page!("DESC");
 
 /// Unread mail to `?1` after `?2` from others, other than questions and
 /// what the user wrote, newest first.

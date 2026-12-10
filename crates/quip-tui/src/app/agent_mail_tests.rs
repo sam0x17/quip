@@ -96,10 +96,8 @@ fn pending_area_shows_an_agent_question_below_the_pi_queue() {
     );
     let screen = screen(&mut app);
     let hint = row(&screen, "↳ Alt+Up to edit all queued messages");
-    let question = row(
-        &screen,
-        "Agent question (Builder): Should I keep the old API?",
-    );
+    let question = row(&screen, "Agent question (Builder · ");
+    assert!(screen[question].ends_with("): Should I keep the old API?"));
     assert!(question > hint, "{}", screen.join("\n"));
     assert!(screen[question + 1].contains("↳ /agents reply <answer>"));
     assert!(screen[question + 2].contains("Agent update (Tester): Tests pass."));
@@ -130,7 +128,7 @@ fn pi_queue_lines_and_alt_up_hint_are_unchanged() {
     let after = screen(&mut app);
     assert_eq!(queue_block(&after), block);
     // Agent lines never sit between the queue and its hint.
-    assert!(row(&after, "Agent question (Builder)") > row(&after, "↳ Alt+Up"));
+    assert!(row(&after, "Agent question (Builder · ") > row(&after, "↳ Alt+Up"));
 }
 
 #[test]

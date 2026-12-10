@@ -483,7 +483,8 @@ pub enum ClientAction {
         session_id: SessionId,
         after: MailSequence,
         limit: u32,
-        /// Only mail its recipient's model has not answered after reading.
+        /// Only mail its recipient's model has not answered after reading,
+        /// and the questions it still owes answers to.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread_only: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -11,17 +11,21 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
     let mut lines = Vec::new();
     for question in &summary.questions {
         lines.push(format!(
-            "Agent question ({}): {}",
-            question.from_name, question.preview
+            "Agent question ({} · {}): {}",
+            question.from_name,
+            crate::agents::short(question.id),
+            question.preview
         ));
     }
-    if summary.open_questions == 1 {
-        lines.push("↳ /agents reply <answer>".into());
-    } else if summary.open_questions as usize > summary.questions.len() {
-        lines.push(format!(
-            "↳ {} open questions; /agents inbox lists them",
-            summary.open_questions
-        ));
+    // One open question needs no ID; with more, the reply names the agent
+    // or the question.
+    match summary.open_questions {
+        0 => {}
+        1 => lines.push("↳ /agents reply <answer>".into()),
+        open if open as usize > summary.questions.len() => lines.push(format!(
+            "↳ {open} open questions, listed by /agents inbox; /agents reply <agent|id> <answer>"
+        )),
+        _ => lines.push("↳ /agents reply <agent|id> <answer>".into()),
     }
     for line in &summary.unread {
         lines.push(format!(
@@ -328,12 +332,10 @@ mod tests {
 
     #[test]
     fn one_open_question_offers_a_reply_without_an_id() {
+        let question = line(MailKind::Question, "Builder", "Should I keep the old API?");
+        let id = crate::agents::short(question.id);
         let summary = MailboxSummary {
-            questions: vec![line(
-                MailKind::Question,
-                "Builder",
-                "Should I keep the old API?",
-            )],
+            questions: vec![question.clone()],
             open_questions: 1,
             unread: vec![line(MailKind::Update, "Tester", "Tests pass.")],
             unread_count: 2,
@@ -342,18 +344,36 @@ mod tests {
         assert_eq!(
             pending(&summary, 0),
             [
-                "Agent question (Builder): Should I keep the old API?",
-                "↳ /agents reply <answer>",
-                "Agent update (Tester): Tests pass.",
+                format!("Agent question (Builder · {id}): Should I keep the old API?"),
+                "↳ /agents reply <answer>".into(),
+                "Agent update (Tester): Tests pass.".into(),
             ]
         );
+        // With more than one, the reply names the agent or the question,
+        // and each question line shows its ID.
+        let other = line(MailKind::Question, "Tester", "Which file?");
         let two = MailboxSummary {
-            open_questions: 3,
-            ..summary
+            questions: vec![question.clone(), other.clone()],
+            open_questions: 2,
+            ..summary.clone()
         };
         assert_eq!(
-            pending(&two, 0)[1],
-            "↳ 3 open questions; /agents inbox lists them"
+            pending(&two, 0)[1..3],
+            [
+                format!(
+                    "Agent question (Tester · {}): Which file?",
+                    crate::agents::short(other.id)
+                ),
+                "↳ /agents reply <agent|id> <answer>".into(),
+            ]
+        );
+        let three = MailboxSummary {
+            open_questions: 3,
+            ..two
+        };
+        assert_eq!(
+            pending(&three, 0)[2],
+            "↳ 3 open questions, listed by /agents inbox; /agents reply <agent|id> <answer>"
         );
     }
 

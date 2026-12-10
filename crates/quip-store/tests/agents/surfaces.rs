@@ -610,3 +610,69 @@ fn unread_mail_to_a_deleted_chat_is_reported_undelivered() {
         )]
     );
 }
+
+#[test]
+fn unread_inbox_pages_keep_the_questions_a_chat_owes_after_it_read_them() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    let question = mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        "Keep the old API?",
+    );
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "Started.",
+    );
+    // The root's mail-started turn reads both without answering.
+    root_reads(&mut fixture, 1_000);
+    let unread = InboxQuery {
+        unread_only: true,
+        newest_first: true,
+        ..all()
+    };
+    assert_eq!(
+        page(&fixture, root, unread, ENGINE, 2_000),
+        [("Keep the old API?".into(), MailState::Read)]
+    );
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "Tests pass.",
+    );
+    assert_eq!(
+        page(&fixture, root, unread, ENGINE, 2_000)
+            .into_iter()
+            .map(|(body, _)| body)
+            .collect::<Vec<_>>(),
+        ["Tests pass.", "Keep the old API?"]
+    );
+    // Once answered, it is no longer listed. The root's quiet copy of the
+    // answer the user sent as it is.
+    mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Answer,
+        Some(question.context.id),
+        "Keep it.",
+    );
+    let bodies = page(&fixture, root, unread, ENGINE, 2_000)
+        .into_iter()
+        .map(|(body, _)| body)
+        .collect::<Vec<_>>();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[0].ends_with("\nKeep it."), "{bodies:?}");
+    assert_eq!(bodies[1], "Tests pass.");
+}

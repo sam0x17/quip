@@ -837,6 +837,7 @@ mod tests {
             ("child wait admission", waits::ADMIT_CHILD_WAIT, true),
             ("latest mail turn", delivery::LATEST_MAIL_TURN, false),
             ("hourly mail turns", delivery::HOURLY_MAIL_TURNS, false),
+            ("inbox page", surfaces::INBOX_NEWEST, true),
         ] {
             let mut statement = store
                 .connection
