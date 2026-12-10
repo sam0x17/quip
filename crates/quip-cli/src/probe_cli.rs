@@ -519,18 +519,22 @@ pub(crate) trait Interrupts {
     fn next(&mut self) -> impl Future<Output = ()> + Send;
 }
 
-/// Ctrl-C, listened for from creation on, so a press while the probe starts
-/// is not lost and every later press is seen.
+/// Ctrl-C, listened for once the follower first waits for the run, so a
+/// press before that ends the command as it always does, and every later
+/// press is seen.
 struct CtrlC(Option<tokio::signal::unix::Signal>);
 
 impl CtrlC {
     fn new() -> Self {
-        Self(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok())
+        Self(None)
     }
 }
 
 impl Interrupts for CtrlC {
     async fn next(&mut self) {
+        if self.0.is_none() {
+            self.0 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        }
         if let Some(signal) = &mut self.0
             && signal.recv().await.is_some()
         {
