@@ -920,11 +920,14 @@ the current folder would see it; the session is recorded in that folder.
   they set `env`, `model` or `autoCompactWindow`. `version` comes from
   `claude --version` and the git branch from the repository's `HEAD` file
   (git is not run; a detached head records none). The file goes into
-  `projects/<slug>/`. For a slug over 200 characters it goes into the hashed
-  directory that already holds a session recorded in this folder, else into
-  `<state>/interchange/claude-sessions/`, and the resume command names its
-  absolute path. `message.model` is written only with `--model`, without a
-  `claude/` or `codex/` prefix.
+  `projects/<slug>/`, titled `Quip: ` and the chat's name: an unnamed chat
+  goes by its first request, as its picker row does, else `Untitled chat`,
+  redacted, on one line and at most 120 characters, the name the note and a
+  Codex thread's first line also use. For a slug over 200 characters it goes
+  into the hashed directory that already holds a session recorded in this
+  folder, else into `<state>/interchange/claude-sessions/`, and the resume
+  command names its absolute path. `message.model` is written only with
+  `--model`, without a `claude/` or `codex/` prefix.
 - **Codex.** The home is `$CODEX_HOME` (which must exist, exit 7) or
   `~/.codex`. A top-level `profile =` key in the system, user or managed
   layer exits 3 with the shared guidance, because Codex refuses to start with

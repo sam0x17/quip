@@ -472,7 +472,7 @@ async fn claude_exports_write_a_new_session_once_and_retries_write_nothing() {
     assert_eq!(transcript.version.as_deref(), Some("2.1.340"));
     assert_eq!(
         transcript.title.as_deref(),
-        Some("Export check <redacted:ANTHROPIC_API_KEY>")
+        Some("Quip: Export check <redacted:ANTHROPIC_API_KEY>")
     );
     assert!(!transcript.entries.is_empty());
     assert_eq!(
@@ -691,6 +691,112 @@ async fn codex_exports_stamp_the_configured_provider_in_dated_folders() {
         .cloned()
         .collect();
     assert!(others.is_empty(), "{others:?}");
+    drop(client);
+    daemon.stop().await;
+}
+
+/// An unnamed chat with `payloads` as its history.
+async fn unnamed_chat(
+    fixture: &Fixture,
+    client: &mut Client,
+    payloads: Vec<NodePayload>,
+) -> SessionId {
+    let environment =
+        fixture.environment(&[("ANTHROPIC_API_KEY", SENTINEL), ("PATH", "/usr/bin:/bin")]);
+    let CommandResult::Session(session) = execute(
+        client,
+        Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: fixture.work.to_str().unwrap().into(),
+            name: String::new(),
+            environment: Some(environment),
+        },
+    )
+    .await
+    else {
+        panic!("expected a session");
+    };
+    for payload in payloads {
+        append(client, session.id, payload, None).await;
+    }
+    session.id
+}
+
+#[tokio::test]
+async fn an_unnamed_chat_is_exported_under_its_first_request() {
+    let fixture = Fixture::new();
+    codex_config(
+        &fixture,
+        "model_provider = \"lb\"\n[model_providers.lb]\nname = \"Local\"\n",
+    );
+    let (daemon, mut client) = fixture.start().await;
+    let claude = fixture.resolve(ExternalAgent::ClaudeCode);
+    let codex = fixture.resolve(ExternalAgent::Codex);
+    let first = format!("Deploy with\nkey {SENTINEL}");
+    let label = "Deploy with key <redacted:ANTHROPIC_API_KEY>";
+    let cases = [
+        (
+            vec![
+                text(Role::User, &first),
+                text(Role::Assistant, "Deployed."),
+                text(Role::User, "Now roll it back."),
+                text(Role::Assistant, "Rolled back."),
+            ],
+            label,
+        ),
+        // Nothing to go by: a reply without a request.
+        (
+            vec![text(Role::Assistant, "Ready when you are.")],
+            "Untitled chat",
+        ),
+    ];
+    for (payloads, expected) in cases {
+        let id = unnamed_chat(&fixture, &mut client, payloads).await;
+        let prepared = bounded(prepare_external_export(
+            &mut client,
+            &claude,
+            request(id, CommandId::new()),
+            false,
+        ))
+        .await
+        .unwrap();
+        let written = bounded(write_external_export(&mut client, &claude, &prepared))
+            .await
+            .unwrap();
+        let bytes = fs::read(&written.path).unwrap();
+        assert!(!contains(&bytes, SENTINEL));
+        let transcript = claude_read::read(&bytes, &Default::default()).unwrap();
+        assert_eq!(
+            transcript.title.as_deref(),
+            Some(format!("Quip: {expected}").as_str())
+        );
+        assert!(
+            contains(&bytes, &format!("continues Quip chat \\\"{expected}\\\" (")),
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        let prepared = bounded(prepare_external_export(
+            &mut client,
+            &codex,
+            request(id, CommandId::new()),
+            false,
+        ))
+        .await
+        .unwrap();
+        let written = bounded(write_external_export(&mut client, &codex, &prepared))
+            .await
+            .unwrap();
+        let bytes = fs::read(&written.path).unwrap();
+        assert!(!contains(&bytes, SENTINEL));
+        assert!(
+            contains(&bytes, &format!("Continued from Quip: {expected}\\n")),
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
     drop(client);
     daemon.stop().await;
 }

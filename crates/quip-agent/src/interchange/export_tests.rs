@@ -979,6 +979,28 @@ fn metadata_before_the_first_request_is_not_exported_as_a_turn() {
 }
 
 #[test]
+fn an_unnamed_chat_goes_by_its_first_request_or_as_untitled() {
+    assert_eq!(
+        chat_label("Retry wrapper", Some("Fix it.")),
+        "Retry wrapper"
+    );
+    assert_eq!(chat_label("", Some("Fix the parser.")), "Fix the parser.");
+    assert_eq!(
+        chat_label(" \n", Some("Fix the parser.")),
+        "Fix the parser."
+    );
+    assert_eq!(chat_label("", Some("  ")), UNTITLED_CHAT);
+    assert_eq!(chat_label("", None), UNTITLED_CHAT);
+    assert_eq!(chat_label("\u{1}\u{7f}", Some("Fix it.")), "Fix it.");
+    assert!(blank_name(" \t\u{1}") && !blank_name("a"));
+    let secrets = KnownSecrets::default();
+    assert_eq!(
+        claude_title("Retry\nwrapper", &secrets),
+        "Quip: Retry wrapper"
+    );
+}
+
+#[test]
 fn the_chat_name_is_redacted_and_kept_to_one_short_line() {
     let sentinel = "sk-ant-api03-SENTINELSENTINELSENTINEL0123456789";
     let secrets = KnownSecrets::from_vars([("ANTHROPIC_API_KEY", sentinel)]);

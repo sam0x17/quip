@@ -16,8 +16,8 @@ use crate::{
 };
 use quip_agent::interchange::{
     export::{
-        ExportDocument, ExportError, ExportRequest, RenderedExport, drop_in_flight_step,
-        export_name, item_allowance, render_export, strip_model_prefix,
+        ExportDocument, ExportError, ExportRequest, RenderedExport, blank_name, chat_label,
+        claude_title, drop_in_flight_step, item_allowance, render_export, strip_model_prefix,
     },
     plan::Plan,
 };
@@ -306,6 +306,16 @@ pub(crate) async fn export(
         };
         let in_flight = running_here && drop_in_flight_step(&mut nodes);
         let known = secrets(&foreign, session.environment)?;
+        // An unnamed chat goes by its first request, as its picker row does.
+        let first_prompt = if blank_name(&session.name) {
+            store
+                .session_card(session.id)
+                .map_err(store_error)?
+                .first_prompt
+        } else {
+            None
+        };
+        let name = chat_label(&session.name, first_prompt.as_deref());
         let agent = request.target.agent();
         let model = match &request.target {
             ExternalTarget::ClaudeCode { model, .. } => model.as_deref().map(strip_model_prefix),
@@ -318,7 +328,7 @@ pub(crate) async fn export(
             capacity: &request.capacity,
             policy: request.policy,
             chat_id: session.id,
-            chat_name: &session.name,
+            chat_name: name,
             exported_at: request.created_at,
             model,
             in_flight_excluded: in_flight,
@@ -330,7 +340,7 @@ pub(crate) async fn export(
             ExportError::Empty => invalid("The chat has no conversation to export."),
         })?;
         // The same redacted single line the note names the chat by.
-        let title = Some(export_name(&session.name, &known)).filter(|title| !title.is_empty());
+        let title = Some(claude_title(name, &known));
         let written = write(&request, title, &rendered)?;
         let length = written.bytes.len() as u64;
         if length > MAX_SESSION_EXPORT_BYTES {

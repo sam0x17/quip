@@ -109,10 +109,12 @@ new chat.
 **A Claude Code session** (export). A new
 `projects/<folder slug>/<uuid>.jsonl` in the Claude Code folder, titled
 "Quip: <chat name>", recorded in the current folder with `entrypoint` `cli`,
-so `claude --resume` lists it. When anything was left out it has the shape of
-a compacted session: a compaction boundary, then a summary entry holding
-Quip's note and the summary block, then the kept turns. Otherwise the note
-opens the first request. For a folder whose slug is longer than 200
+so `claude --resume` lists it. A chat without a name goes by its first
+request, as in Quip's picker, or "Untitled chat" when it has none; the note
+and Codex's preview use the same name. When anything was left out it has the
+shape of a compacted session: a compaction boundary, then a summary entry
+holding Quip's note and the summary block, then the kept turns. Otherwise the
+note opens the first request. For a folder whose slug is longer than 200
 characters, the file may go into Quip's own state instead, and the resume
 command names its absolute path.
 
@@ -195,7 +197,7 @@ snapshot, runs, permissions or settings.
 | History materialized on import | the newest whole turns within 75,000 entries and 64 MiB; older requests are listed in the summary |
 | Tool-result sidecars (Claude Code) | 2,048 files and 64 MiB, newest first |
 | Tool output on import | over 16 KiB or 2,000 lines, a 600-byte head and tail stay inline and the full text is stored beside them |
-| Smallest export target | 8,192 usable tokens |
+| Smallest destination | 8,192 usable tokens (exit 3); a 32,768-token Quip chat has about 7,300 with the default prompt and tools, so import into it with `--fit none` |
 | Codex export | 4,000 response items |
 | Listing | 50 rows by default, at most 10,000 |
 
@@ -209,7 +211,7 @@ step that is still running.
 | 0 | listed (possibly nothing) | imported, or previewed | written, or previewed, or the identical file was already there |
 | 1 | error | error, such as no daemon | error, such as another file with the same name |
 | 2 | usage | usage | usage |
-| 3 | | refused: a limit, or the recorded folder does not match | the target cannot be used: provider not configured, legacy Codex profile, window too small, ephemeral chat |
+| 3 | | refused: a limit, a chat window too small to fit into, or the recorded folder does not match | the target cannot be used: provider not configured, legacy Codex profile, window too small, ephemeral chat |
 | 6 | | confirmation needed without a terminal | confirmation needed without a terminal |
 | 7 | store not found | store, session or file not found | store or chat not found |
 

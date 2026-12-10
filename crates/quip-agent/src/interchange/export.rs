@@ -86,8 +86,8 @@ pub struct ExportRequest<'a> {
     pub capacity: &'a TargetCapacity,
     pub policy: FitPolicy,
     pub chat_id: SessionId,
-    /// The chat's name as recorded; the export writes it through
-    /// [`export_name`].
+    /// The chat's name as recorded, or [`chat_label`] for an unnamed chat;
+    /// the export writes it through [`export_name`].
     pub chat_name: &'a str,
     /// The export's time, for the note's date.
     pub exported_at: TimestampMs,
@@ -203,6 +203,31 @@ pub fn drop_in_flight_step(nodes: &mut Vec<ConversationNode>) -> bool {
 /// at most [`EXPORT_NAME_CHARS`] characters.
 pub fn export_name(name: &str, secrets: &KnownSecrets) -> String {
     one_line(&secrets.redact(name), EXPORT_NAME_CHARS)
+}
+
+/// What an export calls an unnamed chat that has no request either.
+pub const UNTITLED_CHAT: &str = "Untitled chat";
+
+/// The Claude Code title of an export: `Quip: ` and the name the note uses.
+pub fn claude_title(name: &str, secrets: &KnownSecrets) -> String {
+    format!("Quip: {}", export_name(name, secrets))
+}
+
+/// The name an export gives a chat, before [`export_name`]: its own name,
+/// or for an unnamed chat its first request, as Quip's picker shows it, or
+/// [`UNTITLED_CHAT`].
+pub fn chat_label<'a>(name: &'a str, first_prompt: Option<&'a str>) -> &'a str {
+    [Some(name), first_prompt]
+        .into_iter()
+        .flatten()
+        .find(|label| !blank_name(label))
+        .unwrap_or(UNTITLED_CHAT)
+}
+
+/// Whether a name shows nothing once it is written on one line.
+pub fn blank_name(name: &str) -> bool {
+    name.chars()
+        .all(|character| character.is_whitespace() || character.is_control())
 }
 
 /// `text` on one line, its whitespace and control characters collapsed to
