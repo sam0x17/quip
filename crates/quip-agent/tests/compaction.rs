@@ -466,9 +466,41 @@ fn a_reserve_that_crowds_out_the_system_prompt_gives_way_to_the_automatic_one() 
     assert_eq!(fitted.trigger_tokens(), 983_040);
     assert_eq!(fitted.overrides, configured.overrides);
     assert_eq!(fitted.with_fixed_costs(fixed(800_000)), fitted);
-    // The automatic reserve leaves no room either: nothing changes, and the
-    // run reports the costs as it would without an override.
-    assert_eq!(configured.with_fixed_costs(fixed(970_000)), configured);
+    // Less room than a retried summary needs below the automatic trigger
+    // too: the request still plans as it would without an override, where
+    // the configured trigger cannot hold the fixed costs at all.
+    let history = projection(vec![
+        Message::text(Role::User, "first request"),
+        Message::text(Role::Assistant, "first answer"),
+        Message::text(Role::User, "second request"),
+    ]);
+    // The trigger a manual compaction plans with, or why it cannot plan.
+    let plan = |policy, fixed| {
+        plan_compaction(&history, 41, policy, fixed, CompactionReason::Manual)
+            .map(|plan| plan.map(|plan| plan.policy.trigger_tokens()))
+    };
+    for system_prompt in [968_000, 1_000_000] {
+        let costs = fixed(system_prompt);
+        let fitted = configured.with_fixed_costs(costs);
+        assert_eq!(fitted.reserve_tokens, 65_536);
+        assert_eq!(fitted.reserve_clamp, Some(ContextClamp::SystemPrompt));
+        assert_eq!(
+            plan(fitted, costs),
+            plan(CompactionPolicy::mac_qwen(), costs),
+            "{system_prompt}"
+        );
+    }
+    assert_eq!(
+        plan(configured, fixed(968_000)),
+        Err(CompactionError::FixedContextTooLarge)
+    );
+    let fitted = configured.with_fixed_costs(fixed(968_000));
+    assert_eq!(plan(fitted, fixed(968_000)), Ok(Some(983_040)));
+    let fitted = configured.with_fixed_costs(fixed(1_000_000));
+    assert_eq!(
+        plan(fitted, fixed(1_000_000)),
+        Err(CompactionError::FixedContextTooLarge)
+    );
     // A reserve smaller than the automatic one cannot be helped by it.
     let small =
         CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(32_768), None))

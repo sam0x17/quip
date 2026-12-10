@@ -327,9 +327,12 @@ impl CompactionPolicy {
     }
 
     /// The policy for one request with these fixed costs. When a configured
-    /// reserve leaves no room below the trigger for the fixed costs and a
-    /// retried summary, but the automatic reserve would, the request uses
-    /// the automatic reserve and reports [`ContextClamp::SystemPrompt`].
+    /// reserve, larger than the automatic one, leaves no room below the
+    /// trigger for the fixed costs and a retried summary, the request uses
+    /// the automatic reserve and reports [`ContextClamp::SystemPrompt`]. The
+    /// request then runs, compacts or fails exactly as it would without the
+    /// override, so the fixed costs never stop a request under a configured
+    /// reserve that they would not stop under the automatic one.
     pub fn with_fixed_costs(self, fixed: FixedContextCosts) -> Self {
         let needed = fixed
             .total()
@@ -338,7 +341,6 @@ impl CompactionPolicy {
         if self.overrides.reserve.is_none()
             || needed <= self.trigger_tokens()
             || automatic >= self.reserve_tokens
-            || needed > self.context_window.saturating_sub(automatic)
         {
             return self;
         }
