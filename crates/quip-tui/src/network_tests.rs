@@ -2107,6 +2107,90 @@ async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
     .expect("the reconciliation must settle");
 }
 
+/// `/jobs` lists the running jobs with their chats, and `/jobs kill` names
+/// one by the end of its ID that the list shows.
+#[tokio::test]
+async fn jobs_command_lists_and_kills_a_background_job() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let builder = SessionId::new();
+        let job = JobRecord {
+            id: "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap(),
+            session_id: builder,
+            run_id: RunId::new(),
+            tool_id: ToolInvocationId::new(),
+            command: "cargo build\n  --release".into(),
+            process: ProcessIdentity {
+                pid: 4123,
+                start_identity: "start".into(),
+                boot_identity: "boot".into(),
+                process_group: Some(4123),
+            },
+            started_at: quip_runtime::now_ms() - 180_000,
+            timeout_at: quip_runtime::now_ms() + 60_000,
+            state: JobState::Running,
+            exit_code: None,
+            output: None,
+            ended_at: None,
+        };
+        let listed = job.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for kill in [false, true] {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(
+                    request.action,
+                    ClientAction::ListJobs { session_id: None }
+                ));
+                reply(&mut stream, &request, ServerResult::Jobs(vec![listed.clone()])).await;
+                if kill {
+                    let request = read_request(&mut stream).await;
+                    assert!(matches!(
+                        request.action,
+                        ClientAction::KillJob { job_id } if job_id == listed.id
+                    ));
+                    let mut killed = listed.clone();
+                    killed.state = JobState::Killed;
+                    reply(&mut stream, &request, ServerResult::Jobs(vec![killed])).await;
+                }
+                reply_session_name(&mut stream, builder, "Builder").await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        for (input, expected) in [
+            (
+                "",
+                "Job 3c4d5e6f in Builder, running 3 min: cargo build --release\n/jobs kill <job-id> stops one.",
+            ),
+            (
+                "kill 3C4D5E6F",
+                "Killed job 3c4d5e6f. Builder hears that you killed it.",
+            ),
+        ] {
+            worker
+                .handle(Action::AgentActivity {
+                    session: chat.clone(),
+                    action: crate::agents::parse_jobs(input).unwrap(),
+                    draft: format!("/jobs {input}"),
+                })
+                .await
+                .unwrap();
+            let Some(Update::AgentNotice(notice)) = rx.recv().await else {
+                panic!("expected a notice");
+            };
+            assert_eq!(notice, expected);
+        }
+        server.await.unwrap();
+    })
+    .await
+    .expect("the job commands must finish");
+}
+
 /// A direct agent of `parent` in `state`.
 fn child_record(parent: SessionId, state: AgentState) -> AgentRecord {
     AgentRecord {

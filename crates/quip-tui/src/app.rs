@@ -1635,11 +1635,11 @@ impl App {
                 self.pending = true;
                 self.status = "Reloading resources...".into();
             }
-            "/agents" | "/reconcile" => {
-                let parsed = if command == "/reconcile" {
-                    agents::parse_reconcile(argument)
-                } else {
-                    agents::Action::parse(argument)
+            "/agents" | "/reconcile" | "/jobs" => {
+                let parsed = match command {
+                    "/reconcile" => agents::parse_reconcile(argument),
+                    "/jobs" => agents::parse_jobs(argument),
+                    _ => agents::Action::parse(argument),
                 };
                 let action = match parsed {
                     Ok(action) => action,

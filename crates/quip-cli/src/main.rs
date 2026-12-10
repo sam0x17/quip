@@ -292,6 +292,18 @@ enum RunAction {
         #[arg(long)]
         epoch: Option<u64>,
     },
+    /// List the background jobs still running: long bash calls that moved
+    /// to the background so their chat could read mail. With --kill, stop
+    /// one; its chat hears that you killed it.
+    Jobs {
+        /// Only this chat's jobs.
+        #[arg(long)]
+        session: Option<SessionId>,
+        /// The job to kill: its ID, or a unique start or end of it, such as
+        /// the eight characters the terminal shows.
+        #[arg(long, value_name = "JOB")]
+        kill: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -859,7 +871,50 @@ async fn run_action(
                 expected_epoch,
             })))
         }
+        RunAction::Jobs {
+            session,
+            kill: None,
+        } => ClientAction::ListJobs {
+            session_id: session,
+        },
+        RunAction::Jobs {
+            session,
+            kill: Some(job),
+        } => ClientAction::KillJob {
+            job_id: running_job(client, session, &job).await?,
+        },
     }))
+}
+
+/// The running job `word` names: its whole ID, or a unique start or end of
+/// it.
+async fn running_job(
+    client: &mut Client,
+    session_id: Option<SessionId>,
+    word: &str,
+) -> Result<JobId, Box<dyn std::error::Error>> {
+    if let Ok(id) = word.parse() {
+        return Ok(id);
+    }
+    let ServerResult::Jobs(jobs) = client
+        .request(ClientAction::ListJobs { session_id })
+        .await?
+    else {
+        return Err("daemon returned the wrong result type".into());
+    };
+    let word = word.to_lowercase();
+    let named = jobs
+        .iter()
+        .filter(|job| {
+            let id = job.id.to_string();
+            !word.is_empty() && (id.starts_with(&word) || id.ends_with(&word))
+        })
+        .collect::<Vec<_>>();
+    match named.as_slice() {
+        [job] => Ok(job.id),
+        [] => Err(format!("no running background job is {word}; quip run jobs lists them").into()),
+        _ => Err(format!("{word} names several running jobs; give more of its ID").into()),
+    }
 }
 
 async fn run_epoch(

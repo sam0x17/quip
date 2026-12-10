@@ -235,6 +235,26 @@ pub(crate) fn clock(at: TimestampMs) -> String {
     )
 }
 
+/// A running job as `/jobs` lists it: the end of its ID, its chat, how long
+/// it has run and its command.
+pub(crate) fn job_line(job: &JobRecord, chat: &str, now: TimestampMs) -> String {
+    let command = job.command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let command = if command.chars().count() > MailboxSummary::PREVIEW {
+        command
+            .chars()
+            .take(MailboxSummary::PREVIEW)
+            .chain("...".chars())
+            .collect()
+    } else {
+        command
+    };
+    format!(
+        "Job {} in {chat}, running {}: {command}",
+        crate::agents::short(job.id),
+        elapsed(now.saturating_sub(job.started_at)),
+    )
+}
+
 fn elapsed(ms: u64) -> String {
     let seconds = ms / 1_000;
     if seconds < 120 {

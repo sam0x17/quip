@@ -1,6 +1,8 @@
-use quip_types::{AgentId, AgentState, MailId, MailKind, MailSequence, ToolInvocationId};
+use quip_types::{AgentId, AgentState, JobId, MailId, MailKind, MailSequence, ToolInvocationId};
 
-pub(super) const HELP: &str = "Use /agents to list this chat's agents with their state, pause cause, unread mail in and out and open questions. Name an agent by its name, its ID, or a unique start of either; a name may have several words, and quotes end it where it is ambiguous. Commands reach any agent below this chat, a direct agent first; for one further down you act as its parent, which gets a quiet note of it. /agents inbox shows unread mail and the questions this chat has not answered, newest first, including Quip's reminders of them; /agents inbox all [before] shows everything. /agents activity [agent] shows the mail on this chat's edges in both directions, with what you sent, or on one agent's edge with its parent. /agents sent <agent> [after] shows what its parent sent an agent. /agents ask <agent> <question> asks; /agents tell <agent> <message> (or guide) sends an update; /agents follow-up <agent> <objective> gives an agent, even a finished one, a new task. /agents reply [agent] [mail-id] <answer> answers a question; with one open question it needs neither. A mail ID is the eight characters Quip shows, or the whole ID. /agents pause <agent> [--stop] pauses at the agent's next boundary (--stop also stops its turn now); a paused agent still answers mail in one turn. /agents resume <agent> and /agents cancel <agent>. /agents reconcile <agent> [tool-id] succeeded|failed records what a tool call with an unknown outcome did. /agents wake <agent> lets updates start turns again after an exchange of updates stopped them, and retries mail after a failed mail turn. /agents open <agent> opens its transcript; /agents parent returns to the parent chat. Typing in an agent's chat sends it an update.";
+pub(super) const HELP: &str = "Use /agents to list this chat's agents with their state, pause cause, unread mail in and out and open questions. Name an agent by its name, its ID, or a unique start of either; a name may have several words, and quotes end it where it is ambiguous. Commands reach any agent below this chat, a direct agent first; for one further down you act as its parent, which gets a quiet note of it. /agents inbox shows unread mail and the questions this chat has not answered, newest first, including Quip's reminders of them; /agents inbox all [before] shows everything. /agents activity [agent] shows the mail on this chat's edges in both directions, with what you sent, or on one agent's edge with its parent. /agents sent <agent> [after] shows what its parent sent an agent. /agents ask <agent> <question> asks; /agents tell <agent> <message> (or guide) sends an update; /agents follow-up <agent> <objective> gives an agent, even a finished one, a new task. /agents reply [agent] [mail-id] <answer> answers a question; with one open question it needs neither. A mail ID is the eight characters Quip shows, or the whole ID. /agents pause <agent> [--stop] pauses at the agent's next boundary (--stop also stops its turn now); a paused agent still answers mail in one turn. /agents resume <agent> and /agents cancel <agent>. /agents reconcile <agent> [tool-id] succeeded|failed records what a tool call with an unknown outcome did. /agents wake <agent> lets updates start turns again after an exchange of updates stopped them, and retries mail after a failed mail turn. /agents open <agent> opens its transcript; /agents parent returns to the parent chat. Typing in an agent's chat sends it an update. /jobs lists the commands running in the background; /jobs kill <job-id> stops one.";
+
+pub(super) const JOBS_HELP: &str = "Use /jobs to list the commands running in the background in any chat: long bash calls that moved there so their chat could read mail that needs a reply. Each one's chat hears when it ends. /jobs kill <job-id> stops one, and its chat hears that you killed it. A job ID is the eight characters Quip shows, or the whole ID.";
 
 pub(super) const RECONCILE_HELP: &str = "Use /reconcile [tool-id] succeeded|failed to record what a tool call whose outcome is unknown did in this chat. The tool ID may be omitted when only one call is unknown. Nothing resumes.";
 
@@ -50,6 +52,11 @@ pub(super) enum Action {
         tool: Option<ToolInvocationId>,
         succeeded: bool,
     },
+    /// Background jobs still running, in every chat.
+    Jobs,
+    /// Kill the running job a word names: its ID, or the end that Quip
+    /// shows.
+    KillJob(String),
 }
 
 impl Action {
@@ -176,6 +183,24 @@ pub(super) fn parse_reconcile(input: &str) -> Result<Action, &'static str> {
         tool,
         succeeded,
     })
+}
+
+/// `/jobs` lists running jobs; `/jobs kill <job-id>` kills one.
+pub(super) fn parse_jobs(input: &str) -> Result<Action, &'static str> {
+    match input.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] => Ok(Action::Jobs),
+        ["kill", job] if mail_id_like(job) => Ok(Action::KillJob(job.to_lowercase())),
+        ["kill", ..] => Err("Name the job to kill by the eight characters /jobs shows."),
+        _ => Err(JOBS_HELP),
+    }
+}
+
+/// Whether the job `id` is the one `word` names: the start of its ID, or
+/// the end that [`short`] shows.
+pub(super) fn names_job(id: JobId, word: &str) -> bool {
+    let id = id.to_string();
+    let word = word.to_lowercase();
+    id.starts_with(&word) || id.ends_with(&word)
 }
 
 fn reconcile(parts: &[&str]) -> Result<(Option<ToolInvocationId>, bool), &'static str> {
@@ -637,6 +662,32 @@ mod tests {
         for input in ["", "maybe", "7f3a failed", "a b c"] {
             assert!(parse_reconcile(input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn jobs_lists_and_kill_names_a_job_by_its_shown_end_or_whole_id() {
+        let job: JobId = "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap();
+        assert_eq!(parse_jobs(""), Ok(Action::Jobs));
+        assert_eq!(
+            parse_jobs("kill 3C4D5E6F"),
+            Ok(Action::KillJob("3c4d5e6f".into()))
+        );
+        assert_eq!(
+            parse_jobs(&format!("kill {job}")),
+            Ok(Action::KillJob(job.to_string()))
+        );
+        for input in [
+            "kill",
+            "kill 3c4d",
+            "kill build",
+            "list",
+            "kill 3c4d5e6f now",
+        ] {
+            assert!(parse_jobs(input).is_err(), "{input}");
+        }
+        assert!(names_job(job, "3c4d5e6f"));
+        assert!(names_job(job, &job.to_string()));
+        assert!(!names_job(job, "1a2b3c4d"));
     }
 
     #[test]

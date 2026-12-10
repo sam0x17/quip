@@ -1,10 +1,15 @@
-//! Reconciling a chat's tool call whose outcome is unknown from the CLI.
+//! Reconciling a chat's tool call whose outcome is unknown, and stopping
+//! its background jobs, from the CLI.
 
-use quip_store::Store;
+use quip_store::{JobLimits, NewJob, Store};
 use quip_types::*;
 use serde_json::{Value, json};
 use std::{
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::unix::{
+        fs::PermissionsExt,
+        net::UnixStream,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command as Process, Output, Stdio},
     thread,
@@ -209,4 +214,139 @@ fn persistent_reconcile_lists_and_settles_unknown_effects() {
     // Reconciling resumes nothing.
     let shown = fixture.json(&["run", "show", &run.id.to_string()]);
     assert_eq!(shown["data"]["state"], "interrupted", "{shown}");
+}
+
+/// A chat whose turn stopped after its `bash` call had detached into a job
+/// running `process`.
+fn chat_with_a_job(state: &Path, cwd: &Path, process: ProcessIdentity) -> (Session, JobId) {
+    let mut store = Store::open(state.join("journal.sqlite3")).unwrap();
+    let CommandResult::Session(session) = execute(
+        &mut store,
+        Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: cwd.to_string_lossy().into_owned(),
+            name: "jobs".into(),
+            environment: None,
+        },
+    ) else {
+        panic!("expected a session");
+    };
+    let revision = store
+        .get_branch(session.active_branch)
+        .unwrap()
+        .context_revision;
+    let CommandResult::Run(run) = execute(
+        &mut store,
+        Command::BeginTurn {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: session.active_branch,
+            expected_revision: revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "Build the project."),
+        },
+    ) else {
+        panic!("expected a run");
+    };
+    let tool = ToolInvocationId::new();
+    for command in [
+        Command::PrepareTool {
+            lease: run.lease(),
+            id: tool,
+            call_id: "build".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "sleep 30"}),
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool {
+            lease: run.lease(),
+            id: tool,
+        },
+        Command::BindToolProcess {
+            lease: run.lease(),
+            id: tool,
+            process: process.clone(),
+        },
+    ] {
+        execute(&mut store, command);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let job = JobId::new();
+    assert!(
+        store
+            .record_job(
+                &NewJob {
+                    id: job,
+                    session_id: session.id,
+                    run_id: run.id,
+                    tool_id: tool,
+                    command: "sleep 30".into(),
+                    process,
+                    started_at: now,
+                    timeout_at: now + 600_000,
+                },
+                JobLimits::default(),
+                now,
+            )
+            .unwrap()
+    );
+    execute(
+        &mut store,
+        Command::SetRunState {
+            lease: run.lease(),
+            state: RunState::Interrupted,
+            reason: Some("the daemon stopped".into()),
+        },
+    );
+    // The call that detached keeps its known, provisional result.
+    assert_eq!(store.get_tool(tool).unwrap().state, ToolState::Settled);
+    (session, job)
+}
+
+#[test]
+fn run_jobs_lists_and_kills_a_job_the_daemon_reattached() {
+    let fixture = Fixture::new();
+    drop(fixture.daemon());
+    let mut sleeper = Process::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let process = quip_tools::process::identity(sleeper.id())
+        .unwrap()
+        .unwrap();
+    let (session, job) = chat_with_a_job(&fixture.state(), &fixture.work(), process);
+    let _daemon = fixture.daemon();
+
+    let session_id = session.id.to_string();
+    for listing in [
+        &["run", "jobs"][..],
+        &["run", "jobs", "--session", &session_id],
+    ] {
+        let listed = fixture.json(listing);
+        let listed = listed["data"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["id"], json!(job));
+        assert_eq!(listed[0]["state"], "running");
+        assert_eq!(listed[0]["command"], "sleep 30");
+    }
+    let other = SessionId::new().to_string();
+    let none = fixture.json(&["run", "jobs", "--session", &other]);
+    assert_eq!(none["data"], json!([]));
+    let unknown = fixture.run(&["run", "jobs", "--kill", "00000000"]);
+    assert!(!unknown.status.success());
+
+    // The end of its ID that the terminal shows names it.
+    let id = job.to_string();
+    let shown = id[id.len() - 8..].to_uppercase();
+    let killed = fixture.json(&["run", "jobs", "--kill", &shown]);
+    assert_eq!(killed["data"][0]["id"], json!(job), "{killed}");
+    assert_eq!(killed["data"][0]["state"], "killed", "{killed}");
+    assert_eq!(sleeper.wait().unwrap().signal(), Some(9));
+    assert_eq!(fixture.json(&["run", "jobs"])["data"], json!([]));
 }

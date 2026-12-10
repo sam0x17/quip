@@ -70,6 +70,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
     (
+        "jobs",
+        "[kill <job-id>] — List background commands, or stop one",
+    ),
+    (
         "reconcile",
         "[tool-id] succeeded|failed — Record what a tool call with an unknown outcome did",
     ),
@@ -574,7 +578,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/33)",
+                "  (1/34)",
             ]
         );
         menu.move_selection(false, false);

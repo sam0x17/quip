@@ -363,8 +363,71 @@ impl Worker {
                 )))
                 .await;
             }
+            agents::Action::Jobs => {
+                let now = quip_runtime::now_ms();
+                let mut rows = Vec::new();
+                for job in self.running_jobs().await? {
+                    let chat = self.chat_name(job.session_id).await;
+                    rows.push(agent_lines::job_line(&job, &chat, now));
+                }
+                if rows.is_empty() {
+                    rows.push("No background commands are running.".into());
+                } else {
+                    rows.push("/jobs kill <job-id> stops one.".into());
+                }
+                self.emit(Update::AgentNotice(rows.join("\n"))).await;
+            }
+            agents::Action::KillJob(word) => {
+                let running = self.running_jobs().await?;
+                let named = running
+                    .iter()
+                    .filter(|job| agents::names_job(job.id, &word))
+                    .collect::<Vec<_>>();
+                let job = match named.as_slice() {
+                    [job] => *job,
+                    [] => {
+                        return Err(TuiError::Message(format!(
+                            "No running background job is {word}. /jobs lists them."
+                        )));
+                    }
+                    _ => {
+                        return Err(TuiError::Message(format!(
+                            "{word} names several jobs. Use more of its ID."
+                        )));
+                    }
+                };
+                let ServerResult::Jobs(ended) =
+                    self.ask(ClientAction::KillJob { job_id: job.id }).await?
+                else {
+                    return Err(TuiError::Message("Unexpected job response.".into()));
+                };
+                let chat = self.chat_name(job.session_id).await;
+                let state = ended.first().map_or(JobState::Unknown, |job| job.state);
+                self.emit(Update::AgentNotice(match state {
+                    JobState::Killed => format!(
+                        "Killed job {}. {chat} hears that you killed it.",
+                        agents::short(job.id)
+                    ),
+                    _ => format!(
+                        "Job {} had already ended; {chat} hears how.",
+                        agents::short(job.id)
+                    ),
+                }))
+                .await;
+            }
         }
         Ok(())
+    }
+
+    /// Background jobs still running, in every chat.
+    async fn running_jobs(&mut self) -> Result<Vec<JobRecord>, TuiError> {
+        match self
+            .ask(ClientAction::ListJobs { session_id: None })
+            .await?
+        {
+            ServerResult::Jobs(jobs) => Ok(jobs),
+            _ => Err(TuiError::Message("Unexpected job list response.".into())),
+        }
     }
 
     async fn agent_command(
