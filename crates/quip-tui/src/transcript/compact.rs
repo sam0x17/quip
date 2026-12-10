@@ -4,7 +4,7 @@
 //! it is too wide, parts are dropped in a fixed order.
 
 use super::{
-    Rows, TranscriptTheme,
+    EntryKind, Rows, TranscriptTheme,
     group::{CallView, ToolKind},
 };
 use ratatui::{
@@ -235,16 +235,12 @@ fn shell_lines(call: &CallView<'_>) -> Option<String> {
     Some(plural(lines, "line", "lines"))
 }
 
-/// The last non-blank line of a call's output as the window holds it.
+/// The last non-blank line of a failed call's output, from its result node.
 fn last_line(call: &CallView<'_>) -> Option<String> {
-    let result = call.result?;
-    result
-        .sections
-        .iter()
-        .rev()
-        .flat_map(|section| section.body.lines().rev())
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_owned())
+    match &call.result?.kind {
+        EntryKind::Tool { last_line, .. } => last_line.clone(),
+        _ => None,
+    }
 }
 
 /// A row's words: plain text, or a count drawn bold.

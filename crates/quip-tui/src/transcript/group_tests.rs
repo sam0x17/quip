@@ -485,6 +485,69 @@ fn failed_commands_fold_with_their_exit_and_last_line_unless_shell_is_off() {
     assert!(!rows.iter().any(|row| row.contains('⎿')));
 }
 
+/// The `⎿` line shows the command's own last line even when the preview cut
+/// its output at the node's byte limit or a resource block follows it.
+#[test]
+fn the_failure_line_is_the_last_output_line_past_the_preview_limit_and_resources() {
+    let long: String = (1..=4000)
+        .map(|line| format!("line {line} of the verbose test log\n"))
+        .chain(["test result: FAILED. 1 failed\n".into()])
+        .collect();
+    assert!(long.len() > MAX_NODE_BYTES);
+    let mut chat = Chat::default();
+    chat.user("Check.")
+        .assistant(vec![bash("l1", "cargo test")])
+        .result("l1", &long, true)
+        .assistant(vec![said("Next.")])
+        .assistant(vec![bash("r1", "make check"), bash("r2", "make lint")]);
+    let mut message = Message::text(Role::Tool, "Tool reported an error:\n");
+    message.content.extend([
+        ContentBlock::text("checking\n\x1b[31m2 problems\x1b[0m\n\n"),
+        ContentBlock::Resource {
+            source: quip_types::BlobRef {
+                sha256: "ab".repeat(32),
+                byte_length: 90_000,
+                media_type: "application/octet-stream".into(),
+            },
+            description: "Full captured raw output; use read with this blob reference and offset/limit for additional text lines.".into(),
+        },
+    ]);
+    message.tool_call_id = Some("r1".into());
+    chat.push(NodePayload::Message(message));
+    chat.result("r2", "\n  \n", true);
+    for (id, lines) in [("l1", 4001), ("r1", 2), ("r2", 0)] {
+        chat.fact(ToolSummary {
+            lines: Some(lines),
+            exit_code: Some(1),
+            is_error: Some(true),
+            ..summary(id, "bash")
+        });
+    }
+    let mut transcript = chat.transcript(Appearance::default());
+    let rows = shown(&mut transcript, 100, "Check.");
+    assert_eq!(
+        rows,
+        [
+            " Check.",
+            " Ran cargo test (4001 lines) · exit 1",
+            "   ⎿  test result: FAILED. 1 failed",
+            " Next.",
+            " Ran 2 commands · 2 failed",
+            "   ⎿  make check · exit 1 · 2 lines · 2 problems",
+            "   ⎿  make lint · exit 1",
+        ]
+    );
+    // The preview itself is still cut, as Pi's box shows it.
+    transcript.set_collapse(Collapse::none());
+    let boxed = text(&mut transcript, 100);
+    assert!(boxed.iter().any(|row| row.contains("[Preview truncated")));
+    assert!(
+        boxed
+            .iter()
+            .any(|row| row.contains("[Resource: Full captured"))
+    );
+}
+
 /// TX-09 and TX-13: without facts, from an older invocation or an older
 /// daemon, rows name their targets and leave out what they cannot know. A
 /// failed command whose exit is unknown keeps Pi's error box.

@@ -195,8 +195,16 @@ enum EntryKind {
     User,
     Assistant,
     Diagnostic,
-    Custom { collapsed: Option<&'static str> },
-    Tool { id: Option<String>, failed: bool },
+    Custom {
+        collapsed: Option<&'static str>,
+    },
+    Tool {
+        id: Option<String>,
+        failed: bool,
+        /// A failed result's last non-blank output line, which a failed
+        /// command's `⎿` line shows.
+        last_line: Option<String>,
+    },
     Shell(shell::Card),
 }
 
@@ -1449,8 +1457,16 @@ fn preview(node: &ConversationNode) -> Entry {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
                 let failed = matches!(message.content.first(), Some(ContentBlock::Text { text })
                     if text.trim_end_matches('\n') == "Tool reported an error:");
-                builder.bytes += id.as_ref().map_or(0, String::len);
-                kind = EntryKind::Tool { id, failed };
+                let last_line = failed
+                    .then(|| last_output_line(&message.content[1..]))
+                    .flatten();
+                builder.bytes +=
+                    id.as_ref().map_or(0, String::len) + last_line.as_ref().map_or(0, String::len);
+                kind = EntryKind::Tool {
+                    id,
+                    failed,
+                    last_line,
+                };
                 builder.content(
                     &message.content[usize::from(failed)..],
                     false,
@@ -1562,6 +1578,35 @@ fn preview(node: &ConversationNode) -> Entry {
 
 fn fragment(text: &str) -> String {
     fragment_of(text, 160)
+}
+
+/// The last non-blank line of a failed result's output: its first text
+/// block, which a shell command fills with the tail of what it printed. It
+/// is read from the node, not the preview, so neither the preview's byte
+/// limit nor a resource block after the output hides it. Only the last
+/// `MAX_SCAN_BYTES` of the output are read, and the line is kept to 1 KiB.
+fn last_output_line(blocks: &[ContentBlock]) -> Option<String> {
+    const LIMIT: usize = 1024;
+    let Some(ContentBlock::Text { text }) = blocks.first() else {
+        return None;
+    };
+    let mut start = text.len().saturating_sub(MAX_SCAN_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].lines().rev().find_map(|line| {
+        let mut scan = line.len();
+        let (line, cut) = sanitize(line, LIMIT, &mut scan);
+        let line = line.replace('\n', " ");
+        let line = line.trim();
+        (!line.is_empty()).then(|| {
+            if cut {
+                format!("{line}…")
+            } else {
+                line.to_owned()
+            }
+        })
+    })
 }
 
 /// Terminal-safe text on one line, at most `limit` bytes.
