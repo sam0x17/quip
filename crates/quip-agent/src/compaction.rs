@@ -544,6 +544,10 @@ pub enum CompactionError {
         counted: bool,
         trigger: u64,
     },
+    /// A chat's lowered context ceiling cannot hold its system prompt and
+    /// tool schemas; the text is [`CompactionPolicy::ceiling_shortfall`]'s.
+    #[error("{0}")]
+    CeilingTooSmall(String),
     #[error(
         "the newest message and its images need about {tokens} tokens, but at most {limit} fit beside a summary in this context; send fewer images"
     )]

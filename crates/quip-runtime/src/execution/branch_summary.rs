@@ -1,10 +1,10 @@
 use super::*;
 use quip_agent::{
     bridge::OpenAiSummarizer,
-    compaction::{self, CompactionReason, FixedContextCosts},
+    compaction::{self, CompactionReason},
     executor::{
-        ImageSizes, InferenceRouter, LoadedContext, blocked_image_costs, context_costs,
-        load_context,
+        ImageSizes, InferenceRouter, LoadedContext, SystemCount, blocked_image_costs,
+        context_costs, load_context, measure_system_costs,
     },
 };
 use quip_store::Store;
@@ -343,6 +343,7 @@ impl Supervisor {
         // It also charges images as the next request would send them.
         let block_images = self.images_blocked();
         let inference = self.chat_inference_for(&journal, &turn);
+        let system_tokens = self.config.system_tokens.clone();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
@@ -361,19 +362,9 @@ impl Supervisor {
                 _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
                 result = load_source(&journal, &candidate, &options, policy) => result?,
             };
-            let source = match source {
-                SummarySource::Unchanged(result) => return Ok(result),
-                SummarySource::Compaction(loaded) => {
-                    // The shortfall compares only the system prompt and tool
-                    // schemas; images belong to messages that compaction frees.
-                    let fixed = FixedContextCosts::from_system(&loaded.projection.system, 0, 0);
-                    if let Some(reason) = policy.ceiling_shortfall(maximum, fixed) {
-                        return Err(protocol(ErrorCode::InvalidRequest, reason));
-                    }
-                    SummarySource::Compaction(loaded)
-                }
-                source => source,
-            };
+            if let SummarySource::Unchanged(result) = source {
+                return Ok(result);
+            }
             let route = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(summary_cancelled()),
@@ -381,6 +372,12 @@ impl Supervisor {
             };
             let (provider, permit, gate, revoked, _assignment) =
                 (route.provider, route.permit, route.gate, route.revoked, route.assignment);
+            // A large system prompt is counted as the chat's turn counts it.
+            let mut count_options = options.clone();
+            count_options.reasoning = route.reasoning;
+            count_options.max_output_tokens =
+                Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+            let model = route.model.unwrap_or_else(|| provider.profile().model.clone());
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                 if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
             })?;
@@ -400,6 +397,16 @@ impl Supervisor {
             }
             let summarization_cancel = compaction::Cancellation::default();
             let mut summarizer = OpenAiSummarizer(&provider);
+            let costs = CompactionCosts {
+                maximum,
+                block_images,
+                count: SystemCount {
+                    cache: &system_tokens,
+                    provider: &provider,
+                    model: &model,
+                    options: &count_options,
+                },
+            };
             let summary = summarize_source(
                 source,
                 &blobs,
@@ -407,7 +414,7 @@ impl Supervisor {
                 candidate.instructions().0,
                 &mut summarizer,
                 &summarization_cancel,
-                block_images,
+                costs,
             );
             tokio::pin!(summary);
             let result = tokio::select! {
@@ -515,6 +522,17 @@ async fn load_source(
     })
 }
 
+/// How a manual compaction charges a chat's fixed costs, as its turn does.
+struct CompactionCosts<'a> {
+    /// The daemon's policy, which a chat's lowered ceiling must leave room
+    /// for the system prompt and tool schemas below.
+    maximum: CompactionPolicy,
+    /// Images are sent as their placeholder text.
+    block_images: bool,
+    /// Where a large system prompt is counted.
+    count: SystemCount<'a>,
+}
+
 async fn summarize_source(
     source: SummarySource,
     blobs: &BlobStore,
@@ -522,7 +540,7 @@ async fn summarize_source(
     instructions: Option<&str>,
     provider: &mut OpenAiSummarizer<'_>,
     cancellation: &compaction::Cancellation,
-    block_images: bool,
+    charges: CompactionCosts<'_>,
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
         SummarySource::Branch(entries) => {
@@ -544,7 +562,7 @@ async fn summarize_source(
         }
         SummarySource::Compaction(loaded) => {
             // Blocked images cost the placeholder text that replaces them.
-            let costs = if block_images {
+            let mut costs = if charges.block_images {
                 blocked_image_costs(&loaded.projection)
             } else {
                 context_costs(
@@ -554,12 +572,20 @@ async fn summarize_source(
                     &mut ImageSizes::default(),
                 )
             };
+            measure_system_costs(&mut costs, &loaded.projection, blobs, charges.count).await;
+            // The shortfall compares only the system prompt and tool
+            // schemas; images belong to messages that compaction frees.
+            if let Some(reason) = policy.ceiling_shortfall(charges.maximum, costs.fixed) {
+                return Err(compaction::CompactionError::CeilingTooSmall(reason));
+            }
             // As a turn's request does, a configured reserve that crowds out
             // the fixed costs gives way to the automatic one.
+            let policy = policy.with_fixed_costs(costs.fixed);
+            policy.check_fixed_fit(&costs)?;
             let Some(plan) = compaction::plan_compaction(
                 &loaded.projection,
                 loaded.branch.context_revision,
-                policy.with_fixed_costs(costs.fixed),
+                policy,
                 costs,
                 CompactionReason::Manual,
             )?

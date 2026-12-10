@@ -1,7 +1,7 @@
 //! A system prompt large enough to count, on a backend whose tokenizer
 //! counts it.
 
-use super::chat_models::state;
+use super::chat_models::{compact, state};
 use super::settings::turn;
 use super::*;
 use quip_models::EndpointConfig;
@@ -110,8 +110,8 @@ async fn count(stream: &mut TcpStream, tokens: u64) {
 
 /// A first turn counts a large system prompt once. From then on the chat's
 /// choices and budgets and the daemon's display use the count: a ceiling
-/// the estimate ruled out becomes a choice, and later turns send no count
-/// of their own.
+/// the estimate ruled out becomes a choice, and later turns and `/compact`
+/// send no count of their own.
 #[tokio::test]
 async fn a_counted_system_prompt_is_counted_once_and_shown_with_its_count() {
     let (listener, _) = listener().await;
@@ -124,8 +124,11 @@ async fn a_counted_system_prompt_is_counted_once_and_shown_with_its_count() {
     assert!(view.fixed_tokens.unwrap() > 65_536, "{view:?}");
     assert_eq!(initial.context_choices, [65_536]);
 
+    // About 10,000 estimated tokens: more than a 65,536-token window keeps
+    // verbatim, so `/compact` has something to summarize.
+    let padding = "older-turn-padding|".repeat(480);
     let first = turn(&mut client, &session, "first").await;
-    let sent = serve(&listener, "first-turn-answer").await;
+    let sent = serve(&listener, &padding).await;
     assert_eq!(sent.first(), Some(&Sent::SystemCount), "{sent:?}");
     assert_eq!(sent.last(), Some(&Sent::Generation));
     assert_eq!(
@@ -159,6 +162,13 @@ async fn a_counted_system_prompt_is_counted_once_and_shown_with_its_count() {
         RunState::Completed
     );
 
+    // The estimate leaves no room for a summary below the trigger; the
+    // count does, and the first request `/compact` sends is the summary.
+    let summary = compact(&mut client, &listener, &session, true)
+        .await
+        .unwrap();
+    assert!(summary.get("add_generation_prompt").is_none());
+    assert!(summary.to_string().contains("older-turn-padding|"));
     drop(client);
     daemon.stop().await;
 }
