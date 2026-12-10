@@ -188,14 +188,9 @@ pub fn neighbor_processes(measured: &[u32]) -> Vec<report::ProcessFootprint> {
 
 /// The measured processes, this process and their descendants, sorted.
 fn tree(measured: &[u32]) -> Vec<u32> {
-    let mut pids = measured.to_vec();
-    pids.push(std::process::id());
-    for root in pids.clone() {
-        pids.extend(metrics::descendants(root));
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+    let mut roots = measured.to_vec();
+    roots.push(std::process::id());
+    metrics::tree(&roots)
 }
 
 /// CPU time of a changing set of processes across a window.
@@ -221,12 +216,10 @@ impl TreeCpu {
         *last = cpu;
     }
 
+    /// Reads the CPU time of each process in the tree, and nothing else.
     fn sample(&mut self, measured: &[u32], at_start: bool) {
         for pid in tree(measured) {
-            if let Some(cpu) = metrics::sample(pid)
-                .ok()
-                .and_then(|sample| sample.cpu_time())
-            {
+            if let Some(cpu) = metrics::cpu_time(pid) {
                 self.record(pid, cpu, at_start);
             }
         }

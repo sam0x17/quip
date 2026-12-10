@@ -330,11 +330,15 @@ footprint and CPU time (Mach ticks through `hw.tbfrequency`); on Linux
 `/proc/<pid>/smaps_rollup`, `status` and `stat` for RSS, PSS and its
 anonymous, file and shared parts, private dirty bytes, `VmHWM` and CPU time.
 `gated()` is the budgeted measure (footprint on macOS, PSS on Linux),
-`cpu_percent` the CPU share between two samples. `children`, `descendants`
-and `processes` walk the process table, and `excluded(daemon)` gives the
-footprints of the daemon's descendants by command name. The `/proc` readers
-take the directory as an argument and are tested on captured files on every
-platform.
+`cpu_percent` the CPU share between two samples. `children`, `descendants`,
+`tree(roots)` and `processes` walk the process table, and `excluded(daemon)`
+gives the footprints of the daemon's descendants by command name. A sampler
+running beside a scenario reads as little as it can: `tree` walks
+overlapping subtrees once, on Linux through the visited processes' threads'
+`task/<tid>/children` files (or one pass over every `stat` on a kernel
+without them), and `cpu_time(pid)` reads only `/proc/<pid>/stat`, never the
+memory maps. The `/proc` readers take the directory as an argument and are
+tested on captured files on every platform.
 
 ## `quip-perf`
 

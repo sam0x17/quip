@@ -14,9 +14,19 @@
 //! `/proc/<pid>/smaps_rollup`, `status` and `stat`. The `/proc` readers take
 //! the directory as an argument, so they are tested on every platform against
 //! captured files.
+//!
+//! A sampler that runs beside a scenario reads as little as it can: [`tree`]
+//! walks overlapping subtrees once, through each visited process's threads'
+//! `children` files on Linux rather than every process on the host, and
+//! [`cpu_time`] reads only `/proc/<pid>/stat`, never the memory maps.
 
 use crate::{Error, report};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    path::Path,
+    time::Duration,
+};
 
 /// What one process uses at one instant. A value the platform does not
 /// report, or does not let this process read, is `None`.
@@ -83,6 +93,12 @@ pub fn sample(pid: u32) -> Result<ProcessSample, Error> {
     platform::sample(pid)
 }
 
+/// A process's user plus system time so far. On Linux it reads only
+/// `/proc/<pid>/stat`.
+pub fn cpu_time(pid: u32) -> Option<Duration> {
+    platform::cpu_time(pid)
+}
+
 /// A process's command name, never its arguments.
 pub fn command_name(pid: u32) -> Option<String> {
     platform::command_name(pid)
@@ -100,17 +116,36 @@ pub fn processes() -> Vec<u32> {
 
 /// Every process below `pid`, parents before their children.
 pub fn descendants(pid: u32) -> Vec<u32> {
+    platform::below(&[pid])
+}
+
+/// `roots` and every process below them, each once, sorted. A root inside
+/// another root's subtree is walked once.
+pub fn tree(roots: &[u32]) -> Vec<u32> {
+    let mut pids = roots.to_vec();
+    pids.extend(platform::below(roots));
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The processes below `roots`, none of the roots, each once, parents
+/// before their children. `children` is asked once per process visited.
+pub fn walk(roots: &[u32], mut children: impl FnMut(u32) -> Vec<u32>) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    let mut queue: VecDeque<u32> = roots
+        .iter()
+        .copied()
+        .filter(|root| seen.insert(*root))
+        .collect();
     let mut found = Vec::new();
-    let mut next = 0;
-    let mut parents = vec![pid];
-    while next < parents.len() {
-        for child in children(parents[next]) {
-            if child != pid && !found.contains(&child) {
+    while let Some(parent) = queue.pop_front() {
+        for child in children(parent) {
+            if seen.insert(child) {
                 found.push(child);
-                parents.push(child);
+                queue.push_back(child);
             }
         }
-        next += 1;
     }
     found
 }
@@ -154,12 +189,29 @@ mod platform {
         )
     }
 
+    pub(super) fn cpu_time(pid: u32) -> Option<Duration> {
+        procfs_cpu_time(
+            Path::new(PROC),
+            pid,
+            rustix::param::clock_ticks_per_second(),
+        )
+    }
+
     pub(super) fn command_name(pid: u32) -> Option<String> {
         procfs_command_name(Path::new(PROC), pid)
     }
 
     pub(super) fn children(pid: u32) -> Vec<u32> {
-        procfs_children(Path::new(PROC), pid)
+        let root = Path::new(PROC);
+        match has_children_files(root, &[pid]) {
+            Some(true) => procfs_task_children(root, pid),
+            Some(false) => procfs_children(root, pid),
+            None => Vec::new(),
+        }
+    }
+
+    pub(super) fn below(roots: &[u32]) -> Vec<u32> {
+        procfs_below(Path::new(PROC), roots)
     }
 
     pub(super) fn processes() -> Vec<u32> {
@@ -201,9 +253,17 @@ mod platform {
         })
     }
 
+    pub(super) fn cpu_time(pid: u32) -> Option<Duration> {
+        sample(pid).ok()?.cpu_time()
+    }
+
     pub(super) fn command_name(pid: u32) -> Option<String> {
         let name = libproc::proc_pid::name(i32::try_from(pid).ok()?).ok()?;
         (!name.is_empty()).then_some(name)
+    }
+
+    pub(super) fn below(roots: &[u32]) -> Vec<u32> {
+        walk(roots, children)
     }
 
     pub(super) fn children(pid: u32) -> Vec<u32> {
@@ -237,11 +297,19 @@ mod platform {
         Err(gone(pid))
     }
 
+    pub(super) fn cpu_time(_: u32) -> Option<Duration> {
+        None
+    }
+
     pub(super) fn command_name(_: u32) -> Option<String> {
         None
     }
 
     pub(super) fn children(_: u32) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub(super) fn below(_: &[u32]) -> Vec<u32> {
         Vec::new()
     }
 
@@ -269,14 +337,7 @@ pub fn read_procfs(root: &Path, pid: u32, ticks_per_second: u64) -> Result<Proce
         .ok()
         .map(|text| parse_smaps_rollup(&text))
         .unwrap_or_default();
-    let ticks = |count: u64| {
-        (ticks_per_second > 0).then(|| {
-            Duration::from_nanos(
-                u64::try_from(u128::from(count) * 1_000_000_000 / u128::from(ticks_per_second))
-                    .unwrap_or(u64::MAX),
-            )
-        })
-    };
+    let ticks = |count: u64| clock_ticks(count, ticks_per_second);
     Ok(ProcessSample {
         pid,
         phys_footprint: None,
@@ -293,6 +354,24 @@ pub fn read_procfs(root: &Path, pid: u32, ticks_per_second: u64) -> Result<Proce
         user_time: ticks(stat.utime),
         system_time: ticks(stat.stime),
     })
+}
+
+/// Clock ticks as a duration.
+fn clock_ticks(count: u64, ticks_per_second: u64) -> Option<Duration> {
+    (ticks_per_second > 0).then(|| {
+        Duration::from_nanos(
+            u64::try_from(u128::from(count) * 1_000_000_000 / u128::from(ticks_per_second))
+                .unwrap_or(u64::MAX),
+        )
+    })
+}
+
+/// A process's user plus system time from a `/proc` directory, read from
+/// its `stat` alone.
+pub fn procfs_cpu_time(root: &Path, pid: u32, ticks_per_second: u64) -> Option<Duration> {
+    let stat = fs::read_to_string(root.join(pid.to_string()).join("stat")).ok()?;
+    let stat = parse_stat(&stat)?;
+    clock_ticks(stat.utime.saturating_add(stat.stime), ticks_per_second)
 }
 
 /// A process's command name from a `/proc` directory.
@@ -317,13 +396,64 @@ pub fn procfs_processes(root: &Path) -> Vec<(u32, ProcStat)> {
     processes
 }
 
-/// The children of `pid` in a `/proc` directory.
+/// The children of `pid` in a `/proc` directory, from every process's
+/// `stat`.
 pub fn procfs_children(root: &Path, pid: u32) -> Vec<u32> {
     procfs_processes(root)
         .into_iter()
         .filter(|(_, stat)| stat.parent == pid)
         .map(|(child, _)| child)
         .collect()
+}
+
+/// The children of `pid` in a `/proc` directory, from its threads'
+/// `task/<tid>/children` files: a child is listed under the thread that
+/// started it. Sorted.
+pub fn procfs_task_children(root: &Path, pid: u32) -> Vec<u32> {
+    let tasks = fs::read_dir(root.join(pid.to_string()).join("task"));
+    let mut children: Vec<u32> = tasks
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+        .flat_map(|text| {
+            text.split_whitespace()
+                .filter_map(|child| child.parse().ok())
+                .collect::<Vec<u32>>()
+        })
+        .collect();
+    children.sort_unstable();
+    children.dedup();
+    children
+}
+
+/// Whether the kernel lists children in `task/<tid>/children` (built with
+/// `CONFIG_PROC_CHILDREN`), judged by the main thread of the first of
+/// `pids` that exists; `None` when none does.
+fn has_children_files(root: &Path, pids: &[u32]) -> Option<bool> {
+    pids.iter().find_map(|pid| {
+        let process = root.join(pid.to_string());
+        process
+            .is_dir()
+            .then(|| process.join(format!("task/{pid}/children")).is_file())
+    })
+}
+
+/// The processes below `roots` in a `/proc` directory, as [`walk`] gives
+/// them. It reads the `children` files of the processes it visits, or, on a
+/// kernel without them, every process's `stat` once.
+pub fn procfs_below(root: &Path, roots: &[u32]) -> Vec<u32> {
+    match has_children_files(root, roots) {
+        Some(true) => walk(roots, |pid| procfs_task_children(root, pid)),
+        Some(false) => {
+            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (pid, stat) in procfs_processes(root) {
+                children.entry(stat.parent).or_default().push(pid);
+            }
+            walk(roots, |pid| children.remove(&pid).unwrap_or_default())
+        }
+        None => Vec::new(),
+    }
 }
 
 /// `/proc/<pid>/smaps_rollup`, in bytes.
@@ -509,12 +639,13 @@ Threads:\t9
         assert_eq!(parse_stat("4242 (quip) S 1"), None);
     }
 
-    /// A `/proc` directory with captured files.
+    /// A `/proc` directory with captured files, from a kernel without
+    /// `task/<tid>/children` files.
     fn procfs() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let process = |pid: u32, command: &str, parent: u32, rollup: bool| {
             let directory = root.path().join(pid.to_string());
-            fs::create_dir(&directory).unwrap();
+            fs::create_dir_all(directory.join("task").join(pid.to_string())).unwrap();
             fs::write(directory.join("status"), STATUS).unwrap();
             fs::write(directory.join("stat"), stat(pid, command, parent, 250, 75)).unwrap();
             if rollup {
@@ -529,6 +660,87 @@ Threads:\t9
         fs::create_dir(root.path().join("self")).unwrap();
         fs::write(root.path().join("uptime"), "1.0 1.0\n").unwrap();
         root
+    }
+
+    /// [`procfs`] from a kernel with `children` files. Process 4242's
+    /// second thread started 4301. Process 5000 names 4242 as its parent
+    /// but is in no `children` file, so a walk that finds it read every
+    /// process's `stat` instead.
+    fn procfs_with_children_files() -> tempfile::TempDir {
+        let root = procfs();
+        let children = |pid: u32, tid: u32, children: &str| {
+            let task = root.path().join(format!("{pid}/task/{tid}"));
+            fs::create_dir_all(&task).unwrap();
+            fs::write(task.join("children"), children).unwrap();
+        };
+        children(1, 1, "4242 ");
+        children(4242, 4242, "4300 ");
+        children(4242, 4250, "4301 ");
+        children(4300, 4300, "");
+        children(4301, 4301, "4400 ");
+        children(4400, 4400, "");
+        stray(root.path());
+        root
+    }
+
+    fn stray(root: &Path) {
+        let stray = root.join("5000");
+        fs::create_dir_all(stray.join("task/5000")).unwrap();
+        fs::write(stray.join("stat"), stat(5000, "stray", 4242, 1, 1)).unwrap();
+    }
+
+    #[test]
+    fn trees_are_walked_once_through_children_files_or_one_pass_over_stat() {
+        let scanned = procfs();
+        stray(scanned.path());
+        for (root, below) in [
+            (scanned, vec![4300, 4301, 5000, 4400]),
+            (procfs_with_children_files(), vec![4300, 4301, 4400]),
+        ] {
+            let root = root.path();
+            // Parents before their children.
+            assert_eq!(procfs_below(root, &[4242]), below);
+            // A root inside another root's subtree is walked once and not
+            // listed below them.
+            let mut overlapping = procfs_below(root, &[4301, 4242, 4242]);
+            overlapping.sort_unstable();
+            let mut expected: Vec<u32> = below.into_iter().filter(|pid| *pid != 4301).collect();
+            expected.sort_unstable();
+            assert_eq!(overlapping, expected);
+            assert_eq!(procfs_below(root, &[4400]), [] as [u32; 0]);
+            assert_eq!(procfs_below(root, &[9999]), [] as [u32; 0]);
+            assert_eq!(procfs_below(root, &[9999, 4301]), [4400]);
+        }
+        let root = procfs_with_children_files();
+        assert_eq!(procfs_task_children(root.path(), 4242), [4300, 4301]);
+        assert_eq!(procfs_task_children(root.path(), 9999), [] as [u32; 0]);
+        assert_eq!(
+            procfs_cpu_time(root.path(), 4242, 100),
+            Some(Duration::from_millis(3_250))
+        );
+        // Only `stat` is read: process 5000 has no `status`.
+        assert_eq!(
+            procfs_cpu_time(root.path(), 5000, 100),
+            Some(Duration::from_millis(20))
+        );
+        assert_eq!(procfs_cpu_time(root.path(), 9999, 100), None);
+        assert_eq!(procfs_cpu_time(root.path(), 4242, 0), None);
+    }
+
+    #[test]
+    fn a_walk_asks_each_process_for_its_children_once() {
+        // 1 -> 2 -> 3, 1 -> 4, and 3 lists 1 again.
+        let tree: HashMap<u32, Vec<u32>> =
+            HashMap::from([(1, vec![2, 4]), (2, vec![3]), (3, vec![1]), (4, vec![])]);
+        let mut asked = Vec::new();
+        let below = walk(&[2, 1, 2], |pid| {
+            asked.push(pid);
+            tree.get(&pid).cloned().unwrap_or_default()
+        });
+        assert_eq!(below, [3, 4]);
+        asked.sort_unstable();
+        assert_eq!(asked, [1, 2, 3, 4]);
+        assert_eq!(walk(&[], |_| vec![1]), [] as [u32; 0]);
     }
 
     #[test]
