@@ -6,7 +6,7 @@ use quip_runtime::{
 use quip_test_support::{
     ledger::EffectLedger,
     mcp::{CallBehavior, StdioScript},
-    script::pids,
+    script,
 };
 
 const NOTE_TOOL: &str = "mcp__notes__write_note";
@@ -227,7 +227,7 @@ async fn configured_mcp_journals_results_and_fences_advertised_tools_after_disab
         notes_calls(&fixture),
         ["write_note chat-one", "write_note chat-two"]
     );
-    let ids = pids(&fixture.cwd.join("process-ids"));
+    let ids = script::pids(&fixture.cwd.join("process-ids"));
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
     daemon.stop().await;
