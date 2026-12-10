@@ -470,8 +470,11 @@ impl Supervisor {
         if !ephemeral && !self.stopping {
             // Agents whose mail this run left unread hear that it is held.
             let engine_available = self.engine_available();
+            let paused_root = self.coordination.settings().mail.paused_root;
             self.journal
-                .call(move |store| store.notify_held_senders(id, engine_available, crate::now_ms()))
+                .call(move |store| {
+                    store.notify_held_senders(id, engine_available, paused_root, crate::now_ms())
+                })
                 .await
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
         }

@@ -1137,3 +1137,58 @@ fn stopping_a_fresh_answer_run_completes_it() {
         AgentClaim::Idle
     );
 }
+
+/// A root the user paused tells the senders of its unread mail that it is
+/// held, unless one-turn answers are on: then an answer run reads it.
+#[test]
+fn a_one_turn_root_sends_no_held_notices() {
+    for (paused_root, notices) in [(PausedRootMail::Hold, 1), (PausedRootMail::OneTurn, 0)] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let (child, _, actor) = running(&mut fixture);
+        let root_lease = fixture.run(root, fixture.branch);
+        fixture
+            .operation(
+                actor,
+                &send(child.id, root, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap();
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::RequestRunPause { lease: root_lease }),
+                8,
+            )
+            .unwrap();
+        run_state(&mut fixture, root_lease, RunState::Paused);
+        fixture
+            .store
+            .notify_held_senders(root_lease.run_id, true, paused_root, 9)
+            .unwrap();
+        let held = fixture
+            .store
+            .read_agent_inbox(child.id, 0, 64)
+            .unwrap()
+            .into_iter()
+            .filter(|envelope| {
+                matches!(
+                    envelope.context.as_ref().and_then(|c| c.event.as_ref()),
+                    Some(MailEvent::Held {
+                        reason: HoldReason::UserPaused,
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert_eq!(held, notices, "{paused_root:?}");
+        let claim = fixture
+            .store
+            .try_claim_agent_turn_with(root, "fixture-qwen", paused_root, 10)
+            .unwrap();
+        assert_eq!(
+            matches!(claim, AgentClaim::Started(_)),
+            paused_root == PausedRootMail::OneTurn,
+            "{claim:?}"
+        );
+    }
+}

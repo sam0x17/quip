@@ -546,6 +546,7 @@ pub(in crate::agents) fn hold_reason(
     c: &Connection,
     id: SessionId,
     engine_available: bool,
+    paused_root: PausedRootMail,
 ) -> Result<Option<HoldReason>> {
     let live = commands::live_run(c, id)?;
     if live
@@ -568,9 +569,11 @@ pub(in crate::agents) fn hold_reason(
                 [run.id.to_string()],
                 |row| row.get::<_, bool>(0),
             )?;
-        if !resumes {
+        let paused = run.pause_requested || run.state == RunState::Paused;
+        // A root the user paused answers in one turn when that is on.
+        if !resumes && !(paused && paused_root == PausedRootMail::OneTurn) {
             return Ok(Some(match run.state {
-                _ if run.pause_requested || run.state == RunState::Paused => HoldReason::UserPaused,
+                _ if paused => HoldReason::UserPaused,
                 RunState::Blocked if commands::session_has_unknown(c, id)? => {
                     HoldReason::UnknownEffect
                 }
@@ -595,13 +598,14 @@ pub(in crate::agents) fn notify_held(
     limits: &MailLimits,
     run: RunId,
     engine_available: bool,
+    paused_root: PausedRootMail,
     now: TimestampMs,
 ) -> Result<()> {
     if !schema_available(c)? {
         return Ok(());
     }
     let id = crate::run(c, run)?.session_id;
-    let Some(reason) = hold_reason(c, id, engine_available)? else {
+    let Some(reason) = hold_reason(c, id, engine_available, paused_root)? else {
         return Ok(());
     };
     let rows: Vec<(String, String)> = {

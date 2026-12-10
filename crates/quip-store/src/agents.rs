@@ -554,10 +554,12 @@ impl Store {
 
     /// Tell the agents whose mail to the session of `run_id` is unread that
     /// it is held, if the run left the session in a state that holds mail.
+    /// `paused_root` says whether a root the user paused holds its mail.
     pub fn notify_held_senders(
         &mut self,
         run_id: RunId,
         engine_available: bool,
+        paused_root: PausedRootMail,
         now: TimestampMs,
     ) -> Result<()> {
         sql_integer(now)?;
@@ -565,7 +567,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        answers::notify_held(&tx, &limits, run_id, engine_available, now)?;
+        answers::notify_held(&tx, &limits, run_id, engine_available, paused_root, now)?;
         tx.commit()?;
         Ok(())
     }
