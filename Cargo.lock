@@ -1880,6 +1880,8 @@ dependencies = [
  "lzma-rust2",
  "plist",
  "quip-agent",
+ "quip-external-config",
+ "quip-external-session",
  "quip-models",
  "quip-store",
  "quip-tools",

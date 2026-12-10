@@ -10,6 +10,7 @@ mod doctor_cli;
 mod engine_cli;
 mod exit;
 mod extension_cli;
+mod external_cli;
 mod goal_cli;
 mod mcp_cli;
 mod migration_cli;
@@ -394,6 +395,11 @@ enum SessionAction {
         #[arg(long)]
         cwd: Option<PathBuf>,
     },
+    /// Claude Code sessions and Codex threads on this machine.
+    External {
+        #[command(subcommand)]
+        command: external_cli::ExternalAction,
+    },
 }
 
 /// Errors can carry text from files and peers. Escape control characters other
@@ -478,6 +484,13 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }) = &arguments.command
     {
         return migration_cli::inventory(source);
+    }
+    // External stores are read by this client; no daemon or Quip state is needed.
+    if let Some(Action::Session {
+        command: SessionAction::External { command },
+    }) = &arguments.command
+    {
+        return external_cli::run(command).await;
     }
     if let Some(Action::Model { command }) = &arguments.command {
         let config = match arguments.config_dir {
@@ -1012,7 +1025,9 @@ async fn session_action(
             before: None,
             limit,
         },
-        SessionAction::Export { .. } | SessionAction::Import { .. } => {
+        SessionAction::Export { .. }
+        | SessionAction::Import { .. }
+        | SessionAction::External { .. } => {
             unreachable!("transfers are handled before request dispatch")
         }
     })

@@ -4,7 +4,7 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
-Eight Cargo packages establish the planned boundaries: types, store, models, tools, agent, runtime, TUI, and CLI. A ninth workspace package, `examples/hello-extension`, is a native extension example. Shared metadata uses Rust 2024, MSRV 1.89, a pinned 1.100.0 development compiler, MIT licensing, and author `sam0x17`. Every package has `publish = false`. The TUI uses only the runtime client and shared types; it owns no inference or tool execution.
+Ten Cargo packages establish the planned boundaries: types, store, models, tools, agent, runtime, TUI, CLI, and two pure leaf crates for conversation interchange, `quip-external-session` (Claude Code and Codex session formats and discovery) and `quip-external-config` (what each CLI would resolve, without reading credentials). An eleventh workspace package, `examples/hello-extension`, is a native extension example. Shared metadata uses Rust 2024, MSRV 1.89, a pinned 1.100.0 development compiler, MIT licensing, and author `sam0x17`. Every package has `publish = false`. The TUI uses only the runtime client and shared types; it owns no inference or tool execution.
 
 The development daemon owns a SQLite journal through a dedicated worker. It exposes private Unix-socket IPC for session creation, rename, immutable conversation nodes, run/tool state, mailbox records, and paged audit queries. Successful command receipts make retries idempotent; separate metadata, context, and mail revisions avoid treating unrelated changes as the same operation. Recovery fences interrupted actors and preserves uncertain tool outcomes for reconciliation.
 

@@ -1,0 +1,333 @@
+//! Client side of conversation interchange with Claude Code and Codex.
+//!
+//! The client reads external session stores itself; the daemon never opens
+//! those paths. Listing needs no Claude Code or Codex configuration beyond
+//! the store directory, so a broken or legacy config file never affects it.
+
+pub use quip_external_config::{DirSource, EnvView, HomeError, Notice, PathLabel};
+
+use quip_external_config::{RealFs, claude, codex, label};
+use quip_external_session::{
+    DiscoveryLimits, Scope,
+    claude::{discover as claude_discover, summary::TitleSource},
+    codex::discover::{self as codex_discover, CodexTitleSource},
+};
+use serde::Serialize;
+use std::{fmt, io, path::PathBuf};
+
+/// The external agents Quip can read and write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalAgent {
+    ClaudeCode,
+    Codex,
+}
+
+impl ExternalAgent {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+/// Which sessions to list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalListScope {
+    /// Sessions recorded in this folder.
+    Cwd(PathBuf),
+    /// Every session in the store.
+    All,
+}
+
+/// `quip session external list` options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalListOptions {
+    pub agent: ExternalAgent,
+    pub scope: ExternalListScope,
+    /// Codex only: also walk `archived_sessions/`.
+    pub include_archived: bool,
+    pub limit: usize,
+}
+
+/// One listed external session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExternalSessionRow {
+    /// The Claude session id or the Codex thread id.
+    pub session_id: String,
+    pub title: Option<String>,
+    /// `custom_title`, `ai_title`, `last_prompt`, `summary`, `thread_name`
+    /// or `first_prompt`.
+    pub title_source: Option<&'static str>,
+    /// The folder recorded in the transcript.
+    pub cwd: Option<String>,
+    pub git_branch: Option<String>,
+    /// The absolute path, usable as `quip session import PATH`.
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified_ms: u64,
+    pub archived: bool,
+    /// A `.jsonl.zst` rollout, listed from its name and the session index.
+    pub compressed: bool,
+    /// Codex: `cli`, `vscode`, `exec`, … Claude: the entrypoint.
+    pub source: Option<String>,
+    pub model_provider: Option<String>,
+    /// The Claude Code or Codex version that wrote it.
+    pub version: Option<String>,
+}
+
+/// The result of a listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExternalSessionListing {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub from: ExternalAgent,
+    /// The store directory, with `HOME` shortened to `~`.
+    pub store: PathLabel,
+    pub store_source: DirSource,
+    /// The canonical folder for a folder-scoped listing.
+    pub cwd: Option<PathBuf>,
+    pub include_archived: bool,
+    pub sessions: Vec<ExternalSessionRow>,
+    /// More sessions matched than the limit, or a walk bound was reached.
+    pub truncated: bool,
+    pub notices: Vec<Notice>,
+}
+
+/// Why a listing could not run.
+#[derive(Debug)]
+pub enum ExternalListError {
+    /// The store directory does not exist.
+    StoreMissing {
+        agent: ExternalAgent,
+        dir: PathLabel,
+        source: DirSource,
+    },
+    /// No home directory, or `CODEX_HOME` names no directory.
+    Home(HomeError),
+    /// The folder to list does not exist.
+    CwdMissing { path: PathBuf, kind: io::ErrorKind },
+    /// The store could not be read.
+    Io { dir: PathLabel, kind: io::ErrorKind },
+}
+
+impl ExternalListError {
+    /// The store (or `CODEX_HOME`) is not there: exit code 7.
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::StoreMissing { .. } | Self::Home(HomeError::CodexHomeMissing { .. })
+        )
+    }
+
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::StoreMissing { .. } => "store.missing",
+            Self::Home(error) => error.reason(),
+            Self::CwdMissing { .. } => "cwd.missing",
+            Self::Io { .. } => "store.unreadable",
+        }
+    }
+}
+
+impl fmt::Display for ExternalListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StoreMissing { agent, dir, source } => {
+                let variable = match agent {
+                    ExternalAgent::ClaudeCode => "CLAUDE_CONFIG_DIR",
+                    ExternalAgent::Codex => "CODEX_HOME",
+                };
+                let origin = match source {
+                    DirSource::Variable => format!("from {variable}"),
+                    DirSource::HomeDefault => format!("{variable} is not set"),
+                };
+                write!(
+                    f,
+                    "{} data not found at {dir} ({origin}).",
+                    agent.display_name()
+                )
+            }
+            Self::Home(error) => error.fmt(f),
+            Self::CwdMissing { path, kind } => {
+                write!(f, "cannot use the folder {} ({kind})", path.display())
+            }
+            Self::Io { dir, kind } => write!(f, "cannot read {dir} ({kind})"),
+        }
+    }
+}
+
+impl std::error::Error for ExternalListError {}
+
+impl From<HomeError> for ExternalListError {
+    fn from(error: HomeError) -> Self {
+        Self::Home(error)
+    }
+}
+
+/// Lists Claude Code sessions or Codex threads, newest first. `env` is the
+/// client's environment; only `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`
+/// are read from it.
+pub fn list_external_sessions(
+    env: &EnvView,
+    options: &ExternalListOptions,
+) -> Result<ExternalSessionListing, ExternalListError> {
+    let (store, store_source) = match options.agent {
+        ExternalAgent::ClaudeCode => {
+            let dir = claude::config_dir(env)?;
+            (dir.path, dir.source)
+        }
+        ExternalAgent::Codex => {
+            let home = codex::home(env, &RealFs)?;
+            (home.path, home.source)
+        }
+    };
+    let store_label = label(&store, env);
+    if !store.is_dir() {
+        return Err(ExternalListError::StoreMissing {
+            agent: options.agent,
+            dir: store_label,
+            source: store_source,
+        });
+    }
+    let cwd =
+        match &options.scope {
+            ExternalListScope::Cwd(path) => Some(std::fs::canonicalize(path).map_err(|error| {
+                ExternalListError::CwdMissing {
+                    path: path.clone(),
+                    kind: error.kind(),
+                }
+            })?),
+            ExternalListScope::All => None,
+        };
+    let scope = cwd.clone().map_or(Scope::All, Scope::Cwd);
+    let limit = options.limit.max(1);
+    let limits = DiscoveryLimits::default();
+    let io_error = |kind: io::ErrorKind| ExternalListError::Io {
+        dir: store_label.clone(),
+        kind,
+    };
+    let mut notices = Vec::new();
+    let (sessions, truncated) = match options.agent {
+        ExternalAgent::ClaudeCode => {
+            let listing = claude_discover::list(&store, &scope, limit, limits).map_err(
+                |error| match error {
+                    claude_discover::ListError::Slug(_) => ExternalListError::CwdMissing {
+                        path: cwd.clone().unwrap_or_default(),
+                        kind: io::ErrorKind::InvalidData,
+                    },
+                    claude_discover::ListError::Io(error) => io_error(error.kind()),
+                },
+            )?;
+            unreadable_notice(&mut notices, listing.unreadable);
+            let rows = listing.sessions.into_iter().map(claude_row).collect();
+            (rows, listing.truncated)
+        }
+        ExternalAgent::Codex => {
+            let listing =
+                codex_discover::list(&store, &scope, options.include_archived, limit, limits)
+                    .map_err(|error| io_error(error.kind()))?;
+            if listing.unmatched_compressed > 0 {
+                notices.push(Notice {
+                    code: "codex.compressed_unmatched",
+                    text: format!(
+                        "{} compressed rollouts were not checked against this folder; pass --all to list them.",
+                        listing.unmatched_compressed
+                    ),
+                });
+            }
+            if listing.index_truncated {
+                notices.push(Notice {
+                    code: "codex.index_truncated",
+                    text: "session_index.jsonl is large; names were read from its most recent rows only."
+                        .to_owned(),
+                });
+            }
+            unreadable_notice(&mut notices, listing.unreadable);
+            let rows = listing.sessions.into_iter().map(codex_row).collect();
+            (rows, listing.truncated)
+        }
+    };
+    Ok(ExternalSessionListing {
+        kind: "external_session_list",
+        from: options.agent,
+        store: store_label,
+        store_source,
+        cwd,
+        include_archived: options.include_archived,
+        sessions,
+        truncated,
+        notices,
+    })
+}
+
+fn unreadable_notice(notices: &mut Vec<Notice>, unreadable: u32) {
+    if unreadable > 0 {
+        notices.push(Notice {
+            code: "store.unreadable_files",
+            text: format!("{unreadable} files could not be read and were skipped."),
+        });
+    }
+}
+
+fn claude_row(listed: claude_discover::ClaudeListed) -> ExternalSessionRow {
+    let summary = listed.summary;
+    let (title, title_source) = match summary.title {
+        Some((title, source)) => (
+            Some(title),
+            Some(match source {
+                TitleSource::CustomTitle => "custom_title",
+                TitleSource::AiTitle => "ai_title",
+                TitleSource::LastPrompt => "last_prompt",
+                TitleSource::Summary => "summary",
+                TitleSource::FirstPrompt => "first_prompt",
+            }),
+        ),
+        None => (None, None),
+    };
+    ExternalSessionRow {
+        session_id: listed.file.session_id,
+        title,
+        title_source,
+        cwd: summary.cwd,
+        git_branch: summary.git_branch,
+        path: listed.file.path,
+        bytes: listed.file.size,
+        modified_ms: listed.file.modified_ms,
+        archived: false,
+        compressed: false,
+        source: summary.entrypoint,
+        model_provider: None,
+        version: summary.version,
+    }
+}
+
+fn codex_row(listed: codex_discover::CodexListed) -> ExternalSessionRow {
+    let summary = listed.summary;
+    let (title, title_source) = match listed.title {
+        Some((title, source)) => (
+            Some(title),
+            Some(match source {
+                CodexTitleSource::ThreadName => "thread_name",
+                CodexTitleSource::FirstPrompt => "first_prompt",
+            }),
+        ),
+        None => (None, None),
+    };
+    ExternalSessionRow {
+        session_id: listed.file.name.thread_id,
+        title,
+        title_source,
+        cwd: summary.cwd,
+        git_branch: summary.git_branch,
+        path: listed.file.path,
+        bytes: listed.file.size,
+        modified_ms: listed.file.modified_ms,
+        archived: listed.file.archived,
+        compressed: listed.file.name.compressed,
+        source: summary.source,
+        model_provider: summary.model_provider,
+        version: summary.cli_version,
+    }
+}

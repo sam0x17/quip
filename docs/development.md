@@ -694,6 +694,57 @@ Current limits:
   scripts. Its tree filters hide entries but keep the full tree's indentation,
   and its sidebar opens with a toggle on narrow screens.
 
+### Claude Code and Codex sessions
+
+```sh
+quip session external list --from claude                 # sessions recorded here
+quip session external list --from codex --cwd ~/project
+quip session external list --from codex --all --include-archived --json
+```
+
+`quip session external list` shows Claude Code sessions or Codex threads,
+newest first, without a daemon. `--from` takes `claude` (or `claude-code`) or
+`codex`. By default it lists sessions recorded in the current folder; `--cwd`
+names another folder and `--all` lists the whole store. `--limit` caps the rows
+(50 by default, at most 10,000), and `--include-archived` adds Codex's
+`archived_sessions/`. `--json` prints one `external_session_list` object whose
+rows give the session or thread ID, title and its source, recorded folder, git
+branch, absolute path, size, modification time, whether the file is archived
+or compressed, the Codex source and provider, and the writing version.
+
+The stores are `$CLAUDE_CONFIG_DIR` or `~/.claude`, and `$CODEX_HOME` or
+`~/.codex`. A missing store exits 7, as does a `CODEX_HOME` that names no
+directory, which Codex refuses too. Listing reads no Claude Code or Codex
+settings, so a broken or legacy config file does not affect it.
+
+Claude Code sessions live in `projects/<slug>/<id>.jsonl`, where the slug is
+the folder's real path in NFC with every character outside `[A-Za-z0-9]`
+replaced by `-` (two for a character outside the Basic Multilingual Plane).
+Slugs longer than 200 characters get a hash suffix Quip cannot compute, so
+Quip searches the existing directories with the same 200-character prefix and
+keeps the sessions whose recorded folder matches. Titles follow Claude Code's
+order: custom title, AI title, last prompt, summary, first prompt. Subagent
+transcripts are skipped. Codex threads live in
+`sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`. Titles come from
+`session_index.jsonl`, else the first prompt that is not injected context.
+Subagent threads are hidden. Compressed `.jsonl.zst` rollouts are listed from
+the file name and the index without being opened, so a folder listing cannot
+place them and says how many it left out.
+
+Listing reads at most 64 KiB from each end of a file (256 KiB at the start of a
+Codex rollout), ignores a cut or half-written line, never follows a symlink
+inside a store, and deserializes only the fields it shows. Two crates hold
+this code with no Tokio, HTTP or clock: `quip-external-session` (formats,
+slugs, discovery and scans) and `quip-external-config` (what each CLI would
+resolve, through allowlists that never read credential keys; later commands
+use it). The CLI calls them through `quip_runtime::interchange_client`.
+
+Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
+stand-ins that answer only `claude --version`, `codex --version` and
+`codex debug models --bundled`, the only commands Quip may spawn. They log
+their arguments and home to `$FAKE_CLI_LOG` and fail unless the home is a
+fresh, empty directory.
+
 ### Persistent goals
 
 Use `quip session list` to find the chat ID, then set an objective and any

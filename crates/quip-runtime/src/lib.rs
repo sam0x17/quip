@@ -23,6 +23,8 @@ mod ephemeral;
 mod execution;
 #[cfg(feature = "server")]
 mod extensions;
+#[cfg(feature = "client")]
+pub mod interchange_client;
 #[cfg(feature = "server")]
 mod journal;
 #[cfg(feature = "server")]
