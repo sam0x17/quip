@@ -566,29 +566,14 @@ impl LlamaConfig {
 
         symlink(parent, root.join("weights"))?;
         symlink(&projector, root.join("projector.gguf"))?;
-        // Every layer goes to the GPU and llama.cpp's fit logic stays off, so
-        // a model and context that do not fit fail to load instead of moving
-        // tensors to the CPU without a report. Placement is still checked
-        // after each load.
-        let compute = if device.is_some() {
-            "device = CUDA0\nn-gpu-layers = all\nfit = off\n"
-        } else {
-            "device = none\nngl = 0\n"
-        };
-        // Sleep keeps the child process and its CUDA context resident. Quip's
-        // idle controller unloads the model through the router instead.
-        let model = format!(
-            "version = 1\n[{}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n",
-            self.model_id
+        let preset = PresetText::new(
+            &self.model_id,
+            weight_name,
+            self.context_tokens,
+            self.output_tokens,
+            device.is_some(),
         );
-        let limits = format!(
-            "ctx-size = {}\npredict = {}\n",
-            self.context_tokens, self.output_tokens
-        );
-        let runtime =
-            format!("sleep-idle-seconds = -1\nlazy-mode = auto\nspec-type = none\n{compute}");
-        let preset = format!("{model}{limits}{runtime}");
-        private_file(&root.join("models.ini"))?.write_all(preset.as_bytes())?;
+        private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
         let projector_name = projector
             .file_name()
             .and_then(|name| name.to_str())
@@ -596,8 +581,8 @@ impl LlamaConfig {
         let preset_digest = PresetKey {
             backend: &self.backend,
             device: device.map(|device| (device.uuid.as_str(), device.driver.as_str())),
-            model: &model,
-            runtime: &runtime,
+            model: &preset.model,
+            runtime: &preset.runtime,
             router_arguments: &ROUTER_ARGUMENTS,
             placement: self.placement,
             files: [
@@ -642,6 +627,82 @@ impl LlamaConfig {
             preset_digest,
         })
     }
+}
+
+/// The router preset's sections: the model and its files, the context and
+/// output limits, and the runtime and placement keys.
+struct PresetText {
+    model: String,
+    limits: String,
+    runtime: String,
+}
+
+impl PresetText {
+    fn new(model_id: &str, weight_name: &str, context: u32, output: u32, gpu: bool) -> Self {
+        // Every layer goes to the GPU and llama.cpp's fit logic stays off, so
+        // a model and context that do not fit fail to load instead of moving
+        // tensors to the CPU without a report. Placement is still checked
+        // after each load.
+        let compute = if gpu {
+            "device = CUDA0\nn-gpu-layers = all\nfit = off\n"
+        } else {
+            "device = none\nngl = 0\n"
+        };
+        // Sleep keeps the child process and its CUDA context resident. Quip's
+        // idle controller unloads the model through the router instead.
+        Self {
+            model: format!(
+                "version = 1\n[{model_id}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n"
+            ),
+            limits: format!("ctx-size = {context}\npredict = {output}\n"),
+            runtime: format!(
+                "sleep-idle-seconds = -1\nlazy-mode = auto\nspec-type = none\n{compute}"
+            ),
+        }
+    }
+
+    fn text(&self) -> String {
+        format!("{}{}{}", self.model, self.limits, self.runtime)
+    }
+}
+
+/// A digest of the launch settings that change what a GPU worker allocates,
+/// for the capacity profile's backend revision: the preset without
+/// `ctx-size` and `predict`, which the capacity receipt decides, the router's
+/// arguments, the per-image token limit, and where full offload puts the
+/// pinned weights and projector.
+pub(crate) fn capacity_preset_digest(entry: &quip_models::catalog::CatalogEntry) -> String {
+    let files = quip_models::catalog::linux_model_files(entry);
+    // The limits are placeholders; the digest leaves them out.
+    let preset = PresetText::new(entry.id, files.weights, 32_768, 1_024, true);
+    capacity_digest(
+        &preset.text(),
+        WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+    )
+}
+
+fn capacity_digest(preset: &str, placement: WeightPlacement) -> String {
+    let keys: Vec<&str> = preset
+        .lines()
+        .filter(|line| {
+            let key = line.split('=').next().unwrap_or_default().trim();
+            !matches!(key, "ctx-size" | "predict")
+        })
+        .collect();
+    let placement = format!(
+        "{} {} {}",
+        placement.gpu_bytes, placement.host_bytes, placement.projector_bytes
+    );
+    let images = quip_models::vision::ImageTokenProfile::Qwen4LlamaCpp
+        .unknown_image_tokens()
+        .to_string();
+    crate::capacity::digest(&[
+        "quip-llama-capacity-preset-v1",
+        &keys.join("\n"),
+        &ROUTER_ARGUMENTS.join(" "),
+        &images,
+        &placement,
+    ])
 }
 
 /// Everything apart from the context and output sizes that changes what the

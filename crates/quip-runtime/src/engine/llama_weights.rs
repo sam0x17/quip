@@ -31,8 +31,41 @@ pub fn verified_model_path(
     model: &str,
     weights: &Path,
 ) -> Result<PathBuf, LlamaWeightsError> {
+    verified_weights(config, model, weights).map(|verified| verified.directory)
+}
+
+/// A verified GGUF directory and the quantization tier its receipt records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedWeights {
+    pub directory: PathBuf,
+    /// The weights' quantization, such as `Q3_K_M`.
+    pub tier: &'static str,
+}
+
+/// Check a previously verified directory without rereading model data and
+/// name the quantization tier of the pin its receipt matches.
+pub fn verified_weights(
+    config: &Path,
+    model: &str,
+    weights: &Path,
+) -> Result<VerifiedWeights, LlamaWeightsError> {
     let (pin, manifest) = model_manifest(model)?;
-    verified_model::verified_model_path(config, weights, pin, &manifest)
+    let directory = verified_model::verified_model_path(config, weights, pin, &manifest)?;
+    // The receipt records the pin's quantization, and only a receipt equal
+    // to the pin verifies. Each downloadable tier has its own pin.
+    let ModelFormat::Gguf {
+        weights_quantization,
+        ..
+    } = pin.format
+    else {
+        return Err(LlamaWeightsError::Invalid(
+            "the GGUF pin has no quantization",
+        ));
+    };
+    Ok(VerifiedWeights {
+        directory,
+        tier: weights_quantization,
+    })
 }
 
 fn model_manifest(model: &str) -> Result<(ModelPin, ArtifactManifest), LlamaWeightsError> {

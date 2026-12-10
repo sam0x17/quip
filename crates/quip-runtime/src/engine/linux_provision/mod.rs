@@ -168,6 +168,22 @@ pub fn environment_identity() -> String {
     Pins::identity()
 }
 
+/// Identifies the pinned llama.cpp server and its GGML libraries.
+pub fn binary_identity() -> String {
+    component_identity(pins::Format::Oci)
+}
+
+/// Identifies the pinned CUDA user-space libraries.
+pub fn runtime_identity() -> String {
+    component_identity(pins::Format::Deb)
+}
+
+fn component_identity(kind: pins::Format) -> String {
+    // The catalog is compiled in and checked by tests, so a load failure means
+    // a broken build; the whole-catalog digest still names it.
+    Pins::load().map_or_else(|_| Pins::identity(), |pins| pins.component_identity(kind))
+}
+
 /// Locate a published generation without downloading anything. Check its files'
 /// identities and timestamps against the post-verification receipt.
 pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError> {

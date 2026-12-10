@@ -230,6 +230,54 @@ fn the_vram_records_key_covers_the_runtime_keys_router_arguments_and_placement()
 }
 
 #[test]
+fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
+    let placement = WeightPlacement {
+        gpu_bytes: 17_157_345_792,
+        host_bytes: 12_071_609_728,
+        projector_bytes: 899_263_424,
+    };
+    let preset = |context, output| {
+        PresetText::new("local-qwen4", "model.Q3_K_M.gguf", context, output, true).text()
+    };
+    let base = capacity_digest(&preset(32_768, 1_024), placement);
+    // A change here invalidates every Linux receipt.
+    assert_eq!(
+        base,
+        "sha256:7d4c8b86165ba736da0946c8ba59ec7eea83e05589d179129c4a4deee5d39f2c"
+    );
+    assert_eq!(base, capacity_digest(&preset(131_072, 4_096), placement));
+    let cpu = PresetText::new("local-qwen4", "model.Q3_K_M.gguf", 32_768, 1_024, false).text();
+    let tier = PresetText::new("local-qwen4", "model.Q4_K_M.gguf", 32_768, 1_024, true).text();
+    for changed in [
+        capacity_digest(&cpu, placement),
+        capacity_digest(&tier, placement),
+        capacity_digest(
+            &preset(32_768, 1_024).replace("fit = off", "fit = on"),
+            placement,
+        ),
+        capacity_digest(
+            &preset(32_768, 1_024),
+            WeightPlacement {
+                projector_bytes: 1,
+                ..placement
+            },
+        ),
+    ] {
+        assert_ne!(base, changed);
+    }
+
+    // The catalog's preset digest is stable and leaves out the placeholders.
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    let digest = capacity_preset_digest(entry);
+    assert!(
+        digest.starts_with("sha256:") && digest.len() == 71,
+        "{digest}"
+    );
+    assert_eq!(digest, capacity_preset_digest(entry));
+}
+
+#[test]
 fn the_cpu_fixture_profile_keeps_every_layer_off_the_gpu() {
     let root = private_temp();
     let config = fixture(root.path());

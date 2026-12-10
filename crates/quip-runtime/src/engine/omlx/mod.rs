@@ -12,6 +12,7 @@ mod verified_model;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub(crate) use config::capacity_preset_digest;
 pub(crate) use config::validate_preferences;
 pub use config::{OmlxConfig, PreparedOmlx};
 pub(crate) use managed::ManagedInference;

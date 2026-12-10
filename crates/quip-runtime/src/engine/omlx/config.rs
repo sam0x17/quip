@@ -155,6 +155,8 @@ impl OmlxConfig {
             let profile = model.mac_profile;
             let reasoning = profile.default_reasoning;
             let sampling = reasoning.sampling();
+            let capacity = capacity_settings(&profile);
+            let allocation = &capacity["model"];
             let mut options = serde_json::Map::new();
             let mut aliases = Vec::with_capacity(self.instances.get() as usize);
             for slot in 1..=self.instances.get() {
@@ -180,10 +182,10 @@ impl OmlxConfig {
                         "top_k": sampling.top_k,
                         "min_p": 0.0,
                         "repetition_penalty": 1.0,
-                        "mtp_enabled": profile.mtp_enabled,
-                        "mtp_adaptive_max_depth": 3,
+                        "mtp_enabled": allocation["mtp_enabled"],
+                        "mtp_adaptive_max_depth": allocation["mtp_adaptive_max_depth"],
                         "qwen4_ple_ssd_offload": qwen4_ple_ssd_offload,
-                        "turboquant_kv_enabled": false,
+                        "turboquant_kv_enabled": allocation["turboquant_kv_enabled"],
                         "chat_template_kwargs": {"reasoning_effort": reasoning.as_str()},
                     }),
                 );
@@ -196,16 +198,18 @@ impl OmlxConfig {
                 &json!({"version": 3, "models": options}),
             )?;
             let timeout = NonZeroU32::new(self.idle_timeout_seconds);
+            let mut cache_settings = capacity["cache"].clone();
+            cache_settings["ssd_cache_dir"] = json!(cache);
             write_json(
                 &stage,
                 "settings.json",
                 &json!({
                     "server": {"host": "127.0.0.1", "port": self.port.get(), "log_level": "info"},
                     "model": {"model_dirs": [model_path], "model_fallback": false},
-                    "scheduler": {"max_concurrent_requests": profile.inference_slots, "prefill_priority": "context"},
-                    "memory": {"prefill_memory_guard": true, "memory_guard_tier": "aggressive"},
+                    "scheduler": capacity["scheduler"],
+                    "memory": capacity["memory"],
                     "idle_timeout": {"idle_timeout_seconds": timeout},
-                    "cache": {"enabled": true, "hot_cache_max_size": "0", "ssd_cache_max_size": "64GB", "ssd_cache_dir": cache},
+                    "cache": cache_settings,
                     "auth": {"api_key": api_key, "skip_api_key_verification": false, "allow_unauthenticated_inference": false},
                     "huggingface": {"hf_cache_enabled": false},
                     "sampling": {"max_context_window": profile.context_tokens, "max_tokens": profile.max_output_tokens},
@@ -235,6 +239,32 @@ impl OmlxConfig {
             api_key,
         })
     }
+}
+
+/// Launch settings that change what oMLX allocates, apart from the context
+/// and output limits, which the capacity receipt decides: the scheduler, the
+/// memory guard, the caches, and each model's MTP and KV quantization. The
+/// stager writes these values, so the capacity digest follows any change.
+fn capacity_settings(profile: &quip_models::catalog::MacProfile) -> Value {
+    json!({
+        "scheduler": {"max_concurrent_requests": profile.inference_slots, "prefill_priority": "context"},
+        "memory": {"prefill_memory_guard": true, "memory_guard_tier": "aggressive"},
+        "cache": {"enabled": true, "hot_cache_max_size": "0", "ssd_cache_max_size": "64GB"},
+        "model": {"mtp_enabled": profile.mtp_enabled, "mtp_adaptive_max_depth": 3, "turboquant_kv_enabled": false},
+    })
+}
+
+/// A digest of [`capacity_settings`] and the per-image token limit, for the
+/// capacity profile's backend revision.
+pub(crate) fn capacity_preset_digest(entry: &quip_models::catalog::CatalogEntry) -> String {
+    let images = quip_models::vision::ImageTokenProfile::Qwen4Omlx
+        .unknown_image_tokens()
+        .to_string();
+    crate::capacity::digest(&[
+        "quip-omlx-capacity-preset-v1",
+        &capacity_settings(&entry.mac_profile).to_string(),
+        &images,
+    ])
 }
 
 pub(crate) fn validate_preferences(
@@ -399,6 +429,70 @@ mod tests {
             assert_eq!(slot["chat_template_kwargs"]["reasoning_effort"], "high");
         }
         assert_eq!(fs::read(weights.join("config.json")).unwrap(), b"{}\n");
+    }
+
+    #[test]
+    fn the_capacity_digest_covers_the_staged_allocation_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let prepared = fixture(root.path())
+            .stage(&state.join("digest"), 256 * GIB)
+            .unwrap();
+        let entry = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let capacity = capacity_settings(&entry.mac_profile);
+
+        // The stager writes exactly the digested values, in the same order.
+        let settings = read_json(prepared.base.join("settings.json"));
+        assert_eq!(settings["scheduler"], capacity["scheduler"]);
+        assert_eq!(settings["memory"], capacity["memory"]);
+        let mut cache = settings["cache"].clone();
+        let cache = cache.as_object_mut().unwrap();
+        assert!(cache.shift_remove("ssd_cache_dir").is_some());
+        assert_eq!(Value::Object(cache.clone()), capacity["cache"]);
+        let keys: Vec<&str> = settings["cache"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "enabled",
+                "hot_cache_max_size",
+                "ssd_cache_max_size",
+                "ssd_cache_dir"
+            ]
+        );
+        let models = read_json(prepared.base.join("model_settings.json"));
+        let slot = models["models"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        for (key, value) in capacity["model"].as_object().unwrap() {
+            assert_eq!(&slot[key], value, "{key}");
+        }
+
+        // A change here invalidates every Mac receipt.
+        let digest = capacity_preset_digest(entry);
+        assert_eq!(
+            digest,
+            "sha256:57e043fb19a9a7cbf67d492982cf742801049832992908cc569a85cfe32af181"
+        );
+        // The context and output limits are not digested.
+        let mut limits = *entry;
+        limits.mac_profile.context_tokens = 65_536;
+        limits.mac_profile.max_output_tokens = 4_096;
+        assert_eq!(capacity_preset_digest(&limits), digest);
+        let mut slots = *entry;
+        slots.mac_profile.inference_slots = 2;
+        let mut mtp = *entry;
+        mtp.mac_profile.mtp_enabled = true;
+        for changed in [slots, mtp] {
+            assert_ne!(capacity_preset_digest(&changed), digest);
+        }
     }
 
     #[test]

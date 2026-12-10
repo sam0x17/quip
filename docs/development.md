@@ -185,18 +185,29 @@ configuration or a stopped daemon exit with status 0 when all other checks pass.
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The
 effective ceiling is the smallest of the model limit, the backend's launch
-limit, and a capacity measurement for this host. Without a measurement, the
-configured limit applies. Measurements are receipts in the private state
-directory under `capacity/`, one per backend and model. Each records the
-largest stable context, its date, and the profile it applies to: a digest
-of the platform, memory, processor and GPU models, the backend release, the
-model weights, the instance count and PLE offload. The daemon ignores a
-receipt for a different host or profile, or one below the 16,384-token
-minimum, and the doctor reports a notice. The daemon reads settings and
-receipts when it starts. When the running daemon uses a different ceiling,
-the doctor reports a notice with both values. Quip does not run capacity
-measurements yet; until a probe writes a receipt, the configured limit is
-unmeasured.
+limit, a context pin, and a capacity measurement for this host. Without a
+measurement, the configured limit applies. Measurements are receipts in the
+private state directory under `capacity/`, one per backend and model. Each
+records the largest stable context, its date, and the profile it applies to:
+
+- the host: a digest of the platform, memory, and processor and GPU models,
+  plus the macOS major version and `iogpu.wired_limit_mb` on a Mac, or each
+  GPU's UUID and the NVIDIA driver version on Linux;
+- the backend release, with a digest of the launch settings that change what
+  the backend allocates, apart from the context and output sizes. For
+  llama.cpp it also names the server binary and the CUDA runtime;
+- the model weights and, for GGUF weights, the installed quantization tier;
+- the instance count and PLE offload.
+
+The daemon ignores a receipt for a different host or profile, or one below
+the 16,384-token minimum, and the doctor reports a notice that names the
+changed fields, such as `host and backend revision`. Receipts written before
+the macOS and driver facts joined the host digest are ignored the same way.
+An automatic instance count accepts a receipt measured with any count this
+host can run. The daemon reads settings and receipts when it starts. When the
+running daemon uses a different ceiling, the doctor reports a notice with both
+values. Quip does not run capacity measurements yet; until a probe writes a
+receipt, the configured limit is unmeasured.
 
 Capacity values in the settings file are pins, and a missing value is
 automatic. Quip does not measure capacity yet, so automatic values match

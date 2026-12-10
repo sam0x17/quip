@@ -523,7 +523,7 @@ fn check_context(
     paths: &RuntimePaths,
     live_context: Option<u64>,
 ) {
-    let Some(target) = CapacityTarget::for_settings(settings) else {
+    let Some(target) = CapacityTarget::for_installation(settings, &paths.config) else {
         return;
     };
     let capacity = target.resolve(&paths.state);

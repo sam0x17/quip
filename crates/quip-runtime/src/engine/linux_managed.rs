@@ -25,6 +25,8 @@ pub struct ManagedLlamaPlan {
     config_dir: PathBuf,
     state_dir: PathBuf,
     exec_helper: PathBuf,
+    /// The quantization tier of the weights verified at preflight.
+    tier: &'static str,
 }
 
 impl ManagedLlamaPlan {
@@ -48,19 +50,24 @@ impl ManagedLlamaPlan {
         let state_dir = paths.state.canonicalize()?;
         let catalog =
             catalog_entry(&managed.model).ok_or(SettingsError::Invalid("unknown Linux model"))?;
-        let plan = Self {
+        let mut plan = Self {
             settings: settings.clone(),
             managed: managed.clone(),
             catalog,
             config_dir,
             state_dir,
             exec_helper,
+            tier: quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION,
         };
-        plan.verified_inputs()?;
+        plan.tier = plan.verified_inputs()?.2;
         Ok(Some(plan))
     }
 
-    fn verified_inputs(&self) -> SettingsResult<(linux_provision::LinuxEnvironment, PathBuf)> {
+    /// The verified CUDA environment, the verified weights directory and the
+    /// weights' quantization tier.
+    fn verified_inputs(
+        &self,
+    ) -> SettingsResult<(linux_provision::LinuxEnvironment, PathBuf, &'static str)> {
         let environment = linux_provision::installed(&self.state_dir.join("llama-environments"))
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?
             .ok_or(SettingsError::Invalid(
@@ -70,10 +77,9 @@ impl ManagedLlamaPlan {
             .settings
             .model_storage
             .destination(&self.config_dir, self.catalog.id)?;
-        let weights =
-            llama_weights::verified_model_path(&self.config_dir, self.catalog.id, &location)
-                .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
-        Ok((environment, weights))
+        let weights = llama_weights::verified_weights(&self.config_dir, self.catalog.id, &location)
+            .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
+        Ok((environment, weights.directory, weights.tier))
     }
 
     pub(crate) async fn start(
@@ -85,7 +91,7 @@ impl ManagedLlamaPlan {
                 "managed llama.cpp preflight belongs to a different state or config directory",
             ));
         }
-        let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
+        let (environment, weights, tier) = self.verified_inputs().map_err(super::state_error)?;
         let lease_dir = paths.state.join("managed-llama");
         let work = lease_dir.join(format!("generation-{}", quip_types::CommandId::new()));
         Directory::create(&work).map_err(super::state_error)?;
@@ -108,7 +114,8 @@ impl ManagedLlamaPlan {
         // The healthy router holds the lease, so no earlier router can still
         // use an earlier generation.
         generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
-        let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
+        let mut config =
+            self.execution_with(engine.endpoint_config().map_err(super::state_error)?, tier)?;
         config.managed_inference = Some(ManagedInference::single(
             config.provider.clone(),
             engine.gate(),
@@ -117,6 +124,15 @@ impl ManagedLlamaPlan {
     }
 
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
+        self.execution_with(endpoint, self.tier)
+    }
+
+    /// `tier` is the verified weights' quantization tier.
+    fn execution_with(
+        &self,
+        endpoint: EndpointConfig,
+        tier: &str,
+    ) -> RuntimeResult<ExecutionConfig> {
         let mut config = ExecutionConfig::llama_with_endpoint(
             endpoint,
             self.catalog.id,
@@ -125,7 +141,7 @@ impl ManagedLlamaPlan {
             self.managed.configured_output_tokens(),
         )?;
         config.configure_chat_models("llama.cpp", [self.catalog.id]);
-        config.capacity_target = crate::capacity::CapacityTarget::llama(&self.managed);
+        config.capacity_target = crate::capacity::CapacityTarget::llama(&self.managed, tier);
         config.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut config, self.managed.replay_thinking);
