@@ -2978,6 +2978,39 @@ async fn ephemeral_and_deleted_chats_are_never_asked_about() {
 }
 
 #[tokio::test]
+async fn only_a_launch_into_a_chat_whose_directory_is_gone_draws_in_place() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let case = directory_case(true).await;
+        let shown_chat = case.daemon.lock().unwrap().chats[1].0.id;
+        let mut client = Client::connect(&case.worker.paths).await.unwrap();
+        let resume = |id| LaunchMode::Resume { session: Some(id) };
+        assert!(asks_at_launch(&mut client, &resume(case.gone.id)).await);
+        assert!(!asks_at_launch(&mut client, &resume(shown_chat)).await);
+        // An unknown chat, the picker and the other launches start as usual.
+        assert!(!asks_at_launch(&mut client, &resume(SessionId::new())).await);
+        assert!(!asks_at_launch(&mut client, &LaunchMode::Resume { session: None }).await);
+        let cwd = std::env::current_dir().unwrap();
+        assert!(!asks_at_launch(&mut client, &LaunchMode::Continue { cwd: cwd.clone() }).await);
+        assert!(
+            !asks_at_launch(
+                &mut client,
+                &LaunchMode::New {
+                    ephemeral: false,
+                    cwd,
+                    initial_prompt: None,
+                }
+            )
+            .await
+        );
+        // A deleted chat is left to the bind, which says so.
+        case.daemon.lock().unwrap().chats[0].0.archived = true;
+        assert!(!asks_at_launch(&mut client, &resume(case.gone.id)).await);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn leaving_an_ephemeral_chat_asks_before_binding_so_cancel_keeps_it() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut case = directory_case(false).await;

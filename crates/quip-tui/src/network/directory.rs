@@ -210,6 +210,28 @@ pub(super) fn fallback_directory(
         .or_else(|| process.and_then(|cwd| existing_directory(&cwd)))
 }
 
+/// Whether a launch straight into a chat will ask about its missing stored
+/// directory before showing it. Pi asks before its interface starts, so the
+/// client then draws in place on the main screen, as it does for the launch
+/// picker, and enters fullscreen only once a chat is shown. A chat that
+/// cannot be read in time launches as usual, and the worker still asks.
+pub(crate) async fn asks_at_launch(client: &mut Client, mode: &LaunchMode) -> bool {
+    let LaunchMode::Resume { session: Some(id) } = mode else {
+        return false;
+    };
+    match tokio::time::timeout(
+        Duration::from_millis(250),
+        client.request(ClientAction::GetSession { session_id: *id }),
+    )
+    .await
+    {
+        Ok(Ok(ServerResult::Session(session))) => {
+            session.id == *id && !session.archived && !Path::new(&session.cwd).exists()
+        }
+        _ => false,
+    }
+}
+
 /// Whether the daemon refused a command only because the chat changed
 /// since it was read.
 fn stale_revision(error: &ProtocolError) -> bool {

@@ -71,6 +71,7 @@ pub(crate) async fn run(
         Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
         _ => None,
     };
+    let directory_question = network::asks_at_launch(&mut client, &launch.mode).await;
     drop(client);
     let ephemeral = matches!(
         launch.mode,
@@ -80,7 +81,7 @@ pub(crate) async fn run(
         }
     );
     let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
-    let mut layout = if standalone_picker {
+    let mut layout = if standalone_picker || directory_question {
         TerminalMode::Regular
     } else {
         terminal_mode
@@ -108,6 +109,8 @@ pub(crate) async fn run(
         } else {
             Screen::Chat
         },
+        // Nothing is drawn before the question, as in Pi.
+        directory_startup: directory_question,
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;

@@ -37,10 +37,16 @@ impl Prompt {
 }
 
 impl App {
-    /// Whether the launch surface holds only the question, or nothing while
-    /// the chat chosen there opens.
+    /// Whether the launch surface holds only the question, or nothing before
+    /// it and while the chat chosen there opens. A launch error with no
+    /// question open and no choice on its way shows the chat surface
+    /// instead, where it can be retried or the client closed.
     pub(super) fn startup_surface(&self) -> bool {
-        self.directory_startup && self.session.is_none()
+        self.directory_startup
+            && self.session.is_none()
+            && (self.directory_prompt.is_some()
+                || self.pending
+                || !super::render::visible_status(&self.status))
     }
 
     /// The startup surface: the question, else the worker's status while a
@@ -366,6 +372,41 @@ mod tests {
         let mut app = attached();
         app.update(Update::DirectoryMissing(question(true)));
         assert!(!app.startup_surface(), "a chat is already shown");
+    }
+
+    #[test]
+    fn a_launch_that_will_ask_draws_nothing_until_the_question_or_an_error() {
+        // As `run` starts a launch whose chat's directory is gone.
+        let mut app = App {
+            directory_startup: true,
+            ..App::default()
+        };
+        app.status = "Connecting to daemon...".into();
+        assert!(app.startup_surface());
+        assert!(app.inline_document(60, 30).is_empty());
+        app.update(Update::DirectoryMissing(question(true)));
+        assert_eq!(
+            text(&app.inline_document(60, 30))[2],
+            " Session cwd does not exist: /gone/project"
+        );
+
+        // A launch error with no question shows the chat surface, where the
+        // user can retry or leave.
+        let mut app = App {
+            directory_startup: true,
+            ..App::default()
+        };
+        app.update(Update::Error {
+            message: "daemon connection timed out; reconnecting".into(),
+            draft: None,
+        });
+        assert!(!app.startup_surface());
+        let shown = text(&app.inline_document(60, 30)).join("\n");
+        assert!(
+            shown.contains("daemon connection timed out; reconnecting"),
+            "{shown}"
+        );
+        assert!(shown.contains("─".repeat(60).as_str()), "{shown}");
     }
 
     #[test]

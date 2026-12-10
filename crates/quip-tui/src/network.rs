@@ -10,7 +10,7 @@ mod picker;
 mod shell;
 mod tree;
 
-pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused};
+pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
