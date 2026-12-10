@@ -6,6 +6,7 @@
 //! harness: it is never published, and product crates may use it only as a
 //! path-only development dependency.
 
+pub mod guard;
 pub mod synth;
 
 use std::fmt;
@@ -19,6 +20,8 @@ pub enum Error {
     Json(serde_json::Error),
     /// A profile or plan the generator cannot produce.
     Generation(String),
+    /// A path the guard keeps the harness away from.
+    Refused(String),
 }
 
 impl fmt::Display for Error {
@@ -29,6 +32,7 @@ impl fmt::Display for Error {
             Error::Io(error) => write!(f, "I/O: {error}"),
             Error::Json(error) => write!(f, "JSON: {error}"),
             Error::Generation(message) => write!(f, "generation: {message}"),
+            Error::Refused(message) => write!(f, "refused: {message}"),
         }
     }
 }
@@ -40,7 +44,7 @@ impl std::error::Error for Error {
             Error::Runtime(error) => Some(error),
             Error::Io(error) => Some(error),
             Error::Json(error) => Some(error),
-            Error::Generation(_) => None,
+            Error::Generation(_) | Error::Refused(_) => None,
         }
     }
 }

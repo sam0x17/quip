@@ -92,3 +92,22 @@ of 100 bytes to 64 KiB, sometimes a text blob or an error. Interrupted output,
 user shell commands, custom messages and tree labels appear at per-mille
 rates of nodes; 5% of user turns leave an abandoned side branch. The tail and
 small sessions use a lighter mix.
+
+## Guard (`guard`)
+
+Before the harness creates, writes or copies into a directory it asks a
+`Guard`, which refuses:
+
+- the live and legacy installations under `HOME` (`~/.local/share/quip`,
+  `~/.quip`, `~/.local/share/strapon`, `~/.strapon`) and the qwen-pi runtime
+  and configuration (`~/.local/share/qwen-pi`, `~/.qwen-pi`);
+- the directories `QUIP_HOME`, `QUIP_CONFIG_HOME`, their `STRAPON_*`
+  predecessors and the qwen-pi overrides name;
+- anything inside or above one of those;
+- any directory with a `service/owner.json` in it or in an ancestor;
+- a `binding.json` without the `quip-perf-state` marker the harness writes
+  into the state directories it prepares;
+- a socket that a live daemon accepts connections on.
+
+Paths are judged after resolving symbolic links in their nearest existing
+ancestor, and a missing remainder may not climb with `..`.
