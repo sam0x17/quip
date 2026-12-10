@@ -1309,7 +1309,7 @@ async fn answer_child(stream: &mut TcpStream, child: AgentId, question: MailId) 
 /// An answer that names only the question it replies to reaches the
 /// question's sender. A send that names neither is refused with text.
 #[tokio::test]
-async fn reply_to_routes_an_answer_without_a_recipient() {
+async fn an_answer_without_a_recipient_goes_to_its_question() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
@@ -1325,14 +1325,15 @@ async fn reply_to_routes_an_answer_without_a_recipient() {
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     let run = active_run(&mut client, parent.id).await;
-    let unaddressed = json!({"kind": "answer", "body": ANSWER});
+    let unaddressed = json!({"kind": "update", "body": "Working on it."});
     reply(&mut call, &tool("unaddressed", "agent_send", unaddressed)).await;
     let (mut call, _) = request(&listener).await;
     assert_eq!(
         known_refusal(&mut client, run.id).await,
         "Not sent: set recipient, or set reply_to to the message you are replying to."
     );
-    let answer = json!({"kind": "answer", "body": ANSWER, "reply_to": question});
+    // An answer that names neither answers the only open question.
+    let answer = json!({"kind": "answer", "body": ANSWER});
     reply(&mut call, &tool("answer", "agent_send", answer)).await;
     let (mut call, _) = request(&listener).await;
     say(&mut call, "Answered the child.").await;

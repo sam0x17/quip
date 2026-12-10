@@ -190,7 +190,7 @@ impl ModelTool {
                 &[],
             ),
             Self::Send => schema(
-                "Send a durable message to your parent or a direct child. It reaches the recipient automatically as part of its conversation and wakes it if it is idle. Use question when you need a reply; for an answer, set reply_to to the question's message ID. A reply goes to the other participant of the message in reply_to, so recipient can be left out. The result says when the recipient will see the message. Do not send acknowledgement-only messages.",
+                "Send a durable message to your parent or a direct child. It reaches the recipient automatically as part of its conversation and wakes it if it is idle. Use question when you need a reply; the answer arrives automatically, so you do not need agent_wait. For an answer, set reply_to to the question's message ID; an answer that sets neither reply_to nor recipient answers the only open question you owe. A reply goes to the other participant of the message in reply_to, so recipient can be left out. Messages from your agents arrive automatically; do not poll for them. The result says when the recipient will see the message. Do not send acknowledgement-only messages.",
                 json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
                 "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
                     "type": "object", "properties": {"sha256": {"type": "string"},

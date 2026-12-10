@@ -346,19 +346,29 @@ impl Coordination {
     }
 
     /// The message a send asks for. A reply that names no recipient goes to
-    /// the other participant of the message it replies to.
+    /// the other participant of the message it replies to. An answer that
+    /// names neither answers the only open question anyone asked the sender.
     async fn mail_request(
         &self,
         operation: CommandId,
         from: SessionId,
         args: AgentSendArgs,
     ) -> quip_store::Result<AgentRequest> {
+        let mut reply_to = args.reply_to;
         let to = match (args.recipient, args.reply_to) {
             (Some(recipient), _) => recipient,
             (None, Some(reply_to)) => {
                 self.journal
                     .call(move |store| store.reply_recipient(from, reply_to))
                     .await?
+            }
+            (None, None) if args.kind == MailKind::Answer => {
+                let (asker, question) = self
+                    .journal
+                    .call(move |store| store.implicit_answer(from, MailId(operation.0)))
+                    .await?;
+                reply_to = Some(question);
+                asker
             }
             (None, None) => {
                 return Err(StoreError::Invalid(
@@ -373,7 +383,7 @@ impl Coordination {
                 id: MailId(operation.0),
                 from,
                 to,
-                reply_to: args.reply_to,
+                reply_to,
                 kind: args.kind,
                 body: args.body,
                 attachments: args.attachments,

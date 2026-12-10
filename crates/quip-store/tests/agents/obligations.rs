@@ -1,0 +1,191 @@
+//! Obligations: implicit answers, duplicate answers, direct edges, cycle
+//! notices, reminders and wait timeouts.
+
+use super::*;
+
+/// A running child and its executor's actor.
+fn running_child(fixture: &mut Fixture, parent: SessionId) -> (AgentRecord, AgentActor) {
+    let child = fixture.spawn(parent);
+    let lease = fixture.run_agent(&child);
+    (
+        child.clone(),
+        AgentActor::Session {
+            id: child.id,
+            lease,
+        },
+    )
+}
+
+fn ask(fixture: &mut Fixture, actor: AgentActor, from: SessionId, to: SessionId) -> MailId {
+    accepted(
+        fixture
+            .operation(
+                actor,
+                &send(from, to, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    )
+    .context
+    .id
+}
+
+fn refusal(error: StoreError) -> String {
+    match error {
+        StoreError::Invalid(text) | StoreError::Conflict(text) | StoreError::Busy(text) => text,
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn answer_without_reply_to_binds_to_the_single_open_question() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture, root);
+    let question = ask(&mut fixture, actor, child.id, root);
+
+    // With only the recipient named, the answer binds to its open question,
+    // and a retry of the same request replays the bound answer.
+    let request = send(root, child.id, MailKind::Answer, None, "Open fixture.txt.");
+    let answer = accepted(fixture.operation(AgentActor::User, &request).unwrap());
+    assert_eq!(answer.item.mail.reply_to, Some(question));
+    assert_eq!(answer.context.correlation_id, question);
+    let replay = fixture.operation(AgentActor::User, &request).unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(accepted(replay), answer);
+    // The same mail under a new command is the same message.
+    let AgentCommand::SendMail(mail) = &request.command else {
+        unreachable!()
+    };
+    let again = AgentRequest {
+        id: CommandId::new(),
+        command: AgentCommand::SendMail(mail.clone()),
+    };
+    assert_eq!(
+        accepted(fixture.operation(AgentActor::User, &again).unwrap())
+            .item
+            .mail
+            .reply_to,
+        Some(question)
+    );
+
+    // With neither field, the store names where the only open question came
+    // from; a retry of that answer gets the same binding after it was sent.
+    let second = ask(&mut fixture, actor, child.id, root);
+    let id = MailId::new();
+    assert_eq!(
+        fixture.store.implicit_answer(root, id).unwrap(),
+        (child.id, second)
+    );
+    let mut request = send(root, child.id, MailKind::Answer, Some(second), "Yes.");
+    let AgentCommand::SendMail(mail) = &mut request.command else {
+        unreachable!()
+    };
+    mail.id = id;
+    fixture.operation(AgentActor::User, &request).unwrap();
+    assert_eq!(
+        fixture.store.implicit_answer(root, id).unwrap(),
+        (child.id, second)
+    );
+
+    // No open question, or more than one, is refused with the open IDs.
+    let text = refusal(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Answer, None, "Nothing."),
+            )
+            .unwrap_err(),
+    );
+    assert!(text.starts_with("Not sent:"), "{text}");
+    assert!(text.contains("no open question"), "{text}");
+    let first = ask(&mut fixture, actor, child.id, root);
+    let other = ask(&mut fixture, actor, child.id, root);
+    let text = refusal(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Answer, None, "Which?"),
+            )
+            .unwrap_err(),
+    );
+    assert!(
+        text.contains(&format!("Open questions: {first}, {other}.")),
+        "{text}"
+    );
+    let text = refusal(
+        fixture
+            .store
+            .implicit_answer(root, MailId::new())
+            .unwrap_err(),
+    );
+    assert!(
+        text.contains(&format!("Open questions: {first}, {other}.")),
+        "{text}"
+    );
+}
+
+#[test]
+fn second_answer_is_refused_with_the_first() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture, root);
+    let question = ask(&mut fixture, actor, child.id, root);
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(
+                root,
+                child.id,
+                MailKind::Answer,
+                Some(question),
+                "Use the fixture in the tests directory.",
+            ),
+        )
+        .unwrap();
+    let text = refusal(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Answer, Some(question), "Or not."),
+            )
+            .unwrap_err(),
+    );
+    let short: String = question.to_string().chars().take(8).collect();
+    assert_eq!(
+        text,
+        format!(
+            "Not sent: {short} was already answered by the user acting as you at 00:00: 'Use the fixture in the tests directory.'. Send an update with reply_to to add to it."
+        )
+    );
+    // An update that replies to the question adds to the answer.
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Update, Some(question), "Or not."),
+        )
+        .unwrap();
+}
+
+#[test]
+fn mail_stays_on_direct_edges() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, _) = running_child(&mut fixture, root);
+    let (grandchild, actor) = running_child(&mut fixture, child.id);
+    for (actor, from, to) in [
+        (actor, grandchild.id, root),
+        (AgentActor::User, root, grandchild.id),
+    ] {
+        let text = refusal(
+            fixture
+                .operation(actor, &send(from, to, MailKind::Question, None, "Hi?"))
+                .unwrap_err(),
+        );
+        assert!(
+            text.ends_with("is not your parent or direct child. Mail goes one level at a time."),
+            "{text}"
+        );
+    }
+    // Each hop is allowed.
+    ask(&mut fixture, actor, grandchild.id, child.id);
+}

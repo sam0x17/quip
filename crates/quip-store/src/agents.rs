@@ -205,6 +205,7 @@ mod answers;
 pub(super) mod delivery;
 mod mail;
 mod notices;
+mod obligations;
 pub(super) mod recovery;
 pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
@@ -449,6 +450,14 @@ impl Store {
     /// goes: the other participant of the message it replies to.
     pub fn reply_recipient(&self, sender: SessionId, reply_to: MailId) -> Result<SessionId> {
         mail::reply_recipient(&self.connection, sender, reply_to)
+    }
+
+    /// Where an answer from `sender` that names neither a recipient nor a
+    /// question goes, and the question it answers: the only open question
+    /// anyone asked `sender`. A retry of the answer already accepted as
+    /// `mail` gets what it was bound to.
+    pub fn implicit_answer(&self, sender: SessionId, mail: MailId) -> Result<(SessionId, MailId)> {
+        mail::implicit_answer(&self.connection, sender, mail)
     }
 
     pub fn get_agent(&self, id: AgentId) -> Result<AgentRecord> {
@@ -1372,6 +1381,23 @@ fn peer_label(c: &Connection, viewer: SessionId, peer: SessionId) -> Result<Stri
 /// that echoes an ID the reader supplied.
 fn short_id(id: impl std::fmt::Display) -> String {
     id.to_string().chars().take(8).collect()
+}
+
+/// The first `chars` characters of `text` on one line, marked when cut.
+fn preview(text: &str, chars: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= chars {
+        return line;
+    }
+    let mut cut = line.chars().take(chars).collect::<String>();
+    cut.push_str("...");
+    cut
+}
+
+/// The UTC time of day of `at`, to the minute.
+fn clock_minutes(at: TimestampMs) -> String {
+    let minutes = at / 60_000;
+    format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
 }
 
 fn active_agents(active: u16, limit: u16) -> String {

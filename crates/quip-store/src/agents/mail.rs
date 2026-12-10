@@ -221,7 +221,17 @@ pub(super) fn send(
         ));
     }
     if let Some(saved) = lookup(c, mail.id)? {
-        if saved.envelope.item.mail != *mail || saved.envelope.context.origin != origin {
+        // An answer that named no question was bound to one when accepted.
+        let saved_mail = &saved.envelope.item.mail;
+        let same = *saved_mail == *mail
+            || (mail.kind == MailKind::Answer
+                && mail.reply_to.is_none()
+                && *saved_mail
+                    == AgentMail {
+                        reply_to: saved_mail.reply_to,
+                        ..mail.clone()
+                    });
+        if !same || saved.envelope.context.origin != origin {
             return Err(StoreError::Conflict(
                 "agent mail ID already used with another request".into(),
             ));
@@ -278,6 +288,18 @@ pub(super) fn send(
     }
     validate_text(&mail.body, 64 * 1024, "agent message")?;
     validate_attachments(blobs, &mail.attachments)?;
+    // An answer that names no question answers the single open question
+    // its recipient asked the sender.
+    let bound;
+    let mail = if mail.kind == MailKind::Answer && mail.reply_to.is_none() {
+        bound = AgentMail {
+            reply_to: Some(implicit_question(c, mail.from, mail.to)?),
+            ..mail.clone()
+        };
+        &bound
+    } else {
+        mail
+    };
     let correlation_id = correlation(c, mail)?;
     let cursor = mailbox(c, mail.to)?;
     let unread = cursor.accepted.saturating_sub(cursor.consumed);
@@ -412,12 +434,6 @@ fn follow_up(
 
 fn correlation(c: &Connection, mail: &AgentMail) -> Result<MailId> {
     let Some(reply_to) = mail.reply_to else {
-        if mail.kind == MailKind::Answer {
-            return Err(StoreError::Invalid(format!(
-                "Not sent: an answer needs reply_to set to the question it answers. {}",
-                open_question_list(c, mail.to, mail.from)?
-            )));
-        }
         return Ok(mail.id);
     };
     let Some(source) = lookup(c, reply_to)? else {
@@ -428,10 +444,99 @@ fn correlation(c: &Connection, mail: &AgentMail) -> Result<MailId> {
     if mail.kind == MailKind::Answer && (!reversed || reply.kind != MailKind::Question) {
         return Err(bad_reply(c, mail, reply_to)?);
     }
+    if mail.kind == MailKind::Answer
+        && let Some(refusal) = answered(c, reply_to)?
+    {
+        return Err(StoreError::Conflict(refusal));
+    }
     if !reversed && (reply.from != mail.from || reply.to != mail.to) {
         return Err(bad_reply(c, mail, reply_to)?);
     }
     Ok(source.envelope.context.correlation_id)
+}
+
+/// The question `owner` answers when its answer to `asker` names none: the
+/// only open question `asker` sent it. Otherwise the answer is refused with
+/// the open questions it could name.
+fn implicit_question(c: &Connection, owner: SessionId, asker: SessionId) -> Result<MailId> {
+    let open = open_questions(c, asker, Some(owner), 9)?;
+    match open.as_slice() {
+        [question] => Ok(*question),
+        [] => Err(StoreError::Invalid(format!(
+            "Not sent: {} has no open question for you to answer. Send an update, or set reply_to to the message you are replying to.",
+            peer_label(c, owner, asker)?
+        ))),
+        _ => Err(StoreError::Invalid(format!(
+            "Not sent: {} has more than one open question for you; set reply_to to the one this answers. {}",
+            peer_label(c, owner, asker)?,
+            question_list("Open questions", &open)?
+        ))),
+    }
+}
+
+/// The recipient and question of an answer from `owner` that names neither:
+/// the only open question anyone asked `owner`. A retry of an answer already
+/// sent as `mail` gets what that answer was bound to.
+pub(super) fn implicit_answer(
+    c: &Connection,
+    owner: SessionId,
+    mail: MailId,
+) -> Result<(SessionId, MailId)> {
+    if let Some(saved) = lookup(c, mail)?
+        && let Some(question) = saved.envelope.item.mail.reply_to
+    {
+        return Ok((saved.envelope.item.mail.to, question));
+    }
+    let owed = obligations::owed_questions(c, owner, 9)?;
+    match owed.as_slice() {
+        [question] => Ok((question.asker, question.id)),
+        [] => Err(StoreError::Invalid(
+            "Not sent: you have no open question to answer. Set recipient and send an update, or set reply_to to the message you are replying to."
+                .into(),
+        )),
+        _ => {
+            let ids = owed.iter().map(|q| q.id).collect::<Vec<_>>();
+            Err(StoreError::Invalid(format!(
+                "Not sent: you have more than one open question to answer; set reply_to to the one this answers. {}",
+                question_list("Open questions", &ids)?
+            )))
+        }
+    }
+}
+
+/// Why a second answer to `question` is refused, if it has an answer: who
+/// sent the first, when, and how it began.
+fn answered(c: &Connection, question: MailId) -> Result<Option<String>> {
+    let first: Option<(String, String, Option<i64>)> = c
+        .query_row(
+            "SELECT m.record, a.record, a.accepted_at FROM mail m
+             JOIN agent_mail a ON a.id = m.id
+             WHERE m.reply_to = ?1 AND json_extract(m.record, '$.mail.kind') = 'answer'
+             ORDER BY a.first_event LIMIT 1",
+            [question.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((item, context, accepted_at)) = first else {
+        return Ok(None);
+    };
+    check_record(&item)?;
+    check_record(&context)?;
+    let item: MailItem = serde_json::from_str(&item)?;
+    let context: AgentMailContext = serde_json::from_str(&context)?;
+    let by = match context.origin {
+        AgentMailOrigin::User => "the user acting as you",
+        _ if context.captured => "your final message, which Quip sent as the answer,",
+        _ => "you",
+    };
+    let at = accepted_at
+        .map(|at| format!(" at {}", clock_minutes(at.max(0) as u64)))
+        .unwrap_or_default();
+    Ok(Some(format!(
+        "Not sent: {} was already answered by {by}{at}: '{}'. Send an update with reply_to to add to it.",
+        short_id(question),
+        preview(&item.mail.body, 120)
+    )))
 }
 
 /// A reply must name a message on the same edge; an answer must name the
