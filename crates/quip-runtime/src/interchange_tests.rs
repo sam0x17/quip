@@ -39,7 +39,7 @@ impl Fixture {
         let services = TransferServices {
             database,
             staging: crate::transfer::prepare_staging(&state).unwrap(),
-            journal: JournalHandle(sender, None),
+            journal: JournalHandle::new(sender),
             blobs: Arc::new(BlobStore::open(state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -267,13 +267,20 @@ fn codex_bundle(bytes: &[u8], encoding: Encoding) -> Vec<u8> {
     bundle::encode(&header, &transcript, &[]).unwrap().to_vec()
 }
 
-fn codex_fixture(name: &str) -> Vec<u8> {
-    std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/interchange/codex")
-            .join(name),
-    )
-    .unwrap()
+/// Reads a transcript from the repository's shared `fixtures/interchange`.
+/// Returns `None` outside a Git checkout, such as in the crates.io package,
+/// which does not include the shared fixtures; the caller then skips.
+fn repository_fixture(path: &str) -> Option<Vec<u8>> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    match std::fs::read(root.join("fixtures/interchange").join(path)) {
+        Ok(bytes) => Some(bytes),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && !root.join(".git").exists() =>
+        {
+            None
+        }
+        Err(error) => panic!("read fixtures/interchange/{path}: {error}"),
+    }
 }
 
 fn node_text(nodes: &[ConversationNode]) -> String {
@@ -467,7 +474,9 @@ async fn a_corrupted_upload_is_refused_whole() {
 #[tokio::test]
 async fn a_compressed_rollout_is_decompressed_by_the_daemon() {
     let fixture = Fixture::new();
-    let plain = codex_fixture("aborted.input.jsonl");
+    let Some(plain) = repository_fixture("codex/aborted.input.jsonl") else {
+        return;
+    };
     // Two frames, the second ending in a partial line Codex was writing.
     let middle = plain.len() / 2;
     let mut tail = plain[middle..].to_vec();
@@ -792,15 +801,6 @@ async fn a_crafted_uuid_cannot_collide_with_the_fit_checkpoint() {
     assert!(receipt.checkpoint, "the fit wrote a checkpoint");
 }
 
-fn claude_fixture(name: &str) -> Vec<u8> {
-    std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/interchange/claude")
-            .join(name),
-    )
-    .unwrap()
-}
-
 #[tokio::test]
 async fn an_unfitted_import_still_lists_the_prompts_left_out() {
     let mut fixture = Fixture::new();
@@ -810,7 +810,10 @@ async fn an_unfitted_import_still_lists_the_prompts_left_out() {
         ..inspect_at(cwd, Some(environment))
     };
     // Prompts before Claude Code's own compaction.
-    let bytes = claude_bundle(&claude_fixture("compaction.input.jsonl"), &[]);
+    let Some(transcript) = repository_fixture("claude/compaction.input.jsonl") else {
+        return;
+    };
+    let bytes = claude_bundle(&transcript, &[]);
     let mut transfer = Transfer::default();
     fixture.upload(&mut transfer, &bytes).await;
     let preview = fixture

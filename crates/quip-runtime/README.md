@@ -1,5 +1,9 @@
 # quip-runtime
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 Daemon and local client transport for Quip.
 
 `serve` exposes the persistent journal without enabling inference.
@@ -40,9 +44,18 @@ a restart. A child may request narrower permissions.
 
 Live previews carry bounded text, reasoning, and partial tool arguments for one
 execution lease. They are temporary display data; durable journal events remain
-authoritative. Full text and tool artifacts use content-addressed blob storage.
-The client protocol supports UTF-8 text uploads up to 4 MiB and verified blob
-reads in chunks up to 64 KiB.
+authoritative. After every journal job, the daemon tells in-process watchers
+which chats the job committed events for; each ephemeral chat's journal does
+the same for its own events. `WaitEvents` long-polls one chat's events and a
+run's preview on those watches and on stored snapshots, for up to 25 s, without
+holding a journal job while it waits. `ReadContext` pages a chat's model
+context as the executor projects it, reading the journal between other
+clients' jobs, and `ReadSessionNodes` pages its nodes in the order they were
+appended. A running `!` command's output is decoded as UTF-8 as it arrives,
+and its newest 16 KiB carry the number of decoded bytes dropped before them.
+Full text and tool artifacts use content-addressed blob storage. The client
+protocol supports UTF-8 text uploads up to 4 MiB and verified blob reads in
+chunks up to 64 KiB.
 
 Each chat's model, thinking level, context ceiling and model scope are
 preferences with a revision. A batch applies up to eight changes as one
@@ -84,18 +97,21 @@ The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved
 configuration. The current execution profile connects to an external endpoint.
 `settings::apply` holds one table that assigns every settings path an apply
-class: `client`, `next_use`, `next_turn`, `next_daemon_start` or `unused`.
+class: `client`, `immediate` (the agent permissions and the Lightpanda switch,
+read at every check), `next_use`, `next_turn`, `next_daemon_start` or `unused`.
 Receipts, `settings show --json`, the settings editor and the daemon's restart
-report all read it. Readers that run on every use call
-`SettingsStore::load_cached`, which reuses the last parse while the file's
-inode, size and timestamps are unchanged and rereads files modified within the
-last two seconds. Given a `SettingsBaseline` in `ServeOptions`, the daemon's
-`LiveSettings` gives each run it prepares, including a child run, the saved
-custom prompt and skill settings, keeps the last valid values when the file is
-invalid, and reports both applied revisions in lifecycle inspections, which
-read the file on a blocking thread.
+report all read it. Readers that run on every use read the file only when it
+may have changed: while its inode, size and timestamps are those of the last
+read, and that read began over two seconds after the file was modified, they
+reuse the last parse. `SettingsStore::load_cached` does this for the whole
+file. `load_agents`, `load_mcp` and `load_extensions`, which the permission
+checks, the agent policies and mail views, and the MCP and extension tools
+call, do it for their own tables. Given a `SettingsBaseline` in
+`ServeOptions`, the daemon's `LiveSettings` gives each run it prepares,
+including a child run, the saved custom prompt and skill settings, keeps the
+last valid values when the file is invalid, and reports both applied revisions
+in lifecycle inspections, which read the file on a blocking thread.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)
 and [progress record](https://github.com/sam0x17/quip/blob/main/docs/progress.md).
-Publication is disabled.

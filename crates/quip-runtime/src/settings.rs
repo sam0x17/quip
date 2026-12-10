@@ -7,6 +7,7 @@ pub(crate) mod filesystem;
 mod live;
 mod mcp;
 mod store;
+mod tables;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
@@ -14,6 +15,7 @@ pub use mcp::{McpServerSettings, McpSettings};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
+pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, AgentsRead};
 
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
@@ -474,7 +476,7 @@ fn model_path(path: &Path) -> SettingsResult<PathBuf> {
     Ok(home.join(path.strip_prefix("~").expect("home-relative path")))
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthReference {
     Environment { name: String },

@@ -20,6 +20,9 @@ mod protocol;
 mod retry;
 mod transfer;
 
+pub mod image;
+pub mod rpc;
+
 pub use agent::*;
 pub use appearance::Appearance;
 pub use chat_models::*;
@@ -46,8 +49,10 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// Quip itself and delivery decisions, which earlier clients cannot decode
 /// either, run origins, mailbox summaries, each inbox item's state, and
 /// background jobs: `ListJobs`, `KillJob`, `ServerResult::Jobs`,
-/// `MailEvent::JobExited` and `MailEvent::JobLost`.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// `MailEvent::JobExited` and `MailEvent::JobLost`. Version 6 added the
+/// `WaitingForSettings` turn phase of a turn held while `settings.toml`
+/// cannot be read, which earlier clients cannot decode in a preview.
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

@@ -24,6 +24,17 @@ use std::{
 
 const RECORD_LIMIT: usize = 1024 * 1024;
 
+/// Under the daemon's state, the directory of workspace receipts and, in
+/// its `worktrees`, the sub-agents' Git checkouts.
+const DIRECTORY: &str = "agent-workspaces";
+const WORKTREES: &str = "worktrees";
+
+/// The directory that holds the sub-agents' Git checkouts, one per agent,
+/// under the daemon's `state`.
+pub(in crate::execution) fn worktrees(state: &Path) -> PathBuf {
+    state.join(DIRECTORY).join(WORKTREES)
+}
+
 #[derive(Clone)]
 pub(super) struct Workspaces {
     state: PathBuf,
@@ -80,7 +91,7 @@ impl Drop for Receipt {
 impl Workspaces {
     pub(super) fn new(state: &Path, journal: JournalHandle, tools: Arc<NativeTools>) -> Self {
         Self {
-            state: state.join("agent-workspaces"),
+            state: state.join(DIRECTORY),
             journal,
             tools,
         }
@@ -133,7 +144,7 @@ impl Workspaces {
         let record = match receipt.read()? {
             Some(record) => record,
             None => {
-                let root = Directory::create(&self.state.join("worktrees")).map_err(storage)?;
+                let root = Directory::create(&self.state.join(WORKTREES)).map_err(storage)?;
                 let worktree = GitWorktree {
                     directory: root.path().join(child.to_string()),
                     branch: format!("quip/{child}"),

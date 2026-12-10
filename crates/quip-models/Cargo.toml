@@ -6,8 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Model transports, catalogs, and backend adapters for Quip"
+description = "Model transports, catalogs and backend adapters for the Quip coding agent"
+documentation = "https://docs.rs/quip-models"
+keywords = ["llm", "openai", "qwen", "inference", "quip"]
+categories = ["artificial-intelligence", "web-programming::http-client", "development-tools"]
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 

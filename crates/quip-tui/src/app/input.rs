@@ -61,6 +61,15 @@ impl App {
         if other {
             return false;
         }
+        // pi-tui's global debug key comes before search, modals and the focused component. Pi's
+        // `--resume` selector sets no debug handler, and Pi has no screen without a session, so
+        // without an attached chat the key does nothing.
+        if super::debug::is_key(&key, &self.keymap.platform()) {
+            if self.session.is_some() {
+                self.write_debug_log();
+            }
+            return false;
+        }
         if search::toggle_key(key) {
             if self.fullscreen {
                 self.toggle_search();
@@ -87,6 +96,10 @@ impl App {
         let picker = self.screen == Screen::Picker;
         if self.models.modal.is_some() && !picker {
             self.model_key(key, actions);
+            return false;
+        }
+        if self.permissions.selector.is_some() && !picker {
+            self.permissions_key(key);
             return false;
         }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
@@ -247,7 +260,7 @@ impl App {
                 );
             }
             KeyCode::Char('x') if control && !alt => {
-                self.copy_last_assistant(actions);
+                self.copy_last_assistant(actions, self.fullscreen);
             }
             KeyCode::Char('g') if control && !alt => {
                 self.input.menu.close();
@@ -418,8 +431,12 @@ impl App {
     fn refresh_completion_mode(&mut self, explicit_tab: bool) {
         let before = &self.editor.text()[..self.editor.cursor()];
         let forced = explicit_tab || self.input.menu.forced_paths();
+        let opening = !self.input.menu.open();
         self.input.menu.refresh(before);
-        if !self.input.menu.open() {
+        if opening && self.input.menu.open() {
+            // The menu lists extension commands, which the permissions decide.
+            self.watch_permissions();
+        } else if !self.input.menu.open() {
             let cwd = self
                 .session
                 .as_ref()

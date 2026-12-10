@@ -693,6 +693,72 @@ fn tool_guards_preserve_process_identity_and_settled_results() {
     state(&mut store, &waiting, RunState::Completed);
 }
 
+/// A call refused before it started settles straight from prepared, as an
+/// error marked `not_started`, so recovery finds nothing to reconcile. Any
+/// other outcome still needs a started call.
+#[test]
+fn a_prepared_call_settles_only_as_a_refusal_that_never_started() {
+    let mut store = Store::in_memory().unwrap();
+    let session = create(&mut store, None, "refusals");
+    let run = begin(&mut store, &session);
+    let tool = prepare(&mut store, &run, "refused");
+    let refusal = |structured_content| ToolOutcome {
+        content: vec![ContentBlock::text("Shell commands are turned off.")],
+        is_error: true,
+        structured_content,
+    };
+    let unstarted = refusal(json!({
+        "permission_denied": {"capability": "shell", "source": "settings"},
+        "not_started": true
+    }));
+    for outcome in [
+        outcome("ran"),
+        refusal(serde_json::Value::Null),
+        refusal(json!({"not_started": false})),
+        ToolOutcome {
+            is_error: false,
+            ..unstarted.clone()
+        },
+    ] {
+        assert!(matches!(
+            store.execute(
+                &CommandRequest::new(Command::SettleTool {
+                    lease: run.lease(),
+                    id: tool.id,
+                    outcome
+                }),
+                1
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+    }
+    assert_eq!(store.get_tool(tool.id).unwrap().state, ToolState::Prepared);
+    execute(
+        &mut store,
+        Command::SettleTool {
+            lease: run.lease(),
+            id: tool.id,
+            outcome: unstarted.clone(),
+        },
+    );
+    let settled = store.get_tool(tool.id).unwrap();
+    assert_eq!(settled.state, ToolState::Settled);
+    assert_eq!(settled.outcome, Some(unstarted.clone()));
+    assert!(matches!(
+        store.execute(
+            &CommandRequest::new(Command::StartTool {
+                lease: run.lease(),
+                id: tool.id
+            }),
+            2
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    let recovered = store.recover_interrupted(3).unwrap();
+    assert_eq!(recovered[0].state, RunState::Interrupted);
+    assert_eq!(store.get_tool(tool.id).unwrap().outcome, Some(unstarted));
+}
+
 #[test]
 fn new_mail_arriving_mid_turn_is_not_consumed() {
     let mut store = Store::in_memory().unwrap();

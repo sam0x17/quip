@@ -383,6 +383,9 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
             })),
         );
         let request = read(&mut stream);
@@ -1069,6 +1072,9 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
             })),
         );
         let request = read(&mut stream);
@@ -1175,6 +1181,9 @@ mod ephemeral;
 
 #[path = "print/model_flags.rs"]
 mod model_flags;
+
+#[path = "support/pty.rs"]
+mod pty;
 
 #[path = "print/list_models.rs"]
 mod list_models;

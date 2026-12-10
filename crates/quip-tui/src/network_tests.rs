@@ -60,6 +60,8 @@ fn worker(paths: RuntimePaths) -> Worker {
         deferred_tree: None,
         summary: None,
         shell: None,
+        unread_images: Default::default(),
+        clipboard: Default::default(),
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
@@ -479,7 +481,7 @@ async fn shell_lost_start_reuses_its_exact_request_and_cancel_survives_reconnect
         let scope = request.scope();
         let id = request.id;
         let record = UserShellRecord { request: request.clone(), status: UserShellStatus::Running,
-            output: "seen".into(), truncated: false, artifact: None };
+            output: "seen".into(), truncated: false, artifact: None, output_offset: 0 };
         let server = tokio::spawn(async move {
             let mut conn = BufReader::new(listener.accept().await.unwrap().0);
             let req = read_request(&mut conn).await;
@@ -530,7 +532,7 @@ async fn shell_discovers_a_detached_process_and_cancels_by_its_original_id() {
             let active = read_request(&mut conn).await;
             assert!(matches!(&active.action, ClientAction::UserShell(action) if **action == UserShellAction::Active(scope)));
             let record = UserShellRecord { request, status: UserShellStatus::Running,
-                output: "resumed".into(), truncated: false, artifact: None };
+                output: "resumed".into(), truncated: false, artifact: None, output_offset: 0 };
             reply(&mut conn, &active, ServerResult::UserShell(Some(Box::new(record.clone())))).await;
             let cancel = read_request(&mut conn).await;
             assert!(matches!(&cancel.action, ClientAction::UserShell(action) if **action == (UserShellAction::Cancel { scope, id })));
@@ -786,6 +788,104 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
     })
     .await
     .expect("busy goal rejection must reach the terminal");
+}
+
+/// `/agents list` shows what each child can use now: its cap within the
+/// settings read for the list, marked when the settings hold it below its
+/// cap. Without the settings, it shows the cap. A child with full access,
+/// as almost every child has, shows nothing more.
+#[tokio::test]
+async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let (name, _) = session();
+        let parent = chat.id;
+        let record = |objective: &str, permissions| {
+            let mut record = child_record(parent, AgentState::Running);
+            record.objective = objective.into();
+            record.permissions = permissions;
+            record.workspace = AgentWorkspace::Shared;
+            record
+        };
+        let records = vec![
+            record("Fix the fixture.", AgentPermissions::FULL),
+            record("Read the fixture.", AgentPermissions::RESEARCH),
+        ];
+        let listed = records.clone();
+        // Each list reads the children, the chat's inbox, and each child's
+        // name, inbox and live run.
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut lists = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                let result = match &request.action {
+                    ClientAction::ListAgents { parent_id, .. } => {
+                        assert_eq!(*parent_id, parent);
+                        lists += 1;
+                        ServerResult::Agents(listed.clone())
+                    }
+                    ClientAction::ReadAgentInbox { .. } => ServerResult::AgentInbox(Vec::new()),
+                    ClientAction::GetSession { session_id } => {
+                        let mut child = name.clone();
+                        child.id = *session_id;
+                        child.name = "Fixer".into();
+                        ServerResult::Session(child)
+                    }
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                reply(&mut stream, &request, result).await;
+            }
+            assert_eq!(lists, 3);
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.attached = Some(chat.clone());
+        worker.updates = updates;
+        let mut list = async |ceiling| {
+            worker
+                .handle(Action::AgentActivity {
+                    session: chat.clone(),
+                    action: crate::agents::Action::parse("list").unwrap(),
+                    draft: "/agents list".into(),
+                    ceiling,
+                })
+                .await
+                .unwrap();
+            let Some(Update::AgentNotice(rows)) = received.recv().await else {
+                panic!("expected the list");
+            };
+            rows
+        };
+        let rows = list(Some(AgentPermissions::RESEARCH)).await;
+        assert_eq!(
+            rows,
+            format!(
+                "Fixer · {} · running · read files, no shell commands (limited by settings)\n\
+                 Fix the fixture.\n\
+                 Fixer · {} · running · read files, no shell commands\nRead the fixture.",
+                records[0].id, records[1].id
+            )
+        );
+        let expected = format!(
+            "Fixer · {} · running\nFix the fixture.\n\
+             Fixer · {} · running · read files, no shell commands\nRead the fixture.",
+            records[0].id, records[1].id
+        );
+        assert_eq!(list(None).await, expected);
+        assert_eq!(list(Some(AgentPermissions::FULL)).await, expected);
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .expect("the agent list must reach the terminal");
 }
 
 #[tokio::test]
@@ -1645,6 +1745,103 @@ async fn cancelling_an_extension_command_closes_its_connection() {
     .unwrap();
 }
 
+/// T26: after the agent permissions change, the chat's extension commands
+/// are listed again without a reload and reported as a refresh. A listing
+/// still in flight for opening the chat starts again as it was, so the chat
+/// gets its report, now under the new permissions.
+#[tokio::test]
+async fn a_permission_change_lists_extension_commands_again_without_a_reload() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let list = ExtensionCommandList {
+            commands: vec![ExtensionCommandInfo {
+                extension: "hello".into(),
+                name: "hello".into(),
+                description: "Greet someone".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        };
+        let (held, held_ready) = oneshot::channel();
+        let server = {
+            let list = list.clone();
+            tokio::spawn(async move {
+                async fn next(
+                    listener: &UnixListener,
+                    id: SessionId,
+                ) -> (BufReader<tokio::net::UnixStream>, ClientRequest, bool) {
+                    let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::ListExtensionCommands { session_id, reload } = request.action
+                    else {
+                        panic!("expected an extension command list");
+                    };
+                    assert_eq!(session_id, id);
+                    (stream, request, reload)
+                }
+                // A refresh on its own lists without a reload.
+                let (mut stream, request, reload) = next(&listener, id).await;
+                assert!(!reload);
+                reply(
+                    &mut stream,
+                    &request,
+                    ServerResult::ExtensionCommands(list.clone()),
+                )
+                .await;
+                // A reload listing is held, then replaced by the refresh.
+                let (mut first, _, reload) = next(&listener, id).await;
+                assert!(reload);
+                held.send(()).unwrap();
+                let (mut stream, request, reload) = next(&listener, id).await;
+                assert!(reload);
+                let mut rest = Vec::new();
+                first.read_to_end(&mut rest).await.unwrap();
+                reply(&mut stream, &request, ServerResult::ExtensionCommands(list)).await;
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        // Another chat's refresh is ignored.
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        worker.attached = Some(session.clone());
+        // The chat worker is not blocked by an unrelated pending receipt.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommandsRefreshed { session_id, result: Ok(received) })
+                if session_id == id && received == list
+        ));
+        worker.list_extension_commands(id, true);
+        held_ready.await.unwrap();
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommands { session_id, result: Ok(received) })
+                if session_id == id && received == list
+        ));
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
 /// Serves the requests a worker makes while attaching any of `chats`. Each
 /// extension command reports its chat when it starts and again when its
 /// connection closes, which is how the daemon learns to cancel it.
@@ -2100,6 +2297,7 @@ async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
                 session: chat,
                 action,
                 draft: "/reconcile succeeded".into(),
+                ceiling: None,
             })
             .await
             .unwrap();
@@ -2185,6 +2383,7 @@ async fn jobs_command_lists_and_kills_a_background_job() {
                     session: chat.clone(),
                     action: crate::agents::parse_jobs(input).unwrap(),
                     draft: format!("/jobs {input}"),
+                    ceiling: None,
                 })
                 .await
                 .unwrap();
@@ -2291,6 +2490,7 @@ async fn agents_command(worker: &mut Worker, chat: Session, input: &str) {
             session: chat,
             action,
             draft: format!("/agents {input}"),
+            ceiling: None,
         })
         .await
         .unwrap();
@@ -3472,4 +3672,278 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
     })
     .await
     .expect("the retried launch flags must apply within the timeout");
+}
+
+#[tokio::test]
+async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let reference = |sha: char, byte_length: u64, media_type: &str| BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length,
+            media_type: media_type.into(),
+        };
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&64_u32.to_be_bytes());
+        png.extend_from_slice(&32_u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        // A JPEG whose first segment runs past the first 64 KiB, so its frame
+        // header is out of reach.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff];
+        jpeg.resize(MAX_BLOB_CHUNK_BYTES as usize, 0);
+        let sources = vec![
+            reference('a', png.len() as u64, "image/png"),
+            reference('b', 1_000_000, "image/jpeg"),
+            // Pi reads the header the media type names.
+            reference('c', png.len() as u64, "image/jpeg"),
+            reference('d', 40, "image/png"),
+            reference('e', 40, "image/png"),
+            reference('f', 40, "image/png"),
+        ];
+        let replies = sources.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for (index, source) in replies.iter().enumerate() {
+                let request = read_request(&mut stream).await;
+                let ClientAction::ReadBlob {
+                    reference,
+                    offset,
+                    length,
+                } = &request.action
+                else {
+                    panic!("expected a blob read");
+                };
+                assert_eq!(reference, source);
+                assert_eq!(*offset, 0);
+                assert_eq!(
+                    u64::from(*length),
+                    source.byte_length.min(u64::from(MAX_BLOB_CHUNK_BYTES))
+                );
+                let chunk = |bytes: &[u8]| ServerResult::BlobChunk {
+                    reference: source.clone(),
+                    offset: 0,
+                    bytes: bytes.to_vec(),
+                };
+                match index {
+                    0 | 2 => reply(&mut stream, &request, chunk(&png)).await,
+                    1 => reply(&mut stream, &request, chunk(&jpeg)).await,
+                    3 => {
+                        let missing = ProtocolError {
+                            code: ErrorCode::NotFound,
+                            message: "blob not found".into(),
+                        };
+                        reply_result(&mut stream, &request, Err(missing)).await;
+                    }
+                    // The daemon goes away before answering the fifth read.
+                    _ => return,
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        let (session, branch) = session();
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch.clone());
+        worker.pending = Some(start_pending(
+            session,
+            branch,
+            Message::text(Role::User, "hello"),
+            "hello".into(),
+        ));
+        worker
+            .handle(Action::ImageDimensions(sources.clone()))
+            .await
+            .unwrap();
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        let size = quip_types::image::ImageDimensions {
+            width: 64,
+            height: 32,
+        };
+        assert_eq!(
+            read,
+            [
+                (sources[0].sha256.clone(), Some(size)),
+                (sources[1].sha256.clone(), None),
+                (sources[2].sha256.clone(), None),
+                (sources[3].sha256.clone(), None),
+            ]
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(worker.pending.is_some());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn images_a_lost_connection_left_are_read_once_the_worker_reaches_the_daemon_again() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&64_u32.to_be_bytes());
+        png.extend_from_slice(&32_u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let sources = ['a', 'b', 'c'].map(|sha| BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length: png.len() as u64,
+            media_type: "image/png".into(),
+        });
+        let replies = sources.clone();
+        let chunk = png.clone();
+        let server = tokio::spawn(async move {
+            // Per connection, the images read and whether the daemon answers before it goes away.
+            let connections: [&[(usize, bool)]; 4] = [
+                &[(0, true), (1, false)],
+                &[(1, false)],
+                &[(1, false)],
+                &[(2, true)],
+            ];
+            for reads in connections {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for &(index, answer) in reads {
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::ReadBlob { reference, .. } = &request.action else {
+                        panic!("expected a blob read");
+                    };
+                    assert_eq!(reference, &replies[index]);
+                    if !answer {
+                        break;
+                    }
+                    let result = ServerResult::BlobChunk {
+                        reference: reference.clone(),
+                        offset: 0,
+                        bytes: chunk.clone(),
+                    };
+                    reply(&mut stream, &request, result).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        let size = Some(quip_types::image::ImageDimensions {
+            width: 64,
+            height: 32,
+        });
+        worker
+            .handle(Action::ImageDimensions(sources.to_vec()))
+            .await
+            .unwrap();
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        assert_eq!(read, [(sources[0].sha256.clone(), size)]);
+        // Without a connection a poll has reached the daemon over, nothing is read again.
+        worker.retry_image_dimensions().await;
+        assert!(rx.try_recv().is_err());
+        // The second lost connection keeps the image for the next poll; the third gives it up.
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_dimensions().await;
+        assert!(rx.try_recv().is_err());
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_dimensions().await;
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        assert_eq!(read, [(sources[1].sha256.clone(), None)]);
+        // The image after it is read on the next poll that reaches the daemon.
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_dimensions().await;
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        assert_eq!(read, [(sources[2].sha256.clone(), size)]);
+        worker.retry_image_dimensions().await;
+        assert!(rx.try_recv().is_err());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A clipboard that holds a write of `slow` until `release` fires, as a loaded `pbcopy` would.
+fn slow_clipboard(
+    clipboard: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    slow: &'static [&'static str],
+) -> impl Fn(String) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
+    move |text| {
+        let clipboard = clipboard.clone();
+        let release = release.clone();
+        Box::pin(async move {
+            if slow.contains(&text.as_str()) {
+                release.notified().await;
+            }
+            clipboard.lock().unwrap().push(text);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn copies_reach_the_clipboard_one_at_a_time_in_the_order_they_were_asked_for() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, _listener) = fixture();
+        let (updates, mut rx) = mpsc::channel(8);
+        let clipboard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut worker = worker(paths);
+        worker.updates = updates.clone();
+        worker.clipboard = clipboard::Queue::with_writer(
+            updates,
+            slow_clipboard(clipboard.clone(), release.clone(), &["word", "selected"]),
+        );
+        // A double click copies a word, and a triple click the line while that write hangs.
+        // Neither holds the worker.
+        worker
+            .handle(Action::CopyText("word".into()))
+            .await
+            .unwrap();
+        worker
+            .handle(Action::CopyText("the whole line".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(clipboard.lock().unwrap().is_empty());
+        release.notify_one();
+        for _ in 0..2 {
+            assert!(matches!(rx.recv().await, Some(Update::Copied(Ok(())))));
+        }
+        assert_eq!(*clipboard.lock().unwrap(), ["word", "the whole line"]);
+
+        // Chat copies, such as Ctrl+X's, wait their turn behind a selection's.
+        clipboard.lock().unwrap().clear();
+        worker.copy_selection("selected".into()).await;
+        let release_later = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(clipboard.lock().unwrap().is_empty());
+            release.notify_one();
+        };
+        tokio::join!(
+            worker.copy_text(Some("last reply".into()), "Copied", "Nothing"),
+            release_later
+        );
+        assert!(matches!(rx.recv().await, Some(Update::Copied(Ok(())))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Clipboard { message, copied: true }) if message == "Copied"
+        ));
+        assert_eq!(*clipboard.lock().unwrap(), ["selected", "last reply"]);
+
+        // Without text, the empty message comes back and the clipboard is left alone.
+        worker.copy_text(None, "Copied", "Nothing").await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Clipboard { message, copied: false }) if message == "Nothing"
+        ));
+        assert_eq!(clipboard.lock().unwrap().len(), 2);
+    })
+    .await
+    .unwrap();
 }

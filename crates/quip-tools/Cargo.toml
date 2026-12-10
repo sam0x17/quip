@@ -6,8 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Native tools and extension interfaces for Quip"
+description = "Native tools, MCP client and extension SDK for the Quip coding agent"
+documentation = "https://docs.rs/quip-tools"
+keywords = ["agent", "llm", "tools", "mcp", "quip"]
+categories = ["development-tools", "artificial-intelligence"]
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 
@@ -20,7 +22,7 @@ path = "src/bin/exec-helper.rs"
 required-features = ["native"]
 
 [dependencies]
-quip-types = { path = "../quip-types", version = "0.1.0-alpha.1" }
+quip-types = { path = "../quip-types", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -55,3 +57,6 @@ sysctl = { version = "0.7.1", optional = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process"] }
 sha2.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

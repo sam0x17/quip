@@ -369,9 +369,23 @@ pub enum UserShellStatus {
 pub struct UserShellRecord {
     pub request: UserShellRequest,
     pub status: UserShellStatus,
+    /// While the command runs, the newest output decoded as UTF-8, with
+    /// invalid bytes replaced by U+FFFD as `String::from_utf8_lossy` does for
+    /// the whole output and a character still arriving left out. Once it
+    /// ends, its final display output.
     pub output: String,
     pub truncated: bool,
     pub artifact: Option<BlobRef>,
+    /// While the command runs, the decoded bytes dropped from the front of
+    /// `output`, so `output` covers bytes `output_offset..output_offset +
+    /// output.len()` of its decoded output. A finished command's `output`
+    /// continues no running tail and has 0. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_offset: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Base64 of NUL-terminated Unix environment entries. Values can be non-UTF-8.
@@ -600,6 +614,47 @@ pub enum ClientAction {
     GetMailbox {
         session_id: SessionId,
     },
+    // jsonl-rpc: the session RPC's long-poll. Additive, so no protocol bump:
+    // a daemon without it answers `InvalidRequest` with a restart hint.
+    /// This chat's journal events after `after`, with the newest preview of
+    /// the watched run past the watch's cursor. Answers at once when either
+    /// has something new, else waits up to `wait_ms` (at most
+    /// [`MAX_EVENT_WAIT_MS`]) for a commit to the chat or a newer snapshot.
+    /// `limit` bounds the events as [`ClientAction::ReadEvents`] does; 0
+    /// reads only the heads and answers at once. Holds no admission and no
+    /// journal job while it waits.
+    WaitEvents {
+        session_id: SessionId,
+        after: EventSequence,
+        limit: u32,
+        preview: Option<PreviewWatch>,
+        wait_ms: u32,
+    },
+    // jsonl-rpc: the session RPC's page reads, additive as `WaitEvents` is.
+    /// The model context of this chat's active branch, as the next turn's
+    /// executor projects it but without the system prompt: messages
+    /// `offset..offset + limit`, oldest first, in a page bounded as
+    /// [`ClientAction::ReadEvents`] pages are. `limit` 0 reads only the total.
+    /// Each read projects the whole context, so cache the total by branch and
+    /// context revision rather than polling it. A context the executor would
+    /// refuse, as one past its message or text bounds, answers
+    /// [`ErrorCode::Conflict`] with the executor's reason, as does a branch
+    /// that keeps changing while it is projected.
+    ReadContext {
+        session_id: SessionId,
+        offset: u32,
+        limit: u32,
+    },
+    /// This chat's nodes after `after`, on every branch, in the order they
+    /// were appended, so each comes after its parent. An `after` that is not
+    /// one of the chat's nodes answers [`ErrorCode::NotFound`]. Bounded as
+    /// [`ClientAction::ReadEvents`] pages are; continue from the last
+    /// returned node.
+    ReadSessionNodes {
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -680,6 +735,10 @@ pub enum ServerResult {
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),
     Mailbox(MailboxCursor),
+    // jsonl-rpc.
+    EventWait(Box<EventWait>),
+    Context(Box<ContextPage>),
+    SessionNodes(Vec<ConversationNode>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -698,4 +757,73 @@ pub enum ErrorCode {
     Conflict,
     Busy,
     Internal,
+}
+
+// jsonl-rpc: `ClientAction::WaitEvents`.
+
+/// The longest a [`ClientAction::WaitEvents`] waits, whatever it asks for. It
+/// keeps the answer inside the daemon's 30 s response write limit and 60 s
+/// idle limit.
+pub const MAX_EVENT_WAIT_MS: u32 = 25_000;
+
+/// The run whose preview a [`ClientAction::WaitEvents`] also watches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewWatch {
+    pub run_id: RunId,
+    /// The newest snapshot the client holds, as for
+    /// [`ClientAction::GetTurnPreview`].
+    pub after: Option<PreviewCursor>,
+}
+
+/// An answer to [`ClientAction::WaitEvents`]. The events and both heads come
+/// from one journal read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventWait {
+    /// The chat's events after the request's cursor, oldest first, bounded
+    /// as a [`ClientAction::ReadEvents`] page is.
+    pub events: Vec<JournalEvent>,
+    /// The journal's newest event at the read. Once `events` reaches
+    /// `session_head`, the chat has no other event up to `head`, so the next
+    /// wait may start from `head`.
+    pub head: EventSequence,
+    /// The chat's newest event at the read, or 0 if it has none.
+    pub session_head: EventSequence,
+    /// The watched run's newest snapshot past the watch's cursor. Unless it
+    /// only grew the generating stream the cursor names, it was taken before
+    /// the read, so everything the executor committed before storing it is
+    /// in `events` or at or before the request's cursor. Withheld until the
+    /// request's cursor or the last of `events` reaches `session_head`, so
+    /// with `limit` 0 until the cursor has.
+    pub preview: Option<TurnPreview>,
+    /// The wait ran out with nothing new.
+    pub timed_out: bool,
+}
+
+// jsonl-rpc: `ClientAction::ReadContext`.
+
+/// An answer to [`ClientAction::ReadContext`], from one projection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextPage {
+    /// The branch projected: the chat's active branch at the read.
+    pub branch_id: BranchId,
+    /// That branch's context revision, which the whole context is of.
+    pub context_revision: Revision,
+    /// The number of messages in the whole context.
+    pub total: u32,
+    /// The requested messages, oldest first. A byte limit can end the page
+    /// before `limit`; continue from the offset after its last message.
+    pub messages: Vec<ContextMessage>,
+}
+
+/// One message of a chat's model context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextMessage {
+    /// The node the message comes from. A compaction's summary comes from its
+    /// compaction node, and one node can give several messages, as received
+    /// agent mail gives a call and its result.
+    pub node_id: NodeId,
+    /// When that node was appended.
+    pub created_at: TimestampMs,
+    /// The message as the model reads it, after context edits.
+    pub message: Message,
 }
