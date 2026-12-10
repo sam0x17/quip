@@ -47,7 +47,7 @@ struct LockedState {
 /// the error when the lock cannot be taken.
 fn lock_state(
     paths: &RuntimePaths,
-    busy: impl FnOnce(io::Error) -> RuntimeError,
+    busy: impl FnOnce(&RuntimePaths, io::Error) -> RuntimeError,
 ) -> Result<LockedState> {
     private_directory(&paths.state)?;
     private_directory(&paths.config)?;
@@ -55,6 +55,15 @@ fn lock_state(
         fs::canonicalize(&paths.state)?,
         fs::canonicalize(&paths.config)?,
     )?;
+    lock_canonical(paths, busy)
+}
+
+/// Take the state lock of a canonical, private state directory and validate
+/// its ownership marker. `busy` sees the canonical paths.
+fn lock_canonical(
+    paths: RuntimePaths,
+    busy: impl FnOnce(&RuntimePaths, io::Error) -> RuntimeError,
+) -> Result<LockedState> {
     let lock_path = paths.state.join("daemon.lock");
     check_regular_if_present(&lock_path)?;
     let file = OpenOptions::new()
@@ -64,7 +73,9 @@ fn lock_state(
         .write(true)
         .mode(0o600)
         .open(&lock_path)?;
-    fs2::FileExt::try_lock_exclusive(&file).map_err(busy)?;
+    if let Err(error) = fs2::FileExt::try_lock_exclusive(&file) {
+        return Err(busy(&paths, error));
+    }
     let mut lock = StateLock { file };
     let mut marker = Vec::new();
     (&mut lock.file)
@@ -90,7 +101,7 @@ impl StateGuard {
             paths,
             mut lock,
             marker,
-        } = lock_state(paths, |error| {
+        } = lock_state(paths, |_, error| {
             RuntimeError::State(format!(
                 "another daemon owns this state directory, or it cannot be locked: {error}"
             ))
@@ -130,7 +141,8 @@ impl StateGuard {
     /// previous binding's user service, a service directory installed for
     /// another binding, or chats working under the previous state directory.
     /// `confirm` sees the change after every check passes and before
-    /// anything is written; declining leaves the binding unchanged.
+    /// anything is written or created; declining leaves the binding
+    /// unchanged and creates no config directory.
     pub fn rebind(
         paths: &RuntimePaths,
         options: &RebindOptions,
@@ -189,11 +201,18 @@ fn rebind_with(
     if !paths.state.join(BINDING_FILE).try_exists()? {
         return Err(no_binding());
     }
+    // A refused or declined rebind creates nothing, so a mistyped config
+    // directory is created only once the change is confirmed.
+    check_private_directory(&paths.state)?;
+    let planned = RuntimePaths::new(
+        fs::canonicalize(&paths.state)?,
+        planned_directory(&paths.config)?,
+    )?;
     let LockedState {
         paths,
         mut lock,
         marker,
-    } = lock_state(paths, |error| {
+    } = lock_canonical(planned, |_, error| {
         RuntimeError::State(if error.kind() == io::ErrorKind::WouldBlock {
             "another daemon owns this state directory; stop it first (`quip stop`)".into()
         } else {
@@ -265,6 +284,7 @@ fn rebind_with(
             "rebind cancelled; the binding is unchanged".into(),
         ));
     }
+    create_planned_directory(&paths.config)?;
     if marker != LOCK_OWNER {
         persist_lock_owner(&mut lock.file, &paths.state, &marker, &mut File::sync_all)?;
     }
@@ -541,6 +561,48 @@ fn recover_binding_initialization(state: &Path, owned: bool) -> Result<()> {
 
 fn private_directory(path: &Path) -> Result<()> {
     create_private_directories(path, &mut |parent| File::open(parent)?.sync_all())?;
+    check_private_directory(path)
+}
+
+/// The canonical path a daemon would record for `path`, checked as a private
+/// directory if it exists. Nothing is created.
+fn planned_directory(path: &Path) -> Result<PathBuf> {
+    match fs::metadata(path) {
+        Ok(_) => {
+            check_private_directory(path)?;
+            Ok(fs::canonicalize(path)?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let planned = binding::canonical_future(path);
+            if planned
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+            {
+                return Err(RuntimeError::State(format!(
+                    "{} does not exist; name it without `..`",
+                    path.display()
+                )));
+            }
+            Ok(planned)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Create a directory chosen by [`planned_directory`], refusing if its
+/// canonical path changed in the meantime.
+fn create_planned_directory(planned: &Path) -> Result<()> {
+    private_directory(planned)?;
+    if fs::canonicalize(planned)? != planned {
+        return Err(RuntimeError::State(format!(
+            "{} changed while rebinding; the binding is unchanged",
+            planned.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_private_directory(path: &Path) -> Result<()> {
     let metadata = fs::metadata(path)?;
     if !metadata.is_dir()
         || metadata.uid() != rustix::process::geteuid().as_raw()

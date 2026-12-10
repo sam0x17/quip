@@ -213,7 +213,7 @@ pub(crate) fn read(state: &Path) -> Result<Option<Binding>, &'static str> {
 /// The canonical form of a directory that may not exist yet: its deepest
 /// existing ancestor resolved, with the missing names appended. A daemon
 /// creates the directory and records exactly this path.
-fn canonical_future(path: &Path) -> PathBuf {
+pub(crate) fn canonical_future(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut current = path;
     loop {

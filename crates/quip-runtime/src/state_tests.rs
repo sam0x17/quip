@@ -559,6 +559,61 @@ fn a_copied_state_directory_becomes_separate_only_when_asked() {
 }
 
 #[test]
+fn a_refused_or_declined_rebind_creates_no_config_directory() {
+    let installations = Installations::new();
+    let old = installations.bound("state", "config-a");
+    fs::write(old.config.join("settings.toml"), "schema_version = 1\n").unwrap();
+    let typo = installations.root.join("typo");
+    let paths = installations.paths("state", "typo/deep/config-b");
+
+    assert_eq!(
+        refusal_text(rebind(&paths, &installations.options())),
+        format!(
+            "{} has no settings.toml, but the previous config {} does. Move or copy the config \
+             directory first, or pass --allow-empty-config.",
+            paths.config.display(),
+            old.config.display(),
+        )
+    );
+    assert!(!typo.exists());
+    let allowed = RebindOptions {
+        allow_empty_config: true,
+        ..installations.options()
+    };
+    let declined = StateGuard::rebind(&paths, &allowed, |change| {
+        assert_eq!(change.config, paths.config);
+        Ok(false)
+    });
+    assert_eq!(
+        refusal_text(declined),
+        "rebind cancelled; the binding is unchanged"
+    );
+    assert!(!typo.exists());
+
+    // A confirmed rebind creates the directory it records.
+    assert!(rebind(&paths, &allowed).unwrap().rebound);
+    let metadata = fs::metadata(&paths.config).unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        binding_json(&paths.state)["config"],
+        paths.config.to_str().unwrap()
+    );
+    drop(StateGuard::acquire(&paths).unwrap());
+
+    // `..` below a missing directory cannot be resolved without creating it.
+    let parent = installations.paths("state", "missing/../elsewhere");
+    assert_eq!(
+        refusal_text(rebind(&parent, &allowed)),
+        format!(
+            "{} does not exist; name it without `..`",
+            parent.config.display()
+        )
+    );
+    assert!(!installations.root.join("missing").exists());
+}
+
+#[test]
 fn a_special_file_at_the_previous_binding_is_never_opened() {
     let installations = Installations::new();
     let old = installations.bound("old-state", "config");
