@@ -1859,6 +1859,7 @@ dependencies = [
  "quip-agent",
  "quip-models",
  "quip-store",
+ "quip-test-support",
  "quip-tools",
  "quip-types",
  "reqwest 0.12.28",

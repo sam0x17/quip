@@ -54,6 +54,13 @@ fn invalid_environment() -> RuntimeError {
     RuntimeError::State("environment is invalid or exceeds the snapshot limit".into())
 }
 
+/// This process's environment as a snapshot records it. A test build's fault
+/// plan variables stay out, so a plan for the daemon or a CLI never reaches the
+/// tools, servers and extensions that the snapshot launches.
+fn current_variables() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::vars_os().filter(|(name, _)| !quip_types::fault::reserved(name))
+}
+
 fn inline_environment(variables: RawVariables) -> InlineEnvironment {
     let mut bytes = Vec::new();
     for (key, value) in variables {
@@ -186,7 +193,7 @@ impl EnvironmentStore {
         if ephemeral {
             Ok(ClientAction::OpenEphemeral {
                 request,
-                environment: inline_environment(encode_variables(std::env::vars_os())?),
+                environment: inline_environment(encode_variables(current_variables())?),
             })
         } else {
             Ok(ClientAction::Execute(request))
@@ -195,7 +202,7 @@ impl EnvironmentStore {
 
     /// Capture on the client that creates the session, never on its login daemon.
     pub fn capture_current(&self) -> Result<EnvironmentId> {
-        self.save(std::env::vars_os())
+        self.save(current_variables())
     }
 
     pub fn save(
@@ -356,6 +363,72 @@ mod tests {
                 .to_string()
                 .contains("secret-marker")
         );
+    }
+
+    const CAPTURE_STATE: &str = "QUIP_TEST_CAPTURE_STATE";
+    const CAPTURE_CONTROL: &str = "QUIP_TEST_CAPTURE_CONTROL";
+
+    // Started by snapshots_leave_out_fault_plan_variables: creates a
+    // persistent and an ephemeral chat request from this process's
+    // environment and writes the QUIP_ names each one captured.
+    quip_test_support::helper!(capture_helper, {
+        let state = PathBuf::from(std::env::var_os(CAPTURE_STATE).unwrap());
+        let names = |variables: Vec<(OsString, OsString)>| {
+            variables
+                .into_iter()
+                .map(|(name, _)| name.into_string().unwrap())
+                .filter(|name| name.starts_with("QUIP_"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let persistent = match EnvironmentStore::create_session(&state, &state, false).unwrap() {
+            ClientAction::Execute(request) => match request.command {
+                Command::CreateSession {
+                    environment: Some(id),
+                    ..
+                } => EnvironmentStore::open(&state).unwrap().load(id).unwrap(),
+                _ => panic!("expected a session with an environment"),
+            },
+            _ => panic!("expected a persistent session request"),
+        };
+        let ephemeral = match EnvironmentStore::create_session(&state, &state, true).unwrap() {
+            ClientAction::OpenEphemeral { environment, .. } => {
+                decode_ephemeral_environment(environment).unwrap()
+            }
+            _ => panic!("expected an ephemeral session request"),
+        };
+        fs::write(
+            state.join("captured"),
+            format!("{}\n{}\n", names(persistent), names(ephemeral)),
+        )
+        .unwrap();
+    });
+
+    #[test]
+    fn snapshots_leave_out_fault_plan_variables() {
+        // This crate's tests enable the feature; without it nothing is
+        // reserved, and no plan is ever read to need filtering.
+        const { assert!(quip_types::fault::ENABLED) };
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let output = quip_test_support::reexec!(capture_helper)
+            .env("QUIP_FAULTS", "daemon:tool.dispatch.after_start=pause")
+            .env("QUIP_FAULT_MARKERS", directory.path())
+            .env(CAPTURE_CONTROL, "kept")
+            .env(CAPTURE_STATE, directory.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let captured = fs::read_to_string(directory.path().join("captured")).unwrap();
+        let lines: Vec<_> = captured.lines().collect();
+        assert_eq!(lines.len(), 2, "{captured}");
+        for line in lines {
+            let names: Vec<_> = line.split(',').collect();
+            assert!(names.contains(&CAPTURE_CONTROL), "{line}");
+            assert!(names.contains(&CAPTURE_STATE), "{line}");
+            assert!(!names.contains(&"QUIP_FAULTS"), "{line}");
+            assert!(!names.contains(&"QUIP_FAULT_MARKERS"), "{line}");
+        }
     }
 
     #[test]

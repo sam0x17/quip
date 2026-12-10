@@ -45,4 +45,7 @@ server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-mod
 sysctl = { version = "0.7.1", optional = true }
 
 [dev-dependencies]
+quip-test-support = { path = "../quip-test-support" }
+# Fault points in this crate's test builds only (quip_types::fault).
+quip-types = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true
