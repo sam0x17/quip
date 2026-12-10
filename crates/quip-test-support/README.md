@@ -38,6 +38,20 @@ Base modules:
   marker, and a partial tool call followed by a wire fault.
 - `process`: `ChildGuard`, which kills a child and the process group it leads
   and reaps it on drop, and never signals a PID it has already reaped.
+  `helper!` declares an ignored test whose body runs only in a copy of the
+  test binary that `reexec!` starts for it (with `--exact`, `--ignored`,
+  `--nocapture` and one test thread), for tests that kill or crash a process.
+  libtest succeeds when no test matches, so check an effect of the helper,
+  not just its exit status. `PidHolder` runs `sh -c 'echo $$ > FILE; exec
+  sleep 600'` so a test can record a live PID. `sigkill`, `sigkill_group` and
+  `assert_gone` signal and check processes, and refuse to signal the test
+  process, its group or `init`.
+- `fault`: the `quip_types::fault` plan types, and `wait_reached`, which
+  waits for the `<point>.<pid>.reached` marker of a paused or hung process
+  and returns its PID. This package does not enable
+  `quip-types/fault-injection`; a crate whose tests inject faults enables it
+  in its own development dependencies, and without it installing or passing
+  a plan panics.
 - `provider`: `FakeProvider`, a fake model endpoint on
   `/v1/chat/completions` with an optional oMLX-style `/v1/tokenize` route. It
   exposes the request bodies, which are the model context, and counts requests

@@ -27,6 +27,9 @@ path = "src/bin/pty_exec.rs"
 default = []
 
 [dependencies]
+# Without fault-injection: a consumer that injects faults enables it in its own
+# development dependencies, so ordinary builds never contain fault points.
+quip-types.workspace = true
 base64 = "0.22.1"
 rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 serde_json.workspace = true
@@ -38,3 +41,5 @@ uuid.workspace = true
 [dev-dependencies]
 # The provider self-tests drive the fakes with Quip's own streaming client.
 quip-models.workspace = true
+# The fault self-tests stop and kill real processes at fault points.
+quip-types = { workspace = true, features = ["fault-injection"] }

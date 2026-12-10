@@ -1,6 +1,9 @@
 use quip_test_support::{
     fixture_bin::{FIXTURE_TARGET, fixture_bin, override_variable},
-    process::ChildGuard,
+    process::{
+        ChildGuard, PidHolder, assert_gone as assert_gone_by_file, reexec, sigkill, sigkill_group,
+        test_name,
+    },
 };
 use rustix::{
     fs::{Mode, OFlags, open},
@@ -11,11 +14,14 @@ use rustix::{
     termios::{Winsize, tcsetwinsize},
 };
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::OwnedFd,
-        unix::{fs::PermissionsExt, process::CommandExt},
+        unix::{
+            fs::PermissionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     process::{Command, Stdio},
     sync::mpsc,
@@ -256,4 +262,111 @@ fn pty_exec_gives_the_program_the_pseudo_terminal_as_controlling_terminal() {
     assert_eq!(value("pid"), leader.as_raw_pid().to_string());
     assert_eq!(value("tty"), name.to_str().unwrap());
     assert_eq!(value("size"), "37 101");
+}
+
+quip_test_support::helper!(exit_with_the_requested_code, {
+    let code = std::env::var("QUIP_TEST_EXIT_CODE").unwrap();
+    std::process::exit(code.parse().unwrap());
+});
+
+#[test]
+fn helpers_run_only_in_a_process_started_for_them() {
+    // A direct call, like an --include-ignored run, skips the body, which
+    // would panic here without its variable.
+    exit_with_the_requested_code();
+    assert_eq!(
+        test_name("self_check::process", "helper"),
+        "process::helper"
+    );
+    assert_eq!(test_name("blobs", "helper"), "helper");
+    let status = quip_test_support::reexec!(exit_with_the_requested_code)
+        .env("QUIP_TEST_EXIT_CODE", "73")
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    // A name that matches no test runs nothing and still succeeds, which is
+    // why callers check an effect of the helper rather than success.
+    let output = reexec("exit_with_the_requested_code")
+        .env("QUIP_TEST_EXIT_CODE", "73")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("running 0 tests"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn a_pid_holder_records_its_pid_until_it_is_killed() {
+    let root = tempfile::Builder::new()
+        .prefix("quip-pid-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut holder = PidHolder::spawn(root.path().join("holder.pid"));
+    let raw = holder.pid();
+    assert_eq!(
+        fs::read_to_string(holder.pid_file()).unwrap().trim(),
+        raw.to_string()
+    );
+    assert!(holder.alive());
+    assert!(test_kill_process(pid(raw)).is_ok());
+    sigkill(raw);
+    assert_eq!(holder.wait().signal(), Some(9));
+    assert!(!holder.alive());
+    assert_gone_by_file(holder.pid_file(), Duration::from_secs(5));
+
+    let second = PidHolder::spawn(root.path().join("second.pid"));
+    let file = second.pid_file().to_owned();
+    drop(second);
+    assert_gone_by_file(&file, Duration::from_secs(5));
+}
+
+#[test]
+fn sigkill_group_kills_every_member() {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "sleep 600 & echo $!; wait"])
+        .stdout(Stdio::piped());
+    let mut guard = ChildGuard::spawn(&mut command).unwrap();
+    let leader = guard.id();
+    let mut line = String::new();
+    BufReader::new(guard.stdout().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let sleeper: u32 = line.trim().parse().unwrap();
+    sigkill_group(leader);
+    assert_eq!(guard.wait_within(Duration::from_secs(5)).signal(), Some(9));
+    assert_gone(sleeper);
+}
+
+#[test]
+#[should_panic(expected = "refusing to kill the test process")]
+fn sigkill_refuses_the_test_process() {
+    sigkill(std::process::id());
+}
+
+#[test]
+#[should_panic(expected = "refusing to signal process 1")]
+fn sigkill_refuses_init() {
+    sigkill(1);
+}
+
+#[test]
+#[should_panic(expected = "refusing to kill the test's own process group")]
+fn sigkill_group_refuses_the_tests_own_group() {
+    let own = getpgid(None).unwrap().as_raw_pid();
+    sigkill_group(u32::try_from(own).unwrap());
+}
+
+#[test]
+#[should_panic(expected = "is still running")]
+fn assert_gone_fails_for_a_running_process() {
+    let root = tempfile::Builder::new()
+        .prefix("quip-pid-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let holder = PidHolder::spawn(root.path().join("holder.pid"));
+    assert_gone_by_file(holder.pid_file(), Duration::from_millis(50));
 }
