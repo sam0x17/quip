@@ -110,7 +110,7 @@ const SUB_AGENTS: &str = " Sub-agents you start without a permissions argument g
 
 /// Coordinated-agent tools, which a chat that can start sub-agents has. The
 /// scripted models here never call them.
-struct NoAgents;
+pub(super) struct NoAgents;
 
 impl CoordinatedTools for NoAgents {
     fn call<'a>(
@@ -256,7 +256,8 @@ async fn a_restricted_chat_is_told_what_its_permissions_allow_and_what_restricts
 }
 
 /// The note of a widening from research settings to full access.
-const WIDENED: &str = "[Quip] Agent permissions changed. Now allowed: file writes, shell commands.";
+pub(super) const WIDENED: &str =
+    "[Quip] Agent permissions changed. Now allowed: file writes, shell commands.";
 
 /// A streamed response with `thinking`, when given, and `calls`.
 fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8> {
@@ -279,16 +280,16 @@ fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8>
     .concat()
 }
 
-fn messages(request: &Value) -> &[Value] {
+pub(super) fn messages(request: &Value) -> &[Value] {
     request["messages"].as_array().unwrap()
 }
 
-fn system_prompt(request: &Value) -> &str {
+pub(super) fn system_prompt(request: &Value) -> &str {
     messages(request)[0]["content"].as_str().unwrap()
 }
 
 /// The roles of a request's messages after its system prompt.
-fn roles(request: &Value) -> Vec<&str> {
+pub(super) fn roles(request: &Value) -> Vec<&str> {
     messages(request)[1..]
         .iter()
         .map(|message| message["role"].as_str().unwrap())
@@ -297,7 +298,7 @@ fn roles(request: &Value) -> Vec<&str> {
 
 /// The custom messages carrying notes, and the context edits, in the
 /// journal.
-fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<ConversationNode>) {
+pub(super) fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<ConversationNode>) {
     let history = fixture.history();
     let notes = history
         .iter()
@@ -312,7 +313,7 @@ fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<Conversatio
 }
 
 /// Runs the fixture's turn against `script`, which plays the model.
-async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = T>) -> T {
+pub(super) async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = T>) -> T {
     let (outcome, result) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             fixture
@@ -328,7 +329,7 @@ async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = T>) -> T {
 }
 
 /// A new root chat under research settings.
-fn research_chat(model: &ScriptedModel) -> (Fixture, Ceiling) {
+pub(super) fn research_chat(model: &ScriptedModel) -> (Fixture, Ceiling) {
     let mut fixture = Fixture::with_system(model.endpoint.clone(), false);
     fixture.executor.permissions = Some(AgentPermissions::FULL);
     let ceiling = Ceiling::install(&mut fixture, AgentPermissions::RESEARCH);

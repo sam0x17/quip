@@ -769,6 +769,7 @@ async fn a_browser_allowed_during_compaction_reaches_the_next_request() {
     );
 }
 
+mod continuation;
 mod hold;
 mod notes;
 mod refusals;
