@@ -900,6 +900,18 @@ fn update(
         _ => cause,
     });
     if paused_again && cause == child.paused_by() {
+        // The user's pause of an agent the user paused changes nothing and
+        // succeeds, so that a stop can still end the turn the first pause
+        // let run to its boundary.
+        if actor == AgentActor::User {
+            emit(
+                connection,
+                child.parent_id,
+                Event::AgentChanged(Box::new(child.clone())),
+                now,
+            )?;
+            return Ok(child);
+        }
         return Err(StoreError::Conflict(
             "agent state is unchanged or terminal".into(),
         ));

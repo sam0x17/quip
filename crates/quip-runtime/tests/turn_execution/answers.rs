@@ -539,6 +539,38 @@ async fn restart_during_an_answer_run_resumes_it_and_returns_to_paused() {
     daemon.stop().await;
 }
 
+/// A stop escalates the user's pause already in place: the turn that pause
+/// let run to its boundary stops now.
+#[tokio::test]
+async fn pause_with_stop_escalates_a_pause_in_place() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (_child_call, _) = request(&listener).await;
+    user_pause(&mut client, root.id, child.id).await;
+    let paused = child_at(&mut client, child.id, AgentState::Paused).await;
+    assert_eq!(paused.paused_by(), Some(PauseCause::User));
+    // The child's model request is still open, so its turn runs on.
+    let running = active_run(&mut client, child.id).await;
+    assert!(running.pause_requested);
+    assert_eq!(running.state, RunState::Running);
+
+    user_pause_with(&mut client, root.id, child.id, true).await;
+    let stopped = stopped_run(&mut client, child.id).await;
+    assert_eq!((stopped.id, stopped.state), (running.id, RunState::Paused));
+    let still = agent(&mut client, child.id).await;
+    assert_eq!(
+        (still.state, still.paused_by(), still.revision),
+        (AgentState::Paused, Some(PauseCause::User), paused.revision)
+    );
+    settle_root(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
 /// An answer run that ended before a stop, whose turn the controller had
 /// not settled, is settled at the restart; its run keeps the user's pause.
 #[tokio::test]

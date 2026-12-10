@@ -763,7 +763,8 @@ parent's, which outranks Quip's and the ancestor's. A pause, including
 `agent_interrupt`, stops a child at its next boundary: its model stops, started
 tools finish, and it pauses before its next model request. `quip agents
 SESSION_ID pause AGENT_ID --stop`, `/agents pause AGENT_ID --stop`, or Escape
-in the child's chat also stops its turn now. When the user pauses a chat, its
+in the child's chat also stops its turn now, including after a plain pause
+of the same child. When the user pauses a chat, its
 running descendants pause at their boundaries and resume when it resumes. A
 blocked or interrupted chat pauses nothing below it. A parent's
 `agent_follow_up` without an objective resumes a child it paused. It cannot
