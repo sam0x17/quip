@@ -33,7 +33,9 @@ pub use error::{Result, StoreError};
 pub use foreign_import::{
     ForeignCheckpoint, ForeignEntryRole, ForeignImportDetails, ForeignImportMetadata,
     ForeignImportOutcome, ForeignImportRequest, ForeignImportRevision, ForeignSourceIdentity,
-    MAX_FOREIGN_NODES, MAX_FOREIGN_SOURCE_BYTES, PreparedForeignImport, PreparedForeignNode,
+    MAX_FOREIGN_NODES, MAX_FOREIGN_PAYLOAD_BYTES, MAX_FOREIGN_SOURCE_BYTES,
+    MAX_FOREIGN_TITLE_BYTES, PreparedForeignImport, PreparedForeignNode, check_foreign_descriptors,
+    check_foreign_entries,
 };
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
@@ -506,9 +508,19 @@ impl Store {
 /// Callers must include envelope overhead or reserve room before spilling data;
 /// validating only a payload does not guarantee its eventual record fits.
 pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
+    validate_record_size_within(value, MAX_RECORD_BYTES)
+}
+
+/// [`validate_record_size`] against a smaller limit, for content that a
+/// record wraps.
+pub(crate) fn validate_record_size_within<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<()> {
     #[derive(Default)]
     struct Counter {
         bytes: usize,
+        limit: usize,
         exceeded: bool,
     }
     impl std::io::Write for Counter {
@@ -516,7 +528,7 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
             let Some(bytes) = self
                 .bytes
                 .checked_add(value.len())
-                .filter(|&n| n <= MAX_RECORD_BYTES)
+                .filter(|&n| n <= self.limit)
             else {
                 self.exceeded = true;
                 return Err(std::io::Error::other("record size limit exceeded"));
@@ -528,7 +540,10 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
             Ok(())
         }
     }
-    let mut counter = Counter::default();
+    let mut counter = Counter {
+        limit,
+        ..Counter::default()
+    };
     let result = serde_json::to_writer(&mut counter, value);
     if counter.exceeded {
         return Err(StoreError::Invalid(

@@ -15,8 +15,9 @@ use quip_agent::{
     interchange::{
         fit::{fit_import, quip_capacity},
         import::{
-            GOAL_CONTINUE_KIND, ImportOptions, ImportSource, MAX_INLINE_OUTPUT_BYTES,
-            PreparedForeign, SIDECAR_DESCRIPTION, UNNAMED_TOOL, prepare_claude, prepare_codex,
+            ARGUMENT_DESCRIPTION, GOAL_CONTINUE_KIND, ImportOptions, ImportSource,
+            MAX_INLINE_ARGUMENT_BYTES, MAX_INLINE_OUTPUT_BYTES, MAX_TITLE_BYTES, PreparedForeign,
+            SIDECAR_DESCRIPTION, UNNAMED_TOOL, prepare_claude, prepare_codex,
         },
         ledger::{claude_facts, finding_counts, ledger_nodes, missing_sidecars},
         plan::Plan,
@@ -723,6 +724,160 @@ fn long_tool_output_uses_the_bounded_shape() {
     let stored = blobs.read_range(source, 0, long.len()).unwrap();
     assert_eq!(stored, long.as_bytes());
     assert_eq!(prepared.findings.bounded_outputs, 1);
+}
+
+/// The call arguments and `Resource` blocks of a prepared import's
+/// assistant messages.
+fn calls_and_resources(prepared: &PreparedForeign) -> (Vec<Value>, Vec<(BlobRef, String)>) {
+    let mut calls = Vec::new();
+    let mut resources = Vec::new();
+    for message in messages(prepared) {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolCall { arguments, .. } => calls.push(arguments.clone()),
+                ContentBlock::Resource {
+                    source,
+                    description,
+                } => resources.push((source.clone(), description.clone())),
+                _ => {}
+            }
+        }
+    }
+    (calls, resources)
+}
+
+/// Whether the store would commit these nodes.
+fn committable(prepared: &PreparedForeign) -> bool {
+    quip_store::check_foreign_entries(&ledger_nodes(prepared.entries.clone()), None, false).is_ok()
+}
+
+#[test]
+fn a_long_call_argument_keeps_a_head_and_tail_and_its_full_value() {
+    let content = "x".repeat(1_200_000);
+    let bytes = chain(vec![
+        user("Write the data file."),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "toolu_w", "name": "Write",
+                    "input": {"file_path": "/w/data.txt", "content": content}}]),
+        ),
+        result("toolu_w", "File written."),
+    ]);
+    let (prepared, blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let (calls, resources) = calls_and_resources(&prepared);
+    assert_eq!(calls[0]["file_path"], "/w/data.txt");
+    let kept = calls[0]["content"].as_str().unwrap();
+    assert!(kept.len() <= MAX_INLINE_OUTPUT_BYTES);
+    assert!(kept.contains("bytes of the imported argument elided"));
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].1, ARGUMENT_DESCRIPTION);
+    assert_eq!(resources[0].0.byte_length, content.len() as u64);
+    assert_eq!(
+        blobs.read_range(&resources[0].0, 1_100_000, 4).unwrap(),
+        b"xxxx"
+    );
+    assert_eq!(prepared.findings.bounded_arguments, 1);
+    let facts = claude_facts(&claude::read(&bytes, &claude::ReadOptions::default()).unwrap());
+    assert_eq!(finding_counts(&facts, &prepared, 0).lossy, 1);
+    assert!(prepared.issue_counts.is_empty());
+    assert!(committable(&prepared));
+
+    // A string at the limit stays whole.
+    let exact = "y".repeat(MAX_INLINE_ARGUMENT_BYTES);
+    let bytes = chain(vec![
+        user("Write it."),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "toolu_w", "name": "Write",
+                    "input": {"content": exact}}]),
+        ),
+        result("toolu_w", "ok"),
+    ]);
+    let (prepared, _blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let (calls, resources) = calls_and_resources(&prepared);
+    assert_eq!(calls[0]["content"], exact.as_str());
+    assert!(resources.is_empty());
+}
+
+#[test]
+fn parallel_calls_too_large_together_are_bounded_until_their_message_fits() {
+    // Twenty calls just under the per-string limit: each is kept, but their
+    // message would not fit one journal record.
+    let chunk = "z".repeat(MAX_INLINE_ARGUMENT_BYTES - 10);
+    let calls: Vec<Value> = (0..20)
+        .map(|index| {
+            json!({"type": "tool_use", "id": format!("toolu_{index}"), "name": "Write",
+                   "input": {"file_path": format!("/w/{index}.txt"), "content": chunk}})
+        })
+        .collect();
+    let mut lines = vec![
+        user("Write twenty files."),
+        assistant("msg_1", Value::Array(calls)),
+    ];
+    for index in 0..20 {
+        lines.push(result(&format!("toolu_{index}"), "ok"));
+    }
+    let (prepared, _blobs) = import_claude(&chain(lines), &KnownSecrets::default());
+    let (calls, resources) = calls_and_resources(&prepared);
+    assert_eq!(calls.len(), 20);
+    let bounded = calls
+        .iter()
+        .filter(|call| call["content"].as_str().unwrap().len() < chunk.len())
+        .count();
+    assert!(bounded > 0 && bounded < 20, "{bounded} of 20 bounded");
+    assert_eq!(resources.len(), bounded);
+    assert_eq!(prepared.findings.bounded_arguments as usize, bounded);
+    assert!(prepared.issue_counts.is_empty());
+    assert!(committable(&prepared));
+
+    // A Codex patch over the limit is bounded the same way.
+    let patch = format!(
+        "*** Begin Patch\n{}\n*** End Patch",
+        "+line\n".repeat(200_000)
+    );
+    let rollout = [
+        json!({"timestamp": "2026-12-02T09:00:00.000Z", "type": "session_meta",
+               "payload": {"id": "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b", "cwd": "/w",
+                           "originator": "codex_cli_rs", "cli_version": "0.175.0"}}),
+        json!({"timestamp": "2026-12-02T09:00:01.000Z", "type": "response_item",
+               "payload": {"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": "Apply the patch."}]}}),
+        json!({"timestamp": "2026-12-02T09:00:02.000Z", "type": "response_item",
+               "payload": {"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_p",
+                           "input": patch}}),
+        json!({"timestamp": "2026-12-02T09:00:03.000Z", "type": "response_item",
+               "payload": {"type": "custom_tool_call_output", "call_id": "call_p", "output": "Done."}}),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    let prepared = import_codex(rollout.as_bytes());
+    let (calls, resources) = calls_and_resources(&prepared);
+    assert!(calls[0]["input"].as_str().unwrap().len() <= MAX_INLINE_OUTPUT_BYTES);
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].0.byte_length, patch.len() as u64);
+    assert!(committable(&prepared));
+}
+
+#[test]
+fn a_long_title_is_clipped_to_a_chat_name() {
+    let mut bytes = format!(
+        "{}\n",
+        json!({"type": "custom-title", "customTitle": "é".repeat(MAX_TITLE_BYTES),
+               "sessionId": "5b0e8c1e-0000-4000-8000-000000000000"})
+    )
+    .into_bytes();
+    bytes.extend(chain(vec![
+        user("Hello."),
+        assistant("msg_1", json!([{"type": "text", "text": "Hi."}])),
+    ]));
+    let (prepared, _blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let title = prepared.title.unwrap();
+    assert_eq!(title.len(), MAX_TITLE_BYTES);
+    assert!(title.chars().all(|character| character == 'é'));
 }
 
 #[test]

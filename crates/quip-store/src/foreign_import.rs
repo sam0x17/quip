@@ -19,6 +19,11 @@ use std::collections::HashSet;
 pub const MAX_FOREIGN_NODES: usize = 500_000;
 /// The largest consumed transcript, after decompression.
 pub const MAX_FOREIGN_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest serialized payload of one imported node. Its journal record
+/// also holds the node's ids, and its event wraps the record.
+pub const MAX_FOREIGN_PAYLOAD_BYTES: usize = MAX_RECORD_BYTES - 1024;
+/// The longest title an import records.
+pub const MAX_FOREIGN_TITLE_BYTES: usize = 16 * 1024;
 const MAX_KEY_BYTES: usize = 1024;
 const MAX_PROVENANCE_BYTES: usize = 16 * 1024;
 /// The page cache during an import, as SQLite's negative KiB count.
@@ -597,49 +602,45 @@ fn parse_id<T: std::str::FromStr>(value: &str) -> Result<T> {
         .map_err(|_| StoreError::Corrupt("invalid foreign import ledger ID".into()))
 }
 
-fn validate(request: &ForeignImportRequest, prepared: &PreparedForeignImport) -> Result<()> {
-    let identity = &prepared.identity;
-    if !valid_cwd(&request.cwd)
-        || request.policy.is_some_and(|policy| !policy.is_valid())
-        || !bounded_external_id(&identity.external_session_id)
-        || !valid_digest(&identity.source_path_sha256)
-        || !valid_digest(&identity.consumed_sha256)
-        || identity.converter_version == 0
-        || prepared.source_file.is_empty()
-        || prepared.source_file.len() > 255
-        || prepared.source_file.contains('/')
-        || prepared.source_file.chars().any(char::is_control)
-        || prepared.consumed_bytes > MAX_FOREIGN_SOURCE_BYTES
-        || prepared.materialized_from_turn == 0
-        || prepared
-            .source_cwd
-            .as_ref()
-            .is_some_and(|cwd| cwd.len() > 16_384 || cwd.contains('\0'))
-        || prepared
-            .title
-            .as_ref()
-            .is_some_and(|title| title.len() > 16_384)
+/// Checks what an import records about its source besides the nodes: the
+/// file's basename, its title and the folder it records. The import
+/// transaction runs it; a converter runs it before asking to commit.
+pub fn check_foreign_descriptors(
+    source_file: &str,
+    title: Option<&str>,
+    source_cwd: Option<&str>,
+) -> Result<()> {
+    if source_file.is_empty()
+        || source_file.len() > 255
+        || source_file.contains('/')
+        || source_file.chars().any(char::is_control)
+        || source_cwd.is_some_and(|cwd| cwd.len() > 16_384 || cwd.contains('\0'))
+        || title.is_some_and(|title| title.len() > MAX_FOREIGN_TITLE_BYTES)
     {
         return Err(invalid(
-            "the import's identity, metadata or working directory is invalid",
+            "the import's file name, title or recorded folder is invalid",
         ));
     }
-    if prepared.stored.media_type != "application/x-ndjson"
-        || prepared.stored.byte_length == 0
-        || prepared.stored.byte_length > MAX_FOREIGN_SOURCE_BYTES
-        || !valid_digest(&prepared.stored.sha256)
-        || prepared.entries.is_empty()
-        || prepared.entries.len() > MAX_FOREIGN_NODES
-    {
+    Ok(())
+}
+
+/// Checks an import's nodes and checkpoint as the import transaction will:
+/// one linear chain with unique bounded keys, payloads that fit a journal
+/// record and pass the content rules of imported history, and a checkpoint
+/// that keeps one of the nodes. A converter runs it before asking to commit,
+/// so a conversion the journal would refuse is refused in its preview.
+pub fn check_foreign_entries(
+    entries: &[PreparedForeignNode],
+    checkpoint: Option<&ForeignCheckpoint>,
+    read_only: bool,
+) -> Result<()> {
+    if entries.is_empty() || entries.len() > MAX_FOREIGN_NODES {
         return Err(invalid("the import's source or size is invalid"));
     }
-    if let Some(created_at) = prepared.created_at {
-        sql_integer(created_at)?;
-    }
-    let mut keys = HashSet::with_capacity(prepared.entries.len());
-    let mut ids = HashSet::with_capacity(prepared.entries.len() + 1);
+    let mut keys = HashSet::with_capacity(entries.len());
+    let mut ids = HashSet::with_capacity(entries.len() + 1);
     let mut previous = None;
-    for entry in &prepared.entries {
+    for entry in entries {
         if entry.parent != previous
             || !ids.insert(entry.id)
             || !bounded_key(&entry.source_key)
@@ -659,21 +660,74 @@ fn validate(request: &ForeignImportRequest, prepared: &PreparedForeignImport) ->
         }
         sql_integer(entry.source_ordinal)?;
         sql_integer(entry.created_at)?;
+        if validate_record_size_within(&entry.payload, MAX_FOREIGN_PAYLOAD_BYTES).is_err() {
+            return Err(invalid(
+                "an imported entry is larger than one journal record holds",
+            ));
+        }
         transfer::validate_imported_payload(&entry.payload)?;
         previous = Some(entry.id);
     }
-    if let Some(checkpoint) = &prepared.checkpoint {
+    if let Some(checkpoint) = checkpoint {
         if !ids.insert(checkpoint.id)
             || checkpoint.first_kept.is_some_and(|id| !ids.contains(&id))
             || keys.contains("fit")
         {
             return Err(invalid("the import's checkpoint is invalid"));
         }
-        if prepared.read_only {
+        if read_only {
             return Err(invalid("a read-only import cannot be fitted"));
+        }
+        let payload = compact::checkpoint_payload(
+            checkpoint.summary.clone(),
+            checkpoint.first_kept,
+            entries.len() as u64,
+            checkpoint.system_checkpoint.clone(),
+        )?;
+        if validate_record_size_within(&payload, MAX_FOREIGN_PAYLOAD_BYTES).is_err() {
+            return Err(invalid(
+                "the import's checkpoint is larger than one journal record holds",
+            ));
         }
     }
     Ok(())
+}
+
+fn validate(request: &ForeignImportRequest, prepared: &PreparedForeignImport) -> Result<()> {
+    let identity = &prepared.identity;
+    if !valid_cwd(&request.cwd)
+        || request.policy.is_some_and(|policy| !policy.is_valid())
+        || !bounded_external_id(&identity.external_session_id)
+        || !valid_digest(&identity.source_path_sha256)
+        || !valid_digest(&identity.consumed_sha256)
+        || identity.converter_version == 0
+        || prepared.consumed_bytes > MAX_FOREIGN_SOURCE_BYTES
+        || prepared.materialized_from_turn == 0
+    {
+        return Err(invalid(
+            "the import's identity, metadata or working directory is invalid",
+        ));
+    }
+    check_foreign_descriptors(
+        &prepared.source_file,
+        prepared.title.as_deref(),
+        prepared.source_cwd.as_deref(),
+    )?;
+    if prepared.stored.media_type != "application/x-ndjson"
+        || prepared.stored.byte_length == 0
+        || prepared.stored.byte_length > MAX_FOREIGN_SOURCE_BYTES
+        || !valid_digest(&prepared.stored.sha256)
+    {
+        return Err(invalid("the import's source or size is invalid"));
+    }
+    if let Some(created_at) = prepared.created_at {
+        sql_integer(created_at)?;
+    }
+    check_foreign_entries(
+        &prepared.entries,
+        prepared.checkpoint.as_ref(),
+        prepared.read_only,
+    )
 }
 
 fn publish(

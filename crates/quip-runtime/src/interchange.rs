@@ -508,6 +508,17 @@ fn convert(
     let source_cwd = prepared.source_cwd.clone();
     let redactions = prepared.redactions;
     let entries = ledger_nodes(prepared.entries);
+    // What the commit's transaction would refuse is refused here, before
+    // the user confirms anything.
+    let source_file = &bundle.transcript.source.source_file;
+    quip_store::check_foreign_descriptors(source_file, title.as_deref(), source_cwd.as_deref())
+        .and_then(|()| quip_store::check_foreign_entries(&entries, checkpoint.as_ref(), read_only))
+        .map_err(|error| match error {
+            quip_store::StoreError::Invalid(reason) => invalid(format!(
+                "the converted history cannot be imported: {reason}"
+            )),
+            error => store_error(error),
+        })?;
     let total = entries.len() as u64 + u64::from(checkpoint.is_some());
     let details = ForeignImportDetails {
         turns: facts.turns,

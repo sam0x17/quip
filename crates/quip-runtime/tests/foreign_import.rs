@@ -562,6 +562,17 @@ async fn codex_rollouts_import_plain_or_compressed() {
     assert_eq!(plain_preview.entries, preview.entries);
     // A different file is a different source, so it is a new chat.
     assert_ne!(plain_receipt.session.id, receipt.session.id);
+
+    // A name with a control character is recorded with it replaced.
+    let odd = fixture.other.join("rollout\ncopy.jsonl");
+    fs::write(&odd, &rollout).unwrap();
+    let upload = fixture
+        .prepare(&options(ExternalAgent::Codex, ForeignSource::Path(odd)))
+        .unwrap();
+    let dry = bounded(stage_foreign_import(&mut client, &upload, None))
+        .await
+        .unwrap();
+    assert_eq!(dry.source_file, "rollout\u{fffd}copy.jsonl");
     drop(client);
     daemon.stop().await;
 }

@@ -938,7 +938,15 @@ id gets a `-2`, `-3` suffix (`#` is not valid in Claude tool ids). Every call
 gets exactly one result: a missing one gets a synthetic result saying Quip did
 not run it, and a result with no pending call becomes assistant text after its
 group. Tool output over 16 KiB or 2,000 lines keeps a head and a tail of at most
-600 bytes inline, with the full text in a `Resource` blob. Harness text,
+600 bytes inline, with the full text in a `Resource` blob. A tool-call argument
+string over 64 KiB keeps a head and tail within 16 KiB the same way, with its
+full value in a `Resource` next to the call, and counts as lossy. When the
+calls of one message are still too large for a journal record together, their
+longest strings are cut to 2 KiB the same way until the message fits. A title
+is cut to 1,024 bytes. The daemon then runs the import transaction's own checks
+on the prepared nodes and fields, so what it would refuse, such as a thinking
+block too large for one record, is refused by the inspection before anything
+is confirmed. Harness text,
 empty and redacted thinking are dropped and counted; images are admitted by
 signature and size as for Pi imports, and a rejected one leaves a placeholder.
 Codex tool namespaces go into the entry's provenance, never the tool name, and

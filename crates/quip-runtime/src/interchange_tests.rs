@@ -694,6 +694,55 @@ async fn sidecars_are_redacted_before_they_are_stored_or_exported() {
 }
 
 #[tokio::test]
+async fn a_long_call_is_bounded_and_what_no_record_holds_is_refused_before_commit() {
+    let fixture = Fixture::new();
+    let content = "x".repeat(1_200_000);
+    let messages = vec![
+        user("Write the data file."),
+        json!({"role": "assistant", "id": "msg_w", "model": "claude-test", "content": [
+            {"type": "tool_use", "id": "toolu_w", "name": "Write",
+             "input": {"file_path": "/work/demo/data.txt", "content": content}}]}),
+        result("toolu_w", "File written."),
+        reply("Done."),
+    ];
+    let (preview, receipt) = fixture
+        .import(&claude_bundle(&claude_lines(&messages), &[]))
+        .await;
+    assert!(receipt.applied);
+    assert!(preview.findings.lossy >= 1, "the bounded argument is lossy");
+    let text = node_text(&fixture.history(&receipt.session).await);
+    assert!(text.contains("bytes of the imported argument elided"));
+    assert!(!text.contains(&content));
+
+    // A thinking block cannot move to a blob, so a message that holds one
+    // too large for a journal record is refused by the inspection.
+    let thinking = vec![
+        user("Think hard."),
+        json!({"role": "assistant", "id": "msg_t", "model": "claude-test", "content": [
+            {"type": "thinking", "thinking": "t".repeat(1_100_000), "signature": "s"},
+            {"type": "text", "text": "Thought."}]}),
+    ];
+    let mut transfer = Transfer::default();
+    fixture
+        .upload(&mut transfer, &claude_bundle(&claude_lines(&thinking), &[]))
+        .await;
+    let error = fixture
+        .inspect(&mut transfer, inspect_at(WORK, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(
+        error
+            .message
+            .contains("larger than one journal record holds"),
+        "{}",
+        error.message
+    );
+    let sessions = fixture.call(|store| store.list_sessions(10)).await;
+    assert_eq!(sessions.len(), 1, "only the first import made a chat");
+}
+
+#[tokio::test]
 async fn transcript_limits_skip_lines_window_turns_and_refuse_huge_files() {
     let fixture = Fixture::new();
     // More lines than one transcript may have.

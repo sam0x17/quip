@@ -425,10 +425,7 @@ pub fn prepare_foreign_import(
     let consumed = bytes.len() as u64;
     let transcript = Transcript {
         source: TranscriptSource {
-            source_file: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            source_file: shown_name(&path),
             source_path_sha256: hex(&Sha256::digest(path.as_os_str().as_bytes())),
             source_size: size,
             consumed_bytes: consumed,
@@ -471,6 +468,30 @@ pub fn prepare_foreign_import(
 
 fn hex(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The transcript's basename as the import records it: valid UTF-8 with
+/// control characters replaced, within 255 bytes. The ledger identifies the
+/// file by its path's digest, so the name is only shown.
+fn shown_name(path: &Path) -> String {
+    let name: String = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                character
+            }
+        })
+        .collect();
+    let mut end = name.len().min(255);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
 }
 
 async fn transfer(

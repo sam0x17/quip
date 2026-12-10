@@ -14,7 +14,10 @@
 //!   without a result would otherwise be executed.
 //! - A result without a pending call becomes assistant text after the group.
 //! - Tool output over 16 KiB or 2,000 lines is kept as a bounded head and
-//!   tail with the full text in a `Resource` blob.
+//!   tail with the full text in a `Resource` blob, and so is a tool-call
+//!   argument string over 64 KiB. When the calls of one message are still
+//!   too large for a journal record together, their longest strings are
+//!   bounded further, so every node fits one record.
 //! - Known secret values and token shapes are redacted from all text,
 //!   Claude Code's tool-result sidecars included.
 //!
@@ -59,6 +62,22 @@ pub const MAX_INLINE_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Imported tool output with more lines than this is bounded.
 pub const MAX_INLINE_OUTPUT_LINES: usize = 2_000;
+
+/// An imported tool-call argument string longer than this many bytes keeps
+/// a head and tail within [`MAX_INLINE_OUTPUT_BYTES`]; the full value is in
+/// a `Resource` blob next to the call.
+pub const MAX_INLINE_ARGUMENT_BYTES: usize = 64 * 1024;
+
+/// The description of a bounded argument's full value.
+pub const ARGUMENT_DESCRIPTION: &str = "Full value of a long imported tool-call argument; use read with this blob reference and offset/limit.";
+
+/// When one message's calls are too large for a journal record together,
+/// their argument strings over this many bytes are bounded to it, longest
+/// first, until the message fits.
+const MIN_BOUNDED_ARGUMENT_BYTES: usize = 2 * 1024;
+
+/// The longest imported title in bytes, the most a chat name holds.
+pub const MAX_TITLE_BYTES: usize = 1024;
 
 /// The `CustomMessage` kind of a Codex goal auto-continue.
 pub const GOAL_CONTINUE_KIND: &str = "codex.goal_continue";
@@ -191,6 +210,9 @@ pub struct ImportFindings {
     pub duplicate_call_ids: u32,
     pub rewritten_call_ids: u32,
     pub lossy_arguments: u32,
+    /// Argument strings kept as a head and tail, with the full value in a
+    /// blob.
+    pub bounded_arguments: u32,
     pub bounded_outputs: u32,
     pub harness_blocks: u32,
     pub empty_thinking: u32,
@@ -369,13 +391,13 @@ pub fn prepare_codex(
                         json!({"_raw": arguments})
                     }
                 };
-                builder.call(call_id, name, arguments, namespace.as_deref(), &origin);
+                builder.call(call_id, name, arguments, namespace.as_deref(), &origin)?;
             }
             codex::ItemKind::CustomToolCall {
                 call_id,
                 name,
                 input,
-            } => builder.call(call_id, name, json!({"input": input}), None, &origin),
+            } => builder.call(call_id, name, json!({"input": input}), None, &origin)?,
             codex::ItemKind::LocalShellCall { call_id, action } => {
                 let call_id = call_id
                     .clone()
@@ -384,7 +406,7 @@ pub fn prepare_codex(
                     Value::Object(_) => action.clone(),
                     other => json!({"action": other}),
                 };
-                builder.call(&call_id, "local_shell", arguments, None, &origin);
+                builder.call(&call_id, "local_shell", arguments, None, &origin)?;
             }
             codex::ItemKind::ToolOutput { call_id, parts, .. } => {
                 let mut text = String::new();
@@ -795,18 +817,20 @@ impl<'a> Builder<'a> {
                 }
                 claude::AssistantBlock::RedactedThinking => self.findings.redacted_thinking += 1,
                 claude::AssistantBlock::ToolUse { id, name, input } => {
-                    let arguments = match input {
-                        Value::Object(_) => self.redact_arguments(input),
+                    let input = match input {
+                        Value::Object(_) => input.clone(),
                         other => {
                             self.findings.lossy_arguments += 1;
-                            json!({"_raw": self.redact_arguments(other)})
+                            json!({"_raw": other})
                         }
                     };
+                    let (arguments, resources) = self.call_arguments(&input)?;
                     content.push(ContentBlock::ToolCall {
                         call_id: id.clone(),
                         name: tool_name(name),
                         arguments,
                     });
+                    content.extend(resources);
                 }
                 claude::AssistantBlock::ServerTool { name, input } => {
                     self.findings.notes += 1;
@@ -873,14 +897,15 @@ impl<'a> Builder<'a> {
         arguments: Value,
         namespace: Option<&str>,
         origin: &Origin,
-    ) {
-        let arguments = self.redact_arguments(&arguments);
-        let block = ContentBlock::ToolCall {
+    ) -> Result<(), ImportError> {
+        let (arguments, resources) = self.call_arguments(&arguments)?;
+        let mut blocks = vec![ContentBlock::ToolCall {
             call_id: call_id.to_owned(),
             name: tool_name(name),
             arguments,
-        };
-        self.assistant_blocks(vec![block], None, origin);
+        }];
+        blocks.extend(resources);
+        self.assistant_blocks(blocks, None, origin);
         if let Some(namespace) = namespace
             && let Some(index) = self.open_assistant()
         {
@@ -890,6 +915,112 @@ impl<'a> Builder<'a> {
                 .get_or_insert_with(|| json!({"namespaces": {}}));
             provenance["namespaces"][call_id] = json!(namespace);
         }
+        Ok(())
+    }
+
+    /// A call's arguments, redacted, with every string over
+    /// [`MAX_INLINE_ARGUMENT_BYTES`] bounded. Returns the `Resource` blocks
+    /// holding the full values, for the call's message.
+    fn call_arguments(&mut self, value: &Value) -> Result<(Value, Vec<ContentBlock>), ImportError> {
+        let mut arguments = self.redact_arguments(value);
+        let mut resources = Vec::new();
+        let mut long = Vec::new();
+        string_pointers(
+            &arguments,
+            String::new(),
+            MAX_INLINE_ARGUMENT_BYTES,
+            &mut long,
+        );
+        for (_, pointer) in long {
+            if let Some(Value::String(text)) = arguments.pointer_mut(&pointer) {
+                resources.push(self.bound_argument(text, MAX_INLINE_OUTPUT_BYTES)?);
+            }
+        }
+        Ok((arguments, resources))
+    }
+
+    /// Moves an argument string's full value to a text blob and keeps its
+    /// head and tail within `cap` bytes.
+    fn bound_argument(
+        &mut self,
+        text: &mut String,
+        cap: usize,
+    ) -> Result<ContentBlock, ImportError> {
+        let source = self
+            .blobs
+            .put(text.as_bytes(), "text/plain", text.len() as u64)?;
+        *text = bounded(text, cap, "the imported argument");
+        self.findings.bounded_arguments += 1;
+        Ok(ContentBlock::Resource {
+            source,
+            description: ARGUMENT_DESCRIPTION.into(),
+        })
+    }
+
+    /// Keeps an assistant message within one journal record: when its calls
+    /// are too large together, their longest argument strings are bounded
+    /// to [`MIN_BOUNDED_ARGUMENT_BYTES`] until it fits. Anything still too
+    /// large is refused by the import's checks before it is committed.
+    fn fit_record(&mut self, payload: &mut NodePayload) -> Result<(), ImportError> {
+        let NodePayload::Message(message) = &*payload else {
+            return Ok(());
+        };
+        if message.role != Role::Assistant
+            || !message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+        {
+            return Ok(());
+        }
+        let limit = quip_store::MAX_FOREIGN_PAYLOAD_BYTES;
+        let Some(mut size) = serialized_len(&*payload, usize::MAX) else {
+            return Ok(());
+        };
+        if size <= limit {
+            return Ok(());
+        }
+        let NodePayload::Message(message) = payload else {
+            unreachable!("checked above");
+        };
+        let mut long = Vec::new();
+        for (index, block) in message.content.iter().enumerate() {
+            if let ContentBlock::ToolCall { arguments, .. } = block {
+                let mut found = Vec::new();
+                string_pointers(
+                    arguments,
+                    String::new(),
+                    MIN_BOUNDED_ARGUMENT_BYTES,
+                    &mut found,
+                );
+                long.extend(
+                    found
+                        .into_iter()
+                        .map(|(bytes, pointer)| (bytes, index, pointer)),
+                );
+            }
+        }
+        long.sort_by_key(|(bytes, _, _)| std::cmp::Reverse(*bytes));
+        let mut resources = Vec::new();
+        for (_, index, pointer) in long {
+            if size <= limit {
+                break;
+            }
+            let ContentBlock::ToolCall { arguments, .. } = &mut message.content[index] else {
+                continue;
+            };
+            let Some(Value::String(text)) = arguments.pointer_mut(&pointer) else {
+                continue;
+            };
+            let before = serialized_len(&*text, usize::MAX).unwrap_or_default();
+            let resource = self.bound_argument(text, MIN_BOUNDED_ARGUMENT_BYTES)?;
+            let after = serialized_len(&*text, usize::MAX).unwrap_or_default();
+            let added = serialized_len(&resource, usize::MAX).unwrap_or_default() + 1;
+            size = (size + after + added).saturating_sub(before);
+            resources.push(resource);
+        }
+        message.content.extend(resources);
+        Ok(())
     }
 
     fn finish(mut self, finish: Finish) -> Result<PreparedForeign, ImportError> {
@@ -897,7 +1028,9 @@ impl<'a> Builder<'a> {
         // source's summary, goals and indexed prompts) is redacted too, so
         // no later reader of the prepared import sees a secret.
         let finish = Finish {
-            title: finish.title.map(|title| self.redact(&title)),
+            title: finish
+                .title
+                .map(|title| clip(&self.redact(&title), MAX_TITLE_BYTES).to_owned()),
             prior: finish.prior.map(|prior| PriorSummaryIr {
                 text: self.redact(&prior.text),
                 ..prior
@@ -983,6 +1116,9 @@ impl<'a> Builder<'a> {
         }
         let drafts = std::mem::take(&mut self.drafts);
         self.pair(drafts, &mut chain);
+        for entry in &mut chain.entries {
+            self.fit_record(&mut entry.payload)?;
+        }
         chain.push(
             None,
             Vec::new(),
@@ -1221,7 +1357,12 @@ impl Chain {
 /// The bounded shape of a long output: its head, an elision marker and its
 /// tail, within [`MAX_INLINE_OUTPUT_BYTES`] and [`MAX_INLINE_OUTPUT_LINES`].
 pub fn bounded_text(text: &str) -> String {
-    let cap = MAX_INLINE_OUTPUT_BYTES;
+    bounded(text, MAX_INLINE_OUTPUT_BYTES, "imported output")
+}
+
+/// A long text's head, an elision marker naming `what` and its tail, within
+/// `cap` bytes (at least 1 KiB) and [`MAX_INLINE_OUTPUT_LINES`].
+fn bounded(text: &str, cap: usize, what: &str) -> String {
     let tail_bytes = 600.min(cap / 4);
     let marker_room = 160;
     let head_limit = cap - tail_bytes - marker_room;
@@ -1242,11 +1383,59 @@ pub fn bounded_text(text: &str) -> String {
     };
     let elided = text.len() - head_end - tail.len();
     format!(
-        "{}\n[… {elided} bytes of imported output elided; the full text is in the attached \
-         resource]\n{}",
+        "{}\n[… {elided} bytes of {what} elided; the full text is in the attached resource]\n{}",
         &text[..head_end],
         tail
     )
+}
+
+/// `text` cut to at most `max` bytes at a character boundary.
+fn clip(text: &str, max: usize) -> &str {
+    &text[..floor_char_boundary(text, max)]
+}
+
+/// The JSON pointer and length of every string in `value` longer than
+/// `min` bytes.
+fn string_pointers(value: &Value, pointer: String, min: usize, out: &mut Vec<(usize, String)>) {
+    match value {
+        Value::String(text) if text.len() > min => out.push((text.len(), pointer)),
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                string_pointers(item, format!("{pointer}/{index}"), min, out);
+            }
+        }
+        Value::Object(object) => {
+            for (key, item) in object {
+                let key = key.replace('~', "~0").replace('/', "~1");
+                string_pointers(item, format!("{pointer}/{key}"), min, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The length of `value` as JSON, or `None` past `limit` bytes.
+fn serialized_len(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
+    struct Counter {
+        bytes: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes = self
+                .bytes
+                .checked_add(bytes.len())
+                .filter(|&total| total <= self.limit)
+                .ok_or_else(|| std::io::Error::other("over the limit"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { bytes: 0, limit };
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.bytes)
 }
 
 fn floor_char_boundary(text: &str, index: usize) -> usize {

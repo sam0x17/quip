@@ -117,6 +117,7 @@ pub fn finding_counts(
         found.synthetic_results,
         found.orphan_results,
         found.lossy_arguments,
+        found.bounded_arguments,
         found.unsupported_blocks,
         found.rejected_images,
         missing_sidecars,

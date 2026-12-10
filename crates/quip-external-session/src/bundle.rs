@@ -245,10 +245,13 @@ fn valid_digest(digest: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// A basename the import ledger accepts: no separator and no control
+/// character.
 fn valid_source(source: &TranscriptSource) -> bool {
     !source.source_file.is_empty()
         && source.source_file.len() <= 255
-        && !source.source_file.contains(['/', '\0'])
+        && !source.source_file.contains('/')
+        && !source.source_file.chars().any(char::is_control)
         && source.source_file != "."
         && source.source_file != ".."
         && valid_digest(&source.source_path_sha256)
@@ -740,9 +743,14 @@ mod tests {
             bytes: Cow::Borrowed(b"x"),
         }];
         assert!(encode(&header(BundleAgent::ClaudeCode), &body, &bad_id).is_err());
-        let mut named = transcript(b"x\n");
-        named.source.source_file = "dir/a.jsonl".into();
-        assert!(encode(&header(BundleAgent::ClaudeCode), &named, &[]).is_err());
+        for name in ["dir/a.jsonl", "a\nb.jsonl", "a\u{7}.jsonl", "a\0.jsonl"] {
+            let mut named = transcript(b"x\n");
+            named.source.source_file = name.into();
+            assert!(
+                encode(&header(BundleAgent::ClaudeCode), &named, &[]).is_err(),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]
