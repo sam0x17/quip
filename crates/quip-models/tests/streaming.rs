@@ -1,7 +1,7 @@
 use quip_models::{
-    CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource, ModelEvent,
-    OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits, TokenCountExactness, ToolCall,
-    UserContent, catalog::ReasoningLevel,
+    CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource, MemoryRejection,
+    ModelEvent, OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits, TokenCountExactness,
+    ToolCall, UserContent, catalog::ReasoningLevel,
 };
 use quip_types::ToolDefinition;
 use serde_json::{Value, json};
@@ -287,6 +287,79 @@ async fn http_and_in_stream_capacity_errors_are_typed_and_redacted() {
     assert_eq!(stream.partial().text, "partial");
     assert!(stream.result().is_none());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_guard_refusals_keep_their_byte_counts() {
+    // oMLX 0.8.5's body for the 2026-12-08 resident 1M-token attempt.
+    let refused = json!({
+        "error": {
+            "message": "oMLX prefill memory guard rejected this prompt: Prefill would require \
+                        ~79.99 GB peak (current 57.82 GB + KV+SDPA 22.17 GB) but the prefill \
+                        limit is 78.55 GB (dynamic ceiling 80.97 GB - safety margin 2.43 GB).",
+            "type": "invalid_request_error",
+            "param": null,
+            "code": "prefill_memory_exceeded",
+            "omlx_code": "prefill_memory_exceeded",
+            "estimated_bytes": 85_886_240_067_u64,
+            "limit_bytes": 84_337_374_973_u64,
+        },
+        "type": "error",
+    });
+    let (config, server) = fake_server(
+        400,
+        "application/json",
+        vec![refused.to_string().into_bytes()],
+    )
+    .await;
+    let error = provider(config).stream(request()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::MemoryAdmission);
+    assert_eq!(
+        error.memory,
+        Some(MemoryRejection {
+            aborted: false,
+            estimated_bytes: Some(85_886_240_067),
+            limit_bytes: Some(84_337_374_973),
+        })
+    );
+    assert!(error.message.contains("current 57.82 GB"));
+    server.await.unwrap();
+
+    // A prompt stopped during prefill reports its numbers in the stream.
+    let aborted = json!({"error": {
+        "message": "oMLX memory guard aborted this request mid-prefill",
+        "code": "prefill_memory_aborted",
+        "omlx_code": "prefill_memory_aborted",
+        "estimated_bytes": 90_000_000_000_u64,
+    }});
+    let chunks = vec![format!("event: error\ndata: {aborted}\n\n").into_bytes()];
+    let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+    let mut stream = provider(config).stream(request()).await.unwrap();
+    let error = stream.next_event().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::MemoryAdmission);
+    assert_eq!(
+        error.memory,
+        Some(MemoryRejection {
+            aborted: true,
+            estimated_bytes: Some(90_000_000_000),
+            limit_bytes: None,
+        })
+    );
+    server.await.unwrap();
+
+    // Other errors, and memory errors without a guard code, carry no numbers.
+    for body in [
+        json!({"error": {"code": "context_length_exceeded", "message": "too long", "estimated_bytes": 1}}),
+        json!({"error": {"message": "CUDA OOM while loading", "estimated_bytes": 1}}),
+    ] {
+        let (config, server) =
+            fake_server(400, "application/json", vec![body.to_string().into_bytes()]).await;
+        assert_eq!(
+            provider(config).stream(request()).await.unwrap_err().memory,
+            None
+        );
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

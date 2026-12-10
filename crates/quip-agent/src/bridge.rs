@@ -285,6 +285,7 @@ pub fn prepare_request(
         reasoning: options.reasoning,
         sampling: None,
         max_output_tokens: options.max_output_tokens,
+        ignore_eos: false,
     })
 }
 
@@ -419,6 +420,7 @@ impl SummaryProvider for OpenAiSummarizer<'_> {
                 .then_some(ReasoningLevel::Off),
             sampling: None,
             max_output_tokens: Some(max_output_tokens),
+            ignore_eos: false,
         };
         let mut stream = self.0.stream(request).await.map_err(summary_failure)?;
         loop {

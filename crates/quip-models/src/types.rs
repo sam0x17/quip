@@ -25,6 +25,9 @@ pub struct ModelError {
     pub kind: ErrorKind,
     pub message: String,
     pub status: Option<u16>,
+    /// The numbers a backend's memory guard sent with a
+    /// [`ErrorKind::MemoryAdmission`] refusal, when it sent any.
+    pub memory: Option<MemoryRejection>,
 }
 
 impl ModelError {
@@ -33,8 +36,23 @@ impl ModelError {
             kind,
             message: message.into(),
             status: None,
+            memory: None,
         }
     }
+}
+
+/// The byte counts oMLX's prefill memory guard reports beside its message
+/// when it refuses a prompt (`prefill_memory_exceeded`) or stops one during
+/// prefill (`prefill_memory_aborted`). Clients read these instead of the
+/// rounded figures in the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryRejection {
+    /// The guard stopped a prompt it had admitted, during prefill.
+    pub aborted: bool,
+    /// The peak memory the guard predicted for the request.
+    pub estimated_bytes: Option<u64>,
+    /// The guard's limit at the time.
+    pub limit_bytes: Option<u64>,
 }
 
 impl fmt::Display for ModelError {

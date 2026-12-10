@@ -1,6 +1,7 @@
 use crate::{
-    AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelEvent, PartialResponse,
-    ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount, TokenCountExactness,
+    AssistantResponse, CompletionRequest, ErrorKind, MemoryRejection, ModelError, ModelEvent,
+    PartialResponse, ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount,
+    TokenCountExactness,
     assembler::Assembler,
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
@@ -233,6 +234,7 @@ impl OpenAiProvider {
                           and checks it again"
                     .into(),
                 status: Some(status),
+                memory: None,
             };
         }
         error
@@ -805,10 +807,30 @@ fn backend_error(status: Option<u16>, bytes: &[u8], redactor: &Redactor) -> Mode
     } else {
         redactor.clean(&text)
     };
+    // Only numbers are kept from the guard's structured fields.
+    let memory = object
+        .filter(|_| kind == ErrorKind::MemoryAdmission)
+        .and_then(|error| {
+            let code = ["omlx_code", "code"]
+                .into_iter()
+                .find_map(|field| error.get(field).and_then(|value| value.as_str()))?;
+            let aborted = match code {
+                "prefill_memory_exceeded" => false,
+                "prefill_memory_aborted" => true,
+                _ => return None,
+            };
+            let bytes = |field: &str| error.get(field).and_then(serde_json::Value::as_u64);
+            Some(MemoryRejection {
+                aborted,
+                estimated_bytes: bytes("estimated_bytes"),
+                limit_bytes: bytes("limit_bytes"),
+            })
+        });
     ModelError {
         kind,
         message: text,
         status,
+        memory,
     }
 }
 
