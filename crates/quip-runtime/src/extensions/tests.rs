@@ -21,7 +21,8 @@ done
 "#;
 
 /// A shell extension whose tool and command report the label in its
-/// environment and its process ID.
+/// environment and its process ID. It appends a line to `starts` when it
+/// starts and to `calls` for each tool call.
 const REPORTER: &str = r#"
 report() { printf 'label=%s pid=%s' "$QUIP_LABEL" "$$"; }
 while IFS= read -r line; do
@@ -29,10 +30,12 @@ while IFS= read -r line; do
     id=${field%%[!0-9]*}
     case "$line" in
       *'"type":"hello"'*)
+        printf '%s\n' "$$" >> starts
         printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
       *'"type":"describe"'*)
         printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"report","description":"Report","parameters":{"type":"object"}}],"commands":[{"name":"report","description":"Report"}]}}\n' "$id";;
       *'"type":"invoke_tool"'*)
+        printf '%s\n' "$id" >> calls
         printf '{"type":"tool_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
       *'"type":"run_command"'*)
         printf '{"type":"command_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
@@ -113,10 +116,14 @@ impl Fixture {
     }
 
     fn set_permissions(&self, permissions: AgentPermissions) {
+        self.update_settings(|settings| settings.agents.permissions = permissions);
+    }
+
+    fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
         let store = SettingsStore::open(self.directory.path().join("config")).unwrap();
         let snapshot = store.load().unwrap();
         let mut settings = snapshot.settings;
-        settings.agents.permissions = permissions;
+        change(&mut settings);
         store.update(&snapshot.stamp, settings).unwrap();
     }
 }
@@ -383,4 +390,72 @@ async fn a_turn_restarts_a_process_another_binding_started_before_calling_it() {
     assert_eq!(command.output, answered);
     drop(turn);
     fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_rechecks_access_before_starting_the_turns_process_again() {
+    type Revoke = fn(&mut Settings);
+    let revocations: [(&str, Revoke); 3] = [
+        ("disabled", |settings| {
+            settings.extensions.get_mut("fake").unwrap().enabled = false;
+        }),
+        ("restricted", |settings| {
+            settings.agents.permissions = AgentPermissions::RESEARCH;
+        }),
+        ("redefined", |settings| {
+            settings.extensions.get_mut("fake").unwrap().timeout_seconds += 1;
+        }),
+    ];
+    for (case, revoke) in revocations {
+        let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+        let session = SessionId::new();
+        let cancellation = Cancellation::new();
+        let before = fixture.labelled(session, "before");
+        let first = before
+            .run_command("fake", "report", "", &cancellation)
+            .await;
+        assert_eq!(first.failure, None, "{case}");
+        assert_eq!(fixture.lines("starts"), 1, "{case}");
+
+        // A command holds that process while a turn with another binding
+        // lists its tools and calls one, so the call waits to restart it.
+        let slot = before.existing_slot("fake").unwrap();
+        let busy = slot.open.lock().await;
+        let lease = lease();
+        let turn = TurnExtensions::new(fixture.labelled(session, "after"), lease);
+        assert_eq!(
+            turn.scope.definitions(lease, &cancellation).await.len(),
+            1,
+            "{case}"
+        );
+        let waiting = tokio::spawn({
+            let (scope, cancellation) = (turn.scope.clone(), cancellation.clone());
+            async move {
+                scope
+                    .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+                    .await
+            }
+        });
+        // The test runtime has one thread: these yields run the call up to
+        // the process lock, past its first access check.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiting.is_finished(), "{case}");
+        fixture.update_settings(revoke);
+        drop(busy);
+
+        // The call is refused without starting a process.
+        let refused = waiting.await.unwrap().unwrap();
+        assert!(refused.is_error, "{case}");
+        assert_eq!(
+            text(&refused),
+            "Extension configuration changed or access was disabled.",
+            "{case}"
+        );
+        assert_eq!(fixture.lines("starts"), 1, "{case}");
+        assert_eq!(fixture.lines("calls"), 0, "{case}");
+        drop(turn);
+        fixture.extensions.shutdown().await.unwrap();
+    }
 }

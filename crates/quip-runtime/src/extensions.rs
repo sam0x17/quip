@@ -287,6 +287,7 @@ enum Access {
 
 const RESTRICTED: &str = "extensions require full agent permissions in settings";
 const NOT_ADVERTISED: &str = "Extension tool was not advertised for this run.";
+const ACCESS_CHANGED: &str = "Extension configuration changed or access was disabled.";
 
 struct TurnExtensions {
     scope: ChatScope,
@@ -822,8 +823,13 @@ impl ChatScope {
         };
         // A process started with another placement, such as one a command
         // held while this turn listed its tools, starts again with this
-        // turn's before the call reaches it.
+        // turn's before the call reaches it. The settings may have changed
+        // while the call waited for the slot, so access is checked again
+        // before anything starts.
         if entry.session.launch() != &self.launch(&extension.settings) {
+            if !self.permitted(&extension) {
+                return refusal(ACCESS_CHANGED);
+            }
             open = match self.start(&slot, open, &extension, cancellation).await {
                 Ok(open) => open,
                 Err(error) => return refusal(error),
@@ -851,9 +857,7 @@ impl ChatScope {
         match result {
             Ok(result) => Ok(result),
             Err(error) if error.effect_uncertain() => Err(ToolError::Uncertain(error.to_string())),
-            Err(ExtensionHostError::Disabled) => {
-                refusal("Extension configuration changed or access was disabled.")
-            }
+            Err(ExtensionHostError::Disabled) => refusal(ACCESS_CHANGED),
             Err(error) => refusal(error.to_string()),
         }
     }

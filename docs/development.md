@@ -1903,7 +1903,10 @@ turn is using, without reading the chat's binding, so it runs even when the
 new directory is missing. The first extension request after the turn starts
 the process again with the new binding, and a turn whose extension process was
 started with another binding (by a command that held it while the turn listed
-its tools) starts it again before calling it. A daemon restart keeps the
+its tools) starts it again before calling it. That restart first checks the
+extension's settings and the agent permissions again, so an extension disabled,
+redefined or restricted while the call waited starts no process. A daemon
+restart keeps the
 snapshot, the directory and the revision. Once the journal holds bindings,
 `quip migration bind-session` binds an imported chat the way a refresh into
 the new directory does, agent chats included. Before that, it changes only the
