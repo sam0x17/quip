@@ -32,7 +32,9 @@ and this document.
 ## Development chats
 
 From the repository root, build the CLI with `cargo build -p quip-cli --locked`.
-The foreground daemon can
+Run that build again after a workspace test build, which replaces
+`target/debug/quip` with a test build that has fault points (see
+[Fault injection](#fault-injection)). The foreground daemon can
 use an existing Qwen-compatible endpoint without installing or controlling its
 backend. The following example uses an existing local endpoint; adjust its URL
 and model name to match your backend. Create sibling state and config directories
@@ -1194,15 +1196,20 @@ inject faults enables it as a development dependency:
 quip-types = { workspace = true, features = ["fault-injection"] }
 ```
 
-Cargo then turns it on for every artifact of that test build, including the
-`quip` binary that `quip-cli`'s integration tests run, and for no ordinary
-build: `cargo build`, `cargo build --release`, `cargo install` and the
-package rehearsal never see development dependencies. `--all-features`, as in
-CI's workspace check and tests, turns it on too, so treat a build with that
-flag as a test build. `quip --version` prints `quip <version>
-(fault-injection)` when the feature is on. CI runs `cargo test -p quip-types`
-without the feature and checks that the normal dependency trees of `quip-cli`
-and the workspace build `quip-types` without it.
+Cargo then turns it on for every artifact of a build that includes such a
+crate's tests, and for no ordinary build: `cargo build`, `cargo build -p
+quip-cli`, `cargo build --release`, `cargo install` and the package rehearsal
+never see development dependencies. Any workspace build of test targets turns
+it on, such as `cargo test --workspace` or `cargo build --workspace
+--all-targets`, with or without `--all-features`, and so does `cargo build
+--workspace --all-features`. Each of these also writes `target/debug/quip`
+with the feature, replacing what `cargo build -p quip-cli` left there.
+`quip --version` prints `quip <version> (fault-injection)` when the feature is
+on. Before you install that binary, stage it with `quip update --from-binary`
+or run it as a development daemon, check that its version has no such suffix,
+or rebuild it with `cargo build -p quip-cli --locked`. CI runs `cargo test -p
+quip-types` without the feature and checks that the normal dependency trees of
+`quip-cli` and the workspace build `quip-types` without it.
 
 `quip_types::fault::KNOWN_POINTS` lists the points; each accepts only the
 actions its call site can perform. No production code calls them yet: the
