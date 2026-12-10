@@ -143,6 +143,11 @@ writes no binding and takes no schema step.
 snapshot. Runs, tools and goals hold no snapshot ID, so a snapshot that no chat
 names is referenced by nothing the journal keeps. The query is read-only.
 
+`sessions_under` lists the chats whose stored directory or override lies in a
+directory, and whether each has a live run or an unfinished agent. It opens
+the journal file read-only, so an offline rebind can find agent worktrees under
+a moved state directory without taking a schema step.
+
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.
 

@@ -15,7 +15,7 @@
 //! the journal.
 
 use crate::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 /// How many chats name one environment snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +53,78 @@ impl Store {
         }
         Ok(references)
     }
+}
+
+/// A chat whose stored directory or directory override lies in a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryUse {
+    pub session_id: SessionId,
+    pub archived: bool,
+    /// A live run, or an agent that is not complete, failed or cancelled.
+    pub active: bool,
+}
+
+/// The chats whose stored cwd or directory override is `directory` or lies
+/// under it, such as agent worktrees under a state directory. Opens the
+/// journal read-only and takes no schema step; a missing or empty journal
+/// has none. Deleted chats are included and never count as active.
+pub fn sessions_under(database: &Path, directory: &Path) -> Result<Vec<DirectoryUse>> {
+    match fs::symlink_metadata(database) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(StoreError::Invalid(
+                "database must be a regular file".into(),
+            ));
+        }
+        Ok(metadata) if metadata.len() == 0 => return Ok(Vec::new()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
+    let c = schema::read_only(database)?;
+    let version = schema::validate(&c, schema::SCHEMA_VERSION)?;
+    let agent_active = if version >= schema::AGENT_SCHEMA_VERSION {
+        "EXISTS(SELECT 1 FROM agents a WHERE a.id = s.id
+                AND a.state NOT IN ('complete', 'failed', 'cancelled'))"
+    } else {
+        "0"
+    };
+    let mut statement = c.prepare(&format!(
+        "SELECT s.id, s.archived, json_extract(s.record, '$.cwd'),
+                json_extract(s.record, '$.binding.cwd_override'),
+                EXISTS(SELECT 1 FROM runs r WHERE r.session_id = s.id
+                       AND r.state NOT IN ('completed', 'cancelled'))
+                OR {agent_active}
+         FROM sessions s ORDER BY s.id"
+    ))?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, bool>(4)?,
+        ))
+    })?;
+    let mut uses = Vec::new();
+    for row in rows {
+        let (id, archived, cwd, cwd_override, active) = row?;
+        // Component-wise, so `/state-old` is not under `/state`.
+        if ![cwd, cwd_override]
+            .iter()
+            .flatten()
+            .any(|path| Path::new(path).starts_with(directory))
+        {
+            continue;
+        }
+        uses.push(DirectoryUse {
+            session_id: id
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid session ID".into()))?,
+            archived,
+            active: active && !archived,
+        });
+    }
+    Ok(uses)
 }
 
 pub(super) struct Refresh<'a> {

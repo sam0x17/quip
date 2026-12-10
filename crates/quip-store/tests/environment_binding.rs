@@ -1,6 +1,6 @@
 use quip_store::{
-    AgentActor, AgentPolicy, BlobStore, CommandDisposition, EnvironmentReferences,
-    GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store, StoreError,
+    AgentActor, AgentPolicy, BlobStore, CommandDisposition, DirectoryUse, EnvironmentReferences,
+    GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store, StoreError, sessions_under,
 };
 use quip_types::*;
 use std::{
@@ -1305,4 +1305,149 @@ fn deleted_descendants_keep_their_binding() {
     let outcome = fixture.set_override(root, Some("/alt"), true, 4).unwrap();
     assert!(bound(&outcome).1.is_empty());
     assert_eq!(fixture.get(child.id), archived);
+}
+
+fn chat_in(store: &mut Store, cwd: &str, now: TimestampMs) -> Session {
+    let CommandResult::Session(chat) = store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: cwd.into(),
+                name: "Chat".into(),
+                environment: Some(EnvironmentId::new()),
+            }),
+            now,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected a session");
+    };
+    chat
+}
+
+#[test]
+fn chats_under_a_directory_are_listed_read_only_with_whether_they_are_active() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    // A pending worktree agent is active; a cancelled one is not.
+    let pending = fixture.worktree(root);
+    let cancelled = fixture.spawn(
+        root,
+        AgentWorkspace::Worktree {
+            directory: "/state/worktrees/cancelled".into(),
+            branch: "quip/cancelled".into(),
+            base_commit: "b".repeat(40),
+        },
+    );
+    let record = fixture.store.get_agent(cancelled.id).unwrap();
+    fixture
+        .store
+        .execute_agent(
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Update {
+                    id: cancelled.id,
+                    expected_revision: record.revision,
+                    state: AgentState::Cancelled,
+                    reason: None,
+                    result: None,
+                },
+            },
+            AgentActor::User,
+            &fixture.policy,
+            &fixture.blobs,
+            3,
+        )
+        .unwrap();
+    // A chat with a live run is active; a deleted one never is.
+    let running = chat_in(&mut fixture.store, "/state/projects/running", 4);
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::BeginRun {
+                id: RunId::new(),
+                session_id: running.id,
+                branch_id: running.active_branch,
+            }),
+            5,
+        )
+        .unwrap();
+    let deleted = chat_in(&mut fixture.store, "/state", 6);
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: deleted.id,
+                expected_revision: deleted.metadata_revision,
+            }),
+            7,
+        )
+        .unwrap();
+    // A sibling directory with the same prefix is not inside it.
+    chat_in(&mut fixture.store, "/state-old/project", 8);
+    let version = fixture.version();
+    let before = fs::read(&fixture.path).unwrap();
+    let mut expected = vec![
+        DirectoryUse {
+            session_id: pending.id,
+            archived: false,
+            active: true,
+        },
+        DirectoryUse {
+            session_id: cancelled.id,
+            archived: false,
+            active: false,
+        },
+        DirectoryUse {
+            session_id: running.id,
+            archived: false,
+            active: true,
+        },
+        DirectoryUse {
+            session_id: deleted.id,
+            archived: true,
+            active: false,
+        },
+    ];
+    expected.sort_by_key(|item| item.session_id);
+    assert_eq!(
+        sessions_under(&fixture.path, Path::new("/state")).unwrap(),
+        expected
+    );
+    assert_eq!(
+        sessions_under(&fixture.path, Path::new("/state/worktrees")).unwrap(),
+        expected
+            .iter()
+            .copied()
+            .filter(|item| [pending.id, cancelled.id].contains(&item.session_id))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(fixture.version(), version);
+    assert_eq!(fs::read(&fixture.path).unwrap(), before);
+
+    // An override inside the directory counts as well.
+    let elsewhere = chat_in(&mut fixture.store, "/elsewhere", 9);
+    fixture
+        .set_override(elsewhere.id, Some("/state/override"), false, 10)
+        .unwrap();
+    assert!(
+        sessions_under(&fixture.path, Path::new("/state"))
+            .unwrap()
+            .contains(&DirectoryUse {
+                session_id: elsewhere.id,
+                archived: false,
+                active: false,
+            })
+    );
+    assert!(
+        sessions_under(
+            &fixture.directory.path().join("missing.sqlite3"),
+            Path::new("/state")
+        )
+        .unwrap()
+        .is_empty()
+    );
 }
