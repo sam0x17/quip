@@ -123,9 +123,11 @@ enum NoticeContent {
     Text(String),
     Status(String),
     /// Pi's `showWarning` line. The message excludes the `Warning: ` prefix.
+    // Rust 1.89 does not report this variant while `add_warning` is unused,
+    // so an expectation here would go unfulfilled there.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the /mcp and /reload notices are its first users")
+        allow(dead_code, reason = "the /mcp and /reload notices are its first users")
     )]
     Warning(String),
     Error(String),
