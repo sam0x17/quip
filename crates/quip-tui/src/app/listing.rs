@@ -535,13 +535,17 @@ impl Rows {
             }
             for part in parts {
                 let line = std::mem::take(&mut logical);
-                self.rows.extend(wrap(&line, self.width));
+                // Pi's color for this span closes after its last part, so
+                // the part before a newline ends with it still open.
+                self.rows.extend(wrap(&line, self.width, span.style));
                 if !part.is_empty() {
                     logical.push(Span::styled(part.to_owned(), span.style));
                 }
             }
         }
-        self.rows.extend(wrap(&logical, self.width));
+        // Pi closes every color at the end of a line.
+        self.rows
+            .extend(wrap(&logical, self.width, Style::default()));
     }
 }
 
@@ -552,9 +556,12 @@ impl Rows {
 /// Leading spaces are a token too, so indented text whose first word does
 /// not fit beside them leaves an empty row, as in Pi. Where colored text
 /// breaks at spaces, Pi's next row starts with the color's escape codes, so
-/// a word wider than a row that follows leaves an empty row as well. Rows
-/// lose their trailing spaces.
-fn wrap(spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
+/// a word wider than a row that follows leaves an empty row as well, unless
+/// the color closed with those spaces at the end of the line. `end` is the
+/// style still open where the line ends: the default when every color
+/// closes there, or a span's style when the line ends at a newline inside
+/// it. Rows lose their trailing spaces.
+fn wrap(spans: &[Span<'static>], width: usize, end: Style) -> Vec<Line<'static>> {
     let graphemes: Vec<(&str, usize, Style)> = spans
         .iter()
         .flat_map(|span| {
@@ -615,6 +622,20 @@ fn wrap(spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
             .map_or(Style::default(), |before| graphemes[before].2);
         graphemes[index].2 != before
     };
+    // Pi attaches the codes after the last grapheme, such as the reset that
+    // closes its color, to the last token.
+    let last = graphemes.len();
+    let codes_in = |token: &std::ops::Range<usize>| {
+        token.clone().any(codes_at) || (token.end == last && graphemes[last - 1].2 != end)
+    };
+    // The style Pi's text leaves open after a token.
+    let open_after = |token: &std::ops::Range<usize>| {
+        if token.end == last {
+            end
+        } else {
+            graphemes[token.end - 1].2
+        }
+    };
 
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
@@ -647,14 +668,15 @@ fn wrap(spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
         if current_width + token_width > width && current_width > 0 {
             rows.push(std::mem::take(&mut current));
             if whitespace {
+                // The next row starts with the codes of a color still open.
                 current_width = 0;
-                codes_only = graphemes[token.end - 1].2 != Style::default();
+                codes_only = open_after(&token) != Style::default();
                 continue;
             }
             current.extend(token);
             current_width = token_width;
             codes_only = false;
-        } else if whitespace && current_width + token_width > width && token.clone().any(codes_at) {
+        } else if whitespace && current_width + token_width > width && codes_in(&token) {
             codes_only = true;
         } else {
             current.extend(token);

@@ -314,6 +314,25 @@ fn wrapping_keeps_pi_empty_rows_and_breaks_around_cjk() {
 }
 
 #[test]
+fn trailing_spaces_leave_an_empty_row_only_while_the_color_stays_open() {
+    // Pi's color closes with a line's trailing spaces, so dropping them at a
+    // break leaves no escape codes for another row. Before a newline the
+    // color is still open, and the next row starts with its codes.
+    let issues = vec!["0I2to 料국料の中 어のメ킬本メ   ".to_owned()];
+    let inventory = ResourceInventory {
+        skill_diagnostics: vec![
+            diagnostic(DiagnosticSeverity::Warning, None, "abcdefgh   \nxyz"),
+            diagnostic(DiagnosticSeverity::Error, None, "abcdefgh   "),
+        ],
+        ..Default::default()
+    };
+    assert_rows(
+        &listing(&inventory, &issues, &[]).rows(11, false),
+        TRAILING_SPACES_11,
+    );
+}
+
+#[test]
 fn quip_sections_follow_pi_diagnostics_in_order() {
     let inventory = ResourceInventory {
         context_diagnostics: vec![diagnostic(
@@ -842,6 +861,22 @@ const CJK_20: Expected = &[
     &[],
     &[("mdHeading", "[Skills]")],
     &[("dim", "  café, 한국어스킬")],
+    &[],
+];
+
+const TRAILING_SPACES_11: Expected = &[
+    &[("warning", "[Skill")],
+    &[("warning", "warnings]")],
+    &[("warning", "  abcdefgh")],
+    &[],
+    &[("warning", "xyz")],
+    &[("error", "  abcdefgh")],
+    &[],
+    &[("warning", "[Extension")],
+    &[("warning", "issues]")],
+    &[("warning", "  0I2to 料")],
+    &[("warning", "국料の中 어")],
+    &[("warning", "のメ킬本メ")],
     &[],
 ];
 
