@@ -9,6 +9,7 @@ mod daemon_cli;
 mod doctor_cli;
 mod engine_cli;
 mod exit;
+mod export_cli;
 mod extension_cli;
 mod external_cli;
 mod goal_cli;
@@ -380,14 +381,9 @@ enum SessionAction {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Write a chat to HTML (the active branch) or JSONL (every branch).
-    Export {
-        id: SessionId,
-        /// Destination file. A `.jsonl` extension selects JSONL.
-        path: Option<PathBuf>,
-        #[arg(long, value_enum)]
-        format: Option<ExportFormat>,
-    },
+    /// Write a chat to HTML (the active branch) or JSONL (every branch), or
+    /// with `--to` as a new Claude Code session or Codex thread.
+    Export(export_cli::ExportArgs),
     /// Create a new chat from a Quip JSONL export, a Pi v3 session file, or
     /// a Claude Code session or Codex rollout (`--from`).
     Import(import_cli::ImportArgs),
@@ -438,6 +434,14 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     if matches!(arguments.command, Some(Action::ShellGuard)) {
         quip_tools::run_shell_guard()?;
         return Ok(());
+    }
+    if matches!(
+        &arguments.command,
+        Some(Action::Session {
+            command: SessionAction::Export(export_cli::ExportArgs { to: Some(_), .. })
+        })
+    ) {
+        export_cli::capture_local_offset();
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -555,22 +559,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             archive_session(&paths, command).await?
         }
         Action::Session {
-            command: SessionAction::Export { id, path, format },
-        } => {
-            let mut client = Client::connect(&paths).await?;
-            let (path, format) = export_destination(id, path, format);
-            let exported = quip_runtime::export_session(&mut client, id, format, &path).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "session_id": id,
-                    "format": format,
-                    "path": exported.path,
-                    "bytes": exported.bytes,
-                    "sha256": exported.sha256,
-                }))?
-            );
-        }
+            command: SessionAction::Export(args),
+        } => export_cli::run(&paths, args).await?,
         Action::Session {
             command: SessionAction::Import(args),
         } => import_cli::run(&paths, args).await?,
@@ -1016,9 +1006,7 @@ async fn session_action(
             before: None,
             limit,
         },
-        SessionAction::Export { .. }
-        | SessionAction::Import(_)
-        | SessionAction::External { .. } => {
+        SessionAction::Export(_) | SessionAction::Import(_) | SessionAction::External { .. } => {
             unreachable!("transfers are handled before request dispatch")
         }
     })
@@ -1131,13 +1119,61 @@ mod tests {
         assert!(matches!(
             arguments.command,
             Some(Action::Session {
-                command: SessionAction::Export {
+                command: SessionAction::Export(export_cli::ExportArgs {
                     id: actual,
                     path: None,
-                    format: Some(ExportFormat::Jsonl)
-                }
+                    format: Some(ExportFormat::Jsonl),
+                    to: None,
+                    ..
+                })
             }) if actual == id
         ));
+        let arguments = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "export".into(),
+            id.to_string(),
+            "--to".into(),
+            "codex".into(),
+            "--codex-provider".into(),
+            "lb".into(),
+            "--fill".into(),
+            "0.8".into(),
+            "--dry-run".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::Export(export_cli::ExportArgs {
+                    to: Some(external_cli::ExternalSource::Codex),
+                    codex_provider: Some(ref provider),
+                    fill: Some(fill),
+                    dry_run: true,
+                    json: true,
+                    path: None,
+                    ..
+                })
+            }) if provider == "lb" && fill == 0.8
+        ));
+        // A destination file or format belongs to the HTML and JSONL export,
+        // and the export flags need a target.
+        for conflicting in [
+            vec!["chat.html", "--to", "claude"],
+            vec!["--format", "html", "--to", "codex"],
+            vec!["--dry-run"],
+            vec!["--codex-provider", "lb"],
+        ] {
+            let mut argv = vec![
+                "quip".to_owned(),
+                "session".into(),
+                "export".into(),
+                id.to_string(),
+            ];
+            argv.extend(conflicting.iter().map(|arg| (*arg).to_owned()));
+            assert!(Arguments::try_parse_from(argv).is_err(), "{conflicting:?}");
+        }
         let arguments =
             Arguments::try_parse_from(["quip", "session", "import", "chat.jsonl", "--cwd", "/tmp"])
                 .unwrap();
