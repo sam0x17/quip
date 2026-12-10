@@ -76,8 +76,10 @@ pub(super) struct Parsed {
 
 /// Reads the servers of one `mcp.json`. A file that is not a JSON object
 /// with an object `mcpServers`, or that defines more than 16 servers, gives
-/// an error and no servers. A file without `mcpServers` defines none.
+/// an error and no servers. A file without `mcpServers` defines none. One
+/// leading UTF-8 byte order mark is dropped, as Pi's `stripBom` drops it.
 pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let value: Value = serde_json::from_slice(bytes).map_err(|error| {
         format!(
             "invalid JSON at line {} column {}",

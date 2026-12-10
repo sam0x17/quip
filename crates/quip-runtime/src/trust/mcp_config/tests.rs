@@ -388,6 +388,22 @@ fn malformed_files_give_an_error_and_never_panic() {
 }
 
 #[test]
+fn one_leading_byte_order_mark_is_dropped_as_pi_drops_it() {
+    let file = br#"{"mcpServers": {"s": {"command": "x"}}}"#;
+    let marked = [b"\xEF\xBB\xBF".as_slice(), file].concat();
+    assert_eq!(parse(&marked), parse(file));
+    assert_eq!(parse(&marked).unwrap().servers.len(), 1);
+    // Pi's JSON.parse refuses a second mark, which is not JSON whitespace.
+    let twice = [b"\xEF\xBB\xBF\xEF\xBB\xBF".as_slice(), file].concat();
+    assert_eq!(parse(&twice), Err("invalid JSON at line 1 column 1".into()));
+    // A mark anywhere else is not dropped.
+    assert_eq!(
+        parse(b" \xEF\xBB\xBF{}"),
+        Err("invalid JSON at line 1 column 2".into())
+    );
+}
+
+#[test]
 fn templates_expand_as_pi_expands_them() {
     let environment = [
         ("TOKEN", "secret"),
