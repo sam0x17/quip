@@ -125,12 +125,12 @@ pub const CLAUDE_SUBSCRIPTION_GATEWAY: Guidance = Guidance {
 /// transport doesn't serve it (CT §3.2).
 pub const CLAUDE_SESSION_HINT: &str = "Quip can use your Claude Code login through the Claude-session transport; see `quip provider session claude`.";
 
-/// A forced Claude-session transport for a credential that lives only in
-/// the env block of user settings, which the session doesn't load by
-/// default (CT §3.1).
+/// A Claude-session transport that loads user settings, which it doesn't by
+/// default, because a credential, endpoint or transport variable comes from
+/// their env block (CT §3.1, §3.4).
 pub const CLAUDE_SESSION_USER_SETTINGS: Guidance = Guidance {
     code: "claude.session_user_settings",
-    text: "<variable> comes from your Claude Code user settings, which the Claude-session transport loads only with [providers.claude.session] setting_sources = \"user\".",
+    text: "<variable> comes from your Claude Code user settings, so the Claude-session transport loads them, with hooks and plugins turned off.",
 };
 
 /// `ANTHROPIC_BASE_URL` is not an http or https URL.

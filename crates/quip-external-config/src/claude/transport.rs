@@ -2,9 +2,11 @@
 //! to the Messages API directly, through the Claude-session transport
 //! (`claude -p`), or to guidance.
 //!
-//! The rule reads the resolver's reason code and Quip's own settings only.
-//! It runs nothing; [`TransportChoice::Refine`] asks the caller for an
-//! explicit `claude auth status --json` check first.
+//! The rule reads the resolver's reason code, the first credential,
+//! endpoint or transport variable that comes from the env block of the
+//! user's Claude settings, and Quip's own settings. It runs nothing;
+//! [`TransportChoice::Refine`] asks the caller for an explicit
+//! `claude auth status --json` check first.
 
 /// `[providers.claude] transport`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -143,10 +145,11 @@ pub struct SessionPlan {
     pub setting_sources: SettingSources,
     /// The one-time notice applies (CT §3.3): subscription kinds only.
     pub notice: bool,
-    /// A forced session for a credential that lives only in user-settings
-    /// `env`, without `setting_sources = "user"`:
+    /// Set when the session loads user settings, with the user-config
+    /// profile, because this variable comes from the env block of user
+    /// settings and the user's `setting_sources` would leave it out:
     /// [`crate::guidance::CLAUDE_SESSION_USER_SETTINGS`].
-    pub user_settings_hint: bool,
+    pub user_settings: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -164,24 +167,22 @@ pub enum TransportChoice {
     Guidance { session_hint: bool },
 }
 
-/// Chooses the transport. `credential_in_user_settings` is whether a filled
-/// slot came from the env block of user settings, which a session without
-/// user setting sources doesn't load.
+/// Chooses the transport. `user_settings` is the first credential, endpoint
+/// or transport variable whose value comes from the env block of user
+/// settings (`ClaudeCredentials::session_user_settings`): a session without
+/// user setting sources wouldn't see it, and would use another credential or
+/// endpoint than the user's `claude`.
 pub fn choose(
     kind: LoginKind,
     policy: &TransportPolicy,
-    credential_in_user_settings: bool,
+    user_settings: Option<&'static str>,
 ) -> TransportChoice {
     let session_off = policy.enabled == SessionEnabled::Off;
     let forced = policy.transport == TransportSetting::ClaudeSession;
     match kind {
-        LoginKind::Direct if forced && !session_off => TransportChoice::Session(SessionPlan {
-            profile: SessionProfile::UserConfig,
-            setting_sources: policy.setting_sources,
-            notice: false,
-            user_settings_hint: credential_in_user_settings
-                && policy.setting_sources == SettingSources::None,
-        }),
+        LoginKind::Direct if forced && !session_off => {
+            TransportChoice::Session(plan(kind, policy, user_settings))
+        }
         LoginKind::Direct => TransportChoice::Direct,
         LoginKind::NotEligible | LoginKind::SignedOut | LoginKind::Unknown => {
             TransportChoice::Guidance {
@@ -197,17 +198,21 @@ pub fn choose(
         LoginKind::NoUsableCredential => TransportChoice::Refine,
         _ if session_off => TransportChoice::Guidance { session_hint: true },
         LoginKind::Subscription | LoginKind::SetupToken => {
-            TransportChoice::Session(plan(kind, policy))
+            TransportChoice::Session(plan(kind, policy, user_settings))
         }
         _ if policy.enabled == SessionEnabled::On || forced || policy.opt_in_smoke_recorded => {
-            TransportChoice::Session(plan(kind, policy))
+            TransportChoice::Session(plan(kind, policy, user_settings))
         }
         _ => TransportChoice::Guidance { session_hint: true },
     }
 }
 
 /// The profile and setting sources for an eligible kind (CT §3.1, §3.4).
-fn plan(kind: LoginKind, policy: &TransportPolicy) -> SessionPlan {
+fn plan(
+    kind: LoginKind,
+    policy: &TransportPolicy,
+    user_settings: Option<&'static str>,
+) -> SessionPlan {
     let (profile, setting_sources) = match kind {
         LoginKind::SetupToken | LoginKind::ProfileNotYet => {
             (SessionProfile::Isolated, SettingSources::None)
@@ -216,10 +221,22 @@ fn plan(kind: LoginKind, policy: &TransportPolicy) -> SessionPlan {
         LoginKind::HelperNotYet => (SessionProfile::UserConfig, SettingSources::User),
         _ => (SessionProfile::UserConfig, policy.setting_sources),
     };
+    // So does a credential, endpoint or transport value that comes from
+    // them, or the session would send another credential, or send it
+    // elsewhere, than the user's `claude` does. Only the user's own config
+    // dir has those settings.
+    let (profile, setting_sources, user_settings) = match user_settings {
+        Some(variable) if setting_sources == SettingSources::None => (
+            SessionProfile::UserConfig,
+            SettingSources::User,
+            Some(variable),
+        ),
+        _ => (profile, setting_sources, None),
+    };
     SessionPlan {
         profile,
         setting_sources,
         notice: kind.on_by_default(),
-        user_settings_hint: false,
+        user_settings,
     }
 }

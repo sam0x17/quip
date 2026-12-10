@@ -26,7 +26,8 @@
 //!
 //! An explicit check (`claude auth status --json`) can then refine
 //! `claude.no_usable_credential` with [`ClaudeCredentials::refine`], and
-//! [`ClaudeCredentials::login_kind`] feeds the transport rule.
+//! [`ClaudeCredentials::login_kind`] and
+//! [`ClaudeCredentials::session_user_settings`] feed the transport rule.
 //!
 //! Nothing here implements `Serialize` or `Clone`; values leave only through
 //! [`Secret::expose`].
@@ -481,16 +482,6 @@ pub struct ClaudeEndpoint {
 }
 
 impl ClaudeEndpoint {
-    /// The first filled slot that came from the env block of user settings,
-    /// for [`crate::guidance::CLAUDE_SESSION_USER_SETTINGS`].
-    pub fn user_settings_credential(&self) -> Option<&'static str> {
-        [&self.auth.bearer, &self.auth.api_key]
-            .into_iter()
-            .flatten()
-            .find(|credential| credential.origin.source == EnvSource::UserSettings)
-            .map(|credential| credential.origin.variable)
-    }
-
     /// Provenance lines, labels only (EP §4.1.3).
     pub fn provenance(&self) -> Vec<String> {
         let mut lines = vec![match &self.base_url_origin {
@@ -566,12 +557,22 @@ impl Verdict {
 pub struct ClaudeCredentials {
     pub verdict: Verdict,
     pub notices: Vec<Notice>,
+    /// The [`CREDENTIAL_ENV_NAMES`] whose effective value comes from the env
+    /// block of user settings, set or removed there, whatever the verdict.
+    /// Names only.
+    pub user_settings: Vec<&'static str>,
 }
 
 impl ClaudeCredentials {
     /// The kind the transport rule reads.
     pub fn login_kind(&self) -> LoginKind {
         LoginKind::from_code(self.verdict.code())
+    }
+
+    /// The first of [`Self::user_settings`], which the transport rule reads:
+    /// a Claude-session transport loads user settings for it (CT §3.1).
+    pub fn session_user_settings(&self) -> Option<&'static str> {
+        self.user_settings.first().copied()
     }
 
     /// Refines `claude.no_usable_credential` with an explicit check's answer
@@ -610,7 +611,35 @@ const CLOUD_SWITCHES: [(&str, &str); 4] = [
 pub fn resolve(config: &ClaudeConfig, snapshot: &EnvView, fs: &dyn Fs) -> ClaudeCredentials {
     let mut notices = Vec::new();
     let verdict = verdict(config, snapshot, fs, &mut notices);
-    ClaudeCredentials { verdict, notices }
+    ClaudeCredentials {
+        verdict,
+        notices,
+        user_settings: user_settings_names(config, snapshot),
+    }
+}
+
+/// The credential, endpoint and transport names the user layer sets or
+/// removes and the merge keeps: not overridden by the managed layer, which
+/// Claude Code loads whatever its setting sources, and not ignored under
+/// `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`.
+fn user_settings_names(config: &ClaudeConfig, snapshot: &EnvView) -> Vec<&'static str> {
+    let Some(user) = &config.secrets.user else {
+        return Vec::new();
+    };
+    let host_managed = managed_by_host(snapshot);
+    CREDENTIAL_ENV_NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            user.values.contains_key(name)
+                && !(host_managed && IGNORED_WHEN_MANAGED_BY_HOST.contains(name))
+                && config
+                    .secrets
+                    .managed
+                    .as_ref()
+                    .is_none_or(|managed| !managed.values.contains_key(name))
+        })
+        .collect()
 }
 
 fn verdict(

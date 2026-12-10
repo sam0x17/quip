@@ -11,7 +11,9 @@ use quip_external_config::{
         auth_status::AuthStatus,
         credentials::{Billing, ClaudeConfig, ClaudeCredentials, CredentialKind, Verdict, resolve},
         env::EnvSource,
-        transport::{LoginKind, TransportChoice, TransportPolicy, choose},
+        transport::{
+            LoginKind, SessionProfile, SettingSources, TransportChoice, TransportPolicy, choose,
+        },
     },
 };
 use support::{Tree, env, sentinel::Sentinel};
@@ -885,41 +887,143 @@ fn an_explicit_check_refines_only_no_usable_credential() {
     assert_eq!(resolved.verdict.code(), Some("claude.setup_token"));
 }
 
+/// A session loads user settings when a credential, endpoint or transport
+/// value it needs comes from their env block (CT §3.1).
 #[test]
-fn a_user_settings_credential_is_named_for_a_forced_session() {
+fn values_only_in_user_settings_are_named_for_the_session() {
     let key = Sentinel::new();
     let token = Sentinel::new();
+    let defaults = TransportPolicy::default();
+    let forced = TransportPolicy {
+        transport: claude::transport::TransportSetting::ClaudeSession,
+        ..TransportPolicy::default()
+    };
+    let loads = |choice: TransportChoice, variable: &str| {
+        let TransportChoice::Session(plan) = choice else {
+            panic!("{choice:?}");
+        };
+        assert_eq!(plan.profile, SessionProfile::UserConfig);
+        assert_eq!(plan.setting_sources, SettingSources::User);
+        assert_eq!(plan.user_settings, Some(variable));
+    };
+
+    // A setup token only in user settings: an isolated session would have
+    // no credential.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("CLAUDE_CODE_OAUTH_TOKEN", Sentinel::oauth_shaped().as_str())]),
+    );
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.login_kind(), LoginKind::SetupToken);
+    assert_eq!(resolved.user_settings, ["CLAUDE_CODE_OAUTH_TOKEN"]);
+    loads(
+        choose(
+            resolved.login_kind(),
+            &defaults,
+            resolved.session_user_settings(),
+        ),
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    );
+
+    // A forced session with the shell's gateway token and the gateway in
+    // user settings would otherwise send that token to Anthropic.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_BASE_URL", "https://gateway.example")]),
+    );
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_AUTH_TOKEN", token.as_str())]);
+    assert_eq!(resolved.login_kind(), LoginKind::Direct);
+    loads(
+        choose(
+            resolved.login_kind(),
+            &forced,
+            resolved.session_user_settings(),
+        ),
+        "ANTHROPIC_BASE_URL",
+    );
+
+    // A claude.ai login with a proxy and a gateway in user settings, found
+    // before the explicit check.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[
+            ("HTTPS_PROXY", "http://proxy.example:3128"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.example"),
+            ("NODE_EXTRA_CA_CERTS", "/etc/corp.pem"),
+        ]),
+    );
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(
+        resolved.user_settings,
+        ["ANTHROPIC_BASE_URL", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS"]
+    );
+    let refined = resolved.refine(&auth("claude-ai"), "~/.claude");
+    loads(
+        choose(
+            refined.login_kind(),
+            &defaults,
+            refined.session_user_settings(),
+        ),
+        "ANTHROPIC_BASE_URL",
+    );
+
+    // A credential in user settings next to the shell's key, and an empty
+    // value that removes the shell's key, count too.
     let tree = Tree::new();
     tree.file(
         USER,
         &settings_env(&[("ANTHROPIC_AUTH_TOKEN", token.as_str())]),
     );
     let (_, resolved) = run(&tree, &[("ANTHROPIC_API_KEY", key.as_str())]);
-    let Verdict::Ready(endpoint) = &resolved.verdict else {
-        panic!("{:?}", resolved.verdict.code());
-    };
     assert_eq!(
-        endpoint.user_settings_credential(),
+        resolved.session_user_settings(),
         Some("ANTHROPIC_AUTH_TOKEN")
     );
-    let forced = TransportPolicy {
-        transport: claude::transport::TransportSetting::ClaudeSession,
-        ..TransportPolicy::default()
-    };
-    let choice = choose(
-        resolved.login_kind(),
-        &forced,
-        endpoint.user_settings_credential().is_some(),
+    let tree = Tree::new();
+    tree.file(USER, &settings_env(&[("ANTHROPIC_API_KEY", "")]));
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_API_KEY", key.as_str())]);
+    assert_eq!(resolved.login_kind(), LoginKind::NoUsableCredential);
+    assert_eq!(resolved.session_user_settings(), Some("ANTHROPIC_API_KEY"));
+
+    // Values the managed layer overrides, or that host management ignores,
+    // don't count; the rest still do.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[
+            ("ANTHROPIC_BASE_URL", "https://gateway.example"),
+            ("HTTPS_PROXY", "http://proxy.example:3128"),
+        ]),
+    )
+    .file(
+        MANAGED,
+        &settings_env(&[("HTTPS_PROXY", "http://managed.example:3128")]),
     );
-    assert!(matches!(choice, TransportChoice::Session(plan) if plan.user_settings_hint));
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.user_settings, ["ANTHROPIC_BASE_URL"]);
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+            ("ANTHROPIC_API_KEY", key.as_str()),
+        ],
+    );
+    assert!(resolved.user_settings.is_empty());
+
+    // Nothing in user settings: the session keeps the user's sources.
+    let (config, resolved) = run(&Tree::new(), &[("ANTHROPIC_API_KEY", key.as_str())]);
+    assert_eq!(resolved.session_user_settings(), None);
+    assert!(matches!(
+        choose(resolved.login_kind(), &forced, None),
+        TransportChoice::Session(plan) if plan.setting_sources == SettingSources::None
+    ));
+    key.assert_absent("the resolution", rendered(&config, &resolved));
     assert_eq!(
         quip_external_config::guidance::CLAUDE_SESSION_USER_SETTINGS
-            .render(&[("variable", "ANTHROPIC_AUTH_TOKEN")]),
-        "ANTHROPIC_AUTH_TOKEN comes from your Claude Code user settings, which the Claude-session transport loads only with [providers.claude.session] setting_sources = \"user\"."
+            .render(&[("variable", "ANTHROPIC_BASE_URL")]),
+        "ANTHROPIC_BASE_URL comes from your Claude Code user settings, so the Claude-session transport loads them, with hooks and plugins turned off."
     );
-    let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_API_KEY", key.as_str())]);
-    let Verdict::Ready(endpoint) = &resolved.verdict else {
-        panic!("{:?}", resolved.verdict.code());
-    };
-    assert_eq!(endpoint.user_settings_credential(), None);
 }

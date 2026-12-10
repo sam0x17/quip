@@ -34,7 +34,7 @@ fn session(profile: SessionProfile, sources: SettingSources, notice: bool) -> Tr
         profile,
         setting_sources: sources,
         notice,
-        user_settings_hint: false,
+        user_settings: None,
     })
 }
 
@@ -61,7 +61,7 @@ fn defaults_serve_subscription_kinds_and_leave_the_others_to_guidance() {
         GUIDE,
     ];
     for (kind, expected) in ALL_KINDS.into_iter().zip(expected) {
-        assert_eq!(choose(kind, &defaults, false), expected, "{kind:?}");
+        assert_eq!(choose(kind, &defaults, None), expected, "{kind:?}");
     }
 }
 
@@ -75,15 +75,15 @@ fn opt_in_kinds_need_enabled_on_a_forced_transport_or_a_recorded_smoke() {
     };
     for policy in [on, forced, smoked] {
         assert_eq!(
-            choose(LoginKind::KeychainKey, &policy, false),
+            choose(LoginKind::KeychainKey, &policy, None),
             session(SessionProfile::UserConfig, SettingSources::None, false)
         );
         assert_eq!(
-            choose(LoginKind::HelperNotYet, &policy, false),
+            choose(LoginKind::HelperNotYet, &policy, None),
             session(SessionProfile::UserConfig, SettingSources::User, false)
         );
         assert_eq!(
-            choose(LoginKind::ProfileNotYet, &policy, false),
+            choose(LoginKind::ProfileNotYet, &policy, None),
             session(SessionProfile::Isolated, SettingSources::None, false)
         );
     }
@@ -94,15 +94,15 @@ fn opt_in_kinds_need_enabled_on_a_forced_transport_or_a_recorded_smoke() {
         ..on
     };
     assert_eq!(
-        choose(LoginKind::KeychainKey, &user, false),
+        choose(LoginKind::KeychainKey, &user, None),
         session(SessionProfile::UserConfig, SettingSources::User, false)
     );
     assert_eq!(
-        choose(LoginKind::Subscription, &user, false),
+        choose(LoginKind::Subscription, &user, None),
         session(SessionProfile::UserConfig, SettingSources::User, true)
     );
     assert_eq!(
-        choose(LoginKind::SetupToken, &user, false),
+        choose(LoginKind::SetupToken, &user, None),
         session(SessionProfile::Isolated, SettingSources::None, true)
     );
 }
@@ -127,7 +127,7 @@ fn the_kill_switch_and_direct_never_choose_a_session() {
                 ..policy(transport, enabled)
             };
             for kind in ALL_KINDS {
-                let choice = choose(kind, &policy, true);
+                let choice = choose(kind, &policy, Some("ANTHROPIC_AUTH_TOKEN"));
                 assert!(
                     !matches!(
                         choice,
@@ -145,40 +145,70 @@ fn the_kill_switch_and_direct_never_choose_a_session() {
     // With the switch off, eligible kinds get the session sentence;
     // transport = "direct" keeps the resolver's guidance alone.
     let off = policy(TransportSetting::Auto, SessionEnabled::Off);
-    assert_eq!(choose(LoginKind::Subscription, &off, false), HINT);
-    assert_eq!(choose(LoginKind::KeychainKey, &off, false), HINT);
-    assert_eq!(choose(LoginKind::NoUsableCredential, &off, false), GUIDE);
+    assert_eq!(choose(LoginKind::Subscription, &off, None), HINT);
+    assert_eq!(choose(LoginKind::KeychainKey, &off, None), HINT);
+    assert_eq!(choose(LoginKind::NoUsableCredential, &off, None), GUIDE);
     let direct = policy(TransportSetting::Direct, SessionEnabled::On);
-    assert_eq!(choose(LoginKind::Subscription, &direct, false), GUIDE);
-    assert_eq!(choose(LoginKind::NoUsableCredential, &direct, false), GUIDE);
+    assert_eq!(choose(LoginKind::Subscription, &direct, None), GUIDE);
+    assert_eq!(choose(LoginKind::NoUsableCredential, &direct, None), GUIDE);
 }
 
 #[test]
-fn forcing_the_session_for_a_usable_credential_flags_user_settings() {
-    let forced = policy(TransportSetting::ClaudeSession, SessionEnabled::Auto);
-    assert_eq!(
-        choose(LoginKind::Direct, &forced, false),
-        session(SessionProfile::UserConfig, SettingSources::None, false)
-    );
-    assert_eq!(
-        choose(LoginKind::Direct, &forced, true),
+fn a_value_from_user_settings_makes_any_session_load_them() {
+    const VARIABLE: Option<&str> = Some("ANTHROPIC_BASE_URL");
+    let loads = |notice| {
         TransportChoice::Session(SessionPlan {
             profile: SessionProfile::UserConfig,
-            setting_sources: SettingSources::None,
-            notice: false,
-            user_settings_hint: true,
+            setting_sources: SettingSources::User,
+            notice,
+            user_settings: VARIABLE,
         })
+    };
+    let defaults = TransportPolicy::default();
+    let forced = policy(TransportSetting::ClaudeSession, SessionEnabled::Auto);
+    let on = policy(TransportSetting::Auto, SessionEnabled::On);
+    // The isolated kinds move to the user's config dir, where those
+    // settings are.
+    assert_eq!(
+        choose(LoginKind::Subscription, &defaults, VARIABLE),
+        loads(true)
     );
+    assert_eq!(
+        choose(LoginKind::SetupToken, &defaults, VARIABLE),
+        loads(true)
+    );
+    assert_eq!(choose(LoginKind::KeychainKey, &on, VARIABLE), loads(false));
+    assert_eq!(
+        choose(LoginKind::ProfileNotYet, &on, VARIABLE),
+        loads(false)
+    );
+    assert_eq!(choose(LoginKind::Direct, &forced, VARIABLE), loads(false));
+    // Without one, a forced session for a usable credential keeps the
+    // user's setting sources.
+    assert_eq!(
+        choose(LoginKind::Direct, &forced, None),
+        session(SessionProfile::UserConfig, SettingSources::None, false)
+    );
+    // When user settings load anyway, there is nothing to say.
     let with_user = TransportPolicy {
         setting_sources: SettingSources::User,
         ..forced
     };
     assert_eq!(
-        choose(LoginKind::Direct, &with_user, true),
+        choose(LoginKind::Direct, &with_user, VARIABLE),
         session(SessionProfile::UserConfig, SettingSources::User, false)
     );
-    // Not eligible stays not eligible, even when forced.
-    assert_eq!(choose(LoginKind::NotEligible, &forced, false), GUIDE);
+    assert_eq!(
+        choose(LoginKind::HelperNotYet, &on, VARIABLE),
+        session(SessionProfile::UserConfig, SettingSources::User, false)
+    );
+    // Guidance and direct are unchanged.
+    assert_eq!(
+        choose(LoginKind::Direct, &defaults, VARIABLE),
+        TransportChoice::Direct
+    );
+    assert_eq!(choose(LoginKind::NotEligible, &forced, VARIABLE), GUIDE);
+    assert_eq!(choose(LoginKind::KeychainKey, &defaults, VARIABLE), HINT);
 }
 
 #[test]
@@ -217,11 +247,7 @@ fn codes_and_refinements_map_to_kinds() {
         LoginState::Other,
     ] {
         assert_ne!(
-            choose(
-                LoginKind::refined(state),
-                &TransportPolicy::default(),
-                false
-            ),
+            choose(LoginKind::refined(state), &TransportPolicy::default(), None),
             TransportChoice::Refine
         );
     }
@@ -251,7 +277,7 @@ fn settings_parse_from_their_toml_spellings() {
         serde_json::to_value(choose(
             LoginKind::Subscription,
             &TransportPolicy::default(),
-            false
+            None
         ))
         .unwrap(),
         serde_json::json!({
@@ -259,7 +285,7 @@ fn settings_parse_from_their_toml_spellings() {
             "profile": "user-config",
             "setting_sources": "none",
             "notice": true,
-            "user_settings_hint": false
+            "user_settings": null
         })
     );
 }
