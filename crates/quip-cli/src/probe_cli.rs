@@ -11,7 +11,8 @@
 use crate::capacity_view::{CapacityView, clock, phase_label};
 use clap::Args;
 use quip_runtime::{
-    Client, RuntimeError, RuntimePaths, Settings, SettingsError, SettingsStore,
+    Client, RuntimeError, RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp,
+    SettingsStore,
     capacity::{
         CapacityTarget, ProbeMeasurements, ReceiptLookup, grouped,
         host::{HostFacts, NvidiaSmi},
@@ -19,7 +20,7 @@ use quip_runtime::{
         read_probe_run,
     },
     engine::{EngineIntent, read_engine_intent, runs_managed_llama},
-    service::{ServiceManager, ServiceSpec, SystemCommandRunner},
+    service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_types::{
     CapacityApplyRequest, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun,
@@ -116,10 +117,10 @@ pub(crate) struct ProbeArgs {
     json: bool,
     /// Remove pins earlier setups wrote, so the probe chooses: an explicit
     /// context_tokens of 8192 or 32768, or one equal to the measurement, and
-    /// a Mac's instances = 1.
+    /// a Mac's instances = 1. A busy daemon is retried for --wait.
     #[arg(long, conflicts_with_all = [
         "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
-        "at_turn_boundary", "at_request_boundary", "wait", "resume",
+        "at_turn_boundary", "at_request_boundary", "resume",
     ])]
     unpin: bool,
     /// Write the follower's lines to standard error, so that `quip doctor
@@ -1134,59 +1135,234 @@ pub(crate) fn without_historical_pins(settings: &Settings, lookup: &ReceiptLooku
     settings
 }
 
+/// How long `--unpin` retries a busy daemon without `--wait`, as long as a
+/// probe waits for running work.
+const UNPIN_WAIT_SECONDS: u64 = 10 * 60;
+/// The first retry of a busy daemon; each later one waits twice as long, up
+/// to [`UNPIN_RETRY_MAX`].
+const UNPIN_RETRY: Duration = Duration::from_secs(2);
+const UNPIN_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Where the settings without the pins went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Removed {
+    /// The service daemon restarted with them.
+    Daemon,
+    /// No service daemon runs, so only the file changed.
+    File,
+}
+
+/// Why the settings without the pins did not apply.
+pub(crate) enum RemovalError {
+    /// The daemon refused to stop for running work and kept everything, so
+    /// the same request can be retried.
+    Busy(String),
+    Failed(Box<dyn std::error::Error>),
+}
+
+/// Applies settings without the pins, as `--unpin` does.
+pub(crate) trait PinRemoval {
+    /// Apply `desired` over the settings stamped `stamp`.
+    fn apply(
+        &mut self,
+        stamp: &SettingsStamp,
+        desired: Settings,
+    ) -> impl Future<Output = std::result::Result<Removed, RemovalError>>;
+}
+
+/// The settings transaction: `ServiceManager::activate_settings` against
+/// the running service daemon, which drains, restarts and rolls back on
+/// failure, or the file alone when no service daemon runs.
+pub(crate) struct SettingsTransaction(pub(crate) RuntimePaths);
+
+impl PinRemoval for SettingsTransaction {
+    async fn apply(
+        &mut self,
+        stamp: &SettingsStamp,
+        desired: Settings,
+    ) -> std::result::Result<Removed, RemovalError> {
+        match activate_without_pins(&self.0, stamp, desired).await {
+            Ok(removed) => Ok(removed),
+            Err(error) => match error.downcast::<ServiceError>() {
+                Ok(error) => match *error {
+                    ServiceError::Busy(why) => Err(RemovalError::Busy(why)),
+                    error => Err(RemovalError::Failed(error.into())),
+                },
+                Err(error) => Err(RemovalError::Failed(error)),
+            },
+        }
+    }
+}
+
+async fn activate_without_pins(
+    paths: &RuntimePaths,
+    stamp: &SettingsStamp,
+    desired: Settings,
+) -> Result<Removed> {
+    let daemon = match Client::connect(paths).await {
+        Ok(mut client) => quip_runtime::lifecycle_status(&mut client).await.ok(),
+        Err(_) => None,
+    };
+    let Some(status) = daemon.filter(|status| status.identity.service_id.is_some()) else {
+        SettingsStore::open(&paths.config)?.update(stamp, desired)?;
+        return Ok(Removed::File);
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is unset; a user service needs its home directory")?;
+    let spec =
+        ServiceSpec::for_current_user(paths.clone(), status.identity.executable.clone(), home)?;
+    let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
+    manager
+        .activate_settings(stamp, desired, &status.identity)
+        .await?;
+    Ok(Removed::Daemon)
+}
+
+/// Whether `--unpin` may remove the pins it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Consent {
+    /// `--yes`, or a person already said yes.
+    Given,
+    /// Ask at the terminal.
+    Ask,
+    /// Neither a terminal nor `--yes`: name the pins and the command only.
+    Absent,
+}
+
 /// `--unpin`: remove historical pins through the settings transaction, so
-/// a running service daemon applies them without a restart.
+/// a running service daemon applies them without a restart. A busy daemon
+/// is retried with backoff for `--wait`.
 async fn unpin(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
+    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let consent = if args.yes {
+        Consent::Given
+    } else if terminal {
+        Consent::Ask
+    } else {
+        Consent::Absent
+    };
+    remove_pins(
+        paths,
+        &mut io::stdout(),
+        consent,
+        &mut |question: &str| confirm(question),
+        &mut SettingsTransaction(paths.clone()),
+        &mut SystemClock,
+        Duration::from_secs(args.wait.unwrap_or(UNPIN_WAIT_SECONDS)),
+    )
+    .await
+}
+
+/// Name the pins earlier setups wrote in the settings at `paths` and, with
+/// `consent`, apply the settings without them through `removal`, retrying
+/// a busy daemon until `wait` passes. Without consent nothing changes.
+pub(crate) async fn remove_pins(
+    paths: &RuntimePaths,
+    out: &mut dyn Write,
+    consent: Consent,
+    ask: &mut dyn FnMut(&str) -> io::Result<bool>,
+    removal: &mut impl PinRemoval,
+    clock: &mut impl Clock,
+    wait: Duration,
+) -> Result<()> {
     let store = SettingsStore::open(&paths.config)?;
     let snapshot = store.load()?;
     let lookup = CapacityTarget::for_installation(&snapshot.settings, &paths.config)
         .map_or(ReceiptLookup::Missing, |target| target.lookup(&paths.state));
     let pins = historical_pins(&snapshot.settings, &lookup);
     if pins.is_empty() {
-        println!("No pins from earlier setups to remove.");
+        writeln!(out, "No pins from earlier setups to remove.")?;
         return Ok(());
     }
-    println!("Removes from settings.toml:");
+    writeln!(out, "Removes from settings.toml:")?;
     for pin in &pins {
-        println!("  {} ({})", pin.line, pin.why);
+        writeln!(out, "  {} ({})", pin.line, pin.why)?;
     }
-    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
-    if !args.yes {
-        if !terminal {
-            return Err("pass --yes to remove these pins without a terminal".into());
+    match consent {
+        Consent::Given => {}
+        Consent::Ask => {
+            if !ask("Remove them?")? {
+                writeln!(out, "Nothing changed.")?;
+                return Ok(());
+            }
         }
-        if !confirm("Remove them?")? {
-            println!("Nothing changed.");
+        Consent::Absent => {
+            writeln!(
+                out,
+                "Nothing changed. Run `quip probe --unpin --yes` to remove them without a \
+                 terminal."
+            )?;
             return Ok(());
         }
     }
-    let desired = without_historical_pins(&snapshot.settings, &lookup);
-    let daemon = match Client::connect(paths).await {
-        Ok(mut client) => quip_runtime::lifecycle_status(&mut client).await.ok(),
-        Err(_) => None,
+    apply_without_pins(&snapshot, &lookup, out, removal, clock, wait).await
+}
+
+/// Apply `snapshot`'s settings without its historical pins through
+/// `removal`, retrying a busy daemon with backoff until `wait` passes. A
+/// daemon still busy then leaves everything as it was, and the error
+/// carries the deferred exit status.
+pub(crate) async fn apply_without_pins(
+    snapshot: &SettingsSnapshot,
+    lookup: &ReceiptLookup,
+    out: &mut dyn Write,
+    removal: &mut impl PinRemoval,
+    clock: &mut impl Clock,
+    wait: Duration,
+) -> Result<()> {
+    let desired = without_historical_pins(&snapshot.settings, lookup);
+    let deadline = clock.now().saturating_add(wait);
+    let mut retry = UNPIN_RETRY;
+    let mut told = false;
+    let removed = loop {
+        match removal.apply(&snapshot.stamp, desired.clone()).await {
+            Ok(removed) => break removed,
+            Err(RemovalError::Failed(error)) => return Err(error),
+            Err(RemovalError::Busy(why)) => {
+                let now = clock.now();
+                if now >= deadline {
+                    writeln!(
+                        out,
+                        "The daemon stayed busy ({why}), so nothing changed. Run `quip probe \
+                         --unpin --yes` again once the current work finishes, or pass a longer \
+                         --wait."
+                    )?;
+                    return Err(ProbeExit(BUSY_WITH_ANOTHER_PROBE).into());
+                }
+                if !told {
+                    writeln!(
+                        out,
+                        "The daemon is busy ({why}); retrying until it is idle, for up to {}.",
+                        clock_text(wait)
+                    )?;
+                    told = true;
+                }
+                clock.sleep(retry.min(deadline - now)).await;
+                retry = (retry * 2).min(UNPIN_RETRY_MAX);
+            }
+        }
     };
-    match daemon.filter(|status| status.identity.service_id.is_some()) {
-        Some(status) => {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or("HOME is unset; a user service needs its home directory")?;
-            let spec = ServiceSpec::for_current_user(
-                paths.clone(),
-                status.identity.executable.clone(),
-                home,
-            )?;
-            let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
-            manager
-                .activate_settings(&snapshot.stamp, desired, &status.identity)
-                .await?;
-            println!("Removed. The daemon applied the settings; run `quip probe` to measure.");
-        }
-        None => {
-            store.update(&snapshot.stamp, desired)?;
-            println!("Removed. The settings apply when the daemon starts.");
-        }
+    match removed {
+        Removed::Daemon => writeln!(
+            out,
+            "Removed. The daemon applied the settings; run `quip probe` to measure."
+        )?,
+        Removed::File => writeln!(out, "Removed. The settings apply when the daemon starts.")?,
     }
     Ok(())
+}
+
+/// `10m`, `90s` or `1h`, as `--wait` takes it.
+fn clock_text(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds.is_multiple_of(3600) {
+        format!("{}h", seconds / 3600)
+    } else if seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 #[cfg(test)]

@@ -43,6 +43,7 @@ fn flags_parse_and_conflicting_ones_are_refused() {
         &["--status", "--json"],
         &["--cancel", "--json"],
         &["--unpin", "--yes", "--json"],
+        &["--unpin", "--yes", "--wait", "90s"],
         &["--plan", "--json"],
     ] {
         assert!(parse(ok).is_ok(), "{ok:?}");
@@ -60,6 +61,7 @@ fn flags_parse_and_conflicting_ones_are_refused() {
         &["--cancel", "--status"],
         &["--status", "--apply", "r"],
         &["--unpin", "--dry-run"],
+        &["--unpin", "--when-idle"],
         &["--instances-only", "--resume"],
         &["--wait", "2h"],
         &["--wait", "0"],
@@ -840,3 +842,5 @@ fn unpin_names_only_pins_earlier_setups_wrote() {
     };
     assert_eq!(managed.instances, None);
 }
+
+mod unpin;

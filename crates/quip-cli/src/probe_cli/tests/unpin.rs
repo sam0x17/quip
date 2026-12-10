@@ -1,0 +1,156 @@
+//! `quip probe --unpin`: consent and retries of a busy daemon.
+
+use super::*;
+
+/// Applies settings as scripted: busy a number of times, then removed.
+pub(super) struct Removal {
+    pub(super) busy: u32,
+    pub(super) applied: Vec<Settings>,
+}
+
+impl PinRemoval for Removal {
+    async fn apply(
+        &mut self,
+        _: &SettingsStamp,
+        desired: Settings,
+    ) -> std::result::Result<Removed, RemovalError> {
+        if self.busy > 0 {
+            self.busy -= 1;
+            return Err(RemovalError::Busy("a turn is running".into()));
+        }
+        self.applied.push(desired);
+        Ok(Removed::Daemon)
+    }
+}
+
+/// Private state and configuration directories whose settings pin `settings`.
+pub(super) fn installed(settings: Settings) -> (tempfile::TempDir, RuntimePaths) {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(settings)
+        .unwrap();
+    (root, paths)
+}
+
+struct Unpinned {
+    result: Result<()>,
+    out: Vec<String>,
+    applied: Vec<Settings>,
+    waited: Duration,
+}
+
+async fn unpin_with(
+    paths: &RuntimePaths,
+    consent: Consent,
+    answer: bool,
+    busy: u32,
+    wait: Duration,
+) -> Unpinned {
+    let mut out = Buffer::default();
+    let mut removal = Removal {
+        busy,
+        applied: Vec::new(),
+    };
+    let mut clock = FakeClock::default();
+    let result = remove_pins(
+        paths,
+        &mut out,
+        consent,
+        &mut |_: &str| Ok(answer),
+        &mut removal,
+        &mut clock,
+        wait,
+    )
+    .await;
+    Unpinned {
+        result,
+        out: out.lines(),
+        applied: removal.applied,
+        waited: clock.now(),
+    }
+}
+
+pub(super) fn context_pin(settings: &Settings) -> Option<u32> {
+    match &settings.execution {
+        ExecutionSettings::ManagedLlamaCpp(managed) => managed.context_tokens,
+        _ => panic!("llama.cpp"),
+    }
+}
+
+/// `quip probe --unpin --yes` retries a busy daemon with backoff within
+/// `--wait`, then applies the settings without the pin.
+#[tokio::test]
+async fn unpin_retries_a_busy_daemon_within_the_wait() {
+    let (_root, paths) = installed(llama(Some(32_768)));
+    let unpinned = unpin_with(&paths, Consent::Given, false, 2, Duration::from_secs(600)).await;
+    unpinned.result.unwrap();
+    assert_eq!(unpinned.applied.len(), 1);
+    assert_eq!(context_pin(&unpinned.applied[0]), None);
+    // Two seconds, then four.
+    assert_eq!(unpinned.waited, Duration::from_secs(6));
+    assert_eq!(
+        unpinned.out,
+        [
+            "Removes from settings.toml:",
+            "  context_tokens = 32768 (an earlier setup's default)",
+            "The daemon is busy (a turn is running); retrying until it is idle, for up to 10m.",
+            "Removed. The daemon applied the settings; run `quip probe` to measure.",
+        ]
+    );
+}
+
+/// A daemon still busy when the wait ends keeps everything and exits 3.
+#[tokio::test]
+async fn unpin_gives_up_on_a_daemon_busy_for_the_whole_wait() {
+    let (_root, paths) = installed(llama(Some(8_192)));
+    let unpinned = unpin_with(
+        &paths,
+        Consent::Given,
+        false,
+        u32::MAX,
+        Duration::from_secs(90),
+    )
+    .await;
+    assert!(unpinned.applied.is_empty());
+    assert_eq!(
+        unpinned
+            .result
+            .unwrap_err()
+            .downcast_ref::<ProbeExit>()
+            .map(|exit| exit.0),
+        Some(3)
+    );
+    assert_eq!(unpinned.waited, Duration::from_secs(90));
+    assert!(
+        unpinned.out.last().unwrap().starts_with(
+            "The daemon stayed busy (a turn is running), so nothing changed. Run `quip probe \
+             --unpin --yes` again"
+        ),
+        "{:?}",
+        unpinned.out
+    );
+    let saved = SettingsStore::open(&paths.config).unwrap().load().unwrap();
+    assert_eq!(context_pin(&saved.settings), Some(8_192));
+}
+
+/// Without a terminal or `--yes`, unpin names the pins and the command and
+/// changes nothing; a person who answers no changes nothing either.
+#[tokio::test]
+async fn unpin_without_consent_changes_nothing() {
+    let (_root, paths) = installed(llama(Some(32_768)));
+    let unpinned = unpin_with(&paths, Consent::Absent, true, 0, Duration::from_secs(600)).await;
+    unpinned.result.unwrap();
+    assert!(unpinned.applied.is_empty());
+    assert_eq!(
+        unpinned.out.last().unwrap(),
+        "Nothing changed. Run `quip probe --unpin --yes` to remove them without a terminal."
+    );
+    let declined = unpin_with(&paths, Consent::Ask, false, 0, Duration::from_secs(600)).await;
+    declined.result.unwrap();
+    assert!(declined.applied.is_empty());
+    assert_eq!(declined.out.last().unwrap(), "Nothing changed.");
+    let saved = SettingsStore::open(&paths.config).unwrap().load().unwrap();
+    assert_eq!(context_pin(&saved.settings), Some(32_768));
+}

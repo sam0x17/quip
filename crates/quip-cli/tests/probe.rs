@@ -169,6 +169,50 @@ fn instances_only_reports_the_linux_bound_and_exits_0() {
     assert!(!root.path().join("state").exists());
 }
 
+/// Without a terminal, `quip probe --unpin` names the pins and the command
+/// and changes nothing; with `--yes` and no daemon it saves the file.
+#[test]
+fn unpin_needs_yes_without_a_terminal() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    store
+        .initialize(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+                context_tokens: Some(32_768),
+                ..ManagedLlamaSettings::default()
+            }),
+            ..Settings::default()
+        })
+        .unwrap();
+    let pin = |store: &SettingsStore| match store.load().unwrap().settings.execution {
+        ExecutionSettings::ManagedLlamaCpp(managed) => managed.context_tokens,
+        _ => panic!("llama.cpp"),
+    };
+    let output = command(root.path(), &["probe", "--unpin"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Removes from settings.toml:\n  context_tokens = 32768 (an earlier setup's default)\n\
+         Nothing changed. Run `quip probe --unpin --yes` to remove them without a terminal.\n"
+    );
+    assert_eq!(pin(&store), Some(32_768));
+
+    let output = command(root.path(), &["probe", "--unpin", "--yes", "--wait", "30s"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .ends_with("Removed. The settings apply when the daemon starts.\n")
+    );
+    assert_eq!(pin(&store), None);
+}
+
 /// `quip doctor --probe` runs the probe first, prints the whole report
 /// whatever the probe did, and exits with the probe's status. With `--json`,
 /// standard output holds the report alone.
