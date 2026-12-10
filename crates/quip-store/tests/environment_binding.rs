@@ -1,6 +1,7 @@
 use quip_store::{
-    AgentActor, AgentPolicy, BlobStore, CommandDisposition, DirectoryUse, EnvironmentReferences,
-    GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store, StoreError, sessions_under,
+    AgentActor, AgentPolicy, BlobStore, CommandDisposition, DirectoryRewrite, DirectoryUse,
+    EnvironmentReferences, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store,
+    StoreError, sessions_under,
 };
 use quip_types::*;
 use std::{
@@ -1449,5 +1450,250 @@ fn chats_under_a_directory_are_listed_read_only_with_whether_they_are_active() {
         )
         .unwrap()
         .is_empty()
+    );
+}
+
+fn cancel_agent(fixture: &mut Fixture, id: SessionId, now: TimestampMs) {
+    let record = fixture.store.get_agent(id).unwrap();
+    fixture
+        .store
+        .execute_agent(
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Update {
+                    id,
+                    expected_revision: record.revision,
+                    state: AgentState::Cancelled,
+                    reason: None,
+                    result: None,
+                },
+            },
+            AgentActor::User,
+            &fixture.policy,
+            &fixture.blobs,
+            now,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_directory_move_takes_finished_chats_and_their_worktrees_after_a_backup() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    let worktree = fixture.worktree(root);
+    cancel_agent(&mut fixture, worktree.id, 3);
+    let worktree = fixture.get(worktree.id);
+    let inside = chat_in(&mut fixture.store, "/state", 4);
+    let deleted = chat_in(&mut fixture.store, "/state/projects/old", 5);
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: deleted.id,
+                expected_revision: deleted.metadata_revision,
+            }),
+            6,
+        )
+        .unwrap();
+    let deleted = fixture.get(deleted.id);
+    let sibling = chat_in(&mut fixture.store, "/state-old/project", 7);
+    let version = fixture.version();
+    assert!(version < BINDING_SCHEMA);
+    let earlier = backups(fixture.directory.path());
+    let before = fixture.store.last_event_sequence().unwrap();
+    let agent = fixture.store.get_agent(worktree.id).unwrap();
+
+    let rewrite = fixture
+        .store
+        .rewrite_cwd_prefix(Path::new("/state"), Path::new("/moved/state"), 8)
+        .unwrap();
+    assert_eq!(
+        rewrite,
+        DirectoryRewrite {
+            sessions: sorted(vec![worktree.id, inside.id, deleted.id]),
+            worktrees: vec!["/moved/state/worktrees/child".into()],
+        }
+    );
+    for (chat, cwd) in [
+        (&worktree, "/moved/state/worktrees/child"),
+        (&inside, "/moved/state"),
+        (&deleted, "/moved/state/projects/old"),
+    ] {
+        let moved = fixture.get(chat.id);
+        assert_eq!(moved.cwd, cwd);
+        assert_eq!(moved.binding, None);
+        assert_eq!(moved.environment, chat.environment);
+        assert_eq!(moved.metadata_revision, chat.metadata_revision + 1);
+    }
+    assert!(fixture.get(deleted.id).archived);
+    assert_eq!(fixture.get(sibling.id), sibling);
+    assert_eq!(fixture.get(root).cwd, PROJECT);
+    let moved_agent = fixture.store.get_agent(worktree.id).unwrap();
+    assert_eq!(
+        moved_agent.workspace,
+        AgentWorkspace::Worktree {
+            directory: "/moved/state/worktrees/child".into(),
+            branch: "quip/child".into(),
+            base_commit: "a".repeat(40),
+        }
+    );
+    assert_eq!(moved_agent.state, AgentState::Cancelled);
+    assert_eq!(moved_agent.revision, agent.revision + 1);
+
+    // One event per chat, then the agent's change in its parent.
+    let events = fixture.events_since(before);
+    let mut changed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            Event::SessionDirectoryChanged {
+                cwd, cwd_override, ..
+            } => Some((event.session_id, cwd.clone(), cwd_override.clone())),
+            _ => None,
+        })
+        .collect();
+    changed.sort();
+    let mut expected = vec![
+        (worktree.id, "/moved/state/worktrees/child".into(), None),
+        (inside.id, "/moved/state".into(), None),
+        (deleted.id, "/moved/state/projects/old".into(), None),
+    ];
+    expected.sort();
+    assert_eq!(changed, expected);
+    assert!(events.iter().any(|event| event.session_id == root
+        && event.event == Event::AgentChanged(Box::new(moved_agent.clone()))));
+
+    // The move took the schema step, whose backup holds the journal before it.
+    assert_eq!(fixture.version(), BINDING_SCHEMA);
+    let saved = backups(fixture.directory.path());
+    let added: Vec<_> = saved
+        .iter()
+        .filter(|name| !earlier.contains(name))
+        .collect();
+    assert_eq!(added.len(), 1, "{saved:?}");
+    assert!(
+        added[0].starts_with(&format!("journal.sqlite3.pre-v{version}-")),
+        "{saved:?}"
+    );
+    assert!(
+        sessions_under(&fixture.path, Path::new("/state"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        sessions_under(&fixture.path, Path::new("/moved/state"))
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Moving again finds nothing and writes nothing.
+    let after = fixture.store.last_event_sequence().unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .rewrite_cwd_prefix(Path::new("/state"), Path::new("/moved/state"), 9)
+            .unwrap(),
+        DirectoryRewrite::default()
+    );
+    assert_eq!(fixture.store.last_event_sequence().unwrap(), after);
+    assert_eq!(backups(fixture.directory.path()), saved);
+}
+
+#[test]
+fn a_directory_move_rewrites_overrides_and_backs_up_a_journal_past_the_step() {
+    let mut fixture = Fixture::new();
+    let elsewhere = chat_in(&mut fixture.store, "/elsewhere", 2);
+    fixture
+        .set_override(elsewhere.id, Some("/state/override"), false, 3)
+        .unwrap();
+    // An override that names where the stored directory moves to is none.
+    let returning = chat_in(&mut fixture.store, "/state/project", 4);
+    fixture
+        .set_override(returning.id, Some("/moved/state/project"), false, 5)
+        .unwrap();
+    assert_eq!(fixture.version(), BINDING_SCHEMA);
+    let saved = backups(fixture.directory.path());
+
+    let rewrite = fixture
+        .store
+        .rewrite_cwd_prefix(Path::new("/state"), Path::new("/moved/state"), 6)
+        .unwrap();
+    assert_eq!(rewrite.sessions, sorted(vec![elsewhere.id, returning.id]));
+    assert!(rewrite.worktrees.is_empty());
+    let moved = fixture.get(elsewhere.id);
+    assert_eq!(moved.cwd, "/elsewhere");
+    assert_eq!(moved.effective_cwd(), "/moved/state/override");
+    let moved = fixture.get(returning.id);
+    assert_eq!(moved.cwd, "/moved/state/project");
+    assert_eq!(moved.binding.unwrap().cwd_override, None);
+
+    // A journal already past the step gets a backup of its own.
+    let now = backups(fixture.directory.path());
+    let added: Vec<_> = now.iter().filter(|name| !saved.contains(name)).collect();
+    assert_eq!(added.len(), 1, "{now:?}");
+    assert!(
+        added[0].starts_with(&format!("journal.sqlite3.pre-v{BINDING_SCHEMA}-")),
+        "{now:?}"
+    );
+}
+
+#[test]
+fn a_directory_move_refuses_chats_that_still_run_and_changes_nothing() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    let pending = fixture.worktree(root);
+    let version = fixture.version();
+    let earlier = backups(fixture.directory.path());
+    let Err(StoreError::Conflict(message)) =
+        fixture
+            .store
+            .rewrite_cwd_prefix(Path::new("/state"), Path::new("/moved/state"), 3)
+    else {
+        panic!("an unfinished agent must not move");
+    };
+    assert_eq!(
+        message,
+        format!(
+            "chat {} under /state is still running; finish or cancel it first",
+            pending.id
+        )
+    );
+    cancel_agent(&mut fixture, pending.id, 4);
+    let running = chat_in(&mut fixture.store, "/state/projects/running", 5);
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::BeginRun {
+                id: RunId::new(),
+                session_id: running.id,
+                branch_id: running.active_branch,
+            }),
+            6,
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture
+            .store
+            .rewrite_cwd_prefix(Path::new("/state"), Path::new("/moved/state"), 7),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(fixture.get(pending.id).cwd, WORKTREE);
+    assert_eq!(fixture.get(running.id).cwd, "/state/projects/running");
+    assert_eq!(fixture.version(), version);
+    assert_eq!(backups(fixture.directory.path()), earlier);
+
+    // Relative paths are refused, and a move onto itself does nothing.
+    assert!(matches!(
+        fixture
+            .store
+            .rewrite_cwd_prefix(Path::new("state"), Path::new("/moved/state"), 8),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(
+        fixture
+            .store
+            .rewrite_cwd_prefix(Path::new("/state"), Path::new("/state"), 8)
+            .unwrap(),
+        DirectoryRewrite::default()
     );
 }

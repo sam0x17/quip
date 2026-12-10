@@ -148,6 +148,14 @@ directory, and whether each has a live run or an unfinished agent. It opens
 the journal file read-only, so an offline rebind can find agent worktrees under
 a moved state directory without taking a schema step.
 
+`rewrite_cwd_prefix` moves the chats whose stored directory or override lies in
+a directory to the same place under another one, with the worktree
+assignments of the agents there, in one transaction. An offline rebind uses it
+for finished agents in a moved state directory's worktrees. It refuses while
+any of those chats has a live run or an unfinished agent, and it backs up the
+journal first, taking the environment-binding step if needed, because each
+moved chat gets a `SessionDirectoryChanged` event.
+
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.
 

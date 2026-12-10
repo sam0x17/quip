@@ -163,6 +163,20 @@ pub(super) fn activate_environment_binding(
     )
 }
 
+/// Back up the journal before an offline directory move rewrites its chats.
+/// A journal below the environment-binding step takes it, which writes the
+/// backup; one at or above it is backed up as it stands.
+pub(super) fn back_up_for_directory_move(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    let version = validate(tx, SCHEMA_VERSION)?;
+    if version < ENVIRONMENT_BINDING_SCHEMA_VERSION {
+        return activate_environment_binding(tx, path);
+    }
+    if let Some(path) = path {
+        migration::backup(path, version)?;
+    }
+    Ok(())
+}
+
 /// A request's write transaction and the journal path its schema step backs
 /// up. A command whose records older builds cannot read takes its step
 /// through this once its own checks pass, so a refused command leaves the

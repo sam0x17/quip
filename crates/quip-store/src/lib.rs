@@ -28,7 +28,9 @@ pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
-pub use environment_binding::{DirectoryUse, EnvironmentReferences, sessions_under};
+pub use environment_binding::{
+    DirectoryRewrite, DirectoryUse, EnvironmentReferences, sessions_under,
+};
 pub use error::{Result, StoreError};
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,

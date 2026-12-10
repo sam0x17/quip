@@ -82,6 +82,148 @@ pub fn sessions_under(database: &Path, directory: &Path) -> Result<Vec<Directory
     }
     let c = schema::read_only(database)?;
     let version = schema::validate(&c, schema::SCHEMA_VERSION)?;
+    directory_uses(&c, version, directory)
+}
+
+/// What [`Store::rewrite_cwd_prefix`] moved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryRewrite {
+    /// The chats whose stored directory or override moved, deleted ones
+    /// included, in ID order.
+    pub sessions: Vec<SessionId>,
+    /// The new directories of the agent worktrees that moved, in agent ID
+    /// order.
+    pub worktrees: Vec<String>,
+}
+
+impl Store {
+    /// Move every chat whose stored directory or directory override is `old`
+    /// or lies under it to the same place under `new`, with the agent
+    /// worktree assignments there, in one transaction. Each moved chat gets a
+    /// `SessionDirectoryChanged` event and each moved agent an `AgentChanged`
+    /// event in its parent.
+    ///
+    /// This is for an offline rebind of a moved state directory, whose
+    /// caller holds the state lock. It refuses while any of those chats has a
+    /// live run or an unfinished agent. A journal with something to move is
+    /// backed up first, and takes the environment-binding step if it has not
+    /// yet, because older builds cannot read the events. With nothing under
+    /// `old` it writes nothing.
+    pub fn rewrite_cwd_prefix(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        now: TimestampMs,
+    ) -> Result<DirectoryRewrite> {
+        if !old.is_absolute() || !new.is_absolute() || new.to_str().is_none() {
+            return Err(StoreError::Invalid(
+                "a directory move needs absolute paths and a UTF-8 destination".into(),
+            ));
+        }
+        if old == new {
+            return Ok(DirectoryRewrite::default());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = schema::validate(&tx, schema::SCHEMA_VERSION)?;
+        let uses = directory_uses(&tx, version, old)?;
+        let agents = worktree_agents(&tx, version, old)?;
+        if uses.is_empty() && agents.is_empty() {
+            return Ok(DirectoryRewrite::default());
+        }
+        if let Some(chat) = uses.iter().find(|chat| chat.active) {
+            return Err(StoreError::Conflict(format!(
+                "chat {} under {} is still running; finish or cancel it first",
+                chat.session_id,
+                old.display()
+            )));
+        }
+        if let Some(agent) = agents.iter().find(|agent| !agent.state.is_terminal()) {
+            return Err(StoreError::Conflict(format!(
+                "agent {} works in a worktree under {} and has not finished; finish or cancel it \
+                 first",
+                agent.id,
+                old.display()
+            )));
+        }
+        schema::back_up_for_directory_move(&tx, self.path.as_deref())?;
+        let mut rewrite = DirectoryRewrite::default();
+        for chat in uses {
+            let mut chat = session(&tx, chat.session_id)?;
+            if let Some(cwd) = moved(&chat.cwd, old, new)? {
+                chat.cwd = cwd;
+            }
+            if let Some(binding) = &mut chat.binding {
+                if let Some(cwd) = binding.cwd_override.as_deref()
+                    && let Some(moved) = moved(cwd, old, new)?
+                {
+                    binding.cwd_override = Some(moved);
+                }
+                if binding.cwd_override.as_deref() == Some(chat.cwd.as_str()) {
+                    binding.cwd_override = None;
+                }
+            }
+            touch(&mut chat, now)?;
+            put_session(&tx, &chat)?;
+            emit(&tx, chat.id, directory_changed(&chat), now)?;
+            rewrite.sessions.push(chat.id);
+        }
+        for mut agent in agents {
+            if let AgentWorkspace::Worktree { directory, .. } = &mut agent.workspace
+                && let Some(moved) = moved(directory, old, new)?
+            {
+                directory.clone_from(&moved);
+                agents::put_agent(&tx, &mut agent, now)?;
+                rewrite.worktrees.push(moved);
+            }
+        }
+        tx.commit()?;
+        Ok(rewrite)
+    }
+}
+
+/// `path` with its `old` prefix replaced by `new`, if it lies under `old`.
+fn moved(path: &str, old: &Path, new: &Path) -> Result<Option<String>> {
+    let Ok(rest) = Path::new(path).strip_prefix(old) else {
+        return Ok(None);
+    };
+    // Joining an empty path would add a trailing separator.
+    let moved = if rest.as_os_str().is_empty() {
+        new.to_path_buf()
+    } else {
+        new.join(rest)
+    };
+    let moved = moved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| StoreError::Invalid("a moved directory must be UTF-8".into()))?;
+    commands::check_cwd(&moved)?;
+    Ok(Some(moved))
+}
+
+/// Agents whose worktree lies in `directory`, in ID order.
+fn worktree_agents(c: &Connection, version: u32, directory: &Path) -> Result<Vec<AgentRecord>> {
+    if version < schema::AGENT_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let agents: Vec<AgentRecord> = records(
+        c,
+        "SELECT record FROM agents
+         WHERE json_extract(record, '$.workspace.kind') = 'worktree' ORDER BY id",
+        [],
+    )?;
+    Ok(agents
+        .into_iter()
+        .filter(|agent| {
+            matches!(&agent.workspace, AgentWorkspace::Worktree { directory: path, .. }
+                if Path::new(path).starts_with(directory))
+        })
+        .collect())
+}
+
+/// The chats whose stored cwd or override is `directory` or lies under it.
+fn directory_uses(c: &Connection, version: u32, directory: &Path) -> Result<Vec<DirectoryUse>> {
     let agent_active = if version >= schema::AGENT_SCHEMA_VERSION {
         "EXISTS(SELECT 1 FROM agents a WHERE a.id = s.id
                 AND a.state NOT IN ('complete', 'failed', 'cancelled'))"

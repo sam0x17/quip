@@ -596,7 +596,11 @@ fn cancel_family(
     }
 }
 
-fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs) -> Result<()> {
+pub(super) fn put_agent(
+    connection: &Connection,
+    child: &mut AgentRecord,
+    now: TimestampMs,
+) -> Result<()> {
     child.revision = increment(child.revision)?;
     child.updated_at = child.updated_at.max(now);
     connection.execute(
