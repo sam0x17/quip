@@ -1568,7 +1568,12 @@ async fn another_gpu_job_stops_the_probe_engine_and_defers() {
 fn a_receipt_method_stays_short_and_free_of_control_characters() {
     let method = receipt_method("omlx resident", 1, "validated 589824 (recall 4/4)", "run-1");
     assert!(method.starts_with("quip-probe v1 omlx resident k=1: validated 589824"));
-    assert!(method.contains(&format!("; quip {}; run run-1", crate::build_identity())));
+    assert!(
+        method.contains(concat!("; quip ", env!("CARGO_PKG_VERSION"), " (")),
+        "{method}"
+    );
+    assert!(!method.contains("quip quip"), "{method}");
+    assert!(method.ends_with("); run run-1"), "{method}");
     let two = receipt_method("omlx resident", 2, "validated 573440", "run-2");
     assert!(two.contains("k=2: validated 573440, concurrent peaks modeled"));
     let long = receipt_method(

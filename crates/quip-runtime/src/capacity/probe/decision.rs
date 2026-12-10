@@ -36,7 +36,8 @@ pub fn receipt_method(label: &str, instances: u32, summary: &str, run_id: &str) 
     if instances > 1 {
         method.push_str(", concurrent peaks modeled");
     }
-    method.push_str(&format!("; quip {}; run {run_id}", crate::build_identity()));
+    // The build identity reads `quip <version> (<commit>)`.
+    method.push_str(&format!("; {}; run {run_id}", crate::build_identity()));
     record_text(&method, MAX_METHOD_BYTES)
 }
 
