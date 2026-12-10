@@ -329,6 +329,7 @@ impl Executor {
         &self,
         run: RunId,
         pending: &[(String, String, serde_json::Value)],
+        latest_group: &[String],
     ) -> Result<InspectedTools, ExecutorError> {
         let wanted = pending
             .iter()
@@ -358,7 +359,9 @@ impl Executor {
                         Some("a prepared tool is absent from the current context".into());
                     return Ok(result);
                 }
-                result.waiting |= tool.state == ToolState::Settled && wait_registered(&tool);
+                result.waiting |= tool.state == ToolState::Settled
+                    && latest_group.contains(&tool.call_id)
+                    && wait_registered(&tool);
                 if wanted.contains(tool.call_id.as_str()) {
                     result.pending.insert(tool.call_id.clone(), tool);
                 }
@@ -400,6 +403,17 @@ impl ProcessObserver for JournalObserver {
             Ok(())
         })
     }
+}
+
+/// The calls of the complete tool group that ends the context. A registered
+/// wait ends the run only from there: once mail or input follows the group,
+/// the run has moved past it.
+pub(super) fn latest_tool_group(projection: &NativeProjection) -> &[String] {
+    projection
+        .tool_groups
+        .last()
+        .filter(|group| group.complete && group.end_exclusive == projection.messages.len())
+        .map_or(&[], |group| group.tool_call_ids.as_slice())
 }
 
 pub(super) fn pending_calls(

@@ -1,6 +1,6 @@
 use quip_store::{
     AgentActor, AgentExecution, AgentPolicy, BlobStore, CommandDisposition, GOAL_EVENT_MEDIA_TYPE,
-    GOAL_STATE_MEDIA_TYPE, Store, StoreError,
+    GOAL_STATE_MEDIA_TYPE, InputAdvance, Store, StoreError,
 };
 use quip_types::*;
 use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::PathBuf};
@@ -3049,4 +3049,111 @@ fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() 
     );
     assert!(fixture.store.agent_awaits_answer(grandchild.id).unwrap());
     assert!(!candidates(&fixture).contains(&grandchild.id));
+}
+
+#[test]
+fn final_boundary_with_unconsumed_mail_continues_the_run() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let root_lease = fixture.run(root, fixture.branch);
+    let child_lease = fixture.run_agent(&child);
+    let actor = AgentActor::Session {
+        id: child.id,
+        lease: child_lease,
+    };
+    // The update arrives while the parent writes its final response.
+    fixture
+        .operation(actor, &send(child.id, root, MailKind::Update, None, "late"))
+        .unwrap();
+    let advance = fixture.store.advance_input(root_lease, true, 7).unwrap();
+    assert!(matches!(advance, InputAdvance::Mail), "{advance:?}");
+    let run = fixture.store.get_run(root_lease.run_id).unwrap();
+    assert_eq!(run.state, RunState::Running);
+    let cursor = fixture.store.mailbox_cursor(root).unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 0));
+    // A pause still ends the run, and the mail waits for the turn that
+    // resumes it.
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease: root_lease }),
+            8,
+        )
+        .unwrap();
+    let advance = fixture.store.advance_input(root_lease, true, 9).unwrap();
+    assert!(
+        matches!(advance, InputAdvance::Finished(ref run) if run.state == RunState::Paused),
+        "{advance:?}"
+    );
+    let cursor = fixture.store.mailbox_cursor(root).unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 0));
+}
+
+#[test]
+fn final_boundary_check_is_atomic() {
+    let mut fixture = Fixture::new();
+    let mut sender = Store::open(&fixture.path).unwrap();
+    for iteration in 0..1000 {
+        // A fresh parent each time keeps every mailbox below its limit.
+        let root = SessionId::new();
+        let branch = BranchId::new();
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: root,
+                    branch_id: branch,
+                    parent_id: None,
+                    cwd: "/tmp".into(),
+                    name: "Racing parent".into(),
+                    environment: Some(fixture.environment),
+                }),
+                3,
+            )
+            .unwrap();
+        let child = fixture.spawn(root);
+        let root_lease = fixture.run(root, branch);
+        let child_lease = fixture.run_agent(&child);
+        let actor = AgentActor::Session {
+            id: child.id,
+            lease: child_lease,
+        };
+        // A question, because it wakes an idle parent; an update does not.
+        let question = send(child.id, root, MailKind::Question, None, "Which file?");
+        let barrier = std::sync::Barrier::new(2);
+        let (policy, blobs) = (&fixture.policy, &fixture.blobs);
+        let advance = std::thread::scope(|scope| {
+            let sent = scope.spawn(|| {
+                barrier.wait();
+                sender.execute_agent(&question, actor, policy, blobs, 4)
+            });
+            barrier.wait();
+            // Sweep the head start the send gets, so both orders occur.
+            std::thread::sleep(std::time::Duration::from_micros(iteration % 50 * 4));
+            let advance = fixture.store.advance_input(root_lease, true, 4);
+            sent.join().unwrap().unwrap();
+            advance.unwrap()
+        });
+        let cursor = fixture.store.mailbox_cursor(root).unwrap();
+        assert_eq!((cursor.accepted, cursor.consumed), (1, 0), "{iteration}");
+        let wake = fixture
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 5)
+            .unwrap();
+        match advance {
+            // The question committed first: this run reads it.
+            InputAdvance::Mail => {
+                let run = fixture.store.get_run(root_lease.run_id).unwrap();
+                assert_eq!(run.state, RunState::Running, "{iteration}");
+                assert!(wake.is_none(), "{iteration}");
+            }
+            // The run ended first: the question wakes the idle parent.
+            InputAdvance::Finished(run) => {
+                assert_eq!(run.state, RunState::Completed, "{iteration}");
+                assert!(wake.is_some(), "{iteration}");
+            }
+            other => panic!("iteration {iteration}: {other:?}"),
+        }
+    }
 }

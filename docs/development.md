@@ -731,7 +731,14 @@ refusal gives the UTC time the agent was cancelled or its chat deleted.
 A running recipient reads mail in its next model request. Mail accepted during
 a tool group is in the request after that group, and mail accepted while the
 session waits for an inference slot is in the request it is waiting to send.
-Queued steering is applied first, so it comes before the mail, as in Pi.
+Queued steering is applied first, so it comes before the mail, as in Pi. Mail
+that arrives while the session writes its final response, or during a tool
+group that registers an `agent_wait`, continues the same run: the next request
+carries it after that response or group, and the wait stays registered. The
+run ends only when no queued input and no unread mail remain, in one journal
+transaction, so a message accepted as the run ends either reaches that run or
+arrives after it, as mail to an idle session. A pause still ends the run and leaves the mail
+for the turn that resumes it.
 
 Questions, answers, redirects, and results wake an idle recipient, which reads
 them as part of its next turn. So does any message that replies to a question

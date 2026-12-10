@@ -1,3 +1,4 @@
+use super::mail_execution::{DuringTool, child_of, position, send_mail};
 use super::*;
 use quip_agent::executor::{
     CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
@@ -364,4 +365,167 @@ async fn coordination_call_cancelled_before_dispatch_is_not_unknown() {
     assert_eq!(*coordinator.calls.lock().unwrap(), 0);
     assert_eq!(known_errors(&fixture), [NOT_RUN]);
     assert_eq!(server.finish().await.len(), 1);
+}
+
+/// Delegates to the fixture journal, and accepts one message to the root chat
+/// just before the first final boundary, as if it arrived while the final
+/// response streamed.
+struct LateMail {
+    inner: Arc<MemoryJournal>,
+    blobs: Arc<BlobStore>,
+    route: (SessionId, SessionId),
+    kind: MailKind,
+    sent: AtomicBool,
+}
+
+const LATE: &str = "Late note: the fixture moved to the archive.";
+
+impl Journal for LateMail {
+    fn advance_input(
+        &self,
+        lease: RunLease,
+        boundary: InputBoundary,
+    ) -> JournalFuture<'_, quip_store::InputAdvance> {
+        if matches!(boundary, InputBoundary::Final { .. })
+            && !self.sent.swap(true, Ordering::SeqCst)
+        {
+            let mut store = self.inner.store.lock().unwrap();
+            send_mail(&mut store, &self.blobs, self.route, self.kind, LATE);
+        }
+        self.inner.advance_input(lease, boundary)
+    }
+    fn execute_with_disposition(
+        &self,
+        request: CommandRequest,
+    ) -> JournalFuture<'_, CommandExecution> {
+        self.inner.execute_with_disposition(request)
+    }
+    fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {
+        self.inner.get_session(id)
+    }
+    fn get_branch(&self, id: BranchId) -> JournalFuture<'_, Branch> {
+        self.inner.get_branch(id)
+    }
+    fn get_run(&self, id: RunId) -> JournalFuture<'_, Run> {
+        self.inner.get_run(id)
+    }
+    fn get_tool(&self, id: ToolInvocationId) -> JournalFuture<'_, ToolInvocation> {
+        self.inner.get_tool(id)
+    }
+    fn read_branch(
+        &self,
+        id: BranchId,
+        before: Option<NodeId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ConversationNode>> {
+        self.inner.read_branch(id, before, limit)
+    }
+    fn list_run_tools(
+        &self,
+        id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ToolInvocation>> {
+        self.inner.list_run_tools(id, after, limit)
+    }
+    fn pending_agent_context(
+        &self,
+        id: SessionId,
+        limit: u32,
+    ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
+        self.inner.pending_agent_context(id, limit)
+    }
+}
+
+#[tokio::test]
+async fn mail_during_the_final_response_continues_the_run() {
+    for kind in [MailKind::Update, MailKind::Question] {
+        let server = FakeServer::start(vec![
+            answer("The report is ready."),
+            answer("Noted the move; the report stands."),
+        ])
+        .await;
+        let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+        let (root, child) = (fixture.run.session_id, child_of(&fixture));
+        fixture.executor.journal = Arc::new(LateMail {
+            inner: fixture.journal.clone(),
+            blobs: fixture.executor.blobs.clone(),
+            route: (child, root),
+            kind,
+            sent: AtomicBool::new(false),
+        });
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed,
+            "{kind:?}"
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2, "{kind:?}");
+        assert_eq!(position(&requests[0], LATE), None);
+        // The same run reads the mail after its final response.
+        let late = position(&requests[1], LATE).unwrap();
+        let final_response = position(&requests[1], "The report is ready.").unwrap();
+        assert!(final_response < late, "{kind:?}");
+        assert_eq!(fixture.saved_run().state, RunState::Completed);
+        let store = fixture.journal.store.lock().unwrap();
+        let cursor = store.mailbox_cursor(root).unwrap();
+        assert_eq!((cursor.accepted, cursor.consumed), (1, 1), "{kind:?}");
+        assert!(!store.agent_wake_pending(root).unwrap(), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn mail_during_a_wait_registering_group_continues_the_run() {
+    const QUESTION: &str = "Question: should I also check the archive?";
+    let child_agent = AgentId::new();
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "wait",
+            "agent_wait",
+            json!({"kind": "child", "agent_id": child_agent}),
+        ),
+        tool_reply("list", "ls", json!({})),
+        answer("Answered the question; still waiting for the child."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    let blobs = fixture.executor.blobs.clone();
+    fixture.executor.coordinated = Some(DuringTool::new(&fixture, true, move |store, _, _| {
+        send_mail(store, &blobs, (child, root), MailKind::Question, QUESTION);
+    }));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    // The registered wait would have ended the run; the question continues it.
+    // The wait ends the run only from the tool group that registered it, so
+    // the later `ls` group is followed by another request.
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(position(&requests[0], QUESTION), None);
+    assert!(position(&requests[1], QUESTION).is_some());
+    assert_eq!(fixture.saved_run().state, RunState::Completed);
+    let tools = fixture.tools();
+    let wait = tools.iter().find(|tool| tool.name == "agent_wait").unwrap();
+    assert_eq!(
+        wait.outcome.as_ref().unwrap().structured_content["agent_wait_registered"],
+        true
+    );
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 1));
 }

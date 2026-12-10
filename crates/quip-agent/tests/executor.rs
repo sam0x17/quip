@@ -9,7 +9,7 @@ use quip_agent::{
     },
 };
 use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
-use quip_store::{BlobStore, CommandExecution, Store};
+use quip_store::{BlobStore, CommandExecution, InputBoundary, Store};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
 };
@@ -61,17 +61,19 @@ impl Journal for MemoryJournal {
     fn advance_input(
         &self,
         lease: RunLease,
-        final_response: bool,
+        boundary: InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
         Box::pin(async move {
             let mut store = self.store.lock().unwrap();
-            if final_response && self.pause_before_completion.swap(false, Ordering::SeqCst) {
+            if matches!(boundary, InputBoundary::Final { .. })
+                && self.pause_before_completion.swap(false, Ordering::SeqCst)
+            {
                 store.execute(
                     &CommandRequest::new(Command::RequestRunPause { lease }),
                     1_000,
                 )?;
             }
-            store.advance_input(lease, final_response, 1_000)
+            store.advance_input_at(lease, boundary, 1_000)
         })
     }
 

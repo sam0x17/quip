@@ -27,7 +27,7 @@ pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
-use tools::pending_calls;
+use tools::{latest_tool_group, pending_calls};
 
 use crate::{
     bridge::{self, OpenAiSummarizer, RequestOptions, StoredArtifacts},
@@ -40,7 +40,9 @@ use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, OpenAiProvider, PartialResponse,
     vision::{ImageDimensions, ImageTokenProfile},
 };
-use quip_store::{BlobStore, CommandDisposition, CommandExecution, StoreError};
+use quip_store::{
+    BlobStore, CommandDisposition, CommandExecution, InputAdvance, InputBoundary, StoreError,
+};
 use quip_tools::{
     ToolError, ToolResult,
     native::{Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext},
@@ -62,8 +64,8 @@ pub trait Journal: Send + Sync {
     fn advance_input(
         &self,
         lease: RunLease,
-        final_response: bool,
-    ) -> JournalFuture<'_, quip_store::InputAdvance>;
+        boundary: InputBoundary,
+    ) -> JournalFuture<'_, InputAdvance>;
     fn execute_with_disposition(
         &self,
         request: CommandRequest,
@@ -185,6 +187,14 @@ pub struct LoadedContext {
     initialized: bool,
 }
 
+enum FinalBoundary {
+    /// Queued input was appended, and the run answers it.
+    Steered,
+    /// Unread mail continues the run in its next request.
+    Mail,
+    Finished(TurnOutcome),
+}
+
 enum Generation {
     Complete(AssistantResponse),
     Interrupted {
@@ -251,6 +261,9 @@ impl Executor {
         let mut initialized_permissions = None;
         let mut skills_refreshed = false;
         let mut steering_checked = false;
+        // Set when unread mail continued the run at a final boundary, until
+        // the response to that mail is appended.
+        let mut continuing = false;
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -325,7 +338,9 @@ impl Executor {
                 Ok(pending) => pending,
                 Err(reason) => return self.block(lease, reason).await,
             };
-            let prior_tools = self.inspect_tools(run.id, &pending).await?;
+            let prior_tools = self
+                .inspect_tools(run.id, &pending, latest_tool_group(&loaded.projection))
+                .await?;
             if let Some(reason) = prior_tools.blocker {
                 return self.block(lease, reason).await;
             }
@@ -352,8 +367,15 @@ impl Executor {
                 }
                 continue;
             }
-            if prior_tools.waiting {
-                return self.complete(lease).await;
+            if prior_tools.waiting && !continuing {
+                // A registered wait ends the run like a final response, so
+                // queued input and unread mail are checked the same way.
+                match self.final_boundary(lease).await? {
+                    FinalBoundary::Steered => steering_checked = true,
+                    FinalBoundary::Mail => continuing = true,
+                    FinalBoundary::Finished(outcome) => return Ok(outcome),
+                }
+                continue;
             }
             if !loaded.projection.issues.is_empty() {
                 return self
@@ -383,8 +405,10 @@ impl Executor {
                     .last()
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
-                        self.journal.advance_input(lease, false).await?,
-                        quip_store::InputAdvance::Appended
+                        self.journal
+                            .advance_input(lease, InputBoundary::Request)
+                            .await?,
+                        InputAdvance::Appended
                     )
                 {
                     continue;
@@ -468,6 +492,17 @@ impl Executor {
                     }
                     Err(error) => return Err(error),
                 };
+            } else if continuing {
+                // Only this run consumes its mail, so the mail that continued
+                // it is still unread. A request without it would end in the
+                // final response the run already gave.
+                drop(permit);
+                return self
+                    .block(
+                        lease,
+                        "agent mail continued the run but could not be staged",
+                    )
+                    .await;
             }
             let mut recovered_capacity = false;
             let generation = loop {
@@ -721,15 +756,12 @@ impl Executor {
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
                     steering_checked = false;
+                    continuing = false;
                     if !has_tools {
-                        match self.journal.advance_input(lease, true).await? {
-                            quip_store::InputAdvance::Appended => steering_checked = true,
-                            quip_store::InputAdvance::Finished(run) => return Self::completed(run),
-                            quip_store::InputAdvance::Empty => {
-                                return Err(ExecutorError::Invariant(
-                                    "final input boundary returned no run".into(),
-                                ));
-                            }
+                        match self.final_boundary(lease).await? {
+                            FinalBoundary::Steered => steering_checked = true,
+                            FinalBoundary::Mail => continuing = true,
+                            FinalBoundary::Finished(outcome) => return Ok(outcome),
                         }
                     }
                 }
@@ -755,9 +787,20 @@ impl Executor {
         }
     }
 
-    async fn complete(&self, lease: RunLease) -> Result<TurnOutcome, ExecutorError> {
-        let finished = self.transition(lease, RunState::Completed, None).await?;
-        Self::completed(finished)
+    /// Take queued input or unread mail where the run would end, or end it.
+    /// The store checks both and completes the run in one transaction.
+    async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
+        let boundary = InputBoundary::Final {
+            updates_continue: true,
+        };
+        match self.journal.advance_input(lease, boundary).await? {
+            InputAdvance::Appended => Ok(FinalBoundary::Steered),
+            InputAdvance::Mail => Ok(FinalBoundary::Mail),
+            InputAdvance::Finished(run) => Self::completed(run).map(FinalBoundary::Finished),
+            InputAdvance::Empty => Err(ExecutorError::Invariant(
+                "final input boundary returned no run".into(),
+            )),
+        }
     }
 
     fn completed(finished: Run) -> Result<TurnOutcome, ExecutorError> {

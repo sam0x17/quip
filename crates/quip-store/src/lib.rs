@@ -31,7 +31,7 @@ pub use error::{Result, StoreError};
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
-pub use input_queue::InputAdvance;
+pub use input_queue::{InputAdvance, InputBoundary};
 pub use pi_import::{
     PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
     PreparedImport, PreparedImportEntry,

@@ -8,7 +8,26 @@ const QUEUE_RECORD_BUDGET: usize = MAX_RECORD_BYTES - 4096;
 pub enum InputAdvance {
     Empty,
     Appended,
+    /// Unread agent mail continues the run at its final boundary. The
+    /// executor stages it in the next model request.
+    Mail,
     Finished(Run),
+}
+
+/// Where an executor takes queued input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputBoundary {
+    /// Before a model request that follows a tool group: queued steering.
+    Request,
+    /// Where the run would end, after a response without tool calls or a
+    /// tool group that registered a wait: queued steering or a follow-up,
+    /// then unread agent mail, and otherwise completion.
+    Final {
+        /// Whether unread mail that is all `update` continues the run. An
+        /// executor clears it after a run of update-only continuations, so
+        /// two sides acknowledging each other cannot keep a run going.
+        updates_continue: bool,
+    },
 }
 
 impl Store {
@@ -39,18 +58,40 @@ impl Store {
     }
 
     /// Append at most one queued input and remove it atomically. At a final
-    /// response, completing the run shares the transaction with the empty
-    /// queue check so a late enqueue cannot be stranded behind completion.
+    /// response, unread mail continues the run and updates may continue it.
     pub fn advance_input(
         &mut self,
         lease: RunLease,
         final_response: bool,
         now: TimestampMs,
     ) -> Result<InputAdvance> {
+        let boundary = if final_response {
+            InputBoundary::Final {
+                updates_continue: true,
+            }
+        } else {
+            InputBoundary::Request
+        };
+        self.advance_input_at(lease, boundary, now)
+    }
+
+    /// Append at most one queued input and remove it atomically. At a final
+    /// boundary, completing the run shares the transaction with the empty
+    /// queue and unread mail checks, so neither a late enqueue nor mail
+    /// accepted during the final response is stranded behind completion: the
+    /// mail either continues this run or arrives after it ended and wakes the
+    /// session like any other.
+    pub fn advance_input_at(
+        &mut self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        now: TimestampMs,
+    ) -> Result<InputAdvance> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = commands::executing_run(&tx, lease, false)?;
+        let final_response = matches!(boundary, InputBoundary::Final { .. });
         let queued = if run.pause_requested {
             None
         } else {
@@ -81,8 +122,14 @@ impl Store {
             )?;
             changed(&tx, run.session_id, run.branch_id, now)?;
             InputAdvance::Appended
+        } else if let InputBoundary::Final { updates_continue } = boundary
+            && !run.pause_requested
+            && continuing_mail(&tx, run.session_id, updates_continue)?
+        {
+            InputAdvance::Mail
         } else if final_response {
             // SetRunState also preserves a pause that arrived before this commit.
+            // A paused run leaves its mail unread for the turn that resumes it.
             let CommandResult::Run(run) = commands::apply(
                 &tx,
                 &Command::SetRunState {
@@ -240,6 +287,17 @@ fn next(c: &Connection, branch: BranchId, final_response: bool) -> Result<Option
     record
         .map(|data| Ok(serde_json::from_str(&data)?))
         .transpose()
+}
+
+/// Whether unread mail to the session continues its run at a final boundary.
+fn continuing_mail(c: &Connection, session: SessionId, updates_continue: bool) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+         WHERE m.recipient = ?1 AND m.sequence > b.consumed
+           AND (?2 OR json_extract(m.record, '$.mail.kind') != 'update'))",
+        params![session.to_string(), updates_continue],
+        |row| row.get(0),
+    )?)
 }
 
 fn enabled(c: &Connection) -> Result<bool> {
