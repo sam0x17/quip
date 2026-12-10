@@ -19,6 +19,11 @@ pub const MAX_PROMPT_CHARS: usize = 512;
 /// grow to this many bytes to finish it.
 pub const MAX_FIRST_LINE_BYTES: usize = 1024 * 1024;
 
+/// Codex puts base instructions, developer messages and environment context
+/// before the first prompt, which typically starts 100 to 150 KiB in, so the
+/// head window is larger than Claude Code's.
+pub const CODEX_HEAD_BYTES: usize = 256 * 1024;
+
 /// The listing fields of a rollout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RolloutSummary {
@@ -49,7 +54,8 @@ pub struct RolloutSummary {
 struct Line {
     #[serde(rename = "type", deserialize_with = "lenient")]
     kind: Option<String>,
-    #[serde(deserialize_with = "lenient")]
+    // Not lenient: that would buffer the whole payload, base instructions
+    // and account fields included, before picking fields out of it.
     payload: Option<Payload>,
 }
 
@@ -266,7 +272,7 @@ pub fn summarize(path: &Path) -> io::Result<CodexRolloutSummary> {
     let scanned = scan_file(
         path,
         ScanLimits {
-            head: HEAD_BYTES,
+            head: CODEX_HEAD_BYTES,
             tail: TAIL_BYTES,
             first_line: MAX_FIRST_LINE_BYTES,
         },
@@ -281,4 +287,21 @@ pub fn summarize(path: &Path) -> io::Result<CodexRolloutSummary> {
         summary,
         stats: scanned.stats,
     })
+}
+
+/// Reads only the first line, which says where the thread was recorded and
+/// whether it is a subagent. Listing uses it to skip threads cheaply.
+pub fn read_meta(path: &Path) -> io::Result<RolloutSummary> {
+    let scanned = scan_file(
+        path,
+        ScanLimits {
+            head: HEAD_BYTES,
+            tail: 0,
+            first_line: MAX_FIRST_LINE_BYTES,
+        },
+    )?;
+    Ok(summarize_lines(
+        scanned.head.first().map(Vec::as_slice),
+        std::iter::empty(),
+    ))
 }

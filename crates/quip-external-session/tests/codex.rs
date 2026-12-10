@@ -369,3 +369,27 @@ fn a_long_first_line_is_read_up_to_the_limit() {
     assert_eq!(scanned.summary.cwd.as_deref(), Some("/w/long"));
     assert!(!scanned.stats.complete);
 }
+
+#[test]
+fn a_prompt_after_long_developer_context_still_titles_the_thread() {
+    let (_dir, root) = temp();
+    let home = root.join("codex");
+    let path = rollout(&home, "2026/12/09", "2026-12-09T09-00-00", THREAD_A);
+    let developer = json!({"type":"response_item","payload":{"type":"message","role":"developer",
+        "content":[{"type":"input_text","text":"d".repeat(120 * 1024)}]}});
+    let mut lines = vec![
+        meta(THREAD_A, Path::new("/w")),
+        developer,
+        user_item("<environment_context>x"),
+        user_item("Late prompt"),
+    ];
+    lines.extend((0..3_000).map(|i| turn_context(&format!("gpt-{i}"))));
+    write_lines(&path, &lines);
+    let scanned = summary::summarize(&path).unwrap();
+    assert!(!scanned.stats.complete);
+    assert_eq!(scanned.summary.first_prompt.as_deref(), Some("Late prompt"));
+    assert_eq!(scanned.summary.model.as_deref(), Some("gpt-2999"));
+    let meta_only = summary::read_meta(&path).unwrap();
+    assert_eq!(meta_only.cwd.as_deref(), Some("/w"));
+    assert_eq!(meta_only.first_prompt, None);
+}

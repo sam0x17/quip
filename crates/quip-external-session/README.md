@@ -18,8 +18,11 @@ directories, which `quip-external-config` resolves (`CLAUDE_CONFIG_DIR` or
   Subagent threads are hidden. Compressed `.jsonl.zst` rollouts are listed from
   the file name and the index only; this crate never decompresses.
 
-Listing reads at most the first and last 64 KiB of a file (a Codex first line
-may extend the head read to 1 MiB). A line cut by a window edge and a trailing
+Listing reads at most the first and last 64 KiB of a file. For Codex the head
+window is 256 KiB, because the first prompt follows the base instructions and
+developer context, and a first line longer than the window is read to its end
+up to 1 MiB; subagent threads and threads from other folders are ruled out from
+the first line alone. A line cut by a window edge and a trailing
 partial line from a live writer are counted, never parsed. Files are opened with
 `O_NOFOLLOW`, and symlinked files and directories inside a store are skipped.
 Lines are deserialized through structs that name only the listing fields, so

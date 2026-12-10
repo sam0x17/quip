@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{DiscoveryLimits, Scope, scan::ScanStats};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -258,6 +258,7 @@ pub fn list(
             .then_with(|| a.path.cmp(&b.path))
     });
     let mut seen = HashSet::new();
+    let mut cwd_matches = HashMap::new();
     let mut scans = 0;
     for file in files {
         if !seen.insert(file.name.thread_id.to_ascii_lowercase()) {
@@ -283,6 +284,25 @@ pub fn list(
             });
             continue;
         }
+        // Most rollouts on a busy install are subagent threads; the first
+        // line alone rules them, and threads from other folders, out.
+        let Ok(meta) = summary::read_meta(&file.path) else {
+            listing.unreadable += 1;
+            continue;
+        };
+        if meta.subagent {
+            listing.hidden_subagents += 1;
+            continue;
+        }
+        if let Some(canonical) = &canonical {
+            let Some(cwd) = meta.cwd else { continue };
+            let matches = *cwd_matches
+                .entry(cwd)
+                .or_insert_with_key(|cwd| crate::recorded_cwd_matches(Some(cwd), canonical));
+            if !matches {
+                continue;
+            }
+        }
         if scans >= limits.max_scans {
             listing.truncated = true;
             break;
@@ -293,15 +313,6 @@ pub fn list(
             continue;
         };
         let rollout = scanned.summary;
-        if rollout.subagent {
-            listing.hidden_subagents += 1;
-            continue;
-        }
-        if let Some(canonical) = &canonical
-            && !crate::recorded_cwd_matches(rollout.cwd.as_deref(), canonical)
-        {
-            continue;
-        }
         let title = name_title.or_else(|| {
             rollout
                 .first_prompt
