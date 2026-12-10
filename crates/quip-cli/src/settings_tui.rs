@@ -10,15 +10,40 @@ use quip_runtime::{
     settings::apply::changes,
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
-    Source,
+    Applied, Draft, ManagedOmlxDraft, ModelSummary, PreferenceFuture, SaveControl, SaveFuture,
+    Session, Snapshot, Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 pub(crate) struct SettingsSource;
 
+/// How many times a preference write reads the settings again after
+/// another writer saved first.
+const PREFERENCE_RETRIES: usize = 3;
+
 impl Source for SettingsSource {
+    fn set_preference(
+        &self,
+        paths: &RuntimePaths,
+        path: &str,
+        value: Option<&str>,
+    ) -> PreferenceFuture {
+        let config = paths.config.clone();
+        let path = path.to_owned();
+        let value = value.map(str::to_owned);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let store = SettingsStore::open(&config)?;
+                write_preference(&store, &path, value.as_deref(), || {})
+            })
+            .await
+            .map_err(|error| format!("the settings write stopped: {error}"))?
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+    }
+
     fn source_revision(&self, paths: &RuntimePaths) -> Option<String> {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
         let launcher = crate::update_cli::default_install_entry(&home).ok()?;
@@ -102,6 +127,30 @@ impl Source for SettingsSource {
                 max_instances,
             }),
         })
+    }
+}
+
+/// Writes one leaf on the newest saved revision with
+/// [`SettingsStore::set`], which keeps the file's comments. When another
+/// writer saves between the read and the write, the store refuses the stale
+/// revision, and the write reads again, up to [`PREFERENCE_RETRIES`] times.
+/// Without a file it refuses and creates none: only an explicit save from
+/// `/settings` or the settings commands creates the file. `interleave` runs
+/// between each read and its write, for tests.
+fn write_preference(
+    store: &SettingsStore,
+    path: &str,
+    value: Option<&str>,
+    mut interleave: impl FnMut(),
+) -> Result<SettingsSnapshot, SettingsError> {
+    let mut retries = 0;
+    loop {
+        let current = store.load()?;
+        interleave();
+        match store.set(&current.stamp, path, value) {
+            Err(SettingsError::Conflict) if retries < PREFERENCE_RETRIES => retries += 1,
+            result => return result,
+        }
     }
 }
 
@@ -553,6 +602,129 @@ mod tests {
     use super::*;
     use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
     use std::num::NonZeroU32;
+
+    /// Ctrl+S in `/thinking` writes one leaf in place: the rest of the file,
+    /// its comments included, stays as it was, and `None` removes the key.
+    #[tokio::test]
+    async fn a_preference_write_changes_one_key_and_keeps_the_rest_of_the_file() {
+        use quip_types::PiThinkingLevel;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(Settings {
+                system_prompt: "Keep the prompt".into(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        let annotated = store.update_document(&initial.stamp, &annotated).unwrap();
+
+        SettingsSource
+            .set_preference(&paths, "thinking.default", Some("xhigh"))
+            .await
+            .unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.settings.thinking.default,
+            Some(PiThinkingLevel::Xhigh)
+        );
+        assert_eq!(saved.settings.revision, annotated.settings.revision + 1);
+        assert!(
+            saved.toml.starts_with("# Keep this note\n"),
+            "{}",
+            saved.toml
+        );
+        assert_eq!(saved.settings.system_prompt, "Keep the prompt");
+        let mut expected = annotated.settings.clone();
+        expected.revision = saved.settings.revision;
+        expected.thinking.default = Some(PiThinkingLevel::Xhigh);
+        assert!(saved.settings == expected);
+
+        SettingsSource
+            .set_preference(&paths, "thinking.default", None)
+            .await
+            .unwrap();
+        let removed = store.load().unwrap();
+        assert_eq!(removed.settings.thinking.default, None);
+        assert!(!removed.toml.contains("default ="), "{}", removed.toml);
+        assert!(removed.toml.starts_with("# Keep this note\n"));
+
+        let error = SettingsSource
+            .set_preference(&paths, "thinking.default", Some("loud"))
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("invalid settings"), "{error}");
+        assert_eq!(store.load().unwrap().stamp, removed.stamp);
+    }
+
+    /// A preference write never creates the settings file: that takes an
+    /// explicit save.
+    #[tokio::test]
+    async fn a_preference_write_without_a_file_refuses_and_creates_none() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource
+                .set_preference(&paths, "thinking.default", Some("low"))
+                .await,
+            Err(SettingsError::Missing.to_string())
+        );
+        assert!(!root.path().join("config").exists());
+        assert!(!root.path().join("state").exists());
+    }
+
+    /// A save from another writer between the read and the write makes the
+    /// write read again and keep both changes; after three retries it gives
+    /// up and leaves the other writer's save in place.
+    #[test]
+    fn a_preference_write_retries_three_times_on_a_newer_revision() {
+        use quip_types::PiThinkingLevel;
+        /// Saves a new prompt elsewhere before each of the first `limit` writes.
+        fn save_elsewhere(store: &SettingsStore, limit: usize) -> impl FnMut() + '_ {
+            let mut writes = 0;
+            move || {
+                if writes < limit {
+                    writes += 1;
+                    let current = store.load().unwrap();
+                    let prompt = format!("other writer {writes}");
+                    store
+                        .set(&current.stamp, "system_prompt", Some(&prompt))
+                        .unwrap();
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let other = store.clone();
+
+        let saved = write_preference(
+            &store,
+            "thinking.default",
+            Some("high"),
+            save_elsewhere(&other, 3),
+        )
+        .unwrap();
+        assert_eq!(saved.settings.thinking.default, Some(PiThinkingLevel::High));
+        assert_eq!(saved.settings.system_prompt, "other writer 3");
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
+
+        // The first try and three retries each meet a newer revision.
+        let error = write_preference(
+            &store,
+            "thinking.default",
+            Some("low"),
+            save_elsewhere(&other, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, SettingsError::Conflict), "{error}");
+        let current = store.load().unwrap().settings;
+        assert_eq!(current.thinking.default, Some(PiThinkingLevel::High));
+        assert_eq!(current.system_prompt, "other writer 4");
+    }
 
     #[tokio::test]
     async fn browser_only_edit_saves_without_service_restart() {

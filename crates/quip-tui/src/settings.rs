@@ -47,7 +47,26 @@ pub trait Source: Send + Sync {
     fn source_revision(&self, _paths: &RuntimePaths) -> Option<String> {
         None
     }
+
+    /// Saves one setting at once, as Pi saves each change it makes outside
+    /// a draft. `path` is a dotted TOML key, such as `thinking.default`;
+    /// `value` is read as the settings read a TOML literal, else as text,
+    /// and `None` removes the key. The write goes to the newest saved
+    /// revision, so it never needs a reload first. It never creates the
+    /// settings file, and a source that cannot save settings refuses.
+    fn set_preference(
+        &self,
+        _paths: &RuntimePaths,
+        _path: &str,
+        _value: Option<&str>,
+    ) -> PreferenceFuture {
+        Box::pin(async { Err("this client cannot save settings".into()) })
+    }
 }
+
+/// The outcome of [`Source::set_preference`]: `Err` holds the reason, for
+/// a status line.
+pub type PreferenceFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 pub struct Snapshot {
     pub draft: Draft,
