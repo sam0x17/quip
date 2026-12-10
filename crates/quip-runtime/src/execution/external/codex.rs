@@ -44,6 +44,10 @@ const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The most binaries whose answers are kept at once.
 const MAX_CACHED_BINARIES: usize = 16;
 
+/// How long a static query's transient failure (a timeout, a failed start
+/// or temporary home) is answered from memory before the query runs again.
+const RETRY_TRANSIENT_AFTER: Duration = Duration::from_secs(30);
+
 /// One Codex model a chat can select.
 pub(crate) struct CodexModel {
     pub(crate) row: ChatModel,
@@ -219,11 +223,72 @@ impl CodexResolution {
 /// The answers of `codex --version` and `codex debug models --bundled`,
 /// kept per binary: its path, size and modification time (EP §5.6.2 item
 /// 1, §8.1). Each query runs with a fresh, empty temporary home, so the
-/// answer depends on the binary alone. A failed answer is kept too, so a
-/// broken `codex` costs one attempt until it changes.
-#[derive(Default)]
+/// answer depends on the binary alone. A success and a failure the binary
+/// would repeat (an exit status, oversized output, a refused argv) are kept
+/// until the binary changes. A transient failure (a timeout, as on a first
+/// launch that macOS is still assessing, or a failed start or temporary
+/// home) is kept for [`RETRY_TRANSIENT_AFTER`], then the query runs again.
 pub(crate) struct CodexStatics {
-    answers: Mutex<HashMap<(CliQuery, Binary), std::result::Result<SpawnOutput, SpawnError>>>,
+    answers: Mutex<HashMap<(CliQuery, Binary), Slot>>,
+    retry_after: Duration,
+}
+
+impl Default for CodexStatics {
+    fn default() -> Self {
+        Self::retrying_after(RETRY_TRANSIENT_AFTER)
+    }
+}
+
+impl CodexStatics {
+    /// Statics that run a query again `retry_after` after a transient
+    /// failure.
+    pub(crate) fn retrying_after(retry_after: Duration) -> Self {
+        Self {
+            answers: Mutex::default(),
+            retry_after,
+        }
+    }
+}
+
+/// Where one query's answer for one binary is kept. A run holds its lock
+/// until the answer is in.
+type Slot = Arc<Mutex<Option<Answer>>>;
+
+/// One query's answer and when it came.
+struct Answer {
+    result: std::result::Result<SpawnOutput, SpawnError>,
+    at: Instant,
+}
+
+impl Answer {
+    /// Whether it still stands: always, unless it is a transient failure
+    /// older than `retry_after`.
+    fn stands(&self, retry_after: Duration) -> bool {
+        match &self.result {
+            Ok(_)
+            | Err(
+                SpawnError::Failed(_)
+                | SpawnError::OutputTooLarge
+                | SpawnError::NotAllowed
+                | SpawnError::NotFound,
+            ) => true,
+            Err(SpawnError::TimedOut | SpawnError::Start(_) | SpawnError::TempHome(_)) => {
+                self.at.elapsed() < retry_after
+            }
+        }
+    }
+}
+
+/// Runs `work`, which may block for seconds, without stalling a Tokio
+/// worker: on a multi-thread runtime the worker hands its other tasks to
+/// another thread first. Elsewhere it just runs.
+fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -245,7 +310,9 @@ impl Binary {
 }
 
 /// A spawner that answers the static Codex queries from [`CodexStatics`]
-/// and runs them through `inner` once per binary.
+/// and runs them through `inner` once per binary. Concurrent first calls
+/// for the same binary and query wait for one run, and a run or that wait
+/// happens off the Tokio worker ([`off_the_worker`]).
 pub(crate) struct CachingSpawner<'a> {
     inner: &'a dyn Spawner,
     statics: &'a CodexStatics,
@@ -264,16 +331,37 @@ impl Spawner for CachingSpawner<'_> {
             return self.inner.run(query, env);
         };
         let key = (query, binary);
-        if let Some(answer) = lock(&self.statics.answers).get(&key) {
-            return answer.clone();
+        let slot = {
+            let mut answers = lock(&self.statics.answers);
+            if !answers.contains_key(&key)
+                && answers.len() >= MAX_CACHED_BINARIES * CliQuery::ALL.len()
+            {
+                answers.clear();
+            }
+            Arc::clone(answers.entry(key).or_default())
+        };
+        let retry_after = self.statics.retry_after;
+        // A standing answer that no run holds is read without leaving the
+        // worker.
+        if let Ok(answer) = slot.try_lock()
+            && let Some(answer) = answer.as_ref().filter(|answer| answer.stands(retry_after))
+        {
+            return answer.result.clone();
         }
-        let answer = self.inner.run(query, env);
-        let mut answers = lock(&self.statics.answers);
-        if answers.len() >= MAX_CACHED_BINARIES * CliQuery::ALL.len() {
-            answers.clear();
-        }
-        answers.insert(key, answer.clone());
-        answer
+        off_the_worker(|| {
+            // The slot stays locked through the run, so a concurrent first
+            // call waits for this answer instead of starting its own.
+            let mut answer = lock(&slot);
+            if let Some(answer) = answer.as_ref().filter(|answer| answer.stands(retry_after)) {
+                return answer.result.clone();
+            }
+            let result = self.inner.run(query, env);
+            *answer = Some(Answer {
+                result: result.clone(),
+                at: Instant::now(),
+            });
+            result
+        })
     }
 }
 
@@ -815,28 +903,59 @@ mod tests {
         assert!(lite.row.external.as_ref().unwrap().untested);
     }
 
-    #[test]
-    fn the_static_queries_run_once_per_binary() {
-        struct Counting(std::sync::atomic::AtomicUsize);
-        impl Spawner for Counting {
-            fn run(
-                &self,
-                _: CliQuery,
-                _: &EnvView,
-            ) -> std::result::Result<SpawnOutput, SpawnError> {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(SpawnError::NotAllowed)
-            }
-        }
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("bin");
+    /// A `codex` file on the returned `PATH`, which nothing runs: the
+    /// spawners under test answer for it.
+    fn fake_codex(root: &Path) -> (PathBuf, EnvView) {
+        let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let program = bin.join("codex");
         std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = EnvView::from_vars([("PATH", bin.to_str().unwrap())]);
-        let counting = Counting(Default::default());
+        (program, env)
+    }
+
+    fn output() -> SpawnOutput {
+        SpawnOutput {
+            stdout: b"codex-cli 0.175.0\n".to_vec(),
+        }
+    }
+
+    /// Counts runs and answers with `answer`, after `delay`.
+    struct Counting {
+        runs: std::sync::atomic::AtomicUsize,
+        answer: std::result::Result<SpawnOutput, SpawnError>,
+        delay: Duration,
+    }
+
+    impl Counting {
+        fn new(answer: std::result::Result<SpawnOutput, SpawnError>) -> Self {
+            Self {
+                runs: Default::default(),
+                answer,
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Spawner for Counting {
+        fn run(&self, _: CliQuery, _: &EnvView) -> std::result::Result<SpawnOutput, SpawnError> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.answer.clone()
+        }
+    }
+
+    #[test]
+    fn the_static_queries_run_once_per_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let (program, env) = fake_codex(root.path());
+        let counting = Counting::new(Err(SpawnError::NotAllowed));
         let statics = CodexStatics::default();
         let spawner = CachingSpawner::new(&counting, &statics);
         for _ in 0..3 {
@@ -845,19 +964,149 @@ mod tests {
                 Err(SpawnError::NotAllowed)
             );
         }
-        assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(counting.runs(), 1);
         spawner.run(CliQuery::CodexBundledModels, &env).ok();
-        assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(counting.runs(), 2);
         // A changed binary is asked again.
         std::fs::write(&program, "#!/bin/sh\necho changed\nexit 1\n").unwrap();
         spawner.run(CliQuery::CodexVersion, &env).ok();
-        assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(counting.runs(), 3);
         // No binary, no run.
         let none = EnvView::from_vars([("PATH", "/nonexistent")]);
         assert_eq!(
             spawner.run(CliQuery::CodexVersion, &none),
             Err(SpawnError::NotFound)
         );
-        assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(counting.runs(), 3);
+    }
+
+    #[test]
+    fn only_lasting_answers_are_kept_and_a_transient_failure_runs_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, env) = fake_codex(root.path());
+        // A success, an exit status and oversized output stand for the
+        // binary's life, whatever the retry delay.
+        for answer in [
+            Ok(output()),
+            Err(SpawnError::Failed(Some(2))),
+            Err(SpawnError::OutputTooLarge),
+        ] {
+            let counting = Counting::new(answer.clone());
+            let statics = CodexStatics::retrying_after(Duration::ZERO);
+            let spawner = CachingSpawner::new(&counting, &statics);
+            for _ in 0..3 {
+                assert_eq!(spawner.run(CliQuery::CodexVersion, &env), answer);
+            }
+            assert_eq!(counting.runs(), 1, "{answer:?}");
+        }
+        // A timeout, a failed start or temporary home is answered from
+        // memory only until the retry delay passes.
+        for answer in [
+            SpawnError::TimedOut,
+            SpawnError::Start(std::io::ErrorKind::Other),
+            SpawnError::TempHome(std::io::ErrorKind::PermissionDenied),
+        ] {
+            let counting = Counting::new(Err(answer));
+            let statics = CodexStatics::retrying_after(Duration::ZERO);
+            let spawner = CachingSpawner::new(&counting, &statics);
+            for _ in 0..3 {
+                assert_eq!(spawner.run(CliQuery::CodexVersion, &env), Err(answer));
+            }
+            assert_eq!(counting.runs(), 3, "{answer:?}");
+            let counting = Counting::new(Err(answer));
+            let statics = CodexStatics::default();
+            let spawner = CachingSpawner::new(&counting, &statics);
+            for _ in 0..3 {
+                spawner.run(CliQuery::CodexVersion, &env).ok();
+            }
+            assert_eq!(counting.runs(), 1, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn concurrent_first_calls_for_a_binary_share_one_run() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, env) = fake_codex(root.path());
+        let counting = Counting {
+            delay: Duration::from_millis(200),
+            ..Counting::new(Ok(output()))
+        };
+        let statics = CodexStatics::default();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        CachingSpawner::new(&counting, &statics)
+                            .run(CliQuery::CodexBundledModels, &env)
+                    })
+                })
+                .collect();
+            for call in calls {
+                assert_eq!(call.join().unwrap(), Ok(output()));
+            }
+        });
+        assert_eq!(counting.runs(), 1);
+    }
+
+    #[test]
+    fn a_static_query_leaves_the_runtime_worker_free_while_it_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        /// Runs until another task on the runtime sets `released`, or gives
+        /// up after five seconds.
+        struct Waiting {
+            started: Arc<AtomicBool>,
+            released: Arc<AtomicBool>,
+        }
+        impl Spawner for Waiting {
+            fn run(
+                &self,
+                _: CliQuery,
+                _: &EnvView,
+            ) -> std::result::Result<SpawnOutput, SpawnError> {
+                self.started.store(true, SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !self.released.load(SeqCst) {
+                    if Instant::now() > deadline {
+                        return Err(SpawnError::TimedOut);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(output())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (_, env) = fake_codex(root.path());
+        let (started, released) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // One worker: if the query held it, the releasing task could not run.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let answer = runtime.block_on(async {
+            let query = tokio::spawn({
+                let waiting = Waiting {
+                    started: Arc::clone(&started),
+                    released: Arc::clone(&released),
+                };
+                async move {
+                    let statics = CodexStatics::default();
+                    CachingSpawner::new(&waiting, &statics).run(CliQuery::CodexVersion, &env)
+                }
+            });
+            while !started.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let release = Arc::clone(&released);
+            tokio::spawn(async move { release.store(true, SeqCst) })
+                .await
+                .unwrap();
+            query.await.unwrap()
+        });
+        assert_eq!(answer, Ok(output()));
     }
 }
