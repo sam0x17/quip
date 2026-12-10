@@ -36,6 +36,8 @@ fn a_context_policy_has_a_stable_wire_form() {
                 configured: None,
                 clamp: None,
             },
+            fixed_tokens: None,
+            fixed_counted: false,
         }),
     };
     let wire = json!({
@@ -65,10 +67,47 @@ fn a_context_policy_has_a_stable_wire_form() {
         "trigger_tokens": 983_040,
         "reserve": {"tokens": 65_536},
         "keep_recent": {"tokens": 16_384},
-        "fixed_tokens": 41_210,
+        "measured_at": 1_765_000_000,
     }))
     .unwrap();
     assert_eq!(newer.trigger_tokens, 983_040);
+}
+
+/// The fixed system prompt and tool cost rides the view as two optional
+/// fields: a daemon from before them sends neither, and an estimate leaves
+/// out `fixed_counted`.
+#[test]
+fn the_fixed_cost_of_a_context_policy_is_optional_on_the_wire() {
+    let older = json!({
+        "automatic": true,
+        "trigger_tokens": 983_040,
+        "reserve": {"tokens": 65_536},
+        "keep_recent": {"tokens": 16_384},
+    });
+    let view: ContextPolicyView = serde_json::from_value(older.clone()).unwrap();
+    assert_eq!((view.fixed_tokens, view.fixed_counted), (None, false));
+    assert_eq!(serde_json::to_value(view).unwrap(), older);
+
+    let estimated = ContextPolicyView {
+        fixed_tokens: Some(1_036_874),
+        ..view
+    };
+    let mut wire = older.clone();
+    wire["fixed_tokens"] = json!(1_036_874);
+    assert_eq!(serde_json::to_value(estimated).unwrap(), wire);
+
+    let counted = ContextPolicyView {
+        fixed_tokens: Some(41_210),
+        fixed_counted: true,
+        ..view
+    };
+    wire["fixed_tokens"] = json!(41_210);
+    wire["fixed_counted"] = json!(true);
+    assert_eq!(serde_json::to_value(counted).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<ContextPolicyView>(wire).unwrap(),
+        counted
+    );
 }
 
 /// A profile rides inside every chat's model state, so a clamp reason from a

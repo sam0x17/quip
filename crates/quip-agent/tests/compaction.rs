@@ -589,6 +589,8 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
                 configured: Some(8_000),
                 clamp: None,
             },
+            fixed_tokens: None,
+            fixed_counted: false,
         }
     );
     let automatic = ContextBudget {
@@ -606,6 +608,8 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
                 tokens: 16_384,
                 ..automatic
             },
+            fixed_tokens: None,
+            fixed_counted: false,
         }
     );
     // A request that falls back to the automatic reserve shows why.
@@ -650,6 +654,42 @@ fn a_counted_system_prompt_replaces_the_estimate_of_the_prompt_and_tools() {
     );
     assert_eq!(counted.system(), 262_144);
     assert_eq!(counted.total(), 262_451);
+}
+
+/// A context view shows the system prompt and tool schemas it was fitted
+/// to, and whether a tokenizer counted them.
+#[test]
+fn a_context_view_shows_the_fixed_cost_it_was_fitted_to() {
+    let counted = FixedContextCosts {
+        system_prompt: 262_144,
+        images: 300,
+        ..FixedContextCosts::default()
+    };
+    let view = CompactionPolicy::mac_qwen().view_with_fixed(counted, true);
+    assert_eq!(
+        (view.fixed_tokens, view.fixed_counted, view.trigger_tokens),
+        (Some(262_144), true, 983_040)
+    );
+    // The view is of the policy fitted to the costs, as a request fits it.
+    let configured =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
+            .unwrap();
+    let crowded = FixedContextCosts {
+        system_prompt: 800_000,
+        ..FixedContextCosts::default()
+    };
+    let view = configured.view_with_fixed(crowded, false);
+    assert_eq!(
+        (view.fixed_tokens, view.fixed_counted, view.reserve.clamp),
+        (Some(800_000), false, Some(ContextClamp::SystemPrompt))
+    );
+    assert_eq!(
+        view,
+        ContextPolicyView {
+            fixed_tokens: Some(800_000),
+            ..configured.with_fixed_costs(crowded).view()
+        }
+    );
 }
 
 /// Compaction needs room below the trigger for the fixed costs and a

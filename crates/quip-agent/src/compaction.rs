@@ -378,6 +378,19 @@ impl CompactionPolicy {
                 configured: self.overrides.keep_recent,
                 clamp: self.keep_recent_clamp,
             },
+            fixed_tokens: None,
+            fixed_counted: false,
+        }
+    }
+
+    /// The [`view`](Self::view) of this policy fitted to `fixed` as a
+    /// request fits it, with the system prompt and tool schemas `fixed`
+    /// charges and whether a tokenizer counted them.
+    pub fn view_with_fixed(self, fixed: FixedContextCosts, counted: bool) -> ContextPolicyView {
+        ContextPolicyView {
+            fixed_tokens: Some(fixed.system()),
+            fixed_counted: counted,
+            ..self.with_fixed_costs(fixed).view()
         }
     }
 

@@ -3,7 +3,7 @@ use crate::capacity::CapacityTarget;
 use crate::engine::EngineRoutes;
 use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings};
 use quip_agent::{
-    compaction::{self, FixedContextCosts},
+    compaction::{self, ConfiguredPrompt, FixedContextCosts, SystemTokenCache},
     context::SystemState,
     executor::{InferenceFuture, InferenceRoute, InferenceRouter, coordinated_tool_definitions},
 };
@@ -158,18 +158,26 @@ impl ExecutionConfig {
         }
     }
 
-    /// A lower bound on the costs every persistent chat's requests carry
-    /// before conversation history: the base and custom prompts, the native
-    /// tool schemas and the coordinated-agent tool schemas. Project
-    /// instructions, skill indexes, browser and MCP tools add to this per
-    /// chat; a turn whose ceiling cannot hold them stops with a message
-    /// naming a size that can.
+    /// The costs every persistent chat's requests carry before conversation
+    /// history, and whether the backend's tokenizer counted them; see
+    /// [`fixed_context_costs`].
     fn fixed_context_costs(
         &self,
         tools: &NativeTools,
         custom_system_prompt: &str,
-    ) -> FixedContextCosts {
-        fixed_context_costs(&self.base_system_prompt, tools, custom_system_prompt)
+    ) -> (FixedContextCosts, bool) {
+        fixed_context_costs(
+            &self.base_system_prompt,
+            tools,
+            custom_system_prompt,
+            self.default_counts(),
+        )
+    }
+
+    /// Where the counts of the default model's system prompts are.
+    fn default_counts(&self) -> Option<(&SystemTokenCache, &str)> {
+        let model = self.chat_models.first()?;
+        Some((&self.system_tokens, &model.id))
     }
 
     /// What Claude Code and Codex imports are fitted to. `live` is the
@@ -221,15 +229,27 @@ impl ExecutionConfig {
             thinking: self.thinking.clone(),
             block_images: self.request_options.block_images,
             live,
+            system_tokens: self.system_tokens.clone(),
+            default_model: self.chat_models.first().map(|model| model.id.clone()),
         }
     }
 }
 
+/// The costs every persistent chat's requests carry before conversation
+/// history, and whether the backend's tokenizer counted them. An estimate
+/// is a lower bound: the base and custom prompts, the native tool schemas
+/// and the coordinated-agent tool schemas. Project instructions, skill
+/// indexes, browser and MCP tools add to it per chat; a turn whose ceiling
+/// cannot hold them stops with a message naming a size that can. When a
+/// turn on `counts`' model has counted a system prompt built from these
+/// base and custom prompts, the newest such count replaces the estimate:
+/// it is what a real chat's prompt costs, its other sections included.
 fn fixed_context_costs(
     base_system_prompt: &str,
     tools: &NativeTools,
     custom_system_prompt: &str,
-) -> FixedContextCosts {
+    counts: Option<(&SystemTokenCache, &str)>,
+) -> (FixedContextCosts, bool) {
     let mut definitions = tools.definitions();
     definitions.extend(coordinated_tool_definitions());
     let system = SystemState {
@@ -237,7 +257,17 @@ fn fixed_context_costs(
         sections: vec![("custom".into(), custom_system_prompt.to_owned())],
         tools: definitions,
     };
-    FixedContextCosts::from_system(&system, 0, 0)
+    let estimate = FixedContextCosts::from_system(&system, 0, 0);
+    let counted = counts.and_then(|(cache, model)| {
+        cache.configured(
+            model,
+            ConfiguredPrompt::new(base_system_prompt, custom_system_prompt),
+        )
+    });
+    match counted {
+        Some(tokens) => (estimate.with_measured_system(tokens), true),
+        None => (estimate, false),
+    }
 }
 
 /// What a new chat's turn starting now gets at the daemon's ceiling: the
@@ -256,6 +286,10 @@ struct NextTurnContext {
     /// settings.
     block_images: bool,
     live: Option<Arc<crate::settings::LiveSettings>>,
+    /// The daemon's counted system prompts.
+    system_tokens: SystemTokenCache,
+    /// The model whose counts apply: the one a new chat uses.
+    default_model: Option<String>,
 }
 
 /// The settings a turn starting now reads, from one read of the saved file.
@@ -263,6 +297,8 @@ struct TurnStart {
     /// Fitted to the fixed costs as a request fits it.
     policy: CompactionPolicy,
     fixed: FixedContextCosts,
+    /// Whether the backend's tokenizer counted `fixed`'s system prompt.
+    counted: bool,
     thinking: ThinkingPreferences,
     /// Requests send each image as its placeholder text.
     block_images: bool,
@@ -287,10 +323,20 @@ impl NextTurnContext {
                 self.block_images,
             ),
         };
-        let fixed = fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom);
+        let counts = self
+            .default_model
+            .as_deref()
+            .map(|model| (&self.system_tokens, model));
+        let (fixed, counted) = fixed_context_costs(
+            &self.base_system_prompt,
+            &NativeTools::new(),
+            custom,
+            counts,
+        );
         TurnStart {
             policy: policy.with_fixed_costs(fixed),
             fixed,
+            counted,
             thinking: thinking.clone(),
             block_images,
         }
@@ -362,7 +408,11 @@ impl DaemonDisplay {
 
     fn now(&self) -> DisplayProfile {
         let TurnStart {
-            policy, thinking, ..
+            policy,
+            fixed,
+            counted,
+            thinking,
+            ..
         } = self.next_turn.current();
         let level = self
             .default_model
@@ -373,7 +423,7 @@ impl DaemonDisplay {
         DisplayProfile {
             thinking: level.map_or("off", ReasoningLevel::as_str).into(),
             automatic_compaction: policy.automatic(),
-            context_policy: Some(policy.view()),
+            context_policy: Some(policy.view_with_fixed(fixed, counted)),
             ..self.profile.clone()
         }
     }
@@ -391,6 +441,8 @@ pub(super) struct ContextChoices {
     policy: CompactionPolicy,
     /// What every persistent chat's requests carry before history.
     fixed: FixedContextCosts,
+    /// Whether the backend's tokenizer counted `fixed`'s system prompt.
+    counted: bool,
 }
 
 impl ContextChoices {
@@ -402,7 +454,7 @@ impl ContextChoices {
         custom_system_prompt: &str,
         policy: CompactionPolicy,
     ) -> Self {
-        let fixed = config.fixed_context_costs(tools, custom_system_prompt);
+        let (fixed, counted) = config.fixed_context_costs(tools, custom_system_prompt);
         Self {
             limit: policy.context_window,
             choices: context_choices(policy, fixed).into(),
@@ -410,6 +462,7 @@ impl ContextChoices {
             hint: config.capacity.raise_hint(),
             policy,
             fixed,
+            counted,
         }
     }
 
@@ -417,7 +470,7 @@ impl ContextChoices {
     /// every persistent chat carries as a request fits them.
     fn view(&self, ceiling: u64) -> Option<ContextPolicyView> {
         let policy = self.policy.with_ceiling(Some(ceiling)).ok()?;
-        Some(policy.with_fixed_costs(self.fixed).view())
+        Some(policy.view_with_fixed(self.fixed, self.counted))
     }
 
     /// A stored request above a later, smaller ceiling is clamped rather than
@@ -807,12 +860,13 @@ impl Supervisor {
     }
 
     fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
+        let key = (turn.generation, self.config.system_tokens.revision());
         let mut cached = self
             .context_choices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*cached {
-            Some((generation, choices)) if *generation == turn.generation => choices.clone(),
+            Some((built, choices)) if *built == key => choices.clone(),
             _ => {
                 let choices = ContextChoices::new(
                     &self.config,
@@ -820,7 +874,7 @@ impl Supervisor {
                     &turn.custom_system_prompt,
                     turn.policy,
                 );
-                *cached = Some((turn.generation, choices.clone()));
+                *cached = Some((key, choices.clone()));
                 choices
             }
         }
@@ -1498,6 +1552,64 @@ mod tests {
         }
     }
 
+    /// A count a turn kept for the default model under the daemon's base
+    /// and the same custom prompt replaces the estimate of what every chat
+    /// carries; a count of another model or custom prompt does not.
+    #[test]
+    fn choices_and_budgets_use_the_count_of_the_configured_prompt() {
+        let config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            65_536,
+            4_096,
+        )
+        .unwrap();
+        // About 74,000 estimated tokens: more than the window holds.
+        let custom = "Keep this project rule. ".repeat(2_730);
+        let tools = NativeTools::new();
+        let (estimate, counted) = config.fixed_context_costs(&tools, &custom);
+        assert!(!counted && estimate.system() > 65_536, "{estimate:?}");
+        let estimated = ContextChoices::new(&config, &tools, &custom, config.policy);
+        assert_eq!(*estimated.choices, [65_536]);
+        let view = estimated.view(65_536).unwrap();
+        assert_eq!(
+            (view.fixed_tokens, view.fixed_counted),
+            (Some(estimate.system()), false)
+        );
+
+        let state = |custom: &str| SystemState {
+            content: config.base_system_prompt.clone(),
+            sections: vec![(
+                quip_agent::context::CUSTOM_PROMPT_SECTION.into(),
+                custom.to_owned(),
+            )],
+            tools: tools.definitions(),
+        };
+        let keep = |model: &str, custom: &str, tokens| {
+            config.system_tokens.insert(
+                compaction::SystemKey::new(model, &state(custom)),
+                ConfiguredPrompt::of(&state(custom)),
+                tokens,
+            );
+        };
+        keep("other-model", &custom, 1_000);
+        keep("fixture", "A shorter prompt.", 2_000);
+        assert!(!config.fixed_context_costs(&tools, &custom).1);
+        keep("fixture", &custom, 20_000);
+        let (fixed, counted) = config.fixed_context_costs(&tools, &custom);
+        assert!(counted);
+        assert_eq!(fixed, estimate.with_measured_system(20_000));
+        // 20,000 tokens fit below a 32K ceiling's 24,576-token trigger.
+        let measured = ContextChoices::new(&config, &tools, &custom, config.policy);
+        assert_eq!(*measured.choices, [32_768, 65_536]);
+        let view = measured.view(32_768).unwrap();
+        assert_eq!(
+            (view.fixed_tokens, view.fixed_counted, view.trigger_tokens),
+            (Some(20_000), true, 24_576)
+        );
+    }
+
     #[test]
     fn the_native_prompt_and_tools_fit_the_smallest_choice() {
         let config = ExecutionConfig::qwen(
@@ -1508,7 +1620,9 @@ mod tests {
             32_768,
         )
         .unwrap();
-        let fixed = config.fixed_context_costs(&NativeTools::new(), "").total();
+        let (fixed, counted) = config.fixed_context_costs(&NativeTools::new(), "");
+        assert!(!counted);
+        let fixed = fixed.total();
         let schemas = |tools| {
             FixedContextCosts::from_system(
                 &SystemState {

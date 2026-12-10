@@ -474,6 +474,13 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
             ..ContextPreferences::default()
         },
     );
+    let shown = state(&mut client, session.id).await;
+    // Quip's own prompt and tools, estimated: no turn has counted them.
+    let fixed_tokens = shown.display.context_policy.unwrap().fixed_tokens;
+    assert!(
+        fixed_tokens.is_some_and(|tokens| (8_192..12_288).contains(&tokens)),
+        "{fixed_tokens:?}"
+    );
     let configured = ContextPolicyView {
         automatic: true,
         trigger_tokens: 61_440,
@@ -487,8 +494,9 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
             configured: None,
             clamp: None,
         },
+        fixed_tokens,
+        fixed_counted: false,
     };
-    let shown = state(&mut client, session.id).await;
     assert_eq!(shown.display.context_policy, Some(configured));
     assert_eq!(shown.context_choices, [16_384, 32_768, 65_536]);
     assert_eq!(
@@ -562,6 +570,8 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
                 configured: None,
                 clamp: None,
             },
+            fixed_tokens,
+            fixed_counted: false,
         })
     );
     // The daemon's profile stays at the daemon's ceiling.

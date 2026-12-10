@@ -62,7 +62,8 @@ pub struct ExecutionConfig {
     /// The profile whose capacity receipt can lower the configured limit.
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
     /// Large system prompts counted by the backend's tokenizer. One daemon
-    /// shares them between its runs, since clones share the counts.
+    /// shares them between its runs, its display profiles and its imports,
+    /// since clones share the counts.
     pub(crate) system_tokens: SystemTokenCache,
 }
 
@@ -330,8 +331,9 @@ pub(crate) struct Supervisor {
     /// not resume goals after a restart. Lifecycle inspections report it.
     goals_paused_at_startup: u64,
     /// Rebuilt when the turn settings' generation changes, because the custom
-    /// prompt and the configured reserve decide the smallest usable ceiling.
-    context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
+    /// prompt and the configured reserve decide the smallest usable ceiling,
+    /// and when a turn counts a system prompt, keyed by both.
+    context_choices: std::sync::Mutex<Option<((u64, u64), chat_models::ContextChoices)>>,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,

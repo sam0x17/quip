@@ -62,6 +62,19 @@ pub struct ContextPolicyView {
     pub reserve: ContextBudget,
     /// Recent tokens kept verbatim when compacting.
     pub keep_recent: ContextBudget,
+    /// The tokens of the system prompt and tool schemas every request
+    /// carries, which compaction cannot remove. Daemons from before the
+    /// measured system cost send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_tokens: Option<u64>,
+    /// Whether the backend's tokenizer counted `fixed_tokens`; otherwise
+    /// they are a conservative estimate from their bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_counted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One compaction budget: the tokens in effect and the configured value.
