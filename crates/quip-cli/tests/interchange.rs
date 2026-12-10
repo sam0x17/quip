@@ -300,6 +300,24 @@ fn codex_threads_list_with_archived_ones_on_request() {
 }
 
 #[test]
+fn a_relative_claude_config_dir_gives_absolute_paths() {
+    let fixture = Fixture::new();
+    let config = fixture.work().join("cfg");
+    fixture.write_claude_store(&config);
+    let output = fixture.list(
+        &["--from", "claude", "--json"],
+        &[("CLAUDE_CONFIG_DIR", Path::new("cfg"))],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let listing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listing["store"], config.to_str().unwrap());
+    let path = PathBuf::from(listing["sessions"][0]["path"].as_str().unwrap());
+    assert!(path.is_absolute(), "{path:?}");
+    assert!(path.starts_with(&config), "{path:?}");
+    assert!(path.is_file());
+}
+
+#[test]
 fn a_symlinked_session_folder_is_skipped_with_a_notice() {
     let fixture = Fixture::new();
     let config = fixture.root.join("claude-config");

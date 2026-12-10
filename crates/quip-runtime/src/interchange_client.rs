@@ -179,7 +179,14 @@ pub fn list_external_sessions(
     let (store, store_source) = match options.agent {
         ExternalAgent::ClaudeCode => {
             let dir = claude::config_dir(env)?;
-            (dir.path, dir.source)
+            // Claude Code resolves a relative CLAUDE_CONFIG_DIR against its
+            // working folder. Rows carry absolute paths usable from anywhere,
+            // so resolve it against this process's folder, as Codex's home is.
+            let path = std::path::absolute(&dir.path).map_err(|error| ExternalListError::Io {
+                dir: label(&dir.path, env),
+                kind: error.kind(),
+            })?;
+            (path, dir.source)
         }
         ExternalAgent::Codex => {
             let home = codex::home(env, &RealFs)?;
