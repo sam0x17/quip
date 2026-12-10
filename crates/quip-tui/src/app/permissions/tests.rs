@@ -433,3 +433,63 @@ async fn a_change_from_another_terminal_is_listed_when_a_run_stops() {
     settle(&mut app, &actions).await;
     assert_eq!(refreshed(&mut messages), None);
 }
+
+fn screen(app: &mut App) -> ratatui::buffer::Buffer {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn warnings(app: &mut App) -> Vec<Line<'static>> {
+    app.transcript
+        .rows(120)
+        .iter()
+        .filter(|line| line.to_string().contains("Warning:"))
+        .cloned()
+        .collect()
+}
+
+/// T27: a root chat opened while the permissions are restricted shows one
+/// warning line. Under full permissions the screen is the one a client
+/// without settings draws, Pi's startup capture.
+#[test]
+fn attaching_warns_once_only_while_restricted() {
+    let mut app = attached();
+    let plain = screen(&mut app);
+    let host = Host::new(AgentPermissions::FULL);
+    app.paths = Some(RuntimePaths::new("/sessions", "/config").unwrap());
+    app.settings_source = Some(host.clone());
+    reattach(&mut app);
+    assert_eq!(screen(&mut app), plain);
+    assert!(warnings(&mut app).is_empty());
+
+    *host.saved.lock().unwrap() = Some(AgentPermissions::NO_SHELL);
+    reattach(&mut app);
+    // Opening the chat again replaces the line rather than adding another.
+    reattach(&mut app);
+    let lines = warnings(&mut app);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0].to_string().trim(),
+        "Warning: Agent permissions are restricted (no shell commands). Use /permissions to \
+         change them."
+    );
+    assert!(
+        lines[0]
+            .spans
+            .iter()
+            .any(|span| span.style.fg == Some(ratatui::style::Color::Yellow)),
+        "{:?}",
+        lines[0]
+    );
+    assert_ne!(screen(&mut app), plain);
+
+    // Settings that cannot be read whole, and child chats, show nothing.
+    *host.saved.lock().unwrap() = None;
+    reattach(&mut app);
+    assert!(warnings(&mut app).is_empty());
+    *host.saved.lock().unwrap() = Some(AgentPermissions::RESEARCH);
+    app.session.as_mut().unwrap().parent_id = Some(SessionId::new());
+    reattach(&mut app);
+    assert!(warnings(&mut app).is_empty());
+}

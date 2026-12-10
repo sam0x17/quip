@@ -352,10 +352,24 @@ impl App {
     }
 
     /// Notes the permissions the worker lists a chat's extension commands
-    /// under as it opens the chat.
+    /// under as it opens the chat. A root chat opened while they are
+    /// restricted gets one warning line; under full permissions nothing is
+    /// shown, so the screen stays Pi's.
     pub(super) fn permissions_attached(&mut self) {
-        self.permissions.listed_under = self.agent_permissions();
+        let saved = self.agent_permissions();
+        self.permissions.listed_under = saved;
         self.permissions.check = false;
+        if let Some(saved) = saved.filter(|saved| *saved != AgentPermissions::FULL)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.parent_id.is_none())
+        {
+            self.transcript.add_warning(format!(
+                "Agent permissions are restricted ({}). Use /permissions to change them.",
+                saved.summary()
+            ));
+        }
     }
 
     /// Checks the saved permissions at the next poll when `next` replaces a
