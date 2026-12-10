@@ -13,6 +13,10 @@ use quip_types::{
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 
+/// Changes whenever [`StoreSink`] writes the same history differently: the
+/// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
+/// the history. Fixture keys include it.
+pub const SINK_VERSION: u32 = 1;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
 /// The search path of the curated environment snapshot.

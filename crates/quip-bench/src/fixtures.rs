@@ -15,9 +15,11 @@
 //! ```
 //!
 //! The key is `<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`, where the
-//! digest covers the generated content, the cache root (which fixes the cwd
-//! and home paths), the project template and the snapshot's search path, so
-//! any change to them builds a new fixture. A builder holds the key's lock
+//! digest covers the generated content and its timestamps, `SYNTH_VERSION`,
+//! [`SINK_VERSION`], the cache root (which fixes the cwd and home paths), the
+//! project template and the snapshot's search path, so any change to them
+//! builds a new fixture. A change to how [`StoreSink`] writes a history bumps
+//! [`SINK_VERSION`]. A builder holds the key's lock
 //! exclusively, builds into `<key>.tmp-<random>` and renames it into place; a
 //! run holds it shared, and exclusively while it resets the cwd. A fixture
 //! never contains `binding.json`: [`Fixture::copy_state`] copies the state for
@@ -26,7 +28,7 @@
 use crate::{
     Error,
     guard::{Guard, mark_state},
-    synth::{self, Locations, Profile, SNAPSHOT_PATH, StoreSink, Summary, Target},
+    synth::{self, Locations, Profile, SINK_VERSION, SNAPSHOT_PATH, StoreSink, Summary, Target},
 };
 use quip_runtime::EnvironmentStore;
 use quip_store::{BlobStore, SCHEMA_VERSION, Store};
@@ -113,6 +115,8 @@ pub struct Manifest {
     pub profile: String,
     pub seed: u64,
     pub synth_version: u32,
+    /// [`SINK_VERSION`] of the sink that wrote the journal.
+    pub sink_version: u32,
     /// `SCHEMA_VERSION` of the store that built the fixture.
     pub journal_schema: u32,
     /// The schema step the journal itself reached; later steps activate
@@ -120,6 +124,8 @@ pub struct Manifest {
     pub journal_user_version: u32,
     /// The generated content's digest.
     pub digest: String,
+    /// The digest of the generated timestamps.
+    pub times: String,
     pub target: Target,
     pub stats: synth::Stats,
     pub commands: u64,
@@ -182,6 +188,9 @@ impl FixtureCache {
         let mut hasher = Sha256::new();
         for part in [
             summary.digest.as_bytes(),
+            summary.times.as_bytes(),
+            &summary.synth_version.to_le_bytes(),
+            &SINK_VERSION.to_le_bytes(),
             self.root.as_os_str().as_encoded_bytes(),
             template_digest().as_bytes(),
             SNAPSHOT_PATH.as_bytes(),
@@ -291,7 +300,7 @@ impl FixtureCache {
             let built = synth::generate(profile, summary.seed, &mut sink)?;
             (built, sink.commands())
         };
-        if built.digest != summary.digest {
+        if (&built.digest, &built.times) != (&summary.digest, &summary.times) {
             return Err(Error::Fixture(format!(
                 "{key}: the stored history differs from the generated one"
             )));
@@ -324,9 +333,11 @@ impl FixtureCache {
             profile: summary.profile.clone(),
             seed: summary.seed,
             synth_version: summary.synth_version,
+            sink_version: SINK_VERSION,
             journal_schema: SCHEMA_VERSION,
             journal_user_version: user_version(&journal)?,
             digest: summary.digest.clone(),
+            times: summary.times.clone(),
             target: built.target,
             stats: built.stats,
             commands,
@@ -424,7 +435,9 @@ fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
     (manifest.format == MANIFEST_FORMAT
         && manifest.key == key
         && manifest.digest == summary.digest
+        && manifest.times == summary.times
         && manifest.synth_version == summary.synth_version
+        && manifest.sink_version == SINK_VERSION
         && manifest.journal_schema == SCHEMA_VERSION
         && &header == SQLITE_HEADER
         && complete)
@@ -572,6 +585,31 @@ mod tests {
                 "{path} is missing from the template"
             );
         }
+    }
+
+    #[test]
+    fn keys_cover_timestamps_and_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let guard = Guard::with_home(&home, []).unwrap();
+        let cache = FixtureCache::open(root.path().join("fixtures"), guard).unwrap();
+        let summary = synth::summarize(Profile::Tiny, 1).unwrap();
+        let key = cache.key_for(&summary);
+        // Timestamps are not in the content digest, but a fixture stores them.
+        let moved = Summary {
+            times: "0".repeat(64),
+            ..summary.clone()
+        };
+        let bumped = Summary {
+            synth_version: summary.synth_version + 1,
+            ..summary.clone()
+        };
+        for changed in [moved, bumped] {
+            assert_eq!(changed.digest, summary.digest);
+            assert_ne!(cache.key_for(&changed), key);
+        }
+        assert_eq!(cache.key_for(&summary), key);
     }
 
     #[test]

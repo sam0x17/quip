@@ -126,11 +126,15 @@ Git) for a harness built from a checkout and `~/.cache/quip-perf` otherwise.
 ```
 
 The key is `<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`. Its digest
-covers the generated content, the cache root (which fixes the cwd and home
-paths), the project template and the snapshot's search path, so a generator,
-serialization, template, location or schema change builds a new fixture. A
-manifest that does not match, a journal without a SQLite header or a missing
-part also rebuilds it, and `cache.rebuild(profile, seed)` forces a build.
+covers the generated content and, separately, its timestamps, which become
+creation and command times in the journal; `SYNTH_VERSION`; `SINK_VERSION`;
+the cache root (which fixes the cwd and home paths); the project template and
+the snapshot's search path. A generator, serialization, timing, sink,
+template, location or schema change therefore builds a new fixture. A change
+to how `StoreSink` writes a history (the commands it issues, their IDs or
+what it adds beside the history) bumps `SINK_VERSION`. A manifest that does
+not match, a journal without a SQLite header or a missing part also rebuilds
+it, and `cache.rebuild(profile, seed)` forces a build.
 
 A builder holds the key's lock exclusively, builds into
 `<key>.tmp-<random>` through `StoreSink`, checks that the stored history has

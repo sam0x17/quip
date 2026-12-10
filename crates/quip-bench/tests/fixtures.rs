@@ -86,10 +86,13 @@ fn a_tail_fixture_opens_from_a_copy_with_its_tail_and_snapshot() {
     assert_eq!(manifest.format, MANIFEST_FORMAT);
     assert_eq!(manifest.journal_schema, SCHEMA_VERSION);
     assert_eq!(manifest.target.nodes, TAIL_NODES + 1);
+    let summary = synth::summarize(Profile::Tail, 1).unwrap();
     assert_eq!(
-        manifest.digest,
-        synth::summarize(Profile::Tail, 1).unwrap().digest
+        (&manifest.digest, &manifest.times),
+        (&summary.digest, &summary.times)
     );
+    assert_eq!(manifest.synth_version, synth::SYNTH_VERSION);
+    assert_eq!(manifest.sink_version, synth::SINK_VERSION);
     assert!(manifest.commands as usize > manifest.stats.nodes);
     assert_eq!(
         manifest.project,

@@ -7,7 +7,8 @@
 //! deterministic clock, so a profile and seed produce the same bytes on every
 //! platform and compiler. The [`Summary`] digest is SHA-256 over the JSON of
 //! every event, without timestamps; any change to the generator or to the
-//! serialization of a payload changes it.
+//! serialization of a payload changes it. A second digest covers the
+//! timestamps alone.
 //!
 //! Every history profile is a prefix drawn from the profile seed followed by
 //! the same 320-node tail, whose last answer carries [`tail_marker`].
@@ -31,7 +32,7 @@ pub use sink::{
     ArchiveSpec, AssistantScript, BlobSpec, CwdRef, Event, ForkSpec, MailSpec, MemorySink,
     NodeSpec, NullSink, ScriptedCall, SessionSpec, Sink, SseScriptSink, token_pieces,
 };
-pub use store_sink::{Locations, SNAPSHOT_PATH, StoreSink};
+pub use store_sink::{Locations, SINK_VERSION, SNAPSHOT_PATH, StoreSink};
 pub use system::initial_patch;
 
 use crate::Error;
@@ -295,6 +296,9 @@ pub struct Summary {
     pub synth_version: u32,
     /// Lower-case SHA-256 of the event stream.
     pub digest: String,
+    /// Lower-case SHA-256 of the events' timestamps, which `digest` leaves
+    /// out; a fixture stores them as creation and command times.
+    pub times: String,
     pub target: Target,
     pub stats: Stats,
 }
@@ -303,6 +307,7 @@ pub struct Summary {
 struct Output<'a> {
     sink: &'a mut dyn Sink,
     hasher: Sha256,
+    times: Sha256,
     stats: Stats,
 }
 
@@ -311,6 +316,9 @@ impl Events for Output<'_> {
         let line = serde_json::to_vec(&event)?;
         self.hasher.update(&line);
         self.hasher.update(b"\n");
+        if let Some(at) = event.at() {
+            self.times.update(at.to_le_bytes());
+        }
         match &event {
             Event::Session(_) => self.stats.sessions += 1,
             Event::Blob(blob) => {
@@ -334,6 +342,7 @@ pub fn generate(profile: Profile, seed: u64, sink: &mut dyn Sink) -> Result<Summ
     let mut out = Output {
         sink,
         hasher: Sha256::new(),
+        times: Sha256::new(),
         stats: Stats::default(),
     };
     let base = SplitMix64::new(seed);
@@ -362,15 +371,15 @@ pub fn generate(profile: Profile, seed: u64, sink: &mut dyn Sink) -> Result<Summ
         profile: profile.to_string(),
         seed,
         synth_version: SYNTH_VERSION,
-        digest: out
-            .hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        digest: hex(&out.hasher.finalize()),
+        times: hex(&out.times.finalize()),
         target,
         stats: out.stats,
     })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// [`generate`] into a [`NullSink`], for the digest and counts alone.

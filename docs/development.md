@@ -1219,8 +1219,9 @@ checks that every node and blob lands as generated.
 
 `fixtures::FixtureCache` builds a profile into a journal with its blobs,
 environment snapshots and a Git project template, keyed by
-`<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`, so a generator, location,
-template or schema change builds a new fixture. Builders take a per-key lock
+`<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`, so a generator, timing,
+location, template, schema or `StoreSink` change builds a new fixture; a
+change to the commands `StoreSink` issues bumps `SINK_VERSION`. Builders take a per-key lock
 and rename a finished build into place. A run copies the state into its own
 directory with `Fixture::copy_state` and resets the project with
 `Fixture::reset_cwd`; the fixture itself is never opened by a daemon and never

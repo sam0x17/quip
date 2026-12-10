@@ -36,6 +36,9 @@ fn digests_are_pinned_and_repeatable() {
     // The tail does not depend on the seed, but the session around it does.
     let other = synth::summarize(Profile::Tail, 2).unwrap();
     assert_ne!(other.digest, tail.digest);
+    // Its timestamps are the tail's and the session's, so they do not.
+    assert_eq!(other.times, tail.times);
+    assert_eq!(tail.times.len(), 64);
     assert_ne!(
         synth::summarize(Profile::Tiny, 2).unwrap().digest,
         tiny.digest

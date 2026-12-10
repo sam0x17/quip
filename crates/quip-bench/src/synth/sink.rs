@@ -103,6 +103,20 @@ pub enum Event {
     Archive(ArchiveSpec),
 }
 
+impl Event {
+    /// When the event happens, for events that carry a time.
+    pub fn at(&self) -> Option<TimestampMs> {
+        match self {
+            Event::Session(session) => Some(session.at),
+            Event::Blob(_) => None,
+            Event::Node(node) => Some(node.at),
+            Event::Fork(fork) => Some(fork.at),
+            Event::Mail(mail) => Some(mail.at),
+            Event::Archive(archive) => Some(archive.at),
+        }
+    }
+}
+
 /// A consumer of generated history.
 pub trait Sink {
     fn session(&mut self, session: &SessionSpec) -> Result<(), Error>;
