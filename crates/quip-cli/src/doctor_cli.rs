@@ -777,7 +777,7 @@ mod tests {
     use quip_runtime::{
         capacity::host::{
             EligibilityOptions, GpuInventory, HostFacts, LinuxFacts, PlatformFacts,
-            gpu::{ComputeMode, GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory},
+            gpu::{ComputeMode, GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage},
         },
         service::{CommandFuture, CommandOutput, ManagerCommand},
     };
@@ -878,6 +878,10 @@ mod tests {
 
         fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
             unreachable!("eligibility reads no free memory")
+        }
+
+        fn usage(&self) -> io::Result<Vec<GpuUsage>> {
+            unreachable!("eligibility reads no GPU usage")
         }
 
         fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {

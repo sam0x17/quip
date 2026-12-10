@@ -199,6 +199,52 @@ fn process_io_reads_storage_bytes() {
 }
 
 #[test]
+fn process_stat_reads_state_group_and_start_time_after_the_command_name() {
+    // The command name holds spaces and parentheses.
+    let line = "48213 (llama (worker) 1) S 48200 48200 48200 0 -1 4194560 1 0 0 0 7 3 0 0 \
+                39 19 12 0 98765432 25165824000 1024 18446744073709551615";
+    assert_eq!(
+        ProcessStat::parse(line),
+        Some(ProcessStat {
+            state: 'S',
+            process_group: 48_200,
+            start_time: 98_765_432,
+        })
+    );
+    let zombie = ProcessStat::parse(&line.replace(") S ", ") Z ")).unwrap();
+    assert!(zombie.is_zombie());
+    assert!(!ProcessStat::parse(line).unwrap().is_zombie());
+    for invalid in [
+        "",
+        "48213 llama S 1 2 3",
+        "48213 (llama) S 48200 x 48200",
+        "48213 (llama) SS 48200 48200 48200 0 -1 4194560 1 0 0 0 7 3 0 0 39 19 12 0 1",
+        // Too few fields for the start time.
+        "48213 (llama) S 48200 48200 48200 0 -1 4194560 1 0 0 0 7 3 0 0 39 19 12 0",
+    ] {
+        assert_eq!(ProcessStat::parse(invalid), None, "{invalid:?}");
+    }
+}
+
+#[test]
+fn process_status_reads_file_backed_and_anonymous_resident_memory() {
+    let text = "Name:\tllama-server\nVmRSS:\t 16862404 kB\nRssAnon:\t  390484 kB\n\
+                RssFile:\t16471920 kB\nRssShmem:\t       0 kB\n";
+    let memory = ProcessMemory::parse(text);
+    assert_eq!(
+        memory,
+        ProcessMemory {
+            rss_file_bytes: Some(16_471_920 * 1024),
+            rss_anon_bytes: Some(390_484 * 1024),
+        }
+    );
+    assert_eq!(memory.resident_bytes(), Some(16_862_404 * 1024));
+    let odd = ProcessMemory::parse("RssFile: 12 MB\nRssAnonX: 1 kB\n");
+    assert_eq!(odd, ProcessMemory::default());
+    assert_eq!(odd.resident_bytes(), None);
+}
+
+#[test]
 fn proc_readers_follow_the_root() {
     let root = tempfile::tempdir().unwrap();
     let proc = root.path().join("proc");
@@ -212,6 +258,13 @@ fn proc_readers_follow_the_root() {
     .unwrap();
     fs::write(proc.join("vmstat"), "pswpin 1\npswpout 2\n").unwrap();
     fs::write(proc.join("4242/io"), "read_bytes: 7\n").unwrap();
+    fs::write(
+        proc.join("4242/stat"),
+        "4242 (python3) R 1 4240 4240 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0\n",
+    )
+    .unwrap();
+    fs::write(proc.join("4242/status"), "RssFile:\t 2048 kB\n").unwrap();
+    fs::write(proc.join("4242/comm"), "python3\u{7}\n").unwrap();
     let linux = LinuxRoot::at(root.path());
     assert_eq!(linux.meminfo().unwrap().available_kib, Some(2_097_152));
     assert_eq!(
@@ -225,6 +278,18 @@ fn proc_readers_follow_the_root() {
     );
     assert_eq!(linux.vmstat().unwrap().pswpout, 2);
     assert_eq!(linux.process_io(4242).unwrap().read_bytes, 7);
+    let stat = linux.process_stat(4242).unwrap();
+    assert_eq!((stat.process_group, stat.start_time), (4_240, 777));
+    assert_eq!(
+        linux.process_memory(4242).unwrap().rss_file_bytes,
+        Some(2_097_152)
+    );
+    assert_eq!(linux.process_name(4242).as_deref(), Some("python3?"));
+    assert_eq!(
+        linux.process_stat(4243).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(linux.process_name(4243), None);
     fs::write(proc.join("vmstat"), "pswpin 1\n").unwrap();
     assert_eq!(
         linux.vmstat().unwrap_err().kind(),
@@ -297,6 +362,14 @@ fn this_hosts_own_files_parse() {
     linux.vmstat().unwrap();
     let pid = std::process::id();
     linux.process_io(pid).unwrap();
+    let stat = linux.process_stat(pid).unwrap();
+    // The process's line has its main thread's state, which sleeps while
+    // the harness runs this test on another thread.
+    assert!(matches!(stat.state, 'R' | 'S'), "{stat:?}");
+    assert!(stat.process_group > 0 && stat.start_time > 0, "{stat:?}");
+    let resident = linux.process_memory(pid).unwrap();
+    assert!(resident.resident_bytes().is_some(), "{resident:?}");
+    assert!(linux.process_name(pid).is_some());
     let cgroup = linux.cgroup_memory(pid).unwrap();
     assert!(cgroup.path.starts_with('/'), "{cgroup:?}");
     // The host's root cgroup has no `memory.max`. A container's namespace

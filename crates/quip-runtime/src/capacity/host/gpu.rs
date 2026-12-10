@@ -21,6 +21,9 @@ const DEVICE_FIELDS: &str = "--query-gpu=uuid,name,compute_cap,memory.total,driv
 /// unknown and never makes a GPU ineligible.
 const DETAIL_FIELDS: &str = "--query-gpu=uuid,compute_mode,mig.mode.current,display_active";
 const FREE_FIELDS: &str = "--query-gpu=uuid,memory.free";
+/// Free memory and utilization in one query, for a probe's 1 Hz samples.
+/// `utilization.gpu` is as old as the other required fields.
+const USAGE_FIELDS: &str = "--query-gpu=uuid,memory.free,utilization.gpu";
 const APP_FIELDS: &str = "--query-compute-apps=gpu_uuid,pid,used_memory";
 const FORMAT: &str = "--format=csv,noheader,nounits";
 
@@ -34,6 +37,8 @@ pub trait GpuInventory: Send + Sync {
     fn details(&self) -> io::Result<Vec<GpuDetails>>;
     /// Each GPU's free memory.
     fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>>;
+    /// Each GPU's free memory and utilization, read together.
+    fn usage(&self) -> io::Result<Vec<GpuUsage>>;
     /// Every compute process on every GPU. Fails when any row is unreadable,
     /// so an admission decision never misses a process.
     fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>>;
@@ -79,6 +84,10 @@ impl GpuInventory for NvidiaSmi {
 
     fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
         Ok(parse_free_memory(&self.query(FREE_FIELDS)?))
+    }
+
+    fn usage(&self) -> io::Result<Vec<GpuUsage>> {
+        Ok(parse_usage(&self.query(USAGE_FIELDS)?))
     }
 
     fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
@@ -144,6 +153,18 @@ pub struct GpuFreeMemory {
     pub uuid: String,
     /// `None` when the driver does not report it.
     pub free_mib: Option<u64>,
+}
+
+/// A GPU's free memory and how busy it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuUsage {
+    pub uuid: String,
+    /// `None` when the driver does not report it.
+    pub free_mib: Option<u64>,
+    /// The share of the last sample period in which a kernel ran on the
+    /// GPU, whichever process ran it. `None` when the driver does not report
+    /// it.
+    pub utilization_percent: Option<u8>,
 }
 
 /// One compute process on a GPU.
@@ -215,6 +236,26 @@ pub fn parse_free_memory(output: &str) -> Vec<GpuFreeMemory> {
             Some(GpuFreeMemory {
                 uuid: uuid.trim().to_owned(),
                 free_mib: free.trim().parse().ok(),
+            })
+        })
+        .collect()
+}
+
+/// Rows of `--query-gpu=uuid,memory.free,utilization.gpu` output. Rows
+/// without a valid UUID are left out, and a field that does not parse is
+/// `None`.
+pub fn parse_usage(output: &str) -> Vec<GpuUsage> {
+    output
+        .lines()
+        .filter_map(|row| {
+            let fields: Vec<_> = row.split(',').map(str::trim).collect();
+            let [uuid, free, utilization] = fields.as_slice() else {
+                return None;
+            };
+            valid_uuid(uuid).then(|| GpuUsage {
+                uuid: (*uuid).to_owned(),
+                free_mib: free.parse().ok(),
+                utilization_percent: utilization.parse().ok().filter(|percent| *percent <= 100),
             })
         })
         .collect()
@@ -321,6 +362,8 @@ pub(crate) mod tests {
         /// `None` makes the best-effort query fail.
         pub details: Option<Vec<GpuDetails>>,
         pub free: Vec<GpuFreeMemory>,
+        /// Every GPU's utilization in [`GpuInventory::usage`].
+        pub utilization_percent: Option<u8>,
         pub apps: Vec<GpuComputeApp>,
     }
 
@@ -340,6 +383,18 @@ pub(crate) mod tests {
 
         fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
             Ok(self.free.clone())
+        }
+
+        fn usage(&self) -> io::Result<Vec<GpuUsage>> {
+            Ok(self
+                .free
+                .iter()
+                .map(|row| GpuUsage {
+                    uuid: row.uuid.clone(),
+                    free_mib: row.free_mib,
+                    utilization_percent: self.utilization_percent,
+                })
+                .collect())
         }
 
         fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
@@ -465,6 +520,31 @@ pub(crate) mod tests {
         assert_eq!(ComputeMode::ExclusiveProcess.name(), "Exclusive_Process");
     }
 
+    #[test]
+    fn usage_rows_give_free_memory_and_utilization_or_leave_them_unknown() {
+        let output = format!(
+            "{FIRST}, 1104, 97\n\
+             {SECOND}, [N/A], [N/A]\n\
+             GPU-00000003-2345-6789-abcd-ef0123456789, 24066, 101\n\
+             GPU-00000004-2345-6789-abcd-ef0123456789, 24066\n\
+             not a GPU, 1, 1\n"
+        );
+        let usage = parse_usage(&output);
+        let fields: Vec<_> = usage
+            .iter()
+            .map(|row| (&row.uuid[..12], row.free_mib, row.utilization_percent))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("GPU-00000001", Some(1_104), Some(97)),
+                ("GPU-00000002", None, None),
+                // A utilization above 100% is not a reading.
+                ("GPU-00000003", Some(24_066), None),
+            ]
+        );
+    }
+
     fn fake_smi(directory: &Path, body: &str) -> NvidiaSmi {
         NvidiaSmi::new(script(directory, "nvidia-smi", body))
     }
@@ -485,6 +565,7 @@ pub(crate) mod tests {
                  24564, 595.91.07' '{SECOND}, NVIDIA GeForce RTX 4090, 8.9, 24564, 595.91.07' ;;\n\
                  --query-gpu=uuid,compute_mode,*) echo '{FIRST}, Default, [N/A], Disabled' ;;\n\
                  --query-gpu=uuid,memory.free) echo '{FIRST}, 1104' ;;\n\
+                 --query-gpu=uuid,memory.free,utilization.gpu) echo '{FIRST}, 1104, 97' ;;\n\
                  --query-compute-apps=*) echo '{FIRST}, 4242, 22944' ;;\n\
                  esac\n",
                 log = log.display()
@@ -505,6 +586,14 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(
+            smi.usage().unwrap(),
+            [GpuUsage {
+                uuid: FIRST.into(),
+                free_mib: Some(1_104),
+                utilization_percent: Some(97),
+            }]
+        );
+        assert_eq!(
             smi.compute_apps().unwrap(),
             [GpuComputeApp {
                 gpu_uuid: FIRST.into(),
@@ -519,7 +608,11 @@ pub(crate) mod tests {
             "--query-gpu=uuid,name,compute_cap,memory.total,driver_version|\
              --format=csv,noheader,nounits|HOME=unset LANG=C"
         );
-        assert_eq!(lines.len(), 4, "{log}");
+        assert_eq!(lines.len(), 5, "{log}");
+        assert!(
+            lines[3].starts_with("--query-gpu=uuid,memory.free,utilization.gpu|"),
+            "{log}"
+        );
         assert!(
             lines
                 .iter()

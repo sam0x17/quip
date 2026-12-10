@@ -37,7 +37,7 @@
 mod tests;
 
 use super::{CONTROL_TIMEOUT, Router};
-use crate::capacity::grouped;
+use crate::capacity::{grouped, host::linux::ProcessMemory};
 use quip_models::catalog::LinuxFileBytes;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -377,12 +377,7 @@ fn parent_and_start(stat: &str) -> Option<(u32, u64)> {
 
 fn rss_file_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
     let status = fs::read_to_string(proc_root.join(pid.to_string()).join("status")).ok()?;
-    let value = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssFile:"))?;
-    let mut fields = value.split_whitespace();
-    let kib: u64 = fields.next()?.parse().ok()?;
-    (fields.next() == Some("kB") && fields.next().is_none()).then(|| kib.saturating_mul(1024))
+    ProcessMemory::parse(&status).rss_file_bytes
 }
 
 /// The memory report and worker readings for loads through one router.

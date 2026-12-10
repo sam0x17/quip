@@ -1,9 +1,101 @@
 //! macOS host facts from sysctl, and a process's memory footprint from
 //! `proc_pid_rusage` through `libproc`.
 //!
-//! The decoders run on every platform so their tests do; only the readers
-//! need macOS. The workspace forbids `unsafe` code, so struct-valued sysctls
-//! arrive as bytes and are decoded with bounds checks.
+//! The decoders run on every platform so their tests do; only
+//! [`SystemMac`], the reader, needs macOS. A [`MacReader`] hands over raw
+//! values, so a fake one exercises the same decoders. The workspace forbids
+//! `unsafe` code, so struct-valued sysctls arrive as bytes and are decoded
+//! with bounds checks.
+
+use std::io;
+
+/// The sysctl that holds the share of memory the kernel considers free.
+pub const FREE_LEVEL_SYSCTL: &str = "kern.memorystatus_level";
+/// The sysctl that holds `struct xsw_usage`.
+pub const SWAP_USAGE_SYSCTL: &str = "vm.swapusage";
+
+/// Raw memory readings of a Mac: `proc_pid_rusage` counters and sysctl
+/// values. [`SystemMac`] reads the running Mac; tests substitute fakes.
+pub trait MacReader: Send + Sync {
+    /// `ri_phys_footprint` and `ri_lifetime_max_phys_footprint` of process
+    /// `pid`, readable for the user's own processes.
+    fn rusage(&self, pid: u32) -> io::Result<FootprintCounters>;
+    /// A sysctl value as text, such as `kern.memorystatus_level`.
+    fn sysctl_text(&self, name: &str) -> Option<String>;
+    /// A struct-valued sysctl's bytes, such as `vm.swapusage`.
+    fn sysctl_bytes(&self, name: &str) -> Option<Vec<u8>>;
+
+    /// Process `pid`'s footprint.
+    fn footprint(&self, pid: u32) -> io::Result<ProcessFootprint> {
+        let counters = self.rusage(pid)?;
+        Ok(ProcessFootprint::from_counters(
+            counters.phys_footprint,
+            counters.lifetime_max_phys_footprint,
+        ))
+    }
+
+    /// The share of memory the kernel considers free, the percentage
+    /// `memory_pressure -Q` prints.
+    fn free_percent(&self) -> Option<u8> {
+        parse_free_percent(&self.sysctl_text(FREE_LEVEL_SYSCTL)?)
+    }
+
+    /// Swap use now.
+    fn swap(&self) -> Option<SwapUsage> {
+        SwapUsage::decode(&self.sysctl_bytes(SWAP_USAGE_SYSCTL)?)
+    }
+}
+
+/// The two `rusage_info_v4` footprint counters, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FootprintCounters {
+    pub phys_footprint: u64,
+    /// 0 when the kernel keeps no lifetime maximum.
+    pub lifetime_max_phys_footprint: u64,
+}
+
+/// `kern.memorystatus_level`: a whole percentage from 0 to 100.
+pub fn parse_free_percent(text: &str) -> Option<u8> {
+    text.trim().parse().ok().filter(|percent| *percent <= 100)
+}
+
+/// This Mac, through `libproc` and the `sysctl` crate.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemMac;
+
+#[cfg(target_os = "macos")]
+impl MacReader for SystemMac {
+    fn rusage(&self, pid: u32) -> io::Result<FootprintCounters> {
+        use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
+        let pid = i32::try_from(pid)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid process ID"))?;
+        let usage = pidrusage::<RUsageInfoV4>(pid).map_err(io::Error::other)?;
+        Ok(FootprintCounters::from(&usage))
+    }
+
+    fn sysctl_text(&self, name: &str) -> Option<String> {
+        sysctl_string(name)
+    }
+
+    fn sysctl_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        use sysctl::{CtlValue, Sysctl};
+        match sysctl::Ctl::new(name).ok()?.value().ok()? {
+            CtlValue::Struct(bytes) | CtlValue::Node(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<&libproc::pid_rusage::RUsageInfoV4> for FootprintCounters {
+    fn from(usage: &libproc::pid_rusage::RUsageInfoV4) -> Self {
+        Self {
+            phys_footprint: usage.ri_phys_footprint,
+            lifetime_max_phys_footprint: usage.ri_lifetime_max_phys_footprint,
+        }
+    }
+}
 
 /// Raw sysctl values on a Mac. Absent values are `None`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -153,48 +245,6 @@ impl ProcessFootprint {
 }
 
 #[cfg(target_os = "macos")]
-impl From<&libproc::pid_rusage::RUsageInfoV4> for ProcessFootprint {
-    fn from(usage: &libproc::pid_rusage::RUsageInfoV4) -> Self {
-        Self::from_counters(
-            usage.ri_phys_footprint,
-            usage.ri_lifetime_max_phys_footprint,
-        )
-    }
-}
-
-/// Process `pid`'s footprint, readable for the user's own processes.
-#[cfg(target_os = "macos")]
-pub fn process_footprint(pid: u32) -> std::io::Result<ProcessFootprint> {
-    use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
-    let pid = i32::try_from(pid)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid process ID"))?;
-    pidrusage::<RUsageInfoV4>(pid)
-        .map(|usage| ProcessFootprint::from(&usage))
-        .map_err(std::io::Error::other)
-}
-
-/// Swap use now.
-#[cfg(target_os = "macos")]
-pub fn swap_usage() -> Option<SwapUsage> {
-    use sysctl::{CtlValue, Sysctl};
-    match sysctl::Ctl::new("vm.swapusage").ok()?.value().ok()? {
-        CtlValue::Struct(bytes) | CtlValue::Node(bytes) => SwapUsage::decode(&bytes),
-        _ => None,
-    }
-}
-
-/// The share of memory the kernel considers free, `kern.memorystatus_level`,
-/// the percentage `memory_pressure -Q` prints.
-#[cfg(target_os = "macos")]
-pub fn free_memory_percent() -> Option<u8> {
-    sysctl_string("kern.memorystatus_level")?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|percent| *percent <= 100)
-}
-
-#[cfg(target_os = "macos")]
 fn sysctl_string(name: &str) -> Option<String> {
     use sysctl::Sysctl;
     sysctl::Ctl::new(name)
@@ -321,6 +371,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn free_levels_are_whole_percentages() {
+        assert_eq!(parse_free_percent("81\n"), Some(81));
+        assert_eq!(parse_free_percent(" 0 "), Some(0));
+        assert_eq!(parse_free_percent("100"), Some(100));
+        for invalid in ["101", "-1", "12.5", "", "lots"] {
+            assert_eq!(parse_free_percent(invalid), None, "{invalid:?}");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn this_process_footprint_swap_and_free_memory_are_readable() {
@@ -330,10 +390,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            ProcessFootprint::from(&usage),
-            ProcessFootprint::from_counters(7, 9)
+            FootprintCounters::from(&usage),
+            FootprintCounters {
+                phys_footprint: 7,
+                lifetime_max_phys_footprint: 9,
+            }
         );
-        let footprint = process_footprint(std::process::id()).unwrap();
+        let mac = SystemMac;
+        let footprint = mac.footprint(std::process::id()).unwrap();
         assert!(footprint.current_bytes > 0, "{footprint:?}");
         assert!(
             footprint
@@ -341,9 +405,13 @@ mod tests {
                 .is_none_or(|max| max >= footprint.current_bytes),
             "{footprint:?}"
         );
-        let swap = swap_usage().expect("vm.swapusage");
+        assert_eq!(
+            mac.footprint(u32::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let swap = mac.swap().expect("vm.swapusage");
         assert!(swap.page_size >= 4096, "{swap:?}");
-        assert!(free_memory_percent().is_some());
+        assert!(mac.free_percent().is_some());
         let sysctls = MacSysctls::read();
         assert!(sysctls.memory_bytes.is_some() && sysctls.os_version.is_some());
         assert!(!MacFacts::from_sysctls(&sysctls).translated);

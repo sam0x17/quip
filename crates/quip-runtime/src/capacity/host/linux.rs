@@ -124,6 +124,36 @@ impl LinuxRoot {
         ProcessIo::parse(&self.read(&format!("{pid}/io"))?).ok_or_else(|| unparsable("io"))
     }
 
+    /// The state, process group and start time in `/proc/<pid>/stat`.
+    pub fn process_stat(&self, pid: u32) -> io::Result<ProcessStat> {
+        ProcessStat::parse(&self.read(&format!("{pid}/stat"))?).ok_or_else(|| unparsable("stat"))
+    }
+
+    /// The resident memory in `/proc/<pid>/status`.
+    pub fn process_memory(&self, pid: u32) -> io::Result<ProcessMemory> {
+        Ok(ProcessMemory::parse(&self.read(&format!("{pid}/status"))?))
+    }
+
+    /// The command name in `/proc/<pid>/comm`, for local messages only: at
+    /// most 16 characters, anything but printable ASCII replaced.
+    pub fn process_name(&self, pid: u32) -> Option<String> {
+        let name: String = self
+            .read(&format!("{pid}/comm"))
+            .ok()?
+            .trim_end_matches('\n')
+            .chars()
+            .take(16)
+            .map(|c| {
+                if c.is_ascii_graphic() || c == ' ' {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// The cgroup v2 memory limits of process `pid`. Each process reads its
     /// own: a terminal's `quip doctor` and the service's daemon sit in
     /// different cgroups, so these limits are budget inputs and never host
@@ -301,6 +331,76 @@ impl ProcessIo {
             rchar: field("rchar"),
             write_bytes: field("write_bytes"),
         })
+    }
+}
+
+/// Fields of `/proc/<pid>/stat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessStat {
+    /// Such as `R`, `S`, or `Z` for a zombie.
+    pub state: char,
+    pub process_group: u32,
+    /// Clock ticks after boot, which tells a reused PID from the process
+    /// that had it.
+    pub start_time: u64,
+}
+
+impl ProcessStat {
+    /// Parse a stat line, whose command name may hold spaces and
+    /// parentheses: fields follow the last `)`, starting with the state.
+    pub fn parse(text: &str) -> Option<Self> {
+        let fields: Vec<_> = text
+            .get(text.rfind(')')? + 1..)?
+            .split_whitespace()
+            .collect();
+        let mut state = fields.first()?.chars();
+        let (state, rest) = (state.next()?, state.next());
+        Some(Self {
+            state: rest.is_none().then_some(state)?,
+            process_group: fields.get(2)?.parse().ok()?,
+            start_time: fields.get(19)?.parse().ok()?,
+        })
+    }
+
+    /// The process has exited and only waits to be reaped.
+    pub fn is_zombie(self) -> bool {
+        matches!(self.state, 'Z' | 'X')
+    }
+}
+
+/// Resident memory from `/proc/<pid>/status`. A field without the `kB` unit
+/// counts as absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessMemory {
+    /// `RssFile`: file pages mapped and resident, such as model weights
+    /// llama.cpp kept in host memory.
+    pub rss_file_bytes: Option<u64>,
+    /// `RssAnon`: anonymous resident memory.
+    pub rss_anon_bytes: Option<u64>,
+}
+
+impl ProcessMemory {
+    pub fn parse(text: &str) -> Self {
+        let field = |name: &str| {
+            let value = text.lines().find_map(|line| {
+                line.strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix(':'))
+            })?;
+            let mut fields = value.split_whitespace();
+            let kib: u64 = fields.next()?.parse().ok()?;
+            (fields.next() == Some("kB") && fields.next().is_none())
+                .then(|| kib.saturating_mul(1024))
+        };
+        Self {
+            rss_file_bytes: field("RssFile"),
+            rss_anon_bytes: field("RssAnon"),
+        }
+    }
+
+    /// File-backed and anonymous resident memory together, when both are
+    /// known.
+    pub fn resident_bytes(self) -> Option<u64> {
+        Some(self.rss_file_bytes?.saturating_add(self.rss_anon_bytes?))
     }
 }
 
