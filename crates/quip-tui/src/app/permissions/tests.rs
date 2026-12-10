@@ -677,3 +677,30 @@ async fn an_idle_chat_lists_commands_again_after_a_change_elsewhere() {
     settle(&mut app, &actions).await;
     assert_eq!(refreshed(&mut messages), Some(id));
 }
+
+/// `/permissions` writes the settings itself, so it works while the
+/// terminal waits for a receipt from the daemon; other commands wait.
+#[tokio::test]
+async fn permissions_work_while_a_receipt_is_pending() {
+    let host = Host::new(AgentPermissions::RESEARCH);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(8);
+    app.pending = true;
+    app.editor.set_text(" /permissions full").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    settle(&mut app, &actions).await;
+    assert_eq!(app.status, "Agent permissions: full");
+    assert!(app.editor.is_empty());
+    assert_eq!(*host.writes.lock().unwrap(), [AgentPermissions::FULL]);
+    app.editor.set_text("/permissions").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert!(app.permissions.selector.is_some());
+    press(&mut app, KeyCode::Esc, &actions);
+    app.editor.set_text("/permissionsx").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert_eq!(
+        app.status,
+        "Waiting for the command receipt; your draft is preserved."
+    );
+    assert!(app.pending);
+}

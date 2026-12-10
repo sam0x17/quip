@@ -1545,8 +1545,14 @@ impl App {
             return false;
         }
         if self.pending {
-            if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
+            let input = self.editor.text().trim();
+            if self.compaction.is_some() && input == "/quit" {
                 return true;
+            }
+            // `/permissions` writes the settings itself, without the daemon.
+            if input.split(char::is_whitespace).next() == Some("/permissions") {
+                let input = input.to_owned();
+                return self.command(&input, actions);
             }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
