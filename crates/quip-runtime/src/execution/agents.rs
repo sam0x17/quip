@@ -175,7 +175,7 @@ impl Coordination {
         parent: SessionId,
         args: AgentSpawnArgs,
         checkout: SpawnCheckout<'_>,
-    ) -> std::result::Result<AgentOutcome, SpawnError> {
+    ) -> std::result::Result<Spawned, SpawnError> {
         let id = SessionId(operation.0);
         let _serial = tokio::select! {
             _ = checkout.cancellation.cancelled() => return Err(ToolError::Cancelled.into()),
@@ -245,7 +245,11 @@ impl Coordination {
             .await
             .map_err(tool_error)?
         {
-            return Ok(outcome);
+            return Ok(Spawned {
+                outcome,
+                limit,
+                settings: settings.permissions,
+            });
         }
         let user = actor == AgentActor::User;
         if let Some(denied) = spawn_refusal(user, cap, settings.permissions, limit, permissions) {
@@ -287,6 +291,11 @@ impl Coordination {
             policy,
         )
         .await
+        .map(|outcome| Spawned {
+            outcome,
+            limit,
+            settings: settings.permissions,
+        })
         .map_err(|error| {
             SpawnError::Tool(if workspace_choice == AgentWorkspaceChoice::Worktree {
                 ToolError::Uncertain(format!(
@@ -296,40 +305,6 @@ impl Coordination {
                 tool_error(error)
             })
         })
-    }
-
-    /// What the model reads for a child it started: the receipt, plus the
-    /// child's `effective_permissions` while the settings narrow its cap,
-    /// and a warning when an explicit request made the cap narrower than a
-    /// spawn without permissions would have.
-    async fn spawn_result(
-        &self,
-        parent: SessionId,
-        outcome: &AgentOutcome,
-    ) -> std::result::Result<ToolResult, ToolError> {
-        let AgentCommandResult::Agent(child) = &outcome.result else {
-            return output(outcome);
-        };
-        let mut receipt = serde_json::to_value(outcome)
-            .map_err(|error| ToolError::Artifact(error.to_string()))?;
-        let effective = child.permissions.intersect(self.settings().permissions);
-        if effective != child.permissions {
-            receipt["effective_permissions"] = serde_json::json!(effective);
-        }
-        let mut result = output(&receipt)?;
-        let cap = self
-            .registered(parent)
-            .await
-            .map_err(tool_error)?
-            .map_or(AgentPermissions::FULL, |record| record.permissions);
-        if child.permissions != workspace_limit(cap, child.workspace == AgentWorkspace::Research) {
-            result.content.push(ContentBlock::text(format!(
-                "Stored permissions: {}. This is narrower than yours, so a settings change will \
-                 not widen this child. Omit permissions to follow the settings.",
-                child.permissions.summary()
-            )));
-        }
-        Ok(result)
     }
 
     async fn send(
@@ -430,6 +405,59 @@ impl std::fmt::Display for SpawnError {
     }
 }
 
+/// A spawn's receipt, with what it was decided within.
+struct Spawned {
+    outcome: AgentOutcome,
+    /// The most the child could have: the spawner's cap, within its
+    /// workspace.
+    limit: AgentPermissions,
+    /// The settings' permissions when it spawned.
+    settings: AgentPermissions,
+}
+
+impl Spawned {
+    /// What the model reads for a child it started: the receipt, plus the
+    /// child's `effective_permissions` while the settings narrow its cap,
+    /// and a note when its cap keeps something from it that the settings
+    /// also do, which a widening of the settings will then not give it.
+    /// Nothing is read: the result of a committed spawn cannot fail on
+    /// what it adds.
+    fn result(&self) -> std::result::Result<ToolResult, ToolError> {
+        let AgentCommandResult::Agent(child) = &self.outcome.result else {
+            return output(&self.outcome);
+        };
+        let mut receipt = serde_json::to_value(&self.outcome)
+            .map_err(|error| ToolError::Artifact(error.to_string()))?;
+        let cap = child.permissions;
+        let effective = cap.intersect(self.settings);
+        if effective != cap {
+            receipt["effective_permissions"] = serde_json::json!(effective);
+        }
+        let mut result = output(&receipt)?;
+        let live = self.limit.intersect(self.settings);
+        let kept = [
+            AgentCapability::FileRead,
+            AgentCapability::FileWrite,
+            AgentCapability::Shell,
+            AgentCapability::Browser,
+            AgentCapability::Spawn,
+        ]
+        .into_iter()
+        .any(|capability| {
+            capability.allowed_by(self.limit)
+                && !capability.allowed_by(cap)
+                && !capability.allowed_by(live)
+        });
+        if kept {
+            result.content.push(ContentBlock::text(format!(
+                "Stored permissions: {}. These stay in force when the user widens the settings.",
+                cap.summary()
+            )));
+        }
+        Ok(result)
+    }
+}
+
 struct SpawnCheckout<'a> {
     context: &'a ToolContext,
     model_tool: Option<(RunLease, ToolInvocationId)>,
@@ -476,7 +504,7 @@ impl CoordinatedTools for ModelCoordination {
                         )
                         .await;
                     match spawned {
-                        Ok(outcome) => coordination.spawn_result(session, &outcome).await?,
+                        Ok(spawned) => spawned.result()?,
                         Err(SpawnError::Denied(denied)) => denied.result(),
                         Err(SpawnError::Tool(error)) => return Err(error),
                     }
@@ -709,7 +737,7 @@ impl Supervisor {
                         },
                     )
                     .await
-                    .map(|outcome| ServerResult::AgentCommand(Box::new(outcome)))
+                    .map(|spawned| ServerResult::AgentCommand(Box::new(spawned.outcome)))
                     .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()));
             }
             User::Send(args) => self.coordination.send(actor, id, parent, *args).await,

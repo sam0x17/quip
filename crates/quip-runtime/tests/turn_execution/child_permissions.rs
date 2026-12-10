@@ -3,8 +3,8 @@
 //! settings, one restricted on purpose or by a research workspace does not,
 //! a request above the settings is kept for them to reach later, and a
 //! request that names only some permissions keeps the spawner's for the
-//! rest. The model reads what a child can use now, and when its own request
-//! made the cap narrower than the spawner's. A child that may write the
+//! rest. The model reads what a child can use now, and when its cap keeps
+//! from it something the settings also do. A child that may write the
 //! shared directory counts as its writer whatever the settings allow.
 use super::permissions_live::{NO_SHELL, advertised, begin, saved, say, set_permissions, start};
 use super::*;
@@ -55,13 +55,10 @@ fn receipt(result: &str) -> Value {
         .unwrap()
 }
 
-/// The line a spawn result ends with when the request was narrower than the
-/// spawner's cap.
-fn narrower(stored: &str) -> String {
-    format!(
-        "Stored permissions: {stored}. This is narrower than yours, so a settings change will \
-         not widen this child. Omit permissions to follow the settings."
-    )
+/// The line a spawn result ends with when the child's cap keeps from it
+/// something the settings also do.
+fn kept(stored: &str) -> String {
+    format!("Stored permissions: {stored}. These stay in force when the user widens the settings.")
 }
 
 fn writes(request: &Value) -> bool {
@@ -274,10 +271,10 @@ async fn a_widening_during_a_goal_reaches_the_child_its_attempt_started() {
 
 /// A model under read-only settings that passes its own effective
 /// permissions keeps them as the child's cap, a deliberate one, and is told
-/// so. The child's list entry shows nothing more, since the settings leave
+/// that they stay in force when the settings widen. The child's list entry shows nothing more, since the settings leave
 /// it all of its cap.
 #[tokio::test]
-async fn a_spawn_that_repeats_the_settings_keeps_them_and_says_it_is_narrower() {
+async fn a_spawn_that_repeats_the_settings_keeps_them_and_is_told_they_stay() {
     const CHILD: &str = "Summarize the fixture.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
@@ -308,7 +305,7 @@ async fn a_spawn_that_repeats_the_settings_keeps_them_and_says_it_is_narrower() 
                 turns += 1;
                 let result = last_result(&next);
                 assert!(
-                    result.ends_with(&narrower("read files, no shell commands")),
+                    result.ends_with(&kept("read files, no shell commands")),
                     "{result}"
                 );
                 assert!(receipt(&result).get("effective_permissions").is_none());
@@ -336,11 +333,48 @@ async fn a_spawn_that_repeats_the_settings_keeps_them_and_says_it_is_narrower() 
     daemon.stop().await;
 }
 
+/// Under full settings, which nearly everyone runs with, a restriction is
+/// stored as asked, and its spawn result is the receipt alone, exactly as a
+/// restart recovers it: the settings hold nothing back, so there is
+/// neither `effective_permissions` nor a note.
+#[tokio::test]
+async fn a_restricted_spawn_under_full_settings_reads_as_its_receipt() {
+    const CHILD: &str = "Edit the fixture without a shell.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let run = begin(&mut client, &parent).await;
+    let (mut call, _) = request(&listener).await;
+    let spawn = json!({"objective": CHILD, "workspace": "shared",
+        "permissions": {"shell": false}});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, second) = request(&listener).await;
+    assert_eq!(delegated(&second), None);
+    let result = last_result(&second);
+    let spawned = receipt(&result);
+    assert_eq!(result, spawned.to_string());
+    assert_eq!(spawned["result"]["data"]["permissions"], json!(NO_SHELL));
+    assert!(spawned.get("effective_permissions").is_none());
+    say(&mut call, "Started.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let (mut call, first) = request(&listener).await;
+    assert_eq!(delegated(&first).as_deref(), Some(CHILD));
+    assert!(writes(&first) && !shell(&first));
+    say(&mut call, "Edited.").await;
+    daemon.stop().await;
+}
+
 /// Under read-only settings, a request that names only the shell keeps
 /// file writes from the spawner's cap, which the settings deny until the
 /// user widens them; the shell stays off. A request that names only
 /// sub-agents in a research workspace, named or the configured default, is
-/// accepted with the workspace's read-only access.
+/// accepted with the workspace's read-only access; the settings take away
+/// nothing more there, so its result has no note.
 #[tokio::test]
 async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves_out() {
     const SHELL_OFF: &str = "Edit the fixture without a shell.";
@@ -367,7 +401,7 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
                 turns += 1;
                 let result = last_result(&next);
                 if turns == 1 {
-                    assert!(result.ends_with(&narrower("no shell commands")), "{result}");
+                    assert!(result.ends_with(&kept("no shell commands")), "{result}");
                     assert_eq!(
                         receipt(&result)["effective_permissions"],
                         json!(AgentPermissions::RESEARCH)
@@ -377,8 +411,7 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
                     reply(&mut call, &tool("named", "agent_spawn", spawn)).await;
                     continue;
                 }
-                let stored = "read files, no shell commands, no sub-agents";
-                assert!(result.ends_with(&narrower(stored)), "{result}");
+                assert!(!result.contains("Stored permissions"), "{result}");
                 assert!(receipt(&result).get("effective_permissions").is_none());
                 if turns == 2 {
                     set_default_workspace(&store, AgentWorkspaceChoice::Research);
