@@ -1,5 +1,9 @@
 # quip-tui
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 The terminal interface follows Pi 1.8.0. The pinned upstream license is retained in [src/PI-LICENSE](src/PI-LICENSE).
 
 Pi-inspired terminal client for Quip. Model and tool execution stays in the
@@ -77,6 +81,3 @@ The picker currently holds up to 4096 recent chats; `/resume ID` can attach olde
 sessions directly. Full saved messages and blob bodies remain in the daemon.
 Branch editing, settings panels, external editing, image
 attachments, and the rest of the parity contract remain later work.
-
-Part of the [Quip workspace](https://github.com/sam0x17/quip). Publication is
-disabled while implementation is in progress.

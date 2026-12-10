@@ -1,8 +1,12 @@
 # quip-store
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 The SQLite journal for [Quip](https://github.com/sam0x17/quip). It stores
 sessions, immutable conversation trees, run ownership, tool outcomes, and mail
-between sessions. Publication is disabled while the workspace is under development.
+between sessions.
 
 `Store` is synchronous. The runtime owns it on a blocking worker and acquires the
 daemon directory lock before opening the database or recovering interrupted runs.

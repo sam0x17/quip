@@ -1,7 +1,11 @@
 # quip-tools
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. Native extensions build against the
+> `sdk` feature; the rest of this crate serves Quip's own crates. Its API may
+> change in any 0.x release.
+
 Native tools and shared tool result types for [Quip](https://github.com/sam0x17/quip).
-Publication is disabled while the workspace is under development.
 
 The default `native` feature implements `read`, `write`, `edit`, `bash`, `grep`,
 `find`, and `ls`. File discovery and search run in Rust and do not require fd or
@@ -189,7 +193,7 @@ fn main() {
 }
 ```
 
-[`examples/hello-extension`](../../examples/hello-extension) is a complete
+[`examples/hello-extension`](https://github.com/sam0x17/quip/tree/main/examples/hello-extension) is a complete
 extension with one tool, one command, and one panel.
 
 The host starts the process in the chat's working directory with the chat's

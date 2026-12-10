@@ -2350,11 +2350,15 @@ Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
 
-Every package, including the example under `examples/`, inherits `publish = false`. CI inspects resolved package metadata,
-checks version requirements on local path dependencies, and lists each package's
-files. It requires source targets, README, and the MIT license, and rejects files
-outside the declared source/test and package-metadata paths. To inspect the same
-inputs locally:
+Every crate under `crates/` is published to crates.io; the example under
+`examples/` sets `publish = false`. [Releasing](releasing.md) describes the
+procedure. CI inspects resolved package metadata, including the crates.io
+description, documentation link, keywords and categories, checks version
+requirements on local path dependencies, and refuses a published crate that
+depends on an unpublished one. It lists each package's files, requires source
+targets, README, and the MIT license, and rejects files outside the declared
+source/test and package-metadata paths. `quip-cli` packages the repository
+README as its own. To inspect the same inputs locally:
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1

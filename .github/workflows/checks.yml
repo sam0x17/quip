@@ -200,21 +200,34 @@ jobs:
           assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
 
+          # Every crate is published to crates.io except the example extension.
+          unpublished = {"quip-hello-extension"}
+          assert unpublished <= set(local), "an unpublished package is missing"
+          # quip-cli's crates.io page is the repository README.
+          readmes = {"quip-cli": "../../README.md"}
           for package in packages:
               name = package["name"]
+              published = name not in unpublished
               for key, expected in {
-                  "publish": [], "edition": "2024", "rust_version": "1.89",
-                  "authors": ["sam0x17"], "license": "MIT", "readme": "README.md",
+                  "publish": None if published else [], "edition": "2024",
+                  "rust_version": "1.89", "authors": ["sam0x17"], "license": "MIT",
+                  "readme": readmes.get(name, "README.md"),
                   "repository": "https://github.com/sam0x17/quip",
               }.items():
                   assert package[key] == expected, f"{name}: unexpected {key}: {package[key]!r}"
               assert package["description"], f"{name}: missing description"
+              if published:
+                  assert package["documentation"], f"{name}: missing documentation"
+                  assert 1 <= len(package["keywords"]) <= 5, f"{name}: keywords"
+                  assert 1 <= len(package["categories"]) <= 5, f"{name}: categories"
               directory = Path(package["manifest_path"]).parent
               assert (directory / "LICENSE").read_bytes() == (root / "LICENSE").read_bytes(), name
               for dependency in package["dependencies"]:
                   if dependency.get("path"):
                       target = local[dependency["name"]]
                       assert dependency["req"] == "^" + target["version"], (name, dependency)
+                      # crates.io needs every dependency, including dev ones, to exist.
+                      assert not published or dependency["name"] not in unpublished, (name, dependency)
               files = set(subprocess.check_output([
                   "cargo", "package", "-p", name, "--list", "--locked", "--allow-dirty",
               ], text=True).splitlines())
