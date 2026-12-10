@@ -97,11 +97,13 @@ mod without_the_feature {
         fault::hit("no.such.point", None, None);
         assert!(fault::io("blob.write.data", None, None).is_none());
         assert!(fault::param("journal.max_page_count", None).is_none());
-        // Plans still parse, so a test can be written before it can run.
+        // Plans still parse and are checked, so a test can be written before
+        // it can run.
         assert_eq!(
             FaultPlan::parse("cli:blob.write.data=error:ENOSPC").unwrap(),
             FaultPlan::new().cli("blob.write.data", Action::Error(Errno::Enospc))
         );
+        assert!(FaultPlan::parse("daemon:setup.activate/strated=hang").is_err());
     }
 
     #[test]
@@ -337,6 +339,111 @@ mod with_the_feature {
     }
 
     #[test]
+    fn qualifiers_must_be_ones_the_points_call_sites_pass() {
+        // Command kinds and file names are open sets; setup steps are fixed.
+        for entry in [
+            "daemon:journal.commit.before/append_node=pause",
+            "daemon:journal.commit.after/agent.send_mail=exit",
+            "cli:settings.write.before_rename/settings.toml=error:EIO",
+            "cli:settings.write.after_rename/receipt-1.json=pause",
+        ] {
+            assert!(FaultPlan::parse(entry).is_ok(), "{entry}");
+        }
+        for step in [
+            "saved",
+            "stopped",
+            "legacy_parked",
+            "settings_applied",
+            "installed",
+            "started",
+            "ready",
+            "cutover_committed",
+        ] {
+            let _ = FaultPlan::new().daemon(&format!("setup.activate/{step}"), Action::Hang);
+        }
+        for step in [
+            "marked",
+            "stopped",
+            "settings_restored",
+            "legacy_restored",
+            "install_restored",
+            "started",
+        ] {
+            let _ = FaultPlan::new().daemon(&format!("setup.restore/{step}"), Action::Hang);
+        }
+
+        for (entry, point, qualifier) in [
+            (
+                "cli:tool.dispatch.after_start/typo=exit",
+                "tool.dispatch.after_start",
+                "typo",
+            ),
+            (
+                "daemon:journal.max_page_count/x=param:8",
+                "journal.max_page_count",
+                "x",
+            ),
+            (
+                "cli:blob.write.before_publish/digest=pause",
+                "blob.write.before_publish",
+                "digest",
+            ),
+        ] {
+            let error = FaultPlan::parse(entry).unwrap_err();
+            assert_eq!(
+                error,
+                FaultError::Unqualified {
+                    point,
+                    qualifier: qualifier.into()
+                },
+                "{entry}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "fault point {point} takes no qualifier, so {point}/{qualifier} would never \
+                     fire"
+                )
+            );
+        }
+        let error = FaultPlan::parse("daemon:setup.activate/strated=hang").unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                FaultError::UnknownQualifier { point: "setup.activate", qualifier, .. }
+                    if qualifier == "strated"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "fault point setup.activate has no qualifier \"strated\"; its qualifiers are saved, \
+             stopped, legacy_parked, settings_applied, installed, started, ready, \
+             cutover_committed"
+        );
+        let error = FaultPlan::parse("daemon:setup.restore/ready=error:EIO").unwrap_err();
+        assert!(
+            error.to_string().ends_with(
+                "its qualifiers are marked, stopped, settings_restored, legacy_restored, \
+                 install_restored, started"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fault point setup.restore has no qualifier \"saved\"")]
+    fn builders_panic_on_a_qualifier_the_point_never_sees() {
+        let _ = FaultPlan::new().daemon("setup.restore/saved", Action::Hang);
+    }
+
+    #[test]
+    #[should_panic(expected = "fault point compaction.after_checkpoint takes no qualifier")]
+    fn builders_panic_on_a_qualifier_for_an_unqualified_point() {
+        let _ = FaultPlan::new().at("compaction.after_checkpoint/x", Action::Pause);
+    }
+
+    #[test]
     #[should_panic(expected = "has no scope")]
     fn in_process_plans_need_a_scope() {
         let _guard = FaultPlan::new()
@@ -453,7 +560,7 @@ mod with_the_feature {
         assert_eq!(
             raw(fault::io(
                 "settings.write.after_rename",
-                None,
+                Some("settings.toml"),
                 Some(&link.join("settings.toml"))
             )),
             Some(13)
@@ -461,7 +568,14 @@ mod with_the_feature {
         // A sibling whose name merely starts with the scope's name is outside.
         let sibling = scratch.path().join("real-other");
         fs::create_dir(&sibling).unwrap();
-        assert!(fault::io("settings.write.after_rename", None, Some(&sibling)).is_none());
+        assert!(
+            fault::io(
+                "settings.write.after_rename",
+                Some("settings.toml"),
+                Some(&sibling)
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -485,7 +599,6 @@ mod with_the_feature {
         assert_eq!(commit(Some("append_node")), None);
         assert_eq!(commit(Some("rename_session")), Some(5));
         assert_eq!(commit(Some("create_session")), None);
-        assert_eq!(commit(None), None);
         assert_eq!(commit(Some("append_node")), Some(28));
         assert_eq!(commit(Some("append_node")), None);
         assert_eq!(commit(Some("rename_session")), Some(5));
@@ -601,6 +714,29 @@ mod with_the_feature {
     }
 
     #[test]
+    #[should_panic(
+        expected = "fault point journal.commit.before needs a non-empty qualifier at every call site"
+    )]
+    fn a_site_that_omits_its_points_qualifier_panics() {
+        let _ = fault::io("journal.commit.before", None, None);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "fault point tool.dispatch.after_start takes no qualifier, but a call site \
+                    passed \"x\""
+    )]
+    fn a_site_that_qualifies_an_unqualified_point_panics() {
+        quip_types::fault_point!("tool.dispatch.after_start", "x");
+    }
+
+    #[test]
+    #[should_panic(expected = "fault point setup.activate has no qualifier \"strated\"")]
+    fn a_site_naming_an_unknown_step_panics() {
+        let _ = block_on(fault::io_async("setup.activate", Some("strated"), None));
+    }
+
+    #[test]
     #[should_panic(expected = "fault site names unknown point \"blob.write\"")]
     fn a_site_naming_an_unknown_point_panics() {
         let _ = fault::io("blob.write", None, None);
@@ -609,13 +745,17 @@ mod with_the_feature {
     #[test]
     fn the_fault_io_macro_returns_the_injected_error() {
         fn save(site: &Path) -> std::io::Result<&'static str> {
-            quip_types::fault_io!("blob.write.before_publish", "digest", scope = site);
+            quip_types::fault_io!(
+                "settings.write.before_rename",
+                "settings.toml",
+                scope = site
+            );
             Ok("published")
         }
         let scratch = Scratch::new();
         let _guard = FaultPlan::new()
             .at(
-                "blob.write.before_publish/digest",
+                "settings.write.before_rename/settings.toml",
                 Action::Error(Errno::Enospc),
             )
             .on_hit(1)
@@ -664,5 +804,17 @@ mod with_the_feature {
         assert_eq!((code, written.as_deref()), (Some(0), Some("Ok(())")));
         let (code, written) = run_helper("cli:tool.dispatch.after_start=exit:91@2");
         assert_eq!((code, written.as_deref()), (Some(0), Some("Ok(())")));
+    }
+
+    #[test]
+    fn an_environment_plan_with_a_qualifier_no_site_passes_is_refused() {
+        // The entry is for the other role, and is checked all the same.
+        let (code, written) = run_helper("daemon:journal.max_page_count/x=param:8");
+        assert_eq!(code, Some(0));
+        let written = written.expect("the helper ran");
+        assert!(
+            written.starts_with("Err(Unqualified { point: \"journal.max_page_count\""),
+            "{written}"
+        );
     }
 }

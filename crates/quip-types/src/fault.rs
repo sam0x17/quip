@@ -45,11 +45,17 @@
 //! - `hang` creates the marker and never completes an asynchronous site;
 //! - `param:<n>` supplies `n` to [`param`].
 //!
-//! An entry without a qualifier matches every qualifier of its point. `@n`
-//! fires on the n-th matching hit only, counting from 1; otherwise every
-//! matching hit fires. Each entry counts its own matches. `~scope` restricts
-//! an entry to call sites whose path lies under that absolute path, compared
-//! both as written and with symbolic links resolved.
+//! The journal commit points take the command kind as their qualifier, the
+//! settings write points the file name, and `setup.activate` and
+//! `setup.restore` the step just completed, from a fixed list. The other
+//! points take none. A plan entry whose qualifier the point's call sites never
+//! pass is refused, and a call site that omits a needed qualifier, passes one
+//! its point does not take or names an unknown step panics. An entry without a
+//! qualifier matches every qualifier of its point. `@n` fires on the n-th
+//! matching hit only, counting from 1; otherwise every matching hit fires.
+//! Each entry counts its own matches. `~scope` restricts an entry to call sites
+//! whose path lies under that absolute path, compared both as written and with
+//! symbolic links resolved.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -78,24 +84,62 @@ const DELAY: u8 = 1 << 3;
 const HANG: u8 = 1 << 4;
 const PARAM: u8 = 1 << 5;
 
-/// Every fault point and the actions its call site can perform.
-const CATALOG: [(&str, u8); 15] = [
-    ("journal.commit.before", PAUSE | EXIT | ERROR | DELAY),
-    ("journal.commit.after", PAUSE | EXIT | ERROR | DELAY),
-    ("journal.max_page_count", PARAM),
-    ("blob.write.data", ERROR | DELAY),
-    ("blob.write.before_publish", PAUSE | EXIT | ERROR | DELAY),
-    ("environment.save.before_rename", PAUSE | ERROR | DELAY),
-    ("settings.write.before_rename", PAUSE | EXIT | ERROR | DELAY),
-    ("settings.write.after_rename", PAUSE | EXIT | ERROR | DELAY),
-    ("setup.activate", HANG | ERROR | DELAY),
-    ("setup.restore", HANG | ERROR | DELAY),
-    ("tool.dispatch.after_start", PAUSE | EXIT | DELAY),
-    ("tool.settle.after_commit", PAUSE | EXIT | DELAY),
-    ("compaction.after_checkpoint", PAUSE | EXIT | DELAY),
-    ("workspace.integrate.after_bind", PAUSE | DELAY),
-    ("workspace.integrate.before_confirm", PAUSE | DELAY),
+/// The qualifiers a point's call sites pass.
+#[derive(Clone, Copy, Debug)]
+enum Qualifiers {
+    /// None: an entry with a qualifier would never fire.
+    None,
+    /// Always one, from an open set such as command kinds or file names.
+    Any,
+    /// Always one of these.
+    OneOf(&'static [&'static str]),
+}
+
+/// The steps of setup activation after which `setup.activate` runs.
+const ACTIVATE_STEPS: &[&str] = &[
+    "saved",
+    "stopped",
+    "legacy_parked",
+    "settings_applied",
+    "installed",
+    "started",
+    "ready",
+    "cutover_committed",
 ];
+
+/// The steps of a setup restore after which `setup.restore` runs.
+const RESTORE_STEPS: &[&str] = &[
+    "marked",
+    "stopped",
+    "settings_restored",
+    "legacy_restored",
+    "install_restored",
+    "started",
+];
+
+/// Every fault point: its name, the actions its call site can perform and the
+/// qualifiers it passes.
+#[rustfmt::skip]
+const CATALOG: [(&str, u8, Qualifiers); 15] = {
+    use Qualifiers::{Any, None, OneOf};
+    [
+        ("journal.commit.before", PAUSE | EXIT | ERROR | DELAY, Any),
+        ("journal.commit.after", PAUSE | EXIT | ERROR | DELAY, Any),
+        ("journal.max_page_count", PARAM, None),
+        ("blob.write.data", ERROR | DELAY, None),
+        ("blob.write.before_publish", PAUSE | EXIT | ERROR | DELAY, None),
+        ("environment.save.before_rename", PAUSE | ERROR | DELAY, None),
+        ("settings.write.before_rename", PAUSE | EXIT | ERROR | DELAY, Any),
+        ("settings.write.after_rename", PAUSE | EXIT | ERROR | DELAY, Any),
+        ("setup.activate", HANG | ERROR | DELAY, OneOf(ACTIVATE_STEPS)),
+        ("setup.restore", HANG | ERROR | DELAY, OneOf(RESTORE_STEPS)),
+        ("tool.dispatch.after_start", PAUSE | EXIT | DELAY, None),
+        ("tool.settle.after_commit", PAUSE | EXIT | DELAY, None),
+        ("compaction.after_checkpoint", PAUSE | EXIT | DELAY, None),
+        ("workspace.integrate.after_bind", PAUSE | DELAY, None),
+        ("workspace.integrate.before_confirm", PAUSE | DELAY, None),
+    ]
+};
 
 const NAMES: [&str; CATALOG.len()] = {
     let mut names = [""; CATALOG.len()];
@@ -145,8 +189,23 @@ impl Site {
     }
 }
 
-fn catalog(point: &str) -> Option<(&'static str, u8)> {
-    CATALOG.iter().copied().find(|(name, _)| *name == point)
+/// A fault point from the catalog.
+#[derive(Clone, Copy, Debug)]
+struct Point {
+    name: &'static str,
+    actions: u8,
+    qualifiers: Qualifiers,
+}
+
+fn catalog(point: &str) -> Option<Point> {
+    CATALOG
+        .iter()
+        .find(|(name, ..)| *name == point)
+        .map(|&(name, actions, qualifiers)| Point {
+            name,
+            actions,
+            qualifiers,
+        })
 }
 
 /// The process role whose entries an environment plan applies.
@@ -312,6 +371,23 @@ pub enum FaultError {
         point: &'static str,
         action: &'static str,
     },
+    /// The point's call sites pass no qualifier, so the entry would never
+    /// fire.
+    #[error("fault point {point} takes no qualifier, so {point}/{qualifier} would never fire")]
+    Unqualified {
+        point: &'static str,
+        qualifier: String,
+    },
+    /// The point's call sites never pass this qualifier.
+    #[error(
+        "fault point {point} has no qualifier {qualifier:?}; its qualifiers are {}",
+        known.join(", ")
+    )]
+    UnknownQualifier {
+        point: &'static str,
+        qualifier: String,
+        known: &'static [&'static str],
+    },
     /// The entry does not follow `role:point[/qualifier]=action[@hit][~scope]`.
     #[error("invalid fault entry {entry:?}: {reason}")]
     Invalid { entry: String, reason: &'static str },
@@ -337,14 +413,14 @@ impl Fault {
             Some((point, qualifier)) => (point, Some(qualifier)),
             None => (target, None),
         };
-        let Some((point, actions)) = catalog(point) else {
+        let Some(known) = catalog(point) else {
             return Err(FaultError::UnknownPoint {
                 point: point.to_owned(),
             });
         };
-        if actions & action.bit() == 0 {
+        if known.actions & action.bit() == 0 {
             return Err(FaultError::Unsupported {
-                point,
+                point: known.name,
                 action: action_name(&action),
             });
         }
@@ -352,16 +428,32 @@ impl Fault {
             entry: target.to_owned(),
             reason,
         };
-        if let Some(qualifier) = qualifier
-            && (qualifier.is_empty() || qualifier.contains([';', '=']))
-        {
-            return Err(invalid(
-                "a qualifier must be non-empty and contain no ';' or '='",
-            ));
+        if let Some(qualifier) = qualifier {
+            if qualifier.is_empty() || qualifier.contains([';', '=']) {
+                return Err(invalid(
+                    "a qualifier must be non-empty and contain no ';' or '='",
+                ));
+            }
+            match known.qualifiers {
+                Qualifiers::None => {
+                    return Err(FaultError::Unqualified {
+                        point: known.name,
+                        qualifier: qualifier.to_owned(),
+                    });
+                }
+                Qualifiers::OneOf(steps) if !steps.contains(&qualifier) => {
+                    return Err(FaultError::UnknownQualifier {
+                        point: known.name,
+                        qualifier: qualifier.to_owned(),
+                        known: steps,
+                    });
+                }
+                Qualifiers::Any | Qualifiers::OneOf(_) => {}
+            }
         }
         Ok(Self {
             role,
-            point,
+            point: known.name,
             qualifier: qualifier.map(str::to_owned),
             action,
             hit: None,
@@ -843,8 +935,8 @@ mod active {
     //! The live plans of a test build.
 
     use super::{
-        Action, FAULTS_VARIABLE, Fault, FaultError, FaultGuard, FaultPlan, MARKERS_VARIABLE, Role,
-        Site,
+        Action, FAULTS_VARIABLE, Fault, FaultError, FaultGuard, FaultPlan, MARKERS_VARIABLE,
+        Qualifiers, Role, Site,
     };
     use std::{
         env,
@@ -1011,14 +1103,32 @@ mod active {
         qualifier: Option<&str>,
         scope: Option<&Path>,
     ) -> Vec<Firing> {
-        let Some((point, actions)) = super::catalog(point) else {
+        let Some(known) = super::catalog(point) else {
             panic!("fault site names unknown point {point:?}");
         };
+        let point = known.name;
         assert!(
-            actions & !site.performs() == 0,
+            known.actions & !site.performs() == 0,
             "fault point {point} accepts actions that {} cannot perform",
             site.name()
         );
+        match (known.qualifiers, qualifier) {
+            (Qualifiers::None, None) => {}
+            (Qualifiers::None, Some(qualifier)) => {
+                panic!(
+                    "fault point {point} takes no qualifier, but a call site passed {qualifier:?}"
+                )
+            }
+            (_, None | Some("")) => {
+                panic!("fault point {point} needs a non-empty qualifier at every call site")
+            }
+            (Qualifiers::Any, Some(_)) => {}
+            (Qualifiers::OneOf(steps), Some(qualifier)) => assert!(
+                steps.contains(&qualifier),
+                "fault point {point} has no qualifier {qualifier:?}; its qualifiers are {}",
+                steps.join(", ")
+            ),
+        }
         let environment = ENVIRONMENT.get().map(Vec::as_slice).unwrap_or_default();
         let installed = lock(&INSTALLED).clone();
         if environment.is_empty() && installed.is_empty() {

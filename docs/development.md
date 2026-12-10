@@ -1221,8 +1221,11 @@ role:point[/qualifier]=action[@hit][~scope]
   and `cli` for every other command. A process applies only its own role's
   entries, but checks all of them: an unknown point or an action the point
   cannot perform makes it exit with `quip: QUIP_FAULTS: ...`.
-- `qualifier` narrows a point, for example to one file name or command kind;
-  without one, the entry matches every qualifier.
+- `qualifier` narrows a point: the journal commit points take the command
+  kind, the settings write points the file name, and `setup.activate` and
+  `setup.restore` one of their fixed steps. The other points take none, and a
+  qualifier that a point's call sites never pass is refused like an unknown
+  point. Without one, the entry matches every qualifier.
 - `action` is `pause` (create `<QUIP_FAULT_MARKERS>/<point>.<pid>.reached`
   and park the thread until the test kills the process), `exit[:code]` (exit
   at once, code 86 by default, without running destructors), one of
