@@ -2,6 +2,7 @@
 
 pub mod discover;
 pub mod read;
+pub mod sidecars;
 pub mod summary;
 
 use std::{

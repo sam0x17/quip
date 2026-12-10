@@ -60,6 +60,15 @@ pub fn split(bytes: &[u8]) -> impl Iterator<Item = Line<'_>> {
     })
 }
 
+/// How many bytes of a file being written a reader should consume: up to and
+/// including its last newline, so a live writer's partial line is left out.
+pub fn snapshot_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1)
+}
+
 /// Lowercase hex SHA-256 of a line's bytes, as the import ledger records it.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -189,6 +198,13 @@ impl std::error::Error for ReadError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_ends_at_the_last_newline() {
+        assert_eq!(snapshot_len(b"a\nb\npartial"), 4);
+        assert_eq!(snapshot_len(b"a\n"), 2);
+        assert_eq!(snapshot_len(b"partial"), 0);
+    }
 
     #[test]
     fn lines_keep_numbers_offsets_and_the_unterminated_tail() {

@@ -8,11 +8,13 @@
 //! `archived_sessions/` directory when that is a symlink, but never a symlink
 //! below them.
 
+pub mod bundle;
 mod civil;
 pub mod claude;
 pub mod codex;
 mod de;
 pub mod lines;
+pub mod sanitize;
 pub mod scan;
 
 pub use civil::{LocalDateTime, parse_rfc3339_ms};
