@@ -1082,3 +1082,58 @@ fn a_pausing_turn_may_send_until_its_boundary() {
         assert!(matches!(late, Err(StoreError::Conflict(_))), "{late:?}");
     }
 }
+
+/// The user's stop ends an answer run that began its own run, for a
+/// finished child: the run completes and no live run is left behind.
+#[test]
+fn stopping_a_fresh_answer_run_completes_it() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, child_lease, _) = running(&mut fixture);
+    run_state(&mut fixture, child_lease, RunState::Completed);
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&child, AgentState::Complete),
+        )
+        .unwrap();
+    fixture
+        .store
+        .settle_agent_turn(child_lease.run_id, 4)
+        .unwrap();
+    let finished = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Question, None, "Still there?"),
+        )
+        .unwrap();
+    let answer = claim(&mut fixture, child.id, 9).expect("an answer run");
+    assert_eq!(answer.answer.as_ref().unwrap().resumed, None);
+    stage(&mut fixture, &finished, answer.run.lease());
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause {
+                lease: answer.run.lease(),
+            }),
+            10,
+        )
+        .unwrap();
+    run_state(&mut fixture, answer.run.lease(), RunState::Paused);
+    let ended = end_stopped(&mut fixture, answer.run.id, 10);
+    assert_eq!(
+        (ended.state, ended.pause_requested),
+        (RunState::Completed, false)
+    );
+    assert_eq!(fixture.store.active_run(child.id).unwrap(), None);
+    assert_eq!(fixture.store.get_agent(child.id).unwrap(), finished);
+    // The stopped answer run answered nothing, and waits for the user.
+    assert_eq!(
+        fixture
+            .store
+            .try_claim_agent_turn(child.id, "fixture-qwen", 20_000)
+            .unwrap(),
+        AgentClaim::Idle
+    );
+}

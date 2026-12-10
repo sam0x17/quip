@@ -359,7 +359,14 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
         commands::mark_started_unknown(c, &run, now)?;
         run.epoch = increment(run.epoch)?;
     }
-    if !executing && run.pause_requested {
+    if !executing && run.pause_requested && record.resumed.is_none() {
+        // The user's stop ends an answer run that began its own run: the run
+        // completes, and its finished agent or blocked goal stays as it was.
+        run.state = RunState::Completed;
+        run.reason = None;
+        run.pause_reason = None;
+        run.pause_requested = false;
+    } else if !executing && run.pause_requested {
         if let Some(ret) = &record.resumed {
             run.final_response = ret.final_response;
         }

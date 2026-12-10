@@ -921,6 +921,72 @@ async fn blocked_goal_gets_an_answer_run_and_reevaluates() {
     daemon.stop().await;
 }
 
+/// Escape on the answer run of a root whose goal is blocked ends that run:
+/// no stray paused run is left, the goal stays blocked, and the next
+/// question gets its own answer run.
+#[tokio::test]
+async fn esc_on_a_blocked_goals_answer_run_ends_it() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let goal = create_goal(&mut client, root.id).await;
+    for _ in 0..3 {
+        let (mut call, _) = request(&listener).await;
+        say(&mut call, "Still reviewing.").await;
+    }
+    let blocked = goal_at(&mut client, root.id, goal, GoalStatusKind::Blocked).await;
+
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (_call, body) = request(&listener).await;
+    assert!(text(&body).contains("Your goal is blocked"), "{}", text(&body));
+    let answering = active_run(&mut client, root.id).await;
+    pause_run(&mut client, &answering).await;
+    // The executor pauses the run, and the controller then ends it.
+    bounded(async {
+        while get_run(&mut client, answering.id).await.state != RunState::Completed {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    bounded(async {
+        while !matches!(
+            ask(&mut client, ClientAction::GetActiveRun { session_id: root.id }).await,
+            ServerResult::ActiveRun(None)
+        ) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    quiet(&listener).await;
+    let after = goal_at(&mut client, root.id, goal, GoalStatusKind::Blocked).await;
+    assert_eq!(after.reason, blocked.reason);
+
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        "And the other fixture?",
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(text(&body).contains("Your goal is blocked"), "{}", text(&body));
+    say(&mut call, "The other value is 7.").await;
+    settle_root(&mut client, &listener, root.id).await;
+    goal_at(&mut client, root.id, goal, GoalStatusKind::Blocked).await;
+    daemon.stop().await;
+}
+
 /// Wait until the run's request is queued for the engine or a slot.
 async fn waiting_for_model(client: &mut Client, run_id: RunId) {
     bounded(async {
