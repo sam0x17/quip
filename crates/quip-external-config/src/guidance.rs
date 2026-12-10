@@ -106,10 +106,30 @@ pub const CLAUDE_HELPER_RELATIVE: Guidance = Guidance {
     text: "apiKeyHelper in <layer> is a relative path. Quip runs helpers from your home directory; use an absolute path.",
 };
 
-/// `ANTHROPIC_PROFILE` without the `ant` CLI (slice 3).
+/// An Anthropic profile without the `ant` CLI (slice 3).
 pub const CLAUDE_ANT_MISSING: Guidance = Guidance {
     code: "claude.ant_missing",
-    text: "ANTHROPIC_PROFILE is set but the `ant` CLI was not found on PATH. Install it or set ANTHROPIC_API_KEY.",
+    text: "Claude Code uses an Anthropic profile (<source>), but the `ant` CLI was not found on PATH. Install it or set ANTHROPIC_API_KEY.",
+};
+
+/// `apiKeyHelper` without an absolute `HOME` to run it in (slice 3).
+pub const CLAUDE_HELPER_NO_HOME: Guidance = Guidance {
+    code: "claude.helper_no_home",
+    text: "apiKeyHelper in <layer> runs from your home directory, but HOME isn't set to an absolute path in this chat's environment.",
+};
+
+/// `apiKeyHelper` failed every run of one refresh (slice 3, EP §4.2.5).
+/// `<detail>` is what went wrong and at most one scrubbed line of its
+/// standard error.
+pub const CLAUDE_HELPER_FAILED: Guidance = Guidance {
+    code: "claude.helper_failed",
+    text: "<source> failed <times> (<detail>). Quip runs it again on your next message; fix the helper, or set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in this environment.",
+};
+
+/// `ant auth print-credentials --access-token` failed (slice 3, EP §4.4).
+pub const CLAUDE_ANT_FAILED: Guidance = Guidance {
+    code: "claude.ant_failed",
+    text: "`ant auth print-credentials --access-token` failed (<detail>). Run `ant auth login` to sign in again, or set ANTHROPIC_API_KEY.",
 };
 
 /// Project credential keys waiting for an approval (slice 4).
@@ -183,6 +203,13 @@ pub const CODEX_MISSING_ENV_KEY: Guidance = Guidance {
 pub const CODEX_AUTH_COMMAND_NOT_YET: Guidance = Guidance {
     code: "codex.auth_command_not_yet",
     text: "The Codex provider <id> gets its key from an auth command, which this version of Quip doesn't run yet. Set <env_key or CODEX_API_KEY> in this environment.",
+};
+
+/// A provider's `[auth]` command failed (slice 3, EP §4.3.4). Codex would
+/// get no token from it either.
+pub const CODEX_AUTH_COMMAND_FAILED: Guidance = Guidance {
+    code: "codex.auth_command_failed",
+    text: "<source> failed (<detail>), so Quip has no token to send. Codex would fail the same way; fix the command in your Codex configuration.",
 };
 
 /// A `wire_api` other than `responses`.

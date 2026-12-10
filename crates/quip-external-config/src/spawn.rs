@@ -416,7 +416,7 @@ fn keep_variable(name: &OsStr, query: CliQuery) -> bool {
     name.to_str() != Some(query.home_variable()) && !is_child_session_variable(name)
 }
 
-fn is_child_session_variable(name: &OsStr) -> bool {
+pub(crate) fn is_child_session_variable(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         CHILD_SESSION_VARIABLES.contains(&name) || name.starts_with("CLAUDE_CODE_CHILD_")
     })

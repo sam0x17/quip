@@ -11,13 +11,17 @@
 //! [`ConfigError`] values that never carry source text.
 //!
 //! The `credentials` feature adds credential selection for the external
-//! providers: `Secret`, `claude::credentials` and the settings pass that
-//! reads credential `env` entries straight into secrets. Client builds (the
-//! TUI and the runtime's `client` feature) never enable it.
+//! providers: `Secret`, `claude::credentials`, the settings pass that
+//! reads credential `env` entries straight into secrets, and the credential
+//! commands with their cache (`command`), which run only on the request
+//! path. Client builds (the TUI and the runtime's `client` feature) never
+//! enable it.
 
 pub mod capacity;
 pub mod claude;
 pub mod codex;
+#[cfg(feature = "credentials")]
+pub mod command;
 mod error;
 pub mod guidance;
 mod io;

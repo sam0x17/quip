@@ -208,6 +208,13 @@ impl<'a> Scrubber<'a> {
         }
     }
 
+    /// The values matched exactly, for a credential command that scrubs its
+    /// standard error with them later.
+    #[cfg(feature = "credentials")]
+    pub(crate) fn values(&self) -> &[&'a str] {
+        &self.known
+    }
+
     /// How many values are matched.
     pub fn len(&self) -> usize {
         self.known.len()
