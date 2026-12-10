@@ -1557,6 +1557,12 @@ impl App {
         // Pi handles `/debug` before every other command, template and prompt, whatever the
         // chat is doing, and leaves it out of the input history.
         if debug::is_command(self.editor.text()) {
+            // Pi always has a session here. Without a chat, the screen may still name one just
+            // deleted, which must not reach the file if it was ephemeral.
+            if self.session.is_none() {
+                self.status = debug::NO_CHAT.into();
+                return false;
+            }
             self.input.menu.close();
             self.editor.take();
             self.write_debug_log();

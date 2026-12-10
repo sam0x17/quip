@@ -1,7 +1,7 @@
 use super::super::tests::{attached, key, running};
 use super::*;
 use crate::{
-    network::{Action, Update},
+    network::{Action, PickerRow, Update},
     palette::role,
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -124,6 +124,32 @@ fn submit_debug(app: &mut App, actions: &mpsc::Sender<Action>) {
 
 fn debug_key(code: char, modifiers: KeyModifiers) -> KeyEvent {
     key(KeyCode::Char(code), modifiers)
+}
+
+const SHIFT_CTRL: KeyModifiers = KeyModifiers::SHIFT.union(KeyModifiers::CONTROL);
+
+/// Another chat in the attached chat's folder.
+fn other_chat(app: &App, name: &str) -> Session {
+    let id = SessionId::new();
+    Session {
+        id,
+        root_id: id,
+        name: name.into(),
+        ..app.session.clone().unwrap()
+    }
+}
+
+fn picker_row(session: Session, ephemeral: bool, first_prompt: &str) -> PickerRow {
+    PickerRow {
+        ephemeral,
+        shell: None,
+        session,
+        run: None,
+        goal: None,
+        first_prompt: Some(first_prompt.into()),
+        message_count: 1,
+        coordination: Default::default(),
+    }
 }
 
 #[test]
@@ -562,4 +588,57 @@ fn an_ephemeral_chat_writes_widths_without_its_content() {
     assert!(log.contains("\n[0] (w="));
     assert!(log.contains("=== Agent messages (JSONL) ===\n<omitted: ephemeral chat>\n\n"));
     assert!(log.ends_with("ephemeral: true\n"));
+}
+
+#[test]
+fn without_a_chat_neither_the_key_nor_debug_writes_the_log() {
+    // Deleting the attached ephemeral chat leaves no chat, and its name in the status line.
+    let (mut app, state) = chat_with_state();
+    app.ephemeral = true;
+    app.session.as_mut().unwrap().name = "Secret scratch".into();
+    let session = app.session.clone().unwrap();
+    let other = other_chat(&app, "Kept");
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("/delete").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Action::Delete {
+            ephemeral: true,
+            ..
+        }
+    ));
+    let mut deleted = session;
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    assert!(app.session.is_none() && !app.ephemeral);
+    assert_eq!(app.status, "Deleted chat Secret scratch.");
+    app.key(debug_key('d', SHIFT_CTRL), &tx);
+    assert!(!log_path(&state).exists());
+    app.editor.set_text("/debug").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(app.status, NO_CHAT);
+    assert_eq!(app.editor.text(), "/debug");
+    assert!(!log_path(&state).exists());
+
+    // The picker that follows stands alone, as `quip resume` opens it. Pi's `--resume` selector
+    // has no debug key, and the key does not reach the picker's Ctrl+D either.
+    app.update(Update::Picker(vec![picker_row(
+        other,
+        false,
+        "kept prompt",
+    )]));
+    assert!(app.screen == super::super::Screen::Picker);
+    assert_eq!(app.status, "Deleted chat Secret scratch.");
+    for event in [
+        debug_key('d', SHIFT_CTRL),
+        debug_key('D', KeyModifiers::CONTROL),
+    ] {
+        assert!(!app.key(event, &tx));
+        assert!(app.picker_delete.is_none());
+        assert_eq!(app.status, "Deleted chat Secret scratch.");
+        assert!(!log_path(&state).exists());
+    }
+    assert!(rx.try_recv().is_err());
 }

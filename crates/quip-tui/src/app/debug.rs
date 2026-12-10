@@ -24,6 +24,8 @@ use time::OffsetDateTime;
 const FILE_NAME: &str = "quip-debug.log";
 /// The status a failed write leaves, before the error.
 const FAILED: &str = "Debug log failed: ";
+/// The status `/debug` leaves when no chat is attached.
+pub(super) const NO_CHAT: &str = "Open a chat before writing the debug log.";
 /// A message whose JSON line is longer than this is recorded by its id and size.
 const MAX_MESSAGE_LINE: usize = 1024 * 1024;
 /// Messages stop, with a `<truncated>` line, before the log would pass this size.

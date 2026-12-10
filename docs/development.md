@@ -886,13 +886,16 @@ the row widths remain. As in Pi, `/debug` works while a turn runs, is not in
 the slash menu or the input history, and only the exact text counts:
 `/debug` with arguments is ordinary input, so a prompt template named `debug`
 still runs. A write that fails shows `Debug log failed:` and the error in the
-status line.
+status line. Pi always has a session open; Quip writes the log only while a
+chat is attached, and without one `/debug` asks you to open a chat.
 
 Shift-Ctrl-D writes the same log, like Pi's global debug key, even over the
 tree, settings, dialogs and transcript search, which stay open. It is not a
 key binding, and `/hotkeys` does not list it, as in Pi. Only terminals that
 report Shift with Ctrl can send it, such as kitty, Ghostty, WezTerm, or iTerm2
-with CSI u reporting. Elsewhere the press arrives as Ctrl-D, as in Pi.
+with CSI u reporting. Elsewhere the press arrives as Ctrl-D, as in Pi. Without
+an attached chat, as in the picker `quip resume` opens, the key does nothing,
+as in Pi's `--resume` selector.
 
 `/model` opens one panel for the chat's model, reasoning effort and context
 ceiling. Type to search the model list. When the chat has a saved model scope,

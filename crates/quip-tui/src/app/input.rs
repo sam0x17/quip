@@ -61,9 +61,13 @@ impl App {
         if other {
             return false;
         }
-        // pi-tui's global debug key comes before search, modals and the focused component.
+        // pi-tui's global debug key comes before search, modals and the focused component. Pi's
+        // `--resume` selector sets no debug handler, and Pi has no screen without a session, so
+        // without an attached chat the key does nothing.
         if super::debug::is_key(&key, &self.keymap.platform()) {
-            self.write_debug_log();
+            if self.session.is_some() {
+                self.write_debug_log();
+            }
             return false;
         }
         if search::toggle_key(key) {
