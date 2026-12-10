@@ -462,11 +462,7 @@ async fn a_listening_ctrl_c_hears_a_press_before_it_is_awaited() {
     let mut interrupts = CtrlC::listening();
     // Without a listener the signal would end the test process.
     assert!(interrupts.0.is_some());
-    let sent = std::process::Command::new("kill")
-        .args(["-INT", &std::process::id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::INT).unwrap();
     tokio::time::timeout(Duration::from_secs(10), interrupts.next())
         .await
         .expect("the press before the first wait is heard");
