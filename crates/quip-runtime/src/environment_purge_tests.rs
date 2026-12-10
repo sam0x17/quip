@@ -156,7 +156,63 @@ fn only_old_snapshots_no_chat_names_and_old_temporary_files_go() {
 }
 
 #[test]
-fn a_file_is_checked_again_just_before_it_goes() {
+fn a_file_touched_removed_or_replaced_after_the_listing_does_not_go() {
+    let fixture = Fixture::new();
+    let now = SystemTime::now();
+    let old = now - 2 * HOUR;
+    let mut ids: Vec<EnvironmentId> = (0..5).map(|_| EnvironmentId::new()).collect();
+    ids.sort();
+    let [touched, linked, opened, removed, stale] = ids[..] else {
+        unreachable!()
+    };
+    for id in &ids {
+        fixture.file(&format!("{id}.json"), old);
+    }
+    let temporary = fixture.file(&format!("{}.tmp", EnvironmentId::new()), old);
+    let none = BTreeMap::new();
+    let plan = plan(&fixture.state, &none, GRACE_MS, false, now).unwrap();
+    assert_eq!(plan.stale.len(), 6);
+    assert_eq!(plan.report, PurgeReport::default());
+
+    // Between the listing and the deletions another process of this user
+    // writes to one file, replaces one with a link to an old private file
+    // and makes one readable by others, and removes two.
+    touch(&fixture.path(&format!("{touched}.json")), now);
+    let elsewhere = fixture.state.join("elsewhere.json");
+    fs::write(&elsewhere, b"{}").unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600)).unwrap();
+    touch(&elsewhere, old);
+    let link = fixture.path(&format!("{linked}.json"));
+    fs::remove_file(&link).unwrap();
+    symlink(&elsewhere, &link).unwrap();
+    fs::set_permissions(
+        fixture.path(&format!("{opened}.json")),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::remove_file(fixture.path(&format!("{removed}.json"))).unwrap();
+    fs::remove_file(&temporary).unwrap();
+
+    let report = apply(plan, &none).unwrap();
+    assert_eq!(
+        report,
+        PurgeReport {
+            deleted: vec![stale],
+            kept_recent: 1,
+            skipped: 2,
+            ..PurgeReport::default()
+        }
+    );
+    assert_eq!(
+        fixture.names(),
+        [touched, linked, opened].map(|id| format!("{id}.json"))
+    );
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(elsewhere.exists());
+}
+
+#[test]
+fn each_classification_reads_the_file_again() {
     let fixture = Fixture::new();
     let now = SystemTime::now();
     let id = EnvironmentId::new();

@@ -29,7 +29,7 @@ use std::{
     fs::{self, File, Metadata},
     io,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -152,34 +152,73 @@ pub(crate) fn purge(
     dry_run: bool,
     now: SystemTime,
 ) -> crate::Result<PurgeReport> {
-    let mut report = PurgeReport {
-        dry_run,
-        ..PurgeReport::default()
+    apply(plan(state, references, grace_ms, dry_run, now)?, references)
+}
+
+/// What a purge found when it listed the directory, before it deleted
+/// anything.
+#[derive(Debug)]
+struct Plan {
+    directory: PathBuf,
+    cutoff: Option<SystemTime>,
+    /// What is kept or skipped so far.
+    report: PurgeReport,
+    /// The files to delete, in order.
+    stale: Vec<Stale>,
+}
+
+/// List and classify `<state>/environments`, as [`purge`] does first.
+fn plan(
+    state: &Path,
+    references: &BTreeMap<EnvironmentId, EnvironmentReferences>,
+    grace_ms: u64,
+    dry_run: bool,
+    now: SystemTime,
+) -> crate::Result<Plan> {
+    let mut plan = Plan {
+        directory: state.join("environments"),
+        cutoff: now.checked_sub(Duration::from_millis(grace_ms)),
+        report: PurgeReport {
+            dry_run,
+            ..PurgeReport::default()
+        },
+        stale: Vec::new(),
     };
-    let directory = state.join("environments");
-    match fs::symlink_metadata(&directory) {
+    match fs::symlink_metadata(&plan.directory) {
         Ok(metadata) if metadata.is_dir() && private(&metadata) => {}
         Ok(_) => {
             return Err(RuntimeError::State(
                 "environment storage must be private and owned by this user".into(),
             ));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(plan),
         Err(error) => return Err(error.into()),
     }
-    let cutoff = now.checked_sub(Duration::from_millis(grace_ms));
-    let mut stale = Vec::new();
-    for entry in fs::read_dir(&directory)? {
+    for entry in fs::read_dir(&plan.directory)? {
         let name = entry?.file_name();
-        match classify(&directory, &name, references, cutoff)? {
-            Entry::Stale(file) => stale.push(file),
-            other => count(&mut report, other),
+        match classify(&plan.directory, &name, references, plan.cutoff)? {
+            Entry::Stale(file) => plan.stale.push(file),
+            other => count(&mut plan.report, other),
         }
     }
-    stale.sort();
+    plan.stale.sort();
+    Ok(plan)
+}
+
+/// Delete what `plan` found stale, or with `dry_run` only report it.
+fn apply(
+    plan: Plan,
+    references: &BTreeMap<EnvironmentId, EnvironmentReferences>,
+) -> crate::Result<PurgeReport> {
+    let Plan {
+        directory,
+        cutoff,
+        mut report,
+        stale,
+    } = plan;
     let mut removed = false;
     for file in stale {
-        if !dry_run {
+        if !report.dry_run {
             // Another process of this user may have replaced or touched the
             // file since it was read, so it is checked again first.
             match classify(
