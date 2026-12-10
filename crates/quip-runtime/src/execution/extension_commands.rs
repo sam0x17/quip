@@ -105,7 +105,9 @@ impl Supervisor {
     }
 
     /// Chats without a launchable extension and child chats have no
-    /// extensions, so listing their commands is not an error.
+    /// extensions, so listing their commands is not an error. While a turn
+    /// of the chat runs, its processes keep that turn's directory and
+    /// environment, so the chat's current binding is read only when none does.
     async fn extension_scope(
         &mut self,
         session_id: SessionId,
@@ -139,10 +141,15 @@ impl Supervisor {
                 },
             )));
         }
+        let private = ephemeral.is_some();
+        // A refresh or directory override made during the turn applies from
+        // the first request after it, as it does for the turn's own tools.
+        if let Some(scope) = self.extensions.running_turn_scope(session_id, private) {
+            return Ok(scope);
+        }
         let prepared = self
             .prepare_scoped_execution(session, ephemeral)
             .map_err(Unavailable::Diagnostic)?;
-        let private = prepared.ephemeral.is_some();
         let context = &prepared.tool_context;
         self.extensions
             .scope(session_id, &context.cwd, &context.environment, private)

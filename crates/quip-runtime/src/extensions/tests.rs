@@ -20,6 +20,30 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A shell extension whose tool and command report the label in its
+/// environment and its process ID.
+const REPORTER: &str = r#"
+report() { printf 'label=%s pid=%s' "$QUIP_LABEL" "$$"; }
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"type":"hello"'*)
+        printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
+      *'"type":"describe"'*)
+        printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"report","description":"Report","parameters":{"type":"object"}}],"commands":[{"name":"report","description":"Report"}]}}\n' "$id";;
+      *'"type":"invoke_tool"'*)
+        printf '{"type":"tool_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
+      *'"type":"run_command"'*)
+        printf '{"type":"command_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
+      *'"type":"shutdown"'*)
+        exit 0;;
+    esac
+done
+"#;
+
+const REPORT: &str = "ext__fake__report";
+
 struct Fixture {
     directory: tempfile::TempDir,
     extensions: Extensions,
@@ -61,6 +85,18 @@ impl Fixture {
     fn scope(&mut self, session: SessionId) -> ChatScope {
         let cwd = self.directory.path().canonicalize().unwrap();
         let environment = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+        self.extensions
+            .scope(session, &cwd, &environment, false)
+            .unwrap()
+    }
+
+    /// A scope whose processes see `label` as `QUIP_LABEL`.
+    fn labelled(&mut self, session: SessionId, label: &str) -> ChatScope {
+        let cwd = self.directory.path().canonicalize().unwrap();
+        let environment = [
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("QUIP_LABEL"), OsString::from(label)),
+        ];
         self.extensions
             .scope(session, &cwd, &environment, false)
             .unwrap()
@@ -254,5 +290,57 @@ async fn model_requests_back_off_from_an_extension_that_failed_to_start() {
     backdate(&scope.chat, STARTUP_BACKOFF);
     assert!(scope.definitions(lease(), &cancellation).await.is_empty());
     assert_eq!(fixture.lines("starts"), 3);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+/// The process ID in a report.
+fn pid(report: &str) -> &str {
+    report.split_once(" pid=").unwrap().1
+}
+
+#[tokio::test]
+async fn requests_outside_a_turn_use_its_process_until_the_turn_ends() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let arguments = serde_json::json!({});
+    let lease = lease();
+    let turn = TurnExtensions::new(fixture.labelled(session, "before"), lease);
+    assert_eq!(turn.scope.definitions(lease, &cancellation).await.len(), 1);
+    let first = text(
+        &turn
+            .scope
+            .call(lease, REPORT, &arguments, &cancellation)
+            .await
+            .unwrap(),
+    );
+    assert!(first.starts_with("label=before pid="), "{first}");
+
+    // A command and a listing from a chat whose binding changed during the
+    // turn reach the turn's process instead of replacing it.
+    let refreshed = fixture.labelled(session, "after");
+    let during = refreshed
+        .run_command("fake", "report", "", &cancellation)
+        .await;
+    assert_eq!(during.failure, None);
+    assert_eq!(during.output, first);
+    let listed = refreshed.list_commands(false, &cancellation).await;
+    assert_eq!(listed.commands.len(), 1);
+    let again = turn
+        .scope
+        .call(lease, REPORT, &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert!(!again.is_error, "{}", text(&again));
+    assert_eq!(text(&again), first);
+
+    // The first request after the turn starts the process again with the
+    // new binding.
+    drop(turn);
+    let after = refreshed
+        .run_command("fake", "report", "", &cancellation)
+        .await;
+    assert!(after.output.starts_with("label=after pid="), "{after:?}");
+    assert_ne!(pid(&after.output), pid(&first));
     fixture.extensions.shutdown().await.unwrap();
 }

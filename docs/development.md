@@ -1896,7 +1896,12 @@ after the snapshot was deleted.
 A refresh during a turn applies from the chat's next turn or `!` command. The
 running turn, its tools and its MCP servers keep the snapshot they started
 with, and the receipt says that a turn was running (`live_run`). The next turn
-starts MCP servers again with the new values. A daemon restart keeps the
+starts MCP servers again with the new values. The chat's extension processes
+keep the turn's snapshot and directory too: an extension command or command
+listing sent while the turn runs, from any client, reaches the process the
+turn is using, without reading the chat's binding, so it runs even when the
+new directory is missing. The first extension request after the turn starts
+the process again with the new binding. A daemon restart keeps the
 snapshot, the directory and the revision. Once the journal holds bindings,
 `quip migration bind-session` binds an imported chat the way a refresh into
 the new directory does, agent chats included. Before that, it changes only the

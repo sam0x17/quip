@@ -12,7 +12,7 @@ fn snapshot_path(fixture: &Fixture, session: &Session) -> PathBuf {
         .join(format!("{}.json", session.environment.unwrap()))
 }
 
-async fn remote_error(client: &mut Client, action: ClientAction) -> ProtocolError {
+pub(super) async fn remote_error(client: &mut Client, action: ClientAction) -> ProtocolError {
     match bounded(client.request(action)).await {
         Err(RuntimeError::Remote(error)) => error,
         other => panic!("expected a refusal, got {other:?}"),
@@ -358,7 +358,7 @@ fn done() -> String {
     delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"
 }
 
-async fn current(client: &mut Client, session: &Session) -> Session {
+pub(super) async fn current(client: &mut Client, session: &Session) -> Session {
     let ServerResult::Session(session) = ask(
         client,
         ClientAction::GetSession {
@@ -372,7 +372,7 @@ async fn current(client: &mut Client, session: &Session) -> Session {
     session
 }
 
-async fn context_revision(client: &mut Client, session: &Session) -> Revision {
+pub(super) async fn context_revision(client: &mut Client, session: &Session) -> Revision {
     let ServerResult::Branch(branch) = ask(
         client,
         ClientAction::GetBranch {
@@ -386,7 +386,7 @@ async fn context_revision(client: &mut Client, session: &Session) -> Revision {
     branch.context_revision
 }
 
-async fn change_binding(
+pub(super) async fn change_binding(
     client: &mut Client,
     command: Command,
 ) -> Result<CommandOutcome, ProtocolError> {
