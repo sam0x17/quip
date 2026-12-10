@@ -361,6 +361,28 @@ pub fn limits(model: &ResolvedClaudeModel) -> ModelLimits {
     }
 }
 
+/// Whether a model is in the preserved-thinking set (EP §5.4.3), whose
+/// requests carry `thinking.block_binding` with the binding-controls beta:
+/// Fable 5.x, Mythos 5.x, and Opus, Sonnet and Haiku from 5.5 on.
+pub fn preserved_thinking(model: &ResolvedClaudeModel) -> bool {
+    let Some((family, major, minor)) = parse_model_id(&model.id) else {
+        return false;
+    };
+    let version = (major, minor.unwrap_or(0));
+    match family {
+        Family::Fable | Family::Mythos => major >= 5,
+        Family::Opus | Family::Sonnet | Family::Haiku => version >= (5, 5),
+    }
+}
+
+/// Whether the table lets a request carry `context_management` with
+/// `clear_thinking_20251015` when the Models API says nothing: every model
+/// the table knows, all of which think (EP §5.2.2) [A: not every row was
+/// checked against the API].
+pub fn context_management(model: &ResolvedClaudeModel) -> bool {
+    limits(model).api_window.is_some()
+}
+
 /// The one tier table for counting a Claude model's images (EP §5.5,
 /// interchange S9): high-res from Claude 4.7 on and for unknown models,
 /// standard for Opus 4.6, Sonnet 4.6 and Haiku 4.5.

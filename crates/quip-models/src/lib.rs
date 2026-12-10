@@ -13,6 +13,7 @@ mod sse;
 mod token_count;
 mod types;
 pub mod vision;
+pub mod wire;
 
 pub use classify::MAX_RETRY_AFTER_MS;
 pub use model_provider::ModelProvider;

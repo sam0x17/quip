@@ -84,6 +84,30 @@ fn the_fallback_table_has_every_row() {
     assert_eq!(tier("claude-opus-4-7"), ImageTier::HighRes);
     assert_eq!(tier("claude-sonnet-4-6"), ImageTier::Standard);
     assert_eq!(tier("gateway-model"), ImageTier::HighRes);
+    let preserved =
+        |id: &str| claude::models::preserved_thinking(&resolve_model(Some(id), &merged, &settings));
+    for id in [
+        "claude-fable-5-2",
+        "claude-mythos-5",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5-20261101",
+        "claude-haiku-5-5",
+    ] {
+        assert!(preserved(id), "{id}");
+    }
+    for id in [
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5",
+        "claude-haiku-4-5",
+        "gateway-model",
+    ] {
+        assert!(!preserved(id), "{id}");
+    }
+    let managed =
+        |id: &str| claude::models::context_management(&resolve_model(Some(id), &merged, &settings));
+    assert!(managed("claude-haiku-4-5") && managed("claude-opus-5-5"));
+    assert!(!managed("gateway-model"));
     for id in [
         "gateway-model",
         "claude-3-5-sonnet-20241022",

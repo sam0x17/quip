@@ -770,7 +770,7 @@ fn prepare_image<'a>(
 }
 
 /// Validate a base64 image data URL and return its decoded bytes.
-fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
+pub(crate) fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
     let (header, encoded) = url
         .strip_prefix("data:")
         .and_then(|value| value.split_once(','))
@@ -795,7 +795,7 @@ fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
-fn validate_media_type(value: &str) -> Result<()> {
+pub(crate) fn validate_media_type(value: &str) -> Result<()> {
     if !matches!(
         value,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -839,7 +839,7 @@ fn validate_call_id(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
     struct Writer {
         bytes: Vec<u8>,
         maximum: usize,

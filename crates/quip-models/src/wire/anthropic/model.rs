@@ -1,0 +1,167 @@
+//! What a Claude model supports, and the thinking a request asks for
+//! (EP §5.2.3, §5.6.1).
+
+use crate::vision::claude_image_tier;
+use quip_external_config::claude::{
+    knobs::EffortKnob,
+    models::{self, ResolvedClaudeModel, ThinkingStyle},
+};
+use quip_types::ImageTier;
+
+/// The efforts adaptive models can offer, in order.
+pub const ADAPTIVE_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// How a model takes thinking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkingSupport {
+    /// `thinking.type = "adaptive"` with `output_config.effort`.
+    Adaptive,
+    /// `thinking.type = "enabled"` with a token budget (pre-4.6, Haiku 4.5).
+    Budget,
+    /// No thinking.
+    None,
+}
+
+/// What one Claude model supports, from the Models API when it answered
+/// and the fallback table otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelTraits {
+    pub thinking: ThinkingSupport,
+    /// The efforts offered. Empty for an adaptive model whose efforts are
+    /// unknown: such a request sends no effort.
+    pub efforts: Vec<String>,
+    /// Claude Code's default effort for the model, if it has one.
+    pub default_effort: Option<String>,
+    /// The most output one request may ask for.
+    pub max_output: u64,
+    /// The API's input window, when known.
+    pub api_window: Option<u64>,
+    pub images: bool,
+    pub image_tier: ImageTier,
+    /// Whether requests may carry `context_management` with
+    /// `clear_thinking_20251015`.
+    pub context_management: bool,
+    /// Whether the model is in the preserved-thinking set, so requests carry
+    /// `thinking.block_binding`.
+    pub preserved_thinking: bool,
+}
+
+impl ModelTraits {
+    /// The fallback table's row (EP §5.6.1 item 3).
+    pub fn from_table(model: &ResolvedClaudeModel) -> Self {
+        let limits = models::limits(model);
+        Self {
+            thinking: match limits.thinking {
+                ThinkingStyle::Adaptive => ThinkingSupport::Adaptive,
+                ThinkingStyle::Budget => ThinkingSupport::Budget,
+            },
+            efforts: limits
+                .efforts
+                .iter()
+                .map(|effort| (*effort).to_owned())
+                .collect(),
+            default_effort: limits.default_effort.map(str::to_owned),
+            max_output: limits.max_output,
+            api_window: limits.api_window,
+            // Every Claude model the API serves takes images.
+            images: true,
+            image_tier: claude_image_tier(limits.image_tier),
+            context_management: models::context_management(model),
+            preserved_thinking: models::preserved_thinking(model),
+        }
+    }
+
+    /// The thinking a request asks for (EP §5.2.3): the chat's effort, then
+    /// the `CLAUDE_CODE_EFFORT_LEVEL` knob, then the model's default. With
+    /// the knob at `auto` and no chat choice, an adaptive model gets no
+    /// effort. Budget models take `off`, `low`, `medium` and `high`; a
+    /// higher level asks for `high`'s budget. A level the model doesn't offer
+    /// falls back to the next source.
+    pub fn thinking(&self, chosen: Option<&str>, knob: &EffortKnob) -> Thinking {
+        let offered = |level: &str| self.efforts.iter().any(|effort| effort == level);
+        let knob_level = match knob {
+            EffortKnob::Level(level) => Some(level.as_str()),
+            EffortKnob::Auto => None,
+        };
+        match self.thinking {
+            ThinkingSupport::None => Thinking::Off,
+            ThinkingSupport::Adaptive => {
+                if self.efforts.is_empty() {
+                    return Thinking::Adaptive { effort: None };
+                }
+                if let Some(level) = chosen.filter(|level| offered(level)) {
+                    return Thinking::Adaptive {
+                        effort: Some(level.to_owned()),
+                    };
+                }
+                if chosen.is_none() && matches!(knob, EffortKnob::Auto) {
+                    return Thinking::Adaptive { effort: None };
+                }
+                let effort = knob_level
+                    .filter(|level| offered(level))
+                    .or(self
+                        .default_effort
+                        .as_deref()
+                        .filter(|level| offered(level)))
+                    .map(str::to_owned);
+                Thinking::Adaptive { effort }
+            }
+            ThinkingSupport::Budget => {
+                let level = chosen
+                    .filter(|level| is_budget_level(level))
+                    .or(knob_level.filter(|level| is_budget_level(level)))
+                    .or(self.default_effort.as_deref())
+                    .unwrap_or("high");
+                match budget_tokens(level) {
+                    Some(budget_tokens) => Thinking::Budget { budget_tokens },
+                    None => Thinking::Off,
+                }
+            }
+        }
+    }
+}
+
+fn is_budget_level(level: &str) -> bool {
+    matches!(level, "off" | "low" | "medium" | "high" | "xhigh" | "max")
+}
+
+/// The budget of a budget-thinking level; `None` for `off`.
+pub fn budget_tokens(level: &str) -> Option<u64> {
+    match level {
+        "off" => None,
+        "low" => Some(4_096),
+        "medium" => Some(10_000),
+        _ => Some(20_000),
+    }
+}
+
+/// How a request asks for thinking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Thinking {
+    /// No `thinking` field.
+    Off,
+    /// `thinking.type = "adaptive"`, with `output_config.effort` when set.
+    Adaptive { effort: Option<String> },
+    /// `thinking.type = "enabled"` with this budget, capped at
+    /// `max_tokens - 1` when the request is built.
+    Budget { budget_tokens: u64 },
+}
+
+/// What `thinking.display` asks for (`[providers.claude] thinking_display`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThinkingDisplay {
+    /// Readable summarized thinking, which the TUI renders.
+    #[default]
+    Summarized,
+    /// Claude Code's choice: no thinking text, signatures only.
+    Omitted,
+}
+
+impl ThinkingDisplay {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Summarized => "summarized",
+            Self::Omitted => "omitted",
+        }
+    }
+}
