@@ -84,6 +84,7 @@ async fn a_turns_file_tools_are_summarised_without_their_arguments_or_output() {
             .find(|tool| tool.call_id == call_id)
             .unwrap()
             .id,
+        run_id: Some(run.id),
         name: name.into(),
         state: ToolState::Settled,
         is_error: Some(false),

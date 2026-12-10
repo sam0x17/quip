@@ -36,6 +36,7 @@ fn edits(app: &mut App, count: usize) -> Vec<ToolSummary> {
         summaries.push(ToolSummary {
             call_id,
             tool_id: ToolInvocationId::new(),
+            run_id: None,
             name: "edit".into(),
             state: ToolState::Settled,
             is_error: Some(false),

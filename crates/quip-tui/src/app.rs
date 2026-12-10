@@ -2812,6 +2812,7 @@ mod tests {
         let summary = |call_id: &str, state| ToolSummary {
             call_id: call_id.into(),
             tool_id: ToolInvocationId::new(),
+            run_id: None,
             name: "bash".into(),
             state,
             is_error: None,

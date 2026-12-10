@@ -135,6 +135,7 @@ impl Fixture {
             .then(|| ToolSummary {
                 call_id: EDIT_CALL.into(),
                 tool_id: EDIT_TOOL.parse().expect("a tool ID"),
+                run_id: None,
                 name: "edit".into(),
                 state: ToolState::Settled,
                 is_error: Some(false),

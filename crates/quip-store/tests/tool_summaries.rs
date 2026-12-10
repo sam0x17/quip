@@ -159,6 +159,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
             ToolSummary {
                 call_id: "call-write".into(),
                 tool_id: write.id,
+                run_id: Some(run.id),
                 name: "write".into(),
                 state: ToolState::Settled,
                 is_error: Some(false),
@@ -173,6 +174,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
             ToolSummary {
                 call_id: "call-shell".into(),
                 tool_id: shell.id,
+                run_id: Some(run.id),
                 name: "bash".into(),
                 state: ToolState::Settled,
                 is_error: Some(true),
@@ -187,6 +189,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
             ToolSummary {
                 call_id: "call-pending".into(),
                 tool_id: pending.id,
+                run_id: Some(run.id),
                 name: "read".into(),
                 state: ToolState::Prepared,
                 is_error: None,
@@ -201,6 +204,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
             ToolSummary {
                 call_id: "call-edit".into(),
                 tool_id: edit.id,
+                run_id: Some(run.id),
                 name: "edit".into(),
                 state: ToolState::Settled,
                 is_error: Some(false),

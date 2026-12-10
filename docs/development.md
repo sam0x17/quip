@@ -1041,8 +1041,9 @@ The request needs no protocol change: a daemon too old for it answers
 error, until it reconnects. The terminal asks for the calls of each history
 page before it draws the page. On a refresh it asks again, at most once a
 second, for calls that were cut, refused as busy or not yet settled, and for
-calls without a result while the chat has a run. The terminal uses an edit's
-facts to fetch its patch and draws no other fact yet. The tests are in
+calls without a result while the chat has a run. A summary also names the run
+that made the call. The terminal uses an edit's facts to fetch its patch and
+draws no other fact yet. The tests are in
 `crates/quip-store/tests/tool_summaries.rs`,
 `crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
 `--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.

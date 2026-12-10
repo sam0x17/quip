@@ -22,7 +22,8 @@ const SUMMARY: &str = "SELECT id, state, record ->> '$.name',
         json_type(record, '$.outcome.structured_content.display_truncated'),
         record ->> '$.outcome.structured_content.lines_read',
         record ->> '$.outcome.structured_content.matches',
-        record ->> '$.outcome.structured_content.entries'
+        record ->> '$.outcome.structured_content.entries',
+        run_id
    FROM tools INDEXED BY tools_session_call
   WHERE session_id = ?1 AND call_id = ?2
   ORDER BY rowid DESC LIMIT 1";
@@ -122,6 +123,10 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
             "invalid tool invocation ID".into(),
         )));
     };
+    let run_id: String = row.get(16)?;
+    let Ok(run_id) = run_id.parse() else {
+        return Ok(Err(StoreError::Corrupt("invalid run ID".into())));
+    };
     let state = match state.as_str() {
         "prepared" => ToolState::Prepared,
         "started" => ToolState::Started,
@@ -146,6 +151,7 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
     Ok(Ok(ToolSummary {
         call_id: call_id.to_owned(),
         tool_id,
+        run_id: Some(run_id),
         state,
         is_error,
         uncertain: state == ToolState::OutcomeUnknown || integer(row, 7)? == Some(1),

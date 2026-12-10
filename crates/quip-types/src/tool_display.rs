@@ -1,7 +1,7 @@
 //! Facts for drawing a tool call without its arguments or output. Native
 //! tools record them and the journal summarizes them for clients.
 
-use crate::{ToolInvocationId, ToolState};
+use crate::{RunId, ToolInvocationId, ToolState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -138,6 +138,9 @@ impl DiffCounter {
 pub struct ToolSummary {
     pub call_id: String,
     pub tool_id: ToolInvocationId,
+    /// The run that made the call, which settling an unknown outcome names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
     pub name: String,
     pub state: ToolState,
     /// Absent until the call has an outcome.
@@ -224,6 +227,7 @@ mod tests {
         let summary = ToolSummary {
             call_id: "call".into(),
             tool_id: ToolInvocationId::new(),
+            run_id: None,
             name: "read".into(),
             state: ToolState::Started,
             is_error: None,
