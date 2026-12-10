@@ -293,7 +293,8 @@ impl Inventory<'_> {
             .map(|skill| SkillInfo {
                 name: skill.name.clone(),
                 description: one_line(&skill.description),
-                path: skill.path.to_string_lossy().into_owned(),
+                // Where discovery found it, as Pi lists a skill's file.
+                path: skill.origin().to_string_lossy().into_owned(),
                 // Every source is a user-wide one, which Pi lists as `user`.
                 scope: ResourceScope::User,
                 package: match &skill.source {

@@ -69,7 +69,8 @@ pub struct SkillInfo {
     pub name: String,
     /// One line, at most [`MAX_SKILL_DESCRIPTION_BYTES`].
     pub description: String,
-    /// Lossy display of the canonical `SKILL.md` path.
+    /// Lossy display of the `SKILL.md` path as discovery found it, before
+    /// symlinks are resolved, as Pi lists a skill's file.
     pub path: String,
     pub scope: ResourceScope,
     /// `plugin:<name>` for a Claude plugin skill, drawn like a Pi package group.

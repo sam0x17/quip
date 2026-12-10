@@ -214,7 +214,8 @@ pub struct SkillDiagnostic {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SkillCollision {
     pub name: String,
-    /// The canonical `SKILL.md` of the skill that loaded.
+    /// The `SKILL.md` of the skill that loaded, as discovery found it: its
+    /// [`SkillDescriptor::origin`], as Pi names a collision's winner.
     #[serde(serialize_with = "serialize_diagnostic_path")]
     pub winner: PathBuf,
 }

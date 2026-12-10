@@ -116,13 +116,13 @@ fn precedence_is_explicit_then_codex_then_claude() {
     let catalog = fixture.catalog();
     assert_eq!(catalog.skills[0].path, fs::canonicalize(&codex).unwrap());
     assert_eq!(catalog.diagnostics.len(), 1);
-    // The skipped copy names the canonical file that kept the name.
+    // The skipped copy names the file that kept the name, as found.
     assert_eq!(catalog.diagnostics[0].path, first);
     assert_eq!(
         catalog.diagnostics[0].collision,
         Some(SkillCollision {
             name: "writing".into(),
-            winner: fs::canonicalize(&codex).unwrap(),
+            winner: codex.clone(),
         })
     );
     let wire = serde_json::to_value(&catalog.diagnostics[0]).unwrap();

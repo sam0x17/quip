@@ -386,12 +386,12 @@ async fn an_imported_chat_runs_under_the_local_system_prompt() {
     daemon.stop().await;
 }
 
-/// A `SKILL.md` under `home` with `frontmatter`, and its canonical path.
-fn skill(home: &std::path::Path, directory: &str, frontmatter: &str) -> (PathBuf, String) {
-    let origin = home.join(directory).join("SKILL.md");
-    write(&origin, &format!("---\n{frontmatter}\n---\nbody"));
-    let canonical = fs::canonicalize(&origin).unwrap();
-    (origin, canonical.to_string_lossy().into_owned())
+/// A `SKILL.md` under `home` with `frontmatter`, and its path. On macOS
+/// `/tmp` is a symlink, so the path is not the canonical one.
+fn skill(home: &std::path::Path, directory: &str, frontmatter: &str) -> String {
+    let path = home.join(directory).join("SKILL.md");
+    write(&path, &format!("---\n{frontmatter}\n---\nbody"));
+    path.to_string_lossy().into_owned()
 }
 
 /// A daemon with inference whose chats run discovery under `home`.
@@ -433,23 +433,23 @@ fn break_settings(f: &Fixture) {
 async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
-    let (_, edit) = skill(
+    let edit = skill(
         &home,
         ".codex/skills/edit",
         "name: edit\ndescription: |\n  Edit prose.\n  Keep it short.",
     );
-    let (broken, _) = skill(&home, ".claude/skills/broken", "name: broken");
-    let (skipped, _) = skill(
+    let broken = skill(&home, ".claude/skills/broken", "name: broken");
+    let skipped = skill(
         &home,
         ".claude/skills/edit",
         "name: edit\ndescription: Another edit",
     );
-    let (_, manual) = skill(
+    let manual = skill(
         &home,
         ".claude/skills/manual",
         "name: manual\ndescription: By hand only\ndisable-model-invocation: true",
     );
-    let (_, review) = skill(
+    let review = skill(
         &home,
         "plugin/skills/review",
         "name: review\ndescription: Review a change",
@@ -498,18 +498,18 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
         [
             ResourceDiagnostic {
                 severity: DiagnosticSeverity::Warning,
-                path: Some(broken.to_string_lossy().into_owned()),
+                path: Some(broken),
                 message: "skill description is missing".into(),
                 collision: None,
             },
             ResourceDiagnostic {
                 severity: DiagnosticSeverity::Warning,
-                path: Some(skipped.to_string_lossy().into_owned()),
+                path: Some(skipped.clone()),
                 message: "name \"edit\" collision".into(),
                 collision: Some(ResourceCollision {
                     name: "edit".into(),
                     winner_path: edit.clone(),
-                    loser_path: skipped.to_string_lossy().into_owned(),
+                    loser_path: skipped,
                 }),
             },
         ]
@@ -538,7 +538,7 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
 async fn invalid_settings_leave_an_inventory_that_names_their_error() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
-    let (_, edit) = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
     write(&f.cwd.join(".quip/prompts/local.md"), "local body");
     write(&home.join("extra prompts/extra.md"), "extra body");
     settings_with_extensions(&f, vec!["~/extra prompts".into()]);
@@ -610,7 +610,7 @@ async fn a_daemon_without_inference_lists_the_skills_its_settings_file_names() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
     skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
-    let (_, review) = skill(
+    let review = skill(
         &home,
         ".claude/skills/review",
         "name: review\ndescription: Review",

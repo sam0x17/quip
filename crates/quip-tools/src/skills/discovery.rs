@@ -127,6 +127,7 @@ struct Walker<'a> {
     limits: &'a DiscoveryLimits,
     directories: BTreeMap<(u64, u64), usize>,
     files: BTreeSet<(u64, u64)>,
+    /// Each loaded name, with the path its `SKILL.md` was found at.
     names: BTreeMap<String, PathBuf>,
     entries: usize,
     path_bytes: usize,
@@ -358,7 +359,7 @@ impl Walker<'_> {
         };
         self.index_bytes += bytes + separator;
         self.names
-            .insert(descriptor.name.clone(), descriptor.path.clone());
+            .insert(descriptor.name.clone(), descriptor.origin.clone());
         self.catalog.skills.push(descriptor);
         Ok(())
     }
