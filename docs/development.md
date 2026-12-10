@@ -683,10 +683,10 @@ Current limits:
 - Attachments from a rejected import can remain in the content-addressed blob
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
-  local protocol 2; this build uses protocol 3. An older daemon answers most
-  requests from this client with a protocol mismatch and closes the connection
-  on the new ones, which the client reports with a hint. Run `quip restart`
-  after updating.
+  local protocol 2, and those from before status mail use protocol 3; this
+  build uses protocol 4. An older daemon answers most requests from this client
+  with a protocol mismatch and closes the connection on the new ones, which the
+  client reports with a hint. Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip migration bind-session` while the daemon is
   stopped.
@@ -726,9 +726,23 @@ A persistent chat delegates work through the model tools `agent_spawn`,
 and `agent_result`. `quip agents SESSION_ID --help` lists the same controls for
 a user acting as that chat. Mail goes one level at a time, between a parent and
 its direct child. A reply needs no recipient: `agent_send` with `reply_to` goes
-to the other participant of the message it replies to. Mail to a cancelled or
-deleted agent is refused, and the refusal gives the UTC time the agent was
-cancelled or its chat deleted.
+to the other participant of the message it replies to. Mail of any kind to a
+cancelled or deleted agent is refused, and the refusal gives the UTC time the
+agent was cancelled or its chat deleted. When an agent is cancelled with mail
+from other agents still unread, each sender gets one notice listing the
+messages that will not be read.
+
+Every message reaches its recipient as conversation input, and a recipient
+without a live turn gets a new turn that begins with it. That turn is recorded
+as started by agent mail, with the first message that started it, and appends
+no user message: the model reads the mail as a tool result labelled with its
+origin, which is the user, an agent, or Quip. The result of `agent_send` begins
+with what acceptance decided, for example `Sent.` when the message starts a
+turn, `Sent. Builder sees it before its next model request.`, `Sent and
+deferred until 2026-12-09 20:15:02 UTC (rate limit).`, or `Sent and held: ...`
+when the recipient's chat is paused by the user, blocked or interrupted, or the
+engine is stopped. Mail to a paused or finished child, or to a child below a
+paused chat, waits for the child's next turn, and the result says so.
 
 A running recipient reads mail in its next model request. Mail accepted during
 a tool group is in the request after that group, and mail accepted while the
@@ -739,28 +753,51 @@ group that registers an `agent_wait`, continues the same run: the next request
 carries it after that response or group, and the wait stays registered. An
 answer wait ends once its session reads the answer, so a run that reads the
 answer before it ends finishes as usual instead of waking again with nothing
-new to read. The run ends only when no queued input and no unread mail remain, in one journal
-transaction, so a message accepted as the run ends either reaches that run or
-arrives after it, as mail to an idle session. A pause still ends the run and
-leaves the mail for the turn that resumes it.
+new to read. The run ends only when no queued input and no unread mail that
+would continue it remain, in one journal transaction, so a message accepted as
+the run ends either reaches that run or arrives after it, as mail to an idle
+session. A pause still ends the run and leaves the mail for the turn that
+resumes it.
 
 One request reads at most 64 messages, and at most 512 KiB of them or 20% of
 the model's context window, whichever is smaller. Quip measures the window with
 the same conservative estimate it uses to decide when to compact, so a large
 backlog never pushes the request past its window; the rest is read in later
-requests of the same run. Two agents that only acknowledge each other cannot
-keep a run going: after four continuations in a row that read only `update`
-mail and sent nothing but updates, further updates wait for the session's next
-turn. Any other message, or a continuation that does other work, still
-continues the run and resets the count.
+requests of the same run.
 
-Questions, answers, redirects, and results wake an idle recipient, which reads
-them as part of its next turn. So does any message that replies to a question
-the recipient asked and still waits for. A child that ends its turn with an
-unanswered question it sent does not finish: it waits as `awaiting answer`, and
-the reply wakes it, so it needs no `agent_wait` call. The wait ends with an
-answer, or once the child has read any other message from the question's
-recipient except a further question: guidance the user types into the child's
+Agents that only acknowledge each other cannot keep each other busy. Quip
+counts update-only turns on each parent/child edge: a turn, or a continuation
+of one, that began with mail from the other side, read only updates and status
+mail that no user wrote, and sent at most updates back. After four in a row, on
+either side, updates and status mail on that edge no longer start or continue a
+turn. The recipient reads them at its next turn for another reason, and the
+sender's `agent_send` result says why. A question, answer, redirect or result,
+a message the user writes, or a turn that does other work on the edge resets
+the count, and so does `quip agents SESSION_ID wake AGENT_ID`, or
+`/agents wake AGENT_ID` in the terminal.
+
+Turns that agent mail starts are rate limited per session: each starts at least
+2 seconds after the previous one settled, and at most 240 start in any hour. A
+deferred turn starts when the limit allows, and the sender's result gives the
+time. The limits never drop mail, and mail the user writes is exempt from both.
+
+Quip reports on each child to its parent with `status` mail, written in the
+journal transaction that changes the child: its completion, failure or
+cancellation, a pause by the user or by Quip, and a resume by the user. A
+completion repeats up to 2 KiB of the child's summary, or names the `result`
+message it sent, and shows the `agent_result` call that returns the whole
+result. A child the user resumes also gets a note, which it reads in the turn
+that resumes it. Status mail wakes its recipient like any other message, so a
+parent hears that a child finished even when the child sent no mail, and a
+session woken because its children settled or its wait on a child ended reads
+the report instead of a generic instruction. Models cannot send status mail.
+It may exceed the recipient's limit on unread messages, 256 by default, by 64;
+past that, Quip drops the notice rather than fail the change it reports.
+
+A child that ends its turn with an unanswered question it sent does not finish:
+it waits as `awaiting answer`, and the reply wakes it, so it needs no
+`agent_wait` call. The wait ends with an answer, or once the child has read any
+other message from the question's recipient except a further question: guidance the user types into the child's
 chat, or a parent's update, counts as the reply. The question itself stays open
 for a formal answer. If the question's recipient is cancelled, finished, or
 deleted first, the child is woken with a note naming the questions that will not
@@ -806,6 +843,12 @@ worktree child whose checkout may exist but whose registration did not commit
 (after a restart this includes a spawn that left its workspace to the
 settings), and a `git_integrate` or `git_worktree` call whose Git command may
 have run.
+
+The first delegated agent in a journal advances it to schema 12 and saves a
+verified backup of the previous schema; a journal that already has agents takes
+the same step when the daemon opens it. Use a schema 12 binary when rolling
+back a daemon that has done so. Status mail, delivery decisions and run origins
+use local protocol 4, so run `quip restart` after updating.
 
 ### Terminal controls
 
