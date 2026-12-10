@@ -472,6 +472,87 @@ fn doctor_reports_claude_as_notices_unless_it_is_on() {
     assert_eq!(on[2].1, "failed", "{on:?}");
 }
 
+/// A directory name is printed with its control characters escaped, so it
+/// cannot drive the terminal; `--json` escapes them as JSON does.
+#[test]
+fn provider_text_and_doctor_escape_control_characters_in_a_project_path() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+    // An OSC title change and a CSI screen clear.
+    let name = "evil\u{1b}]0;pwned\u{7}\u{1b}[2J";
+    let escaped = r"evil\u{1b}]0;pwned\u{7}\u{1b}[2J";
+    let project = fixture.project.join(name);
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(
+        project.join(".claude/settings.json"),
+        json!({ "env": { "ANTHROPIC_API_KEY": KEY } }).to_string(),
+    )
+    .unwrap();
+    let raw = |output: &Output| {
+        assert_no_secret(output);
+        let text = stdout(output);
+        assert!(
+            !text.contains(['\u{1b}', '\u{7}']),
+            "raw control characters: {text:?}"
+        );
+        text
+    };
+
+    let show = fixture.run(&["provider", "show", "claude", "--cwd", name], &env);
+    assert_eq!(show.status.code(), Some(0), "{show:?}");
+    let text = raw(&show);
+    assert!(
+        text.lines().any(
+            |line| line.starts_with("  project     Project Claude settings in ")
+                && line.ends_with(&format!("/{escaped} are not used by Quip yet"))
+        ),
+        "{text}"
+    );
+
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let check = fixture.run(&["provider", "check", "claude", "--cwd", name], &env);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    assert!(
+        raw(&check).contains(&format!("/{escaped} are not used by Quip yet\n")),
+        "{}",
+        stdout(&check)
+    );
+
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let doctor = fixture
+        .command(&env)
+        .current_dir(&project)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let text = raw(&doctor);
+    assert!(
+        text.lines().any(
+            |line| line.starts_with("[notice] providers.claude.project ")
+                && line.ends_with(&format!("/{escaped} are not used by Quip yet"))
+        ),
+        "{text}"
+    );
+
+    // JSON keeps the name, escaped as JSON.
+    let json = fixture.run(
+        &["provider", "show", "claude", "--cwd", name, "--json"],
+        &env,
+    );
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let notices = value["notices"].as_array().unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.as_str().unwrap().contains(name)),
+        "{notices:?}"
+    );
+}
+
 /// `--session` reads what the daemon resolved for that chat.
 #[test]
 fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat() {

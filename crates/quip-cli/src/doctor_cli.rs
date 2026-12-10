@@ -85,13 +85,14 @@ impl Report {
                 "Quip {} on {} {}",
                 self.version, self.os, self.architecture
             )?;
+            // A detail can name a path or carry an error's text.
             for item in &self.checks {
                 writeln!(
                     output,
                     "[{}] {}  {}",
                     item.status.label(),
                     item.name,
-                    item.detail
+                    crate::terminal_safe(&item.detail)
                 )?;
             }
         }

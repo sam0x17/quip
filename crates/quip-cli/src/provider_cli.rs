@@ -5,7 +5,8 @@
 //! shell's environment and working directory, which is what a chat started
 //! there sees. With `--session`, the daemon reports what that chat
 //! resolved. Output holds labels only: variable and header names, settings
-//! layers, paths and hosts, never a value.
+//! layers, paths and hosts, never a value. Text output escapes control
+//! characters, since a path or a settings error can carry them.
 
 use crate::exit::{CliExit, ExitCode};
 use clap::{Subcommand, ValueEnum};
@@ -314,20 +315,24 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
             "not enabled".into(),
         ],
     ];
-    print!("{}", table(&rows));
-    Ok(())
+    write_text(&table(&rows))
 }
 
-/// Columns separated by two spaces, the last unpadded.
+/// Columns separated by two spaces, the last unpadded. Cells are escaped
+/// before they are measured.
 fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let rows: Vec<[String; N]> = rows
+        .iter()
+        .map(|row| row.clone().map(|cell| crate::terminal_safe(&cell)))
+        .collect();
     let mut widths = [0; N];
-    for row in rows {
+    for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
         }
     }
     let mut text = String::new();
-    for row in rows {
+    for row in &rows {
         let mut line = String::new();
         for (index, (cell, width)) in row.iter().zip(widths).enumerate() {
             if index + 1 == N {
@@ -440,7 +445,10 @@ fn model_lines(models: &[ModelLine<'_>]) -> String {
     if models.is_empty() {
         return "  models      none\n".into();
     }
-    let rows: Vec<[String; 6]> = models.iter().map(ModelLine::cells).collect();
+    let rows: Vec<[String; 6]> = models
+        .iter()
+        .map(|model| model.cells().map(|cell| crate::terminal_safe(&cell)))
+        .collect();
     let mut widths = [0; 6];
     for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {
@@ -570,7 +578,7 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
                 text.push_str(&field("notice", &notice.text));
             }
         }
-        write_stdout(&text)?;
+        write_text(&text)?;
     }
     if report.verdict == ClaudeVerdict::Ready {
         Ok(())
@@ -679,7 +687,7 @@ async fn show_session(paths: &RuntimePaths, session_id: SessionId, json: bool) -
         if status.state == ProviderState::Ready {
             text.push_str(&model_lines(&models));
         }
-        write_stdout(&text)?;
+        write_text(&text)?;
     }
     if status.state == ProviderState::Ready {
         Ok(())
@@ -893,7 +901,7 @@ async fn check(paths: &RuntimePaths, cwd: Option<PathBuf>) -> Result<()> {
     for check in &checks {
         text.push_str(&check_line(check));
     }
-    write_stdout(&text)?;
+    write_text(&text)?;
     let (code, message) = match outcome {
         Outcome::Ok => return Ok(()),
         Outcome::Unusable => (ExitCode::Blocked, "Claude is not usable"),
@@ -920,6 +928,12 @@ fn print_json(value: &Value) -> Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     write_stdout(&text)
+}
+
+/// Human output, with control characters escaped (`crate::terminal_safe`):
+/// a path, a settings error or a daemon's label must not drive the terminal.
+fn write_text(text: &str) -> Result<()> {
+    write_stdout(&crate::terminal_safe(text))
 }
 
 fn write_stdout(text: &str) -> Result<()> {
@@ -957,6 +971,12 @@ mod tests {
             table(&rows),
             "provider  status  detail\nclaude    ready   API key\n"
         );
+        // A control character is escaped, and the column fits the escape.
+        let rows = [
+            ["a\u{1b}b", "c"].map(String::from),
+            ["d", "e"].map(String::from),
+        ];
+        assert_eq!(table(&rows), "a\\u{1b}b  c\nd         e\n");
     }
 
     #[test]
