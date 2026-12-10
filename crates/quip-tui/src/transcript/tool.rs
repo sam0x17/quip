@@ -5,6 +5,7 @@ use super::{
     group::CallView,
     json_preview, sanitize,
 };
+use quip_types::{ToolState, ToolSummary};
 use ratatui::{
     style::{Modifier, Style},
     text::Span,
@@ -16,14 +17,16 @@ const FAILED: &str = "Diff unavailable: the daemon could not send it";
 
 /// A Pi tool box: a separator row, then a padded box of the title and body.
 /// A settled edit's body is its diff, as in Pi, whatever `expanded` says. A
-/// call whose outcome is unknown is an error box, followed by the command
-/// that settles it.
+/// call whose outcome is unknown, which only a call with facts can be, is an
+/// error box followed by a line on settling it; `ephemeral` says whether the
+/// chat is.
 pub(super) fn render_tool(
     rows: &mut Rows,
     width: u16,
     view: &CallView<'_>,
     expanded: bool,
     diff: Option<&EditDiff>,
+    ephemeral: bool,
 ) {
     let CallView {
         name,
@@ -132,20 +135,31 @@ pub(super) fn render_tool(
         rows.region(start + 2..rows.pushed - 1, true, Item::Tool(id.clone()));
     }
     if let Some(summary) = summary.filter(|_| unknown) {
-        let hint = match summary.run_id {
-            Some(run) => format!(
-                "Outcome unknown. Check the effect, then settle it: quip run reconcile-effect {run} {} succeeded|failed",
-                summary.tool_id
-            ),
-            None => "Outcome unknown. Check the effect, then settle it with quip run reconcile-effect; quip run uncertain-effects lists the IDs".to_owned(),
-        };
         rows.padded(
-            &hint,
+            &unknown_hint(summary, ephemeral),
             width,
             crate::palette::role("dim"),
             Style::default(),
             true,
         );
+    }
+}
+
+/// How to settle an unknown outcome. `quip run reconcile-effect` settles
+/// only an ephemeral chat's call whose outcome is still unknown: it reads the
+/// ephemeral effects, not a saved chat's calls, and a call settled with an
+/// unknown effect, such as a command that timed out, has nothing left to
+/// settle. Otherwise the line only says to check the effect.
+fn unknown_hint(summary: &ToolSummary, ephemeral: bool) -> String {
+    if !ephemeral || summary.state != ToolState::OutcomeUnknown {
+        return "Outcome unknown. Check the effect before you continue.".into();
+    }
+    match summary.run_id {
+        Some(run) => format!(
+            "Outcome unknown. Check the effect, then settle it: quip run reconcile-effect {run} {} succeeded|failed",
+            summary.tool_id
+        ),
+        None => "Outcome unknown. Check the effect, then settle it with quip run reconcile-effect; quip run uncertain-effects lists the IDs".into(),
     }
 }
 

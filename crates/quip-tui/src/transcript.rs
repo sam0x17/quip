@@ -259,6 +259,9 @@ pub(crate) struct Transcript {
     collapse: Collapse,
     /// Display facts of the window's calls, by call ID.
     summaries: HashMap<String, ToolSummary>,
+    /// Whether the chat is ephemeral, whose unknown outcomes the command
+    /// line can settle.
+    ephemeral: bool,
     /// Rows of the pieces the last `rows` call drew.
     cache: group::Cache,
 }
@@ -282,6 +285,7 @@ impl Default for Transcript {
             // Pi 1.8's transcript until the app applies the appearance.
             collapse: Collapse::none(),
             summaries: HashMap::new(),
+            ephemeral: false,
             cache: group::Cache::default(),
         }
     }
@@ -390,6 +394,14 @@ impl Transcript {
         }
     }
 
+    /// Set whether the attached chat is ephemeral.
+    pub(crate) fn set_ephemeral(&mut self, ephemeral: bool) {
+        if self.ephemeral != ephemeral {
+            self.ephemeral = ephemeral;
+            self.cached_width = None;
+        }
+    }
+
     /// Call IDs of the window's edits that succeeded and are drawn in Pi's
     /// box, which shows the diff, newest first. An edit on a change row
     /// needs only its counts.
@@ -488,7 +500,7 @@ impl Transcript {
             result: None,
             summary: None,
         };
-        render_tool(&mut rows, width, &call, self.tools, None);
+        render_tool(&mut rows, width, &call, self.tools, None, false);
         rows.finish(width)
     }
 
@@ -887,7 +899,7 @@ impl Entry {
                     result: Some(self),
                     summary: None,
                 };
-                render_tool(rows, width, &call, display.tools, None);
+                render_tool(rows, width, &call, display.tools, None, false);
             }
             EntryKind::Shell(card) => card.render(rows, width, display.tools, ' '),
         }

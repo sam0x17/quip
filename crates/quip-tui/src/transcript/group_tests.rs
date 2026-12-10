@@ -570,7 +570,8 @@ fn rows_without_facts_leave_out_counts_and_unknown_exits_stay_boxes() {
 
 /// TX-10: failures, refusals, cancellations, unknown outcomes and
 /// interrupted output are Pi's error boxes and lines with every switch on.
-/// An unknown outcome names the command that settles it.
+/// An unknown outcome says how to settle it: in an ephemeral chat whose call
+/// is still unknown, with the command that does; otherwise by checking it.
 #[test]
 fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
     let mut chat = Chat::default();
@@ -592,6 +593,12 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         .result("p1", "Permission denied: writes outside the project", true)
         .assistant(vec![bash("x1", "make deploy")])
         .result("x1", "Cancelled by the user.", true)
+        .assistant(vec![bash("t1", "sleep 30")])
+        .result(
+            "t1",
+            "Command timed out after 1 seconds; partial external effects may require reconciliation.",
+            true,
+        )
         .assistant(vec![bash("u1", "make migrate")]);
     chat.push(NodePayload::InterruptedAssistant {
         run_id: run,
@@ -614,6 +621,13 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         exit_code: None,
         ..summary("x1", "bash")
     })
+    // A command that timed out is settled, with an unknown effect.
+    .fact(ToolSummary {
+        is_error: Some(true),
+        uncertain: true,
+        exit_code: Some(137),
+        ..summary("t1", "bash")
+    })
     .fact(unknown);
     let mut transcript = chat.transcript(Appearance::default());
     let rows = text(&mut transcript, 200);
@@ -624,16 +638,33 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         " Permission denied: writes outside the project",
         " $ make deploy",
         " Cancelled by the user.",
+        " $ sleep 30",
         " $ make migrate",
         " Interrupted assistant output (not executed)",
         " Unexecuted tool fragment: bash",
     ] {
         assert!(rows.contains(&row.into()), "{row:?} in {rows:#?}");
     }
-    let hint = format!(
+    // A saved chat's call cannot be settled from the command line.
+    let check = " Outcome unknown. Check the effect before you continue.";
+    assert_eq!(
+        rows.iter().filter(|row| *row == check).count(),
+        2,
+        "{rows:#?}"
+    );
+    assert!(!rows.iter().any(|row| row.contains("reconcile")));
+    // An ephemeral chat's call that is still unknown can.
+    transcript.set_ephemeral(true);
+    let rows = text(&mut transcript, 200);
+    let settle = format!(
         " Outcome unknown. Check the effect, then settle it: quip run reconcile-effect {run} {tool} succeeded|failed"
     );
-    assert!(rows.contains(&hint), "{rows:#?}");
+    assert!(rows.contains(&settle), "{rows:#?}");
+    assert_eq!(
+        rows.iter().filter(|row| *row == check).count(),
+        1,
+        "{rows:#?}"
+    );
     // The unknown call's box has the error background.
     let error = Style::new().bg(Color::Red);
     transcript.set_theme(TranscriptTheme {
@@ -647,6 +678,58 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         .unwrap()
         .clone();
     assert_eq!(title.style, error);
+}
+
+/// With every switch off the boxes are Pi 1.8's, which has no unknown
+/// outcome: the facts change nothing, so a call without a result is Pi's
+/// pending box and no line follows a box.
+#[test]
+fn unknown_outcomes_are_pi_boxes_with_every_switch_off() {
+    let mut chat = Chat::default();
+    chat.user("Go.")
+        .assistant(vec![bash("t1", "sleep 30")])
+        .result("t1", "Command timed out after 1 seconds.", true)
+        .assistant(vec![bash("u1", "make migrate")]);
+    chat.fact(ToolSummary {
+        is_error: Some(true),
+        uncertain: true,
+        exit_code: Some(137),
+        ..summary("t1", "bash")
+    })
+    .fact(ToolSummary {
+        state: ToolState::OutcomeUnknown,
+        is_error: None,
+        uncertain: true,
+        ..summary("u1", "bash")
+    });
+    let theme = TranscriptTheme {
+        tool_pending: Style::new().bg(Color::Blue),
+        tool_error: Style::new().bg(Color::Red),
+        ..TranscriptTheme::default()
+    };
+    let mut pi = chat.transcript(Appearance::pi());
+    let mut without_facts = Chat {
+        nodes: chat.nodes.clone(),
+        summaries: HashMap::new(),
+    }
+    .transcript(Appearance::pi());
+    for ephemeral in [false, true] {
+        for transcript in [&mut pi, &mut without_facts] {
+            transcript.set_ephemeral(ephemeral);
+            transcript.set_theme(theme);
+        }
+        let rows = pi.rows(120).to_vec();
+        assert_eq!(rows, without_facts.rows(120));
+        assert!(!rows.iter().any(|row| row.to_string().contains("Outcome")));
+        let title = |command: &str| {
+            rows.iter()
+                .find(|row| row.to_string().trim_end() == format!(" $ {command}"))
+                .unwrap()
+                .style
+        };
+        assert_eq!(title("make migrate"), theme.tool_pending);
+        assert_eq!(title("sleep 30"), theme.tool_error);
+    }
 }
 
 /// Consecutive edits of one path share a row; reads count distinct paths;

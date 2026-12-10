@@ -39,11 +39,14 @@ pub(super) enum Piece {
         absorb: bool,
         levels: Vec<bool>,
     },
-    /// One call in Pi's tool box.
+    /// One call in Pi's tool box. `ephemeral`: the call's outcome is
+    /// unknown and the chat is ephemeral, which changes how the box says to
+    /// settle it.
     Box {
         call: Call,
         expanded: bool,
         diff: Option<EditDiff>,
+        ephemeral: bool,
     },
     /// Consecutive read, search, list, web, shell and other calls on one row.
     /// `spaced`: a blank row separates it from what is above.
@@ -458,15 +461,17 @@ impl Transcript {
             };
             let shape = view.shape(self.collapse, self.tools);
             // A box shows facts only for an unknown outcome, so a fact
-            // arriving draws no box again.
-            let summary = summary.filter(|_| shape != Shape::Box || view.unknown());
+            // arriving draws no box again. With every switch off the box is
+            // Pi's, which has no such outcome.
+            let unknown = view.unknown() && self.collapse != Collapse::none();
+            let summary = summary.filter(|_| shape != Shape::Box || unknown);
             let call = Call {
                 node: entry.id,
                 section: section_index,
                 result: result.map(|entry| entry.id),
                 summary: summary.cloned(),
             };
-            calls.push((call, shape, view.kind(), preview));
+            calls.push((call, shape, view.kind(), preview, unknown));
         }
         let levels = entry.levels(display);
         let absorb = !entry.thinking_open(display)
@@ -480,7 +485,7 @@ impl Transcript {
                 levels,
             });
         }
-        for (call, shape, kind, preview) in calls {
+        for (call, shape, kind, preview, unknown) in calls {
             match shape {
                 Shape::Activity => grouping.run.push(call),
                 Shape::Change => {
@@ -515,6 +520,7 @@ impl Transcript {
                         call,
                         expanded,
                         diff,
+                        ephemeral: unknown && self.ephemeral,
                     });
                 }
             }
@@ -595,9 +601,17 @@ impl Transcript {
                 call,
                 expanded,
                 diff,
+                ephemeral,
             } => {
                 if let Some(view) = self.call_view(call, index) {
-                    render_tool(&mut rows, width, &view, *expanded, diff.as_ref());
+                    render_tool(
+                        &mut rows,
+                        width,
+                        &view,
+                        *expanded,
+                        diff.as_ref(),
+                        *ephemeral,
+                    );
                 }
             }
             Piece::Activity { calls, spaced } | Piece::Change { calls, spaced } => {

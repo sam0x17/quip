@@ -841,8 +841,14 @@ the switches say: failed calls other than a shell command's exit, including
 refusals and cancellations; a command whose exit is not known; a call that is
 still running; agent tools and `propose_plan`, until their rows are built
 (batch T4); and every call while Ctrl-O is on. A call whose outcome is unknown
-is an error box followed by the command that settles it, `quip run
-reconcile-effect RUN_ID TOOL_ID succeeded|failed`.
+is an error box followed by a dim line. In an ephemeral chat whose call is
+still unknown, that line names the command that settles it, `quip run
+reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
+ephemeral chats' effects. A saved chat's call has no such command yet, and a
+call settled with an unknown effect, such as a command that timed out, has
+nothing left to settle, so for those the line says to check the effect before
+you continue. With every switch off, as in the `Pi 1.8` preset, the call is
+Pi's box as Pi draws it, with no line.
 
 The rows are drawn from pieces. A grouping pass, which reads no Markdown and
 wraps nothing, turns the window's entries into pieces: an entry's text, a
@@ -1113,8 +1119,8 @@ page before it draws the page. On a refresh it asks again, at most once a
 second, for calls that were cut, refused as busy or not yet settled, and for
 calls without a result while the chat has a run. The terminal draws the facts
 on compact rows and uses an edit's facts to fetch its patch. A summary also
-names the run that made the call, so the hint for an unknown outcome can name
-the command that settles it. The tests are in
+names the run that made the call, so in an ephemeral chat the line under an
+unknown outcome can name the command that settles it. The tests are in
 `crates/quip-store/tests/tool_summaries.rs`,
 `crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
 `--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.

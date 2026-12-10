@@ -870,6 +870,7 @@ impl App {
                     self.extension_running = None;
                 }
                 self.ephemeral = ephemeral;
+                self.transcript.set_ephemeral(ephemeral);
                 self.shells.clear();
                 self.resources = ResourceInventory::default();
                 self.input.menu.set_templates(&[]);
@@ -1396,6 +1397,7 @@ impl App {
             self.transcript.clear_notices();
             self.editor = Editor::new();
             self.ephemeral = false;
+            self.transcript.set_ephemeral(false);
             self.git_branch = None;
             self.older = false;
             self.scroll.scroll_to_end();
@@ -2862,6 +2864,62 @@ mod tests {
             app.tool_summaries.keys().collect::<Vec<_>>(),
             [&"c".to_owned()]
         );
+    }
+
+    /// Only an ephemeral chat's unknown outcome names `quip run
+    /// reconcile-effect`, which reads ephemeral effects only.
+    #[test]
+    fn an_unknown_outcome_names_the_reconcile_command_only_in_an_ephemeral_chat() {
+        let existing = attached();
+        let session = existing.session.unwrap();
+        let branch = existing.branch.unwrap();
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = vec![ContentBlock::ToolCall {
+            call_id: "u1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "make migrate"}),
+        }];
+        let node = ConversationNode {
+            id: NodeId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            parent: None,
+            payload: NodePayload::Message(message),
+            created_at: 1,
+        };
+        let summary = ToolSummary {
+            call_id: "u1".into(),
+            tool_id: ToolInvocationId::new(),
+            run_id: Some(RunId::new()),
+            name: "bash".into(),
+            state: ToolState::OutcomeUnknown,
+            is_error: None,
+            uncertain: true,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+        };
+        let mut app = App::default();
+        for ephemeral in [true, false, true] {
+            app.update(Update::Attached {
+                ephemeral,
+                session: Box::new(session.clone()),
+                branch: branch.clone(),
+                nodes: vec![node.clone()],
+                run: None,
+                summaries: vec![summary.clone()],
+            });
+            let shown = drawn_screen(&mut app, 200, 24);
+            assert!(shown.contains("Outcome unknown."), "{shown}");
+            assert_eq!(
+                shown.contains("quip run reconcile-effect"),
+                ephemeral,
+                "{shown}"
+            );
+        }
     }
 
     #[test]
