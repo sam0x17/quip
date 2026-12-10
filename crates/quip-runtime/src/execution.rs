@@ -250,6 +250,8 @@ pub(crate) struct Supervisor {
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
+    /// Notified when a turn adds a chat to the MCP or extension table.
+    tool_signal: Arc<tokio::sync::Notify>,
     coordination: Arc<agents::Coordination>,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
@@ -279,6 +281,7 @@ impl Supervisor {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
         let tools = Arc::new(NativeTools::new());
+        let tool_signal = Arc::new(tokio::sync::Notify::new());
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             environments: EnvironmentStore::open(&paths.state)?,
@@ -300,8 +303,9 @@ impl Supervisor {
                 .clone()
                 .map(|browser| Browsers::new(browser, paths, config.agents_from_settings))
                 .transpose()?,
-            mcp: McpServers::new(paths, config.agents_from_settings)?,
-            extensions: Extensions::new(paths, config.agents_from_settings)?,
+            mcp: McpServers::new(paths, config.agents_from_settings, tool_signal.clone())?,
+            extensions: Extensions::new(paths, config.agents_from_settings, tool_signal.clone())?,
+            tool_signal,
             config,
             journal,
             active: HashMap::new(),
@@ -340,6 +344,13 @@ impl Supervisor {
         self.browsers.as_ref().is_some_and(Browsers::has_sessions)
             || self.mcp.has_chats()
             || self.extensions.has_chats()
+    }
+
+    /// Notified when a turn adds a chat to the MCP or extension table, from
+    /// its own task, so the daemon evaluates [`Supervisor::has_tool_sessions`]
+    /// again.
+    pub fn tool_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.tool_signal.clone()
     }
 
     pub fn reap_tool_sessions(&mut self) {

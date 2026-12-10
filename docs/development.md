@@ -310,7 +310,8 @@ bearer credentials. Each enabled server gets its own connection per root chat.
 approve a server and `quip mcp status notes` to inspect its connections and last
 error. Enabling a server needs no new turn: running chats offer its tools from
 their next model request. `quip mcp disable notes` applies at the next dispatch
-check. A request already admitted can finish within its deadline.
+check and closes the server's connections within seconds, also during a turn.
+A request already admitted can finish within its deadline.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
 
@@ -342,14 +343,14 @@ Each root chat gets its own process for each enabled extension. Quip starts it
 the first time the chat needs it: when a turn collects tool definitions, or
 when the terminal lists or runs the chat's commands. The process runs in the
 chat's working directory with the chat's captured environment and `PWD`, in its
-own process group. It stops after 60 idle seconds without an active turn, when
-its definition changes or is disabled, or when the daemon stops. A process that
-exits is replaced on the next request. Each process handles one request at a
-time. While a command runs, the chat's model requests still offer that
-extension's tools from its last handshake, and other extensions are not
-delayed; a call to the busy extension waits for the command to finish. An
-extension enabled while a chat's turn runs is offered from that turn's next
-model request.
+own process group. It stops after 60 idle seconds without an active turn,
+within seconds when its definition changes or is disabled, also during a turn,
+or when the daemon stops. A process that exits is replaced on the next request.
+Each process handles one request at a time. While a command runs, the chat's
+model requests still offer that extension's tools from its last handshake, and
+other extensions are not delayed; a call to the busy extension waits for the
+command to finish. An extension enabled while a chat's turn runs is offered
+from that turn's next model request.
 
 Extension tools appear to the model as `ext__<extension>__<tool>`. Like MCP
 tools, they require full agent permissions and are not available to child

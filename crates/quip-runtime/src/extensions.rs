@@ -30,7 +30,7 @@ use quip_types::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -41,7 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex, MutexGuard, Notify, OwnedSemaphorePermit, Semaphore},
     task::{JoinHandle, JoinSet},
 };
 
@@ -106,6 +106,8 @@ pub(crate) struct Extensions {
     settings: SettingsStore,
     agents_from_settings: bool,
     chats: Chats,
+    /// Notified when a turn adds a chat, so the daemon starts its reap tick.
+    added: Arc<Notify>,
     admission: Arc<Semaphore>,
     cleanup: Option<JoinHandle<()>>,
     commands: JoinSet<()>,
@@ -253,6 +255,7 @@ pub(crate) struct ChatScope {
     session: SessionId,
     /// This chat's entry, added the first time it needs a process.
     chat: Arc<OnceLock<Arc<Chat>>>,
+    added: Arc<Notify>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
     admission: Arc<Semaphore>,
@@ -308,12 +311,18 @@ impl Drop for TurnExtensions {
 }
 
 impl Extensions {
-    pub(crate) fn new(paths: &RuntimePaths, agents_from_settings: bool) -> Result<Self> {
+    /// `added` is notified each time a turn adds a chat to the table.
+    pub(crate) fn new(
+        paths: &RuntimePaths,
+        agents_from_settings: bool,
+        added: Arc<Notify>,
+    ) -> Result<Self> {
         Ok(Self {
             settings: SettingsStore::open(&paths.config)
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
             agents_from_settings,
             chats: Chats::default(),
+            added,
             admission: Arc::new(Semaphore::new(MAX_OPEN_PROCESSES)),
             cleanup: None,
             commands: JoinSet::new(),
@@ -381,6 +390,7 @@ impl Extensions {
             chats: self.chats.clone(),
             session,
             chat: Arc::default(),
+            added: self.added.clone(),
             cwd: cwd.to_path_buf(),
             environment: environment.to_vec(),
             admission: self.admission.clone(),
@@ -569,10 +579,17 @@ impl ChatScope {
         }
         let chat = {
             let mut chats = self.chats.lock().expect("extension chats lock");
-            if chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&self.session) {
-                return None;
+            let full = chats.len() >= MAX_TRACKED_CHATS;
+            match chats.entry(self.session) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(_) if full => return None,
+                Entry::Vacant(entry) => {
+                    // A turn adds its chat from its own task, so this wakes
+                    // the daemon's loop to start the reap tick.
+                    self.added.notify_one();
+                    entry.insert(Arc::default()).clone()
+                }
             }
-            chats.entry(self.session).or_default().clone()
         };
         Some(self.chat.get_or_init(|| chat))
     }

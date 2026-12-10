@@ -53,7 +53,7 @@ impl Fixture {
             .initialize(settings)
             .unwrap();
         Self {
-            extensions: Extensions::new(&paths, true).unwrap(),
+            extensions: Extensions::new(&paths, true, Arc::default()).unwrap(),
             directory,
         }
     }

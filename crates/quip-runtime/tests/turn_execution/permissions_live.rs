@@ -1,7 +1,8 @@
 //! A change to the agent permissions in settings reaches the next model
 //! request of a running turn, goal or child, including one queued for the
 //! only inference slot while another chat uses it. So does an MCP server or
-//! extension enabled while a root chat runs.
+//! extension enabled while a root chat runs, and one disabled stops before
+//! the turn ends.
 use super::*;
 use quip_runtime::{
     CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
@@ -382,10 +383,12 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
 const NOTE_TOOL: &str = "mcp__notes__write_note";
 const ECHO_TOOL: &str = "ext__fake__echo";
 
-/// An MCP server with one tool. Started for the chat labelled `queued`, it
-/// creates `queued-started` and answers only once `queued-go` exists, or
-/// after 5 s, so a failed test leaves no process behind.
+/// An MCP server with one tool that writes its PID to `server-pid`. Started
+/// for the chat labelled `queued`, it creates `queued-started` and answers
+/// only once `queued-go` exists, or after 5 s, so a failed test leaves no
+/// process behind.
 const SERVER: &str = r#"
+echo $$ > server-pid
 while IFS= read -r line; do
     field=${line#*\"id\":}
     id=${field%%[!0-9]*}
@@ -406,8 +409,10 @@ while IFS= read -r line; do
 done
 "#;
 
-/// An extension with one tool that speaks just enough of the wire format.
+/// An extension with one tool that speaks just enough of the wire format
+/// and writes its PID to `extension-pid`.
 const EXTENSION: &str = r#"
+echo $$ > extension-pid
 while IFS= read -r line; do
     field=${line#*\"id\":}
     id=${field%%[!0-9]*}
@@ -443,8 +448,8 @@ fn configure_external_tools(fixture: &Fixture, store: &SettingsStore) {
     store.update(&snapshot.stamp, settings).unwrap();
 }
 
-/// Turns on the MCP server and, with `extension`, the extension.
-fn enable_external_tools(store: &SettingsStore, extension: bool) {
+/// Turns the MCP server and the extension on or off.
+fn switch_external_tools(store: &SettingsStore, mcp: bool, extension: bool) {
     let snapshot = store.load().unwrap();
     let mut settings = snapshot.settings;
     settings
@@ -452,11 +457,20 @@ fn enable_external_tools(store: &SettingsStore, extension: bool) {
         .servers
         .get_mut("notes")
         .unwrap()
-        .set_enabled(true);
-    if extension {
-        settings.extensions.0.get_mut("fake").unwrap().enabled = true;
-    }
+        .set_enabled(mcp);
+    settings.extensions.0.get_mut("fake").unwrap().enabled = extension;
     store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// Whether the process whose PID the fixture wrote to `file` still runs.
+fn running(fixture: &Fixture, file: &str) -> bool {
+    let pid = fs::read_to_string(fixture.cwd.join(file)).unwrap();
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
 }
 
 async fn labelled(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
@@ -486,7 +500,7 @@ async fn an_mcp_server_and_an_extension_enabled_mid_turn_reach_the_next_request(
     let run = begin(&mut client, &session).await;
     let (mut call, first) = request(&listener).await;
     assert!(!advertised(&first, NOTE_TOOL) && !advertised(&first, ECHO_TOOL));
-    enable_external_tools(&store, true);
+    switch_external_tools(&store, true, true);
     reply(&mut call, &tool("look", "ls", json!({}))).await;
     let (mut call, second) = request(&listener).await;
     assert!(advertised(&second, NOTE_TOOL), "{second}");
@@ -516,7 +530,7 @@ async fn an_mcp_server_enabled_while_queued_starts_without_the_slot_and_reaches_
     let (mut busy_call, _) = request(&listener).await;
     let run = begin(&mut client, &queued).await;
     queued_for_model(&mut client, run.id).await;
-    enable_external_tools(&store, false);
+    switch_external_tools(&store, true, false);
     say(&mut busy_call, "Done.").await;
 
     let started = fixture.cwd.join("queued-started");
@@ -550,4 +564,51 @@ async fn an_mcp_server_enabled_while_queued_starts_without_the_slot_and_reaches_
         );
     }
     daemon.stop().await;
+}
+
+/// A server or extension disabled while a turn waits for the model stops
+/// within the daemon's reap tick, before the turn ends. The turn added its
+/// chat to the tool table from its own task, with nothing else waking the
+/// daemon.
+async fn a_process_disabled_mid_turn_stops_before_the_turn_ends(extension: bool) {
+    let (tool, pid) = if extension {
+        (ECHO_TOOL, "extension-pid")
+    } else {
+        (NOTE_TOOL, "server-pid")
+    };
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    configure_external_tools(&fixture, &store);
+    switch_external_tools(&store, !extension, extension);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, tool), "{first}");
+    assert!(running(&fixture, pid));
+    switch_external_tools(&store, false, false);
+    timeout(Duration::from_secs(5), async {
+        while running(&fixture, pid) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the disabled process stops while the turn waits for the model");
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_mcp_server_disabled_mid_turn_stops_before_the_turn_ends() {
+    a_process_disabled_mid_turn_stops_before_the_turn_ends(false).await;
+}
+
+#[tokio::test]
+async fn an_extension_disabled_mid_turn_stops_before_the_turn_ends() {
+    a_process_disabled_mid_turn_stops_before_the_turn_ends(true).await;
 }

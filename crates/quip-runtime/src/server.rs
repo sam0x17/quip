@@ -228,6 +228,7 @@ async fn serve_inner(
             supervisor.recover_goals().await?;
         }
         let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
+        let tool_signal = supervisor.as_ref().map(Supervisor::tool_signal);
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let staging = crate::transfer::prepare_staging(&paths.state)?;
@@ -347,6 +348,10 @@ async fn serve_inner(
                 _ = tool_reap.tick(), if supervisor.as_ref().is_some_and(Supervisor::has_tool_sessions) => {
                     supervisor.as_mut().expect("enabled supervisor").reap_tool_sessions();
                 },
+                // A turn added a chat to a tool table: the guard above is
+                // evaluated again, so the tick runs while that chat has one.
+                () = async { tool_signal.as_ref().expect("enabled supervisor").notified().await },
+                    if tool_signal.is_some() => {},
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };

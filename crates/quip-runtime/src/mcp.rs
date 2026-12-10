@@ -12,14 +12,14 @@ use quip_tools::{
 use quip_types::{McpServerStatus, RunLease, SessionId, ToolDefinition};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, Mutex as SyncMutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
@@ -41,6 +41,8 @@ pub(crate) struct McpServers {
     settings: SettingsStore,
     agents_from_settings: bool,
     chats: Chats,
+    /// Notified when a turn adds a chat, so the daemon starts its reap tick.
+    added: Arc<Notify>,
     server_admission: Arc<Semaphore>,
     cleanup: Option<JoinHandle<()>>,
 }
@@ -77,18 +79,25 @@ struct TurnTools {
     /// This chat's entry, added the first time a definition list finds a
     /// server enabled.
     chat: OnceLock<Arc<Chat>>,
+    added: Arc<Notify>,
     lease: RunLease,
     environment: Vec<(OsString, OsString)>,
     server_admission: Arc<Semaphore>,
 }
 
 impl McpServers {
-    pub(crate) fn new(paths: &RuntimePaths, agents_from_settings: bool) -> Result<Self> {
+    /// `added` is notified each time a turn adds a chat to the table.
+    pub(crate) fn new(
+        paths: &RuntimePaths,
+        agents_from_settings: bool,
+        added: Arc<Notify>,
+    ) -> Result<Self> {
         let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
         Ok(Self {
             settings,
             agents_from_settings,
             chats: Chats::default(),
+            added,
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
             cleanup: None,
         })
@@ -110,6 +119,7 @@ impl McpServers {
             chats: self.chats.clone(),
             session,
             chat: OnceLock::new(),
+            added: self.added.clone(),
             lease,
             environment: environment.to_vec(),
             server_admission: self.server_admission.clone(),
@@ -216,10 +226,17 @@ impl TurnTools {
         }
         let chat = {
             let mut chats = self.chats.lock().expect("MCP chats lock");
-            if chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&self.session) {
-                return None;
+            let full = chats.len() >= MAX_TRACKED_CHATS;
+            match chats.entry(self.session) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(_) if full => return None,
+                Entry::Vacant(entry) => {
+                    // A turn adds its chat from its own task, so this wakes
+                    // the daemon's loop to start the reap tick.
+                    self.added.notify_one();
+                    entry.insert(Arc::default()).clone()
+                }
             }
-            chats.entry(self.session).or_default().clone()
         };
         Some(self.chat.get_or_init(|| chat))
     }

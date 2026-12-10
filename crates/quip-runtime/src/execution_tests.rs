@@ -595,9 +595,19 @@ fn image_token_estimates_follow_the_backend_quip_manages() {
     );
 }
 
+/// Whether `signal` holds a notification, which this takes.
+async fn take_notification(signal: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        biased;
+        () = signal.notified() => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
 /// A root chat's MCP and extension adapters exist with nothing enabled, but
 /// add the chat to the daemon's tables, which keep its reap tick running,
-/// only once a definition list finds a server or extension enabled.
+/// only once a definition list finds a server or extension enabled. Each
+/// addition wakes the daemon's loop, since a turn adds it from its own task.
 #[tokio::test]
 async fn root_chats_join_the_tool_tables_only_once_something_is_enabled() {
     use crate::settings::{ExtensionSettings, McpServerSettings};
@@ -652,6 +662,8 @@ done
         assert_eq!(tools.revision(), None);
     }
     assert!(!fixture.supervisor.has_tool_sessions());
+    let signal = fixture.supervisor.tool_signal();
+    assert!(!take_notification(&signal).await);
 
     let mut settings = crate::Settings::default();
     settings.mcp.servers.insert(
@@ -693,12 +705,20 @@ done
         ["mcp__notes__write_note"]
     );
     assert!(fixture.supervisor.mcp.has_chats());
+    assert!(take_notification(&signal).await, "the MCP entry");
     assert!(!fixture.supervisor.extensions.has_chats());
     assert_eq!(
         names(extensions.definitions(&cancellation).await),
         ["ext__fake__echo"]
     );
     assert!(fixture.supervisor.extensions.has_chats());
+    assert!(take_notification(&signal).await, "the extension entry");
+    mcp.definitions(&cancellation).await;
+    extensions.definitions(&cancellation).await;
+    assert!(
+        !take_notification(&signal).await,
+        "a chat already in the table"
+    );
 
     drop((mcp, extensions));
     fixture.supervisor.mcp.shutdown().await.unwrap();
