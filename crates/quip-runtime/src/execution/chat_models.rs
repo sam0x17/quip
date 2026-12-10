@@ -461,7 +461,7 @@ impl InferenceRouter for ChatInference {
                 Some(managed) => {
                     let Some(route) = managed.route_model(session, run, private, &model.id).await
                     else {
-                        return Ok(None);
+                        return Ok(None.into());
                     };
                     route
                 }
@@ -479,6 +479,7 @@ impl InferenceRouter for ChatInference {
                         gate: None,
                         reasoning,
                         context_tokens: None,
+                        policy: None,
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
                     }
@@ -488,7 +489,7 @@ impl InferenceRouter for ChatInference {
             route.context_tokens = preferences
                 .context_tokens
                 .map(|_| self.context.effective(preferences.context_tokens));
-            Ok(Some(route))
+            Ok(Some(route).into())
         })
     }
 }

@@ -14,7 +14,7 @@ pub mod pi;
 pub(crate) mod stored;
 mod system;
 
-pub use estimate::{ContextEstimator, LocalEstimator};
+pub use estimate::{ContextEstimator, ExternalChatState, ExternalEstimator, LocalEstimator};
 pub use groups::MessageGroup;
 pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
 pub use notices::ImportNotice;

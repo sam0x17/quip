@@ -3,7 +3,7 @@ use quip_agent::{
     bridge::ProviderSummarizer,
     compaction::{self, CompactionReason},
     context::{ContextEstimator, LocalEstimator},
-    executor::{ImageSizes, InferenceRouter, LoadedContext, context_costs, load_context},
+    executor::{ImageSizes, InferenceRouter, LoadedContext, Routing, context_costs, load_context},
 };
 use quip_store::Store;
 use std::collections::VecDeque;
@@ -371,8 +371,16 @@ impl Supervisor {
             let route = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(summary_cancelled()),
-                route = inference.route(session, None, private) => route.map_err(store_error)?.ok_or_else(engine_disabled)?,
+                route = inference.route(session, None, private) => match route.map_err(store_error)? {
+                    Routing::Ready(route) => *route,
+                    Routing::Blocked(reason) => return Err(protocol(ErrorCode::Busy, reason)),
+                },
             };
+            // An external model's route carries its own policy (EP §5.7).
+            let policy = route.policy.map_or(policy, |mut routed| {
+                routed.replay_thinking = policy.replay_thinking;
+                routed
+            });
             let (provider, estimator, permit, gate, revoked, _assignment) = (
                 route.provider,
                 route.estimator,

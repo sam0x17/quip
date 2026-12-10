@@ -35,6 +35,12 @@ const SUMMARY_FRAME_TOKENS: u64 = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EstimateMethod {
     ConservativeUtf8BytesPlusOneEighth,
+    /// An external model's usage for an earlier request with the same
+    /// prefix, plus a counter over the messages after it (EP §5.5).
+    Anchored,
+    /// A destination counter over the whole request, such as
+    /// [`quip_types::TokenCounter::ClaudeEstimate`].
+    Counter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,11 +51,30 @@ pub struct TokenEstimate {
 
 impl TokenEstimate {
     pub(crate) fn new(tokens: u64) -> Self {
-        Self {
-            tokens,
-            method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
-        }
+        Self::with_method(tokens, EstimateMethod::ConservativeUtf8BytesPlusOneEighth)
     }
+
+    pub const fn with_method(tokens: u64, method: EstimateMethod) -> Self {
+        Self { tokens, method }
+    }
+}
+
+fn system_prompt_bytes(system: &SystemState) -> u64 {
+    system.content.len() as u64
+        + system
+            .sections
+            .iter()
+            .map(|(_, value)| value.len() as u64 + 2)
+            .sum::<u64>()
+}
+
+fn tool_bytes(tool: &quip_types::ToolDefinition) -> u64 {
+    tool.name.len() as u64
+        + tool.description.len() as u64
+        + 64
+        + Fragments::json(&tool.parameters)
+            .map(|piece| piece.byte_length())
+            .sum::<u64>()
 }
 
 fn byte_tokens(bytes: u64) -> u64 {
@@ -81,28 +106,35 @@ impl FixedContextCosts {
             .saturating_add(self.other)
     }
 
-    pub fn from_system(system: &SystemState, image_tokens: u64, other_tokens: u64) -> Self {
-        let prompt_bytes = system.content.len() as u64
-            + system
-                .sections
-                .iter()
-                .map(|(_, value)| value.len() as u64 + 2)
-                .sum::<u64>();
+    /// The system prompt and tool schemas of `system` under a destination
+    /// counter, from the same bytes as [`Self::from_system`]: the prompt as
+    /// one message and each tool schema as one tool block.
+    pub fn from_system_counted(system: &SystemState, counter: quip_types::TokenCounter) -> Self {
+        use crate::context::counters::{count_bytes, framing};
         let tools = system
             .tools
             .iter()
             .map(|tool| {
-                let bytes = tool.name.len() as u64
-                    + tool.description.len() as u64
-                    + 64
-                    + Fragments::json(&tool.parameters)
-                        .map(|piece| piece.byte_length())
-                        .sum::<u64>();
-                byte_tokens(bytes)
+                count_bytes(counter, tool_bytes(tool)).saturating_add(framing(counter, 0, 1))
             })
             .fold(0_u64, u64::saturating_add);
         Self {
-            system_prompt: byte_tokens(prompt_bytes).saturating_add(32),
+            system_prompt: count_bytes(counter, system_prompt_bytes(system))
+                .saturating_add(framing(counter, 1, 0)),
+            tool_schemas: tools,
+            images: 0,
+            other: 0,
+        }
+    }
+
+    pub fn from_system(system: &SystemState, image_tokens: u64, other_tokens: u64) -> Self {
+        let tools = system
+            .tools
+            .iter()
+            .map(|tool| byte_tokens(tool_bytes(tool)))
+            .fold(0_u64, u64::saturating_add);
+        Self {
+            system_prompt: byte_tokens(system_prompt_bytes(system)).saturating_add(32),
             tool_schemas: tools,
             images: image_tokens,
             other: other_tokens,
@@ -212,6 +244,24 @@ impl CompactionPolicy {
             minimum_chunk_bytes: usize::try_from((context_window / 256).clamp(1, 4_096))
                 .unwrap_or(4_096),
         })
+    }
+
+    /// The policy for an external model (EP §5.7): [`Self::for_capacity`]'s
+    /// output reserve, with the compaction trigger at the provider CLI's own
+    /// threshold when that is lower. `cli_trigger` is where the CLI compacts
+    /// at this window (Claude Code: the window less 33,000 tokens); the
+    /// trigger never leaves less than the output reserve.
+    pub fn for_external(
+        context_window: u64,
+        provider_max_output_tokens: u64,
+        cli_trigger: u64,
+    ) -> Result<Self, CompactionError> {
+        let mut policy = Self::for_capacity(context_window, provider_max_output_tokens)?;
+        let trigger = cli_trigger
+            .min(context_window.saturating_sub(policy.output_tokens))
+            .max(1);
+        policy.reserve_tokens = context_window - trigger;
+        Ok(policy)
     }
 
     pub fn mac_qwen() -> Self {

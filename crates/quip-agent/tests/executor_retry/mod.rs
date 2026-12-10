@@ -196,7 +196,7 @@ impl InferenceRouter for ScriptedRouter {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let next = self.script.lock().unwrap().pop_front();
             let revoked = match next {
-                Some(None) => return Ok(None),
+                Some(None) => return Ok(None.into()),
                 Some(Some(revoked)) => revoked,
                 None => Cancellation::new(),
             };
@@ -208,9 +208,11 @@ impl InferenceRouter for ScriptedRouter {
                 gate: self.gate.clone().map(|gate| gate as Arc<dyn InferenceGate>),
                 reasoning: None,
                 context_tokens: None,
+                policy: None,
                 revoked,
                 assignment: Box::new(Assignment(self.assignments.clone())),
-            }))
+            })
+            .into())
         })
     }
 }

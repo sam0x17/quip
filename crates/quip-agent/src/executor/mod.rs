@@ -34,7 +34,9 @@ use tools::pending_calls;
 
 use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
-    compaction::{self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts},
+    compaction::{
+        self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, EstimateMethod,
+    },
     context::{ContextEstimator, LocalEstimator, NativeProjection, ProjectionBuilder},
 };
 use quip_models::{
@@ -120,12 +122,37 @@ pub struct InferenceRoute {
     /// Per-chat context ceiling, bounded by the backend generation profile.
     /// `None` uses the executor's configured maximum.
     pub context_tokens: Option<u64>,
+    /// The whole compaction policy of a route whose model is not the
+    /// executor's, such as an external model's
+    /// [`CompactionPolicy::for_external`] at the chat's ceiling. It replaces
+    /// the executor's policy and `context_tokens`.
+    pub policy: Option<CompactionPolicy>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
 }
 
+/// What a router decided for one request.
+pub enum Routing {
+    Ready(Box<InferenceRoute>),
+    /// No route: the run blocks with this reason, such as
+    /// [`ENGINE_DISABLED_RUN_REASON`] or an external provider's
+    /// `provider_unavailable: <code>` and its guidance. Never a fallback to
+    /// another model.
+    Blocked(String),
+}
+
+impl From<Option<InferenceRoute>> for Routing {
+    /// `None` is a disabled engine.
+    fn from(route: Option<InferenceRoute>) -> Self {
+        match route {
+            Some(route) => Self::Ready(Box::new(route)),
+            None => Self::Blocked(ENGINE_DISABLED_RUN_REASON.into()),
+        }
+    }
+}
+
 pub type InferenceFuture<'a> =
-    Pin<Box<dyn Future<Output = quip_store::Result<Option<InferenceRoute>>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = quip_store::Result<Routing>> + Send + 'a>>;
 
 pub trait InferenceRouter: Send + Sync {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_>;
@@ -437,8 +464,8 @@ impl Executor {
                     }
                     route = router.route(run.session_id, Some(run.id), self.private) => {
                         match route? {
-                            Some(route) => Some(route),
-                            None => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
+                            Routing::Ready(route) => Some(route),
+                            Routing::Blocked(reason) => return self.block(lease, reason).await,
                         }
                     }
                 },
@@ -505,17 +532,24 @@ impl Executor {
                 }
                 // The route can change between retries, so the ceiling and
                 // the fixed prompt costs are recomputed on every pass.
-                let mut policy = self.policy;
-                policy.replay_thinking = self.request_options.replay_thinking;
-                policy = match policy
-                    .with_ceiling(route.as_ref().and_then(|route| route.context_tokens))
-                {
-                    Ok(policy) => policy,
-                    Err(error) => {
-                        drop(permit);
-                        return self.block(lease, error.to_string()).await;
-                    }
+                let maximum = route
+                    .as_ref()
+                    .and_then(|route| route.policy)
+                    .unwrap_or(self.policy);
+                let mut policy = match route.as_ref().and_then(|route| route.policy) {
+                    Some(policy) => policy,
+                    None => match self
+                        .policy
+                        .with_ceiling(route.as_ref().and_then(|route| route.context_tokens))
+                    {
+                        Ok(policy) => policy,
+                        Err(error) => {
+                            drop(permit);
+                            return self.block(lease, error.to_string()).await;
+                        }
+                    },
                 };
+                policy.replay_thinking = self.request_options.replay_thinking;
                 let costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
@@ -523,7 +557,7 @@ impl Executor {
                     estimator,
                     &mut image_sizes,
                 );
-                if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
+                if let Some(reason) = policy.ceiling_shortfall(maximum, costs.fixed) {
                     drop(permit);
                     return self.block(lease, reason).await;
                 }
@@ -606,9 +640,15 @@ impl Executor {
                             return self.block(lease, error.to_string()).await;
                         }
                     };
-                let fallback = estimator.request_tokens(&loaded.projection, &costs).tokens;
+                let estimate = estimator.request_tokens(&loaded.projection, &costs);
+                let fallback = estimate.tokens;
                 let mut input_tokens = fallback;
-                if provider.supports_token_counting() {
+                // An external model is counted only without a usage anchor,
+                // and a failed count falls back to the estimate (EP §5.5).
+                let on_demand = !provider.supports_token_counting()
+                    && estimate.method != EstimateMethod::Anchored
+                    && provider.counts_unanchored();
+                if provider.supports_token_counting() || on_demand {
                     progress.phase(TurnPhase::CountingTokens);
                     let count = tokio::select! {
                         biased;
@@ -636,7 +676,7 @@ impl Executor {
                                 policy.replay_thinking = self.request_options.replay_thinking;
                             }
                         }
-                        Err(error) if error.kind == ErrorKind::Unsupported => {}
+                        Err(error) if error.kind == ErrorKind::Unsupported || on_demand => {}
                         Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
                             progress.phase(TurnPhase::Compacting);
                             match self

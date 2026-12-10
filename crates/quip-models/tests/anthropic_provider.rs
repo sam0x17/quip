@@ -30,13 +30,13 @@ use quip_models::{
     wire::anthropic::{
         AnthropicProvider, AnthropicSettings, AnthropicStream,
         discovery::DiscoveredModel,
-        memory::{BetaQuery, CountTokensSupport},
+        memory::{BetaQuery, CountTokensSupport, SealMemory},
         model::{ModelTraits, ThinkingDisplay},
     },
 };
 use quip_types::{ReasoningSeal, SealFamily, SealKind, ToolDefinition};
 use serde_json::{Map, Value, json};
-use std::{io::Cursor, path::PathBuf, time::Duration};
+use std::{io::Cursor, path::PathBuf, sync::Arc, time::Duration};
 use support::{
     fake_providers::{Body, CapturedRequest, FakeAnthropic, Scripted, SseFrame, anthropic},
     sentinel::Sentinel,
@@ -1098,6 +1098,54 @@ async fn an_invalid_signature_is_retried_once_without_seals() {
         assert_eq!(error.kind, ErrorKind::InvalidRequest, "{message}");
     }
     assert_eq!(fake.requests().len(), 9);
+}
+
+#[tokio::test]
+async fn a_rejected_seal_stays_out_of_the_chats_later_requests() {
+    let fake = FakeAnthropic::start().await;
+    let seals = Arc::new(SealMemory::default());
+    let provider = provider(
+        &fake,
+        AnthropicSettings {
+            seals: Some(Arc::clone(&seals)),
+            ..settings(OPUS)
+        },
+    );
+    let here = provider.endpoint_key().as_str().to_owned();
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "messages.1.content.0: Invalid `signature` in `thinking` block",
+    ));
+    fake.push(anthropic::text(OPUS, "Summary."));
+    fake.push(anthropic::text(OPUS, "Again."));
+    let mut stream = provider.stream(sealed(&here)).await.unwrap();
+    drain(&mut stream).await;
+    assert!(stream.seals_stripped());
+    assert_eq!(seals.epoch(), 1);
+    assert!(seals.is_stale("sig-sealed-0001"));
+    // The next request of the chat leaves the rejected seal out at once, so
+    // it needs no second strip-and-retry, and a newer seal is still sent.
+    let mut later = sealed(&here);
+    later.messages.push(RequestMessage::Assistant {
+        parts: vec![
+            AssistantPart::Thinking {
+                text: "Summarizing.".into(),
+                seal: seal(SealKind::Signature, "sig-sealed-0002", &here),
+            },
+            AssistantPart::Text("Summary.".into()),
+        ],
+    });
+    later.messages.push(RequestMessage::user("Shorter."));
+    let mut stream = provider.stream(later).await.unwrap();
+    drain(&mut stream).await;
+    assert!(!stream.seals_stripped());
+    assert_eq!(seals.epoch(), 1);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    let body = String::from_utf8_lossy(&requests[2].body).into_owned();
+    assert!(!body.contains("sig-sealed-0001"), "{body}");
+    assert!(body.contains("sig-sealed-0002"), "{body}");
 }
 
 #[tokio::test]

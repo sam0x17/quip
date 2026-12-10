@@ -31,11 +31,17 @@ impl From<AnthropicProvider> for ModelProvider {
 }
 
 impl ModelProvider {
-    /// The model id the provider sends on the wire.
+    /// The model id messages from this provider carry: the wire id for a
+    /// local backend, and the route's internal id, such as
+    /// `claude/claude-opus-5-5`, for Claude when it has one.
     pub fn model(&self) -> &str {
         match self {
             Self::OpenAiChat(provider) => &provider.profile().model,
-            Self::Anthropic(provider) => provider.model(),
+            Self::Anthropic(provider) => provider
+                .settings()
+                .id
+                .as_deref()
+                .unwrap_or(provider.model()),
         }
     }
 
@@ -55,6 +61,17 @@ impl ModelProvider {
         match self {
             Self::OpenAiChat(provider) => provider.supports_token_counting(),
             Self::Anthropic(_) => false,
+        }
+    }
+
+    /// Whether the executor may ask [`Self::count_tokens`] for a request its
+    /// estimator could not anchor on usage: a Claude endpoint that counts
+    /// ([`AnthropicProvider::counts_tokens`]). Local backends count every
+    /// request or none, by [`Self::supports_token_counting`].
+    pub fn counts_unanchored(&self) -> bool {
+        match self {
+            Self::OpenAiChat(_) => false,
+            Self::Anthropic(provider) => provider.counts_tokens(),
         }
     }
 

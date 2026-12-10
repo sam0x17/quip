@@ -1480,9 +1480,11 @@ impl InferenceRouter for CeilingRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: self.ceiling,
+                policy: None,
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
-            }))
+            })
+            .into())
         })
     }
 }

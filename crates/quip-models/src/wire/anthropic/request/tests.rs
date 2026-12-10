@@ -65,6 +65,7 @@ fn build_with(request: &CompletionRequest, options: &Options) -> MessagesRequest
             max_tokens: options.max_tokens,
             extra_betas: &options.extra_betas,
             strip_seals: options.strip_seals,
+            seals: None,
             images: options.images,
             limits: &limits,
         },
@@ -656,6 +657,7 @@ fn images_are_base64_blocks_within_the_limits() {
         max_tokens: 1_000,
         extra_betas: &[],
         strip_seals: false,
+        seals: None,
         images: true,
         limits: &limits,
     };

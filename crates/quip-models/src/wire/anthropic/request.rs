@@ -16,6 +16,7 @@
 //! - Betas are sent only with the field that needs them. Sampling is never
 //!   sent.
 
+use super::memory::{SealMemory, seal_key};
 use super::model::{Thinking, ThinkingDisplay};
 use crate::{
     AssistantPart, CompletionRequest, ErrorKind, ImageSource, ModelError, RequestMessage, Result,
@@ -68,6 +69,8 @@ pub struct RequestPlan<'a> {
     pub extra_betas: &'a [String],
     /// Leave every seal out (the strip-and-retry request, §5.4.3).
     pub strip_seals: bool,
+    /// The chat's rejected seals, left out of every request.
+    pub seals: Option<&'a SealMemory>,
     /// Whether the model takes images.
     pub images: bool,
     pub limits: &'a StreamLimits,
@@ -82,6 +85,8 @@ pub struct MessagesRequest {
     pub betas: Vec<String>,
     /// Whether the body replays at least one seal.
     pub carries_seals: bool,
+    /// The `seal_key` of each seal the body replays.
+    pub seals: Vec<u64>,
 }
 
 impl MessagesRequest {
@@ -203,7 +208,7 @@ pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Mess
     for message in &request.messages[leading..] {
         builder.push(message)?;
     }
-    let (messages, carries_seals) = builder.finish();
+    let (messages, carries_seals, seals) = builder.finish();
     body.insert("messages".into(), Value::Array(messages));
 
     for beta in plan.extra_betas {
@@ -216,6 +221,7 @@ pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Mess
         body: Value::Object(body),
         betas,
         carries_seals,
+        seals,
     })
 }
 
@@ -239,6 +245,7 @@ struct Messages<'a> {
     /// Later system messages waiting for the next user-role message.
     notes: Vec<String>,
     carries_seals: bool,
+    seals: Vec<u64>,
     images: usize,
 }
 
@@ -249,6 +256,7 @@ impl<'a> Messages<'a> {
             messages: Vec::new(),
             notes: Vec::new(),
             carries_seals: false,
+            seals: Vec::new(),
             images: 0,
         }
     }
@@ -363,6 +371,10 @@ impl<'a> Messages<'a> {
     fn thinking(&mut self, text: &str, seal: Option<&ReasoningSeal>) -> Option<Value> {
         let seal = seal?;
         if self.plan.strip_seals
+            || self
+                .plan
+                .seals
+                .is_some_and(|seals| seals.is_stale(&seal.payload))
             || seal.family != SealFamily::Anthropic
             || seal.endpoint != self.plan.endpoint.as_str()
             || seal.payload.is_empty()
@@ -377,6 +389,7 @@ impl<'a> Messages<'a> {
             SealKind::Encrypted | SealKind::Unknown => return None,
         };
         self.carries_seals = true;
+        self.seals.push(seal_key(&seal.payload));
         Some(block)
     }
 
@@ -421,7 +434,7 @@ impl<'a> Messages<'a> {
         }))
     }
 
-    fn finish(mut self) -> (Vec<Value>, bool) {
+    fn finish(mut self) -> (Vec<Value>, bool, Vec<u64>) {
         if !self.notes.is_empty() {
             self.user(Vec::new());
         }
@@ -471,7 +484,7 @@ impl<'a> Messages<'a> {
                 json!({"role": role, "content": blocks})
             })
             .collect();
-        (messages, carries_seals)
+        (messages, carries_seals, self.seals)
     }
 }
 

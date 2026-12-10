@@ -3,7 +3,7 @@
 use super::{
     discovery::{DiscoveredModel, MAX_MODELS_BODY_BYTES, parse_models},
     error::{ApiError, ErrorContext, ProviderScrub},
-    memory::{BetaQuery, CountTokensSupport, EndpointMemory},
+    memory::{BetaQuery, CountTokensSupport, EndpointMemory, SealMemory},
     model::{ModelTraits, Thinking, ThinkingDisplay},
     request::{ANTHROPIC_VERSION, MessagesRequest, RequestPlan, build},
     sse::EventMapper,
@@ -59,6 +59,11 @@ pub struct AnthropicSettings {
     /// [`UNKNOWN_API_WINDOW`], when `None`.
     pub api_window: Option<u64>,
     pub limits: StreamLimits,
+    /// The id messages from this route carry, such as
+    /// `claude/claude-opus-5-5`; the wire model when `None`.
+    pub id: Option<String>,
+    /// The chat's rejected seals; `None` keeps none across requests.
+    pub seals: Option<Arc<SealMemory>>,
 }
 
 impl AnthropicSettings {
@@ -76,6 +81,8 @@ impl AnthropicSettings {
             max_output_tokens: None,
             api_window: None,
             limits: StreamLimits::default(),
+            id: None,
+            seals: None,
         }
     }
 }
@@ -232,6 +239,7 @@ impl AnthropicProvider {
                 max_tokens,
                 extra_betas: &self.shared.betas,
                 strip_seals,
+                seals: self.settings.seals.as_deref(),
                 images: self.settings.traits.images,
                 limits: &self.settings.limits,
             },
@@ -345,6 +353,9 @@ impl AnthropicProvider {
             self.note_signals(&failure.signals);
             let api = ApiError::parse(failure.status, &failure.body);
             if !strip && built.carries_seals && api.rejects_seals() {
+                if let Some(seals) = &self.settings.seals {
+                    seals.retire(&built.seals);
+                }
                 strip = true;
                 continue;
             }

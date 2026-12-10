@@ -1738,3 +1738,24 @@ async fn plans_size_the_threshold_retention_and_summary_with_their_estimator() {
         Err(CompactionError::SummaryTooLarge { tokens, .. }) if tokens == 1 << 40
     ));
 }
+
+#[test]
+fn external_policies_trigger_at_the_cli_threshold_less_the_output_reserve() {
+    // EP §5.7's worked numbers for a 128K-output Claude model; Claude Code
+    // compacts 33,000 tokens below the window.
+    for (window, output, trigger) in [
+        (400_000, 32_768, 367_000),
+        (200_000, 25_000, 167_000),
+        (1_000_000, 32_768, 967_000),
+    ] {
+        let policy = CompactionPolicy::for_external(window, 128_000, window - 33_000).unwrap();
+        assert_eq!(policy.context_window, window);
+        assert_eq!(policy.output_tokens, output, "{window}");
+        assert_eq!(policy.trigger_tokens(), trigger, "{window}");
+        assert_eq!(policy.reserve_tokens, window - trigger);
+    }
+    // A CLI threshold above the window less the output reserve is lowered to it.
+    let policy = CompactionPolicy::for_external(100_000, 64_000, 99_000).unwrap();
+    assert_eq!(policy.output_tokens, 12_500);
+    assert_eq!(policy.trigger_tokens(), 87_500);
+}
