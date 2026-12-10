@@ -534,6 +534,21 @@ fn base_urls_are_checked_and_plain_http_is_noted() {
         ("https://", None),
         ("https://exa mple.com", None),
         ("https://example.com:99999", None),
+        // WHATWG reads a backslash as a slash: Claude Code would send these
+        // to gw.example.com.
+        ("https://gw.example.com\\@api.anthropic.com", None),
+        ("https://gw.example.com\\x@api.anthropic.com/v1", None),
+        ("https://u\\@gw.example.com@api.anthropic.com", None),
+        ("https://gw.example.com/a\\b", None),
+        // Userinfo outside RFC 3986's set.
+        ("https://a b@api.anthropic.com", None),
+        ("https://a\t@api.anthropic.com", None),
+        ("https://a\"@api.anthropic.com", None),
+        // Plain userinfo is dropped, up to the last @.
+        (
+            "https://user:p%40ss@x@api.anthropic.com",
+            Some("https://api.anthropic.com"),
+        ),
     ] {
         let (_, resolved) = run(
             &Tree::new(),

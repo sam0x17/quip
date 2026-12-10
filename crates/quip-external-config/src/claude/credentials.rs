@@ -370,8 +370,17 @@ pub struct BaseUrl {
 
 impl BaseUrl {
     /// Parses an `http` or `https` URL. `None` when it is anything else.
+    ///
+    /// A backslash anywhere is refused: WHATWG URLs, which Claude Code's
+    /// runtime uses, read `\` as `/` in http and https URLs, so
+    /// `https://gw.example\@api.anthropic.com` names `gw.example` there. A
+    /// userinfo byte outside RFC 3986's set (unreserved, sub-delims, `:`,
+    /// `%`, and `@` before the last one) is refused too.
     pub fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
+        if value.contains('\\') {
+            return None;
+        }
         let (scheme, rest) = value.split_once("://")?;
         let scheme = match scheme.to_ascii_lowercase().as_str() {
             "https" => "https",
@@ -380,9 +389,18 @@ impl BaseUrl {
         };
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..end];
-        let authority = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
+        let authority = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                let plain = userinfo
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:%@".contains(&b));
+                if !plain {
+                    return None;
+                }
+                host
+            }
+            None => authority,
+        };
         let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
             let (address, after) = inner.split_once(']')?;
             if address.is_empty()
