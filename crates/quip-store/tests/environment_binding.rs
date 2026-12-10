@@ -1,6 +1,6 @@
 use quip_store::{
-    AgentActor, AgentPolicy, BlobStore, CommandDisposition, EnvironmentReferences, PiImportRequest,
-    PreparedImport, Store, StoreError,
+    AgentActor, AgentPolicy, BlobStore, CommandDisposition, EnvironmentReferences,
+    GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store, StoreError,
 };
 use quip_types::*;
 use std::{
@@ -360,8 +360,17 @@ fn stale_revisions_and_deleted_chats_are_refused() {
             Err(StoreError::Conflict(message)) if message.contains("revision")
         ));
     }
-    // A refused change leaves the journal at its schema.
+    let bad_directory = CommandRequest::new(Command::SetSessionCwdOverride {
+        session_id: root.id,
+        expected_revision: 0,
+        cwd: Some("relative".into()),
+        descendants: true,
+    });
+    assert!(fixture.store.execute(&bad_directory, 2).is_err());
+    // A refused change leaves the journal at its schema, and its directory
+    // without a backup.
     assert!(fixture.version() < BINDING_SCHEMA);
+    assert!(backups(fixture.directory.path()).is_empty());
 
     fixture
         .store
@@ -392,6 +401,10 @@ fn stale_revisions_and_deleted_chats_are_refused() {
         fixture.store.execute(&missing, 4),
         Err(StoreError::NotFound { .. })
     ));
+    // Deletion took its own step; none of these took the binding step.
+    assert!(fixture.version() < BINDING_SCHEMA);
+    let saved = backups(fixture.directory.path());
+    assert_eq!(saved.len(), 1, "{saved:?}");
 }
 
 #[test]
@@ -750,6 +763,66 @@ fn the_first_change_takes_the_schema_step_once_with_a_backup() {
     let expected = fixture.get(root);
     fixture.store = Store::open(&fixture.path).unwrap();
     assert_eq!(fixture.get(root), expected);
+}
+
+/// A goal operation can apply journal commands too. A change applied there
+/// takes the step in the same transaction, so no journal holds a binding below
+/// the schema that older builds refuse.
+#[test]
+fn a_change_inside_a_goal_operation_takes_the_schema_step() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    let goal = |fixture: &Fixture, slot: GoalSlot| {
+        let state = fixture
+            .blobs
+            .put(&b"{}"[..], GOAL_STATE_MEDIA_TYPE, 2)
+            .unwrap();
+        (
+            GoalId::new(),
+            GoalCheckpoint {
+                controller_revision: 1,
+                status: GoalStatusKind::Running,
+                wake_at: (slot == GoalSlot::Active).then_some(2),
+                attempt: None,
+                state,
+            },
+        )
+    };
+    // The goal step comes first, in an operation of its own.
+    let (id, checkpoint) = goal(&fixture, GoalSlot::Active);
+    fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, CommandId::new(), &"goal", 2, |tx| {
+            tx.create_goal(id, root, GoalSlot::Active, checkpoint)?;
+            Ok(())
+        })
+        .unwrap();
+    let before = fixture.version();
+    assert!(before < BINDING_SCHEMA);
+    let (id, checkpoint) = goal(&fixture, GoalSlot::Queued);
+    let request = CommandRequest::new(Command::SetSessionCwdOverride {
+        session_id: root,
+        expected_revision: fixture.get(root).metadata_revision,
+        cwd: Some("/alt".into()),
+        descendants: true,
+    });
+    fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, CommandId::new(), &"override", 3, |tx| {
+            tx.create_goal(id, root, GoalSlot::Queued, checkpoint)?;
+            tx.execute_command(&request)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fixture.get(root).effective_cwd(), "/alt");
+    assert_eq!(fixture.version(), BINDING_SCHEMA);
+    let saved = backups(fixture.directory.path());
+    assert!(
+        saved
+            .iter()
+            .any(|name| name.starts_with(&format!("journal.sqlite3.pre-v{before}-"))),
+        "{saved:?}"
+    );
 }
 
 fn append(store: &mut Store, chat: &Session, text: &str) {

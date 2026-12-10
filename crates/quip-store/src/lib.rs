@@ -186,13 +186,9 @@ impl Store {
             Command::ArchiveSession { .. } | Command::UnarchiveSession { .. } => {
                 schema::activate_archive(&tx, self.path.as_deref())?;
             }
-            // As with deletion, a refused change rolls the step back.
-            Command::RefreshSessionEnvironment { .. } | Command::SetSessionCwdOverride { .. } => {
-                schema::activate_environment_binding(&tx, self.path.as_deref())?;
-            }
             _ => {}
         }
-        let execution = execute_command(&tx, request, &hash, now)?;
+        let execution = execute_command(&tx, self.path.as_deref(), request, &hash, now)?;
         tx.commit()?;
         Ok(execution)
     }
@@ -539,7 +535,8 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
 }
 
 fn execute_command(
-    connection: &Connection,
+    connection: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
     request: &CommandRequest,
     hash: &str,
     now: TimestampMs,
@@ -552,7 +549,7 @@ fn execute_command(
     }
     sql_integer(now)?;
     let before = last_sequence(connection)?;
-    let result = commands::apply(connection, &request.command, now)?;
+    let result = commands::apply_request(connection, path, &request.command, now)?;
     let after = last_sequence(connection)?;
     if after < before
         || (after == before

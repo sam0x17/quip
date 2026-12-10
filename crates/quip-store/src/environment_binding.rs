@@ -65,6 +65,7 @@ pub(super) struct Refresh<'a> {
 
 pub(super) fn refresh(
     c: &Connection,
+    steps: schema::Steps<'_>,
     request: Refresh<'_>,
     now: TimestampMs,
 ) -> Result<CommandResult> {
@@ -80,6 +81,7 @@ pub(super) fn refresh(
     if let Some(cwd) = cwd {
         commands::check_cwd(cwd)?;
     }
+    steps.environment_binding()?;
     let previous_environment = chat.environment;
     let previous_cwd = chat.cwd.clone();
     // An imported chat that was never bound cannot have run, so its first
@@ -163,6 +165,7 @@ pub(super) fn refresh(
 
 pub(super) fn set_cwd_override(
     c: &Connection,
+    steps: schema::Steps<'_>,
     session_id: SessionId,
     expected_revision: Revision,
     cwd: Option<&str>,
@@ -174,6 +177,7 @@ pub(super) fn set_cwd_override(
     if let Some(cwd) = cwd {
         commands::check_cwd(cwd)?;
     }
+    steps.environment_binding()?;
     let cwd_override = cwd.filter(|cwd| *cwd != chat.cwd).map(str::to_owned);
     let mut binding = current_binding(&chat);
     binding.cwd_override.clone_from(&cwd_override);

@@ -336,7 +336,7 @@ impl GoalTransaction<'_> {
     /// acquisition must become a goal attempt before this transaction commits.
     pub fn execute_command(&mut self, request: &CommandRequest) -> Result<CommandExecution> {
         let result = request_hash(request)
-            .and_then(|hash| execute_command(self.connection, request, &hash, self.now));
+            .and_then(|hash| execute_command(self.connection, self.path, request, &hash, self.now));
         self.failed |= result.is_err();
         let execution = result?;
         if execution.disposition == CommandDisposition::Applied

@@ -157,6 +157,26 @@ pub(super) fn activate_environment_binding(
     )
 }
 
+/// A request's write transaction and the journal path its schema step backs
+/// up. A command whose records older builds cannot read takes its step
+/// through this once its own checks pass, so a refused command leaves the
+/// journal at its schema and writes no backup.
+#[derive(Clone, Copy)]
+pub(super) struct Steps<'a> {
+    tx: &'a Transaction<'a>,
+    path: Option<&'a Path>,
+}
+
+impl<'a> Steps<'a> {
+    pub(super) fn new(tx: &'a Transaction<'a>, path: Option<&'a Path>) -> Self {
+        Self { tx, path }
+    }
+
+    pub(super) fn environment_binding(self) -> Result<()> {
+        activate_environment_binding(self.tx, self.path)
+    }
+}
+
 pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,

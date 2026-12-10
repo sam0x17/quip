@@ -1,7 +1,26 @@
 use crate::*;
 
 pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Result<CommandResult> {
-    apply_with_waiting(c, command, now, false)
+    apply_with_waiting(c, None, command, now, false)
+}
+
+/// Apply the command of a journal request. Only this entry point can take a
+/// schema step, because only a request carries the journal path for its backup.
+pub(super) fn apply_request(
+    tx: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
+    command: &Command,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    apply_with_waiting(tx, Some(schema::Steps::new(tx, path)), command, now, false)
+}
+
+/// The steps of a command that writes records older builds cannot read. An
+/// internal caller has no journal path, so it cannot apply such a command.
+fn request_steps(steps: Option<schema::Steps<'_>>) -> Result<schema::Steps<'_>> {
+    steps.ok_or_else(|| {
+        StoreError::Invalid("this command takes a schema step and must be a journal request".into())
+    })
 }
 
 pub(super) struct SessionCreation<'a> {
@@ -71,6 +90,7 @@ pub(super) fn create_session(
 
 fn apply_with_waiting(
     c: &Connection,
+    steps: Option<schema::Steps<'_>>,
     command: &Command,
     now: TimestampMs,
     allow_waiting_append: bool,
@@ -286,6 +306,7 @@ fn apply_with_waiting(
             descendants,
         } => environment_binding::refresh(
             c,
+            request_steps(steps)?,
             environment_binding::Refresh {
                 session_id: *session_id,
                 expected_revision: *expected_revision,
@@ -302,6 +323,7 @@ fn apply_with_waiting(
             descendants,
         } => environment_binding::set_cwd_override(
             c,
+            request_steps(steps)?,
             *session_id,
             *expected_revision,
             cwd.as_deref(),
@@ -691,6 +713,7 @@ fn apply_with_waiting(
             };
             let result = apply_with_waiting(
                 c,
+                None,
                 &Command::AppendNode {
                     session_id: run.session_id,
                     branch_id: run.branch_id,
