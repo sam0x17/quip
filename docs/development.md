@@ -172,7 +172,10 @@ to an apply class:
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
-`{path, class}` for every changed key. `settings show --json` prints the saved
+`{path, class}` for every changed key. The classes are this build's. A running
+daemon from before live settings reads `next_turn` settings only when it
+starts, so with such a daemon `activation` is `next_daemon_start` instead of
+`next_turn`. `settings show --json` prints the saved
 settings, `applied_record` (the daemon's startup record), `apply_classes` (the
 table above) and `live`. `live` is `null` when no daemon answers within two
 seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
