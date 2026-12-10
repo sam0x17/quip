@@ -571,6 +571,16 @@ impl App {
         }
     }
 
+    /// The agent permissions the settings allow now, read from the saved
+    /// file each time, as the daemon reads them.
+    fn agent_permissions(&self) -> Option<AgentPermissions> {
+        let (Some(paths), Some(source)) = (self.paths.as_ref(), self.settings_source.as_deref())
+        else {
+            return None;
+        };
+        source.agent_permissions(paths)
+    }
+
     fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
         if self.session.is_none() || self.switching {
             return Err("Wait for the chat to open before launching an external editor.".into());
@@ -1628,12 +1638,17 @@ impl App {
                     self.status = "Open a chat before using /agents.".into();
                     return false;
                 };
+                let ceiling = match action {
+                    agents::Action::List(_) => self.agent_permissions(),
+                    _ => None,
+                };
                 if !self.send(
                     actions,
                     Action::AgentActivity {
                         session,
                         action,
                         draft: text.into(),
+                        ceiling,
                     },
                 ) {
                     return false;

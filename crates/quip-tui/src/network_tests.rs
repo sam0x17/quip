@@ -764,6 +764,90 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
     .expect("busy goal rejection must reach the terminal");
 }
 
+/// `/agents list` shows what each child can use now: its cap within the
+/// settings read for the list, marked when the settings hold it below its
+/// cap. Without the settings, it shows the cap.
+#[tokio::test]
+async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let parent = session.id;
+        let record = |objective: &str, permissions| AgentRecord {
+            id: SessionId::new(),
+            parent_id: parent,
+            root_id: parent,
+            branch_id: BranchId::new(),
+            parent_goal: None,
+            depth: 1,
+            objective: objective.into(),
+            model: "fixture".into(),
+            permissions,
+            workspace: AgentWorkspace::Shared,
+            state: AgentState::Running,
+            reason: None,
+            result: None,
+            revision: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let records = vec![
+            record("Fix the fixture.", AgentPermissions::FULL),
+            record("Read the fixture.", AgentPermissions::RESEARCH),
+        ];
+        let listed = records.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for _ in 0..2 {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::ListAgents { .. }));
+                reply(&mut stream, &request, ServerResult::Agents(listed.clone())).await;
+            }
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.attached = Some(session.clone());
+        worker.updates = updates;
+        let mut list = async |ceiling| {
+            worker
+                .handle(Action::AgentActivity {
+                    session: session.clone(),
+                    action: crate::agents::Action::parse("list").unwrap(),
+                    draft: "/agents list".into(),
+                    ceiling,
+                })
+                .await
+                .unwrap();
+            let Some(Update::AgentNotice(rows)) = received.recv().await else {
+                panic!("expected the list");
+            };
+            rows
+        };
+        let rows = list(Some(AgentPermissions::RESEARCH)).await;
+        assert_eq!(
+            rows,
+            format!(
+                "{} · running · read files, no shell commands (limited by settings) · Fix the \
+                 fixture.\n{} · running · read files, no shell commands · Read the fixture.",
+                records[0].id, records[1].id
+            )
+        );
+        let rows = list(None).await;
+        assert_eq!(
+            rows,
+            format!(
+                "{} · running · full access · Fix the fixture.\n{} · running · read files, no \
+                 shell commands · Read the fixture.",
+                records[0].id, records[1].id
+            )
+        );
+        server.await.unwrap();
+    })
+    .await
+    .expect("the agent list must reach the terminal");
+}
+
 #[tokio::test]
 async fn initial_template_with_files_survives_reconnect_and_rejected_expansion() {
     tokio::time::timeout(Duration::from_secs(5), async {

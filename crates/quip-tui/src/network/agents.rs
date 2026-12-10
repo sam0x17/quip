@@ -108,6 +108,7 @@ impl Worker {
         session: Session,
         action: agents::Action,
         draft: &str,
+        ceiling: Option<AgentPermissions>,
     ) -> Result<(), TuiError> {
         match action {
             agents::Action::Help => self.emit(Update::AgentNotice(agents::HELP.into())).await,
@@ -144,9 +145,10 @@ impl Worker {
                                 .take(240)
                                 .collect::<String>();
                             format!(
-                                "{} · {} · {}",
+                                "{} · {} · {} · {}",
                                 record.id,
                                 agents::state_label(record.state),
+                                agents::permissions_label(record.permissions, ceiling),
                                 objective
                             )
                         }),

@@ -107,6 +107,9 @@ pub(crate) enum Action {
         session: Session,
         action: crate::agents::Action,
         draft: String,
+        /// The settings' agent permissions, read for a list when it was
+        /// asked for, so it shows what each child can use now.
+        ceiling: Option<AgentPermissions>,
     },
     Pause(RunLease),
     Resume(Run),
@@ -1208,6 +1211,7 @@ impl Worker {
                 session,
                 action,
                 draft,
+                ceiling,
             } => {
                 if self
                     .attached
@@ -1221,7 +1225,9 @@ impl Worker {
                         Some(draft),
                     )
                     .await;
-                } else if let Err(error) = self.agent_activity(session, action, &draft).await {
+                } else if let Err(error) =
+                    self.agent_activity(session, action, &draft, ceiling).await
+                {
                     self.error(error, Some(draft)).await;
                 }
             }

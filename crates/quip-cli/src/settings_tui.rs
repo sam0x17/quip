@@ -27,6 +27,16 @@ impl Source for SettingsSource {
         installation.revision_of(&running).map(str::to_owned)
     }
 
+    fn agent_permissions(&self, paths: &RuntimePaths) -> Option<quip_types::AgentPermissions> {
+        use quip_runtime::settings::AgentsRead;
+        let store = SettingsStore::open(&paths.config).ok()?;
+        match store.load_agents() {
+            AgentsRead::Ready { tables, .. } => Some(tables.agents.permissions),
+            AgentsRead::Missing => Some(quip_types::AgentSettings::default().permissions),
+            AgentsRead::Held(_) => None,
+        }
+    }
+
     fn external_editor(&self, paths: &RuntimePaths) -> Result<Option<String>, String> {
         let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
         match store.load() {
@@ -534,6 +544,28 @@ mod tests {
         let saved = store.load().unwrap().settings;
         assert!(!saved.lightpanda);
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
+    }
+
+    /// `/agents list` reads the agent permissions as the daemon does: the
+    /// defaults without a file, the saved ones, and none while the file
+    /// cannot be read.
+    #[test]
+    fn agent_permissions_are_read_as_the_daemon_reads_them() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let full = quip_types::AgentPermissions::FULL;
+        assert_eq!(SettingsSource.agent_permissions(&paths), Some(full));
+        let mut settings = Settings::default();
+        settings.agents.permissions = quip_types::AgentPermissions::RESEARCH;
+        store.initialize(settings).unwrap();
+        assert_eq!(
+            SettingsSource.agent_permissions(&paths),
+            Some(quip_types::AgentPermissions::RESEARCH)
+        );
+        std::fs::write(paths.config.join("settings.toml"), "[agents\n").unwrap();
+        assert_eq!(SettingsSource.agent_permissions(&paths), None);
     }
 
     #[tokio::test]

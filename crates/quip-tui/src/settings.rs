@@ -4,7 +4,7 @@
 //! complete configuration and the revision used to detect concurrent edits.
 
 use quip_runtime::RuntimePaths;
-use quip_types::{AgentSettings, DisplayProfile};
+use quip_types::{AgentPermissions, AgentSettings, DisplayProfile};
 use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +45,12 @@ pub trait Source: Send + Sync {
     /// The source revision of the running Quip build, when its installation
     /// records one (a Cargo Git install tracking the official repository).
     fn source_revision(&self, _paths: &RuntimePaths) -> Option<String> {
+        None
+    }
+
+    /// The agent permissions the saved settings allow now, as the daemon
+    /// reads them before each check, or `None` while they cannot be read.
+    fn agent_permissions(&self, _paths: &RuntimePaths) -> Option<AgentPermissions> {
         None
     }
 }
