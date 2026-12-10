@@ -932,9 +932,10 @@ async fn a_request_boundary_probe_holds_the_next_request_until_production_is_bac
 }
 
 /// A drain that outlasts the wait defers the run and changes nothing; a
-/// second start meanwhile reports the run that is pending.
+/// second start or an apply meanwhile is refused and names the run that is
+/// pending.
 #[tokio::test]
-async fn a_probe_that_cannot_drain_defers_and_a_second_start_reports_it() {
+async fn a_probe_that_cannot_drain_defers_and_a_second_start_is_refused() {
     let mut harness = Harness::new(Some(RESULT_262K));
     harness.script.release();
     let upstream = Upstream::start(&harness).await;
@@ -964,7 +965,26 @@ async fn a_probe_that_cannot_drain_defers_and_a_second_start_reports_it() {
     .await
     .run
     .unwrap();
-    let second = capacity(&mut client, start(CapacityStart::Idle))
+    // A second start, or a candidate's apply, is refused as busy and names
+    // the running run, which a status reports.
+    for command in [
+        start(CapacityStart::Idle),
+        CapacityCommand::Apply(CapacityApplyRequest {
+            run_id: "candidate".into(),
+            ..CapacityApplyRequest::default()
+        }),
+    ] {
+        let refused = ask(&mut client, ClientAction::Capacity(Box::new(command)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Busy);
+        assert!(
+            refused.message.contains(&format!("(run {})", first.run_id)),
+            "{}",
+            refused.message
+        );
+    }
+    let second = capacity(&mut client, CapacityCommand::Status)
         .await
         .run
         .unwrap();

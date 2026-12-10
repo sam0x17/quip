@@ -25,8 +25,9 @@ pub fn is_probe_hold(error: &ProtocolError) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum CapacityCommand {
-    /// Start a probe run. While one runs, the reply reports that run and
-    /// nothing new starts.
+    /// Start a probe run. While one runs, nothing new starts: the daemon
+    /// refuses the request as busy and names the running run, which
+    /// [`CapacityCommand::Status`] reports.
     Start(CapacityProbeRequest),
     /// The capacity production uses and the latest run.
     Status,
@@ -35,7 +36,8 @@ pub enum CapacityCommand {
     Cancel,
     /// Apply a dry run's candidate receipt without measuring again, while
     /// it still matches the host and profile. It stops and relaunches
-    /// production as a probe does and is reported as a run. A daemon from
+    /// production as a probe does and is reported as a run, and it is
+    /// refused as busy while a probe runs, as a start is. A daemon from
     /// before this command cannot decode the request and refuses it.
     Apply(CapacityApplyRequest),
 }

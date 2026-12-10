@@ -424,8 +424,14 @@ async fn serve_inner(
                         // stop` ends it first and then inhibits the engine.
                         let reply = match &control.request {
                             EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
-                            EngineRequest::Capacity(CapacityCommand::Status | CapacityCommand::Start(_) | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Status) => {
                                 Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                            }
+                            // One probe runs at a time. The refusal names it,
+                            // so a client asking for something else, such as
+                            // a dry run, does not take it for its own.
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::Apply(_)) => {
+                                Err(handle.busy())
                             }
                             EngineRequest::Capacity(CapacityCommand::Cancel) => {
                                 handle.stop(ProbeStop::Cancel);

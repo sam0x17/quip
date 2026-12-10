@@ -125,14 +125,17 @@ fn exit_codes_follow_how_the_run_ended() {
 
 /// Replies in order and records what was asked.
 struct Daemon {
-    replies: VecDeque<CapacityStatus>,
+    replies: VecDeque<std::result::Result<CapacityStatus, Refused>>,
     sent: Arc<Mutex<Vec<CapacityCommand>>>,
 }
 
 impl CapacityClient for Daemon {
     async fn request(&mut self, command: CapacityCommand) -> Result<CapacityStatus> {
         self.sent.lock().unwrap().push(command);
-        Ok(self.replies.pop_front().expect("a scripted reply"))
+        self.replies
+            .pop_front()
+            .expect("a scripted reply")
+            .map_err(Into::into)
     }
 }
 
@@ -260,7 +263,13 @@ async fn follow(
     mode: Mode,
     interrupts: Presses,
 ) -> Followed {
-    let followed = attempt(args, replies, mode, interrupts).await;
+    let followed = attempt(
+        args,
+        replies.into_iter().map(Ok).collect(),
+        mode,
+        interrupts,
+    )
+    .await;
     Followed {
         result: followed.result.unwrap(),
         lines: followed.lines,
@@ -268,10 +277,10 @@ async fn follow(
     }
 }
 
-/// [`follow`], keeping an error.
+/// [`follow`] with replies that may be refusals, keeping an error.
 async fn attempt(
     args: &[&str],
-    replies: Vec<CapacityStatus>,
+    replies: Vec<std::result::Result<CapacityStatus, Refused>>,
     mode: Mode,
     interrupts: Presses,
 ) -> Followed<Result<Option<CapacityStatus>>> {
@@ -492,6 +501,83 @@ async fn a_running_probe_is_followed_and_cancel_needs_one() {
     );
 }
 
+/// The daemon's refusal of a start while another probe runs.
+fn busy() -> Refused {
+    Refused {
+        code: ErrorCode::Busy,
+        message: "a capacity probe (run r1) is running; wait for it to finish or cancel it".into(),
+    }
+}
+
+/// A probe someone else started is followed only for a request it carries
+/// out. A dry run, a candidate's apply, a context-only probe or offload
+/// validation is refused with status 3 instead of ending with that run's
+/// outcome, whether the opening status or the daemon's refusal of the start
+/// shows the run.
+#[tokio::test]
+async fn another_clients_probe_is_followed_only_when_it_does_what_was_asked() {
+    let measuring = || status(Some(run(CapacityPhase::Measuring, None)));
+    for args in [
+        &["--dry-run"][..],
+        &["--apply", "r7"],
+        &["--context-only"],
+        &["--include-offload"],
+    ] {
+        let followed = attempt(args, vec![Ok(measuring())], Mode::Lines, Presses(0)).await;
+        assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");
+        assert_eq!(followed.sent, [CapacityCommand::Status], "{args:?}");
+        assert!(
+            followed.lines[0].starts_with(
+                "probe: A probe is already running (run r1), and it \
+                 does not do what `"
+            ),
+            "{:?}",
+            followed.lines
+        );
+        assert!(followed.lines[0].ends_with(
+            "so nothing started. Wait for it to end, or cancel it with `quip probe --cancel`, \
+             then run this again."
+        ));
+
+        // The run started between the status and the start.
+        let followed = attempt(
+            args,
+            vec![Ok(status(None)), Err(busy()), Ok(measuring())],
+            Mode::Json,
+            Presses(0),
+        )
+        .await;
+        assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");
+        assert_eq!(followed.sent.len(), 3);
+        // JSON output still ends with the status.
+        let last: serde_json::Value = serde_json::from_str(followed.lines.last().unwrap()).unwrap();
+        assert_eq!(last["run"]["phase"], "measuring");
+    }
+
+    // A plain probe or a start policy follows the run that won the race.
+    for args in [&[][..], &["--when-idle", "--wait", "90s"]] {
+        let followed = attempt(
+            args,
+            vec![
+                Ok(status(None)),
+                Err(busy()),
+                Ok(status(Some(run(CapacityPhase::Pending, None)))),
+                Ok(ended(CapacityPhase::Applied, "applied")),
+            ],
+            Mode::Lines,
+            Presses(0),
+        )
+        .await;
+        assert_eq!(
+            followed.lines[0],
+            "probe: A probe is already running (run r1); showing its progress."
+        );
+        assert_eq!(followed.sent.len(), 4);
+        let ended = followed.result.unwrap().unwrap();
+        assert_eq!(exit_code(ended.run.unwrap().phase), 0);
+    }
+}
+
 /// A second Ctrl-C stops following a run the first one cancelled, and the
 /// first one already does for `--cancel`; the daemon still ends the run.
 #[tokio::test]
@@ -500,10 +586,10 @@ async fn a_second_interrupt_stops_following() {
     let followed = attempt(
         &[],
         vec![
-            status(None),
-            status(Some(run(CapacityPhase::Pending, None))),
-            restoring(),
-            restoring(),
+            Ok(status(None)),
+            Ok(status(Some(run(CapacityPhase::Pending, None)))),
+            Ok(restoring()),
+            Ok(restoring()),
         ],
         Mode::Lines,
         Presses(2),
@@ -532,7 +618,7 @@ async fn a_second_interrupt_stops_following() {
     let measuring = || status(Some(run(CapacityPhase::Measuring, None)));
     let followed = attempt(
         &["--cancel"],
-        vec![measuring(), restoring()],
+        vec![Ok(measuring()), Ok(restoring())],
         Mode::Lines,
         Presses(1),
     )

@@ -24,7 +24,7 @@ use quip_runtime::{
 use quip_types::{
     CapacityApplyRequest, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun,
     CapacityScope, CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, ClientAction,
-    ServerResult,
+    ErrorCode, ServerResult,
 };
 use std::{
     collections::HashSet,
@@ -162,6 +162,33 @@ impl std::fmt::Display for ProbeExit {
 }
 
 impl std::error::Error for ProbeExit {}
+
+/// The daemon's refusal of a capacity request. Its message says what to do.
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub(crate) code: ErrorCode,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `error` is the daemon refusing a request as busy, as it refuses
+/// a start or an apply while a probe runs.
+fn refused_as_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|refused| refused.code == ErrorCode::Busy)
+}
+
+/// The exit status of a request that another client's running probe would
+/// not carry out, as for a run deferred as busy.
+const BUSY_WITH_ANOTHER_PROBE: i32 = 3;
 
 /// The exit status for a run that ended in `phase`.
 pub(crate) fn exit_code(phase: CapacityPhase) -> i32 {
@@ -434,7 +461,11 @@ impl CapacityClient for DaemonCapacity {
             Ok(ServerResult::Capacity(status)) => Ok(*status),
             Ok(_) => Err("the daemon answered a capacity request with something else".into()),
             // The daemon's refusal says what to do.
-            Err(RuntimeError::Remote(error)) => Err(error.message.into()),
+            Err(RuntimeError::Remote(error)) => Err(Refused {
+                code: error.code,
+                message: error.message,
+            }
+            .into()),
             Err(error) => Err(error.into()),
         }
     }
@@ -557,20 +588,30 @@ pub(crate) async fn follow_command(
         output.event(&status, clock.now())?;
         (run.run_id, current.current)
     } else if let Some(run) = running {
-        output.line(&format!(
-            "A probe is already running (run {}); showing its progress.",
-            run.run_id
-        ))?;
+        join(output, args, &current, &run)?;
         (run.run_id, current.current)
     } else {
-        let status = client.request(start_command(args)).await?;
-        let run = status
-            .run
-            .clone()
-            .ok_or("the daemon started no probe run")?;
-        output.started(&status)?;
-        output.event(&status, clock.now())?;
-        (run.run_id, status.current)
+        match client.request(start_command(args)).await {
+            Ok(status) => {
+                let run = status
+                    .run
+                    .clone()
+                    .ok_or("the daemon started no probe run")?;
+                output.started(&status)?;
+                output.event(&status, clock.now())?;
+                (run.run_id, status.current)
+            }
+            // Another client's probe started after the status above.
+            Err(error) if refused_as_busy(error.as_ref()) => {
+                let current = client.request(CapacityCommand::Status).await?;
+                let Some(run) = current.run.clone().filter(active) else {
+                    return Err(error);
+                };
+                join(output, args, &current, &run)?;
+                (run.run_id, current.current)
+            }
+            Err(error) => return Err(error),
+        }
     };
     let mut cancelled = args.cancel;
     loop {
@@ -606,6 +647,50 @@ pub(crate) async fn follow_command(
             output.finished(&status, before.as_ref())?;
             return Ok(Some(status));
         }
+    }
+}
+
+/// Follow `run`, which another client started, when it does what `args`
+/// asks. A request it would not carry out, such as installing a candidate
+/// or keeping a dry run, is refused with [`BUSY_WITH_ANOTHER_PROBE`] rather
+/// than ending with that run's outcome.
+fn join(
+    output: &mut Output,
+    args: &ProbeArgs,
+    current: &CapacityStatus,
+    run: &CapacityRun,
+) -> Result<()> {
+    let Some(flag) = specific_request(args) else {
+        output.line(&format!(
+            "A probe is already running (run {}); showing its progress.",
+            run.run_id
+        ))?;
+        return Ok(());
+    };
+    output.line(&format!(
+        "A probe is already running (run {}), and it does not do what {flag} asks, so nothing \
+         started. Wait for it to end, or cancel it with `quip probe --cancel`, then run this \
+         again.",
+        run.run_id
+    ))?;
+    output.status(current)?;
+    Err(ProbeExit(BUSY_WITH_ANOTHER_PROBE).into())
+}
+
+/// The flag of `args` that a running probe started with the defaults
+/// would not honor, if any. Start policies and `--wait` only shape how a
+/// run starts, so following a running one honors them.
+fn specific_request(args: &ProbeArgs) -> Option<&'static str> {
+    if args.apply.is_some() {
+        Some("`--apply`")
+    } else if args.dry_run {
+        Some("`--dry-run`")
+    } else if args.context_only {
+        Some("`--context-only`")
+    } else if args.include_offload {
+        Some("`--include-offload`")
+    } else {
+        None
     }
 }
 
