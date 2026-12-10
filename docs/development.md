@@ -926,12 +926,16 @@ recorded before those facts, or one sent by an older daemon, pads to the last
 line a hunk covers and shows a final `...` after four lines of context. Two
 differences from Pi remain open. `similar`, which produces Quip's patch, and
 jsdiff, which produces Pi's, can choose different hunks around repeated lines.
-Pi also draws a pending edit's diff before the tool runs, computed from the
-file in its own process. Quip's terminal does not read the project's files, and
-the daemon has no request for such a preview yet, so a pending edit's box shows
-only its title until the call settles. A pending write's box shows Pi's preview
-of its content: the first ten lines, without empty lines at the end, then `...
-(N more lines, M total, ctrl+o to expand)`.
+Once a pending edit's arguments are final, Pi draws its diff before the tool
+runs, computed from the file in its own process. Quip's terminal does not read
+the project's files, and the daemon has no request for such a preview yet, so a
+pending edit's box shows only its title until the call settles, as Pi's does
+while the arguments stream. A pending write's box shows Pi's preview of its
+content: the first ten lines, without empty lines at the end, then `... (N more
+lines, M total, ctrl+o to expand)`. Pi highlights a write's lines when the path
+names a language; Quip draws them in the tool output color, as Pi does for
+other paths. Every shortened box ends with Pi's hint: the count muted, then
+`ctrl+o` dim and ` to expand)` muted.
 
 Patches are fetched by a task of their own, on separate connections, so the
 250 ms refresh never waits for them. At most two are fetched at a time: edits
@@ -1456,7 +1460,12 @@ scenarios' recorded histories into `goldens/baseline.json` and
 the `Pi 1.8` preset written by `quip settings init --stdin`. The `compact`
 scenario runs without settings: the calc turn as rows, absorbed thinking,
 Ctrl-T creating no settings file, and Ctrl-T's saved choice holding in a new
-terminal. `pi_oracle.py` compares Quip with Pi 1.8 through
+terminal. `showhide` (TX-02 to TX-04) also runs without settings: a check held
+on a FIFO as a live row, Ctrl-O keeping reads at their header, and clicks
+opening one level at a time. `regular_compact` (TX-12) runs the default
+appearance in regular mode on a 12-row terminal and counts the scrollback
+clears after Ctrl-O, a second Ctrl-O and Ctrl-T: one each, with the edit's diff
+in the first reprint and no `Loading diff…`. `pi_oracle.py` compares Quip with Pi 1.8 through
 `.local/verification/pi-ui-oracle`; it needs Pi under
 `~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
 The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and
@@ -1465,7 +1474,13 @@ unless every edit's box has the same text and style runs in both. Three of
 them need the edit's file facts: a change four lines before the end of its
 file, a nine-line file and a file without a final line break. The
 harness's terminal erases with the current background, as xterm does, so
-rows Quip pads with an erase compare equal to rows Pi pads with spaces.
+rows Quip pads with an erase compare equal to rows Pi pads with spaces. The
+`pending` scenario (TX-06 with the preset) runs Pi and Quip through a write, an
+edit and a bash call whose replies the fake model holds after the last delta,
+before the finish chunk, so each call is pending with its arguments streamed.
+It fails unless each pending box matches Pi's, except Pi's `Elapsed` row under
+a running command, the existing timer gap. A blank cell compares only its
+background and the attributes visible on it.
 
 ## Fixtures and live qualification
 

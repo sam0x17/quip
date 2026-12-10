@@ -1,5 +1,5 @@
 use super::{
-    EditDiff, Item, MAX_SCAN_BYTES, MUTED, Rows,
+    EditDiff, Item, MAX_SCAN_BYTES, Rows,
     diff::{DiffRole, DiffView},
     fragment,
     group::CallView,
@@ -228,13 +228,7 @@ fn render_tool_body(
         wrapped.padded(text, width, style, base, true);
         let hidden = wrapped.rows.len().saturating_sub(limit) + usize::from(wrapped.omitted);
         if hidden > 0 {
-            rows.padded(
-                &format!("... ({hidden} earlier lines, ctrl+o to expand)"),
-                width,
-                MUTED,
-                base,
-                true,
-            );
+            expand_hint(rows, width, &format!("... ({hidden} earlier lines,"), base);
         }
         let count = wrapped.rows.len().saturating_sub(limit);
         for line in wrapped.rows.into_iter().skip(count) {
@@ -248,14 +242,22 @@ fn render_tool_body(
     }
     let hidden = lines.len().saturating_sub(limit);
     if hidden > 0 {
-        rows.padded(
-            &format!("... ({hidden} more lines, ctrl+o to expand)"),
-            width,
-            MUTED,
-            base,
-            true,
-        );
+        expand_hint(rows, width, &format!("... ({hidden} more lines,"), base);
     }
+}
+
+/// Pi's hint under a shortened box: `text` muted, then its key hint, the key
+/// dim and ` to expand)` muted.
+fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) {
+    let muted = crate::palette::role("muted");
+    let spans = [
+        Span::styled(text, muted),
+        Span::raw(" "),
+        Span::styled("ctrl+o", crate::palette::role("dim")),
+        Span::styled(" to expand", muted),
+        Span::styled(")", muted),
+    ];
+    rows.styled(&spans, width, base, true);
 }
 
 /// Pi's preview of a write's content: its lines without the empty ones at
@@ -272,15 +274,11 @@ fn render_write_body(rows: &mut Rows, width: u16, content: &str, expanded: bool,
     }
     let hidden = lines.len().saturating_sub(shown);
     if hidden > 0 {
-        rows.padded(
-            &format!(
-                "... ({hidden} more lines, {} total, ctrl+o to expand)",
-                lines.len()
-            ),
+        expand_hint(
+            rows,
             width,
-            MUTED,
+            &format!("... ({hidden} more lines, {} total,", lines.len()),
             base,
-            true,
         );
     }
 }

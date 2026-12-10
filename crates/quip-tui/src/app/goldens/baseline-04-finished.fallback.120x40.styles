@@ -1,5 +1,6 @@
 cursor hidden
-1 1..41 dim
+1 1..23 dim
+1 24..41 dim
 2 1..14 dim
 3 1..14 dim
 4 1..14 dim
