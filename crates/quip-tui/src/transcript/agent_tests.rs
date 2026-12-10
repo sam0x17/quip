@@ -87,6 +87,8 @@ impl Chat {
         let id = MailId::new();
         self.push(NodePayload::AgentMail {
             items: vec![inbox(id, from, kind, body, origin)],
+            framing: None,
+            envelope: None,
         });
         id
     }
@@ -108,8 +110,8 @@ fn inbox(
     body: &str,
     origin: Option<AgentMailOrigin>,
 ) -> AgentInboxItem {
-    AgentInboxItem {
-        item: MailItem {
+    AgentInboxItem::new(
+        MailItem {
             sequence: 1,
             mail: AgentMail {
                 id,
@@ -121,12 +123,8 @@ fn inbox(
                 attachments: Vec::new(),
             },
         },
-        context: origin.map(|origin| AgentMailContext {
-            id,
-            correlation_id: id,
-            origin,
-        }),
-    }
+        origin.map(|origin| AgentMailContext::new(id, id, origin)),
+    )
 }
 
 fn call(call_id: &str, name: &str, arguments: Value) -> ContentBlock {

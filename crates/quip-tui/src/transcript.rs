@@ -645,13 +645,17 @@ impl Transcript {
             self.reading_images.remove(&sha256);
             self.image_sizes.insert(sha256, dimensions);
         }
+        let mut changed = HashSet::new();
         for entry in &mut self.entries {
             let before = entry.bytes;
             if size_images(entry, &self.image_sizes) {
                 self.bytes = self.bytes.saturating_sub(before) + entry.bytes;
                 self.cached_width = None;
+                changed.insert(entry.id);
             }
         }
+        // A result's image lines are drawn with the call that it answers.
+        self.forget_entries(&changed);
         if self.image_sizes.len() > MAX_IMAGE_SIZES {
             let shown: HashSet<&str> = self
                 .entries
@@ -2249,12 +2253,8 @@ fn entry(node: &ConversationNode) -> Entry {
         NodePayload::AgentMail {
             items, envelope, ..
         } => {
-            let (views, bytes) = agent::MailView::of(
-                items,
-                envelope.as_deref(),
-                builder.remaining(),
-                MAX_BLOCKS,
-            );
+            let (views, bytes) =
+                agent::MailView::of(items, envelope.as_deref(), builder.remaining(), MAX_BLOCKS);
             builder.bytes += bytes;
             kind = EntryKind::Mail(views);
         }
@@ -3677,6 +3677,7 @@ mod tests {
                 first_kept: None,
                 source_revision: 1,
                 system_checkpoint: SystemPatch::default(),
+                controller_notes: None,
             }),
         ];
         let mut transcript = Transcript::new();

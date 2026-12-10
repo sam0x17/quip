@@ -573,7 +573,10 @@ impl App {
                 *line = row;
             }
         }
-        compose(self.screen == Screen::Picker && self.session.is_none(), surface)
+        compose(
+            self.screen == Screen::Picker && self.session.is_none(),
+            surface,
+        )
     }
 
     /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
@@ -581,7 +584,10 @@ impl App {
     /// mode writes these rows, and `/debug` records them.
     pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
         let surface = self.surface(width, height);
-        compose(self.screen == Screen::Picker && self.session.is_none(), surface)
+        compose(
+            self.screen == Screen::Picker && self.session.is_none(),
+            surface,
+        )
     }
 
     /// Record that the terminal shows the regular-mode document from row

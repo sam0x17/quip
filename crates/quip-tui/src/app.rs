@@ -415,8 +415,6 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     thinking_save: thinking::ThinkingSave,
-    /// Where the left button went down, until it moves or comes up.
-    press: Option<(u16, u16)>,
     settings: Option<settings::Modal>,
     models: models::Controls,
     tree: Option<tree::Picker>,
@@ -541,7 +539,6 @@ impl Default for App {
             paths: None,
             settings_source: None,
             thinking_save: Default::default(),
-            press: None,
             settings: None,
             models: models::Controls::default(),
             tree: None,
@@ -855,7 +852,6 @@ impl App {
                     .as_mut()
                     .map_or((false, false), |search| search.mouse(mouse));
                 if consumed {
-                    self.press = None;
                     return (false, true);
                 }
                 (false, self.mouse(mouse, actions) || hover)
@@ -913,7 +909,6 @@ impl App {
             && mouse.row == *row
             && columns.contains(&mouse.column)
         {
-            self.press = None;
             self.scroll.scroll_to_end();
             return true;
         }
@@ -923,20 +918,6 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll.scroll_by(-WHEEL_ROWS),
             MouseEventKind::ScrollDown => self.scroll.scroll_by(WHEEL_ROWS),
-            // As in Pi, a click is a left press and release on one cell,
-            // with no drag between them.
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.press = Some((mouse.column, mouse.row));
-                return false;
-            }
-            MouseEventKind::Drag(_) => {
-                self.press = None;
-                return false;
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                return self.press.take() == Some((mouse.column, mouse.row))
-                    && self.click(mouse.column, mouse.row);
-            }
             _ => return false,
         }
         true
@@ -3158,6 +3139,9 @@ mod tests {
     #[test]
     fn tool_result_images_are_sized_through_the_worker_one_batch_at_a_time() {
         let mut app = attached();
+        // Pi's boxes, which Ctrl+O expands to the image line; with `reads`
+        // on, a read keeps Pi's collapsed header.
+        app.apply_appearance(quip_types::Appearance::pi());
         let (tx, mut rx) = mpsc::channel(16);
         let branch = app.branch.clone().unwrap();
         let source = BlobRef {
@@ -3191,6 +3175,8 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         app.read_image_dimensions(&tx);
         assert!(
@@ -3934,6 +3920,8 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         let mut probe = fixtures::probe(app.reports.clone());
         app.truecolor = probe.truecolor();
@@ -4009,6 +3997,8 @@ mod tests {
             branch: branch.clone(),
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         let check = |app: &mut App| {
             let bold = |name| role(name).add_modifier(Modifier::BOLD);
@@ -4922,34 +4912,47 @@ mod tests {
             .position(|row| row.starts_with(" read a.txt"))
             .unwrap() as u16;
         let left = crossterm::event::MouseButton::Left;
+        // A click goes through the mouse selection, which redraws on every
+        // press and release, so what a click toggled is read from the rows.
         let click = |app: &mut App, column, row, drag: bool| {
             app.event(wheel(MouseEventKind::Down(left), column, row), &tx);
             if drag {
                 app.event(wheel(MouseEventKind::Drag(left), column + 1, row), &tx);
             }
-            app.event(wheel(MouseEventKind::Up(left), column, row), &tx)
-                .1
+            app.event(wheel(MouseEventKind::Up(left), column, row), &tx);
         };
         let expanded = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
             redraw(app, terminal);
             screen(terminal).iter().any(|row| row.contains("line 12"))
         };
         assert!(!expanded(&mut app, &mut terminal));
-        // A drag, a padding column and a release elsewhere are not clicks.
-        assert!(!click(&mut app, 5, title, true));
-        assert!(!click(&mut app, 0, title, false));
+        // A release elsewhere, a padding column and a drag are not clicks. The
+        // drag comes last because it forgets the press count, so the click
+        // after it is a single click, not Pi's double-click word selection.
         app.event(wheel(MouseEventKind::Down(left), 5, title), &tx);
-        assert!(!app.event(wheel(MouseEventKind::Up(left), 6, title), &tx).1);
+        app.event(wheel(MouseEventKind::Up(left), 6, title), &tx);
         assert!(!expanded(&mut app, &mut terminal));
-        assert!(click(&mut app, 5, title, false));
+        click(&mut app, 0, title, false);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 5, title, true);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 5, title, false);
         assert!(expanded(&mut app, &mut terminal));
+        // A click's one-cell selection is dropped, so nothing is copied.
+        assert_eq!(app.selection.bounds(), None);
         // Ctrl+O resets it.
         app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
         app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
         assert!(!expanded(&mut app, &mut terminal));
         // Regular mode has no mouse capture, so no click.
         app.fullscreen = false;
-        assert!(!click(&mut app, 5, title, false));
+        click(&mut app, 5, title, false);
+        assert!(
+            !app.transcript
+                .rows(60)
+                .iter()
+                .any(|row| row.to_string().contains("line 12"))
+        );
     }
 
     #[test]
@@ -4979,6 +4982,7 @@ mod tests {
             call_id: call_id.into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": command }).to_string(),
+            arguments_offset: 0,
         };
         let mut preview = TurnPreview {
             lease: run.lease(),
@@ -4990,6 +4994,8 @@ mod tests {
             tools: vec![call("backend-1", "make build")],
             usage: TokenUsage::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
         };
         let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {
             redraw(app, terminal);

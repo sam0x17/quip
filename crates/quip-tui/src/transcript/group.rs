@@ -111,6 +111,23 @@ impl Piece {
         }
     }
 
+    /// Whether the piece draws any of `nodes`: an entry's text, or a call
+    /// made or answered by one of them.
+    fn draws_any(&self, nodes: &HashSet<NodeId>) -> bool {
+        let calls = match self {
+            Self::Entry { node, .. } | Self::Mail { node, .. } => return nodes.contains(node),
+            Self::Box { call, .. } => std::slice::from_ref(call),
+            Self::Activity { calls, .. }
+            | Self::Change { calls, .. }
+            | Self::Agent { calls, .. }
+            | Self::Live { calls, .. } => calls.as_slice(),
+            Self::Notices(_) | Self::Label(_) => return false,
+        };
+        calls.iter().any(|call| {
+            nodes.contains(&call.node) || call.result.is_some_and(|result| nodes.contains(&result))
+        })
+    }
+
     fn is_row(&self) -> bool {
         match self {
             Self::Activity { .. } | Self::Change { .. } | Self::Agent { .. } => true,
@@ -993,6 +1010,14 @@ impl Transcript {
             }
         }
         self.cache.pieces = kept;
+    }
+
+    /// Forget the rows of the pieces that draw one of `nodes`, whose
+    /// entries changed in place, so the next draw draws only those again.
+    pub(super) fn forget_entries(&mut self, nodes: &HashSet<NodeId>) {
+        let mut pieces = std::mem::take(&mut self.cache.pieces);
+        pieces.retain(|_, (piece, _)| !piece.draws_any(nodes));
+        self.cache.pieces = pieces;
     }
 
     /// Forget the rows of the pieces that name one of `agents`, so the next

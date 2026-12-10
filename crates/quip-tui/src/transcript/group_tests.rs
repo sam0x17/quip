@@ -680,6 +680,7 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         usage: None,
         reason: "The daemon stopped.".into(),
         partial_response: serde_json::Value::Null,
+        failure: None,
     });
     chat.fact(ToolSummary {
         is_error: Some(true),

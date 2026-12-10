@@ -5,7 +5,7 @@
 
 use super::summaries::{
     Reply, Step, active_run, answer, attached_worker, drain, finished, get_branch, get_session,
-    queued_inputs, read_branch, refused, serve, step, summaries,
+    mailbox, queued_inputs, read_branch, refused, serve, step, summaries,
 };
 use super::*;
 use crate::transcript::AgentNames;
@@ -54,8 +54,8 @@ fn node(branch: &Branch, payload: NodePayload) -> ConversationNode {
 fn mail(from: SessionId) -> NodePayload {
     let id = MailId::new();
     NodePayload::AgentMail {
-        items: vec![AgentInboxItem {
-            item: MailItem {
+        items: vec![AgentInboxItem::new(
+            MailItem {
                 sequence: 1,
                 mail: AgentMail {
                     id,
@@ -67,12 +67,10 @@ fn mail(from: SessionId) -> NodePayload {
                     attachments: Vec::new(),
                 },
             },
-            context: Some(AgentMailContext {
-                id,
-                correlation_id: id,
-                origin: AgentMailOrigin::Agent,
-            }),
-        }],
+            Some(AgentMailContext::new(id, id, AgentMailOrigin::Agent)),
+        )],
+        framing: None,
+        envelope: None,
     }
 }
 
@@ -153,6 +151,8 @@ fn record(id: SessionId, parent: SessionId) -> AgentRecord {
         revision: 1,
         created_at: 1,
         updated_at: 1,
+        assignment_event: 0,
+        pause_cause: None,
     }
 }
 
@@ -231,11 +231,13 @@ async fn a_window_carries_the_names_of_the_agents_it_refers_to() {
             get_named(family.grandchild, Ok(ServerResult::Session(grandchild))),
             active_run(None),
             queued_inputs(),
+            mailbox(),
             // The next window asks about no agent again.
             get_session(&family.chat),
             get_branch(&family.branch, 3),
             read_branch(&longer),
             active_run(None),
+            mailbox(),
         ];
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -285,6 +287,7 @@ async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
             list_children(family.chat.id, refused(ErrorCode::Busy)),
             active_run(None),
             queued_inputs(),
+            mailbox(),
             // The next window asks again. A parent that is itself a child
             // goes by its name, and an agent that is no child goes unnamed.
             get_session(&family.chat),
@@ -300,6 +303,7 @@ async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
             ),
             get_named(family.grandchild, refused(ErrorCode::NotFound)),
             active_run(None),
+            mailbox(),
         ];
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();

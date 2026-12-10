@@ -131,6 +131,17 @@ pub(super) fn queued_inputs() -> Step {
     })
 }
 
+/// The agent mail summary that ends every refresh: none waiting.
+pub(super) fn mailbox() -> Step {
+    step(|action| {
+        assert!(
+            matches!(action, ClientAction::GetMailboxSummary { .. }),
+            "{action:?}"
+        );
+        Ok(ServerResult::MailboxSummary(Box::default()))
+    })
+}
+
 fn turn_preview() -> Step {
     step(|action| {
         assert!(
@@ -230,6 +241,8 @@ async fn history_carries_its_calls_facts_and_a_refresh_asks_again_about_unsettle
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
+            model_retry: None,
         };
         let settled_a = summary("a", ToolState::Settled);
         let started_b = summary("b", ToolState::Started);
@@ -254,14 +267,18 @@ async fn history_carries_its_calls_facts_and_a_refresh_asks_again_about_unsettle
             active_run(Some(run.clone())),
             queued_inputs(),
             turn_preview(),
+            mailbox(),
         ];
         // A refresh within the second asks nothing.
         steps.extend(unchanged());
+        steps.push(mailbox());
         // Later, only the unsettled call is asked about again.
         steps.extend(unchanged());
         steps.push(summaries(&["b"], answer(vec![settled_b.clone()], &[])));
+        steps.push(mailbox());
         // A settled call is final.
         steps.extend(unchanged());
+        steps.push(mailbox());
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
@@ -317,6 +334,7 @@ async fn busy_and_size_cut_calls_are_asked_again_on_a_later_refresh() {
             summaries(&["c", "b", "a"], refused(ErrorCode::Busy)),
             active_run(None),
             queued_inputs(),
+            mailbox(),
         ];
         steps.extend(unchanged());
         // `b` has no invocation; `a` did not fit.
@@ -324,9 +342,12 @@ async fn busy_and_size_cut_calls_are_asked_again_on_a_later_refresh() {
             &["c", "b", "a"],
             answer(vec![settled_c.clone()], &["a"]),
         ));
+        steps.push(mailbox());
         steps.extend(unchanged());
         steps.push(summaries(&["a"], answer(vec![settled_a.clone()], &[])));
+        steps.push(mailbox());
         steps.extend(unchanged());
+        steps.push(mailbox());
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
@@ -364,11 +385,13 @@ async fn an_older_daemon_turns_summaries_off_until_the_worker_reconnects() {
             summaries(&["a"], refused(ErrorCode::InvalidRequest)),
             active_run(None),
             queued_inputs(),
+            mailbox(),
             // New history on the same connection asks nothing more.
             get_session(&session),
             get_branch(&branch, 3),
             read_branch(&nodes),
             active_run(None),
+            mailbox(),
         ];
         let second = vec![
             get_session(&session),
@@ -376,6 +399,7 @@ async fn an_older_daemon_turns_summaries_off_until_the_worker_reconnects() {
             read_branch(&nodes),
             summaries(&["a"], answer(Vec::new(), &[])),
             active_run(None),
+            mailbox(),
         ];
         let server = tokio::spawn(async move {
             for steps in [first, second] {
@@ -460,6 +484,8 @@ async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
+            model_retry: None,
         };
         let started_a = summary("a", ToolState::Started);
         let settled_a = ToolSummary {
@@ -481,6 +507,7 @@ async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
                 active_run(Some(run.clone())),
                 queued_inputs(),
                 turn_preview(),
+                mailbox(),
             ]
         };
         // `a` runs; `b` and `c` wait behind it, not yet recorded.
@@ -516,6 +543,7 @@ async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
             summaries(&["c"], answer(vec![settled_c.clone()], &[])),
             active_run(None),
             queued_inputs(),
+            mailbox(),
         ]);
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();

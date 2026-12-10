@@ -81,6 +81,9 @@ fn daemon(
                         ClientAction::GetQueuedInputs { .. } => {
                             Ok(ServerResult::QueuedInputs(Vec::new()))
                         }
+                        ClientAction::GetMailboxSummary { .. } => {
+                            Ok(ServerResult::MailboxSummary(Box::default()))
+                        }
                         other => panic!("unexpected request {other:?}"),
                     };
                     reply_result(&mut stream, &request, result).await;

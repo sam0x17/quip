@@ -747,9 +747,19 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
                     }
                 }
             }
-            NodePayload::AgentMail { items } => {
+            NodePayload::AgentMail {
+                items, envelope, ..
+            } => {
                 for item in items {
-                    refer(Some(item.item.mail.from));
+                    let mail = &item.item.mail;
+                    // A name the envelope recorded at delivery needs no
+                    // lookup, and a chat's note to itself names no sender.
+                    let recorded = envelope.as_deref().is_some_and(|envelope| {
+                        envelope.parties.iter().any(|party| party.id == mail.from)
+                    });
+                    if !recorded && mail.from != mail.to {
+                        refer(Some(mail.from));
+                    }
                 }
             }
             _ => {}

@@ -199,10 +199,28 @@ impl TestPalette {
     /// Install this palette on the current thread until the guard drops. Like
     /// [`install`], it starts a new [`generation`].
     pub(crate) fn install(self) -> InstalledPalette {
-        let styles = match self {
+        self.install_styles(self.styles())
+    }
+
+    /// [`install`](Self::install), with the `name` role's style replaced by `style`.
+    pub(crate) fn install_with(self, name: &str, style: Style) -> InstalledPalette {
+        let styles = self.styles();
+        let mut table: StyleTable = std::array::from_fn(|index| styles.role(index));
+        table[role_index(name).expect("a known role")] = style;
+        self.install_styles(ActiveStyles {
+            table: Some(Arc::new(table)),
+            ..styles
+        })
+    }
+
+    fn styles(self) -> ActiveStyles {
+        match self {
             Self::Dark => ActiveStyles::system(&fixtures::dark(), true),
             Self::Fallback => ActiveStyles::system(&Reports::default(), false),
-        };
+        }
+    }
+
+    fn install_styles(self, styles: ActiveStyles) -> InstalledPalette {
         let mut styles = Some(Arc::new(styles));
         write_slot(|slot| {
             let previous = slot.styles.take();
