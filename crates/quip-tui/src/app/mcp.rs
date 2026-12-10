@@ -763,13 +763,29 @@ impl App {
         }
     }
 
+    /// Whether the server question or the manager is the dock on screen.
+    /// The picker, the delete, rename and import dialogs, the model and
+    /// settings panels and the tree draw before it, so a question that
+    /// arrives while one of them is open waits until it closes. Keys and
+    /// pasted text reach the `/mcp` dock only while it is on screen.
+    pub(super) fn mcp_shown(&self) -> bool {
+        self.mcp.is_open()
+            && self.screen != super::Screen::Picker
+            && self.delete_dialog.is_none()
+            && self.rename_dialog.is_none()
+            && self.import_prompt.is_none()
+            && self.models.modal.is_none()
+            && self.settings.is_none()
+            && (self.tree.is_none() || self.branch_summary_working())
+    }
+
     /// The rows of the server question or the manager for the dock, under
     /// `above` rows of blank line and loader, or `None` while both are
     /// closed. The question shows over an open manager, as Pi shows its
     /// newest dialog. The manager's dock leaves at least five rows for the
-    /// transcript, unless the list is down to one row. The tree draws before
-    /// the manager, but the two never show together: each takes every key,
-    /// and a branch summary holds commands until it ends.
+    /// transcript, unless the list is down to one row. Every other dock
+    /// draws first, and a tree draws only while it writes no branch
+    /// summary; [`App::mcp_shown`] says when these rows are on screen.
     pub(super) fn mcp_rows(
         &self,
         width: u16,
@@ -783,10 +799,11 @@ impl App {
         Some(self.mcp.panel.as_ref()?.rows(width, rows))
     }
 
-    /// Whether the manager or the server question ignores pasted text, as
-    /// Pi's do, so the editor behind them does not take it either.
+    /// Whether the manager or the server question is on screen and ignores
+    /// pasted text, as Pi's do, so the editor behind them does not take it
+    /// either.
     pub(super) fn mcp_takes_paste(&self) -> bool {
-        self.mcp.is_open() && self.screen != super::Screen::Picker
+        self.mcp_shown()
     }
 
     /// Closes the manager, which stops its polling, and keeps its messages.

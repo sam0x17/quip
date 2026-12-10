@@ -1306,6 +1306,139 @@ fn an_unclear_reconnect_asks_with_pis_selector_in_the_editors_place() {
     assert!(!app.mcp.is_open());
 }
 
+/// The screen at 60 columns, trimmed.
+fn shown(app: &mut App) -> Vec<String> {
+    app.inline_document(60, 40)
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+/// Whether the screen shows `/mcp reconnect`'s question.
+fn asks(app: &mut App) -> bool {
+    shown(app).iter().any(|row| row == " MCP server")
+}
+
+/// Whether some row on screen contains `text`.
+fn docked(app: &mut App, text: &str) -> bool {
+    shown(app).iter().any(|row| row.contains(text))
+}
+
+#[test]
+fn a_question_that_arrives_under_a_dialog_waits_and_takes_none_of_its_keys() {
+    let ask = |app: &mut App| {
+        let session_id = app.session.as_ref().unwrap().id;
+        app.update(command(
+            session_id,
+            McpCommand::Reconnect(None),
+            view(session_id),
+        ));
+    };
+    let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+    let reconnected = |messages: &mut mpsc::Receiver<Action>, app: &App, name: &str| {
+        let session_id = app.session.as_ref().unwrap().id;
+        match messages.try_recv() {
+            Ok(Action::McpReconnect(request)) => {
+                assert_eq!(request, target(&view(session_id), name));
+            }
+            _ => panic!("nothing reconnected"),
+        }
+    };
+
+    // The delete dialog stays on screen and keeps its keys: Enter cancels
+    // it, as it says, and only then does the question show and take them.
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/delete", &actions);
+    assert!(app.delete_dialog.is_some());
+    ask(&mut app);
+    assert!(app.mcp.is_open());
+    assert!(docked(&mut app, "y delete"));
+    assert!(!asks(&mut app));
+    app.key(enter, &actions);
+    assert!(app.delete_dialog.is_none());
+    assert!(messages.try_recv().is_err());
+    assert!(asks(&mut app));
+    app.key(enter, &actions);
+    reconnected(&mut messages, &app, "notes");
+    assert!(!app.mcp.is_open());
+    // And `y` still deletes.
+    app.command("/delete", &actions);
+    ask(&mut app);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &actions);
+    assert!(matches!(messages.try_recv(), Ok(Action::Delete { .. })));
+    assert!(app.mcp.is_open());
+
+    // Typing and pasting reach the rename dialog's editor.
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/rename", &actions);
+    ask(&mut app);
+    for ch in "abc".chars() {
+        app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &actions);
+    }
+    app.event(Event::Paste("de".into()), &actions);
+    assert_eq!(app.rename_dialog.as_ref().unwrap().text(), "abcde");
+    assert!(docked(&mut app, "> abcde"));
+    assert!(!asks(&mut app));
+    app.key(esc, &actions);
+    assert!(app.rename_dialog.is_none());
+    assert!(asks(&mut app));
+    app.key(esc, &actions);
+    assert!(!app.mcp.is_open());
+    assert!(messages.try_recv().is_err());
+
+    // Pi's import question keeps its keys too.
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/import saved.jsonl", &actions);
+    ask(&mut app);
+    assert!(docked(&mut app, "Replace current session"));
+    assert!(!asks(&mut app));
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(enter, &actions);
+    assert!(app.import_prompt.is_none());
+    assert!(messages.try_recv().is_err());
+    assert!(asks(&mut app));
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(enter, &actions);
+    reconnected(&mut messages, &app, "broken");
+
+    // So does the tree, which draws before the question: pasted text goes
+    // to its search, and Escape clears it and then closes the tree.
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/tree", &actions);
+    assert!(matches!(messages.try_recv(), Ok(Action::ReadTree { .. })));
+    ask(&mut app);
+    app.event(Event::Paste("abc".into()), &actions);
+    assert!(docked(&mut app, "Type to search: abc"));
+    assert!(!asks(&mut app));
+    app.key(esc, &actions);
+    assert!(app.tree.is_some());
+    assert!(docked(&mut app, "Session Tree"));
+    app.key(esc, &actions);
+    assert!(app.tree.is_none());
+    assert!(asks(&mut app));
+    app.key(esc, &actions);
+    assert!(!app.mcp.is_open());
+    assert!(messages.try_recv().is_err());
+
+    // A tree writing a branch summary is not drawn, so the question shows
+    // over it and Escape cancels the question, not the summary.
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    let session_id = app.session.as_ref().unwrap().id;
+    app.tree = Some(crate::app::tree::Picker::summarizing(session_id));
+    ask(&mut app);
+    assert!(asks(&mut app));
+    app.key(esc, &actions);
+    assert!(!app.mcp.is_open());
+    assert!(app.branch_summary_working());
+    assert!(messages.try_recv().is_err());
+}
+
 #[test]
 fn views_for_another_chat_are_dropped_and_attaching_another_chat_closes_the_manager() {
     let mut app = attached();

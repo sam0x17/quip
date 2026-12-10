@@ -100,12 +100,6 @@ impl App {
             }
             return false;
         }
-        // Pi's manager and selector replace the editor and take every key;
-        // Ctrl+C goes back or closes them, as Escape does.
-        if self.mcp.is_open() && !picker {
-            self.mcp_key(key, actions);
-            return false;
-        }
         if let Some(editor) = &mut self.rename_dialog {
             if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
                 return true;
@@ -142,6 +136,13 @@ impl App {
                 return true;
             }
             self.import_prompt_key(key, actions);
+            return false;
+        }
+        // Pi's manager and selector replace the editor and take every key
+        // while they are on screen, also over a branch summary's progress;
+        // Ctrl+C goes back or closes them, as Escape does.
+        if self.mcp_shown() {
+            self.mcp_key(key, actions);
             return false;
         }
         if self.screen == Screen::Picker {
