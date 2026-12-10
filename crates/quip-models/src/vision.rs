@@ -61,7 +61,7 @@
 //! image it sees. Codex 0.175 fits a high-detail image within 2048 px and
 //! 2,500 patches (`utils/image/src/lib.rs`, `PromptImageMode::HIGH_DETAIL`),
 //! the fit [`openai_size`] ports; Quip sends `detail: "auto"`, which the
-//! estimate takes as high, without a per-model multiplier [A].
+//! estimate takes as high, without a per-model multiplier (an assumption).
 
 use quip_types::ImageTier;
 use std::io::{BufReader, Read, Seek};
