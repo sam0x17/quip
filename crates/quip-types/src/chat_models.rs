@@ -226,9 +226,13 @@ pub struct ChatModelState {
     /// backend limit or a new capacity measurement. Empty from older daemons.
     #[serde(default)]
     pub context_hint: String,
-    /// The level a chat without a saved thinking preference uses when the
-    /// selected model offers it; otherwise it uses that model's first level.
-    /// `None` when the daemon has no default or is older than this field.
+    /// The level this chat gets on its current model without a level of its
+    /// own: the level saved for that model in `[thinking.models]`, else the
+    /// saved `[thinking].default`, else the daemon's default, clamped to the
+    /// model's levels as Pi clamps them, else the model's first level.
+    /// `None` when the model offers no levels or the daemon is older than
+    /// this field. Daemons from before saved thinking levels send their own
+    /// default when the model offers it.
     #[serde(default)]
     pub default_thinking: Option<ReasoningLevel>,
 }

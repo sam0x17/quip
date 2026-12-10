@@ -847,6 +847,7 @@ impl Settings {
         // Live settings replace these at each turn; a daemon without them
         // keeps the values it started with.
         config.policy = config.policy.with_overrides(self.context.into());
+        config.thinking = self.thinking.clone();
         config.skill_settings = self.skills.skill_settings();
         config.lightpanda =
             self.lightpanda_executable

@@ -72,6 +72,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("agents", "next_use"),
         ("appearance", "client"),
         ("context", "next_turn"),
+        ("thinking", "next_turn"),
         ("ui", "unused"),
     ] {
         assert!(
@@ -280,7 +281,10 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         &["set", "thinking.models.\"qwen3.5\"", "low"],
         None,
     ));
-    assert_eq!(dotted["changes"][0]["path"], "thinking.models.\"qwen3.5\"");
+    assert_eq!(
+        dotted["changes"],
+        serde_json::json!([{"path": "thinking.models.\"qwen3.5\"", "class": "next_turn"}])
+    );
     let prompt = receipt(&cli(root.path(), &["set", "system_prompt", "true"], None));
     assert_eq!(prompt["activation"], "next_turn");
     let context = receipt(&cli(

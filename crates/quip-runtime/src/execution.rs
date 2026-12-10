@@ -45,6 +45,9 @@ pub struct ExecutionConfig {
     pub inference_slots: usize,
     pub max_active_runs: usize,
     pub skill_settings: SkillSettings,
+    /// The saved `[thinking]` levels the daemon started with. Saved settings
+    /// replace them at each turn start; a daemon without them keeps these.
+    pub thinking: ThinkingPreferences,
     /// Explicit paths override captured HOME/CODEX_HOME/CLAUDE_CONFIG_DIR.
     pub skill_paths: Option<SkillPaths>,
     pub skill_limits: DiscoveryLimits,
@@ -212,6 +215,7 @@ impl ExecutionConfig {
             inference_slots: 1,
             max_active_runs: 64,
             skill_settings: SkillSettings::default(),
+            thinking: ThinkingPreferences::default(),
             skill_paths: None,
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
@@ -293,6 +297,8 @@ struct TurnSettings {
     skill_settings: SkillSettings,
     /// The daemon's compaction policy with the `[context]` settings.
     policy: CompactionPolicy,
+    /// The saved default and per-model thinking levels.
+    thinking: ThinkingPreferences,
 }
 
 pub(crate) struct Supervisor {
@@ -807,6 +813,7 @@ impl Supervisor {
                     custom_system_prompt: hot.custom_system_prompt.clone(),
                     skill_settings: hot.skills.skill_settings(),
                     policy: self.config.policy.with_overrides(hot.context.into()),
+                    thinking: hot.thinking.clone(),
                 }
             }
             None => TurnSettings {
@@ -814,6 +821,7 @@ impl Supervisor {
                 custom_system_prompt: self.config.custom_system_prompt.clone(),
                 skill_settings: self.config.skill_settings.clone(),
                 policy: self.config.policy,
+                thinking: self.config.thinking.clone(),
             },
         }
     }

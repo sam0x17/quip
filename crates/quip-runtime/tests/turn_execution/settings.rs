@@ -595,3 +595,143 @@ async fn compact_keeps_the_saved_recent_tail() {
     drop(client);
     daemon.stop().await;
 }
+
+/// A daemon over `endpoint` that routes the external models `primary` and
+/// `alternate`, each with Quip's four levels, started from saved settings
+/// it reads again at each turn. Skills are off.
+pub(super) async fn thinking_daemon(
+    fixture: &Fixture,
+    endpoint: &str,
+) -> (Daemon, Client, SettingsStore) {
+    use quip_runtime::settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings};
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: endpoint.into(),
+            model: "primary".into(),
+            additional_models: vec!["alternate".into()],
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    saved.skills.enabled = false;
+    let startup = store.initialize(saved).unwrap();
+    let config = startup
+        .settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap()
+        .unwrap();
+    let (daemon, client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    (daemon, client, store)
+}
+
+pub(super) fn save_thinking(store: &SettingsStore, thinking: ThinkingPreferences) {
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.thinking = thinking;
+    store.update(&current.stamp, settings).unwrap();
+}
+
+/// The level each request asks for.
+fn effort(request: &Value) -> &str {
+    request["reasoning_effort"].as_str().unwrap()
+}
+
+/// A saved default or per-model level reaches the next turn without a
+/// restart, clamped to the levels the model offers, as Pi clamps a level it
+/// applies. A running turn keeps the levels it started with, and a chat's
+/// own level comes first.
+#[tokio::test]
+async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
+    use super::chat_models::{change, state};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = thinking_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    assert_eq!(initial.display.thinking, "high");
+    assert_eq!(initial.default_thinking, Some(ReasoningLevel::High));
+    assert_eq!(display_profile(&mut client).await.thinking, "high");
+
+    // Pi's minimal is clamped up to the first level the model offers.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(PiThinkingLevel::Minimal),
+            ..ThinkingPreferences::default()
+        },
+    );
+    let minimal = state(&mut client, session.id).await;
+    assert_eq!(minimal.display.thinking, "low");
+    assert_eq!(minimal.default_thinking, Some(ReasoningLevel::Low));
+    assert_eq!(minimal.preferences.thinking, None, "nothing is written");
+    assert_eq!(display_profile(&mut client).await.thinking, "low");
+
+    let first = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "low");
+    // A level saved for the chat's model while the turn runs waits for the
+    // next turn. Pi's max is clamped down to the highest level offered.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(PiThinkingLevel::Minimal),
+            models: [("primary".to_owned(), "max".to_owned())].into(),
+        },
+    );
+    reply(
+        &mut stream,
+        &tool("read-missing", "read", json!({"path":"absent.txt"})),
+    )
+    .await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "low", "the running turn keeps its levels");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, first.id).await.state,
+        RunState::Completed
+    );
+    let per_model = state(&mut client, session.id).await;
+    assert_eq!(per_model.display.thinking, "xhigh");
+    assert_eq!(per_model.default_thinking, Some(ReasoningLevel::Xhigh));
+    assert_eq!(display_profile(&mut client).await.thinking, "xhigh");
+
+    let second = turn(&mut client, &session, "second").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "xhigh");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, second.id).await.state,
+        RunState::Completed
+    );
+
+    // The chat's own level comes before every saved one.
+    let own = change(
+        &mut client,
+        &per_model,
+        ChatModelChange::Thinking(ReasoningLevel::Off),
+    )
+    .await;
+    assert_eq!(own.display.thinking, "off");
+    assert_eq!(own.default_thinking, Some(ReasoningLevel::Xhigh));
+    let third = turn(&mut client, &session, "third").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "off");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, third.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}

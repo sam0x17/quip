@@ -193,6 +193,8 @@ impl ExecutionConfig {
         live: Option<Arc<crate::settings::LiveSettings>>,
     ) -> DaemonDisplay {
         DaemonDisplay {
+            default_model: self.chat_models.first().cloned(),
+            backend_thinking: self.request_options.reasoning,
             profile: DisplayProfile {
                 model: self.provider.profile().model.clone(),
                 thinking: self
@@ -216,6 +218,7 @@ impl ExecutionConfig {
             policy: self.policy,
             base_system_prompt: self.base_system_prompt.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
+            thinking: self.thinking.clone(),
             live,
         }
     }
@@ -237,32 +240,51 @@ fn fixed_context_costs(
 }
 
 /// What a new chat's turn starting now gets at the daemon's ceiling: the
-/// compaction policy with the saved `[context]` settings, and the fixed
-/// costs of the base and custom prompts and the tool schemas.
+/// compaction policy with the saved `[context]` settings, the fixed costs of
+/// the base and custom prompts and the tool schemas, and the saved
+/// `[thinking]` levels.
 struct NextTurnContext {
     /// The daemon's policy with the settings it started with.
     policy: CompactionPolicy,
     base_system_prompt: String,
     /// The prompt the daemon started with, used without saved settings.
     custom_system_prompt: String,
+    /// The levels the daemon started with, used without saved settings.
+    thinking: ThinkingPreferences,
     live: Option<Arc<crate::settings::LiveSettings>>,
 }
 
+/// The settings a turn starting now reads, from one read of the saved file.
+struct TurnStart {
+    /// Fitted to the fixed costs as a request fits it.
+    policy: CompactionPolicy,
+    fixed: FixedContextCosts,
+    thinking: ThinkingPreferences,
+}
+
 impl NextTurnContext {
-    /// The policy, fitted to the fixed costs as a request fits it, and the
-    /// fixed costs. Saved settings are read again, as a turn reads them, so
-    /// this can touch the settings file.
-    fn current(&self) -> (CompactionPolicy, FixedContextCosts) {
+    /// Saved settings are read again, as a turn reads them, so this can
+    /// touch the settings file.
+    fn current(&self) -> TurnStart {
         let hot = self.live.as_ref().map(|live| live.current());
-        let (policy, custom) = match &hot {
+        let (policy, custom, thinking) = match &hot {
             Some(hot) => (
                 self.policy.with_overrides(hot.context.into()),
                 hot.custom_system_prompt.as_str(),
+                &hot.thinking,
             ),
-            None => (self.policy, self.custom_system_prompt.as_str()),
+            None => (
+                self.policy,
+                self.custom_system_prompt.as_str(),
+                &self.thinking,
+            ),
         };
         let fixed = fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom);
-        (policy.with_fixed_costs(fixed), fixed)
+        TurnStart {
+            policy: policy.with_fixed_costs(fixed),
+            fixed,
+            thinking: thinking.clone(),
+        }
     }
 }
 
@@ -279,24 +301,30 @@ impl ImportDestination {
     /// settings are read again, as a turn reads them, so this can touch the
     /// settings file.
     pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
-        let (policy, fixed) = self.next_turn.current();
+        let TurnStart { policy, fixed, .. } = self.next_turn.current();
         crate::interchange::ImportTarget::new(policy, fixed, self.image_tokens)
     }
 }
 
-/// The daemon's display profile: its default model and level and its
-/// ceiling, fixed at startup, with the compaction a turn starting now gets.
+/// The daemon's display profile: its default model and its ceiling, fixed
+/// at startup, with the level and the compaction a new chat's turn starting
+/// now gets.
 pub(crate) struct DaemonDisplay {
     /// The startup values, with automatic compaction as the daemon started.
     profile: DisplayProfile,
+    /// The model a chat without a saved model uses, if the daemon has one.
+    default_model: Option<ChatModel>,
+    /// The level the backend uses without saved levels.
+    backend_thinking: Option<ReasoningLevel>,
     next_turn: NextTurnContext,
 }
 
 impl DaemonDisplay {
     /// What `GetDisplayProfile` answers: nothing for a daemon without
-    /// inference, else the profile with the saved `[context]` settings, read
-    /// again for each answer as a turn starting now reads them. A read can
-    /// take a parse, so it runs on a blocking thread.
+    /// inference, else the profile with the saved `[context]` and
+    /// `[thinking]` settings, read again for each answer as a turn starting
+    /// now reads them. A read can take a parse, so it runs on a blocking
+    /// thread.
     pub(crate) async fn answer(display: Option<&Arc<Self>>) -> Option<DisplayProfile> {
         let display = display?;
         if display.next_turn.live.is_none() {
@@ -311,8 +339,17 @@ impl DaemonDisplay {
     }
 
     fn now(&self) -> DisplayProfile {
-        let (policy, _) = self.next_turn.current();
+        let TurnStart {
+            policy, thinking, ..
+        } = self.next_turn.current();
+        let level = self
+            .default_model
+            .as_ref()
+            .map_or(self.backend_thinking, |model| {
+                default_level(model, &thinking, self.backend_thinking)
+            });
         DisplayProfile {
+            thinking: level.map_or("off", ReasoningLevel::as_str).into(),
             automatic_compaction: policy.automatic(),
             context_policy: Some(policy.view()),
             ..self.profile.clone()
@@ -387,11 +424,45 @@ pub(crate) fn context_choices(policy: CompactionPolicy, fixed: FixedContextCosts
     choices
 }
 
+/// The saved level that applies to `model`, as Pi picks one on a model
+/// switch: its `[thinking.models]` entry when that names one of Pi's levels,
+/// else `[thinking].default`, clamped to the levels the model offers. A
+/// value that is not one of Pi's levels, such as an external provider's
+/// effort, is ignored here. `None` when neither is saved or the model offers
+/// no levels.
+fn saved_level(model: &ChatModel, thinking: &ThinkingPreferences) -> Option<ReasoningLevel> {
+    thinking
+        .models
+        .get(&model.id)
+        .and_then(|value| PiThinkingLevel::parse(value))
+        .or(thinking.default)
+        .and_then(|level| level.clamp(&model.thinking_levels))
+}
+
+/// The level a chat without its own level gets on `model`: the saved level
+/// for that model or the saved default, else `backend`, the backend's
+/// default, clamped to the model's levels as Pi clamps them; else the
+/// model's first level. `None` for a model without levels.
+fn default_level(
+    model: &ChatModel,
+    thinking: &ThinkingPreferences,
+    backend: Option<ReasoningLevel>,
+) -> Option<ReasoningLevel> {
+    let levels = &model.thinking_levels;
+    saved_level(model, thinking)
+        .or_else(|| backend.and_then(|level| PiThinkingLevel::from(level).clamp(levels)))
+        .or_else(|| levels.first().copied())
+}
+
 #[derive(Clone)]
 pub(super) struct ChatInference {
     journal: JournalHandle,
     models: Arc<[ChatModel]>,
+    /// The level the backend uses without saved levels.
     default_reasoning: Option<ReasoningLevel>,
+    /// The saved levels of the turn this serves, or read now for a chat
+    /// model request.
+    thinking: Arc<ThinkingPreferences>,
     context: ContextChoices,
     provider: OpenAiProvider,
     admission: Arc<Semaphore>,
@@ -399,6 +470,9 @@ pub(super) struct ChatInference {
 }
 
 impl ChatInference {
+    /// The chat's model and level. The chat's own level comes first, then
+    /// the saved levels and the backend's default, each clamped to the
+    /// levels the model offers, as Pi clamps a level it applies.
     fn selection<'a>(
         &'a self,
         preferences: &ChatModelPreferences,
@@ -410,17 +484,19 @@ impl ChatInference {
             .unwrap_or(&self.models[0]);
         let reasoning = preferences
             .thinking
-            .filter(|level| model.thinking_levels.contains(level))
-            .or_else(|| {
-                self.default_reasoning
-                    .filter(|level| model.thinking_levels.contains(level))
-            })
-            .or_else(|| model.thinking_levels.first().copied());
+            .and_then(|level| PiThinkingLevel::from(level).clamp(&model.thinking_levels))
+            .or_else(|| self.default_level(model));
         (model, reasoning)
+    }
+
+    /// The level `model` gets without the chat's own level.
+    fn default_level(&self, model: &ChatModel) -> Option<ReasoningLevel> {
+        default_level(model, &self.thinking, self.default_reasoning)
     }
 
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
         let (model, reasoning) = self.selection(&preferences);
+        let default_thinking = self.default_level(model);
         let context_tokens = self.context.effective(preferences.context_tokens);
         let display = DisplayProfile {
             model: model.id.clone(),
@@ -438,7 +514,7 @@ impl ChatInference {
             context_choices: self.context.choices.to_vec(),
             context_reason: self.context.reason.to_string(),
             context_hint: self.context.hint.into(),
-            default_thinking: self.default_reasoning,
+            default_thinking,
         }
     }
 
@@ -639,6 +715,7 @@ impl Supervisor {
             journal: journal.clone(),
             models: self.config.chat_models.clone(),
             default_reasoning: self.config.request_options.reasoning,
+            thinking: Arc::new(turn.thinking.clone()),
             context: self.context_choices(turn),
             provider: self.config.provider.clone(),
             admission: self.admission.clone(),
@@ -816,6 +893,7 @@ mod tests {
             journal: JournalHandle(sender, None),
             models: models.into(),
             default_reasoning: Some(ReasoningLevel::High),
+            thinking: Arc::default(),
             context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
             provider: config.provider.clone(),
             admission: Arc::new(Semaphore::new(1)),
@@ -969,6 +1047,97 @@ mod tests {
             ),
             Err("a chat model batch needs one to eight non-batch changes".into())
         );
+    }
+
+    /// Pi's resolution: the chat's own level, then the level saved for the
+    /// model, then the saved default, then the backend's, each clamped to
+    /// the model's levels as Pi clamps them.
+    #[test]
+    fn levels_come_from_the_chat_then_the_saved_levels_then_the_backend_clamped() {
+        let two = ChatModel {
+            thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::Low],
+            ..chat_model("two", "OpenAI-compatible", false)
+        };
+        let models = vec![
+            chat_model("qwen", "oMLX", true),
+            two,
+            chat_model("plain", "OpenAI-compatible", false),
+        ];
+        // The level shown for the chat, and the level it gets without its
+        // own.
+        let resolve = |inference: &ChatInference, model: &str, own: Option<ReasoningLevel>| {
+            let preferences = ChatModelPreferences {
+                model: Some(model.into()),
+                thinking: own,
+                ..ChatModelPreferences::default()
+            };
+            let state = inference.state(SessionId::new(), preferences);
+            (state.display.thinking, state.default_thinking)
+        };
+        let shown = |own: &str, default: Option<ReasoningLevel>| (own.to_owned(), default);
+        let saved = |thinking: ThinkingPreferences| ChatInference {
+            thinking: Arc::new(thinking),
+            ..inference(models.clone())
+        };
+        use ReasoningLevel::{High, Low, Off, Xhigh};
+
+        // Without saved levels the backend's high is clamped: a model
+        // without it gets the nearest level below, not its first level.
+        let backend = saved(ThinkingPreferences::default());
+        assert_eq!(resolve(&backend, "qwen", None), shown("high", Some(High)));
+        assert_eq!(resolve(&backend, "two", None), shown("low", Some(Low)));
+        assert_eq!(resolve(&backend, "plain", None), shown("off", None));
+        // The chat's own level is clamped too.
+        assert_eq!(
+            resolve(&backend, "two", Some(Xhigh)),
+            shown("low", Some(Low))
+        );
+        assert_eq!(resolve(&backend, "plain", Some(Xhigh)), shown("off", None));
+
+        // A saved default replaces the backend's, clamped upward first.
+        let medium = saved(ThinkingPreferences {
+            default: Some(PiThinkingLevel::Medium),
+            ..ThinkingPreferences::default()
+        });
+        assert_eq!(resolve(&medium, "qwen", None), shown("high", Some(High)));
+        assert_eq!(resolve(&medium, "two", None), shown("low", Some(Low)));
+        let minimal = saved(ThinkingPreferences {
+            default: Some(PiThinkingLevel::Minimal),
+            ..ThinkingPreferences::default()
+        });
+        assert_eq!(resolve(&minimal, "qwen", None), shown("low", Some(Low)));
+        // The chat's own level still comes first.
+        assert_eq!(
+            resolve(&minimal, "qwen", Some(Off)),
+            shown("off", Some(Low))
+        );
+
+        // A level saved for a model comes before the default, and a value
+        // that is not one of Pi's levels is ignored.
+        let per_model = saved(ThinkingPreferences {
+            default: Some(PiThinkingLevel::Max),
+            models: BTreeMap::from([
+                ("two".into(), "off".into()),
+                ("qwen".into(), "turbo".into()),
+            ]),
+        });
+        assert_eq!(resolve(&per_model, "two", None), shown("off", Some(Off)));
+        assert_eq!(
+            resolve(&per_model, "qwen", None),
+            shown("xhigh", Some(Xhigh))
+        );
+        assert_eq!(
+            resolve(&per_model, "two", Some(Low)),
+            shown("low", Some(Off))
+        );
+
+        // Without a backend default a model starts at its first level.
+        let first = ChatInference {
+            default_reasoning: None,
+            ..backend
+        };
+        assert_eq!(resolve(&first, "qwen", None), shown("off", Some(Off)));
+        assert_eq!(resolve(&first, "two", Some(Xhigh)), shown("low", Some(Off)));
     }
 
     #[test]

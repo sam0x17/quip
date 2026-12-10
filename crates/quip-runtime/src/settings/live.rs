@@ -1,8 +1,8 @@
 //! The saved settings a running daemon reads after it starts.
 //!
 //! A daemon fixes the settings it reads only at startup. It reads the custom
-//! prompt, the skill settings and `[context]` again whenever a run is
-//! prepared, through
+//! prompt, the skill settings, `[context]` and `[thinking]` again whenever a
+//! run is prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
 //! a newer save than its parent. A Claude Code or Codex import reads the
 //! custom prompt again when it is inspected and when it is committed, since
@@ -16,7 +16,7 @@ use super::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
     apply::restart_pending,
 };
-use quip_types::{ContextPreferences, LiveSettingsStatus};
+use quip_types::{ContextPreferences, LiveSettingsStatus, ThinkingPreferences};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a daemon was started from. Restart reports compare saved settings
@@ -56,6 +56,8 @@ pub struct HotSettings {
     pub skills: SkillPreferences,
     /// Automatic compaction and its budgets.
     pub context: ContextPreferences,
+    /// The default thinking level and the levels saved for each model.
+    pub thinking: ThinkingPreferences,
 }
 
 pub struct LiveSettings {
@@ -89,6 +91,7 @@ impl LiveSettings {
             custom_system_prompt: effective.system_prompt,
             skills: effective.skills,
             context: effective.context,
+            thinking: effective.thinking,
         };
         Self {
             store,
@@ -155,13 +158,15 @@ impl LiveState {
             let settings = &snapshot.settings;
             let changed = settings.system_prompt != self.current.custom_system_prompt
                 || settings.skills != self.current.skills
-                || settings.context != self.current.context;
+                || settings.context != self.current.context
+                || settings.thinking != self.current.thinking;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
                 custom_system_prompt: settings.system_prompt.clone(),
                 skills: settings.skills.clone(),
                 context: settings.context,
+                thinking: settings.thinking.clone(),
             });
             self.seen = Some(snapshot.stamp.clone());
         }
@@ -246,6 +251,29 @@ mod tests {
         let hot = live.current();
         assert_eq!(hot.generation, 1);
         assert_eq!(hot.context, settings.context);
+        assert!(live.status().restart_pending.is_empty());
+    }
+
+    #[test]
+    fn a_saved_thinking_change_gives_the_next_turn_a_new_generation() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        assert_eq!(live.current().thinking, ThinkingPreferences::default());
+        let mut settings = first.settings.clone();
+        settings.thinking.default = Some(quip_types::PiThinkingLevel::Medium);
+        let second = store.update(&first.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 1);
+        assert_eq!(hot.thinking, settings.thinking);
+        settings
+            .thinking
+            .models
+            .insert("local-qwen4".into(), "max".into());
+        store.update(&second.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 2);
+        assert_eq!(hot.thinking.models["local-qwen4"], "max");
         assert!(live.status().restart_pending.is_empty());
     }
 

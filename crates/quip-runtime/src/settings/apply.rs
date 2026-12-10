@@ -58,7 +58,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
     ("context", ApplyClass::NextTurn),
-    ("thinking", ApplyClass::Unused),
+    ("thinking", ApplyClass::NextTurn),
     ("goals", ApplyClass::Unused),
     ("ui", ApplyClass::Unused),
     ("images", ApplyClass::Unused),
@@ -424,7 +424,7 @@ command = "/bin/true"
         ("lightpanda_executable", ApplyClass::DaemonStart),
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
         ("context", ApplyClass::NextTurn),
-        ("thinking", ApplyClass::Unused),
+        ("thinking", ApplyClass::NextTurn),
         ("goals", ApplyClass::Unused),
         ("ui", ApplyClass::Unused),
         ("images", ApplyClass::Unused),
@@ -482,6 +482,11 @@ command = "/bin/true"
             class_of(&path("context.reserve_tokens")),
             ApplyClass::NextTurn
         );
+        assert_eq!(class_of(&path("thinking.default")), ApplyClass::NextTurn);
+        assert_eq!(
+            class_of(&path("thinking.models.local-qwen4")),
+            ApplyClass::NextTurn
+        );
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),
@@ -505,7 +510,7 @@ command = "/bin/true"
             paths(&found),
             [
                 ("system_prompt", ApplyClass::NextTurn),
-                ("thinking.models.\"qwen3.5\"", ApplyClass::Unused),
+                ("thinking.models.\"qwen3.5\"", ApplyClass::NextTurn),
             ]
         );
         assert_eq!(activation(&found), "next_turn");
