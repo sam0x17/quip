@@ -23,6 +23,9 @@ toml_edit.workspace = true
 rustix.workspace = true
 zeroize = { workspace = true, optional = true }
 quip-secrets = { workspace = true, optional = true }
+# The Codex destination guards: a JWT payload's claim and IDNA host mapping.
+base64 = { version = "0.22.1", optional = true }
+idna = { version = "1.1.0", optional = true }
 
 [features]
 default = []
@@ -30,7 +33,7 @@ default = []
 # `claude::credentials` and the credential settings pass. The non-credential
 # views never deserialize credential keys either way, and client builds never
 # enable it.
-credentials = ["dep:zeroize", "dep:quip-secrets"]
+credentials = ["dep:zeroize", "dep:quip-secrets", "dep:base64", "dep:idna"]
 
 [dev-dependencies]
 tempfile.workspace = true

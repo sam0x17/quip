@@ -19,7 +19,8 @@
 //!   undici; a proxy must be an `http` or `https` URL, as Claude Code
 //!   requires, so a SOCKS proxy refuses the client instead of failing every
 //!   connection) and extra roots (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
-//!   `NODE_EXTRA_CA_CERTS`) and the client certificate
+//!   `NODE_EXTRA_CA_CERTS`, Codex's `CODEX_CA_CERTIFICATE`) and the client
+//!   certificate
 //!   (`CLAUDE_CODE_CLIENT_CERT` with `CLAUDE_CODE_CLIENT_KEY`) come only from
 //!   the plan's transport variables, never from the daemon's environment.
 //!   The built-in roots are the Mozilla set (`webpki-roots`), the store
@@ -37,14 +38,17 @@
 
 use super::egress;
 use crate::{ErrorKind, ModelError, TransientCause, classify::retry_after_ms};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+pub use quip_external_config::codex::guards::{
+    CHATGPT_AUTH_CLAIM, holds_chatgpt_token, is_chatgpt_host,
+};
 use quip_external_config::{
     Secret,
     claude::{
         credentials::{AuthPlan, BaseUrl, CustomHeader, OAUTH_TOKEN_PREFIX, Origin, TransportEnv},
         env::EnvSource,
     },
+    codex::{credentials::CodexEndpoint, guards::normalize_host},
     guidance,
     scrub::Scrubber,
 };
@@ -153,12 +157,6 @@ pub enum Guard {
     ChatGptToken,
 }
 
-/// The claim that marks a ChatGPT access token.
-pub const CHATGPT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
-
-/// The ChatGPT backend's own hosts; their subdomains are refused too.
-const CHATGPT_HOSTS: [&str; 2] = ["chatgpt.com", "chat.openai.com"];
-
 /// The OpenAI API's host, the Responses family's first party.
 pub const OPENAI_API_HOST: &str = "api.openai.com";
 
@@ -216,6 +214,45 @@ pub struct ResponsesEndpoint {
     /// The host of the resolved `chatgpt_base_url`, refused like
     /// `chatgpt.com`.
     pub chatgpt_host: Option<String>,
+}
+
+impl ResponsesEndpoint {
+    /// The endpoint a resolved Codex provider gives (EP §4.3.4): its
+    /// bearer, headers and query parameters, labelled by where they came
+    /// from.
+    pub fn from_codex(endpoint: CodexEndpoint) -> Self {
+        let CodexEndpoint {
+            provider_id,
+            base_url,
+            bearer,
+            headers,
+            query,
+            transport,
+            chatgpt_host,
+            ..
+        } = endpoint;
+        let bearer = bearer.map(|credential| Bearer {
+            source: credential.label(&provider_id),
+            variable: credential.variable,
+            secret: credential.secret,
+        });
+        Self {
+            provider_id,
+            base_url,
+            bearer,
+            headers: headers
+                .into_iter()
+                .map(|header| ProviderHeader {
+                    name: header.name,
+                    value: header.value,
+                    source: header.source,
+                })
+                .collect(),
+            query,
+            transport,
+            chatgpt_host,
+        }
+    }
 }
 
 /// Everything one endpoint's requests need.
@@ -627,69 +664,6 @@ impl HttpPlan {
         }
         Ok(url)
     }
-}
-
-/// A host in lower case without a trailing dot, as the guard compares it.
-fn normalize_host(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// Whether `host` is the ChatGPT backend: `chatgpt.com` or a subdomain,
-/// `chat.openai.com`, or one of `extra` (the resolved `chatgpt_base_url`'s
-/// host). A base URL's host is already lower case, without a trailing dot,
-/// and ASCII: one that isn't fails to parse.
-pub fn is_chatgpt_host(host: &str, extra: &[String]) -> bool {
-    let host = normalize_host(host);
-    host == CHATGPT_HOSTS[0]
-        || host.ends_with(".chatgpt.com")
-        || host == CHATGPT_HOSTS[1]
-        || extra.contains(&host)
-}
-
-/// Whether a header or query value holds a ChatGPT access token anywhere,
-/// such as after a `Bearer` word: a JWT, three base64url segments, whose
-/// payload is a JSON object with the [`CHATGPT_AUTH_CLAIM`] claim. Each
-/// payload is decoded in memory, zeroed and dropped.
-pub fn holds_chatgpt_token(value: &str) -> bool {
-    value
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''))
-        .any(is_chatgpt_jwt)
-}
-
-fn is_chatgpt_jwt(token: &str) -> bool {
-    /// Only the claim's presence is read; nothing else is kept.
-    #[derive(serde::Deserialize)]
-    struct Claims {
-        #[serde(rename = "https://api.openai.com/auth")]
-        auth: Option<serde::de::IgnoredAny>,
-    }
-    let mut segments = token.split('.');
-    let (Some(header), Some(payload), Some(signature), None) = (
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-    ) else {
-        return false;
-    };
-    let base64url = |segment: &str| {
-        segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
-    };
-    if header.is_empty()
-        || payload.is_empty()
-        || ![header, payload, signature].iter().all(|s| base64url(s))
-    {
-        return false;
-    }
-    let Ok(mut bytes) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
-        return false;
-    };
-    let claimed =
-        serde_json::from_slice::<Claims>(&bytes).is_ok_and(|claims| claims.auth.is_some());
-    bytes.fill(0);
-    claimed
 }
 
 /// A refusal by a destination guard. Never retried.
@@ -1243,7 +1217,11 @@ fn source_of(transport: &TransportEnv, name: &str) -> EnvSource {
 
 fn extra_roots(transport: &TransportEnv) -> Result<Vec<Certificate>, ModelError> {
     let mut roots = Vec::new();
-    for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+    for name in [
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "CODEX_CA_CERTIFICATE",
+    ] {
         let Some(path) = transport.get(name).filter(|value| !value.is_empty()) else {
             continue;
         };

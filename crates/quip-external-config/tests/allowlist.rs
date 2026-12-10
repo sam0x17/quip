@@ -73,6 +73,7 @@ fn provider_tables_contribute_ids_only() {
         home: &home,
         cwd: path("/work"),
         platform: Platform::Linux,
+        profile: None,
     });
     let provider = effective_provider(&config);
     let window = window(None, &config.window_config());

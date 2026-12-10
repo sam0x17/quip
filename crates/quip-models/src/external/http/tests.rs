@@ -1,5 +1,6 @@
 use super::*;
 use quip_external_config::claude::credentials::Credential;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 const TEST_ROOT: &[u8] = include_bytes!("../../../tests/fixtures/external/tls/test-root-ca.pem");
 

@@ -1,0 +1,88 @@
+{
+ "codex_version": "0.175.0",
+ "command": [
+  "debug",
+  "prompt-input",
+  "hi"
+ ],
+ "about": "Q19: how Codex 0.175.0 reads profiles. Each case ran `codex [--profile <profile>] debug prompt-input hi` with a fresh CODEX_HOME holding only `files`, offline (see README.md). `codex` is the observed exit status and the start of stderr; `quip` is what Quip's resolver reports for the same files with [providers.codex] profile set to `profile`.",
+ "cases": [
+  {
+   "name": "a legacy table blocks the selected profile",
+   "files": {
+    "config.toml": "[profiles.work]\nmodel = \"gpt-5.5\"\n"
+   },
+   "profile": "work",
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: --profile `work` cannot be used while"
+   },
+   "quip": {
+    "code": "codex.legacy_profile"
+   }
+  },
+  {
+   "name": "the selected profile's file is read",
+   "files": {
+    "config.toml": "",
+    "work.config.toml": "model_provider = \"absent-provider\"\n"
+   },
+   "profile": "work",
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: Model provider `absent-provider` not found"
+   },
+   "quip": {
+    "code": "codex.provider_not_found",
+    "provider": "absent-provider",
+    "source": "profile_config"
+   }
+  },
+  {
+   "name": "without a selected profile its file is not read",
+   "files": {
+    "config.toml": "",
+    "work.config.toml": "model_provider = \"absent-provider\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 0
+   },
+   "quip": {
+    "code": "codex.needs_codex_login",
+    "provider": "openai",
+    "source": "default"
+   }
+  },
+  {
+   "name": "a legacy profile line blocks Codex",
+   "files": {
+    "config.toml": "profile = \"work\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: legacy `profile = \"work\"` config is no longer supported"
+   },
+   "quip": {
+    "code": "codex.legacy_profile"
+   }
+  },
+  {
+   "name": "a legacy table for another profile is never read",
+   "files": {
+    "config.toml": "[profiles.other]\nmodel_provider = \"absent-provider\"\n",
+    "work.config.toml": ""
+   },
+   "profile": "work",
+   "codex": {
+    "exit": 0
+   },
+   "quip": {
+    "code": "codex.needs_codex_login",
+    "provider": "openai",
+    "source": "default"
+   }
+  }
+ ]
+}

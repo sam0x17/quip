@@ -136,6 +136,99 @@ pub const CODEX_CHATGPT_TOKEN: Guidance = Guidance {
     text: "The credential from <source> is a ChatGPT login token, which only Codex may use. Use an OpenAI API key instead.",
 };
 
+/// Codex is signed in with ChatGPT (an explicit `codex login status`).
+pub const CODEX_CHATGPT: Guidance = Guidance {
+    code: "codex.chatgpt",
+    text: "Codex is signed in with ChatGPT. ChatGPT logins belong to Codex and can't be used by Quip. To use Codex models in Quip, set CODEX_API_KEY to an OpenAI API key, or configure a Codex provider with env_key.",
+};
+
+/// The provider needs the Codex login and Quip found no credential.
+pub const CODEX_NEEDS_CODEX_LOGIN: Guidance = Guidance {
+    code: "codex.needs_codex_login",
+    text: "The Codex provider <id> uses your Codex login, which Quip can't use. Set CODEX_API_KEY to an OpenAI API key, or configure a provider with env_key. Run `quip provider check codex` for details.",
+};
+
+/// Codex keeps an API key in its own store (`codex login status`).
+pub const CODEX_API_KEY_LOGIN: Guidance = Guidance {
+    code: "codex.api_key_login",
+    text: "Codex keeps its API key in its own credential store, which Quip doesn't read. Export the key as CODEX_API_KEY (Codex uses it too), or define a provider with env_key in <CODEX_HOME>/config.toml.",
+};
+
+/// Codex is signed in with an access token (`codex login status`).
+pub const CODEX_TOKEN_LOGIN: Guidance = Guidance {
+    code: "codex.token_login",
+    text: "Codex is signed in with an access token that only Codex can use. Set CODEX_API_KEY or configure a provider with env_key.",
+};
+
+/// Codex isn't signed in (`codex login status` exits 1).
+pub const CODEX_NOT_LOGGED_IN: Guidance = Guidance {
+    code: "codex.not_logged_in",
+    text: "Codex isn't signed in and the provider <id> needs an OpenAI login. Set CODEX_API_KEY or configure a provider with env_key.",
+};
+
+/// Amazon Bedrock or Google Cloud.
+pub const CODEX_CLOUD_PROVIDER: Guidance = Guidance {
+    code: "codex.cloud_provider",
+    text: "The Codex provider <id> uses <Bedrock/GCP>, which Quip doesn't support yet.",
+};
+
+/// The provider's `env_key` is not set. `<env_key_instructions>` is the
+/// provider's own text, cleaned of control characters.
+pub const CODEX_MISSING_ENV_KEY: Guidance = Guidance {
+    code: "codex.missing_env_key",
+    text: "The Codex provider <id> reads its key from <VAR>, which isn't set in this chat's environment. <env_key_instructions>",
+};
+
+/// An `[auth]` command (slices 1-2).
+pub const CODEX_AUTH_COMMAND_NOT_YET: Guidance = Guidance {
+    code: "codex.auth_command_not_yet",
+    text: "The Codex provider <id> gets its key from an auth command, which this version of Quip doesn't run yet. Set <env_key or CODEX_API_KEY> in this environment.",
+};
+
+/// A `wire_api` other than `responses`.
+pub const CODEX_WIRE_API: Guidance = Guidance {
+    code: "codex.wire_api",
+    text: "The Codex provider <id> uses wire_api = <value>, which Quip doesn't support.",
+};
+
+/// A Responses Lite or code-mode-only model (EP §5.3.4).
+pub const CODEX_MODEL_NOT_DRIVABLE: Guidance = Guidance {
+    code: "codex.model_not_drivable",
+    text: "<slug> uses a Codex tool format Quip doesn't support yet. Choose another model, or set [providers.codex] untested_models = true to try it.",
+};
+
+/// The selected provider id is neither built in nor defined by a readable
+/// layer; Codex refuses it too (batch E7).
+pub const CODEX_PROVIDER_NOT_FOUND: Guidance = Guidance {
+    code: "codex.provider_not_found",
+    text: "The Codex provider <id> is not defined in any Codex configuration Quip can read, and Codex refuses to start with it too. Define [model_providers.<id>] or choose another model_provider.",
+};
+
+/// A provider table Codex 0.175 refuses (batch E7).
+pub const CODEX_PROVIDER_INVALID: Guidance = Guidance {
+    code: "codex.provider_invalid",
+    text: "Codex refuses the configuration of the provider <id>: <problem>. Quip can't use it either.",
+};
+
+/// A provider's base URL that is not an http or https URL (batch E7).
+pub const CODEX_BASE_URL_INVALID: Guidance = Guidance {
+    code: "codex.base_url_invalid",
+    text: "The base URL of the Codex provider <id> (<source>) is not an http or https URL, so Quip can't use it.",
+};
+
+/// A credential would go to a non-loopback host without TLS (EP §5.1).
+pub const CODEX_PLAIN_HTTP: Guidance = Guidance {
+    code: "codex.plain_http",
+    text: "credential sent without TLS to <host>",
+};
+
+/// Quip's `[providers.codex] profile` names a file that doesn't exist, which
+/// Codex reads as empty (batch E7).
+pub const CODEX_PROFILE_MISSING: Guidance = Guidance {
+    code: "codex.profile_missing",
+    text: "[providers.codex] profile = \"<name>\" selects <file>, which doesn't exist; Codex reads it as empty",
+};
+
 /// A non-first-party Responses host answered with Codex's subscription
 /// rate-limit headers (EP §4.1.7).
 pub const CODEX_SUBSCRIPTION_GATEWAY: Guidance = Guidance {

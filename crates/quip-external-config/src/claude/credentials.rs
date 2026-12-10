@@ -323,7 +323,7 @@ impl ClaudeConfig {
 /// name when `whole`, URL passwords and credential query values, and
 /// credential header values. `CLAUDE_CODE_CLIENT_KEY` names a key file, so
 /// its path is not a credential.
-fn add_redaction(credentials: &mut Credentials, name: &str, value: &str, whole: bool) {
+pub(crate) fn add_redaction(credentials: &mut Credentials, name: &str, value: &str, whole: bool) {
     if whole && is_secret_name(name) && name != "CLAUDE_CODE_CLIENT_KEY" {
         credentials.add(name, value);
     }

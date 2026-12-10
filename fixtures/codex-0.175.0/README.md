@@ -1,0 +1,44 @@
+# Codex 0.175.0 fixtures
+
+Behaviour of Codex 0.175.0 that Quip's Codex resolver reproduces. Every
+credential here is a placeholder that the tests replace with a synthetic
+sentinel.
+
+## Files
+
+- `providers.json`: provider and credential resolution, one case per
+  provider-table field and credential source (`name`, `base_url`,
+  `openai_base_url`, `chatgpt_base_url`, `env_key` with
+  `env_key_instructions`, `experimental_bearer_token`, `auth`, `aws`,
+  `gateway_oauth`, `wire_api`, `query_params`, `http_headers`,
+  `env_http_headers`, `requires_openai_auth`, `stream_idle_timeout_ms`,
+  Quip's `credential_env`, `CODEX_API_KEY`, the built-in `openai`, `ollama`,
+  `lmstudio`, `amazon-bedrock` and `gcp` providers, `CODEX_OSS_PORT` and
+  `CODEX_OSS_BASE_URL`), and the destination guards. The expectations follow
+  the 0.175.0 source: `model-provider-info/src/lib.rs` (built-in providers,
+  the table merge, `validate`), `model-provider/src/auth.rs` (credential
+  order), `config/src/config_toml.rs` (reserved ids, empty names, `aws`) and
+  `core/src/config/mod.rs` (`openai_base_url`, `chatgpt_base_url`). They
+  were not observed with a real credential: no model call was allowed.
+  `quip-external-config/tests/codex_credentials.rs` runs every case.
+- `profiles.json`: how Codex reads profiles (EP §15 Q19), observed with the
+  real 0.175.0 binary. `--profile <name>` reads
+  `$CODEX_HOME/<name>.config.toml`; Codex refuses to start while the user
+  config has `profile = "<name>"` or, for the selected profile, a
+  `[profiles.<name>]` table; a `[profiles.<other>]` table is never read.
+  `tests/codex_credentials.rs` checks Quip against every case, and the
+  opt-in `real_codex_reads_profiles_as_the_fixture_records` re-runs them
+  against a real `codex` named by `QUIP_TEST_REAL_CODEX`.
+
+## How `profiles.json` was captured
+
+The real 0.175.0 binary ran `codex [--profile <name>] debug prompt-input hi`
+once per case (`--profile` applies only to runtime commands, and
+`debug prompt-input` loads the full configuration without a model call).
+Each run had a fresh `HOME`, `CODEX_HOME`, `TMPDIR` and working folder, a
+cleared environment, every proxy variable pointing at a closed loopback
+port, and, on macOS, a `sandbox-exec` profile that denied all outbound
+network except Unix sockets. The `CODEX_HOME` held only the case's files and
+no credential. Only the exit status and the first line of stderr were kept.
+Codex wrote `installation_id`, `.sandbox_migration` and its bundled skills
+into the throwaway home.

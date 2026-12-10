@@ -187,6 +187,13 @@ impl<'a> Scrubber<'a> {
         }
     }
 
+    /// Adds the userinfo, password and query values of a URL.
+    pub fn add_url(&mut self, value: &'a str) {
+        for part in url_secret_parts(value) {
+            self.add(part);
+        }
+    }
+
     /// Adds a value to match exactly.
     pub fn add(&mut self, value: &'a str) {
         if is_secret_value(value) && !self.known.contains(&value) {
