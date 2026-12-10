@@ -26,8 +26,9 @@ dated in the future and any file that is not a private snapshot of this user.
 
 The running daemon purges, and a running turn keeps the environment it \
 started with. --offline purges while no daemon runs instead, holding the \
-state directory so none starts meanwhile, and is refused while one runs. \
---dry-run deletes nothing.
+state directory so none starts meanwhile. It is refused while one runs, and \
+while the journal is missing or empty, since it cannot then tell which \
+snapshots chats name. --dry-run deletes nothing.
 
 Prints a JSON report: the IDs of the deleted snapshots, and how many \
 temporary files were removed and how many files were kept because a chat \

@@ -1219,7 +1219,7 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
     let saved = backups(fixture.directory.path());
     assert_eq!(
         quip_store::read_environment_references(&fixture.path).unwrap(),
-        expected
+        Some(expected.clone())
     );
     assert_eq!(fixture.version(), version);
     assert_eq!(backups(fixture.directory.path()), saved);
@@ -1230,7 +1230,7 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
     assert_eq!(fixture.store.environment_references().unwrap(), expected);
     assert_eq!(
         quip_store::read_environment_references(&fixture.path).unwrap(),
-        expected
+        Some(expected.clone())
     );
     let refreshed = EnvironmentId::new();
     fixture.refresh(root, refreshed, None, false, 7).unwrap();
@@ -1240,23 +1240,25 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
 }
 
 #[test]
-fn a_missing_or_empty_journal_names_no_snapshot_and_a_newer_one_is_refused() {
+fn a_missing_or_empty_journal_is_absent_and_a_newer_one_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("journal.sqlite3");
-    assert!(
-        quip_store::read_environment_references(&path)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        quip_store::read_environment_references(&path).unwrap(),
+        None
     );
     assert!(!path.exists());
     std::fs::write(&path, b"").unwrap();
-    assert!(
-        quip_store::read_environment_references(&path)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        quip_store::read_environment_references(&path).unwrap(),
+        None
     );
     std::fs::remove_file(&path).unwrap();
     drop(Store::open(&path).unwrap());
+    assert_eq!(
+        quip_store::read_environment_references(&path).unwrap(),
+        Some(BTreeMap::new())
+    );
     rusqlite::Connection::open(&path)
         .unwrap()
         .pragma_update(None, "user_version", quip_store::SCHEMA_VERSION + 1)

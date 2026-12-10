@@ -358,3 +358,80 @@ fn an_offline_purge_holds_the_state_lock_and_leaves_the_journal_as_it_was() {
         Err(RuntimeError::BindingMismatch(_))
     ));
 }
+
+#[test]
+fn an_offline_purge_without_the_journal_deletes_nothing() {
+    let fixture = Fixture::new();
+    let root = fixture.state.parent().unwrap().to_owned();
+    let paths = RuntimePaths::new(&fixture.state, root.join("config")).unwrap();
+    fs::remove_dir(fixture.state.join("environments")).unwrap();
+    let daemon = StateGuard::acquire(&paths).unwrap();
+    let database = daemon.paths.database();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.state.join("environments"))
+        .unwrap();
+    let old = SystemTime::now() - 2 * HOUR;
+    let (named, stale) = (EnvironmentId::new(), EnvironmentId::new());
+    fixture.file(&format!("{named}.json"), old);
+    fixture.file(&format!("{stale}.json"), old);
+    fixture.file(&format!("{}.tmp", EnvironmentId::new()), old);
+    quip_store::Store::open(&database)
+        .unwrap()
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/".into(),
+                name: String::new(),
+                environment: Some(named),
+            }),
+            1,
+        )
+        .unwrap();
+    drop(daemon);
+    let before = fixture.names();
+
+    // Moved aside, as before restoring a backup or to inspect it, the
+    // journal cannot say which snapshots chats name, so nothing goes.
+    let aside = root.join("journal-aside");
+    fs::create_dir(&aside).unwrap();
+    let journal_files = [
+        "journal.sqlite3",
+        "journal.sqlite3-wal",
+        "journal.sqlite3-shm",
+    ];
+    for name in journal_files {
+        let _ = fs::rename(fixture.state.join(name), aside.join(name));
+    }
+    for dry_run in [true, false] {
+        let error = purge_offline(&paths, GRACE_MS, dry_run).unwrap_err();
+        assert_eq!(error.to_string(), NO_JOURNAL);
+        assert_eq!(fixture.names(), before);
+    }
+    assert!(!database.exists());
+    // Nor does an empty journal, as a partial restore leaves.
+    fs::write(&database, b"").unwrap();
+    let error = purge_offline(&paths, GRACE_MS, false).unwrap_err();
+    assert_eq!(error.to_string(), NO_JOURNAL);
+    assert_eq!(fixture.names(), before);
+    assert_eq!(fs::read(&database).unwrap(), b"");
+
+    // With the journal back, the snapshot a chat names stays.
+    fs::remove_file(&database).unwrap();
+    for name in journal_files {
+        let _ = fs::rename(aside.join(name), fixture.state.join(name));
+    }
+    let report = purge_offline(&paths, GRACE_MS, false).unwrap();
+    assert_eq!(
+        report,
+        PurgeReport {
+            deleted: vec![stale],
+            temporaries_removed: 1,
+            kept_referenced: 1,
+            ..PurgeReport::default()
+        }
+    );
+    assert_eq!(fixture.names(), [format!("{named}.json")]);
+}

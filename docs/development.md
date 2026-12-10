@@ -2150,8 +2150,11 @@ The running daemon purges by default; a turn already running keeps the
 environment it loaded and never reads its snapshot file again. `--offline`
 purges while no daemon runs: it holds the state directory's lock, so no daemon
 can start meanwhile, reads the journal without writing to it or taking a schema
-step, and is refused while a daemon or another Quip process holds the lock, or
-when the state directory has no binding or is bound to other directories.
+step, and is refused while a daemon or another Quip process holds the lock,
+when the state directory has no binding or is bound to other directories, and
+when its journal is missing or empty, as after moving `journal.sqlite3` aside
+before restoring a backup: such a purge cannot tell which snapshots chats name,
+so it exits 1 and deletes nothing until the journal is back.
 `--dry-run` deletes nothing. The command prints a JSON report with the IDs of
 the snapshots deleted (or, with `--dry-run`, those that would be), the number
 of temporary files removed, and how many files were kept because a chat names

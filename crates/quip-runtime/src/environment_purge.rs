@@ -66,14 +66,22 @@ pub(crate) async fn serve(
 }
 
 /// The refusal of an offline purge while the state lock is held.
+/// The refusal of an offline purge of a bound state directory whose journal
+/// is missing or empty.
+const NO_JOURNAL: &str = "this state directory has a binding but no journal, so the snapshots \
+     its chats name are unknown; restore journal.sqlite3 before purging";
+
 const OFFLINE_BUSY: &str = "another Quip process, such as its daemon, owns this state directory; \
      while the daemon runs, purge without --offline";
 
 /// Purge while no daemon runs, as `quip env purge --offline` does. The state
 /// lock is held throughout, so no daemon starts meanwhile, and the journal is
 /// read read-only, so no schema step is taken and nothing is written to it.
-/// Refused while another process holds the lock, and for a state directory
-/// without a binding or bound to other directories.
+/// Refused while another process holds the lock, for a state directory
+/// without a binding or bound to other directories, and when its journal is
+/// missing or empty. The daemon creates its journal as soon as it has bound
+/// the directory, so such a journal was most likely moved aside or only
+/// partly restored, and which snapshots its chats name is unknown.
 pub fn purge_offline(
     paths: &RuntimePaths,
     grace_ms: u64,
@@ -84,7 +92,8 @@ pub fn purge_offline(
     }
     let guard = StateGuard::offline(paths, OFFLINE_BUSY)?;
     let references = quip_store::read_environment_references(&guard.paths.database())
-        .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?;
+        .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?
+        .ok_or_else(|| RuntimeError::State(NO_JOURNAL.into()))?;
     purge(
         &guard.paths.state,
         &references,

@@ -37,15 +37,16 @@ impl Store {
 
 /// [`Store::environment_references`] of the journal at `database`, for an
 /// offline purge whose caller holds the state lock. Opens the journal
-/// read-only and takes no schema step; a missing or empty journal names no
-/// snapshot, and a journal from a newer build is refused.
+/// read-only and takes no schema step, and refuses a journal from a newer
+/// build. `None` for a missing or empty journal: whether that names no
+/// snapshot, as in a state directory no daemon has used, or has been moved
+/// aside, only the caller can tell.
 pub fn read_environment_references(
     database: &Path,
-) -> Result<BTreeMap<EnvironmentId, EnvironmentReferences>> {
-    match read_only(database)? {
-        Some((c, _)) => references(&c),
-        None => Ok(BTreeMap::new()),
-    }
+) -> Result<Option<BTreeMap<EnvironmentId, EnvironmentReferences>>> {
+    read_only(database)?
+        .map(|(c, _)| references(&c))
+        .transpose()
 }
 
 fn references(c: &Connection) -> Result<BTreeMap<EnvironmentId, EnvironmentReferences>> {

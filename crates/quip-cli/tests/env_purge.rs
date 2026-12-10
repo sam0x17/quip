@@ -245,6 +245,26 @@ fn env_purge_deletes_unnamed_snapshots_through_the_daemon_and_offline() {
     assert!(!fixture.snapshot(leftover).exists());
     assert!(named.iter().all(|id| fixture.snapshot(*id).exists()));
 
+    // With the journal moved aside, which snapshots chats name is unknown,
+    // so an offline purge deletes nothing.
+    let aside = fixture.root.path().join("journal-aside");
+    fs::create_dir(&aside).unwrap();
+    let journal = [
+        "journal.sqlite3",
+        "journal.sqlite3-wal",
+        "journal.sqlite3-shm",
+    ];
+    let state = fixture.path("state");
+    for name in journal {
+        let _ = fs::rename(state.join(name), aside.join(name));
+    }
+    let output = fixture.quip(&["env", "purge", "--offline"]);
+    refused(&output, 1, "restore journal.sqlite3 before purging");
+    assert!(named.iter().all(|id| fixture.snapshot(*id).exists()));
+    for name in journal {
+        let _ = fs::rename(aside.join(name), state.join(name));
+    }
+
     // The daemon starts again on the journal the offline purge read.
     let _daemon = fixture.daemon();
     let output = fixture.quip(&["session", "show", &chat.id.to_string()]);

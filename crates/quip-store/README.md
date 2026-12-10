@@ -161,6 +161,9 @@ writes no binding and takes no schema step.
 `environment_references` counts the live and deleted chats that name each
 snapshot. Runs, tools and goals hold no snapshot ID, so a snapshot that no chat
 names is referenced by nothing the journal keeps. The query is read-only.
+`read_environment_references` runs it on a journal file opened read-only, for
+an offline purge, and returns `None` for a missing or empty file rather than
+claiming that no chat names a snapshot.
 
 `sessions_under` lists the chats whose stored directory, override or agent
 worktree lies in a directory, and whether each has a live run or an unfinished
