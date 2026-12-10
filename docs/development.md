@@ -246,10 +246,9 @@ Agents have full access by default: file reads and writes, shell commands,
 sub-agents and, once Lightpanda is set up (below), the browser. Narrow it
 under **Agent permissions and coordination** in `/settings` or in
 `[agents.permissions]` in `~/.quip/settings.toml`. A change needs no restart
-and applies to running chats, goals and sub-agents. A sub-agent stores only
-the limits its parent or a research workspace gave it, so widening the
-settings also reaches sub-agents started while they were narrower. Quip checks
-the permissions when each tool call starts and again before each model
+and applies to running chats, goals and sub-agents, including sub-agents
+started while the settings were narrower (below). Quip checks the
+permissions when each tool call starts and again before each model
 request, so the model's next request lists only the tools they allow. That
 includes a request that was already waiting for an inference slot, a
 compaction or a token count when you saved. When a change made while the
@@ -266,6 +265,28 @@ already started is not stopped. With a managed model service, a `/settings`
 save that also changes a setting the service restarts for, such as the model,
 is refused as a whole while chats or goals run, permissions included. Save a
 permission change on its own to apply it at once.
+
+A sub-agent's stored permissions are its cap: the most its parent let it
+have. What it can use is that cap within the current settings, worked out at
+each check. A model that starts a sub-agent without `permissions` gives it its
+own cap, which a research workspace narrows to read-only; this is what keeps
+sub-agents in step with the settings. Asking for permissions is a deliberate
+restriction. A request may name only what it restricts, such as
+`{"shell": false}`, and each field it leaves out keeps the parent's, within the
+workspace. A request wider than the current settings is accepted and stored as
+asked; the settings limit the sub-agent until you widen them. One wider than
+the parent's cap or the workspace is refused, and nothing starts. A settings
+change never widens a cap, so when a request leaves the cap narrower than the
+parent's, the spawn result says so and how to follow the settings instead. The
+spawn result and `agent_list` add `effective_permissions` while the settings
+hold a sub-agent below its cap. `/agents list` shows what each sub-agent can
+use now, read from the settings when it lists, and marks one the settings hold
+back `(limited by settings)`. A sub-agent in the shared directory whose cap
+allows file writes counts as writing there even while the settings deny
+writes, so a widening during its turn cannot start a second writer. `quip
+agent spawn --permissions` takes the same partial JSON. Sub-agents an older
+Quip started keep the narrower permissions it stored; start them again to
+follow the settings.
 
 Quip checks the permissions before each call starts. A call they refuse at
 that check settles without starting, so it never needs reconciliation, even
