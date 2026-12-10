@@ -4,7 +4,10 @@
 //! turn collects tool definitions. Each server has its own slot in the chat,
 //! whose lock covers that server's discovery and calls only, so a slow server
 //! never delays another. A session closes when its settings change or it is
-//! disabled, after the idle timeout without use, or when the daemon stops.
+//! disabled, after the idle timeout without use while no turn holds the chat,
+//! or when the daemon stops. A chat's status for a server lives while the
+//! server's slot does and for the idle timeout after; a failed connect stays
+//! in it until a successful connect or a settings change clears it.
 
 pub(crate) mod view;
 
@@ -24,7 +27,10 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{
+        Arc, Mutex as SyncMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -41,11 +47,27 @@ const NOT_ADVERTISED: &str = "MCP tool was not advertised for this run.";
 
 type ServerSettings = BTreeMap<String, McpServerSettings>;
 
+/// The time source for idle and retention checks. Tests drive a fake one.
+#[derive(Clone)]
+pub(crate) struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    fn system() -> Self {
+        Self(Arc::new(Instant::now))
+    }
+
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
 pub(crate) struct McpServers {
     settings: SettingsStore,
     agents_from_settings: bool,
     chats: HashMap<SessionId, Arc<Chat>>,
     server_admission: Arc<Semaphore>,
+    clock: Clock,
+    idle_timeout: Duration,
     cleanup: Option<JoinHandle<()>>,
 }
 
@@ -54,6 +76,8 @@ struct Chat {
     /// One slot per server the chat has used.
     slots: SyncMutex<BTreeMap<String, Arc<Slot>>>,
     health: SyncMutex<BTreeMap<String, Health>>,
+    /// Turns holding this chat's tool adapter. Their sessions stay open.
+    turns: AtomicUsize,
 }
 
 /// One server in one chat. The `open` lock covers that server's discovery
@@ -119,11 +143,41 @@ struct ServerSession {
     _admission: OwnedSemaphorePermit,
 }
 
+/// A chat's last known state of one server, under the settings it was
+/// observed with.
 struct Health {
     settings: McpServerSettings,
     connected: bool,
+    /// The last tool call's error. A successful call or connect clears it.
     error: Option<String>,
+    /// Why the last connect or discovery failed. Only a successful connect
+    /// or a settings change clears it, however long ago it was recorded.
+    failure: Option<String>,
     observed: Instant,
+}
+
+impl Health {
+    fn new(settings: &McpServerSettings, observed: Instant) -> Self {
+        Self {
+            settings: settings.clone(),
+            connected: false,
+            error: None,
+            failure: None,
+            observed,
+        }
+    }
+}
+
+/// What a request learned about a server, besides whether it is connected.
+enum Outcome {
+    /// Discovery succeeded.
+    Connected,
+    /// Connecting or discovery failed.
+    Failed(String),
+    /// A tool call ended, with its error if it failed.
+    Called(Option<String>),
+    /// Discovery was cancelled, which says nothing about the server.
+    Cancelled,
 }
 
 struct TurnTools {
@@ -134,16 +188,35 @@ struct TurnTools {
     lease: RunLease,
     environment: Vec<(OsString, OsString)>,
     server_admission: Arc<Semaphore>,
+    clock: Clock,
+}
+
+impl Drop for TurnTools {
+    fn drop(&mut self) {
+        self.chat.turns.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl McpServers {
     pub(crate) fn new(paths: &RuntimePaths, agents_from_settings: bool) -> Result<Self> {
+        Self::with_clock(paths, agents_from_settings, Clock::system(), IDLE_TIMEOUT)
+    }
+
+    /// As `new`, with the clock and idle timeout that reaping uses.
+    pub(crate) fn with_clock(
+        paths: &RuntimePaths,
+        agents_from_settings: bool,
+        clock: Clock,
+        idle_timeout: Duration,
+    ) -> Result<Self> {
         let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
         Ok(Self {
             settings,
             agents_from_settings,
             chats: HashMap::new(),
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
+            clock,
+            idle_timeout,
             cleanup: None,
         })
     }
@@ -179,14 +252,17 @@ impl McpServers {
                 return None;
             }
         }
+        let chat = self.chats.entry(session).or_default().clone();
+        chat.turns.fetch_add(1, Ordering::AcqRel);
         Some(TurnTools {
             ephemeral,
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
-            chat: self.chats.entry(session).or_default().clone(),
+            chat,
             lease,
             environment: environment.to_vec(),
             server_admission: self.server_admission.clone(),
+            clock: self.clock.clone(),
         })
     }
 
@@ -216,7 +292,7 @@ impl McpServers {
                     status.connected_sessions += u32::from(health.connected);
                     if latest.is_none_or(|last| last < health.observed) {
                         latest = Some(health.observed);
-                        status.last_error.clone_from(&health.error);
+                        status.last_error = health.failure.clone().or_else(|| health.error.clone());
                     }
                 }
             }
@@ -226,8 +302,10 @@ impl McpServers {
     }
 
     /// Closes sessions whose settings changed or that are disabled, and
-    /// sessions unused for the idle timeout. A session answering a request is
-    /// checked again later.
+    /// sessions unused for the idle timeout while no turn holds their chat.
+    /// A session answering a request is checked again later. A chat's status
+    /// for a server is kept while the server's slot exists and for the idle
+    /// timeout after, unless the server's settings changed.
     pub(crate) fn reap(&mut self) {
         if self
             .cleanup
@@ -237,8 +315,11 @@ impl McpServers {
             return;
         }
         let settings = load_servers(&self.settings).unwrap_or_default();
+        let (now, idle_timeout) = (self.clock.now(), self.idle_timeout);
+        let idle = |since: Instant| now.saturating_duration_since(since) >= idle_timeout;
         let mut closed = Vec::new();
         self.chats.retain(|_, chat| {
+            let turn_running = chat.turns.load(Ordering::Acquire) > 0;
             let mut slots = chat.slots.lock().expect("MCP slots lock");
             let mut health = chat.health.lock().expect("MCP health lock");
             slots.retain(|name, slot| {
@@ -247,7 +328,7 @@ impl McpServers {
                 };
                 if open.as_ref().is_some_and(|entry| {
                     settings.get(name) != Some(&entry.settings)
-                        || entry.last_used.elapsed() >= IDLE_TIMEOUT
+                        || (!turn_running && idle(entry.last_used))
                 }) {
                     closed.extend(open.take());
                     slot.clear();
@@ -259,7 +340,7 @@ impl McpServers {
             });
             health.retain(|name, status| {
                 settings.get(name) == Some(&status.settings)
-                    && status.observed.elapsed() < IDLE_TIMEOUT
+                    && (slots.contains_key(name) || !idle(status.observed))
             });
             !health.is_empty() || !slots.is_empty() || Arc::strong_count(chat) > 1
         });
@@ -323,32 +404,40 @@ impl TurnTools {
             .cloned()
     }
 
-    fn record(
-        &self,
-        name: &str,
-        settings: &McpServerSettings,
-        connected: bool,
-        error: Option<String>,
-    ) {
-        self.chat.health.lock().expect("MCP health lock").insert(
-            name.to_owned(),
-            Health {
-                settings: settings.clone(),
-                connected,
-                error: error.map(|error| {
-                    if self.ephemeral {
-                        "ephemeral tool request failed".into()
-                    } else {
-                        error
-                    }
-                }),
-                observed: Instant::now(),
-            },
-        );
+    /// Updates the chat's status for a server. A status recorded under other
+    /// settings starts over.
+    fn record(&self, name: &str, settings: &McpServerSettings, connected: bool, outcome: Outcome) {
+        let redact = |error: String| {
+            if self.ephemeral {
+                "ephemeral tool request failed".to_owned()
+            } else {
+                error
+            }
+        };
+        let now = self.clock.now();
+        let mut health = self.chat.health.lock().expect("MCP health lock");
+        let status = health
+            .entry(name.to_owned())
+            .or_insert_with(|| Health::new(settings, now));
+        if status.settings != *settings {
+            *status = Health::new(settings, now);
+        }
+        status.connected = connected;
+        status.observed = now;
+        match outcome {
+            Outcome::Connected => {
+                status.error = None;
+                status.failure = None;
+            }
+            Outcome::Failed(error) => status.failure = Some(redact(error)),
+            Outcome::Called(error) => status.error = error.map(redact),
+            Outcome::Cancelled => {}
+        }
     }
 
     /// Opens or reuses the server's session and returns the tools this run
-    /// may call. Waits only for this server's slot.
+    /// may call. Waits only for this server's slot. A cancelled request
+    /// returns no tools and records no failure.
     async fn server_definitions(
         &self,
         name: &str,
@@ -385,7 +474,7 @@ impl TurnTools {
                 settings: settings.clone(),
                 endpoint,
                 session,
-                last_used: Instant::now(),
+                last_used: self.clock.now(),
                 _admission: admission,
             });
         }
@@ -393,7 +482,7 @@ impl TurnTools {
         if !self.permission_matches(name, &entry.settings, &entry.endpoint) {
             return Ok(Vec::new());
         }
-        entry.last_used = Instant::now();
+        entry.last_used = self.clock.now();
         if !entry.session.needs_discovery()
             && let Some(definitions) = slot.advertised(self.lease)
         {
@@ -402,13 +491,19 @@ impl TurnTools {
         slot.withdraw();
         let result = timeout(DISCOVERY_TIMEOUT, entry.session.definitions(cancellation)).await;
         let connected = entry.session.is_connected();
-        let definitions = result
-            .map_err(|_| "MCP tool discovery timed out".to_owned())?
-            .map_err(|error| error.to_string())?;
+        let definitions = match result {
+            Ok(Ok(definitions)) => definitions,
+            Ok(Err(_)) if cancellation.is_cancelled() => {
+                self.record(name, settings, connected, Outcome::Cancelled);
+                return Ok(Vec::new());
+            }
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => return Err("MCP tool discovery timed out".to_owned()),
+        };
         if !self.permission_matches(name, &entry.settings, &entry.endpoint) {
             return Ok(Vec::new());
         }
-        self.record(name, settings, connected, None);
+        self.record(name, settings, connected, Outcome::Connected);
         slot.advertise(self.lease, &definitions);
         Ok(definitions)
     }
@@ -431,7 +526,9 @@ impl ExternalTools for TurnTools {
                         .await
                     {
                         Ok(tools) => definitions.extend(tools),
-                        Err(error) => self.record(&name, &settings, false, Some(error)),
+                        Err(error) => {
+                            self.record(&name, &settings, false, Outcome::Failed(error));
+                        }
                     }
                 }
             }
@@ -474,7 +571,7 @@ impl ExternalTools for TurnTools {
             {
                 return refusal("MCP tool configuration changed or access was disabled.");
             }
-            entry.last_used = Instant::now();
+            entry.last_used = self.clock.now();
             let settings = &entry.settings;
             let endpoint = &entry.endpoint;
             let result = entry
@@ -483,9 +580,14 @@ impl ExternalTools for TurnTools {
                     self.permission_matches(server, settings, endpoint)
                 })
                 .await;
-            entry.last_used = Instant::now();
+            entry.last_used = self.clock.now();
             let message = result.as_ref().err().map(ToString::to_string);
-            self.record(server, settings, entry.session.is_connected(), message);
+            self.record(
+                server,
+                settings,
+                entry.session.is_connected(),
+                Outcome::Called(message),
+            );
             match result {
                 Ok(result) => Ok(result),
                 Err(error) if error.effect_uncertain() => {

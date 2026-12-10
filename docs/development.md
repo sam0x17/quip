@@ -283,12 +283,16 @@ chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
 A turn opens it when it collects tool definitions. Requests to different
 servers in the same chat do not wait for each other, so a slow tool call holds
-up only its own server.
+up only its own server. A connection stays open while a turn runs in its chat.
+It closes after 60 idle seconds without one, when its settings change or it is
+disabled, or when the daemon stops.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last
-error. `quip mcp disable notes` applies at the next dispatch check. A request
-already admitted can finish within its deadline.
+error. A failed connection stays the last error while a chat still holds the
+server, also during a long turn, until a later connection succeeds or the
+server's settings change. `quip mcp disable notes` applies at the next dispatch
+check. A request already admitted can finish within its deadline.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
 

@@ -49,6 +49,12 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A server that never answers `initialize`. It writes `hung` when it starts.
+const HUNG: &str = r#"
+: > hung
+while IFS= read -r line; do :; done
+"#;
+
 struct Processes;
 
 impl ProcessObserver for Processes {
@@ -61,6 +67,8 @@ struct Fixture {
     root: tempfile::TempDir,
     store: SettingsStore,
     servers: McpServers,
+    /// How far the fake clock has moved since the fixture started.
+    elapsed: Arc<SyncMutex<Duration>>,
 }
 
 impl Fixture {
@@ -90,11 +98,22 @@ impl Fixture {
         }
         let store = SettingsStore::open(&paths.config).unwrap();
         store.initialize(settings).unwrap();
+        let elapsed = Arc::new(SyncMutex::new(Duration::ZERO));
+        let start = Instant::now();
+        let clock = {
+            let elapsed = elapsed.clone();
+            Clock(Arc::new(move || start + *elapsed.lock().unwrap()))
+        };
         Self {
-            servers: McpServers::new(&paths, true).unwrap(),
+            servers: McpServers::with_clock(&paths, true, clock, IDLE_TIMEOUT).unwrap(),
             root,
             store,
+            elapsed,
         }
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.elapsed.lock().unwrap() += by;
     }
 
     fn turn(&mut self, session: SessionId) -> TurnTools {
@@ -108,8 +127,29 @@ impl Fixture {
             .unwrap()
     }
 
+    fn status(&self, name: &str) -> McpServerStatus {
+        self.servers
+            .status()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.name == name)
+            .unwrap()
+    }
+
     fn settings(&self, name: &str) -> McpServerSettings {
         self.store.load().unwrap().settings.mcp.servers[name].clone()
+    }
+
+    /// Gives the server one more argument, so its settings differ.
+    fn change(&self, name: &str) {
+        let snapshot = self.store.load().unwrap();
+        let mut settings = snapshot.settings;
+        let McpServerSettings::Stdio { args, .. } = settings.mcp.servers.get_mut(name).unwrap()
+        else {
+            unreachable!("the fixture configures stdio servers");
+        };
+        args.push("changed".into());
+        self.store.update(&snapshot.stamp, settings).unwrap();
     }
 
     fn marker(&self, name: &str) -> PathBuf {
@@ -118,6 +158,11 @@ impl Fixture {
 
     fn ready(&self) {
         fs::write(self.marker("ready"), "").unwrap();
+    }
+
+    /// How many times the notes server has started.
+    fn starts(&self) -> usize {
+        fs::read_to_string(self.marker("starts")).map_or(0, |text| text.lines().count())
     }
 
     fn context(&self) -> ToolContext {
@@ -222,5 +267,103 @@ async fn a_slow_call_delays_neither_discovery_nor_calls_of_another_server() {
         .unwrap();
     assert_eq!(text(&released), "released");
     drop((first, second));
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sessions_and_their_status_outlive_the_idle_timeout_only_while_a_turn_holds_the_chat() {
+    let mut fixture = Fixture::new(&[("notes", NOTES)]);
+    fixture.ready();
+    let cancellation = Cancellation::new();
+    let turn = fixture.turn(SessionId::new());
+    assert_eq!(turn.definitions(&cancellation).await.len(), 1);
+    assert_eq!(fixture.status("notes").connected_sessions, 1);
+
+    // A turn that has not used the server for twice the idle timeout keeps
+    // the session and its status, and its next request reuses the session.
+    fixture.advance(IDLE_TIMEOUT * 2);
+    fixture.servers.reap();
+    assert_eq!(fixture.status("notes").connected_sessions, 1);
+    assert_eq!(turn.definitions(&cancellation).await.len(), 1);
+    assert_eq!(fixture.starts(), 1);
+
+    // After the turn, the session closes once it has been unused for the
+    // idle timeout, and the chat is forgotten with it.
+    drop(turn);
+    fixture.advance(IDLE_TIMEOUT - Duration::from_secs(1));
+    fixture.servers.reap();
+    assert_eq!(fixture.status("notes").connected_sessions, 1);
+    fixture.advance(Duration::from_secs(1));
+    fixture.servers.reap();
+    assert_eq!(fixture.status("notes").connected_sessions, 0);
+    assert!(!fixture.servers.has_chats());
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_connect_stays_until_a_connect_succeeds_or_the_settings_change() {
+    let mut fixture = Fixture::new(&[("notes", NOTES)]);
+    let cancellation = Cancellation::new();
+    let turn = fixture.turn(SessionId::new());
+    assert!(turn.definitions(&cancellation).await.is_empty());
+    let failure = fixture.status("notes").last_error.expect("connect failure");
+
+    // Time does not clear it while the turn holds the chat.
+    fixture.advance(IDLE_TIMEOUT * 2);
+    fixture.servers.reap();
+    let status = fixture.status("notes");
+    assert_eq!(
+        (status.connected_sessions, status.last_error),
+        (0, Some(failure))
+    );
+
+    // A successful connect clears it.
+    fixture.ready();
+    assert_eq!(turn.definitions(&cancellation).await.len(), 1);
+    let status = fixture.status("notes");
+    assert_eq!((status.connected_sessions, status.last_error), (1, None));
+
+    // A failure under earlier settings is forgotten when they change.
+    fs::remove_file(fixture.marker("ready")).unwrap();
+    fixture.change("notes");
+    assert!(turn.definitions(&cancellation).await.is_empty());
+    assert!(fixture.status("notes").last_error.is_some());
+    fixture.change("notes");
+    assert_eq!(fixture.status("notes").last_error, None);
+    fixture.servers.reap();
+    assert!(turn.chat.health.lock().unwrap().is_empty());
+    drop(turn);
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn without_a_turn_a_failed_server_is_forgotten_after_the_idle_timeout() {
+    let mut fixture = Fixture::new(&[("notes", NOTES)]);
+    let turn = fixture.turn(SessionId::new());
+    assert!(turn.definitions(&Cancellation::new()).await.is_empty());
+    drop(turn);
+    fixture.advance(IDLE_TIMEOUT - Duration::from_secs(1));
+    fixture.servers.reap();
+    assert!(fixture.status("notes").last_error.is_some());
+    fixture.advance(Duration::from_secs(1));
+    fixture.servers.reap();
+    assert_eq!(fixture.status("notes").last_error, None);
+    assert!(!fixture.servers.has_chats());
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_discovery_records_no_failure() {
+    let mut fixture = Fixture::new(&[("hung", HUNG)]);
+    let cancellation = Cancellation::new();
+    let turn = fixture.turn(SessionId::new());
+    let (tools, ()) = tokio::join!(turn.definitions(&cancellation), async {
+        wait_for(&fixture.marker("hung")).await;
+        cancellation.cancel();
+    });
+    assert!(tools.is_empty());
+    let status = fixture.status("hung");
+    assert_eq!((status.connected_sessions, status.last_error), (0, None));
+    drop(turn);
     fixture.servers.shutdown().await.unwrap();
 }
