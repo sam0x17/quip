@@ -3,13 +3,9 @@
 
 mod paths;
 
+use super::dialog::{Columns, ListView};
 use crate::editor::{EditError, Editor};
-use ratatui::{
-    style::Style,
-    text::{Line, Span},
-};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use ratatui::{style::Style, text::Line};
 
 const VISIBLE_ITEMS: usize = 5;
 
@@ -208,11 +204,6 @@ impl Menu {
             return false;
         }
         search.pending = None;
-        search.column = items
-            .iter()
-            .map(|item| item.label.width() + 2)
-            .max()
-            .unwrap_or_default();
         search.items = items;
         search.insert_single && search.items.len() == 1
     }
@@ -292,73 +283,17 @@ impl Menu {
     }
 
     pub(super) fn render(&self, width: u16, accent: Style, muted: Style) -> Vec<Line<'static>> {
-        let width = usize::from(width);
-        let count = self.count();
-        let column = self
-            .paths
-            .as_ref()
-            .map_or_else(
-                || {
-                    (0..count)
-                        .map(|row| self.item(row).0.width() + 2)
-                        .max()
-                        .unwrap_or_default()
-                },
-                |search| search.column,
-            )
-            .clamp(12, 32)
-            .min(width.saturating_sub(6).max(1));
-        let first = self
-            .selected
-            .saturating_sub(VISIBLE_ITEMS / 2)
-            .min(count.saturating_sub(VISIBLE_ITEMS));
-        let mut rows: Vec<_> = (0..count)
-            .skip(first)
-            .take(VISIBLE_ITEMS)
-            .map(|row| {
-                let (name, description) = self.item(row);
-                let selected = row == self.selected;
-                let indent = if selected { "→ " } else { "  " };
-                let show_description = width > 40 && width.saturating_sub(column + 4) > 10;
-                let max_name = if show_description {
-                    column.saturating_sub(2).max(1)
-                } else {
-                    width.saturating_sub(4)
-                };
-                let name = truncate(name, max_name);
-                let title = truncate(&format!("{indent}{name}"), width);
-                let padding = " ".repeat(column.saturating_sub(name.width()));
-                let description = if show_description {
-                    truncate(
-                        &format!("{padding}{description}"),
-                        width.saturating_sub(title.width() + 2),
-                    )
-                } else {
-                    String::new()
-                };
-                if selected {
-                    Line::styled(format!("{title}{description}"), accent)
-                } else {
-                    Line::from(vec![Span::raw(title), Span::styled(description, muted)])
-                }
-            })
-            .collect();
-        if count > VISIBLE_ITEMS {
-            let hint = format!("  ({}/{})", self.selected + 1, count);
-            rows.push(Line::styled(truncate(&hint, width), muted));
+        if !self.open() {
+            return Vec::new();
         }
-        rows
+        let view = ListView {
+            count: self.count(),
+            selected: self.selected,
+            max_visible: VISIBLE_ITEMS,
+            columns: Columns::SLASH,
+        };
+        view.rows(width, |row| self.item(row), accent, muted)
     }
-}
-
-fn truncate(text: &str, width: usize) -> String {
-    let mut cells = 0;
-    text.graphemes(true)
-        .take_while(|grapheme| {
-            cells += grapheme.width();
-            cells <= width
-        })
-        .collect()
 }
 
 // Pi ranks both the first subsequence and each contiguous match.
@@ -551,6 +486,33 @@ mod tests {
         menu.refresh_paths("see @one", root.path(), true, true);
         assert!(!menu.wait_for_paths("see changed").await);
         assert!(!menu.active());
+    }
+
+    #[test]
+    fn a_closed_menu_draws_nothing_and_bare_rows_get_no_description_column() {
+        let mut menu = Menu::default();
+        assert!(
+            menu.render(100, Style::default(), Style::default())
+                .is_empty()
+        );
+        menu.set_templates(&[quip_types::PromptTemplateInfo {
+            name: "bare".into(),
+            description: String::new(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+        }]);
+        menu.refresh("/bare");
+        let rows: Vec<_> = menu
+            .render(100, Style::default(), Style::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(rows, ["→ bare"]);
+        menu.refresh("/bare unrelated");
+        assert!(
+            menu.render(100, Style::default(), Style::default())
+                .is_empty()
+        );
     }
 
     #[test]

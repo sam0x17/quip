@@ -2,6 +2,11 @@ mod attachments;
 mod compaction;
 pub(crate) mod completion;
 mod delete;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "/mcp is the first user of most widgets")
+)]
+mod dialog;
 mod extensions;
 mod input;
 mod models;
