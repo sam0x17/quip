@@ -16,6 +16,8 @@ mod message;
 mod protocol;
 mod transfer;
 
+pub mod image;
+
 pub use agent::*;
 pub use appearance::Appearance;
 pub use chat_models::*;
