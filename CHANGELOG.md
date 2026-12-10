@@ -8,6 +8,15 @@ journal format or the library APIs.
 
 ## [Unreleased]
 
+### Added
+
+- A crates.io install checks for a newer release in the background at most
+  once a day and, at the next terminal chat, offers to update now, ask again
+  next time, or skip that version. Updating builds the release, restarts the
+  daemon once no turn is active, then reopens the chat on the new version.
+  `QUIP_NO_UPDATE_CHECK=1` or **Automatic Quip updates** in `/settings` turns
+  it off.
+
 ## [0.1.0] - 2026-12-10
 
 The first release on crates.io, published to reserve the crate names. It is a
