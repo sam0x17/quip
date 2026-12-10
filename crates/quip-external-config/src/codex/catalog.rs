@@ -389,8 +389,9 @@ pub struct QuipDefault<'a> {
 }
 
 impl QuipDefault<'_> {
-    /// "Codex's default <slug> uses a tool format Quip doesn't support yet;
-    /// using <slug2>" when the default was replaced.
+    /// "Codex's default `gpt-lite` uses a tool format Quip doesn't support
+    /// yet; using `gpt-5.5`", with the two slugs, when the default was
+    /// replaced.
     pub fn note(&self) -> Option<String> {
         let (replaced, model) = (self.replaced?, self.model?);
         Some(format!(
