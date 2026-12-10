@@ -459,7 +459,14 @@ fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_cr
     ]);
     let gone = new_chat(&[]);
     let environments = paths.state.join("environments");
-    std::fs::remove_file(environments.join(format!("{}.json", gone.environment.unwrap()))).unwrap();
+    let file = |chat: &Session| environments.join(format!("{}.json", chat.environment.unwrap()));
+    std::fs::remove_file(file(&gone)).unwrap();
+    // A snapshot others can read, as a restore with the wrong mode leaves
+    // it, and one that is not a snapshot at all: neither chat can run.
+    let shared = new_chat(&[]);
+    std::fs::set_permissions(file(&shared), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let corrupt = new_chat(&[]);
+    std::fs::write(file(&corrupt), b"not json").unwrap();
     // A snapshot no chat names, left two hours ago.
     let stray = environments.join(format!("{}.json", EnvironmentId::new()));
     std::fs::write(&stray, b"{}").unwrap();
@@ -471,20 +478,28 @@ fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_cr
         .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
         .unwrap();
 
-    let expected_snapshots = [
+    let refresh = |chat: &Session, reason: &str| {
         (
             "notice",
             format!(
-                "Chat {chat} names environment snapshot {snapshot}, whose file is missing, so the \
-                 chat cannot run until it is bound again. Run quip session refresh-env {chat} \
-                 from a terminal with the environment it needs, or /env refresh in that chat.",
-                chat = gone.id,
-                snapshot = gone.environment.unwrap(),
+                "Chat {chat} names environment snapshot {snapshot}, {reason}, so the chat cannot \
+                 run until it is bound again. Run quip session refresh-env {chat} from a terminal \
+                 with the environment it needs, or /env refresh in that chat.",
+                chat = chat.id,
+                snapshot = chat.environment.unwrap(),
             ),
+        )
+    };
+    let expected_snapshots = [
+        refresh(&gone, "whose file is missing"),
+        refresh(
+            &shared,
+            "whose file is not a private regular file of this user or cannot be read",
         ),
+        refresh(&corrupt, "whose file is not a snapshot this build can read"),
         (
             "ok",
-            "2 environment snapshot files; 1 that no chat names was last modified over an hour \
+            "3 environment snapshot files; 1 that no chat names was last modified over an hour \
              ago. quip env purge deletes it."
                 .into(),
         ),
