@@ -2823,7 +2823,7 @@ mod tests {
         assert!(drawn_screen(&mut app, 80, 20).contains(" [Image: [image/png]] "));
         app.update(Update::ImageDimensions(vec![(
             source.sha256.clone(),
-            Some(image::ImageDimensions {
+            Some(quip_types::image::ImageDimensions {
                 width: 800,
                 height: 600,
             }),

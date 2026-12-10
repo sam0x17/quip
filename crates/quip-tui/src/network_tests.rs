@@ -2067,7 +2067,7 @@ async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
         let Some(Update::ImageDimensions(read)) = rx.recv().await else {
             panic!("expected image dimensions");
         };
-        let size = image::ImageDimensions {
+        let size = quip_types::image::ImageDimensions {
             width: 64,
             height: 32,
         };

@@ -13,6 +13,11 @@ assistant text separate from reasoning when clients retrieve saved output.
 Interrupted assistant output remains visible diagnostic history and cannot
 authorize tool execution.
 
+The public `image` module's `read_image_dimensions` reads an image's stored
+width and height from its PNG, JPEG, GIF or WebP header without decoding it,
+as `ImageDimensions`. Vision token estimates in `quip-models` and the terminal
+client's image lines share this one parser.
+
 `TurnPreview` and `PreviewCursor` describe bounded, temporary model progress for
 a particular run lease. A preview is a snapshot; its partial tool arguments are
 never executable. Durable events have their own cursor. Blob upload and range

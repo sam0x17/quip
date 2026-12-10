@@ -266,7 +266,7 @@ pub(crate) enum Update {
     /// daemon refused the read, or the read lost its connection three times in
     /// a row. Images a lost connection left come in a later update, once the
     /// worker reaches the daemon again.
-    ImageDimensions(Vec<(String, Option<image::ImageDimensions>)>),
+    ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
