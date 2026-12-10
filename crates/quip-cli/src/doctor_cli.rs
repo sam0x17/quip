@@ -20,6 +20,8 @@ use std::{
     time::Duration,
 };
 
+mod environments;
+
 #[derive(Debug)]
 pub(crate) struct ChecksFailed;
 
@@ -118,6 +120,20 @@ pub(crate) async fn run(
         .as_ref()
         .ok()
         .and_then(|daemon| daemon.as_ref()?.context_tokens);
+    // The snapshots are listed by the daemon of these directories, or, while
+    // none runs, read from a state directory bound to them.
+    let snapshots = match &daemon {
+        Ok(Some(_)) => Some(environments::Source::Daemon),
+        Ok(None)
+            if matches!(
+                quip_runtime::binding::check(paths),
+                quip_runtime::binding::BindingCheck::Bound
+            ) =>
+        {
+            Some(environments::Source::Offline)
+        }
+        _ => None,
+    };
     let status = report_daemon(
         &mut report,
         daemon.map(|daemon| daemon.map(|live| live.status)),
@@ -134,7 +150,7 @@ pub(crate) async fn run(
     } else {
         CredentialMode::Foreground
     };
-    check_settings(
+    let settings = check_settings(
         &mut report,
         paths,
         &executable,
@@ -142,6 +158,9 @@ pub(crate) async fn run(
         credential_mode,
         live_context,
     );
+    if let Some(source) = snapshots {
+        environments::check(&mut report, paths, source, settings.as_ref()).await;
+    }
 
     report.write(json, io::stdout().lock())?;
     if report
@@ -453,6 +472,7 @@ async fn check_linger(report: &mut Report, runner: &dyn CommandRunner, uid: u32,
     }
 }
 
+/// The checks of the saved settings, which returns them when they load.
 fn check_settings(
     report: &mut Report,
     paths: &RuntimePaths,
@@ -460,12 +480,12 @@ fn check_settings(
     daemon: Option<&LifecycleStatus>,
     credential_mode: CredentialMode,
     live_context: Option<u64>,
-) {
+) -> Option<Settings> {
     let store = match SettingsStore::open(&paths.config) {
         Ok(store) => store,
         Err(error) => {
             report.record("desired_settings", Status::Failed, error.to_string());
-            return;
+            return None;
         }
     };
     let snapshot: Option<SettingsSnapshot> = match store.load() {
@@ -487,7 +507,7 @@ fn check_settings(
         }
         Err(error) => {
             report.record("desired_settings", Status::Failed, error.to_string());
-            return;
+            return None;
         }
     };
     match store.load_applied(&paths.state) {
@@ -500,17 +520,17 @@ fn check_settings(
         Err(error) => report.record("applied_settings", Status::Failed, error.to_string()),
     }
 
-    if let Some(snapshot) = snapshot {
-        check_backend(
-            report,
-            &snapshot.settings,
-            paths,
-            executable,
-            credential_mode,
-        );
-        check_context(report, &snapshot.settings, paths, live_context);
-        check_lightpanda(report, &snapshot.settings);
-    }
+    let snapshot = snapshot?;
+    check_backend(
+        report,
+        &snapshot.settings,
+        paths,
+        executable,
+        credential_mode,
+    );
+    check_context(report, &snapshot.settings, paths, live_context);
+    check_lightpanda(report, &snapshot.settings);
+    Some(snapshot.settings)
 }
 
 /// Report the requested and effective context ceilings and why they differ.
