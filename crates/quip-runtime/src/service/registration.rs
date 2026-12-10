@@ -1,7 +1,9 @@
 //! What a rebind reads of a user service that a previous binding left: its
-//! registration file, as Quip renders one.
+//! registration file, as Quip renders one, and the manifest of a service
+//! directory that a rebind set aside.
 
 use super::{ServiceError, ServicePlatform, ServiceResult, format, ownership};
+use serde::Deserialize;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -9,6 +11,8 @@ use std::{
 
 /// The limit the service commands read a registration file with.
 const MAX_REGISTRATION_BYTES: usize = 128 * 1024;
+/// The limit the service commands read a manifest with.
+const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 
 /// A user service registration file read as Quip renders one.
 pub(crate) struct RegisteredService {
@@ -43,4 +47,27 @@ pub(crate) fn registered_service(
         program: program.into(),
         contents,
     }))
+}
+
+/// The state and config directories that the service directory `directory`
+/// was installed for, read from its manifest as
+/// [`manifest_binding`](super::manifest_binding) reads `config/service`, or
+/// `None` without a manifest.
+pub(crate) fn directory_binding(directory: &Path) -> ServiceResult<Option<(PathBuf, PathBuf)>> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        identity: RecordedIdentity,
+    }
+    #[derive(Deserialize)]
+    struct RecordedIdentity {
+        state: PathBuf,
+        config: PathBuf,
+    }
+    let bytes = match ownership::read_private(&directory.join("owner.json"), MAX_MANIFEST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let recorded: Recorded = serde_json::from_slice(&bytes)?;
+    Ok(Some((recorded.identity.state, recorded.identity.config)))
 }

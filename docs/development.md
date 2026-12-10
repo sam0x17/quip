@@ -310,9 +310,14 @@ nothing; a new config directory is created only once the change is confirmed.
 On a terminal, the confirmation lists what these flags will remove or move.
 They act only after it, and before the binding is written: the service first,
 then the chats. A failure leaves the previous binding in place and names the
-repairs already made; rerun the command to finish. The report's `next_steps`
-lists the `git worktree repair` commands and, after a service was removed or
-set aside, `quip daemon install` and `quip start` with the new directories.
+repairs already made and the commands they leave; rerun the command to
+finish, then run those. The report's `next_steps` lists the `git worktree
+repair` commands for the agent worktrees under a moved state directory and,
+once the previous binding's service is gone, `quip daemon install` and
+`quip start` with the new directories. A rerun after an interrupted rebind
+lists them again: the journal names the moved worktrees, and the previous
+binding's service directory, left in its config or set aside in the new one,
+shows that its service was removed. A service removed by hand counts too.
 
 A rebind interrupted before its final rename leaves the previous binding in
 place, and the next rebind removes its temporary file.

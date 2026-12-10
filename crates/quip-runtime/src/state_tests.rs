@@ -1805,7 +1805,12 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
         &old.config.join("service/bin/0123456789abcdef/quip"),
     );
     let mut store = quip_store::Store::open(old.database()).unwrap();
+    let project = installations.root.join("project");
+    let root = create_chat(&mut store, &project);
     let finished = create_chat(&mut store, &old.state.join("scratch"));
+    let kept = old.state.join("agent-workspaces/worktrees/kept");
+    spawn_worktree(&mut store, &old.state, root.id, &kept, true, 2);
+    fs::create_dir_all(&kept).unwrap();
     drop(store);
     fs::rename(&old.state, installations.root.join("new-state")).unwrap();
     let paths = installations.paths("new-state", "config");
@@ -1815,6 +1820,20 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
         rewrite_worktrees: true,
         ..installations.options()
     };
+    let quip = format!(
+        "quip --state-dir {} --config-dir {}",
+        shell_word(&paths.state),
+        shell_word(&paths.config)
+    );
+    let steps = [
+        format!(
+            "git -C {} worktree repair {}",
+            shell_word(&project),
+            shell_word(&paths.state.join("agent-workspaces/worktrees/kept"))
+        ),
+        format!("{quip} daemon install"),
+        format!("{quip} start"),
+    ];
 
     let text = refusal_text(
         rebind_with(
@@ -1837,16 +1856,20 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
         )),
         "{text}"
     );
+    // The steps those repairs leave are named, as a rerun may not find them.
     assert!(
         text.ends_with(&format!(
-            "; moved 1 chat to {}. Rerun this command to finish.",
-            paths.state.display()
+            "; moved 2 chats to {}. Rerun this command to finish, then run:\n  {}",
+            paths.state.display(),
+            steps.join("\n  ")
         )),
         "{text}"
     );
     assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
 
-    // Nothing is left to repair, so the rerun only writes the binding.
+    // Nothing is left to repair, so the rerun only writes the binding, and
+    // still lists the steps from the journal and the service directory set
+    // aside for the previous binding.
     let manager = FakeManager::default();
     let change = rebind_with(&paths, &options, &manager, |_| Ok(true), |_| Ok(()))
         .unwrap()
@@ -1855,7 +1878,8 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
     assert!(manager.commands().is_empty());
     assert_eq!(change.rewritten_sessions, 0);
     assert_eq!(change.removed_service, None);
-    assert!(change.next_steps.is_empty());
+    assert_eq!(change.service_set_aside, None);
+    assert_eq!(change.next_steps, steps);
     let store = quip_store::Store::open(paths.database()).unwrap();
     assert_eq!(
         store.get_session(finished.id).unwrap().cwd,
@@ -1863,4 +1887,52 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
     );
     drop(store);
     drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
+fn a_service_removed_before_a_config_change_still_asks_for_an_install() {
+    let installations = Installations::new();
+    let old = installations.bound("state", "config-a");
+    let owner = BoundPaths {
+        state: old.state.clone(),
+        config: old.config.clone(),
+    };
+    install_manifest(&old.config, &owner);
+    let target = installations.paths("state", "config-b");
+    let quip = format!(
+        "quip --state-dir {} --config-dir {}",
+        shell_word(&target.state),
+        shell_word(&target.config)
+    );
+
+    // The registration is gone, by hand or by a rebind that stopped, but the
+    // previous config still holds the service it ran.
+    let mut planned = Vec::new();
+    let change = StateGuard::rebind(&target, &installations.options(), |change| {
+        planned.clone_from(&change.next_steps);
+        Ok(true)
+    })
+    .unwrap()
+    .change
+    .unwrap();
+    assert!(planned.is_empty());
+    assert_eq!(
+        change.next_steps,
+        [format!("{quip} daemon install"), format!("{quip} start")]
+    );
+
+    // Back in the first config, a service directory set aside there for
+    // another binding than the previous one asks for nothing.
+    fs::rename(
+        old.config.join("service"),
+        old.config.join("service.rebound-1"),
+    )
+    .unwrap();
+    let back = installations.paths("state", "config-a");
+    let change = rebind(&back, &installations.options())
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(change.previous.config, target.config);
+    assert!(change.next_steps.is_empty(), "{:?}", change.next_steps);
 }

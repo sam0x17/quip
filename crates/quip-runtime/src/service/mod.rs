@@ -31,7 +31,7 @@ pub(crate) use manager::remove_stale_registration;
 use ownership::{Layout, Manifest, Registration, RegistrationFile};
 pub(crate) use ownership::{manifest_binding, registration_name, service_id, unit_directory};
 use quip_types::*;
-pub(crate) use registration::registered_service;
+pub(crate) use registration::{directory_binding, registered_service};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},

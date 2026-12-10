@@ -207,6 +207,10 @@ pub struct RebindChange {
     pub service_set_aside: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Commands to run once rebound: `git worktree repair` for each agent
+    /// worktree under a moved state directory, then `quip daemon install`
+    /// and `quip start` when the previous binding's service is gone. A rerun
+    /// after an interrupted rebind lists them again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<String>,
 }
@@ -220,6 +224,8 @@ struct Repairs {
     service_directory: Option<PathBuf>,
     /// The number of chats under the previous state directory to move.
     chats: usize,
+    /// The previous binding's service was removed before this rebind.
+    service_removed: bool,
 }
 
 fn rebind_with(
@@ -310,6 +316,7 @@ fn rebind_with(
         &mut repairs,
     )?);
     refuse(refusals)?;
+    repairs.service_removed = !copy && service_removed(name, &previous, &paths, &options.home)?;
     let mut warnings = Vec::new();
     if copy {
         warnings.push(format!(
@@ -356,20 +363,25 @@ fn rebind_with(
         persist_lock_owner(&mut lock.file, &paths.state, &marker, &mut File::sync_all)?;
     }
     // Each repair leaves the previous binding in place when it fails, and a
-    // failure names the repairs already made. The chats move last, so a
-    // failed service step leaves them naming the previous directory, where
-    // the user can still move the state directory back.
+    // failure names the repairs already made and the steps they leave. The
+    // chats move last, so a failed service step leaves them naming the
+    // previous directory, where the user can still move the state directory
+    // back.
+    let quip = format!(
+        "quip --state-dir {} --config-dir {}",
+        shell_word(&paths.state),
+        shell_word(&paths.config)
+    );
     let mut done = Vec::new();
-    let unfinished = |done: &[String], error: RuntimeError| {
-        if done.is_empty() {
-            return error;
+    let mut worktrees = Vec::new();
+    let mut service_removed = repairs.service_removed;
+    let next_steps = |worktrees: &[String], service_removed: bool| {
+        let mut steps = worktrees.to_vec();
+        if service_removed {
+            steps.push(format!("{quip} daemon install"));
+            steps.push(format!("{quip} start"));
         }
-        let error = error.to_string();
-        let end = if error.ends_with('.') { "" } else { "." };
-        RuntimeError::State(format!(
-            "{error}{end} Already done: {}. Rerun this command to finish.",
-            done.join("; ")
-        ))
+        steps
     };
     if let Some((registration, contents)) = &repairs.registration {
         registration.remove(runner, contents, &previous)?;
@@ -377,19 +389,21 @@ fn rebind_with(
             "removed the user service registration {}",
             registration.file.display()
         ));
+        service_removed = true;
     }
     if let (Some(directory), Some(target)) = (&repairs.service_directory, &set_aside) {
         set_aside_service_directory(directory, target, &previous)
-            .map_err(|error| unfinished(&done, error))?;
+            .map_err(|error| unfinished(&done, &next_steps(&worktrees, service_removed), error))?;
         done.push(format!(
             "set {} aside as {}",
             directory.display(),
             target.display()
         ));
+        service_removed = true;
     }
     if repairs.chats > 0 {
-        let moved =
-            move_chats(&paths, &previous.state).map_err(|error| unfinished(&done, error))?;
+        let moved = move_chats(&paths, &previous.state)
+            .map_err(|error| unfinished(&done, &next_steps(&worktrees, service_removed), error))?;
         done.push(format!(
             "moved {} to {}",
             match moved.sessions.len() {
@@ -401,21 +415,14 @@ fn rebind_with(
         change.rewritten_sessions = moved.sessions.len() as u64;
     }
     if state_changed {
-        let repairs = worktree_repairs(&paths).map_err(|error| unfinished(&done, error))?;
-        change.next_steps.extend(repairs);
+        worktrees = worktree_repairs(&paths)
+            .map_err(|error| unfinished(&done, &next_steps(&worktrees, service_removed), error))?;
     }
-    if change.removed_service.is_some() || change.service_set_aside.is_some() {
-        let quip = format!(
-            "quip --state-dir {} --config-dir {}",
-            shell_word(&paths.state),
-            shell_word(&paths.config)
-        );
-        change.next_steps.push(format!("{quip} daemon install"));
-        change.next_steps.push(format!("{quip} start"));
-    }
+    change.next_steps = next_steps(&worktrees, service_removed);
     // Acquire removes temporaries only while no binding exists, so an
     // interrupted earlier rebind leaves its temporary for this one.
-    remove_binding_temporaries(&paths.state).map_err(|error| unfinished(&done, error))?;
+    remove_binding_temporaries(&paths.state)
+        .map_err(|error| unfinished(&done, &change.next_steps, error))?;
     let rebound = Binding {
         application: binding.application,
         version: 1,
@@ -425,11 +432,71 @@ fn rebind_with(
         rebound_at: Some(crate::now_ms()),
     };
     write_binding(&paths.state, &rebound, before_rename)
-        .map_err(|error| unfinished(&done, error))?;
+        .map_err(|error| unfinished(&done, &change.next_steps, error))?;
     Ok(RebindReport {
         rebound: true,
         change: Some(change),
     })
+}
+
+/// `error` from a rebind that stopped after the repairs in `done`, with the
+/// commands they leave to run, which the rerun may no longer be able to
+/// tell.
+fn unfinished(done: &[String], steps: &[String], error: RuntimeError) -> RuntimeError {
+    if done.is_empty() {
+        return error;
+    }
+    let error = error.to_string();
+    let end = if error.ends_with('.') { "" } else { "." };
+    let mut text = format!(
+        "{error}{end} Already done: {}. Rerun this command to finish",
+        done.join("; ")
+    );
+    if steps.is_empty() {
+        text.push('.');
+    } else {
+        text.push_str(", then run:");
+        for step in steps {
+            text.push_str("\n  ");
+            text.push_str(step);
+        }
+    }
+    RuntimeError::State(text)
+}
+
+/// Whether the previous binding's user service was removed before this
+/// rebind, by hand or by an earlier rebind that stopped before writing the
+/// binding, so the new binding needs one of its own: no registration is
+/// installed for it, but a service directory installed for it is left in the
+/// previous config, or set aside in this one, which only rebind does.
+fn service_removed(
+    name: InstallationName,
+    previous: &BoundPaths,
+    paths: &RuntimePaths,
+    home: &Path,
+) -> Result<bool> {
+    if Registration::of(name, &previous.state, home).installed()? {
+        return Ok(false);
+    }
+    let for_previous = |binding: service::ServiceResult<Option<(PathBuf, PathBuf)>>| {
+        matches!(binding, Ok(Some((state, config)))
+            if state == previous.state && config == previous.config)
+    };
+    if previous.config != paths.config && for_previous(service::manifest_binding(&previous.config))
+    {
+        return Ok(true);
+    }
+    let Ok(entries) = fs::read_dir(&paths.config) else {
+        return Ok(false);
+    };
+    Ok(entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("service.rebound-"))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && for_previous(service::directory_binding(&entry.path()))
+    }))
 }
 
 fn no_binding() -> RuntimeError {
