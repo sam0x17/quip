@@ -118,15 +118,18 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = claim(&tx, &limits, paused_root, session_id, model, now)?;
+        let result = claim(&tx, &limits, paused_root, false, session_id, model, now)?;
         tx.commit()?;
         Ok(result)
     }
 
-    /// Like `try_claim_agent_turn_with`, but claims only a one-turn answer
-    /// run, which reads and sends mail and changes no files. Any other turn
-    /// stays unclaimed, as if the agent were idle, for a later claim: a busy
-    /// shared workspace admits answer runs alone.
+    /// Like `try_claim_agent_turn_with`, for a session whose shared directory
+    /// is busy: a shared agent that changes files works there alone, so this
+    /// claims only a one-turn answer run, which reads and sends mail and
+    /// changes no files. Mail that would start a work turn for a root chat or
+    /// an agent with no live run starts an answer run in its place, and an
+    /// agent gets that work turn once the directory is free. Any other work
+    /// stays unclaimed for a later claim.
     pub fn try_claim_answer_run(
         &mut self,
         session_id: SessionId,
@@ -139,7 +142,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = claim(&tx, &limits, paused_root, session_id, model, now)?;
+        let result = claim(&tx, &limits, paused_root, true, session_id, model, now)?;
         if matches!(&result, AgentClaim::Started(claim) if claim.answer.is_none()) {
             // Dropping the transaction undoes the claim.
             return Ok(AgentClaim::Idle);
@@ -358,10 +361,13 @@ fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
         .transpose()
 }
 
+/// Claim the session's next coordinated turn. `busy` says that its shared
+/// directory is busy, which admits answer runs only.
 fn claim(
     c: &Connection,
     limits: &MailLimits,
     paused_root: PausedRootMail,
+    busy: bool,
     id: SessionId,
     model: &str,
     now: TimestampMs,
@@ -436,10 +442,58 @@ fn claim(
         _ => {}
     }
     if answers::answers_mail(c, id, agent.as_ref(), live.as_ref(), paused_root)? {
-        answer(c, limits, &chat, agent, live, model, now)
-    } else {
+        answer(c, limits, &chat, agent, live, model, false, now)
+    } else if !busy {
         work(c, limits, &chat, agent, model, now)
+    } else if busy_answers(c, id, agent.as_ref(), live.as_ref())? {
+        // Mail that would start a work turn starts a one-turn answer run in
+        // its place, so it is read now rather than when the directory frees.
+        answer(c, limits, &chat, agent, live, model, true, now)
+    } else {
+        Ok(AgentClaim::Idle)
     }
+}
+
+/// Whether waking mail to `id`, whose shared directory is busy, starts a
+/// one-turn answer run in place of the work turn it would start: `id` is a
+/// root chat, or a pending or waiting agent whose parent admits its work,
+/// with no live run, no active goal and no unknown effect. A stopped run
+/// keeps its mail for the user, or for the resume that continues it.
+fn busy_answers(
+    c: &Connection,
+    id: SessionId,
+    agent: Option<&AgentRecord>,
+    live: Option<&Run>,
+) -> Result<bool> {
+    if live.is_some() || goals::active_id(c, id)?.is_some() || commands::session_has_unknown(c, id)?
+    {
+        return Ok(false);
+    }
+    let Some(child) = agent else {
+        return Ok(true);
+    };
+    if !matches!(child.state, AgentState::Pending | AgentState::Waiting) {
+        return Ok(false);
+    }
+    match require_agent_parent(c, child) {
+        Ok(()) => Ok(true),
+        Err(StoreError::Busy(_) | StoreError::Conflict(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the latest run of `id` was a one-turn answer run that read mail
+/// in place of a work turn while its shared directory was busy.
+fn answered_while_busy(c: &Connection, id: SessionId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_turns t JOIN runs r ON r.id = t.run_id
+             WHERE t.session_id = ?1 AND t.mail_started = 1 AND t.kind = 'answer'
+               AND coalesce(json_extract(t.wake, '$.busy'), 0) = 1
+               AND NOT EXISTS(SELECT 1 FROM runs later WHERE later.session_id = ?1
+                              AND later.rowid > r.rowid))",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 fn require_model(agent: Option<&AgentRecord>, model: &str) -> Result<()> {
@@ -453,7 +507,9 @@ fn require_model(agent: Option<&AgentRecord>, model: &str) -> Result<()> {
 
 /// Claim a one-turn answer run for unread waking mail: resume the stopped
 /// run in answer mode and record the state it returns to, or begin a new
-/// run. The agent's state does not change.
+/// run. The agent's state does not change. `busy` records that the run
+/// takes the place of a work turn while the shared directory is busy.
+#[allow(clippy::too_many_arguments)]
 fn answer(
     c: &Connection,
     limits: &MailLimits,
@@ -461,6 +517,7 @@ fn answer(
     agent: Option<AgentRecord>,
     live: Option<Run>,
     model: &str,
+    busy: bool,
     now: TimestampMs,
 ) -> Result<AgentClaim> {
     let id = chat.id;
@@ -516,6 +573,7 @@ fn answer(
             final_response: run.final_response,
         }),
         after: branch(c, chat.active_branch)?.head,
+        busy,
     };
     let trigger = AgentTurnTrigger::Mailbox {
         sequence,
@@ -626,7 +684,14 @@ fn work(
         }
         Some(_) => return Ok(AgentClaim::Idle),
         None if unsettled.is_some() => return Ok(AgentClaim::Idle),
-        None if pending => take_agent_wake(c, limits, id)?.unwrap_or(AgentTurnTrigger::Initial),
+        None if pending => match take_agent_wake(c, limits, id)? {
+            Some(wake) => wake,
+            // An agent that read its mail in an answer run while its
+            // directory was busy takes the turn that mail would have
+            // started.
+            None if answered_while_busy(c, id)? => AgentTurnTrigger::DirectoryFree,
+            None => AgentTurnTrigger::Initial,
+        },
         None => {
             let waiting_for = |reason: &str| {
                 agent.as_ref().is_some_and(|agent| {

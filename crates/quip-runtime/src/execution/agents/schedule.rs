@@ -12,7 +12,9 @@ impl Supervisor {
     /// shared child that writes runs alone in its checkout. It waits for any
     /// run, user shell or other chat's background job in an overlapping
     /// directory, and anything waits for its run or its background jobs. A
-    /// session's own jobs never hold it up: its turns go on beside them.
+    /// session's own jobs never hold it up: its turns go on beside them. A
+    /// one-turn answer run, which only reads and sends mail, holds nothing
+    /// up, and mail that would start a turn here starts one in its place.
     pub(in crate::execution) fn workspace_busy(&self, prepared: &PreparedExecution) -> bool {
         let directory = &prepared.tool_context.cwd;
         let shared_writer = prepared.child.as_ref().is_some_and(|child| {
@@ -21,7 +23,8 @@ impl Supervisor {
         });
         (shared_writer && self.user_shells.overlaps_directory(directory))
             || self.active.values().any(|active| {
-                (shared_writer || active.shared_writer)
+                !active.answering
+                    && (shared_writer || active.shared_writer)
                     && (active.directory.starts_with(directory)
                         || directory.starts_with(&active.directory))
             })
@@ -172,7 +175,8 @@ impl Supervisor {
                 };
                 prepared.child = child;
                 // A one-turn answer run only reads and sends mail, so it may
-                // run while its shared workspace is busy; other work waits.
+                // run while its shared workspace is busy, and mail that would
+                // start a turn there starts one; other work waits.
                 let answers_only = self.workspace_busy(&prepared);
                 let model = self.coordination.model.clone();
                 let paused_root = self.coordination.settings().mail.paused_root;
@@ -527,9 +531,17 @@ impl Coordination {
                 .await
                 .map(Some);
         }
+        if *trigger == AgentTurnTrigger::DirectoryFree {
+            return Ok(Some(DIRECTORY_FREE.into()));
+        }
         Ok(None)
     }
 }
+
+/// The instruction of an agent's turn once its shared directory is free,
+/// after it read its mail in a one-turn answer run while the directory was
+/// busy.
+const DIRECTORY_FREE: &str = "Your working directory is free again. While it was busy you read and answered your mail in a one-turn run; continue your assignment now, with what that mail said.";
 
 fn child_update(
     child: &AgentRecord,

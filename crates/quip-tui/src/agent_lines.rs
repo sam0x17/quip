@@ -315,6 +315,7 @@ pub(crate) fn answer_run(framing: &str) -> (String, &'static str) {
         AnswerCause::Finished { failed: true } => "finished: failed".to_owned(),
         AnswerCause::Paused { why } => why.replace("your parent", "parent"),
         AnswerCause::GoalBlocked => "goal blocked".to_owned(),
+        AnswerCause::Busy => "directory busy".to_owned(),
     };
     (
         format!("Woken for one turn to answer mail ({why})"),
@@ -464,6 +465,13 @@ mod tests {
             (
                 "Woken for one turn to answer mail (goal blocked)".into(),
                 "blocked"
+            )
+        );
+        assert_eq!(
+            framed(AnswerCause::Busy),
+            (
+                "Woken for one turn to answer mail (directory busy)".into(),
+                "waiting for the directory"
             )
         );
         assert_eq!(

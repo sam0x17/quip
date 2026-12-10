@@ -585,7 +585,7 @@ impl Store {
         };
         let session_id = run(&self.connection, run_id)?.session_id;
         let agent = find_agent(&self.connection, session_id)?;
-        answers::framing(&self.connection, session_id, agent.as_ref(), record.tools).map(Some)
+        answers::framing(&self.connection, session_id, agent.as_ref(), &record).map(Some)
     }
 
     /// Let the answer run in `run_id` use only the agent read and mail

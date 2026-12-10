@@ -234,6 +234,9 @@ struct ActiveRun {
     session_id: SessionId,
     directory: PathBuf,
     shared_writer: bool,
+    /// A one-turn answer run, which only reads and sends mail: it neither
+    /// waits for a shared directory nor keeps one busy.
+    answering: bool,
     coordinated_turn: bool,
     cancellation: Cancellation,
     /// Cancelled to pause the run at its next boundary; a child of
@@ -860,7 +863,8 @@ impl Supervisor {
         let directory = tool_context.cwd.clone();
         // An answer run reads and sends mail only, so it writes nothing to a
         // shared checkout.
-        let shared_writer = answer.is_none()
+        let answering = answer.is_some();
+        let shared_writer = !answering
             && child.as_ref().is_some_and(|child| {
                 matches!(child.workspace, AgentWorkspace::Shared)
                     && child.permissions.files == AgentFileAccess::ReadWrite
@@ -1028,6 +1032,7 @@ impl Supervisor {
                 session_id: run.session_id,
                 directory,
                 shared_writer,
+                answering,
                 coordinated_turn,
                 cancellation,
                 generation_stop,

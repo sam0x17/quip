@@ -132,7 +132,7 @@ async fn stopped_run(client: &mut Client, session_id: SessionId) -> Run {
     .await
 }
 
-fn text(body: &Value) -> String {
+pub(super) fn text(body: &Value) -> String {
     body["messages"].to_string()
 }
 

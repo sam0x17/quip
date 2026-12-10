@@ -331,14 +331,16 @@ pub(in crate::agents) fn record_responded(c: &Connection, run: RunId, failed: bo
 }
 
 /// The opening of an answer run's mail: why the agent is stopped, that it
-/// answers in one turn, and the tools it may use.
+/// answers in one turn, and the tools it may use. A `busy` run says that the
+/// chat's directory is busy.
 pub(in crate::agents) fn framing(
     c: &Connection,
     id: SessionId,
     agent: Option<&AgentRecord>,
-    tools: AnswerTools,
+    record: &AnswerRun,
 ) -> Result<String> {
     let cause = match agent {
+        _ if record.busy => AnswerCause::Busy,
         Some(agent) if matches!(agent.state, AgentState::Complete | AgentState::Failed) => {
             AnswerCause::Finished {
                 failed: agent.state == AgentState::Failed,
@@ -368,7 +370,7 @@ pub(in crate::agents) fn framing(
             },
         },
     };
-    let tools = match tools {
+    let tools = match record.tools {
         AnswerTools::ReadAndMail => {
             "read, grep, find, ls, load_skill, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
         }
@@ -469,6 +471,17 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
     put_run(c, &run)?;
     emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
     user_shell::publish_ready(c, run.branch_id, now)?;
+    // A waiting agent that read in this run the mail that would have started
+    // its work turn, while its directory was busy, is queued for that turn:
+    // it starts once the directory is free.
+    if record.busy
+        && let Some(mut agent) = find_agent(c, run.session_id)?
+        && agent.state == AgentState::Waiting
+    {
+        agent.state = AgentState::Pending;
+        agent.reason = None;
+        put_agent(c, &mut agent, now)?;
+    }
     Ok(run)
 }
 

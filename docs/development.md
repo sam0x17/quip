@@ -1061,10 +1061,19 @@ shared child that writes works alone in its checkout. While a shared child's
 job runs, no other chat starts a turn or a `!` command in an overlapping
 directory, and the root says `a shared child is still working in this
 directory`; while any other job runs there, a shared child that writes does
-not start one. Mail for a chat held up this way waits until the job ends or is
-killed. A chat's own jobs never hold it up, and a one-turn answer run, which
-only reads and sends mail, starts beside any job, so a paused or finished
-shared child still answers.
+not start one. A chat's own jobs never hold it up. A one-turn answer run only
+reads files and sends mail, so it starts beside any job or shared child and
+keeps no directory busy: a paused or finished shared child still answers, and
+a shared child that writes starts while another chat answers mail in its
+directory. Mail that would start a turn for a chat whose directory is busy,
+whether a shared child that writes or its job works there, starts a one-turn
+answer run instead; this is how an idle root or an agent waiting for an answer
+reads its mail. Its transcript shows `Woken for one turn to answer mail (directory
+busy)` and `Back to waiting for the directory`. An agent then gets its work
+turn when the directory is free, with a note that it read its mail while the
+directory was busy; a root chat stays idle. What you type and your own `!`
+commands are still refused there, and a root with an active goal holds its
+mail until the directory is free.
 
 The pending area shows each of the chat's running jobs as `Background: cargo
 build (job 3c4d5e6f, 3 min)`, and a job's end as `Quip: Background job

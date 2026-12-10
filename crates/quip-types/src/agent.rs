@@ -469,7 +469,8 @@ pub enum AnswerTools {
 }
 
 /// A one-turn run that lets a paused, finished or fenced agent read and
-/// answer its mail without continuing its task.
+/// answer its mail without continuing its task, or a chat whose shared
+/// directory is busy read and answer the mail that would start its turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerRun {
     /// How many answer runs led to this one, counting it.
@@ -487,6 +488,11 @@ pub struct AnswerRun {
     /// after it; `None` when the branch was empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<NodeId>,
+    /// The run took the place of the work turn mail would have started,
+    /// because a shared agent that changes files kept the chat's directory
+    /// busy. An agent gets that turn once the directory is free.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
 }
 
 impl AnswerRun {
@@ -507,6 +513,9 @@ pub enum AnswerCause {
     Paused { why: String },
     /// The chat's goal is blocked.
     GoalBlocked,
+    /// The chat's directory is busy: a shared agent that changes files works
+    /// there alone, so the chat may only read and send mail for now.
+    Busy,
 }
 
 impl AnswerCause {
@@ -523,6 +532,9 @@ impl AnswerCause {
             Self::Paused { why } => format!("You are {why}."),
             Self::GoalBlocked => {
                 "Your goal is blocked; it stays blocked until its blocker is resolved.".into()
+            }
+            Self::Busy => {
+                "Your working directory is busy: a shared agent that changes files works there alone.".into()
             }
         }
     }
@@ -548,8 +560,10 @@ impl AnswerCause {
                 _ => None,
             };
         }
-        if first == Self::GoalBlocked.sentence() {
-            return Some(Self::GoalBlocked);
+        for cause in [Self::GoalBlocked, Self::Busy] {
+            if first == cause.sentence() {
+                return Some(cause);
+            }
         }
         let why = first.strip_prefix("You are ")?.strip_suffix('.')?;
         Some(Self::Paused { why: why.into() })
@@ -562,6 +576,7 @@ impl AnswerCause {
             Self::Finished { failed: true } => "failed",
             Self::Paused { .. } => "paused",
             Self::GoalBlocked => "blocked",
+            Self::Busy => "waiting for the directory",
         }
     }
 }
@@ -606,6 +621,10 @@ pub enum AgentTurnTrigger {
     AnswerOwed {
         question: MailId,
     },
+    /// The agent read its mail in a one-turn answer run while its shared
+    /// directory was busy; this is the turn that mail would have started,
+    /// now that the directory is free.
+    DirectoryFree,
 }
 
 /// A coordinated turn's kind: ordinary work, or a one-turn answer run.
