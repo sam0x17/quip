@@ -250,6 +250,8 @@ fn attempt_failure(error: &ModelError, retry_attempt: Option<u32>) -> AttemptFai
         message: bound_retry_error(&error.message),
         cause: error.transient,
         retry_attempt,
+        status: error.status,
+        provider_code: error.provider_code.clone(),
     }
 }
 

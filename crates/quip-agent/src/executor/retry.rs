@@ -123,6 +123,14 @@ pub(super) fn decide(policy: RetryPolicy, request: &RequestRetry, error: &ModelE
         ),
         _ => error.retry_after_ms,
     };
+    // A server that asks for a longer wait than the policy allows is not
+    // retried early: the failure is final at once, as in Pi.
+    if error
+        .retry_after_ms
+        .is_some_and(|delay| delay > policy.max_delay_ms)
+    {
+        return Decision::Final { max_attempts };
+    }
     match request.attempt.checked_add(1) {
         Some(attempt) if error.is_transient() && attempt <= max_attempts => Decision::Retry {
             attempt,
@@ -394,6 +402,24 @@ mod tests {
             2_000,
             "other causes keep the schedule"
         );
+    }
+
+    #[test]
+    fn a_retry_after_beyond_the_maximum_delay_fails_at_once() {
+        let first = RequestRetry::default();
+        assert_eq!(
+            decide(RetryPolicy::QWEN_PI, &first, &transient(Some(30_000))),
+            Decision::Final {
+                max_attempts: RetryPolicy::QWEN_PI.ceiling()
+            }
+        );
+        assert!(matches!(
+            decide(RetryPolicy::QWEN_PI, &first, &transient(Some(10_000))),
+            Decision::Retry {
+                delay_ms: 10_000,
+                ..
+            }
+        ));
     }
 
     #[test]

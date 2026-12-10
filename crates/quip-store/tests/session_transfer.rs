@@ -1033,6 +1033,7 @@ fn bounded_failed_attempts_import_with_their_classification() {
             message: "Service Unavailable".into(),
             cause: Some(TransientCause::ServerError),
             retry_attempt: Some(MAX_MODEL_RETRIES),
+            ..AttemptFailure::default()
         }]
     );
 }

@@ -898,6 +898,7 @@ fn failed_attempt_nodes_need_bounded_diagnostics() {
         message: "Service Unavailable".into(),
         cause: Some(TransientCause::ServerError),
         retry_attempt: Some(1),
+        ..AttemptFailure::default()
     };
     let CommandResult::Node { node, .. } = store
         .execute(&append(accepted.clone(), 0), 20)

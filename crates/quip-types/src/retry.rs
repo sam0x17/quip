@@ -125,7 +125,7 @@ pub enum ModelRetryUpdate {
 }
 
 /// Typed classification of a failed model attempt kept as visible history.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptFailure {
     /// The sanitized diagnostic, at most [`MAX_RETRY_ERROR_BYTES`].
     pub message: String,
@@ -134,6 +134,14 @@ pub struct AttemptFailure {
     /// The retry this failure scheduled, if any (Pi's `auto_retry_start.attempt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_attempt: Option<u32>,
+    /// The HTTP status of the error response, when there was one. Omitted
+    /// when unknown, so older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The provider's own error type or code, scrubbed and at most 64
+    /// characters, such as Claude's `overloaded_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
 }
 
 /// Shorten a diagnostic to [`MAX_RETRY_ERROR_BYTES`] on a character boundary.
