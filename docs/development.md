@@ -361,12 +361,15 @@ browser and sub-agents). Each row says what it leaves out, MCP and extension
 tools included, since they need full access. Saved permissions that match no
 preset get a first `custom` row, which Enter leaves as it is. Type to filter
 the rows, Enter to choose one and Esc to close. `/permissions full`, `no-shell`
-or `read-only` sets a preset without the selector. The status line then says
+or `read-only` sets a preset without the selector, also while the terminal
+waits for the daemon to answer another command. The status line then says
 `Agent permissions: full`, as Pi says a thinking level. After a narrowing it
 adds `Commands already running are not stopped.`, and after `no-shell` also
 `Goals that change files need shell commands to verify them.` `quip settings
 permissions` prints the saved preset, or `custom (...)` for another value,
 and `quip settings permissions no-shell` sets one and prints the same notes.
+While the file cannot be read whole, the first prints what is wrong in it and
+says whether a preset can still be set.
 
 Both write `[agents.permissions]` and the revision on their own and leave the
 rest of `settings.toml` as it is, comments and keys this Quip does not know
@@ -375,15 +378,25 @@ set` refuses the file. They refuse a file with a syntax error (`settings.toml
 has a syntax error; fix it first (quip doctor shows where).`) or one another
 Quip version wrote. A hand edit saved during the write is kept and the write
 tried again on it, up to three times. Without a file, `full` writes nothing
-and another preset writes the defaults with it. While the file cannot be read
-whole, a change that allows more says that it waits until the file is fixed
-(below).
+and another preset writes the defaults with it. The file is then read as the
+daemon reads it. While it cannot be read whole, every change says `Until
+settings.toml is fixed (<keys>; quip doctor shows where), Quip allows no more
+than the last valid file did.` (below), since the terminal cannot see that
+file: even a change that narrows what the file held can still wait. While
+another `[agents]` setting keeps the daemon from reading them at all, it says
+`Agent work waits until settings.toml is fixed (<keys>; quip doctor shows
+where).` instead.
 
 Opening a root chat while the permissions are narrower than full access shows
 one warning line, such as `Warning: Agent permissions are restricted (no
-shell commands). Use /permissions to change them.` Under full access nothing
-changes on screen. Your own `!` and `!!` commands run whatever the agent
-permissions allow, as in Pi: you are the one running them.
+shell commands). Use /permissions to change them.` A file that keeps them
+from applying as it says shows the note above in its place. The line goes
+once the permissions are full again, set in this terminal or elsewhere.
+Under full access nothing changes on screen. Your own `!` and `!!` commands
+run whatever the agent permissions allow, as in Pi: you are the one running
+them. `/permissions` is a built-in command, so it runs in place of a prompt
+template or extension command with that name, which Pi would run; rename one
+to keep it.
 
 A sub-agent's stored permissions are its cap: the most its parent let it
 have. What it can use is that cap within the current settings, worked out at
@@ -638,13 +651,17 @@ advertised to a running turn. Extension commands also need full agent
 permissions. With narrower permissions the terminal reports `extensions
 require full agent permissions in settings`. The terminal lists the commands
 again, without `/reload`, after `/permissions` or a `/settings` save changes
-the permissions, and when a run stops after another terminal or `quip settings
-permissions` changed them; the status line keeps naming the change, and ctrl+o
-lists any issues.
+the permissions, and within a second when another terminal, `quip settings
+permissions` or an editor changes them, also while the chat is idle; the
+status line keeps naming the change, and ctrl+o lists any issues. A command
+typed before its listing arrives keeps its draft, and the status line says
+`Agent permissions changed; listing extension commands again. Try /hello
+again in a moment.`
 
 In the terminal, extension commands appear in the `/` menu after built-in
 commands and prompt templates, tagged `[u]` like Pi's user-scope extension
-commands. A command whose name matches a built-in is skipped with Pi's warning.
+commands. A command whose name matches a built-in, Quip's own such as
+`/permissions` included, is skipped with Pi's warning.
 The first extension diagnostic appears in the status line, and ctrl+o lists
 them all under `[Extension issues]`. When names collide, an extension command
 runs instead of a prompt template, as in Pi. When two extensions declare the
@@ -2054,7 +2071,9 @@ enters the conversation.
 Quip looks for `*.md` directly under the working directory's `.quip/prompts`
 and `.pi/prompts`, then under `prompts` in the Quip config and Pi agent
 directories. The first matching name wins. Built-in commands keep their
-names. For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
+names, including those Pi does not have, such as `/permissions`, `/goal` and
+`/agents`: a Pi template with one of those names needs another in Quip.
+For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
 at the top level of `~/.quip/settings.toml`. These additional files and
 directories are searched last. Relative paths start at the chat's working
 directory.
