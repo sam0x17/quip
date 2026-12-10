@@ -28,6 +28,8 @@ pub struct ManagedLlamaPlan {
     exec_helper: PathBuf,
     /// The quantization tier of the weights verified at preflight.
     tier: GgufTier,
+    /// What the host check noted without refusing the host.
+    host_notices: Vec<String>,
 }
 
 impl ManagedLlamaPlan {
@@ -40,7 +42,8 @@ impl ManagedLlamaPlan {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return Ok(None);
         };
-        check_candidate_host().map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
+        let host = check_candidate_host()
+            .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
         settings.validate()?;
         if !exec_helper.is_absolute() || !exec_helper.is_file() {
             return Err(SettingsError::Invalid(
@@ -59,9 +62,16 @@ impl ManagedLlamaPlan {
             state_dir,
             exec_helper,
             tier: GgufTier::setup(catalog),
+            host_notices: host.notices,
         };
         plan.tier = plan.verified_inputs()?.1.tier;
         Ok(Some(plan))
+    }
+
+    /// Facts the host check noted without refusing the host, such as a GPU
+    /// that drives a display, for the daemon's log.
+    pub fn host_notices(&self) -> &[String] {
+        &self.host_notices
     }
 
     /// The verified CUDA environment and the verified weights with their
@@ -156,18 +166,24 @@ impl ManagedLlamaPlan {
     }
 }
 
-/// Check the RTX 4090 qualification profile before downloads: x86_64 Linux,
-/// 60 GiB of system RAM and a qualified GPU. The error lists every unmet
-/// requirement with the required and found values.
-pub fn check_candidate_host() -> std::io::Result<()> {
+/// This host against the RTX 4090 qualification profile: x86_64 Linux,
+/// 60 GiB of system RAM and a qualified GPU, with every unmet requirement and
+/// every notice, such as a GPU that drives a display.
+pub fn candidate_host() -> Eligibility {
     Eligibility::llama(
         &HostFacts::detect(),
         &NvidiaSmi::system(),
         EligibilityOptions::default(),
     )
-    .into_result()
-    .map(|_| ())
-    .map_err(|error| std::io::Error::new(std::io::ErrorKind::Unsupported, error))
+}
+
+/// Check the RTX 4090 qualification profile before downloads. The eligible
+/// outcome carries the notices for the caller to show; the error lists every
+/// unmet requirement with the required and found values.
+pub fn check_candidate_host() -> std::io::Result<Eligibility> {
+    candidate_host()
+        .into_result()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Unsupported, error))
 }
 
 #[cfg(test)]
@@ -207,6 +223,7 @@ mod tests {
             state_dir,
             exec_helper: "/fixture/quip-exec".into(),
             tier: GgufTier::setup(catalog),
+            host_notices: Vec::new(),
         };
         let verified = plan.verified_weights().unwrap();
         assert_eq!(verified.directory, weights.canonicalize().unwrap());

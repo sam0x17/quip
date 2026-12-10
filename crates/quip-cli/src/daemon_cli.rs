@@ -236,6 +236,11 @@ async fn foreground(
     // acquires its state directory or starts accepting any work.
     let executable = std::env::current_exe()?;
     let options = prepare_execution(&paths, &effective, executable.clone(), mode)?;
+    if let Some(plan) = &options.managed_llama {
+        for notice in plan.host_notices() {
+            eprintln!("quip: {notice}");
+        }
+    }
     let state = paths.state.clone();
     let ready_paths = paths.clone();
     let ready_service_id = service_id.clone();

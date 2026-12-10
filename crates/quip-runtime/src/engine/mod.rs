@@ -11,7 +11,7 @@ mod verified_model;
 
 use crate::{Result, RuntimeError, execution::protocol};
 pub(crate) use controller::{EngineControl, EngineController, EnginePlan, EngineRoutes};
-pub use linux_managed::{ManagedLlamaPlan, check_candidate_host};
+pub use linux_managed::{ManagedLlamaPlan, candidate_host, check_candidate_host};
 use quip_types::{EngineActivity, ErrorCode};
 
 pub(crate) enum EngineShutdownPermit {

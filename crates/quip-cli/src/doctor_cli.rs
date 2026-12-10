@@ -1,7 +1,7 @@
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
-    capacity::{CapacityTarget, grouped},
+    capacity::{CapacityTarget, grouped, host::Eligibility},
     engine::omlx::{OmlxError, provision},
     lifecycle_status,
     service::{
@@ -107,7 +107,8 @@ pub(crate) async fn run(
         architecture: env::consts::ARCH,
         checks: Vec::new(),
     };
-    check_host(&mut report);
+    let (status, detail) = tokio::task::spawn_blocking(host_check).await?;
+    report.record("managed_backend_host", status, detail);
     check_tools(&mut report, &executable);
     let (daemon, service) = tokio::join!(
         inspect_daemon(paths),
@@ -166,8 +167,10 @@ pub(crate) async fn run(
     Ok(())
 }
 
-fn check_host(report: &mut Report) {
-    let (status, detail) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+/// Whether this host meets the managed backend's requirements. On Linux it
+/// runs the bounded `nvidia-smi` queries, so it runs off the async runtime.
+fn host_check() -> (Status, String) {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         match provision::probe_host() {
             Ok(host) => (
                 Status::Ok,
@@ -183,24 +186,35 @@ fn check_host(report: &mut Report) {
             Err(error) => (Status::Notice, error.to_string()),
         }
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        let module = if Path::new("/sys/module/nvidia").is_dir()
-            || Path::new("/proc/driver/nvidia/version").is_file()
-        {
-            "NVIDIA kernel module detected."
-        } else {
-            "NVIDIA kernel module absent."
-        };
         (
             Status::Notice,
-            format!("Managed CUDA inference is still being qualified. {module}"),
+            candidate_host_detail(&quip_runtime::engine::candidate_host()),
         )
     } else {
         (
             Status::Notice,
             "Managed oMLX requires native Apple Silicon macOS.".into(),
         )
-    };
-    report.record("managed_backend_host", status, detail);
+    }
+}
+
+/// The Linux candidate's requirements this machine misses, or that it meets
+/// them, then each fact the check noted, such as a GPU that drives a display.
+fn candidate_host_detail(eligibility: &Eligibility) -> String {
+    let mut detail = String::from("Managed CUDA inference is still being qualified.");
+    if eligibility.is_eligible() {
+        detail.push_str(" This machine meets the RTX 4090 candidate's requirements.");
+    }
+    for requirement in &eligibility.unmet {
+        detail.push(' ');
+        detail.push_str(&requirement.line());
+        detail.push('.');
+    }
+    for notice in &eligibility.notices {
+        detail.push(' ');
+        detail.push_str(notice);
+    }
+    detail
 }
 
 fn executable_file(path: &Path) -> bool {
@@ -687,7 +701,13 @@ fn check_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_runtime::service::{CommandFuture, CommandOutput, ManagerCommand};
+    use quip_runtime::{
+        capacity::host::{
+            EligibilityOptions, GpuInventory, HostFacts, LinuxFacts, PlatformFacts,
+            gpu::{ComputeMode, GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory},
+        },
+        service::{CommandFuture, CommandOutput, ManagerCommand},
+    };
     use std::{ffi::OsString, sync::Mutex};
 
     /// Answers `loginctl` and records every invocation.
@@ -758,5 +778,76 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0][0], "show-user");
         }
+    }
+
+    /// One RTX 4090 that drives a display in Exclusive_Process mode.
+    struct DisplayGpu;
+
+    impl GpuInventory for DisplayGpu {
+        fn devices(&self) -> io::Result<Vec<GpuDevice>> {
+            Ok(vec![GpuDevice {
+                uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+                name: "NVIDIA GeForce RTX 4090".into(),
+                compute_capability: Some("8.9".into()),
+                memory_total_mib: Some(24_564),
+                driver: Some("595.91.07".into()),
+            }])
+        }
+
+        fn details(&self) -> io::Result<Vec<GpuDetails>> {
+            Ok(vec![GpuDetails {
+                uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+                compute_mode: Some(ComputeMode::ExclusiveProcess),
+                mig_enabled: None,
+                display_active: Some(true),
+            }])
+        }
+
+        fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
+            unreachable!("eligibility reads no free memory")
+        }
+
+        fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
+            unreachable!("eligibility reads no compute processes")
+        }
+    }
+
+    fn linux_host(memory_total_kib: u64) -> HostFacts {
+        HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(memory_total_kib),
+                ..LinuxFacts::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn the_linux_host_check_shows_unmet_requirements_and_every_notice() {
+        let check = |memory_total_kib| {
+            candidate_host_detail(&Eligibility::llama(
+                &linux_host(memory_total_kib),
+                &DisplayGpu,
+                EligibilityOptions::default(),
+            ))
+        };
+        let notices = "The GPU is in Exclusive_Process compute mode, so Quip's llama.cpp worker \
+                       must be its only compute process. The GPU drives a display, whose memory \
+                       use varies and lowers the context Quip can hold.";
+        assert_eq!(
+            check(65_520_244),
+            format!(
+                "Managed CUDA inference is still being qualified. This machine meets the RTX \
+                 4090 candidate's requirements. {notices}"
+            )
+        );
+        assert_eq!(
+            check(32 * 1024 * 1024),
+            format!(
+                "Managed CUDA inference is still being qualified. System RAM: need at least 60 \
+                 GiB; found 32 GiB. {notices}"
+            )
+        );
     }
 }
