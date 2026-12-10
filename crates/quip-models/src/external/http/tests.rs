@@ -335,7 +335,7 @@ fn response_signals_read_only_their_headers() {
         "anthropic-ratelimit-unified-status",
         HeaderValue::from_static("allowed"),
     );
-    let signals = ResponseSignals::read(&headers, false);
+    let signals = ResponseSignals::read(&headers, Family::Anthropic, false);
     assert_eq!(
         signals,
         ResponseSignals {
@@ -346,14 +346,14 @@ fn response_signals_read_only_their_headers() {
         }
     );
     assert!(
-        !ResponseSignals::read(&headers, true).subscription,
+        !ResponseSignals::read(&headers, Family::Anthropic, true).subscription,
         "the first-party host sends those headers itself"
     );
     let mut odd = HeaderMap::new();
     odd.insert("request-id", HeaderValue::from_static("req with spaces"));
     odd.insert("x-should-retry", HeaderValue::from_static("maybe"));
     assert_eq!(
-        ResponseSignals::read(&odd, false),
+        ResponseSignals::read(&odd, Family::Anthropic, false),
         ResponseSignals::default()
     );
 }
@@ -372,4 +372,279 @@ fn provider_text_is_bounded() {
     assert_eq!(provider_code("two words"), None);
     assert_eq!(provider_code(&"x".repeat(65)), None);
     assert_eq!(provider_code(""), None);
+}
+
+/// A JWT whose payload is `claims`, with a dummy signature.
+fn jwt(claims: serde_json::Value) -> String {
+    let segment = |value: serde_json::Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    format!(
+        "{}.{}.c2lnbmF0dXJl",
+        segment(serde_json::json!({"alg": "RS256", "typ": "JWT"})),
+        segment(claims)
+    )
+}
+
+fn chatgpt_jwt() -> String {
+    jwt(serde_json::json!({
+        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"},
+        "exp": 1,
+    }))
+}
+
+fn responses_plan(
+    url: &str,
+    bearer: Option<&str>,
+    headers: &[(&str, &str)],
+    query: &[(&str, &str)],
+    chatgpt_host: Option<&str>,
+) -> HttpPlan {
+    HttpPlan::responses(ResponsesEndpoint {
+        provider_id: "gateway".into(),
+        base_url: base(url),
+        bearer: bearer.map(|value| Bearer {
+            secret: Secret::new(value),
+            variable: "CODEX_API_KEY".into(),
+            source: "CODEX_API_KEY from the environment".into(),
+        }),
+        headers: headers
+            .iter()
+            .map(|(name, value)| ProviderHeader {
+                name: (*name).to_owned(),
+                value: Secret::new(value),
+                source: "http_headers of model_providers.gateway".into(),
+            })
+            .collect(),
+        query: query
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), Secret::new(value)))
+            .collect(),
+        transport: TransportEnv::default(),
+        chatgpt_host: chatgpt_host.map(str::to_owned),
+    })
+}
+
+#[test]
+fn responses_endpoint_keys_hash_their_own_family() {
+    // Python: sha256(b"quip-endpoint-v1\nopenai_responses\nhttps://api.openai.com:443/v1").
+    let plan = responses_plan("https://api.openai.com/v1", None, &[], &[], None);
+    assert_eq!(plan.key().as_str(), "a2025cf37224f9ea");
+    assert_eq!(plan.family(), Family::OpenAiResponses);
+    assert!(plan.is_first_party());
+    let plan = responses_plan(
+        "http://127.0.0.1:8080/v1/",
+        None,
+        &[],
+        &[("api-version", "2025-04-01")],
+        None,
+    );
+    assert_eq!(plan.key().as_str(), "de8b3900f6f00ddd", "no query");
+    assert!(!plan.is_first_party());
+    for url in [
+        "http://api.openai.com/v1",
+        "https://api.openai.com:8443/v1",
+        "https://api.anthropic.com/v1",
+    ] {
+        assert!(
+            !responses_plan(url, None, &[], &[], None).is_first_party(),
+            "{url}"
+        );
+    }
+    assert!(plan_at("https://api.anthropic.com").is_first_party());
+}
+
+fn plan_at(url: &str) -> HttpPlan {
+    HttpPlan::claude(
+        base(url),
+        AuthPlan::default(),
+        Vec::new(),
+        TransportEnv::default(),
+    )
+}
+
+#[test]
+fn the_chatgpt_backend_is_refused_by_host() {
+    for (url, extra) in [
+        ("https://chatgpt.com/backend-api/codex", None),
+        ("https://CHATGPT.com./backend-api", None),
+        ("https://ab.chatgpt.com/backend-api/codex", None),
+        ("https://chat.openai.com/backend-api", None),
+        ("https://backend.example/codex", Some("Backend.Example.")),
+    ] {
+        let plan = responses_plan(url, Some("sk-test-0123456789"), &[], &[], extra);
+        let error = plan.check_guards().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Refused, "{url}");
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("codex.chatgpt_backend")
+        );
+        assert!(!error.is_transient());
+        assert!(
+            error
+                .message
+                .starts_with("The Codex provider gateway points at the ChatGPT backend ("),
+            "{}",
+            error.message
+        );
+    }
+    // A gateway on another host, even on a `backend-api` path, is the direct
+    // path (EP §4.1.7, revision 4).
+    for url in [
+        "https://api.openai.com/v1",
+        "https://notchatgpt.com/v1",
+        "https://chatgpt.com.example/v1",
+        "http://127.0.0.1:2455/backend-api/codex",
+        "https://chat.openai.com.example/v1",
+    ] {
+        assert!(
+            responses_plan(url, Some("sk-test-0123456789"), &[], &[], None)
+                .check_guards()
+                .is_ok(),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn a_chatgpt_access_token_is_refused_in_any_header_or_query_value() {
+    let token = chatgpt_jwt();
+    let bearer_token = format!("Bearer {token}");
+    let url = "https://gw.example/v1";
+    for (plan, source) in [
+        (
+            responses_plan(url, Some(&token), &[], &[], None),
+            "CODEX_API_KEY from the environment",
+        ),
+        (
+            responses_plan(
+                url,
+                Some("sk-test-0123456789"),
+                &[("x-upstream", &bearer_token)],
+                &[],
+                None,
+            ),
+            "http_headers of model_providers.gateway (x-upstream)",
+        ),
+        (
+            responses_plan(url, None, &[], &[("token", &token)], None),
+            "query_params (token)",
+        ),
+    ] {
+        let error = plan.check_guards().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Refused);
+        assert_eq!(error.provider_code.as_deref(), Some("codex.chatgpt_token"));
+        assert_eq!(
+            error.message,
+            format!(
+                "The credential from {source} is a ChatGPT login token, which only Codex may \
+                 use. Use an OpenAI API key instead."
+            )
+        );
+    }
+    // A JWT without the claim, or a dotted value that isn't one, is sent.
+    let other = jwt(serde_json::json!({"sub": "user", "aud": "gateway"}));
+    for value in [
+        other.as_str(),
+        "a.b.c",
+        "eyJhbGciOiJub25lIn0.bm90IGpzb24.",
+        "sk-proj-0123456789",
+        "not.a.jwt.at.all",
+    ] {
+        assert!(
+            responses_plan(url, Some(value), &[("x-key", value)], &[("k", value)], None)
+                .check_guards()
+                .is_ok(),
+            "{value}"
+        );
+    }
+    // The token shape is a Codex guard: a Claude plan doesn't apply it.
+    assert!(plan(Some(&token), None, &[]).check_guards().is_ok());
+}
+
+#[test]
+fn a_responses_plan_scrubs_and_redacts_its_query_and_headers() {
+    let plan = responses_plan(
+        "https://gw.example/v1",
+        Some("bearer-QUIP-UNIT-111111"),
+        &[
+            ("x-gateway-key", "header-QUIP-UNIT-222222"),
+            ("x-route", "codex"),
+        ],
+        &[
+            ("api-key", "query-QUIP-UNIT-333333"),
+            ("api-version", "2025-04-01"),
+        ],
+        None,
+    );
+    let scrubbed = plan
+        .scrubber()
+        .scrub("bearer-QUIP-UNIT-111111 header-QUIP-UNIT-222222 query-QUIP-UNIT-333333");
+    assert!(!scrubbed.contains("QUIP-UNIT"), "{scrubbed}");
+    let debug = format!("{plan:?}");
+    assert!(!debug.contains("QUIP-UNIT"), "{debug}");
+    assert!(debug.contains("api-key") && debug.contains("x-gateway-key"));
+    assert_eq!(
+        plan.credential_label().as_deref(),
+        Some("the Bearer token from CODEX_API_KEY from the environment")
+    );
+    let credentials = plan.redaction_credentials();
+    assert_eq!(
+        credentials.names().collect::<Vec<_>>(),
+        [
+            "CODEX_API_KEY",
+            "http_headers of model_providers.gateway",
+            "query_params"
+        ]
+    );
+    // The query parameters follow the request's own, encoded.
+    let url = plan.url("/responses", Some("beta=true")).unwrap();
+    assert_eq!(url.path(), "/v1/responses");
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("beta".to_owned(), "true".to_owned()),
+            ("api-key".to_owned(), "query-QUIP-UNIT-333333".to_owned()),
+            ("api-version".to_owned(), "2025-04-01".to_owned()),
+        ]
+    );
+    let encoded = responses_plan(
+        "https://gw.example/v1",
+        None,
+        &[],
+        &[("key", "a b&c=d")],
+        None,
+    )
+    .url("/responses", None)
+    .unwrap();
+    assert_eq!(encoded.query(), Some("key=a+b%26c%3Dd"));
+}
+
+#[test]
+fn codex_subscription_headers_signal_only_from_another_host() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-codex-primary-used-percent",
+        HeaderValue::from_static("12"),
+    );
+    headers.insert("x-request-id", HeaderValue::from_static("req_abc123"));
+    let signals = ResponseSignals::read(&headers, Family::OpenAiResponses, false);
+    assert!(signals.subscription);
+    assert_eq!(signals.request_id.as_deref(), Some("req_abc123"));
+    assert!(!ResponseSignals::read(&headers, Family::OpenAiResponses, true).subscription);
+    assert!(
+        !ResponseSignals::read(&headers, Family::Anthropic, false).subscription,
+        "Codex's headers are not Claude's signal"
+    );
+    let mut secondary = HeaderMap::new();
+    secondary.insert("x-codex-secondary-reset-at", HeaderValue::from_static("1"));
+    assert!(ResponseSignals::read(&secondary, Family::OpenAiResponses, false).subscription);
+    let mut claude = HeaderMap::new();
+    claude.insert(
+        "anthropic-ratelimit-unified-status",
+        HeaderValue::from_static("allowed"),
+    );
+    assert!(!ResponseSignals::read(&claude, Family::OpenAiResponses, false).subscription);
 }

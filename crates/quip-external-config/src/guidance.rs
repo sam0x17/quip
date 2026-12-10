@@ -124,6 +124,25 @@ pub const CLAUDE_SUBSCRIPTION_GATEWAY: Guidance = Guidance {
     text: "<host> appears to serve a subscription login upstream; Quip supports gateways that hold their own API credentials.",
 };
 
+/// A Codex provider's URL is the ChatGPT backend (EP §4.1.7).
+pub const CODEX_CHATGPT_BACKEND: Guidance = Guidance {
+    code: "codex.chatgpt_backend",
+    text: "The Codex provider <id> points at the ChatGPT backend (<host>), which only Codex may use. Point a provider at the OpenAI API or a gateway that holds its own API credentials.",
+};
+
+/// A Codex credential is a ChatGPT access token (EP §4.1.7).
+pub const CODEX_CHATGPT_TOKEN: Guidance = Guidance {
+    code: "codex.chatgpt_token",
+    text: "The credential from <source> is a ChatGPT login token, which only Codex may use. Use an OpenAI API key instead.",
+};
+
+/// A non-first-party Responses host answered with Codex's subscription
+/// rate-limit headers (EP §4.1.7).
+pub const CODEX_SUBSCRIPTION_GATEWAY: Guidance = Guidance {
+    code: "codex.subscription_gateway",
+    text: "<host> appears to serve a subscription login upstream; Quip supports gateways that hold their own API credentials.",
+};
+
 /// The sentence after an opt-in kind's guidance when the Claude-session
 /// transport could serve it but isn't turned on for it (CT §3.2).
 pub const CLAUDE_SESSION_AVAILABLE: Guidance = Guidance {

@@ -7,6 +7,13 @@
 //! guards first, so no request path can skip them and a refused request
 //! sends no byte.
 //!
+//! - **Guards** (EP §4.1.7). A Claude plan refuses a subscription-shaped
+//!   token (`sk-ant-oat`) in any credential or custom header. A Responses
+//!   plan refuses the ChatGPT backend (`chatgpt.com` and its subdomains,
+//!   `chat.openai.com` and the resolved `chatgpt_base_url`'s host) and a
+//!   ChatGPT access token (a JWT carrying the `https://api.openai.com/auth`
+//!   claim) in any header or query value.
+//!
 //! - **Transport.** Proxies (`https_proxy`, `http_proxy`, `all_proxy` and
 //!   `no_proxy`, lower case winning over upper case as in curl and Node's
 //!   undici; a proxy must be an `http` or `https` URL, as Claude Code
@@ -30,6 +37,7 @@
 
 use super::egress;
 use crate::{ErrorKind, ModelError, TransientCause, classify::retry_after_ms};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use quip_external_config::{
     Secret,
@@ -137,7 +145,22 @@ impl fmt::Display for EndpointKey {
 pub enum Guard {
     /// Refuse any credential or custom header value holding `sk-ant-oat`.
     ClaudeOauthShape,
+    /// Refuse the ChatGPT backend: `chatgpt.com` or a subdomain,
+    /// `chat.openai.com`, or the host of the resolved `chatgpt_base_url`.
+    ChatGptBackend,
+    /// Refuse any header or query value holding a ChatGPT access token: a
+    /// JWT whose payload has the `https://api.openai.com/auth` claim.
+    ChatGptToken,
 }
+
+/// The claim that marks a ChatGPT access token.
+pub const CHATGPT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
+
+/// The ChatGPT backend's own hosts; their subdomains are refused too.
+const CHATGPT_HOSTS: [&str; 2] = ["chatgpt.com", "chat.openai.com"];
+
+/// The OpenAI API's host, the Responses family's first party.
+pub const OPENAI_API_HOST: &str = "api.openai.com";
 
 /// One secret header: a credential slot or a custom header.
 struct SecretHeader {
@@ -149,8 +172,50 @@ struct SecretHeader {
     /// Where the value came from, for a refusal.
     source: String,
     /// The variable that set it, which names it in redacted output.
-    variable: &'static str,
+    variable: String,
     credential: bool,
+}
+
+/// A bearer credential of a Responses endpoint and where it came from.
+#[derive(Debug)]
+pub struct Bearer {
+    pub secret: Secret,
+    /// The variable or setting that holds it, such as `CODEX_API_KEY` or
+    /// `experimental_bearer_token`; it names the value in redacted output.
+    pub variable: String,
+    /// Where it came from, for messages: `CODEX_API_KEY from the
+    /// environment`.
+    pub source: String,
+}
+
+/// A header a provider's configuration adds, such as Codex's `http_headers`
+/// and `env_http_headers`. The value is a secret.
+#[derive(Debug)]
+pub struct ProviderHeader {
+    /// Lower case.
+    pub name: String,
+    pub value: Secret,
+    /// Where it came from, for messages and redacted output, such as
+    /// `env_http_headers of model_providers.gateway`.
+    pub source: String,
+}
+
+/// What a Responses endpoint's requests need (EP §4.3.2, §4.3.4): requests
+/// go to `<base_url>/responses` with the provider's query parameters.
+#[derive(Debug)]
+pub struct ResponsesEndpoint {
+    /// The Codex provider id, for messages.
+    pub provider_id: String,
+    pub base_url: BaseUrl,
+    pub bearer: Option<Bearer>,
+    pub headers: Vec<ProviderHeader>,
+    /// `query_params`, appended to every request. Values are secrets: a
+    /// gateway can take a key there.
+    pub query: Vec<(String, Secret)>,
+    pub transport: TransportEnv,
+    /// The host of the resolved `chatgpt_base_url`, refused like
+    /// `chatgpt.com`.
+    pub chatgpt_host: Option<String>,
 }
 
 /// Everything one endpoint's requests need.
@@ -159,8 +224,14 @@ pub struct HttpPlan {
     base: BaseUrl,
     key: EndpointKey,
     headers: Vec<SecretHeader>,
+    /// Query parameters every request carries, after the request's own.
+    query: Vec<(String, Secret)>,
     transport: TransportEnv,
     guards: Vec<Guard>,
+    /// Hosts the ChatGPT backend guard refuses besides its own.
+    refused_hosts: Vec<String>,
+    /// The provider id messages name, when the family has one.
+    provider_id: Option<String>,
     known_secrets: Vec<Secret>,
     idle_timeout: Duration,
 }
@@ -177,6 +248,14 @@ impl fmt::Debug for HttpPlan {
                     .headers
                     .iter()
                     .map(|header| header.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "query",
+                &self
+                    .query
+                    .iter()
+                    .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>(),
             )
             .field(
@@ -208,7 +287,7 @@ impl HttpPlan {
             value,
             prefix,
             source: origin.label(),
-            variable: origin.variable,
+            variable: origin.variable.to_owned(),
             credential: true,
         };
         if let Some(bearer) = auth.bearer {
@@ -230,7 +309,7 @@ impl HttpPlan {
                     value: header.value,
                     prefix: "",
                     source: "ANTHROPIC_CUSTOM_HEADERS".to_owned(),
-                    variable: "ANTHROPIC_CUSTOM_HEADERS",
+                    variable: "ANTHROPIC_CUSTOM_HEADERS".to_owned(),
                     credential: false,
                 }),
                 Err(_) => invalid.push(header.value),
@@ -242,10 +321,71 @@ impl HttpPlan {
             base,
             key,
             headers: secret_headers,
+            query: Vec::new(),
             transport,
             guards: vec![Guard::ClaudeOauthShape],
+            refused_hosts: Vec::new(),
+            provider_id: None,
             // A header the resolver accepted but HTTP can't name is dropped,
             // and its value still scrubbed.
+            known_secrets: invalid,
+            idle_timeout: IDLE_READ_TIMEOUT,
+        }
+    }
+
+    /// A Responses endpoint's plan (EP §4.3): the bearer credential, then
+    /// the provider's headers, with the ChatGPT backend and token guards.
+    pub fn responses(endpoint: ResponsesEndpoint) -> Self {
+        let ResponsesEndpoint {
+            provider_id,
+            base_url,
+            bearer,
+            headers,
+            query,
+            transport,
+            chatgpt_host,
+        } = endpoint;
+        let mut secret_headers = Vec::new();
+        if let Some(bearer) = bearer {
+            secret_headers.push(SecretHeader {
+                name: reqwest::header::AUTHORIZATION,
+                value: bearer.secret,
+                prefix: "Bearer ",
+                source: bearer.source,
+                variable: bearer.variable,
+                credential: true,
+            });
+        }
+        let mut invalid = Vec::new();
+        for header in headers {
+            match HeaderName::from_bytes(header.name.as_bytes()) {
+                Ok(name) => secret_headers.push(SecretHeader {
+                    name,
+                    value: header.value,
+                    prefix: "",
+                    variable: header.source.clone(),
+                    source: header.source,
+                    credential: false,
+                }),
+                Err(_) => invalid.push(header.value),
+            }
+        }
+        let refused_hosts = chatgpt_host
+            .map(|host| normalize_host(&host))
+            .filter(|host| !host.is_empty())
+            .into_iter()
+            .collect();
+        let key = EndpointKey::new(Family::OpenAiResponses, &base_url);
+        Self {
+            family: Family::OpenAiResponses,
+            base: base_url,
+            key,
+            headers: secret_headers,
+            query,
+            transport,
+            guards: vec![Guard::ChatGptBackend, Guard::ChatGptToken],
+            refused_hosts,
+            provider_id: Some(provider_id),
             known_secrets: invalid,
             idle_timeout: IDLE_READ_TIMEOUT,
         }
@@ -281,6 +421,19 @@ impl HttpPlan {
         self.idle_timeout
     }
 
+    /// Whether the base URL is the family's own API host over https:
+    /// `api.anthropic.com` for Claude, `api.openai.com` for Responses.
+    pub fn is_first_party(&self) -> bool {
+        match self.family {
+            Family::Anthropic => self.base.is_first_party(),
+            Family::OpenAiResponses => {
+                self.base.scheme == "https"
+                    && self.base.host == OPENAI_API_HOST
+                    && self.base.port.is_none_or(|port| port == 443)
+            }
+        }
+    }
+
     /// Which credentials requests carry, for an authentication error: "the
     /// Bearer token from ANTHROPIC_AUTH_TOKEN from the environment", or
     /// `None` without any.
@@ -308,6 +461,9 @@ impl HttpPlan {
         for header in &self.headers {
             scrubber.add(reveal(&header.value));
         }
+        for (_, value) in &self.query {
+            scrubber.add(reveal(value));
+        }
         for (name, value, _) in &self.transport.values {
             scrubber.add_env(name, reveal(value));
         }
@@ -319,25 +475,40 @@ impl HttpPlan {
 
     /// The values the chat's `SecretRedactor` keeps out of tool and shell
     /// output (EP §10.3), named by the variable that set each: both
-    /// credential slots, and each custom header that carries a credential
-    /// ([`quip_secrets::is_credential_header`]). A routing or tag header's
-    /// value stays in tool output, which can hold a file the model edits
-    /// next; [`Self::scrubber`] still removes it from error text. The set
-    /// gives no value back, so nothing outside this layer can print one.
+    /// credential slots, and each custom header or query parameter that
+    /// carries a credential ([`quip_secrets::is_credential_header`]). A
+    /// routing or tag header's value stays in tool output, which can hold a
+    /// file the model edits next; [`Self::scrubber`] still removes it from
+    /// error text. The set gives no value back, so nothing outside this
+    /// layer can print one.
     pub fn redaction_credentials(&self) -> Credentials {
         let mut credentials = Credentials::new();
         for header in &self.headers {
             let value = reveal(&header.value);
             if header.credential {
-                credentials.add(header.variable, value);
+                credentials.add(&header.variable, value);
             } else {
-                credentials.add_header(header.variable, header.name.as_str(), value);
+                credentials.add_header(&header.variable, header.name.as_str(), value);
             }
+        }
+        for (name, value) in &self.query {
+            credentials.add_header("query_params", name, reveal(value));
         }
         credentials
     }
 
-    /// Runs the destination guards over every secret header value.
+    /// The label of a header for a refusal: a credential slot's source, or a
+    /// custom header's source and name.
+    fn header_source(header: &SecretHeader) -> String {
+        if header.credential {
+            header.source.clone()
+        } else {
+            format!("{} ({})", header.source, header.name)
+        }
+    }
+
+    /// Runs the destination guards over the destination and every secret
+    /// header and query value.
     fn check_guards(&self) -> Result<(), ModelError> {
         for guard in &self.guards {
             match guard {
@@ -347,14 +518,39 @@ impl HttpPlan {
                         .iter()
                         .find(|header| reveal(&header.value).contains(OAUTH_TOKEN_PREFIX))
                     {
-                        let source = if header.credential {
-                            header.source.clone()
-                        } else {
-                            format!("{} ({})", header.source, header.name)
-                        };
+                        let source = Self::header_source(header);
                         return Err(refusal(
                             guidance::CLAUDE_OAUTH_SHAPED_TOKEN.code,
                             guidance::CLAUDE_OAUTH_SHAPED_TOKEN.render(&[("source", &source)]),
+                        ));
+                    }
+                }
+                Guard::ChatGptBackend => {
+                    if is_chatgpt_host(&self.base.host, &self.refused_hosts) {
+                        let id = self.provider_id.as_deref().unwrap_or("openai");
+                        return Err(refusal(
+                            guidance::CODEX_CHATGPT_BACKEND.code,
+                            guidance::CODEX_CHATGPT_BACKEND
+                                .render(&[("id", id), ("host", &self.base.host)]),
+                        ));
+                    }
+                }
+                Guard::ChatGptToken => {
+                    let header = self
+                        .headers
+                        .iter()
+                        .find(|header| holds_chatgpt_token(reveal(&header.value)))
+                        .map(Self::header_source);
+                    let query = || {
+                        self.query
+                            .iter()
+                            .find(|(_, value)| holds_chatgpt_token(reveal(value)))
+                            .map(|(name, _)| format!("query_params ({name})"))
+                    };
+                    if let Some(source) = header.or_else(query) {
+                        return Err(refusal(
+                            guidance::CODEX_CHATGPT_TOKEN.code,
+                            guidance::CODEX_CHATGPT_TOKEN.render(&[("source", &source)]),
                         ));
                     }
                 }
@@ -363,20 +559,91 @@ impl HttpPlan {
         Ok(())
     }
 
-    /// `base + path`, with an optional query.
+    /// `base + path`, with the request's query and then the plan's query
+    /// parameters.
     fn url(&self, path: &str, query: Option<&str>) -> Result<Url, ModelError> {
         let mut url = format!("{}{path}", self.base.as_string());
         if let Some(query) = query {
             url.push('?');
             url.push_str(query);
         }
-        Url::parse(&url).map_err(|_| {
+        let mut url = Url::parse(&url).map_err(|_| {
             ModelError::new(
                 ErrorKind::InvalidRequest,
                 format!("{} is not a usable endpoint URL", self.base.as_string()),
             )
-        })
+        })?;
+        if !self.query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in &self.query {
+                pairs.append_pair(name, reveal(value));
+            }
+        }
+        Ok(url)
     }
+}
+
+/// A host in lower case without a trailing dot, as the guard compares it.
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether `host` is the ChatGPT backend: `chatgpt.com` or a subdomain,
+/// `chat.openai.com`, or one of `extra` (the resolved `chatgpt_base_url`'s
+/// host). A base URL's host is already lower case, without a trailing dot,
+/// and ASCII: one that isn't fails to parse.
+pub fn is_chatgpt_host(host: &str, extra: &[String]) -> bool {
+    let host = normalize_host(host);
+    host == CHATGPT_HOSTS[0]
+        || host.ends_with(".chatgpt.com")
+        || host == CHATGPT_HOSTS[1]
+        || extra.contains(&host)
+}
+
+/// Whether a header or query value holds a ChatGPT access token anywhere,
+/// such as after a `Bearer` word: a JWT, three base64url segments, whose
+/// payload is a JSON object with the [`CHATGPT_AUTH_CLAIM`] claim. Each
+/// payload is decoded in memory, zeroed and dropped.
+pub fn holds_chatgpt_token(value: &str) -> bool {
+    value
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''))
+        .any(is_chatgpt_jwt)
+}
+
+fn is_chatgpt_jwt(token: &str) -> bool {
+    /// Only the claim's presence is read; nothing else is kept.
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        #[serde(rename = "https://api.openai.com/auth")]
+        auth: Option<serde::de::IgnoredAny>,
+    }
+    let mut segments = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    let base64url = |segment: &str| {
+        segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+    };
+    if header.is_empty()
+        || payload.is_empty()
+        || ![header, payload, signature].iter().all(|s| base64url(s))
+    {
+        return false;
+    }
+    let Ok(mut bytes) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
+        return false;
+    };
+    let claimed =
+        serde_json::from_slice::<Claims>(&bytes).is_ok_and(|claims| claims.auth.is_some());
+    bytes.fill(0);
+    claimed
 }
 
 /// A refusal by a destination guard. Never retried.
@@ -436,13 +703,19 @@ pub struct ResponseSignals {
     pub should_retry: Option<bool>,
     /// `request-id`, or `x-request-id`.
     pub request_id: Option<String>,
-    /// A non-first-party host sent subscription rate-limit headers
-    /// (`anthropic-ratelimit-unified-*`), so it may route a subscription.
+    /// A non-first-party host sent the family's subscription rate-limit
+    /// headers (`anthropic-ratelimit-unified-*` for Claude,
+    /// `x-codex-primary-*` or `x-codex-secondary-*` for Responses), so it
+    /// may route a subscription.
     pub subscription: bool,
 }
 
 impl ResponseSignals {
-    fn read(headers: &HeaderMap, first_party: bool) -> Self {
+    fn read(headers: &HeaderMap, family: Family, first_party: bool) -> Self {
+        let prefixes: &[&str] = match family {
+            Family::Anthropic => &["anthropic-ratelimit-unified-"],
+            Family::OpenAiResponses => &["x-codex-primary-", "x-codex-secondary-"],
+        };
         let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
         Self {
             retry_after_ms: text("retry-after").and_then(retry_after_ms),
@@ -463,9 +736,11 @@ impl ResponseSignals {
                 })
                 .map(str::to_owned),
             subscription: !first_party
-                && headers
-                    .keys()
-                    .any(|name| name.as_str().starts_with("anthropic-ratelimit-unified-")),
+                && headers.keys().any(|name| {
+                    prefixes
+                        .iter()
+                        .any(|prefix| name.as_str().starts_with(prefix))
+                }),
         }
     }
 }
@@ -749,7 +1024,7 @@ impl HttpClient {
                 ModelError::transient(ErrorKind::Transport, format!("Quip {detail} {host}"), cause)
             })?;
         let status = response.status();
-        let signals = ResponseSignals::read(response.headers(), plan.base.is_first_party());
+        let signals = ResponseSignals::read(response.headers(), plan.family, plan.is_first_party());
         if status.is_success() {
             let content_type = response
                 .headers()
