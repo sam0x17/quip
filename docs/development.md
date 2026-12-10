@@ -98,9 +98,24 @@ leaves no room for the output. The run stops with "Context exceeds the model's
 capacity and auto-compaction is off. Run /compact, or turn on Auto-compact in
 /pi-settings." Compaction keeps the newest message or tool group, so a request
 whose newest message exceeds a size limit on its own blocks with that limit
-instead, as it does after automatic compaction. `/compact` still works. The
-daemon does not pass these settings to the executor yet, so every chat still
-compacts automatically with automatic budgets.
+instead, as it does after automatic compaction. `/compact` still works.
+
+The daemon reads `[context]` again whenever a turn starts, goal and child
+turns included, so a saved change applies from the next turn without a
+restart, and a running turn keeps the policy it started with. `/compact`
+reads it when it starts, so it keeps the saved recent tail and gives way to
+the automatic reserve as a turn does. The ceilings `/model` offers, the
+budget a Claude Code or Codex import is fitted to, and the footer's ` (auto)`
+follow the saved settings as well. The chat model state and
+`GetDisplayProfile` report the policy as `context_policy`: whether compaction
+is automatic, the trigger, and for the reserve and the recent tail the tokens
+in effect, the configured value, and `clamp` (`backend` or `system_prompt`)
+when the two differ. A chat's state gives these at the chat's ceiling and
+`GetDisplayProfile` at the daemon's. Both judge the reserve against the base
+and custom prompts and the tool schemas only, so project instructions or
+skills can still make one request fall back to the automatic reserve. The
+field is optional: clients from before it ignore it, and the protocol version
+does not change.
 
 The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 32,768-token output ceiling. These are the existing Mac profile's settings.
@@ -192,9 +207,9 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
 | `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
-| `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
+| `next_turn` | `system_prompt`, `[skills]`, `[context]` | When the next turn starts; a running turn keeps its prompt, skills and compaction policy |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
+| `unused` | `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
@@ -304,8 +319,10 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 (`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
 `autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
-`block_images`). They are validated and saved, but no behavior reads them yet;
-the features that use them will, and their apply class is `unused` until then. Defaults are never written. The same rollback
+`block_images`). The daemon applies `[context]` at the next turn, as the
+compaction section above describes. The other tables are validated and saved,
+but no behavior reads them yet; the features that use them will, and their
+apply class is `unused` until then. Defaults are never written. The same rollback
 limit applies: a build from before these tables refuses a file that contains
 one, even an empty one, and names it, so remove them before rolling back.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
@@ -939,9 +956,10 @@ The daemon decodes the bundle, decompresses a `.jsonl.zst` rollout with the
 pure-Rust `ruzstd` decoder (every frame, at most 256 MiB, cut at its last
 complete line), reads and converts it, and fits it to a new chat at the
 daemon's context ceiling: its compaction trigger, its fixed prompt and tool
-costs and 8,000 tokens for the first turn. The fixed prompt holds the custom
-prompt that saved settings give the next turn, read again at the inspection
-and at the commit, so a prompt saved in between converts the import again. A
+costs and 8,000 tokens for the first turn. The custom prompt in the fixed
+costs and the `[context]` reserve behind the trigger are those that saved
+settings give the next turn, read again at the inspection and at the commit,
+so a change saved in between converts the import again. A
 daemon without inference fits to a 64 Ki-token chat. `--fill` (0.2 to 0.95, default 0.5) and `--budget-tokens`
 set the budget; `--fit none` keeps every imported node in context and leaves
 the first turn to native compaction, with a checkpoint that lists only the
@@ -1667,8 +1685,9 @@ listed instead.
 Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
-smallest size whose compaction trigger holds the base and custom prompts, the
-native and coordinated-agent tool schemas, and the output reserve. Project
+smallest size whose compaction trigger, under the saved `[context]` reserve,
+holds the base and custom prompts, the native and coordinated-agent tool
+schemas, and the output reserve. Project
 instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
