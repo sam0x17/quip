@@ -110,12 +110,15 @@ impl ModelProvider {
     }
 
     /// The provider for a private chat: nothing the request carries is
-    /// cached for later reuse where the backend allows it.
+    /// stored for later reuse where the backend would keep it durably, as
+    /// oMLX's cache store does. A private Claude request is identical to any
+    /// other (EP §7.1): its prompt cache lives minutes in the API and is not
+    /// durable content, and dropping its breakpoints would bill every turn's
+    /// whole prefix at the full input rate.
     pub fn without_cache_store(self) -> Self {
         match self {
             Self::OpenAiChat(provider) => Self::OpenAiChat(provider.without_cache_store()),
-            // Claude's prompt cache is the only reuse it offers: no breakpoints.
-            Self::Anthropic(provider) => Self::Anthropic(provider.without_cache_store()),
+            Self::Anthropic(provider) => Self::Anthropic(provider),
         }
     }
 }

@@ -242,6 +242,18 @@ async fn capture_drained(
     fake.requests()[before].clone()
 }
 
+/// [`capture_drained`] through the runtime's `ModelProvider`.
+async fn capture_drained_model(
+    fake: &FakeAnthropic,
+    provider: &ModelProvider,
+    request: CompletionRequest,
+) -> CapturedRequest {
+    let before = fake.requests().len();
+    fake.push(anthropic::text(provider.model(), "ok"));
+    provider.complete(request).await.unwrap();
+    fake.requests()[before].clone()
+}
+
 /// EP §5.2.2's synthetic request: system, tools, a sealed thinking block
 /// for this endpoint, one sealed for another, a tool call and its result,
 /// and an image, on a preserved-thinking model with a chat effort.
@@ -480,15 +492,16 @@ async fn cache_breakpoints_match_their_golden() {
         let captured = capture_drained(&fake, &provider, conversation.clone()).await;
         table.insert(name.into(), captured.json());
     }
-    // The private-chat variant drops the breakpoints too.
-    let provider = provider(&fake, {
+    // A private chat's request is identical (EP §7.1): the prompt cache is
+    // not durable content.
+    let provider = ModelProvider::from(provider(&fake, {
         let mut settings = settings("claude-haiku-4-5");
         settings.effort = Some("off".into());
         settings
-    })
+    }))
     .without_cache_store();
-    let private = capture_drained(&fake, &provider, conversation.clone()).await;
-    assert_eq!(&private.json(), table.get("off").unwrap());
+    let private = capture_drained_model(&fake, &provider, conversation.clone()).await;
+    assert_eq!(&private.json(), table.get("five minutes").unwrap());
     golden("cache-breakpoints", &Value::Object(table));
 }
 
@@ -1383,7 +1396,7 @@ async fn the_model_provider_streams_and_sizes_claude_requests() {
     fake.push(anthropic::text(OPUS, "ok"));
     private.complete(simple()).await.unwrap();
     let body = fake.requests().last().unwrap().json();
-    assert!(body.get("cache_control").is_none());
+    assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
 }
 
 #[tokio::test]

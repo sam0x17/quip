@@ -201,12 +201,6 @@ impl AnthropicProvider {
         request_max_tokens(self.output_limit(), window, input_tokens).max(1)
     }
 
-    /// The private-chat variant: no prompt-cache breakpoints.
-    pub fn without_cache_store(mut self) -> Self {
-        self.settings.cache = None;
-        self
-    }
-
     fn thinking(&self) -> Thinking {
         self.settings.traits.thinking(
             self.settings.effort.as_deref(),
