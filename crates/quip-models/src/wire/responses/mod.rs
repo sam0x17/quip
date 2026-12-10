@@ -2,4 +2,5 @@
 //! mapping and the error classification, for any endpoint that speaks the
 //! public Responses shape.
 
+pub mod error;
 pub mod request;
