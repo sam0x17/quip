@@ -431,10 +431,13 @@ impl Supervisor {
             >= self.config.max_active_runs
     }
 
+    /// Whether the periodic reap has anything to look at: tool sessions, or
+    /// provider resolutions and ephemeral chat state that expire.
     pub fn has_tool_sessions(&self) -> bool {
         self.browsers.as_ref().is_some_and(Browsers::has_sessions)
             || self.mcp.has_chats()
             || self.extensions.has_chats()
+            || self.external.has_expiring()
     }
 
     pub fn reap_tool_sessions(&mut self) {
@@ -443,6 +446,7 @@ impl Supervisor {
         }
         self.mcp.reap();
         self.extensions.reap();
+        self.external.prune();
     }
 
     pub fn cancel_all(&self) {
@@ -669,6 +673,8 @@ impl Supervisor {
             .call(move |store| goals::archive_session(store, &blobs, &request))
             .await
             .map_err(store_error)?;
+        // Deleted chats keep no estimate, seal or cached provider state.
+        self.external.forget(&family);
         if ephemeral.is_none() {
             self.refresh_goal_wake().await.map_err(store_error)?;
             self.notify_agent_scheduler();
@@ -873,11 +879,7 @@ impl Supervisor {
         let session_id = session.id.to_string();
         let cwd = PathBuf::from(&session.cwd);
         let chat_environment = match (&ephemeral, session.environment) {
-            (Some(_), _) => Some(external::ChatEnvironment::ephemeral(
-                session.id,
-                cwd.clone(),
-                environment.clone(),
-            )),
+            (Some(chat), _) => Some(external::ChatEnvironment::ephemeral(chat, cwd.clone())),
             (None, Some(id)) => Some(external::ChatEnvironment::stored(
                 id,
                 cwd.clone(),

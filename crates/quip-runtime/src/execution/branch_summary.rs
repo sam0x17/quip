@@ -338,7 +338,7 @@ impl Supervisor {
         // A Claude chat summarizes on its Claude model, with that route's
         // policy and estimator.
         let external = self
-            .external_chat(&journal, session, ephemeral.as_deref())
+            .external_chat(&journal, session, ephemeral.as_ref())
             .await;
         let inference = self.chat_inference(&journal).with_external(external);
         let cancellation = Cancellation::new();

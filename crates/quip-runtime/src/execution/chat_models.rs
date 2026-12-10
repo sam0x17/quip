@@ -659,9 +659,13 @@ impl InferenceRouter for ChatInference {
                 view.claude_model(&model.id),
                 view.claude.as_deref(),
             ) {
-                return Ok(external
-                    .providers
-                    .route(session, resolution, claude, &preferences));
+                return Ok(external.providers.route(
+                    &external.environment,
+                    session,
+                    resolution,
+                    claude,
+                    &preferences,
+                ));
             }
             let mut route = match &self.managed {
                 Some(managed) => {
@@ -728,7 +732,7 @@ impl Supervisor {
         &self,
         journal: &JournalHandle,
         session_id: SessionId,
-        ephemeral: Option<&EphemeralChat>,
+        ephemeral: Option<&Arc<EphemeralChat>>,
     ) -> Option<ExternalChat> {
         let session = journal
             .call(move |store| store.get_session(session_id))
@@ -736,7 +740,7 @@ impl Supervisor {
             .ok()?;
         let cwd = PathBuf::from(&session.cwd);
         let environment = match ephemeral {
-            Some(chat) => ChatEnvironment::ephemeral(session_id, cwd, chat.environment.clone()),
+            Some(chat) => ChatEnvironment::ephemeral(chat, cwd),
             None => {
                 let id = session.environment?;
                 ChatEnvironment::stored(id, cwd, self.environments.load(id).ok()?)
@@ -789,7 +793,7 @@ impl Supervisor {
             .as_ref()
             .map_or(&self.journal, |chat| &chat.journal);
         let external = self
-            .external_chat(journal, session_id, ephemeral.as_deref())
+            .external_chat(journal, session_id, ephemeral.as_ref())
             .await;
         let models = self.chat_inference(journal).with_external(external);
         let mut preferences = models.preferences(session_id).await.map_err(store_error)?;

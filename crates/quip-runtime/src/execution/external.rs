@@ -11,6 +11,7 @@
 //! permit from the provider's own semaphore, separate from local admission.
 
 use super::*;
+use crate::ephemeral::EphemeralChat;
 use crate::settings::{
     CacheTtlSetting, ClaudeProviderSettings, ProviderEnabled, ProvidersSettings,
     ThinkingDisplaySetting,
@@ -45,7 +46,7 @@ use quip_types::{
 };
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a resolution is reused before Claude Code's files are read again.
@@ -78,6 +79,8 @@ enum SnapshotKey {
 pub(crate) struct ChatEnvironment {
     key: ChatEnvironmentKey,
     variables: Arc<[(OsString, OsString)]>,
+    /// An ephemeral chat, whose provider state goes once it closes.
+    owner: Option<Weak<EphemeralChat>>,
 }
 
 impl ChatEnvironment {
@@ -92,20 +95,19 @@ impl ChatEnvironment {
                 cwd,
             },
             variables: variables.into(),
+            owner: None,
         }
     }
 
-    pub(crate) fn ephemeral(
-        session: SessionId,
-        cwd: PathBuf,
-        variables: Vec<(OsString, OsString)>,
-    ) -> Self {
+    /// An ephemeral chat's environment, kept in memory with the chat.
+    pub(crate) fn ephemeral(chat: &Arc<EphemeralChat>, cwd: PathBuf) -> Self {
         Self {
             key: ChatEnvironmentKey {
-                snapshot: SnapshotKey::Ephemeral(session),
+                snapshot: SnapshotKey::Ephemeral(chat.id),
                 cwd,
             },
-            variables: variables.into(),
+            variables: chat.environment.clone().into(),
+            owner: Some(Arc::downgrade(chat)),
         }
     }
 
@@ -297,12 +299,31 @@ struct Permits {
     semaphore: Option<Arc<Semaphore>>,
 }
 
-/// The daemon's external providers.
+/// One chat's in-memory estimate and seal state.
+struct ChatEntry {
+    state: Arc<ExternalChatState>,
+    /// An ephemeral chat's handle: the entry goes once the chat closes.
+    owner: Option<Weak<EphemeralChat>>,
+}
+
+impl ChatEntry {
+    fn closed(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.strong_count() == 0)
+    }
+}
+
+/// The daemon's external providers. Expired resolutions, which hold
+/// credential values, are dropped at each lookup and by the daemon's
+/// periodic reap; a chat's state goes when the chat is deleted or, for an
+/// ephemeral chat, closed. Endpoint memories last the daemon's lifetime by
+/// design (EP §5.6.1): one per endpoint, holding no credential.
 #[derive(Default)]
 pub(crate) struct ExternalProviders {
     cache: Mutex<HashMap<ChatEnvironmentKey, Cached>>,
     memories: Mutex<HashMap<String, Arc<EndpointMemory>>>,
-    chats: Mutex<HashMap<SessionId, Arc<ExternalChatState>>>,
+    chats: Mutex<HashMap<SessionId, ChatEntry>>,
     permits: Mutex<Permits>,
 }
 
@@ -324,16 +345,19 @@ impl ExternalProviders {
         generation: u64,
     ) -> Arc<ClaudeResolution> {
         let settings = &settings.claude;
-        if let Some(cached) = lock(&self.cache).get(&environment.key)
-            && cached.generation == generation
-            && cached.resolution.settings == *settings
-            && cached.at.elapsed() < RESOLUTION_TTL
         {
-            return Arc::clone(&cached.resolution);
+            let mut cache = lock(&self.cache);
+            retain_fresh(&mut cache);
+            if let Some(cached) = cache.get(&environment.key)
+                && cached.generation == generation
+                && cached.resolution.settings == *settings
+            {
+                return Arc::clone(&cached.resolution);
+            }
         }
         let resolution = Arc::new(self.resolve(environment, settings));
         let mut cache = lock(&self.cache);
-        cache.retain(|_, cached| cached.at.elapsed() < RESOLUTION_TTL);
+        retain_fresh(&mut cache);
         cache.insert(
             environment.key.clone(),
             Cached {
@@ -442,8 +466,42 @@ impl ExternalProviders {
     }
 
     /// The chat's in-memory estimate and seal state.
-    pub(crate) fn chat_state(&self, session: SessionId) -> Arc<ExternalChatState> {
-        Arc::clone(lock(&self.chats).entry(session).or_default())
+    pub(crate) fn chat_state(
+        &self,
+        environment: &ChatEnvironment,
+        session: SessionId,
+    ) -> Arc<ExternalChatState> {
+        let mut chats = lock(&self.chats);
+        chats.retain(|_, entry| !entry.closed());
+        let entry = chats.entry(session).or_insert_with(|| ChatEntry {
+            state: Arc::default(),
+            owner: environment.owner.clone(),
+        });
+        Arc::clone(&entry.state)
+    }
+
+    /// Drops what deleted chats left: their estimate and seal state, and the
+    /// resolutions cached for an ephemeral chat's snapshot.
+    pub(crate) fn forget(&self, sessions: &[SessionId]) {
+        lock(&self.chats).retain(|session, _| !sessions.contains(session));
+        lock(&self.cache).retain(|key, _| match key.snapshot {
+            SnapshotKey::Ephemeral(session) => !sessions.contains(&session),
+            SnapshotKey::Stored(_) => true,
+        });
+    }
+
+    /// Whether the periodic reap has anything to drop later.
+    pub(crate) fn has_expiring(&self) -> bool {
+        !lock(&self.cache).is_empty()
+            || lock(&self.chats)
+                .values()
+                .any(|entry| entry.owner.is_some())
+    }
+
+    /// Drops expired resolutions and the state of closed ephemeral chats.
+    pub(crate) fn prune(&self) {
+        retain_fresh(&mut lock(&self.cache));
+        lock(&self.chats).retain(|_, entry| !entry.closed());
     }
 
     /// The provider's concurrency permit, sized by the current settings. A
@@ -468,6 +526,7 @@ impl ExternalProviders {
     /// resolution was made under.
     pub(crate) fn route(
         &self,
+        environment: &ChatEnvironment,
         session: SessionId,
         resolution: &ClaudeResolution,
         model: &ClaudeModel,
@@ -487,7 +546,7 @@ impl ExternalProviders {
             ));
         };
         let settings = &resolution.settings;
-        let state = self.chat_state(session);
+        let state = self.chat_state(environment, session);
         let external = model.external();
         let anthropic = AnthropicSettings {
             effort: model.effort(preferences),
@@ -524,6 +583,12 @@ impl ExternalProviders {
             assignment: Box::new(()),
         }))
     }
+}
+
+/// Drops resolutions past [`RESOLUTION_TTL`], with the credential values
+/// they hold.
+fn retain_fresh(cache: &mut HashMap<ChatEnvironmentKey, Cached>) {
+    cache.retain(|_, cached| cached.at.elapsed() < RESOLUTION_TTL);
 }
 
 fn not_configured(
@@ -870,6 +935,58 @@ mod tests {
             off.credentials().names().collect::<Vec<_>>(),
             ["CLAUDE_CODE_OAUTH_TOKEN"]
         );
+    }
+
+    #[test]
+    fn deleted_and_closed_chats_and_expired_resolutions_leave_nothing_behind() {
+        let home = tempfile::tempdir().unwrap();
+        let providers = ExternalProviders::default();
+        let mut settings = ProvidersSettings::default();
+        settings.claude.enabled = ProviderEnabled::On;
+        let stored = ChatEnvironment::stored(
+            EnvironmentId::new(),
+            PathBuf::from("/project"),
+            snapshot(home.path(), "http://127.0.0.1:1"),
+        );
+        let durable = SessionId::new();
+        providers.claude(&stored, &settings, 0);
+        providers.chat_state(&stored, durable);
+        assert!(providers.has_expiring(), "a cached resolution expires");
+
+        // An ephemeral chat's state and resolution go once it closes.
+        let chat = EphemeralChat::detached(
+            SessionId::new(),
+            snapshot(home.path(), "http://127.0.0.1:2"),
+        );
+        let ephemeral = ChatEnvironment::ephemeral(&chat, PathBuf::from("/project"));
+        providers.claude(&ephemeral, &settings, 0);
+        let state = providers.chat_state(&ephemeral, chat.id);
+        assert!(Arc::ptr_eq(
+            &state,
+            &providers.chat_state(&ephemeral, chat.id)
+        ));
+        assert!(providers.has_expiring());
+        assert_eq!(lock(&providers.cache).len(), 2);
+        let id = chat.id;
+        drop((chat, ephemeral, state));
+        providers.prune();
+        assert!(!lock(&providers.chats).contains_key(&id));
+        assert!(lock(&providers.chats).contains_key(&durable));
+
+        // Deleting a chat forgets its state and its ephemeral resolutions.
+        providers.forget(&[durable, id]);
+        assert!(lock(&providers.chats).is_empty());
+        assert_eq!(lock(&providers.cache).len(), 1, "the stored snapshot's");
+
+        // Expired resolutions, with their credentials, go at the next lookup
+        // or reap.
+        for cached in lock(&providers.cache).values_mut() {
+            cached.at -= RESOLUTION_TTL;
+        }
+        assert!(providers.has_expiring());
+        providers.prune();
+        assert!(lock(&providers.cache).is_empty());
+        assert!(!providers.has_expiring());
     }
 
     #[test]
