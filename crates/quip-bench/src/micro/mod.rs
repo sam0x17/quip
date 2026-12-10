@@ -16,6 +16,7 @@ mod mail;
 mod projection;
 mod store;
 mod stream;
+mod tui;
 
 use crate::{
     Error,
@@ -31,7 +32,14 @@ use std::{
 use tempfile::TempDir;
 
 /// The groups this module provides, in the order the target runs them.
-pub const GROUPS: [&str; 5] = ["projection", "stream", "mail", "ipc", "store"];
+pub const GROUPS: [&str; 6] = [
+    "projection",
+    "stream",
+    "mail",
+    "ipc",
+    "store",
+    "tui",
+];
 
 /// How large the inputs are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +164,7 @@ impl Context {
         self.scale
     }
 
+
     /// The fixture of `full` at full scale, of `tail` at test scale.
     fn fixture(&self, full: Profile) -> Result<Fixture, Error> {
         self.cache
@@ -166,6 +175,7 @@ impl Context {
     fn state(&self, fixture: &Fixture, name: &str) -> Result<PathBuf, Error> {
         fixture.copy_state(&self.scratch.path().join(name))
     }
+
 }
 
 /// The cases of `group`, set up and ready to run.
@@ -176,6 +186,7 @@ pub fn cases(group: &str, context: &Context) -> Result<Vec<Case>, Error> {
         "mail" => mail::cases(context),
         "ipc" => ipc::cases(context),
         "store" => store::cases(context),
+        "tui" => tui::cases(context),
         _ => Err(Error::Generation(format!("no benchmark group {group:?}"))),
     }
 }

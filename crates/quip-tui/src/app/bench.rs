@@ -280,6 +280,11 @@ impl HeadlessChat {
         }
     }
 
+    /// Backspace: deletes the character before the cursor.
+    pub fn backspace(&mut self) -> bool {
+        self.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
+    }
+
     /// A bracketed paste.
     pub fn paste(&mut self, text: &str) {
         self.event(Event::Paste(text.to_owned()));
@@ -635,6 +640,9 @@ mod tests {
         chat.draw();
         assert!(chat.screen_contains("hello there"));
         assert!(!chat.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert!(!chat.backspace());
+        chat.draw();
+        assert!(chat.screen_contains("hello the") && !chat.screen_contains("hello ther"));
     }
 
     #[test]
