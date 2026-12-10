@@ -1099,6 +1099,61 @@ reports the supplied state and config directories. The script removes the
 temporary directory on exit.
 Tests that read repository-level Pi fixtures run in the workspace CI.
 
+## Terminal screen tests
+
+Whole-screen goldens check what the TUI draws. A test drives an `App` with the
+worker's updates and keys, draws it to ratatui's `TestBackend` with a stopped
+clock and compares the screen with two files in
+`crates/quip-tui/src/app/goldens/`: `<name>.<width>x<height>.txt` holds the
+row text, and `.styles` holds the cursor and every run of cells with a
+non-default foreground, background or modifier. The header's version is
+written as `v<version>`. A failure lists every golden that differs with its
+first changed line, and every golden that no test checks. Review the new
+screens, then accept them; blessing also removes goldens no test checks:
+
+```sh
+QUIP_BLESS_GOLDENS=1 cargo test -p quip-tui --lib golden
+git diff crates/quip-tui/src/app/goldens
+```
+
+The `baseline-*` goldens draw the transcript fixture `goldens/baseline.json`,
+a root chat with a child agent, through the screens of the local baseline
+scenario below, at 120x40 and 80x24 and at a tall size for the long screens.
+They record the transcript as it is before the transcript-ui work, including a
+running tool call shown twice while its message is still the preview.
+
+Regular mode has its own model test. The inline renderer plans each update
+(unchanged, rows repainted in place, or a reprint from a row) and then writes
+it. Tests in `crates/quip-tui/src/terminal/model.rs` and the baseline walk feed
+the written bytes to a small terminal with scrollback and check that it shows
+exactly the document after each update. The cursor can climb at most one row
+less than the terminal's height, so a change above that window, such as Ctrl+O
+on a long chat, is not reprinted. The tests record that gap.
+
+The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
+model and are kept out of Git in `.local/verification/transcript-ui/`. The
+scripts use only the Python 3 standard library. On macOS they run Quip under
+`sandbox-exec` with loopback-only networking. Each scenario uses a temporary
+home, state and config directory, and the runner refuses the installed binary:
+
+```sh
+cargo build -p quip-cli --locked
+python3 .local/verification/transcript-ui/run.py target/debug/quip
+python3 .local/verification/transcript-ui/run.py target/debug/quip baseline --bless
+```
+
+The fake model routes each request to a script by a `SCENARIO:` marker in the
+chat's first user message, an `AGENT:` marker in a child's system prompt, or a
+literal string the scenario registers, so parallel children never share one
+queue. A scenario holds a model reply
+open or blocks a tool on a FIFO to freeze a state, without sleeping. Captures
+are normalized: temporary paths, UUIDs, timestamps, durations, the version and
+spinner frames are masked. Each run leaves raw captures, request and daemon
+logs in `out/<scenario>/`. `fixture.py` turns the baseline scenario's recorded
+histories into `goldens/baseline.json`. `pi_oracle.py` compares Quip with Pi
+1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
+`~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
+
 ## Fixtures and live qualification
 
 Use synthetic sessions and fake providers for automated tests. Keep temporary
