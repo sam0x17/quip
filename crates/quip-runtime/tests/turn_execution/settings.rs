@@ -229,3 +229,273 @@ async fn a_daemon_without_a_settings_baseline_reports_no_live_settings() {
     drop(client);
     daemon.stop().await;
 }
+
+fn summarizes(request: &Value) -> bool {
+    system(request) == quip_agent::compaction::SUMMARY_SYSTEM
+}
+
+fn answer(text: &str) -> String {
+    delta(json!({ "content": text }), json!("stop")) + "data: [DONE]\n\n"
+}
+
+/// A daemon over `endpoint` with a 65,536-token window and a 4,096-token
+/// output limit, which compacts automatically above 49,152 tokens, started
+/// from saved settings it reads again at each turn. Skills are off, so the
+/// fixed prompt is Quip's own prompt and tools, about 10,000 tokens.
+async fn context_daemon(fixture: &Fixture, endpoint: &str) -> (Daemon, Client, SettingsStore) {
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.enabled = false;
+    let startup = store.initialize(saved).unwrap();
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.skill_settings = startup.settings.skills.skill_settings();
+    let (daemon, client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    (daemon, client, store)
+}
+
+fn save_context(store: &SettingsStore, context: ContextPreferences) {
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.context = context;
+    store.update(&current.stamp, settings).unwrap();
+}
+
+/// About 45,000 estimated tokens. With Quip's prompt and tools a request
+/// that carries it is above the automatic 49,152-token trigger and leaves
+/// room for the output in a 65,536-token window.
+fn long_answer() -> String {
+    "context-settings ".repeat(2_353)
+}
+
+/// With `[context].auto_compaction` off, a request over the trigger is sent
+/// as it is. A save while a turn runs leaves that turn's policy alone, the
+/// next turn uses it, and the chat's display profile follows the saved value.
+#[tokio::test]
+async fn automatic_compaction_follows_the_saved_setting_from_the_next_turn() {
+    use super::chat_models::state;
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    assert!(initial.display.automatic_compaction);
+    assert_eq!(
+        initial.display.context_policy.unwrap().trigger_tokens,
+        49_152
+    );
+
+    let first = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body));
+    reply(&mut stream, &answer(&long_answer())).await;
+    assert_eq!(
+        finished_run(&mut client, first.id).await.state,
+        RunState::Completed
+    );
+
+    save_context(
+        &store,
+        ContextPreferences {
+            auto_compaction: false,
+            ..ContextPreferences::default()
+        },
+    );
+    let off = state(&mut client, session.id).await.display;
+    assert!(!off.automatic_compaction);
+    assert!(!off.context_policy.unwrap().automatic);
+
+    let second = turn(&mut client, &session, "second").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body), "automatic compaction is off");
+    assert!(body.to_string().contains("context-settings"));
+    // Turning it back on while the turn runs changes the next turn only.
+    save_context(&store, ContextPreferences::default());
+    reply(
+        &mut stream,
+        &tool("read-missing", "read", json!({"path":"absent.txt"})),
+    )
+    .await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body), "the running turn keeps its policy");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, second.id).await.state,
+        RunState::Completed
+    );
+    assert!(
+        state(&mut client, session.id)
+            .await
+            .display
+            .automatic_compaction
+    );
+
+    let third = turn(&mut client, &session, "third").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(summarizes(&body), "the next turn compacts first");
+    reply(&mut stream, &answer("Summary of the earlier turns.")).await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body));
+    assert!(!body.to_string().contains("context-settings"));
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, third.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A saved reserve moves the trigger of the next turn and of the budgets
+/// clients show. A reserve above a quarter of the window, or of a chat's
+/// ceiling, is clamped there and shown as clamped.
+#[tokio::test]
+async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
+    use super::chat_models::{change, state};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    save_context(
+        &store,
+        ContextPreferences {
+            reserve_tokens: Some(4_096),
+            ..ContextPreferences::default()
+        },
+    );
+    let configured = ContextPolicyView {
+        automatic: true,
+        trigger_tokens: 61_440,
+        reserve: ContextBudget {
+            tokens: 4_096,
+            configured: Some(4_096),
+            clamp: None,
+        },
+        keep_recent: ContextBudget {
+            tokens: 4_096,
+            configured: None,
+            clamp: None,
+        },
+    };
+    let shown = state(&mut client, session.id).await;
+    assert_eq!(shown.display.context_policy, Some(configured));
+    assert_eq!(shown.context_choices, [16_384, 32_768, 65_536]);
+
+    for (text, answer_text) in [("first", long_answer()), ("second", "done".into())] {
+        let run = turn(&mut client, &session, text).await;
+        let (mut stream, body) = request(&listener).await;
+        assert!(!summarizes(&body), "{text} is below the moved trigger");
+        reply(&mut stream, &answer(&answer_text)).await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+    }
+
+    save_context(
+        &store,
+        ContextPreferences {
+            reserve_tokens: Some(65_536),
+            ..ContextPreferences::default()
+        },
+    );
+    let clamped = state(&mut client, session.id).await;
+    let view = clamped.display.context_policy.unwrap();
+    assert_eq!(view.trigger_tokens, 49_152);
+    assert_eq!(
+        view.reserve,
+        ContextBudget {
+            tokens: 16_384,
+            configured: Some(65_536),
+            clamp: Some(ContextClamp::Backend),
+        }
+    );
+    let third = turn(&mut client, &session, "third").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(
+        summarizes(&body),
+        "the clamped reserve restores the trigger"
+    );
+    reply(&mut stream, &answer("Summary of the earlier turns.")).await;
+    let (mut stream, _) = request(&listener).await;
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, third.id).await.state,
+        RunState::Completed
+    );
+
+    // A chat ceiling clamps the reserve again, to a quarter of the ceiling.
+    let small = change(
+        &mut client,
+        &clamped,
+        ChatModelChange::Context(Some(16_384)),
+    )
+    .await;
+    assert_eq!(small.display.context_tokens, 16_384);
+    assert_eq!(
+        small.display.context_policy,
+        Some(ContextPolicyView {
+            automatic: true,
+            trigger_tokens: 12_288,
+            reserve: ContextBudget {
+                tokens: 4_096,
+                configured: Some(65_536),
+                clamp: Some(ContextClamp::Backend),
+            },
+            keep_recent: ContextBudget {
+                tokens: 1_024,
+                configured: None,
+                clamp: None,
+            },
+        })
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `/compact` keeps the saved recent tail, as a turn's compaction does.
+#[tokio::test]
+async fn compact_keeps_the_saved_recent_tail() {
+    use super::chat_models::{compact, finish_turn_with};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    // About 2,000 estimated tokens: inside the automatic 4,096-token tail,
+    // so there is nothing to compact until a smaller tail is saved.
+    let padding = "older-turn-padding|".repeat(95);
+    finish_turn_with(&mut client, &listener, &session, &padding).await;
+    finish_turn_with(&mut client, &listener, &session, "newest-turn-marker").await;
+    assert_eq!(compact(&mut client, &listener, &session, false).await, None);
+    save_context(
+        &store,
+        ContextPreferences {
+            keep_recent_tokens: Some(1_000),
+            ..ContextPreferences::default()
+        },
+    );
+    let summary = compact(&mut client, &listener, &session, true)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(summary.contains("older-turn-padding|"));
+    assert!(!summary.contains("newest-turn-marker"), "{summary}");
+    drop(client);
+    daemon.stop().await;
+}

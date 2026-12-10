@@ -229,8 +229,8 @@ async fn serve_inner(
                 model: config.provider.profile().model.clone(),
                 thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
                 context_tokens: config.policy.context_window,
-                automatic_compaction: true,
-                context_policy: None,
+                automatic_compaction: config.policy.automatic(),
+                context_policy: Some(config.policy.view()),
             })
         });
         let foreign_imports = crate::interchange::ForeignServices::new(

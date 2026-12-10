@@ -71,6 +71,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("execution", "next_daemon_start"),
         ("agents", "next_use"),
         ("appearance", "client"),
+        ("context", "next_turn"),
         ("ui", "unused"),
     ] {
         assert!(
@@ -282,6 +283,15 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     assert_eq!(dotted["changes"][0]["path"], "thinking.models.\"qwen3.5\"");
     let prompt = receipt(&cli(root.path(), &["set", "system_prompt", "true"], None));
     assert_eq!(prompt["activation"], "next_turn");
+    let context = receipt(&cli(
+        root.path(),
+        &["set", "context.auto_compaction", "false"],
+        None,
+    ));
+    assert_eq!(
+        context["changes"],
+        serde_json::json!([{"path": "context.auto_compaction", "class": "next_turn"}])
+    );
     let switch = receipt(&cli(
         root.path(),
         &["set", "lightpanda_idle_timeout_seconds", "90"],
@@ -293,6 +303,7 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     assert_eq!(saved.settings.ui.tui_mode, quip_types::TuiMode::Regular);
     assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
     assert_eq!(saved.settings.system_prompt, "true");
+    assert!(!saved.settings.context.auto_compaction);
     assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
 
     let unset = receipt(&cli(root.path(), &["set", "ui.tui_mode", "--unset"], None));

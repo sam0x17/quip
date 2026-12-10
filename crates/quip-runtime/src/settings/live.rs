@@ -1,7 +1,8 @@
 //! The saved settings a running daemon reads after it starts.
 //!
 //! A daemon fixes the settings it reads only at startup. It reads the custom
-//! prompt and skill settings again whenever a run is prepared, through
+//! prompt, the skill settings and `[context]` again whenever a run is
+//! prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
 //! a newer save than its parent. A Claude Code or Codex import reads the
 //! custom prompt again when it is inspected and when it is committed, since
@@ -15,7 +16,7 @@ use super::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
     apply::restart_pending,
 };
-use quip_types::LiveSettingsStatus;
+use quip_types::{ContextPreferences, LiveSettingsStatus};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a daemon was started from. Restart reports compare saved settings
@@ -53,6 +54,8 @@ pub struct HotSettings {
     pub stamp: Option<SettingsStamp>,
     pub custom_system_prompt: String,
     pub skills: SkillPreferences,
+    /// Automatic compaction and its budgets.
+    pub context: ContextPreferences,
 }
 
 pub struct LiveSettings {
@@ -85,6 +88,7 @@ impl LiveSettings {
             stamp: structural.clone(),
             custom_system_prompt: effective.system_prompt,
             skills: effective.skills,
+            context: effective.context,
         };
         Self {
             store,
@@ -150,12 +154,14 @@ impl LiveState {
             }
             let settings = &snapshot.settings;
             let changed = settings.system_prompt != self.current.custom_system_prompt
-                || settings.skills != self.current.skills;
+                || settings.skills != self.current.skills
+                || settings.context != self.current.context;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
                 custom_system_prompt: settings.system_prompt.clone(),
                 skills: settings.skills.clone(),
+                context: settings.context,
             });
             self.seen = Some(snapshot.stamp.clone());
         }
@@ -224,6 +230,22 @@ mod tests {
         // Returning to the startup value clears the pending restart.
         settings.lightpanda_idle_timeout_seconds = first.settings.lightpanda_idle_timeout_seconds;
         store.update(&third.stamp, settings).unwrap();
+        assert!(live.status().restart_pending.is_empty());
+    }
+
+    #[test]
+    fn a_saved_context_change_gives_the_next_turn_a_new_generation() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        assert_eq!(live.current().context, ContextPreferences::default());
+        let mut settings = first.settings.clone();
+        settings.context.auto_compaction = false;
+        settings.context.reserve_tokens = Some(4_096);
+        store.update(&first.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 1);
+        assert_eq!(hot.context, settings.context);
         assert!(live.status().restart_pending.is_empty());
     }
 

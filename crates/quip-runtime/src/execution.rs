@@ -291,6 +291,8 @@ struct TurnSettings {
     generation: u64,
     custom_system_prompt: String,
     skill_settings: SkillSettings,
+    /// The daemon's compaction policy with the `[context]` settings.
+    policy: CompactionPolicy,
 }
 
 pub(crate) struct Supervisor {
@@ -315,7 +317,7 @@ pub(crate) struct Supervisor {
     /// settings stay those in `config`.
     live_settings: Option<Arc<crate::settings::LiveSettings>>,
     /// Rebuilt when the turn settings' generation changes, because the custom
-    /// prompt counts toward the smallest usable ceiling.
+    /// prompt and the configured reserve decide the smallest usable ceiling.
     context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
     browsers: Option<Browsers>,
     mcp: McpServers,
@@ -804,12 +806,14 @@ impl Supervisor {
                     generation: hot.generation,
                     custom_system_prompt: hot.custom_system_prompt.clone(),
                     skill_settings: hot.skills.skill_settings(),
+                    policy: self.config.policy.with_overrides(hot.context.into()),
                 }
             }
             None => TurnSettings {
                 generation: 0,
                 custom_system_prompt: self.config.custom_system_prompt.clone(),
                 skill_settings: self.config.skill_settings.clone(),
+                policy: self.config.policy,
             },
         }
     }
@@ -997,7 +1001,7 @@ impl Supervisor {
             inference_router: Some(Arc::new(self.chat_inference_for(journal, &turn))),
             private: ephemeral.is_some(),
             tool_context,
-            policy: self.config.policy,
+            policy: turn.policy,
             request_options: self.config.request_options.clone(),
             base_system_prompt,
             custom_system_prompt: turn.custom_system_prompt,

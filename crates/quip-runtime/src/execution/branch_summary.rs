@@ -332,9 +332,12 @@ impl Supervisor {
             .clone();
         let private = ephemeral.is_some();
         let options = self.config.request_options.clone();
-        let mut policy = self.config.policy;
+        // A manual compaction takes the `[context]` settings a turn starting
+        // now would, so it keeps the same recent tail.
+        let turn = self.turn_settings();
+        let mut policy = turn.policy;
         policy.replay_thinking = options.replay_thinking;
-        let inference = self.chat_inference(&journal);
+        let inference = self.chat_inference_for(&journal, &turn);
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
@@ -533,16 +536,19 @@ async fn summarize_source(
             Ok(PreparedSummary::Branch(result))
         }
         SummarySource::Compaction(loaded) => {
+            let costs = context_costs(
+                &loaded.projection,
+                blobs,
+                provider.0.profile().image_tokens,
+                &mut ImageSizes::default(),
+            );
+            // As a turn's request does, a configured reserve that crowds out
+            // the fixed costs gives way to the automatic one.
             let Some(plan) = compaction::plan_compaction(
                 &loaded.projection,
                 loaded.branch.context_revision,
-                policy,
-                context_costs(
-                    &loaded.projection,
-                    blobs,
-                    provider.0.profile().image_tokens,
-                    &mut ImageSizes::default(),
-                ),
+                policy.with_fixed_costs(costs.fixed),
+                costs,
                 CompactionReason::Manual,
             )?
             else {

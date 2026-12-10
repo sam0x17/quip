@@ -57,7 +57,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-    ("context", ApplyClass::Unused),
+    ("context", ApplyClass::NextTurn),
     ("thinking", ApplyClass::Unused),
     ("goals", ApplyClass::Unused),
     ("ui", ApplyClass::Unused),
@@ -423,7 +423,7 @@ command = "/bin/true"
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-        ("context", ApplyClass::Unused),
+        ("context", ApplyClass::NextTurn),
         ("thinking", ApplyClass::Unused),
         ("goals", ApplyClass::Unused),
         ("ui", ApplyClass::Unused),
@@ -478,6 +478,10 @@ command = "/bin/true"
             ApplyClass::NextUse
         );
         assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Unused);
+        assert_eq!(
+            class_of(&path("context.reserve_tokens")),
+            ApplyClass::NextTurn
+        );
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),

@@ -158,17 +158,12 @@ impl ExecutionConfig {
         }
     }
 
-    /// A lower bound on the tokens every persistent chat's requests spend
+    /// A lower bound on the costs every persistent chat's requests carry
     /// before conversation history: the base and custom prompts, the native
     /// tool schemas and the coordinated-agent tool schemas. Project
     /// instructions, skill indexes, browser and MCP tools add to this per
     /// chat; a turn whose ceiling cannot hold them stops with a message
     /// naming a size that can.
-    fn fixed_context_estimate(&self, tools: &NativeTools, custom_system_prompt: &str) -> u64 {
-        self.fixed_context_costs(tools, custom_system_prompt)
-            .total()
-    }
-
     fn fixed_context_costs(
         &self,
         tools: &NativeTools,
@@ -247,26 +242,37 @@ pub(super) struct ContextChoices {
     choices: Arc<[u64]>,
     reason: Arc<str>,
     hint: &'static str,
+    /// The turn policy at the daemon ceiling, with the `[context]` settings.
+    policy: CompactionPolicy,
+    /// What every persistent chat's requests carry before history.
+    fixed: FixedContextCosts,
 }
 
 impl ContextChoices {
+    /// The choices for turns that use `policy`, the daemon's policy with
+    /// the turn's `[context]` settings, and `custom_system_prompt`.
     pub(super) fn new(
         config: &ExecutionConfig,
         tools: &NativeTools,
         custom_system_prompt: &str,
+        policy: CompactionPolicy,
     ) -> Self {
-        let limit = config.policy.context_window;
+        let fixed = config.fixed_context_costs(tools, custom_system_prompt);
         Self {
-            limit,
-            choices: context_choices(
-                limit,
-                config.fixed_context_estimate(tools, custom_system_prompt),
-                config.policy.provider_max_output_tokens,
-            )
-            .into(),
+            limit: policy.context_window,
+            choices: context_choices(policy, fixed).into(),
             reason: config.capacity.reason().into(),
             hint: config.capacity.raise_hint(),
+            policy,
+            fixed,
         }
+    }
+
+    /// The compaction budgets a turn gets at `ceiling`, fitted to the costs
+    /// every persistent chat carries as a request fits them.
+    fn view(&self, ceiling: u64) -> Option<ContextPolicyView> {
+        let policy = self.policy.with_ceiling(Some(ceiling)).ok()?;
+        Some(policy.with_fixed_costs(self.fixed).view())
     }
 
     /// A stored request above a later, smaller ceiling is clamped rather than
@@ -276,16 +282,19 @@ impl ContextChoices {
     }
 }
 
-/// Powers of two from the smallest usable ceiling below `limit`, then `limit`.
-/// A ceiling is usable when the fixed request cost and the compaction policy's
-/// output reserve fit inside it.
-pub(crate) fn context_choices(limit: u64, fixed_tokens: u64, max_output_tokens: u64) -> Vec<u64> {
+/// Powers of two from the smallest usable ceiling below `policy`'s window,
+/// then the window. A ceiling is usable when `policy`, lowered to it with its
+/// `[context]` settings, holds the fixed system prompt and tool schemas below
+/// its compaction trigger, judged as a turn judges its ceiling.
+pub(crate) fn context_choices(policy: CompactionPolicy, fixed: FixedContextCosts) -> Vec<u64> {
+    let limit = policy.context_window;
     let mut choices: Vec<u64> =
         std::iter::successors(Some(MINIMUM_CONTEXT_CHOICE), |tokens| tokens.checked_mul(2))
             .take_while(|tokens| *tokens < limit)
             .filter(|tokens| {
-                CompactionPolicy::for_capacity(*tokens, max_output_tokens)
-                    .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+                policy
+                    .with_ceiling(Some(*tokens))
+                    .is_ok_and(|policy| policy.holds_fixed_costs(fixed))
             })
             .collect();
     choices.push(limit);
@@ -326,12 +335,13 @@ impl ChatInference {
 
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
         let (model, reasoning) = self.selection(&preferences);
+        let context_tokens = self.context.effective(preferences.context_tokens);
         let display = DisplayProfile {
             model: model.id.clone(),
             thinking: reasoning.map_or("off", ReasoningLevel::as_str).into(),
-            context_tokens: self.context.effective(preferences.context_tokens),
-            automatic_compaction: true,
-            context_policy: None,
+            context_tokens,
+            automatic_compaction: self.context.policy.automatic(),
+            context_policy: self.context.view(context_tokens),
         };
         ChatModelState {
             session_id,
@@ -558,8 +568,12 @@ impl Supervisor {
         match &*cached {
             Some((generation, choices)) if *generation == turn.generation => choices.clone(),
             _ => {
-                let choices =
-                    ContextChoices::new(&self.config, &self.tools, &turn.custom_system_prompt);
+                let choices = ContextChoices::new(
+                    &self.config,
+                    &self.tools,
+                    &turn.custom_system_prompt,
+                    turn.policy,
+                );
                 *cached = Some((turn.generation, choices.clone()));
                 choices
             }
@@ -606,26 +620,98 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    fn automatic(limit: u64, output: u64) -> CompactionPolicy {
+        CompactionPolicy::for_capacity(limit, output).unwrap()
+    }
+
+    /// Fixed costs that are all system prompt.
+    fn prompt(tokens: u64) -> FixedContextCosts {
+        FixedContextCosts {
+            system_prompt: tokens,
+            ..FixedContextCosts::default()
+        }
+    }
+
     #[test]
     fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
         assert_eq!(
-            context_choices(1_048_576, 10_000, 32_768),
+            context_choices(automatic(1_048_576, 32_768), prompt(10_000)),
             [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
         );
         // A limit that is not a power of two is still offered, as automatic sizing.
         assert_eq!(
-            context_choices(200_000, 10_000, 32_768),
+            context_choices(automatic(200_000, 32_768), prompt(10_000)),
             [16_384, 32_768, 65_536, 131_072, 200_000]
         );
         // 8K is never offered, even when the fixed cost would fit.
-        assert_eq!(context_choices(32_768, 1_000, 4_096), [16_384, 32_768]);
+        assert_eq!(
+            context_choices(automatic(32_768, 4_096), prompt(1_000)),
+            [16_384, 32_768]
+        );
         // Large prompts raise the floor past ceilings that cannot hold them.
         assert_eq!(
-            context_choices(262_144, 40_000, 32_768),
+            context_choices(automatic(262_144, 32_768), prompt(40_000)),
             [65_536, 131_072, 262_144]
         );
         // A limit below the floor remains the only choice.
-        assert_eq!(context_choices(8_192, 10_000, 1_024), [8_192]);
+        assert_eq!(
+            context_choices(automatic(8_192, 1_024), prompt(10_000)),
+            [8_192]
+        );
+    }
+
+    /// Ceilings are offered under the turn's `[context]` settings, exactly
+    /// when a turn at that ceiling passes its shortfall check.
+    #[test]
+    fn context_choices_follow_the_configured_reserve_as_turns_judge_ceilings() {
+        use quip_agent::compaction::ContextOverrides;
+        let reserve = |policy: CompactionPolicy, tokens| {
+            policy.with_overrides(ContextOverrides {
+                reserve: Some(tokens),
+                ..ContextOverrides::default()
+            })
+        };
+        // At 16,384 the automatic reserve is 4,096, so the trigger is
+        // 12,288: 13,000 tokens of prompt do not fit, but they do under a
+        // 2,048-token reserve.
+        assert_eq!(
+            context_choices(automatic(65_536, 4_096), prompt(13_000)),
+            [32_768, 65_536]
+        );
+        let smaller = reserve(automatic(65_536, 4_096), 2_048);
+        assert_eq!(
+            context_choices(smaller, prompt(13_000)),
+            [16_384, 32_768, 65_536]
+        );
+        // A larger reserve removes no choice: a request whose fixed costs it
+        // crowds out uses the automatic reserve.
+        let larger = reserve(automatic(1_048_576, 32_768), 1 << 24);
+        for tokens in [10_000, 400_000, 900_000] {
+            assert_eq!(
+                context_choices(larger, prompt(tokens)),
+                context_choices(automatic(1_048_576, 32_768), prompt(tokens)),
+                "{tokens}"
+            );
+        }
+        assert_eq!(
+            context_choices(larger, prompt(400_000)),
+            [524_288, 1_048_576]
+        );
+        for (policy, tokens) in [(smaller, 13_000), (larger, 400_000), (larger, 900_000)] {
+            let fixed = prompt(tokens);
+            let offered = context_choices(policy, fixed);
+            for ceiling in [16_384, 32_768, 65_536, 131_072, 262_144, 524_288] {
+                if ceiling >= policy.context_window {
+                    continue;
+                }
+                let chat = policy.with_ceiling(Some(ceiling)).unwrap();
+                assert_eq!(
+                    offered.contains(&ceiling),
+                    chat.ceiling_shortfall(policy, fixed).is_none(),
+                    "{tokens} at {ceiling}"
+                );
+            }
+        }
     }
 
     /// Models with different levels, which one external endpoint cannot have.
@@ -644,7 +730,7 @@ mod tests {
             journal: JournalHandle(sender, None),
             models: models.into(),
             default_reasoning: Some(ReasoningLevel::High),
-            context: ContextChoices::new(&config, &NativeTools::new(), ""),
+            context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
             provider: config.provider.clone(),
             admission: Arc::new(Semaphore::new(1)),
             managed: None,
@@ -809,7 +895,7 @@ mod tests {
             32_768,
         )
         .unwrap();
-        let fixed = config.fixed_context_estimate(&NativeTools::new(), "");
+        let fixed = config.fixed_context_costs(&NativeTools::new(), "").total();
         let schemas = |tools| {
             FixedContextCosts::from_system(
                 &SystemState {
@@ -834,7 +920,7 @@ mod tests {
         );
         // Quip's prompt and tools are about 10K tokens: 8K is never usable.
         assert!((8_192..12_288).contains(&fixed), "{fixed}");
-        let choices = ContextChoices::new(&config, &NativeTools::new(), "");
+        let choices = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
         assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
         assert_eq!(choices.choices.last(), Some(&1_048_576));
         assert_eq!(choices.effective(None), 1_048_576);
