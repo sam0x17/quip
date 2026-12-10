@@ -963,6 +963,127 @@ impl quip_tools::JobHost for TestJobs {
     }
 }
 
+/// A spooled job's output goes to a file through a spooler. A job watched
+/// to its end reports its exit code and the end of all it wrote, standard
+/// error included; a released one keeps writing with no owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
+    use quip_tools::process::{Liveness, kill_group, liveness};
+    let mut fixture = Fixture::new();
+    // Late enough that the first output comes before the spool.
+    let jobs = TestJobs::new(Duration::from_millis(400), false);
+    fixture.context.jobs = Some(jobs.clone());
+    let gate = fifo(&fixture);
+    let command = format!(
+        "printf 'started\\n'; read line < '{}'; printf 'oops\\n' >&2; printf 'done\\n'; exit 3",
+        gate.display()
+    );
+    let result = fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["output_so_far"], "started\n");
+    let path = fixture.root.path().join("watched.out");
+    let job = jobs
+        .take()
+        .spool(&path)
+        .map_err(|(_, error)| error)
+        .unwrap();
+    assert_eq!(job.spool_path(), path);
+    let pid = job.identity().pid;
+    let end = tokio::spawn(job.finish(Cancellation::new(), Cancellation::new()));
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n"))
+        .await
+        .unwrap()
+        .unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), end)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit_code, Some(3));
+    assert!(!end.timed_out && !end.killed);
+    assert_eq!(end.tail, "started\noops\ndone\n");
+    assert_eq!(end.output, None);
+    assert!(end.notes.is_empty(), "{:?}", end.notes);
+    assert_reaped(pid);
+    // A spool exists once; the watcher of the job removes it.
+    let again = fixture
+        .call("bash", json!({"command": "sleep 1"}))
+        .await
+        .unwrap();
+    assert_eq!(again.structured_content["status"], "detached");
+    let (job, error) = jobs.take().spool(&path).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path).unwrap(), b"started\noops\ndone\n");
+    let end = job
+        .finish(Cancellation::new(), Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(end.exit_code, Some(0));
+
+    let command = "while :; do echo tick; sleep 0.02; done";
+    fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    let path = fixture.root.path().join("released.out");
+    let job = jobs
+        .take()
+        .spool(&path)
+        .map_err(|(_, error)| error)
+        .unwrap();
+    let identity = job.identity().clone();
+    let release = Cancellation::new();
+    let watched = tokio::spawn(job.finish(Cancellation::new(), release.clone()));
+    release.cancel();
+    assert_eq!(watched.await.unwrap(), None);
+    let spool = quip_tools::Spool::open(&path).unwrap();
+    let before = spool.len().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(liveness(&identity), Liveness::Running);
+    assert!(spool.len().unwrap() > before + 20);
+    assert!(!spool.complete().unwrap());
+    assert!(kill_group(&identity).unwrap());
+    let pid = rustix::process::Pid::from_raw(identity.pid as i32).unwrap();
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED,
+    )
+    .unwrap();
+    // The spooler, which the group's stop spares, ends with the output.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !spool.complete().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The spooler keeps at most its limit and reads its input to the end, so
+/// the command that writes never meets a closed pipe.
+#[test]
+fn the_spooler_keeps_its_limit_and_reads_to_the_end() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("job.out");
+    let spool = fs::File::create(&path).unwrap();
+    let mut spooler = std::process::Command::new(env!("CARGO_BIN_EXE_quip-tools-exec-helper"))
+        .args([quip_tools::JOB_SPOOL_COMMAND, "10"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(spool)
+        .spawn()
+        .unwrap();
+    let mut input = spooler.stdin.take().unwrap();
+    for _ in 0..64 {
+        input.write_all(&[b'x'; 1024]).unwrap();
+    }
+    drop(input);
+    assert!(spooler.wait().unwrap().success());
+    assert_eq!(fs::read(&path).unwrap(), b"xxxxxxxxxx");
+}
+
 fn fifo(fixture: &Fixture) -> std::path::PathBuf {
     let path = fixture.root.path().join("gate");
     let status = std::process::Command::new("mkfifo")

@@ -151,6 +151,9 @@ enum Action {
     /// Own the process group of an interactive shell until its daemon disconnects.
     #[command(name = "__shell-guard", hide = true)]
     ShellGuard,
+    /// Append a detached shell job's output to its spool file.
+    #[command(name = "__job-spool", hide = true)]
+    JobSpool { limit: u64 },
     /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
@@ -464,6 +467,12 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::run_shell_guard()?;
         return Ok(());
     }
+    // A job's output outlives the daemon through this spooler, which needs
+    // nothing else.
+    if let Some(Action::JobSpool { limit }) = arguments.command {
+        quip_tools::run_job_spool(limit)?;
+        return Ok(());
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -541,7 +550,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::ClipboardRead { .. } => {
             unreachable!("clipboard read is handled before runtime startup")
         }
-        Action::ExecGate | Action::ShellGuard => {
+        Action::ExecGate | Action::ShellGuard | Action::JobSpool { .. } => {
             unreachable!("exec gate is handled before runtime startup")
         }
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
@@ -636,6 +645,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Path
                 | Action::ExecGate
                 | Action::ShellGuard
+                | Action::JobSpool { .. }
                 | Action::Resume { .. }
                 | Action::Continue => unreachable!(),
             };
@@ -1255,6 +1265,7 @@ mod tests {
             (vec!["quip", "--continue"], Some(ChatTarget::Continue)),
             (vec!["quip", "status"], None),
             (vec!["quip", "__exec-gate"], None),
+            (vec!["quip", "__job-spool", "1024"], None),
             (
                 vec!["quip", "--print", "--", "status"],
                 Some(ChatTarget::New),

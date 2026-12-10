@@ -165,6 +165,27 @@ impl OutputCapture {
         self.bytes > shown as u64 || self.limited || self.utf8.invalid
     }
 
+    /// Write every captured byte to `writer`.
+    pub(crate) fn copy_to(&mut self, writer: &mut dyn Write) -> std::io::Result<()> {
+        let reader: &mut dyn Read = match &mut self.raw {
+            CaptureBuffer::File(file) => {
+                file.rewind()?;
+                file
+            }
+            CaptureBuffer::Memory(buffer) => {
+                buffer.set_position(0);
+                buffer
+            }
+        };
+        std::io::copy(reader, writer)?;
+        Ok(())
+    }
+
+    /// Where captured output is stored, and the most it keeps.
+    pub(crate) fn storage(&self) -> (Arc<dyn ArtifactSink>, u64) {
+        (self.artifacts.clone(), self.limits.max_artifact_bytes)
+    }
+
     /// Store every captured byte as one artifact.
     pub(crate) fn store_all(&mut self) -> Result<BlobRef, ToolError> {
         let reader: &mut dyn Read = match &mut self.raw {

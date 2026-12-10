@@ -4,11 +4,14 @@
 
 use super::*;
 
-/// A stand-in for `quip __exec-gate`, which this test binary cannot serve
-/// because it has a harness. It takes the command from the gate's JSON
-/// frame, which these tests keep free of quotes and backslashes, and
-/// replaces itself with the shell, which keeps its process identity.
+/// A stand-in for `quip __exec-gate` and `quip __job-spool`, which this test
+/// binary cannot serve because it has a harness. As the gate it takes the
+/// command from the gate's JSON frame, which these tests keep free of quotes
+/// and backslashes, and replaces itself with the shell, which keeps its
+/// process identity.
 const EXEC_HELPER: &str = r#"#!/bin/sh
+# The spooler of a detached job's output: copy standard input to the spool.
+[ "$1" = "__job-spool" ] && exec /bin/cat
 [ "$1" = "__exec-gate" ] || exit 64
 frame=$(/usr/bin/tail -c +5)
 command=${frame#*'"command":"'}
@@ -1148,9 +1151,15 @@ async fn a_root_job_holds_shared_work_but_not_answer_runs() {
     daemon.stop().await;
 }
 
+/// The spool of job `id`'s output.
+fn spool(fixture: &Fixture, id: JobId) -> PathBuf {
+    fixture.paths.state.join("jobs").join(format!("{id}.out"))
+}
+
 /// A graceful restart leaves jobs running. The next daemon re-attaches a job
-/// that still runs and reports one that ended meanwhile as lost, whose
-/// outcome is unknown; neither leaves the chat's mail waiting.
+/// that still runs and reports one that ended meanwhile without a spool, as
+/// a job from before spooling did, as lost, whose outcome is unknown;
+/// neither leaves the chat's mail waiting.
 #[tokio::test]
 async fn detached_job_survives_restart_or_is_reported_lost() {
     let fixture = Fixture::new();
@@ -1196,6 +1205,7 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
         }
     })
     .await;
+    fs::remove_file(spool(&fixture, lost.id)).unwrap();
 
     let (daemon, mut client) = fixture
         .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
@@ -1227,8 +1237,107 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
         text.contains("ended. Its exit code is unknown: Quip restarted while it ran."),
         "{text}"
     );
+    assert!(
+        text.ends_with("\nThe end of its output:\nbuilding"),
+        "{text}"
+    );
     close(&mut client, root.id, call, "Noted.").await;
     assert!(jobs(&mut client, None).await.is_empty());
+    assert!(!spool(&fixture, survives.id).exists());
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// A restart, which every update makes, neither stops a job that keeps
+/// writing nor loses what it wrote: its output goes to a spool while no
+/// daemon runs, and the next daemon reports its end from there, also for a
+/// job that ended meanwhile.
+#[tokio::test]
+async fn a_chatty_job_keeps_writing_across_a_restart() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let stop = fixture.paths.state.with_file_name("stop");
+    let root = fixture.session(&mut client).await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    let chatty = format!(
+        "while :; do echo tick; sleep 0.05; test -e {} && break; done; echo finished",
+        stop.display()
+    );
+    reply(&mut call, &bash("chatty", &chatty)).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (mut call, _) = requests.root().await;
+    let chatty = detached(&mut client, &build).await;
+    reply(&mut call, &bash("early", &gate.build(0))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Update,
+        MORE_NEWS,
+    )
+    .await;
+    let (call, _) = requests.root().await;
+    let early = detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "Both run.").await;
+
+    // With no daemon, the chatty job keeps writing to its spool, and the
+    // other ends.
+    drop(client);
+    daemon.stop().await;
+    use quip_tools::process::{Liveness, liveness};
+    let spooled = || fs::metadata(spool(&fixture, chatty.id)).map_or(0, |file| file.len());
+    let before = spooled();
+    gate.open().await;
+    bounded(async {
+        while liveness(&early.process) == Liveness::Running {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    sleep(Duration::from_millis(800)).await;
+    assert_eq!(liveness(&chatty.process), Liveness::Running);
+    assert!(spooled() > before + 20, "{before} {}", spooled());
+
+    // The next daemon reports the ended job with its output.
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job, exit_code: None, timed_out: false, .. } if job == early.id),
+        "{event:?}"
+    );
+    assert!(
+        text.ends_with("\nThe end of its output:\nbuilding\nbuilt"),
+        "{text}"
+    );
+    close(&mut client, root.id, call, "Noted.").await;
+    let running = jobs(&mut client, None).await;
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, chatty.id);
+
+    // The chatty one's end is seen with all it wrote since.
+    fs::write(&stop, "").unwrap();
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job, exit_code: None, timed_out: false, .. } if job == chatty.id),
+        "{event:?}"
+    );
+    assert!(text.ends_with("tick\ntick\nfinished"), "{text}");
+    close(&mut client, root.id, call, "Noted.").await;
+    assert!(jobs(&mut client, None).await.is_empty());
+    assert!(!spool(&fixture, chatty.id).exists());
+    assert!(!spool(&fixture, early.id).exists());
     assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
     daemon.stop().await;
 }

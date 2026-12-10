@@ -10,8 +10,13 @@ use serde_json::json;
 use std::{
     collections::BTreeSet,
     io,
-    os::unix::{ffi::OsStrExt, process::CommandExt, process::ExitStatusExt},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{ffi::OsStrExt, process::CommandExt, process::ExitStatusExt},
+    },
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -21,6 +26,8 @@ use tokio::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How often a spooled job checks whether it ended or reached its limit.
+const JOB_POLL: Duration = Duration::from_millis(50);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(1);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -254,7 +261,7 @@ enum Stop {
 
 /// The most output a detached call shows of what its command printed so
 /// far, and the most a job's exit report quotes, in bytes.
-const JOB_TAIL_BYTES: usize = 2 * 1024;
+pub const JOB_TAIL_BYTES: usize = 2 * 1024;
 
 pub(crate) async fn bash(
     args: BashArgs,
@@ -311,6 +318,20 @@ pub(super) async fn execute_gated(
     let group = guard
         .as_ref()
         .map_or(0, |guard| guard.group.as_raw_nonzero().get());
+    let host = detachable.and(context.jobs.clone());
+    // A call that may detach writes stdout and stderr to one pipe, which a
+    // spooler can take over whole.
+    let merged = match host {
+        Some(_) => Some(io::pipe()?),
+        None => None,
+    };
+    let (stdout, stderr) = match &merged {
+        Some((_, writer)) => (
+            Stdio::from(writer.try_clone()?),
+            Stdio::from(writer.try_clone()?),
+        ),
+        None => (Stdio::piped(), Stdio::piped()),
+    };
     let child = Command::new(&context.exec_helper)
         .arg("__exec-gate")
         .env_clear()
@@ -318,10 +339,12 @@ pub(super) async fn execute_gated(
         .env("PWD", &cwd)
         .current_dir(cwd)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
         .process_group(group)
         .spawn()?;
+    // Only the command may hold the pipe's write end, or it never closes.
+    let merged = merged.map(|(reader, _)| reader);
     // Install ownership before converting stdio to async handles: registration
     // can fail after spawn, and std::process::Child does not kill on drop.
     let mut process = OwnedProcess::new(child)?;
@@ -335,22 +358,24 @@ pub(super) async fn execute_gated(
         ChildStdin::from_std(gate)
             .map_err(|_| ToolError::Uncertain("could not register execution gate stdin".into()))?,
     );
-    let stdout = ChildStdout::from_std(
-        process
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| ToolError::Uncertain("spawned shell has no stdout pipe".into()))?,
-    )
-    .map_err(|_| ToolError::Uncertain("could not register shell stdout".into()))?;
-    let stderr = ChildStderr::from_std(
-        process
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| ToolError::Uncertain("spawned shell has no stderr pipe".into()))?,
-    )
-    .map_err(|_| ToolError::Uncertain("could not register shell stderr".into()))?;
+    let (stdout, stderr) =
+        match merged {
+            Some(reader) => (std::process::ChildStdout::from(OwnedFd::from(reader)), None),
+            None => (
+                process.child.stdout.take().ok_or_else(|| {
+                    ToolError::Uncertain("spawned shell has no stdout pipe".into())
+                })?,
+                Some(process.child.stderr.take().ok_or_else(|| {
+                    ToolError::Uncertain("spawned shell has no stderr pipe".into())
+                })?),
+            ),
+        };
+    let stdout = ChildStdout::from_std(stdout)
+        .map_err(|_| ToolError::Uncertain("could not register shell stdout".into()))?;
+    let stderr = stderr
+        .map(ChildStderr::from_std)
+        .transpose()
+        .map_err(|_| ToolError::Uncertain("could not register shell stderr".into()))?;
 
     let mut recorded = None;
     let mut stop = match process_identity(process.pid, process.group()) {
@@ -413,13 +438,12 @@ pub(super) async fn execute_gated(
     let mut running = Running {
         process,
         stdout,
+        stderr_open: stderr.is_some(),
         stderr,
         capture,
         stdout_open: true,
-        stderr_open: true,
         shell_exited: false,
     };
-    let host = detachable.and(context.jobs.clone());
     if stop == Stop::Finished {
         let mut wanted: Option<JobFuture<'_, ()>> = host.as_ref().map(|host| {
             let after = started + host.detach_after();
@@ -456,6 +480,7 @@ pub(super) async fn execute_gated(
                 command: command.into(),
                 deadline,
                 timeout,
+                helper: context.exec_helper.clone(),
             };
             match host.adopt(job).await {
                 Ok(job) => return Ok(detached(job, pid, output_so_far, started)),
@@ -575,11 +600,12 @@ fn detached(job: String, pid: u32, output_so_far: String, started: Instant) -> T
     }
 }
 
-/// A released command: its process, its pipes and the output so far.
+/// A released command: its process, its pipes and the output so far. A
+/// command that may detach writes all its output to `stdout`.
 struct Running {
     process: OwnedProcess,
     stdout: ChildStdout,
-    stderr: ChildStderr,
+    stderr: Option<ChildStderr>,
     capture: OutputCapture,
     stdout_open: bool,
     stderr_open: bool,
@@ -641,7 +667,7 @@ impl Running {
                         Err(_) => return Stop::CaptureFailed,
                     }
                 }
-                read = self.stderr.read(&mut stderr_chunk), if self.stderr_open => {
+                read = drain_one(self.stderr.as_mut(), &mut stderr_chunk), if self.stderr_open => {
                     match read {
                         Ok(0) => self.stderr_open = false,
                         Ok(length) => if let Some(stop) = self.captured(&stderr_chunk[..length], observer) {
@@ -694,7 +720,7 @@ impl Running {
         while self.stdout_open || self.stderr_open {
             tokio::select! {
                 _ = sleep_until(drain_deadline) => { drained = false; break; }
-                read = drain_one(&mut self.stdout, &mut stdout_chunk), if self.stdout_open => {
+                read = drain_one(Some(&mut self.stdout), &mut stdout_chunk), if self.stdout_open => {
                     match read {
                         Ok(0) => self.stdout_open = false,
                         Ok(length) => {
@@ -703,7 +729,7 @@ impl Running {
                         Err(_) => { drained = false; self.stdout_open = false; }
                     }
                 }
-                read = drain_one(&mut self.stderr, &mut stderr_chunk), if self.stderr_open => {
+                read = drain_one(self.stderr.as_mut(), &mut stderr_chunk), if self.stderr_open => {
                     match read {
                         Ok(0) => self.stderr_open = false,
                         Ok(length) => {
@@ -740,6 +766,8 @@ pub struct BackgroundJob {
     command: String,
     deadline: Instant,
     timeout: Duration,
+    /// Runs the spooler.
+    helper: PathBuf,
 }
 
 /// How a background job ended.
@@ -855,15 +883,245 @@ impl BackgroundJob {
 
     /// Leave the command running without an owner, as when the daemon
     /// stops. Its output pipes close: a command that writes again ends.
+    /// A spooled job keeps its output; see [`BackgroundJob::spool`].
     pub fn release(mut self) {
         // The PID is no longer reserved for signals from this process.
         self.running.process.reaped = true;
         drop(self.running.process.guard.take());
     }
+
+    /// Hand the command's output to a spooler process that appends it,
+    /// after the output so far, to a new file at `path`. The command then
+    /// keeps writing whether or not this daemon runs, and the daemon that
+    /// watches it reads its output from the file. Gives the job back
+    /// unchanged, with the file removed, when that fails.
+    #[allow(clippy::result_large_err)]
+    pub fn spool(mut self, path: &Path) -> Result<SpooledJob, (BackgroundJob, io::Error)> {
+        let (artifacts, limit) = self.running.capture.storage();
+        let started = if self.running.stderr.is_some() {
+            Err(io::Error::other("the command's output is not on one pipe"))
+        } else {
+            self.running
+                .stdout
+                .as_fd()
+                .try_clone_to_owned()
+                .and_then(|reader| {
+                    let reader = self.running.stdout_open.then_some(reader);
+                    let capture = &mut self.running.capture;
+                    super::spool::start(
+                        path,
+                        |file| capture.copy_to(file),
+                        reader,
+                        &self.helper,
+                        limit,
+                    )
+                })
+        };
+        let (spool, spooler) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // A duplicate of the pipe shares its blocking mode.
+                let _ = rustix::io::ioctl_fionbio(self.running.stdout.as_fd(), true);
+                if !error
+                    .raw_os_error()
+                    .is_some_and(|code| code == rustix::io::Errno::EXIST.raw_os_error())
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err((self, error));
+            }
+        };
+        let BackgroundJob {
+            running,
+            identity,
+            command,
+            deadline,
+            timeout,
+            helper: _,
+        } = self;
+        let Running {
+            process,
+            shell_exited,
+            ..
+        } = running;
+        Ok(SpooledJob {
+            process,
+            spool,
+            spooler,
+            identity,
+            command,
+            deadline,
+            timeout,
+            artifacts,
+            limit,
+            shell_exited,
+        })
+    }
 }
 
-async fn drain_one(reader: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> io::Result<usize> {
-    reader.read(buffer).await
+/// A background job whose output a spooler writes to a file. Dropping it
+/// stops its process group, as dropping a running call does.
+pub struct SpooledJob {
+    process: OwnedProcess,
+    spool: super::Spool,
+    spooler: Option<Child>,
+    identity: ProcessIdentity,
+    command: String,
+    deadline: Instant,
+    timeout: Duration,
+    artifacts: Arc<dyn super::ArtifactSink>,
+    limit: u64,
+    shell_exited: bool,
+}
+
+impl SpooledJob {
+    /// The process identity recorded when the command started.
+    pub fn identity(&self) -> &ProcessIdentity {
+        &self.identity
+    }
+
+    /// The command's text.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The call's timeout, which the job keeps.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The spool its output goes to.
+    pub fn spool_path(&self) -> &Path {
+        self.spool.path()
+    }
+
+    /// Run until the command exits and its output is spooled, its timeout
+    /// or output limit stops it, or `kill` is cancelled; then stop its
+    /// process group and report. When `release` is cancelled first, leave
+    /// the command and its spooler running, as [`SpooledJob::release`]
+    /// does, and report nothing. Cleanup can block this thread for about
+    /// two seconds.
+    pub async fn finish(mut self, kill: Cancellation, release: Cancellation) -> Option<JobEnd> {
+        let mut poll = interval(JOB_POLL);
+        let stop = loop {
+            tokio::select! {
+                biased;
+                _ = kill.cancelled() => break Stop::Cancelled,
+                _ = release.cancelled() => {
+                    self.release();
+                    return None;
+                }
+                _ = sleep_until(self.deadline) => break Stop::TimedOut,
+                _ = poll.tick() => {
+                    self.reap_spooler();
+                    match self.process.exited() {
+                        Ok(exited) => self.shell_exited |= exited,
+                        Err(_) => break Stop::CaptureFailed,
+                    }
+                    match self.spool.complete() {
+                        Ok(true) if self.shell_exited => break Stop::Finished,
+                        Ok(_) => {}
+                        Err(_) => break Stop::CaptureFailed,
+                    }
+                    if self.spool.len().is_ok_and(|length| length >= self.limit) {
+                        break Stop::OutputLimit;
+                    }
+                }
+            }
+        };
+        let mut notes = Vec::new();
+        // Keep the unreaped group leader reserved until every signal is sent.
+        let cleanup = self.process.kill_group(stop != Stop::Finished);
+        match &cleanup {
+            Ok(report) if stop == Stop::Finished && report.background_interrupted => notes.push(
+                "Background work remained after the shell exited; its process group was stopped."
+                    .to_owned(),
+            ),
+            Ok(_) => {}
+            Err(_) => {
+                notes.push(CLEANUP_FAILED.to_owned());
+                if !self.process.reaped {
+                    let _ = self.process.child.kill();
+                }
+            }
+        }
+        // Wait briefly for every holder of the output to close it.
+        let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
+        while !self.spool.complete().unwrap_or(false) {
+            if Instant::now() >= drain_deadline {
+                notes.push(
+                    "A process outside the stopped group may still hold its output.".to_owned(),
+                );
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        if let Some(mut spooler) = self.spooler.take()
+            && !spooler.try_wait().is_ok_and(|status| status.is_some())
+        {
+            // It ends once that holder closes the pipe; reap it then.
+            std::thread::spawn(move || spooler.wait());
+        }
+        let exit_code = match self.process.reap() {
+            Ok(status) => Some(exit_code(status)),
+            Err(_) => {
+                notes.push("Quip could not reap the shell process.".to_owned());
+                None
+            }
+        };
+        match stop {
+            Stop::OutputLimit => notes.push(
+                "The command reached its output capture limit and its process group was stopped."
+                    .to_owned(),
+            ),
+            Stop::CaptureFailed => notes.push(
+                "Its output or process could not be followed, and its process group was stopped."
+                    .to_owned(),
+            ),
+            _ => {}
+        }
+        let output = self
+            .spool
+            .output(&*self.artifacts, self.limit, JOB_TAIL_BYTES);
+        notes.extend(output.notes);
+        Some(JobEnd {
+            exit_code,
+            timed_out: stop == Stop::TimedOut,
+            killed: stop == Stop::Cancelled,
+            tail: output.tail,
+            output: output.output,
+            notes,
+        })
+    }
+
+    /// Leave the command and its spooler running without an owner, as when
+    /// the daemon stops. Its output keeps going to the spool.
+    pub fn release(mut self) {
+        // The PID is no longer reserved for signals from this process.
+        self.process.reaped = true;
+        drop(self.process.guard.take());
+        // The spooler runs on; whoever outlives this daemon reaps it.
+        drop(self.spooler.take());
+    }
+
+    fn reap_spooler(&mut self) {
+        if let Some(spooler) = &mut self.spooler
+            && spooler.try_wait().is_ok_and(|status| status.is_some())
+        {
+            self.spooler = None;
+        }
+    }
+}
+
+/// Read from `reader`, or never finish without one.
+async fn drain_one(
+    reader: Option<&mut (impl AsyncRead + Unpin)>,
+    buffer: &mut [u8],
+) -> io::Result<usize> {
+    match reader {
+        Some(reader) => reader.read(buffer).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn timeout_duration(requested: Option<f64>, maximum: Duration) -> Result<Duration, ToolError> {

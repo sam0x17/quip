@@ -1074,14 +1074,23 @@ chat you paused with Escape holds that notice with its other mail, under
 and `/jobs kill JOB` stops one, named by those 8 characters or the whole ID;
 its chat hears that you killed it. `quip run jobs [--session SESSION_ID]` and
 `quip run jobs --kill JOB` do the same from the CLI. Escape does not stop a
-background job. Cancelling an agent or deleting a chat kills its jobs. A
-daemon that stops leaves its jobs running, and the next daemon re-attaches each
-one by its recorded process identity and polls whether it still runs. It cannot
-see such a job's exit code or later output, so the exit notice says the exit
-code is unknown. A job whose process is gone after a restart is reported as
-lost, with its outcome unknown. A command that writes output after the daemon
-that started it stopped dies of SIGPIPE, because its output pipes closed with
-that daemon.
+background job. Cancelling an agent or deleting a chat kills its jobs.
+
+When a call detaches, its command's standard output and error, which share one
+pipe, go to a small spooler process, `quip __job-spool`, that appends them to
+`jobs/JOB.out` in the state directory, after the output so far. The daemon
+holds no end of that pipe, so a command keeps writing while the daemon stops,
+as it does at every update. A daemon that stops leaves its jobs and their
+spoolers running, and the next daemon re-attaches each job by its recorded
+process identity, polls whether it still runs, and reads its output from the
+spool, also for a job that ended while no daemon ran. It cannot see such a
+job's exit code, so the exit notice says the exit code is unknown and quotes
+the end of the output. A job whose process is gone after a restart and that has
+no spool, as when the machine restarted, is reported as lost, with its outcome
+unknown. The spool is deleted once the job's end is recorded; it holds at most
+the call's output capture limit, at which the job is stopped. Should the
+spooler fail to start, the daemon reads the pipe itself, and a command that
+writes after that daemon stops dies of SIGPIPE.
 
 The first delegated agent in a journal advances it to schema 13, which adds
 wait timeouts, and saves a verified backup of the previous schema; a journal

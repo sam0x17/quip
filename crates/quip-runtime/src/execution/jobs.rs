@@ -4,6 +4,11 @@
 //! that mail. The monitor reports the command's end to the chat as status
 //! mail, which wakes it like any other.
 //!
+//! A detached command's output goes to a spool file through a spooler
+//! process, so a daemon restart, which every update makes, neither closes
+//! the command's output nor loses it: the next daemon re-attaches the job
+//! and reads its output from the spool.
+//!
 //! Generation preemption and the skipping of prepared calls (the old M9) are
 //! deliberately not implemented. Quip never cancels a model stream or a
 //! started call to deliver mail: a stream is bounded by its output limit and
@@ -15,7 +20,8 @@
 use super::*;
 use quip_store::{JobEnding, JobLimits, NewJob, Store};
 use quip_tools::{
-    BackgroundJob, JobFuture, JobHost,
+    ArtifactSink, BackgroundJob, JOB_TAIL_BYTES, JobEnd, JobFuture, JobHost, Spool, SpooledJob,
+    SpooledOutput,
     process::{self, Liveness},
 };
 use std::{
@@ -74,11 +80,34 @@ struct Tracked {
     task: Option<JoinHandle<()>>,
 }
 
+/// A detached command, watched until it ends.
+enum Detached {
+    /// Its output goes to a spool file.
+    Spooled(Box<SpooledJob>),
+    /// Its spool could not be started, so this daemon reads its pipe, which
+    /// closes when the daemon stops.
+    Piped(Box<BackgroundJob>),
+}
+
+impl Detached {
+    async fn finish(self, kill: Cancellation, release: Cancellation) -> Option<JobEnd> {
+        match self {
+            Self::Spooled(job) => job.finish(kill, release).await,
+            Self::Piped(job) => job.finish(kill, release).await,
+        }
+    }
+}
+
 /// Owns the daemon's running jobs: the commands detached calls handed over,
 /// and those a restart re-attached by their recorded process identity.
 pub(crate) struct JobMonitor {
     journal: JournalHandle,
     config: JobConfig,
+    /// The directory of the jobs' output spools.
+    spools: PathBuf,
+    /// Where the output of a re-attached job is stored, and the most kept.
+    artifacts: Arc<dyn ArtifactSink>,
+    output_limit: u64,
     /// Wakes the agent scheduler, which starts the turn an exit notice wakes.
     signal: Arc<Notify>,
     jobs: StdMutex<HashMap<JobId, Tracked>>,
@@ -89,10 +118,19 @@ pub(crate) struct JobMonitor {
 }
 
 impl JobMonitor {
-    pub(super) fn new(journal: JournalHandle, config: JobConfig, signal: Arc<Notify>) -> Arc<Self> {
+    pub(super) fn new(
+        journal: JournalHandle,
+        config: JobConfig,
+        signal: Arc<Notify>,
+        spools: PathBuf,
+        artifacts: Arc<dyn ArtifactSink>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             journal,
             config,
+            spools,
+            artifacts,
+            output_limit: ToolLimits::default().max_artifact_bytes,
             signal,
             jobs: StdMutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
@@ -140,9 +178,15 @@ impl JobMonitor {
         self.freed.swap(false, Ordering::SeqCst)
     }
 
+    /// Where job `id`'s output is spooled.
+    fn spool_path(&self, id: JobId) -> PathBuf {
+        self.spools.join(format!("{id}.out"))
+    }
+
     /// Re-attach the jobs a previous daemon left running, by process
-    /// identity. A job whose process no longer runs is lost: its outcome is
-    /// unknown, and its chat hears so.
+    /// identity, and report those that ended meanwhile from their spools.
+    /// A job whose process no longer runs and that has no spool is lost:
+    /// its outcome is unknown, and its chat hears so.
     pub(super) async fn recover(self: &Arc<Self>) -> Result<()> {
         let jobs = self
             .journal
@@ -158,9 +202,16 @@ impl JobMonitor {
             })
             .await
             .map_err(runtime_error)?;
+        self.remove_stale_spools(&jobs);
         for (job, place) in jobs {
+            let spooled = self.spool_path(job.id).exists();
             let reason = match process::liveness(&job.process) {
                 Liveness::Running => {
+                    self.reattach(job, place);
+                    continue;
+                }
+                // Its output tells how it went, without its exit code.
+                Liveness::Exited | Liveness::Reused if spooled => {
                     self.reattach(job, place);
                     continue;
                 }
@@ -183,6 +234,27 @@ impl JobMonitor {
             );
         }
         Ok(())
+    }
+
+    /// Remove the spools of jobs that are no longer running, which a daemon
+    /// that stopped right after recording their ends left behind.
+    fn remove_stale_spools(&self, running: &[(JobRecord, JobPlace)]) {
+        let Ok(entries) = std::fs::read_dir(&self.spools) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".out"))
+                .and_then(|id| id.parse::<JobId>().ok())
+            else {
+                continue;
+            };
+            if !running.iter().any(|(job, _)| job.id == id) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Kill a running job. Returns false when the monitor does not run it.
@@ -307,6 +379,16 @@ impl JobMonitor {
         if !matches!(recorded, Ok(true)) {
             return Err(job);
         }
+        // Spool its output, so that it outlives this daemon; failing that,
+        // read its pipe here, as a call does.
+        let path = self.spool_path(id);
+        let job = match create_private_dir(&self.spools) {
+            Ok(()) => match job.spool(&path) {
+                Ok(job) => Detached::Spooled(Box::new(job)),
+                Err((job, _)) => Detached::Piped(Box::new(job)),
+            },
+            Err(_) => Detached::Piped(Box::new(job)),
+        };
         self.track(
             id,
             session,
@@ -343,17 +425,22 @@ impl JobMonitor {
     }
 
     /// Watch a job a previous daemon started, which this daemon cannot
-    /// wait for: poll its liveness until it ends, its timeout passes, or it
-    /// is killed. Its exit code and output are not observable.
+    /// wait for: poll its liveness and its spool until it ends and its
+    /// output is spooled, its timeout or output limit passes, or it is
+    /// killed. Its exit code is not observable; its output is read from the
+    /// spool, which a job from before spooling lacks.
     fn reattach(self: &Arc<Self>, job: JobRecord, place: JobPlace) {
         let poll = self.config.poll;
         let (id, session) = (job.id, job.session_id);
+        let path = self.spool_path(id);
+        let (artifacts, limit) = (self.artifacts.clone(), self.output_limit);
         self.track(
             id,
             session,
             Some(place),
             move |kill, release, by_user, monitor| async move {
-                let stop = |timed_out: bool, killed: bool| {
+                let spool = Spool::open(&path).ok();
+                let stop = || {
                     let process = job.process.clone();
                     async move {
                         let killed_now = process::kill_group(&process).is_ok_and(|sent| sent);
@@ -363,45 +450,66 @@ impl JobMonitor {
                             }
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                        JobEnding::Exited {
-                            exit_code: None,
-                            timed_out,
-                            killed,
-                            by_user: by_user.load(Ordering::SeqCst),
-                            tail: String::new(),
-                            output: None,
-                            notes: if killed_now || process::liveness(&process) != Liveness::Running
-                            {
-                                Vec::new()
-                            } else {
-                                vec!["Its process group could not be signaled.".into()]
-                            },
+                        if killed_now || process::liveness(&process) != Liveness::Running {
+                            Vec::new()
+                        } else {
+                            vec!["Its process group could not be signaled.".to_owned()]
                         }
                     }
                 };
-                let ending = loop {
+                let spooled = |spool: &Option<Spool>| {
+                    spool
+                        .as_ref()
+                        .is_none_or(|spool| spool.complete().unwrap_or(true))
+                };
+                let (timed_out, killed, mut notes) = loop {
                     tokio::select! {
                         () = release.cancelled() => return,
-                        () = kill.cancelled() => break stop(false, true).await,
+                        () = kill.cancelled() => break (false, true, stop().await),
                         () = tokio::time::sleep(poll) => {}
                     }
+                    // It ended, perhaps while no daemon watched it, once
+                    // every process that shared its output closed it.
+                    let ended = !matches!(
+                        process::liveness(&job.process),
+                        Liveness::Running | Liveness::Unknown(_)
+                    );
+                    if ended && spooled(&spool) {
+                        break (false, false, Vec::new());
+                    }
                     if crate::now_ms() >= job.timeout_at {
-                        break stop(true, false).await;
+                        break (true, false, stop().await);
                     }
-                    match process::liveness(&job.process) {
-                        Liveness::Running | Liveness::Unknown(_) => {}
-                        Liveness::Exited | Liveness::Reused | Liveness::Rebooted => {
-                            break JobEnding::Exited {
-                                exit_code: None,
-                                timed_out: false,
-                                killed: false,
-                                by_user: false,
-                                tail: String::new(),
-                                output: None,
-                                notes: Vec::new(),
-                            };
-                        }
+                    if spool
+                        .as_ref()
+                        .is_some_and(|spool| spool.len().is_ok_and(|length| length >= limit))
+                    {
+                        let mut notes = stop().await;
+                        notes.push(
+                            "The command reached its output capture limit and its process group was stopped.".to_owned(),
+                        );
+                        break (false, false, notes);
                     }
+                };
+                for _ in 0..25 {
+                    if spooled(&spool) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let output = match spool {
+                    Some(mut spool) => spool.output(&*artifacts, limit, JOB_TAIL_BYTES),
+                    None => SpooledOutput::default(),
+                };
+                notes.extend(output.notes);
+                let ending = JobEnding::Exited {
+                    exit_code: None,
+                    timed_out,
+                    killed,
+                    by_user: killed && by_user.load(Ordering::SeqCst),
+                    tail: output.tail,
+                    output: output.output,
+                    notes,
                 };
                 monitor.report(job.id, ending, &release).await;
             },
@@ -461,6 +569,7 @@ impl JobMonitor {
         })
         .await;
         if recorded {
+            let _ = std::fs::remove_file(self.spool_path(id));
             // The job holds its directory no longer; the scheduler starts
             // what waited for it, and the turn the notice wakes.
             if let Some(tracked) = self.jobs.lock().expect("job table").get_mut(&id) {
@@ -470,6 +579,15 @@ impl JobMonitor {
             self.signal.notify_one();
         }
     }
+}
+
+/// Create `directory`, readable by its owner only, unless it exists.
+fn create_private_dir(directory: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
 }
 
 /// Where a job of `session` runs: the session's directory, and whether it

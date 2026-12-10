@@ -10,13 +10,15 @@ pub mod process;
 mod search;
 mod shell;
 mod shell_guard;
+mod spool;
 
 pub(crate) use common::*;
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
 pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
-pub use shell::{BackgroundJob, JobEnd};
+pub use shell::{BackgroundJob, JOB_TAIL_BYTES, JobEnd, SpooledJob};
 pub use shell_guard::run_shell_guard;
+pub use spool::{JOB_SPOOL_COMMAND, Spool, SpooledOutput, run_job_spool};
 
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};
