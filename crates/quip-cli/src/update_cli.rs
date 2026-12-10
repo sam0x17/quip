@@ -9,7 +9,7 @@ use quip_runtime::{
 };
 use std::{
     fs::{self, File, Metadata},
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
@@ -147,6 +147,9 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
                     && let Some(notice) = capacity_notice(&paths)
                 {
                     eprintln!("{notice}");
+                    if io::stdin().is_terminal() && io::stderr().is_terminal() && offer_probe()? {
+                        crate::probe_cli::run(&paths, &Default::default()).await?;
+                    }
                 }
                 return Ok(());
             }
@@ -182,6 +185,16 @@ fn capacity_notice(paths: &RuntimePaths) -> Option<String> {
         .ok()?
         .settings;
     CapacityView::read(&settings, &paths.state, &paths.config)?.update_notice()
+}
+
+/// Ask at a terminal whether to measure now.
+fn offer_probe() -> io::Result<bool> {
+    use std::io::Write;
+    eprint!("Run `quip probe` now? [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 async fn discover(

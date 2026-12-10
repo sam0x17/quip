@@ -188,7 +188,7 @@ enum Action {
     },
     /// Install and start managed inference on Apple Silicon or an NVIDIA RTX 4090.
     Setup(setup_cli::SetupArgs),
-    /// Plan this host's model capacity: quantization, instances and context.
+    /// Measure this host's model capacity, or plan it with --plan.
     Probe(probe_cli::ProbeArgs),
     /// Inspect and update global settings.
     Settings {
@@ -225,6 +225,9 @@ enum Action {
         /// Print the diagnostic report as JSON.
         #[arg(long)]
         json: bool,
+        /// Run `quip probe` with its defaults first, then the full report.
+        #[arg(long)]
+        probe: bool,
     },
     /// Manage persistent sessions.
     Session {
@@ -427,6 +430,10 @@ fn main() {
         if error.is::<doctor_cli::ChecksFailed>() {
             std::process::exit(1);
         }
+        // The probe command said how its run ended.
+        if let Some(exit) = error.downcast_ref::<probe_cli::ProbeExit>() {
+            std::process::exit(exit.0);
+        }
         eprintln!("quip: {}", terminal_safe(&error.to_string()));
         let code = if let Some(error) = error.downcast_ref::<print::PrintExitError>() {
             i32::from(error.exit_code())
@@ -546,9 +553,19 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             daemon_cli::run(paths, DaemonAction::Restart { force }).await?
         }
         Action::Engine { command } => engine_cli::run(paths, command).await?,
-        Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
+        Action::Doctor { json, probe } => {
+            let probed = if probe {
+                probe_cli::before_doctor(&paths).await
+            } else {
+                0
+            };
+            doctor_cli::run(&paths, json).await?;
+            if probed != 0 {
+                return Err(probe_cli::ProbeExit(probed).into());
+            }
+        }
         Action::Setup(args) => setup_cli::run(paths, args).await?,
-        Action::Probe(args) => probe_cli::run(&paths, &args)?,
+        Action::Probe(args) => probe_cli::run(&paths, &args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
         Action::Extension { command } => extension_cli::run(paths, command).await?,

@@ -1,4 +1,7 @@
-use quip_runtime::{ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore};
+use quip_runtime::{
+    ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+    settings::ManagedLlamaSettings,
+};
 use serde_json::Value;
 use std::{
     path::Path,
@@ -120,13 +123,44 @@ fn probe_plan_reports_this_host_without_a_daemon_or_engine() {
     // Planning creates no state, settings or daemon files.
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
 
-    // This release does not measure, and says how to plan instead.
-    let output = quip(root.path(), &["probe"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("run `quip probe --plan`"));
-    let output = quip(root.path(), &["probe", "--json"]);
+    // A measurement needs the daemon, and says how to start it.
+    for args in [&["probe"][..], &["probe", "--json"], &["probe", "--status"]] {
+        let output = quip(root.path(), args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("the daemon is not running; start it with `quip start`"),
+            "{output:?}"
+        );
+    }
+    // Conflicting flags are a usage error.
+    let output = quip(root.path(), &["probe", "--plan", "--dry-run"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+/// Managed llama.cpp runs one instance with one slot, so `--instances-only`
+/// reports the bound and measures nothing, without a daemon.
+#[test]
+fn instances_only_reports_the_linux_bound_and_exits_0() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    SettingsStore::open(root.path().join("config"))
+        .unwrap()
+        .initialize(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+            ..Settings::default()
+        })
+        .unwrap();
+    let output = quip(root.path(), &["probe", "--instances-only"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Instances: 1. "), "{text}");
+    let output = quip(root.path(), &["probe", "--instances-only", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["instances"], 1);
+    assert_eq!(report["recommended_instances"], 1);
+    assert!(!root.path().join("state").exists());
 }
 
 #[test]

@@ -1,55 +1,983 @@
-//! `quip probe`: what a capacity probe would decide on this host.
+//! `quip probe`: measure this host's model capacity through the daemon, or
+//! plan it without one (design section 7.2).
+//!
+//! A probe runs inside the daemon as an engine transition. This command
+//! starts, follows, cancels or reports it over the capacity protocol and
+//! prints its progress: a spinner at a terminal, `probe:` lines otherwise,
+//! or JSON lines with `--json`. The exit status says how the run ended: 0
+//! applied, a dry run or a declined proposal, 3 deferred, 4 cancelled and 1
+//! failed.
 
+use crate::capacity_view::{CapacityView, clock, phase_label};
 use clap::Args;
 use quip_runtime::{
-    RuntimePaths, Settings, SettingsError, SettingsStore,
+    Client, RuntimeError, RuntimePaths, Settings, SettingsError, SettingsStore,
     capacity::{
+        CapacityTarget, ProbeMeasurements, ReceiptLookup, grouped,
         host::{EligibilityOptions, HostFacts, NvidiaSmi},
         plan::{PlanContext, ProbePlan},
+        read_probe_run,
     },
-    engine::runs_managed_llama,
+    engine::{EngineIntent, read_engine_intent, runs_managed_llama},
+    service::{ServiceManager, ServiceSpec, SystemCommandRunner},
+};
+use quip_types::{
+    CapacityApplyRequest, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun,
+    CapacityScope, CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, ClientAction,
+    ErrorCode, ServerResult,
+};
+use std::{
+    collections::HashSet,
+    future::Future,
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Args)]
+/// How often a follower asks the daemon for the run.
+const POLL: Duration = Duration::from_millis(500);
+/// How often an unchanged step is repeated as a `probe:` line.
+const LINE_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a run's measurements stay reusable, as `--resume` says.
+const RESUME_DAYS: u64 = 7;
+
+#[derive(Args, Clone, Debug, Default)]
 pub(crate) struct ProbeArgs {
+    /// Re-measure the context ceiling only, at the instance count production
+    /// runs.
+    #[arg(long, conflicts_with = "instances_only")]
+    context_only: bool,
+    /// Recompute the instance recommendation and measure only when an
+    /// automatic count would change. On Linux, report the one-instance bound.
+    #[arg(long, conflicts_with_all = ["dry_run", "include_offload", "resume"])]
+    instances_only: bool,
     /// Print the host facts, eligibility, receipt state, pins and predicted
     /// decision without starting the daemon or an engine.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = [
+        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
+        "at_turn_boundary", "at_request_boundary", "wait", "resume", "cancel", "status", "yes",
+        "unpin",
+    ])]
     plan: bool,
-    /// Print the plan as JSON.
-    #[arg(long, requires = "plan")]
+    /// Measure and keep the result as a candidate for `--apply` without
+    /// applying it. The model still stops while it is measured.
+    #[arg(long)]
+    dry_run: bool,
+    /// Apply the candidate a dry run kept, while it still matches this host
+    /// and profile.
+    #[arg(long, value_name = "RUN", conflicts_with_all = [
+        "context_only", "instances_only", "dry_run", "include_offload", "resume",
+    ])]
+    apply: Option<String>,
+    /// Also validate PLE SSD offload on a Mac when the settings do not pin
+    /// it.
+    #[arg(long)]
+    include_offload: bool,
+    /// Start only once no turn runs and no inference is active.
+    #[arg(long, conflicts_with_all = ["at_turn_boundary", "at_request_boundary"])]
+    when_idle: bool,
+    /// Hold new turns and let running ones finish first (the default).
+    #[arg(long, conflicts_with = "at_request_boundary")]
+    at_turn_boundary: bool,
+    /// Start once in-flight model requests finish; a running turn's next
+    /// request waits for the probe.
+    #[arg(long)]
+    at_request_boundary: bool,
+    /// How long to wait for running work before deferring, such as 90s,
+    /// 10m or 1h (default 10m, at most 1h).
+    #[arg(long, value_name = "DURATION", value_parser = parse_wait)]
+    wait: Option<u64>,
+    /// Reuse the last run's load and calibration from the past 7 days, and
+    /// fail if there is none.
+    #[arg(long)]
+    resume: bool,
+    /// Cancel the running probe; production comes back with its limits.
+    #[arg(long, conflicts_with_all = [
+        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
+        "at_turn_boundary", "at_request_boundary", "wait", "resume", "status", "yes", "unpin",
+    ])]
+    cancel: bool,
+    /// Print the capacity in use and the latest run.
+    #[arg(long, conflicts_with_all = [
+        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
+        "at_turn_boundary", "at_request_boundary", "wait", "resume", "yes", "unpin",
+    ])]
+    status: bool,
+    /// Accept a proposal, such as removing a historical pin, without asking.
+    #[arg(long)]
+    yes: bool,
+    /// Print status events as JSON lines and the final status as the last
+    /// line; with --plan, print the plan as JSON.
+    #[arg(long)]
     json: bool,
+    /// Remove pins earlier setups wrote, so the probe chooses: an explicit
+    /// context_tokens of 8192 or 32768, or one equal to the measurement, and
+    /// a Mac's instances = 1.
+    #[arg(long, conflicts_with_all = [
+        "context_only", "instances_only", "dry_run", "apply", "include_offload", "when_idle",
+        "at_turn_boundary", "at_request_boundary", "wait", "resume",
+    ])]
+    unpin: bool,
 }
 
-pub(crate) fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
-    if !args.plan {
-        return Err("this release plans capacity but does not measure it yet; \
-                    run `quip probe --plan`"
-            .into());
-    }
-    let settings = match SettingsStore::open(&paths.config)?.load() {
-        Ok(snapshot) => snapshot.settings,
-        Err(SettingsError::Missing) => Settings::default(),
-        Err(error) => return Err(error.into()),
+/// `90`, `90s`, `10m` or `1h`, in seconds, at most an hour.
+fn parse_wait(text: &str) -> std::result::Result<u64, String> {
+    let (number, unit) = match text.find(|ch: char| !ch.is_ascii_digit()) {
+        Some(index) => text.split_at(index),
+        None => (text, "s"),
     };
+    let scale = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return Err("use seconds, minutes or hours, such as 90s, 10m or 1h".into()),
+    };
+    let seconds = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(scale))
+        .ok_or("use a whole number, such as 90s, 10m or 1h")?;
+    if seconds == 0 || seconds > 3600 {
+        return Err("wait from 1 second to 1 hour".into());
+    }
+    Ok(seconds)
+}
+
+/// How a probe command ended, as its exit status. The command has already
+/// said why.
+#[derive(Debug)]
+pub(crate) struct ProbeExit(pub(crate) i32);
+
+impl std::fmt::Display for ProbeExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the probe ended with status {}", self.0)
+    }
+}
+
+impl std::error::Error for ProbeExit {}
+
+/// The exit status for a run that ended in `phase`.
+pub(crate) fn exit_code(phase: CapacityPhase) -> i32 {
+    match phase {
+        CapacityPhase::Applied | CapacityPhase::Proposed => 0,
+        CapacityPhase::Deferred => 3,
+        CapacityPhase::Cancelled => 4,
+        _ => 1,
+    }
+}
+
+fn finish(code: i32) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(ProbeExit(code).into())
+    }
+}
+
+pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
+    if args.plan {
+        return print_plan(paths, args.json);
+    }
+    if args.unpin {
+        return unpin(paths, args).await;
+    }
+    if args.instances_only && !instances_need_probe(paths, args.json)? {
+        return Ok(());
+    }
+    if args.resume {
+        check_resumable(paths)?;
+    }
+    let mut client = DaemonCapacity(connect(paths).await?);
+    let terminal = !args.json && io::stdout().is_terminal() && io::stderr().is_terminal();
+    let mut output = Output::new(args.json, terminal);
+    if args.status {
+        let status = client.request(CapacityCommand::Status).await?;
+        output.status(&status)?;
+        return Ok(());
+    }
+    if !args.json
+        && !args.cancel
+        && let Ok(EngineIntent::Inhibited) = read_engine_intent(&paths.state)
+    {
+        output.line(
+            "The engine is stopped (quip engine stop). The probe runs its own engines and \
+             leaves production stopped; the result applies at the next `quip engine start`.",
+        )?;
+    }
+    let ended = follow_command(&mut client, args, &mut output, SystemClock, ctrl_c()).await?;
+    let Some(status) = ended else {
+        return Ok(());
+    };
+    let run = status.run.as_ref();
+    // `--cancel` succeeded once the run has ended, however it ended.
+    let code = if args.cancel {
+        0
+    } else {
+        run.map_or(1, |run| exit_code(run.phase))
+    };
+    if let Some(proposal) = run.and_then(|run| run.proposal.clone())
+        && !args.json
+    {
+        output.line(&proposal)?;
+        if args.yes || (terminal && confirm("Remove the pin now?")?) {
+            unpin(
+                paths,
+                &ProbeArgs {
+                    yes: true,
+                    ..ProbeArgs::default()
+                },
+            )
+            .await?;
+        } else {
+            output.line("Run `quip probe --unpin` to let the probe choose.")?;
+        }
+    }
+    finish(code)
+}
+
+/// `quip doctor --probe`: a probe with the defaults, then the doctor.
+pub(crate) async fn before_doctor(paths: &RuntimePaths) -> i32 {
+    match run(paths, &ProbeArgs::default()).await {
+        Ok(()) => 0,
+        Err(error) => match error.downcast_ref::<ProbeExit>() {
+            Some(exit) => exit.0,
+            None => {
+                eprintln!("quip: probe: {}", crate::terminal_safe(&error.to_string()));
+                1
+            }
+        },
+    }
+}
+
+async fn connect(paths: &RuntimePaths) -> Result<Client> {
+    match Client::connect(paths).await {
+        Ok(client) => Ok(client),
+        Err(RuntimeError::Io(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Err(
+                "the daemon is not running; start it with `quip start`, then run `quip probe` \
+                 again"
+                    .into(),
+            )
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn load_settings(paths: &RuntimePaths) -> Result<Settings> {
+    match SettingsStore::open(&paths.config)?.load() {
+        Ok(snapshot) => Ok(snapshot.settings),
+        Err(SettingsError::Missing) => Ok(Settings::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn build_plan(paths: &RuntimePaths, settings: &Settings) -> ProbePlan {
     // The plan shows these facts and looks up receipts with them.
     let facts = HostFacts::detect();
     let gpus = NvidiaSmi::system();
-    let plan = ProbePlan::build(&PlanContext {
-        settings: &settings,
+    ProbePlan::build(&PlanContext {
+        settings,
         state_dir: &paths.state,
         config_dir: &paths.config,
         facts: &facts,
         gpus: &gpus,
         options: EligibilityOptions::default(),
         quip_process: &|pid| runs_managed_llama(&paths.state, pid),
-    });
-    if args.json {
+    })
+}
+
+fn print_plan(paths: &RuntimePaths, json: bool) -> Result<()> {
+    let settings = load_settings(paths)?;
+    let plan = build_plan(paths, &settings);
+    if json {
         println!("{}", serde_json::to_string_pretty(&plan)?);
     } else {
         print!("{}", plan.render());
     }
     Ok(())
 }
+
+/// `--instances-only` before any daemon: whether a probe must validate a
+/// new automatic count. Linux reports its bound of one instance, a pinned
+/// count reports the recommendation and how to unpin, and an unchanged
+/// automatic count needs nothing.
+fn instances_need_probe(paths: &RuntimePaths, json: bool) -> Result<bool> {
+    let settings = load_settings(paths)?;
+    let plan = build_plan(paths, &settings);
+    let Some(view) = CapacityView::read(&settings, &paths.state, &paths.config) else {
+        return Err("no managed backend is saved; run `quip setup` first".into());
+    };
+    if !view.managed() {
+        return Err("an external endpoint keeps its configured context and is not probed".into());
+    }
+    let recommended = plan.prediction.instances;
+    let current = view.capacity.instances;
+    let (message, probe) = if view.target.profile.backend != "omlx" {
+        let why = plan.prediction.reasons.first().cloned().unwrap_or_else(|| {
+            "managed llama.cpp runs one instance with one inference slot".into()
+        });
+        (format!("Instances: 1. {why}"), false)
+    } else if let Some(pin) = view.pins.instances {
+        (
+            format!(
+                "Recommended instances: {recommended}; your saved setting pins {pin}. Run \
+                 `quip probe --unpin` to let the probe choose."
+            ),
+            false,
+        )
+    } else if recommended == current {
+        (
+            format!("Instances: {current} (automatic), as recommended; nothing to measure."),
+            false,
+        )
+    } else {
+        (
+            format!(
+                "Recommended instances: {recommended}, production runs {current}; measuring the \
+                 context for the new count."
+            ),
+            true,
+        )
+    };
+    if json {
+        if !probe {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "instances": current,
+                    "recommended_instances": recommended,
+                    "pinned": view.pins.instances,
+                    "detail": message,
+                })
+            );
+        }
+    } else {
+        println!("{message}");
+    }
+    Ok(probe)
+}
+
+/// `--resume` is strict: the last run must have kept a load and calibration
+/// of this profile from the last week.
+fn check_resumable(paths: &RuntimePaths) -> Result<()> {
+    let settings = load_settings(paths)?;
+    let target = CapacityTarget::for_installation(&settings, &paths.config)
+        .ok_or("no managed backend is saved; run `quip setup` first")?;
+    let run = read_probe_run(&paths.state)?;
+    let reusable = run
+        .as_ref()
+        .and_then(|run| run.measurements.as_ref())
+        .is_some_and(|measurements: &ProbeMeasurements| {
+            measurements.reusable_for(&target.profile, quip_runtime::now_ms())
+        });
+    if reusable {
+        Ok(())
+    } else {
+        Err(format!(
+            "nothing to resume: no load and calibration of this profile from the last \
+             {RESUME_DAYS} days; run `quip probe`"
+        )
+        .into())
+    }
+}
+
+/// The capacity protocol, as a follower uses it.
+pub(crate) trait CapacityClient {
+    fn request(
+        &mut self,
+        command: CapacityCommand,
+    ) -> impl Future<Output = Result<CapacityStatus>> + Send;
+}
+
+struct DaemonCapacity(Client);
+
+impl CapacityClient for DaemonCapacity {
+    async fn request(&mut self, command: CapacityCommand) -> Result<CapacityStatus> {
+        match self
+            .0
+            .request(ClientAction::Capacity(Box::new(command)))
+            .await
+        {
+            Ok(ServerResult::Capacity(status)) => Ok(*status),
+            Ok(_) => Err("the daemon answered a capacity request with something else".into()),
+            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::NotFound => {
+                Err(error.message.into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Time as a follower sees it.
+pub(crate) trait Clock {
+    fn now(&self) -> Duration;
+    fn sleep(&mut self, duration: Duration) -> impl Future<Output = ()> + Send;
+}
+
+struct SystemClock;
+
+static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        START.elapsed()
+    }
+
+    async fn sleep(&mut self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The request `args` asks for.
+fn start_command(args: &ProbeArgs) -> CapacityCommand {
+    let start = if args.when_idle {
+        CapacityStart::Idle
+    } else if args.at_request_boundary {
+        CapacityStart::RequestBoundary
+    } else {
+        CapacityStart::TurnBoundary
+    };
+    match &args.apply {
+        Some(run_id) => CapacityCommand::Apply(CapacityApplyRequest {
+            run_id: run_id.clone(),
+            start,
+            wait_seconds: args.wait,
+        }),
+        None => CapacityCommand::Start(CapacityProbeRequest {
+            scope: if args.context_only {
+                CapacityScope::ContextOnly
+            } else {
+                CapacityScope::Full
+            },
+            start,
+            dry_run: args.dry_run,
+            wait_seconds: args.wait,
+            include_offload: args.include_offload,
+            trigger: CapacityTrigger::Explicit,
+        }),
+    }
+}
+
+fn active(run: &CapacityRun) -> bool {
+    !run.phase.is_finished()
+}
+
+/// Start, apply or cancel what `args` asks for and follow the run until it
+/// ends, cancelling it when `interrupt` resolves. Returns the final status,
+/// or `None` when `--cancel` found nothing running.
+pub(crate) async fn follow_command(
+    client: &mut impl CapacityClient,
+    args: &ProbeArgs,
+    output: &mut Output,
+    mut clock: impl Clock,
+    interrupt: impl Future<Output = ()>,
+) -> Result<Option<CapacityStatus>> {
+    output.dry_run = args.dry_run;
+    let current = client.request(CapacityCommand::Status).await?;
+    let running = current.run.as_ref().filter(|run| active(run)).cloned();
+    let (run_id, before) = if args.cancel {
+        let Some(run) = running else {
+            output.line("No probe is running.")?;
+            output.status(&current)?;
+            return Ok(None);
+        };
+        let status = client.request(CapacityCommand::Cancel).await?;
+        output.line(&format!("Cancelling probe run {}.", run.run_id))?;
+        output.event(&status, clock.now())?;
+        (run.run_id, current.current)
+    } else if let Some(run) = running {
+        output.line(&format!(
+            "A probe is already running (run {}); showing its progress.",
+            run.run_id
+        ))?;
+        (run.run_id, current.current)
+    } else {
+        let status = client.request(start_command(args)).await?;
+        let run = status
+            .run
+            .clone()
+            .ok_or("the daemon started no probe run")?;
+        output.started(&status)?;
+        output.event(&status, clock.now())?;
+        (run.run_id, status.current)
+    };
+    let mut interrupt = std::pin::pin!(interrupt);
+    let mut cancelled = args.cancel;
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut interrupt, if !cancelled => {
+                cancelled = true;
+                output.line("Cancelling the probe; production comes back with its limits.")?;
+                client.request(CapacityCommand::Cancel).await?;
+            }
+            () = clock.sleep(POLL) => {}
+        }
+        let status = client.request(CapacityCommand::Status).await?;
+        let Some(run) = status.run.as_ref() else {
+            return Err("the daemon no longer reports the probe run".into());
+        };
+        if run.run_id != run_id {
+            return Err(format!(
+                "probe run {run_id} ended and run {} started; see `quip probe --status`",
+                run.run_id
+            )
+            .into());
+        }
+        output.event(&status, clock.now())?;
+        if run.phase.is_finished() {
+            output.finished(&status, before.as_ref())?;
+            return Ok(Some(status));
+        }
+    }
+}
+
+/// Where a follower writes: JSON lines, `probe:` lines, or a spinner.
+pub(crate) struct Output {
+    mode: Mode,
+    writer: Box<dyn Write + Send>,
+    /// The last line's phase, step and detail, and when it was written.
+    last: Option<((CapacityPhase, u32, String), Duration)>,
+    notices: HashSet<String>,
+    /// The JSON of the last event written.
+    last_event: Option<String>,
+    spinner: Option<indicatif::ProgressBar>,
+    /// The run keeps a candidate for `--apply`.
+    dry_run: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Json,
+    Lines,
+    Terminal,
+}
+
+impl Output {
+    fn new(json: bool, terminal: bool) -> Self {
+        let mode = if json {
+            Mode::Json
+        } else if terminal {
+            Mode::Terminal
+        } else {
+            Mode::Lines
+        };
+        Self::to(mode, Box::new(io::stdout()))
+    }
+
+    fn to(mode: Mode, writer: Box<dyn Write + Send>) -> Self {
+        Self {
+            mode,
+            writer,
+            last: None,
+            notices: HashSet::new(),
+            last_event: None,
+            spinner: None,
+            dry_run: false,
+        }
+    }
+
+    /// A message for people; JSON output leaves it out.
+    fn line(&mut self, text: &str) -> io::Result<()> {
+        match self.mode {
+            Mode::Json => Ok(()),
+            Mode::Lines => writeln!(self.writer, "probe: {text}"),
+            Mode::Terminal => {
+                if let Some(spinner) = &self.spinner {
+                    spinner.println(text);
+                    Ok(())
+                } else {
+                    writeln!(self.writer, "{text}")
+                }
+            }
+        }
+    }
+
+    /// The final status line of `--status` and `--json`.
+    fn status(&mut self, status: &CapacityStatus) -> io::Result<()> {
+        match self.mode {
+            Mode::Json => writeln!(self.writer, "{}", serde_json::to_string(status)?),
+            _ => {
+                let mut text = match &status.current {
+                    Some(current) => format!("Capacity: {}", summary_text(current)),
+                    None => "Capacity: no daemon-owned inference engine".into(),
+                };
+                match &status.run {
+                    Some(run) if active(run) => {
+                        text.push_str(&format!(
+                            "\nProbe run {}: {}",
+                            run.run_id,
+                            crate::capacity_view::running(run)
+                        ));
+                    }
+                    Some(run) => text.push_str(&format!(
+                        "\nLast probe run {}: {}{}",
+                        run.run_id,
+                        phase_label(run.phase),
+                        run.detail
+                            .as_deref()
+                            .map(|detail| format!(", {detail}"))
+                            .unwrap_or_default()
+                    )),
+                    None => text.push_str("\nNo probe has run."),
+                }
+                writeln!(self.writer, "{text}")
+            }
+        }
+    }
+
+    fn started(&mut self, status: &CapacityStatus) -> io::Result<()> {
+        let Some(run) = &status.run else {
+            return Ok(());
+        };
+        let keeps = status
+            .current
+            .as_ref()
+            .map(|current| {
+                format!(
+                    "; Ctrl-C keeps the current {}-token limit",
+                    grouped(current.context_tokens)
+                )
+            })
+            .unwrap_or_default();
+        self.line(&format!(
+            "Probing model capacity (run {}). The model stops while it is measured{keeps}.",
+            run.run_id
+        ))?;
+        if self.mode == Mode::Terminal {
+            let spinner = indicatif::ProgressBar::new_spinner();
+            spinner.set_draw_target(indicatif::ProgressDrawTarget::stderr_with_hz(8));
+            spinner.enable_steady_tick(Duration::from_millis(120));
+            self.spinner = Some(spinner);
+        }
+        Ok(())
+    }
+
+    /// One poll's status: a JSON line when it changed, a `probe:` line when
+    /// the step changed or [`LINE_INTERVAL`] passed, or the spinner.
+    fn event(&mut self, status: &CapacityStatus, now: Duration) -> io::Result<()> {
+        let Some(run) = &status.run else {
+            return Ok(());
+        };
+        if self.mode == Mode::Json {
+            let mut run = run.clone();
+            // Only the run's content, not the time of the poll, makes an
+            // event.
+            run.updated_at = 0;
+            let key = serde_json::to_string(&run)?;
+            if self.last_event.as_ref() != Some(&key) {
+                let line = serde_json::json!({"event": "run", "run": status.run});
+                writeln!(self.writer, "{line}")?;
+                self.last_event = Some(key);
+            }
+            return Ok(());
+        }
+        if let Some(notice) = run
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.notice.clone())
+            && self.notices.insert(notice.clone())
+        {
+            self.line(&notice)?;
+        }
+        if run.phase.is_finished() {
+            return Ok(());
+        }
+        let key = (
+            run.phase,
+            run.progress.as_ref().map_or(0, |progress| progress.step),
+            run.progress
+                .as_ref()
+                .map_or_else(String::new, |progress| progress.detail.clone()),
+        );
+        let text = step_text(run);
+        if self.mode == Mode::Terminal {
+            if let Some(spinner) = &self.spinner {
+                if let Some((last, _)) = &self.last
+                    && *last != key
+                    && !last.2.is_empty()
+                {
+                    spinner.println(format!("  ok  {}", last.2));
+                }
+                spinner.set_message(text);
+            }
+            self.last = Some((key, now));
+            return Ok(());
+        }
+        let due = match &self.last {
+            None => true,
+            Some((last, at)) => {
+                *last != key
+                    || (run
+                        .progress
+                        .as_ref()
+                        .is_some_and(|p| p.eta_seconds.is_some())
+                        && now.saturating_sub(*at) >= LINE_INTERVAL)
+            }
+        };
+        if due {
+            self.line(&text)?;
+            self.last = Some((key, now));
+        }
+        Ok(())
+    }
+
+    /// The run's end: before and after, or why nothing changed.
+    fn finished(
+        &mut self,
+        status: &CapacityStatus,
+        before: Option<&CapacitySummary>,
+    ) -> io::Result<()> {
+        if let Some(spinner) = self.spinner.take() {
+            spinner.finish_and_clear();
+        }
+        if self.mode == Mode::Json {
+            return writeln!(self.writer, "{}", serde_json::to_string(status)?);
+        }
+        let Some(run) = &status.run else {
+            return Ok(());
+        };
+        let detail = run.detail.as_deref().unwrap_or("no detail");
+        let before = run.before.as_ref().or(before);
+        match run.phase {
+            CapacityPhase::Applied => {
+                let after = run.after.as_ref().or(status.current.as_ref());
+                if let Some(after) = after {
+                    let was = before
+                        .map(|before| {
+                            format!(
+                                "; was {} ({})",
+                                grouped(before.context_tokens),
+                                before.reason
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.line(&format!(
+                        "Context ceiling: {} tokens ({}){was}.",
+                        grouped(after.context_tokens),
+                        after.reason
+                    ))?;
+                    self.line(&format!("Instances: {}.", after.instances))?;
+                } else {
+                    self.line(&format!("Applied: {detail}."))?;
+                }
+                if run.applies_at_next_start {
+                    self.line("It applies at the next `quip engine start`.")?;
+                }
+            }
+            CapacityPhase::Proposed if self.dry_run => {
+                self.line(&format!("Dry run {}: {detail}.", run.run_id))?;
+                self.line(&format!(
+                    "Apply it within 7 days with `quip probe --apply {}`.",
+                    run.run_id
+                ))?;
+            }
+            CapacityPhase::Proposed => {
+                self.line(&format!("Nothing applied: {detail}."))?;
+            }
+            CapacityPhase::Deferred => {
+                let why = run
+                    .deferred
+                    .as_deref()
+                    .map(|reason| format!(" ({})", reason.replace('_', " ")))
+                    .unwrap_or_default();
+                self.line(&format!(
+                    "The probe was deferred{why}: {detail}. Nothing changed; run `quip probe` \
+                     again later."
+                ))?;
+            }
+            CapacityPhase::Cancelled => {
+                self.line(&format!("The probe was cancelled: {detail}."))?;
+            }
+            phase => {
+                self.line(&format!("The probe {}: {detail}.", phase_label(phase)))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `step 5/5 validating 589,824 tokens (ETA 102 s)`, or the phase.
+fn step_text(run: &CapacityRun) -> String {
+    let Some(progress) = run
+        .progress
+        .as_ref()
+        .filter(|progress| !progress.detail.is_empty())
+    else {
+        return phase_label(run.phase).to_owned();
+    };
+    let mut detail = progress.detail.chars();
+    let detail: String = detail
+        .next()
+        .map(|first| first.to_lowercase().chain(detail).collect())
+        .unwrap_or_default();
+    let mut text = if progress.steps > 0 {
+        format!("step {}/{} {detail}", progress.step, progress.steps)
+    } else {
+        detail
+    };
+    if let Some(eta) = progress.eta_seconds {
+        text.push_str(&format!(" (ETA {})", clock(eta)));
+    }
+    text
+}
+
+fn summary_text(summary: &CapacitySummary) -> String {
+    format!(
+        "{} tokens ({}) · {} instance{}",
+        grouped(summary.context_tokens),
+        summary.reason,
+        summary.instances,
+        if summary.instances == 1 { "" } else { "s" }
+    )
+}
+
+fn confirm(question: &str) -> io::Result<bool> {
+    eprint!("{question} [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
+}
+
+/// A pin an earlier setup wrote, which `--unpin` removes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalPin {
+    /// The line as `settings.toml` holds it, such as `context_tokens = 32768`.
+    pub(crate) line: String,
+    pub(crate) why: &'static str,
+}
+
+/// The pins in `settings` that earlier setups wrote: llama.cpp's
+/// `context_tokens` of 8,192 or 32,768, or one equal to the matching
+/// measurement, and a Mac's `instances = 1`, which earlier releases always
+/// saved. Values a person typed look the same, so the command names each.
+pub(crate) fn historical_pins(settings: &Settings, lookup: &ReceiptLookup) -> Vec<HistoricalPin> {
+    let measured = match lookup {
+        ReceiptLookup::Matched(receipt) => Some(receipt.context_tokens),
+        _ => None,
+    };
+    let mut pins = Vec::new();
+    match &settings.execution {
+        quip_runtime::ExecutionSettings::ManagedLlamaCpp(managed) => {
+            if let Some(tokens) = managed.context_tokens {
+                let tokens = u64::from(tokens);
+                if tokens == 8_192 || tokens == 32_768 {
+                    pins.push(HistoricalPin {
+                        line: format!("context_tokens = {tokens}"),
+                        why: "an earlier setup's default",
+                    });
+                } else if Some(tokens) == measured {
+                    pins.push(HistoricalPin {
+                        line: format!("context_tokens = {tokens}"),
+                        why: "equal to the measurement",
+                    });
+                }
+            }
+        }
+        quip_runtime::ExecutionSettings::ManagedOmlx(managed)
+            if managed.instances.is_some_and(|count| count.get() == 1) =>
+        {
+            pins.push(HistoricalPin {
+                line: "instances = 1".into(),
+                why: "earlier releases always saved it",
+            });
+        }
+        _ => {}
+    }
+    pins
+}
+
+/// `settings` without the pins [`historical_pins`] names.
+pub(crate) fn without_historical_pins(settings: &Settings, lookup: &ReceiptLookup) -> Settings {
+    let pins = historical_pins(settings, lookup);
+    let mut settings = settings.clone();
+    for pin in &pins {
+        match &mut settings.execution {
+            quip_runtime::ExecutionSettings::ManagedLlamaCpp(managed)
+                if pin.line.starts_with("context_tokens") =>
+            {
+                managed.context_tokens = None;
+            }
+            quip_runtime::ExecutionSettings::ManagedOmlx(managed)
+                if pin.line.starts_with("instances") =>
+            {
+                managed.instances = None;
+            }
+            _ => {}
+        }
+    }
+    settings
+}
+
+/// `--unpin`: remove historical pins through the settings transaction, so
+/// a running service daemon applies them without a restart.
+async fn unpin(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
+    let store = SettingsStore::open(&paths.config)?;
+    let snapshot = store.load()?;
+    let lookup = CapacityTarget::for_installation(&snapshot.settings, &paths.config)
+        .map_or(ReceiptLookup::Missing, |target| target.lookup(&paths.state));
+    let pins = historical_pins(&snapshot.settings, &lookup);
+    if pins.is_empty() {
+        println!("No pins from earlier setups to remove.");
+        return Ok(());
+    }
+    println!("Removes from settings.toml:");
+    for pin in &pins {
+        println!("  {} ({})", pin.line, pin.why);
+    }
+    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    if !args.yes {
+        if !terminal {
+            return Err("pass --yes to remove these pins without a terminal".into());
+        }
+        if !confirm("Remove them?")? {
+            println!("Nothing changed.");
+            return Ok(());
+        }
+    }
+    let desired = without_historical_pins(&snapshot.settings, &lookup);
+    let daemon = match Client::connect(paths).await {
+        Ok(mut client) => quip_runtime::lifecycle_status(&mut client).await.ok(),
+        Err(_) => None,
+    };
+    match daemon.filter(|status| status.identity.service_id.is_some()) {
+        Some(status) => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("HOME is unset; a user service needs its home directory")?;
+            let spec = ServiceSpec::for_current_user(
+                paths.clone(),
+                status.identity.executable.clone(),
+                home,
+            )?;
+            let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
+            manager
+                .activate_settings(&snapshot.stamp, desired, &status.identity)
+                .await?;
+            println!("Removed. The daemon applied the settings; run `quip probe` to measure.");
+        }
+        None => {
+            store.update(&snapshot.stamp, desired)?;
+            println!("Removed. The settings apply when the daemon starts.");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
