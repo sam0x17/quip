@@ -459,3 +459,42 @@ async fn a_call_rechecks_access_before_starting_the_turns_process_again() {
         fixture.extensions.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_turn_keeps_a_process_another_scope_started_with_the_same_launch() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let first = fixture
+        .labelled(session, "same")
+        .run_command("fake", "report", "", &cancellation)
+        .await
+        .output;
+    assert!(first.starts_with("label=same pid="), "{first}");
+
+    // A turn whose binding has the same values, apart from a stale `PWD`
+    // that every launch replaces, lists and calls the tool in that process.
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    let environment = [
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (OsString::from("PWD"), OsString::from("/elsewhere")),
+        (OsString::from("QUIP_LABEL"), OsString::from("same")),
+    ];
+    let lease = lease();
+    let scope = fixture
+        .extensions
+        .scope(session, &cwd, &environment, false)
+        .unwrap();
+    let turn = TurnExtensions::new(scope, lease);
+    assert_eq!(turn.scope.definitions(lease, &cancellation).await.len(), 1);
+    let answered = turn
+        .scope
+        .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+        .await
+        .unwrap();
+    assert!(!answered.is_error, "{}", text(&answered));
+    assert_eq!(text(&answered), first);
+    assert_eq!(fixture.lines("starts"), 1);
+    drop(turn);
+    fixture.extensions.shutdown().await.unwrap();
+}

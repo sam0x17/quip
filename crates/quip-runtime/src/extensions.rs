@@ -143,6 +143,35 @@ struct Placement {
     environment: Vec<(OsString, OsString)>,
 }
 
+impl Placement {
+    /// A process's launch with this placement; `PWD` names the directory.
+    fn launch(&self, settings: &ExtensionSettings) -> ExtensionLaunch {
+        let mut environment: Vec<_> = without_pwd(&self.environment).cloned().collect();
+        environment.push((OsString::from("PWD"), self.cwd.clone().into_os_string()));
+        ExtensionLaunch {
+            executable: settings.command.clone(),
+            args: settings.args.iter().map(OsString::from).collect(),
+            cwd: self.cwd.clone(),
+            environment,
+            call_timeout: settings.timeout(),
+        }
+    }
+
+    /// Whether both placements give a process the same launch. Neither
+    /// environment is copied, so this is cheap enough for every request.
+    fn launches_like(self: &Arc<Self>, other: &Arc<Self>) -> bool {
+        Arc::ptr_eq(self, other)
+            || (self.cwd == other.cwd
+                && without_pwd(&self.environment).eq(without_pwd(&other.environment)))
+    }
+}
+
+fn without_pwd(
+    environment: &[(OsString, OsString)],
+) -> impl Iterator<Item = &(OsString, OsString)> {
+    environment.iter().filter(|(key, _)| key != "PWD")
+}
+
 #[derive(Default)]
 struct Slot {
     open: Mutex<Option<Open>>,
@@ -213,6 +242,8 @@ impl Slot {
 
 struct Open {
     extension: DiscoveredExtension,
+    /// The placement the session's launch was built from.
+    placement: Arc<Placement>,
     session: ExtensionSession,
     last_used: Instant,
     _admission: OwnedSemaphorePermit,
@@ -628,27 +659,6 @@ impl ChatScope {
         self.chat.pinned().unwrap_or_else(|| self.placement.clone())
     }
 
-    fn launch(&self, settings: &ExtensionSettings) -> ExtensionLaunch {
-        let placement = self.placement();
-        let mut environment: Vec<_> = placement
-            .environment
-            .iter()
-            .filter(|(key, _)| key != "PWD")
-            .cloned()
-            .collect();
-        environment.push((
-            OsString::from("PWD"),
-            placement.cwd.clone().into_os_string(),
-        ));
-        ExtensionLaunch {
-            executable: settings.command.clone(),
-            args: settings.args.iter().map(OsString::from).collect(),
-            cwd: placement.cwd.clone(),
-            environment,
-            call_timeout: settings.timeout(),
-        }
-    }
-
     fn record(
         &self,
         extension: &DiscoveredExtension,
@@ -719,9 +729,9 @@ impl ChatScope {
         extension: &DiscoveredExtension,
         cancellation: &Cancellation,
     ) -> std::result::Result<Guard<'a>, String> {
-        let launch = self.launch(&extension.settings);
+        let placement = self.placement();
         let replace = open.as_ref().is_some_and(|entry| {
-            entry.extension != *extension || entry.session.launch() != &launch
+            entry.extension != *extension || !entry.placement.launches_like(&placement)
         });
         if replace && let Some(mut previous) = open.take() {
             slot.clear();
@@ -733,11 +743,13 @@ impl ChatScope {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| "extension process limit reached".to_owned())?;
+            let launch = placement.launch(&extension.settings);
             let session = ExtensionSession::new(extension.name.clone(), launch)
                 .map_err(|error| error.to_string())?;
             slot.clear();
             *open = Some(Open {
                 extension: extension.clone(),
+                placement,
                 session,
                 last_used: Instant::now(),
                 _admission: admission,
@@ -826,7 +838,7 @@ impl ChatScope {
         // turn's before the call reaches it. The settings may have changed
         // while the call waited for the slot, so access is checked again
         // before anything starts.
-        if entry.session.launch() != &self.launch(&extension.settings) {
+        if !entry.placement.launches_like(&self.placement()) {
             if !self.permitted(&extension) {
                 return refusal(ACCESS_CHANGED);
             }
