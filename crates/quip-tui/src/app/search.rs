@@ -8,7 +8,7 @@
 mod index;
 
 use super::scroll::Scroll;
-use crate::{app::render::truncate, editor::Editor, palette::role, terminal::windows_keybindings};
+use crate::{app::render::truncate, editor::Editor, keymap::Platform, palette::role};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use index::{Index, Key};
 use ratatui::{
@@ -41,7 +41,7 @@ pub(super) enum Command {
 
 /// `tui.altScreen.search`: Ctrl+Shift+F, or Ctrl+F with Windows key bindings.
 pub(super) fn toggle_key(key: KeyEvent) -> bool {
-    let expected = if windows_keybindings() {
+    let expected = if Platform::detect().wsl {
         KeyModifiers::CONTROL
     } else {
         KeyModifiers::CONTROL | KeyModifiers::SHIFT
@@ -74,7 +74,7 @@ pub(super) fn command(key: KeyEvent) -> Option<Command> {
 pub(super) fn prompt_jump(key: KeyEvent) -> Option<Direction> {
     let control = KeyModifiers::CONTROL;
     let accepted = key.modifiers == control
-        || (!windows_keybindings() && key.modifiers == control | KeyModifiers::SHIFT);
+        || (!Platform::detect().wsl && key.modifiers == control | KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Up if accepted => Some(Direction::Previous),
         KeyCode::Down if accepted => Some(Direction::Next),
@@ -424,6 +424,11 @@ impl Search {
         }
     }
 
+    /// Pi's focus-out: no navigation label stays underlined. Returns whether one was.
+    pub fn clear_hover(&mut self) -> bool {
+        self.hover.take().is_some()
+    }
+
     /// Highlight every visible match under the panel. `area` excludes the
     /// scrollbar column and `top` is the first transcript row shown.
     pub fn highlight(&self, buffer: &mut Buffer, area: Rect, top: usize) {
@@ -525,7 +530,7 @@ fn input_spans(text: &str, cursor: usize, width: usize) -> Vec<Span<'static>> {
 
 /// Pi's strict `sliceByColumn`: graphemes that start inside the range and
 /// end within it. Returns a contiguous slice of `text`.
-fn slice_columns(text: &str, start: usize, length: usize) -> &str {
+pub(super) fn slice_columns(text: &str, start: usize, length: usize) -> &str {
     let end = start + length;
     let (mut first, mut last, mut column) = (None, 0, 0);
     for (offset, grapheme) in text.grapheme_indices(true) {

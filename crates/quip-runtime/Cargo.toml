@@ -18,6 +18,7 @@ include = [
     # extension need the workspace; they run in CI, not from the package.
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
+    "!tests/read_pages.rs",
     "!tests/session_transfer.rs",
     "!tests/turn_execution.rs",
     "!tests/turn_execution/**",

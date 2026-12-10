@@ -10,11 +10,14 @@ pub use clipboard::macos::write_macos_clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;
+mod keymap;
 mod markdown;
 mod network;
 mod palette;
+mod presentation;
 pub mod settings;
 mod terminal;
+mod theme;
 mod transcript;
 pub mod update_prompt;
 

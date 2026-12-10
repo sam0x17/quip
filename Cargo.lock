@@ -1989,6 +1989,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "toml_edit",
  "unicode-segmentation",
  "unicode-width",
 ]
