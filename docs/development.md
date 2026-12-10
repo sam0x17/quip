@@ -749,6 +749,7 @@ replay and print output.
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
+| Click | Fullscreen only: expand or collapse one settled tool box, thinking block, or skill, compaction or branch-summary card, as Pi's click does. A click is a left press and release on one cell without a drag; a box or card is clickable inside its padding. Ctrl-O resets the boxes and cards, and Ctrl-T the thinking blocks |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |

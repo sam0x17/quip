@@ -8,3 +8,4 @@
 | `Ctrl+Shift+F` | Search transcript |
 | `Enter/Ctrl+G` / `Shift+Enter/Ctrl+Shift+G` | Next / previous search match |
 | `Escape` | Close search |
+| `Click` | Expand or collapse a tool box, thinking block, or skill, compaction or branch summary |

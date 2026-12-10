@@ -382,6 +382,8 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     thinking_save: thinking::ThinkingSave,
+    /// Where the left button went down, until it moves or comes up.
+    press: Option<(u16, u16)>,
     settings: Option<settings::Modal>,
     models: models::Controls,
     tree: Option<tree::Picker>,
@@ -464,6 +466,7 @@ impl Default for App {
             paths: None,
             settings_source: None,
             thinking_save: Default::default(),
+            press: None,
             settings: None,
             models: models::Controls::default(),
             tree: None,
@@ -737,6 +740,7 @@ impl App {
                     .as_mut()
                     .map_or((false, false), |search| search.mouse(mouse));
                 if consumed {
+                    self.press = None;
                     return (false, true);
                 }
                 (false, self.mouse(mouse) || hover)
@@ -783,15 +787,46 @@ impl App {
             && mouse.row == *row
             && columns.contains(&mouse.column)
         {
+            self.press = None;
             self.scroll.scroll_to_end();
             return true;
         }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll.scroll_by(-WHEEL_ROWS),
             MouseEventKind::ScrollDown => self.scroll.scroll_by(WHEEL_ROWS),
+            // As in Pi, a click is a left press and release on one cell,
+            // with no drag between them.
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.press = Some((mouse.column, mouse.row));
+                return false;
+            }
+            MouseEventKind::Drag(_) => {
+                self.press = None;
+                return false;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                return self.press.take() == Some((mouse.column, mouse.row))
+                    && self.click(mouse.column, mouse.row);
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Toggle the transcript item at a fullscreen cell: a settled tool box,
+    /// a thinking run, or a skill, compaction or branch-summary card, as
+    /// Pi's click does. Returns whether one was there.
+    fn click(&mut self, column: u16, row: u16) -> bool {
+        let clickable = self.view.width - u16::from(self.view.scrollbar);
+        if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {
+            return false;
+        }
+        let row = self.view.shown.start + usize::from(row);
+        if row >= self.view.shown.end || !self.view.transcript.contains(&row) {
+            return false;
+        }
+        self.transcript
+            .click(row - self.view.transcript.start, column, self.view.width)
     }
 
     fn is_working(&self) -> bool {
@@ -4320,6 +4355,66 @@ mod tests {
             truncated: false,
         }));
         assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_settled_box_toggles_it_in_fullscreen() {
+        let (mut app, mut terminal) = fullscreen_chat(1, 60, 30);
+        let (tx, _rx) = mpsc::channel(4);
+        let mut request = message(&app, Role::Assistant, "");
+        let NodePayload::Message(call) = &mut request.payload else {
+            unreachable!()
+        };
+        call.content = vec![ContentBlock::ToolCall {
+            call_id: "call_read".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+        }];
+        let mut result = message(
+            &app,
+            Role::Tool,
+            &(1..=12).map(|n| format!("line {n}\n")).collect::<String>(),
+        );
+        let NodePayload::Message(output) = &mut result.payload else {
+            unreachable!()
+        };
+        output.tool_call_id = Some("call_read".into());
+        app.transcript.append(&request);
+        app.transcript.append(&result);
+        redraw(&mut app, &mut terminal);
+        let title = screen(&terminal)
+            .iter()
+            .position(|row| row.starts_with(" read a.txt"))
+            .unwrap() as u16;
+        let left = crossterm::event::MouseButton::Left;
+        let click = |app: &mut App, column, row, drag: bool| {
+            app.event(wheel(MouseEventKind::Down(left), column, row), &tx);
+            if drag {
+                app.event(wheel(MouseEventKind::Drag(left), column + 1, row), &tx);
+            }
+            app.event(wheel(MouseEventKind::Up(left), column, row), &tx)
+                .1
+        };
+        let expanded = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            redraw(app, terminal);
+            screen(terminal).iter().any(|row| row.contains("line 12"))
+        };
+        assert!(!expanded(&mut app, &mut terminal));
+        // A drag, a padding column and a release elsewhere are not clicks.
+        assert!(!click(&mut app, 5, title, true));
+        assert!(!click(&mut app, 0, title, false));
+        app.event(wheel(MouseEventKind::Down(left), 5, title), &tx);
+        assert!(!app.event(wheel(MouseEventKind::Up(left), 6, title), &tx).1);
+        assert!(!expanded(&mut app, &mut terminal));
+        assert!(click(&mut app, 5, title, false));
+        assert!(expanded(&mut app, &mut terminal));
+        // Ctrl+O resets it.
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        assert!(!expanded(&mut app, &mut terminal));
+        // Regular mode has no mouse capture, so no click.
+        app.fullscreen = false;
+        assert!(!click(&mut app, 5, title, false));
     }
 
     #[test]

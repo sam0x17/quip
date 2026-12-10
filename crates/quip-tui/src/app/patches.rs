@@ -111,8 +111,9 @@ impl App {
             .regions()
             .iter()
             .filter(|region| region.rows.start < on_screen.end && on_screen.start < region.rows.end)
-            .map(|region| match &region.item {
-                Item::Tool(call_id) => call_id.as_str(),
+            .filter_map(|region| match &region.item {
+                Item::Tool(call_id) => Some(call_id.as_str()),
+                _ => None,
             })
             .collect();
         let (mut first, mut rest) = (Vec::new(), Vec::new());

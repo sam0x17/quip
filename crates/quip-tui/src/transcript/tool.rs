@@ -118,9 +118,11 @@ pub(super) fn render_tool(
         }
     }
     rows.blank(base);
-    // Pi's box is clickable between its padding rows, inside its padding
-    // columns; the separator above it is not part of it.
-    if let Some(id) = &call.id {
+    // A settled call's box is clickable between its padding rows, inside its
+    // padding columns, as in Pi; the separator above it is not part of it.
+    if let Some(id) = &call.id
+        && result.is_some()
+    {
         rows.region(start + 2..rows.pushed - 1, true, Item::Tool(id.clone()));
     }
 }

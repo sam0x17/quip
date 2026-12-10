@@ -48,6 +48,10 @@ pub(super) struct TranscriptView {
     pub transcript: std::ops::Range<usize>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
+    /// The fullscreen frame's width, which the transcript was drawn at.
+    pub width: u16,
+    /// Whether the scrollbar takes the last column.
+    pub scrollbar: bool,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -119,6 +123,7 @@ impl App {
         self.view.prompts = std::mem::take(&mut surface.prompts);
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
+        (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.

@@ -116,10 +116,47 @@ pub(crate) struct Region {
     pub(crate) item: Item,
 }
 
+/// What a click toggles, as Pi's `MouseRegion`s do.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Item {
-    /// A tool call's box, by call ID.
+    /// A settled tool call's box, by call ID.
     Tool(String),
+    /// The `run`th thinking run of an assistant message.
+    Thinking { node: NodeId, run: usize },
+    /// A skill card: its message and section.
+    Skill { node: NodeId, section: usize },
+    /// A compaction or branch-summary card.
+    Card(NodeId),
+}
+
+impl Item {
+    fn node(&self) -> Option<NodeId> {
+        match self {
+            Self::Tool(_) => None,
+            Self::Thinking { node, .. } | Self::Skill { node, .. } | Self::Card(node) => {
+                Some(*node)
+            }
+        }
+    }
+}
+
+/// How entries are drawn besides the width: the Ctrl+T and Ctrl+O states,
+/// the edits' diffs, and items a click set apart from those states.
+struct Display<'a> {
+    thinking: bool,
+    tools: bool,
+    diffs: &'a HashMap<String, EditDiff>,
+    overrides: &'a HashMap<Item, bool>,
+}
+
+impl Display<'_> {
+    /// Whether `item` is expanded: thinking shown, or a box or card open.
+    fn expanded(&self, item: &Item) -> bool {
+        self.overrides.get(item).copied().unwrap_or(match item {
+            Item::Thinking { .. } => self.thinking,
+            _ => self.tools,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -199,6 +236,9 @@ pub(crate) struct Transcript {
     cached_regions: Vec<Region>,
     /// What each edit's box shows, by call ID.
     diffs: HashMap<String, EditDiff>,
+    /// Items a click expanded or collapsed against Ctrl+T or Ctrl+O, which
+    /// clear them, as Pi's toggles reset its components.
+    overrides: HashMap<Item, bool>,
 }
 
 impl Default for Transcript {
@@ -216,6 +256,7 @@ impl Default for Transcript {
             cached_prompts: Vec::new(),
             cached_regions: Vec::new(),
             diffs: HashMap::new(),
+            overrides: HashMap::new(),
         }
     }
 }
@@ -235,6 +276,14 @@ impl Transcript {
         for node in &nodes[start..] {
             self.append(node);
         }
+        // Clicks hold for items still in the window, as Pi keeps the
+        // components of the session it shows.
+        let mut overrides = std::mem::take(&mut self.overrides);
+        overrides.retain(|item, _| match item.node() {
+            Some(node) => self.contains_node(node),
+            None => matches!(item, Item::Tool(id) if self.shows_call(id)),
+        });
+        self.overrides = overrides;
     }
 
     /// Immutable nodes already present in the window are ignored.
@@ -257,12 +306,44 @@ impl Transcript {
         self.cached_width = None;
     }
 
+    /// Set the Ctrl+T and Ctrl+O states. A change clears what clicks set on
+    /// the items it covers: thinking runs for Ctrl+T, boxes and cards for
+    /// Ctrl+O.
     pub(crate) fn set_visibility(&mut self, thinking: bool, tools: bool) {
         if self.thinking != thinking || self.tools != tools {
+            let (cleared_thinking, cleared_tools) =
+                (self.thinking != thinking, self.tools != tools);
+            self.overrides.retain(|item, _| match item {
+                Item::Thinking { .. } => !cleared_thinking,
+                _ => !cleared_tools,
+            });
             self.thinking = thinking;
             self.tools = tools;
             self.cached_width = None;
         }
+    }
+
+    /// Toggle the item drawn at `column` of transcript row `row`, as the last
+    /// `rows` call drew it `width` columns wide. Returns whether one was
+    /// there. Inside a box or card, the padding columns are not part of it.
+    pub(crate) fn click(&mut self, row: usize, column: u16, width: u16) -> bool {
+        let Some(region) = self.cached_regions.iter().find(|region| {
+            region.rows.contains(&row)
+                && (!region.inner || (1..width.saturating_sub(1)).contains(&column))
+        }) else {
+            return false;
+        };
+        let item = region.item.clone();
+        let display = Display {
+            thinking: self.thinking,
+            tools: self.tools,
+            diffs: &self.diffs,
+            overrides: &self.overrides,
+        };
+        let expanded = display.expanded(&item);
+        self.overrides.insert(item, !expanded);
+        self.cached_width = None;
+        true
     }
 
     /// Set what each edit's box shows below its title.
@@ -318,14 +399,13 @@ impl Transcript {
         builder.reasoning("", thinking, 2048, 0);
         builder.section("", text, Kind::Markdown, Color::Reset);
         let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
-        entry.render(
-            &mut rows,
-            width,
-            show_thinking,
-            false,
-            &HashMap::new(),
-            |_| None,
-        );
+        let display = Display {
+            thinking: show_thinking,
+            tools: false,
+            diffs: &HashMap::new(),
+            overrides: &HashMap::new(),
+        };
+        entry.render(&mut rows, width, &display, |_| None);
         rows.finish(width)
     }
 
@@ -527,20 +607,19 @@ impl Transcript {
                 self.render_notices(&mut rows, width, None);
             }
             let (results, consumed_results) = self.tool_results();
+            let display = Display {
+                thinking: self.thinking,
+                tools: self.tools,
+                diffs: &self.diffs,
+                overrides: &self.overrides,
+            };
             for (entry_index, entry) in self.entries.iter().enumerate() {
                 if !consumed_results.contains(&entry_index) {
-                    entry.render(
-                        &mut rows,
-                        width,
-                        self.thinking,
-                        self.tools,
-                        &self.diffs,
-                        |section_index| {
-                            results
-                                .get(&(entry_index, section_index))
-                                .map(|&index| &self.entries[index])
-                        },
-                    );
+                    entry.render(&mut rows, width, &display, |section_index| {
+                        results
+                            .get(&(entry_index, section_index))
+                            .map(|&index| &self.entries[index])
+                    });
                 }
                 self.render_notices(&mut rows, width, Some(entry.id));
             }
@@ -594,9 +673,7 @@ impl Entry {
         &self,
         rows: &mut Rows,
         width: u16,
-        thinking: bool,
-        tools: bool,
-        diffs: &HashMap<String, EditDiff>,
+        display: &Display<'_>,
         result: impl Fn(usize) -> Option<&'a Entry>,
     ) {
         if self.sections.is_empty()
@@ -620,8 +697,9 @@ impl Entry {
             EntryKind::Assistant | EntryKind::Diagnostic => {
                 let first = rows.pushed;
                 let mut needs_spacer = true;
-                let mut sections = self.sections.iter().peekable();
-                while let Some(section) = sections.next() {
+                let mut run = 0;
+                let mut sections = self.sections.iter().enumerate().peekable();
+                while let Some((index, section)) = sections.next() {
                     match &section.kind {
                         Kind::Tool(_) => {}
                         Kind::Reasoning => {
@@ -631,9 +709,9 @@ impl Entry {
                                 .collect();
                             while sections
                                 .peek()
-                                .is_some_and(|next| matches!(next.kind, Kind::Reasoning))
+                                .is_some_and(|(_, next)| matches!(next.kind, Kind::Reasoning))
                             {
-                                if let Some(next) = sections.next() {
+                                if let Some((_, next)) = sections.next() {
                                     let body = next.body.trim();
                                     if !body.is_empty() {
                                         paragraphs.push(body);
@@ -646,7 +724,11 @@ impl Entry {
                             if needs_spacer {
                                 rows.blank(base);
                             }
-                            if thinking {
+                            // Pi's click toggles one run, across its width.
+                            let item = Item::Thinking { node: self.id, run };
+                            run += 1;
+                            let start = rows.pushed;
+                            if display.expanded(&item) {
                                 rows.markdown(
                                     &paragraphs.join("\n\n"),
                                     width,
@@ -656,12 +738,19 @@ impl Entry {
                             } else {
                                 rows.padded("Thinking...", width, rows.theme.thinking, base, false);
                             }
+                            rows.region(start..rows.pushed, false, item);
                             needs_spacer = true;
                         }
                         Kind::Skill => {
                             rows.blank(base);
                             let style = rows.theme.custom;
                             rows.blank(style);
+                            let item = Item::Skill {
+                                node: self.id,
+                                section: index,
+                            };
+                            let expanded = display.expanded(&item);
+                            let start = rows.pushed;
                             let mut label = vec![
                                 Span::styled(
                                     "[skill] ",
@@ -669,13 +758,14 @@ impl Entry {
                                 ),
                                 Span::raw(section.title.as_str()),
                             ];
-                            if !tools {
+                            if !expanded {
                                 label.push(Span::styled(" (ctrl+o to expand)", MUTED));
                             }
                             rows.styled(&label, width, style, true);
-                            if tools {
+                            if expanded {
                                 rows.padded(&section.body, width, style, style, true);
                             }
+                            rows.region(start..rows.pushed, true, item);
                             rows.blank(style);
                             needs_spacer = true;
                         }
@@ -711,6 +801,10 @@ impl Entry {
                 for (index, section) in self.sections.iter().enumerate() {
                     if let Kind::Tool(call) = &section.kind {
                         tool_calls = true;
+                        let expanded = match &call.id {
+                            Some(id) => display.expanded(&Item::Tool(id.clone())),
+                            None => display.tools,
+                        };
                         render_tool(
                             rows,
                             width,
@@ -718,8 +812,8 @@ impl Entry {
                             call,
                             &section.body,
                             result(index),
-                            tools,
-                            call.id.as_ref().and_then(|id| diffs.get(id)),
+                            expanded,
+                            call.id.as_ref().and_then(|id| display.diffs.get(id)),
                         );
                     }
                 }
@@ -731,6 +825,10 @@ impl Entry {
                 let style = rows.theme.custom;
                 rows.blank(base);
                 rows.blank(style);
+                // Compaction and branch-summary cards toggle on a click.
+                let item = Item::Card(self.id);
+                let expanded = display.expanded(&item);
+                let start = rows.pushed;
                 for section in &self.sections {
                     if !section.title.is_empty() {
                         rows.padded(
@@ -742,7 +840,7 @@ impl Entry {
                         );
                         rows.blank(style);
                     }
-                    if let Some(label) = collapsed.filter(|_| !tools) {
+                    if let Some(label) = collapsed.filter(|_| !expanded) {
                         let spans = [
                             Span::raw(label),
                             Span::styled("ctrl+o", MUTED),
@@ -752,6 +850,9 @@ impl Entry {
                         break;
                     }
                     rows.markdown(&section.body, width, style, false);
+                }
+                if collapsed.is_some() {
+                    rows.region(start..rows.pushed, true, item);
                 }
                 rows.blank(style);
             }
@@ -768,11 +869,11 @@ impl Entry {
                     &call,
                     "",
                     Some(self),
-                    tools,
+                    display.tools,
                     None,
                 );
             }
-            EntryKind::Shell(card) => card.render(rows, width, tools, ' '),
+            EntryKind::Shell(card) => card.render(rows, width, display.tools, ' '),
         }
     }
 }
@@ -2142,6 +2243,179 @@ mod tests {
         assert!(shown.contains("saved reasoning preview"));
         assert!(shown.contains("Source: /skills/fix-slop/SKILL.md"));
         assert!(shown.contains("Full saved text: 1000000 bytes"));
+    }
+
+    /// The transcript of a turn with each item a click toggles: two thinking
+    /// runs, a skill card, a settled read, an unsettled bash call, and a
+    /// compaction card.
+    fn clickable() -> (Transcript, Vec<ConversationNode>) {
+        let reference = BlobRef {
+            sha256: "c".repeat(64),
+            byte_length: 10,
+            media_type: "text/plain".into(),
+        };
+        let mut request = Message::text(Role::Assistant, "");
+        request.content = vec![
+            ContentBlock::Thinking {
+                text: "First run of thought.".into(),
+            },
+            ContentBlock::text("Between the runs."),
+            ContentBlock::Thinking {
+                text: "Second run of thought.".into(),
+            },
+            ContentBlock::Skill {
+                name: "fix-slop".into(),
+                source_path: "/skills/fix-slop/SKILL.md".into(),
+                source: reference,
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_read".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_bash".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "make"}),
+            },
+        ];
+        let mut result = Message::text(
+            Role::Tool,
+            (1..=12).map(|n| format!("line {n}\n")).collect::<String>(),
+        );
+        result.tool_call_id = Some("call_read".into());
+        let nodes = vec![
+            node(NodePayload::Message(request)),
+            node(NodePayload::Message(result)),
+            node(NodePayload::Compaction {
+                summary: "The summary of earlier work.".into(),
+                first_kept: None,
+                source_revision: 1,
+                system_checkpoint: SystemPatch::default(),
+            }),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        transcript.set_visibility(false, false);
+        (transcript, nodes)
+    }
+
+    /// The row of the first region whose item satisfies `which`, and the item.
+    fn region_row(transcript: &mut Transcript, which: impl Fn(&Item) -> bool) -> (usize, Item) {
+        transcript.rows(80);
+        let region = transcript
+            .regions()
+            .iter()
+            .find(|region| which(&region.item))
+            .expect("a region");
+        (region.rows.start, region.item.clone())
+    }
+
+    #[test]
+    fn items_are_clickable_where_pi_draws_them() {
+        let (mut transcript, nodes) = clickable();
+        let rows: Vec<String> = transcript
+            .rows(80)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let regions = transcript.regions().to_vec();
+        let text = |region: &Region| rows[region.rows.clone()].join("\n");
+        let [first, second, skill, read, card] = regions.as_slice() else {
+            panic!("{regions:?}\n{}", rows.join("\n"));
+        };
+        // Thinking runs, across the whole width.
+        assert_eq!(
+            first.item,
+            Item::Thinking {
+                node: nodes[0].id,
+                run: 0
+            }
+        );
+        assert_eq!(
+            second.item,
+            Item::Thinking {
+                node: nodes[0].id,
+                run: 1
+            }
+        );
+        assert!(!first.inner && text(first).trim() == "Thinking...");
+        // Cards and boxes, between their padding rows and columns.
+        assert!(matches!(skill.item, Item::Skill { node, .. } if node == nodes[0].id));
+        assert!(skill.inner && text(skill).contains("[skill] fix-slop"));
+        assert_eq!(read.item, Item::Tool("call_read".into()));
+        assert!(read.inner && text(read).starts_with(" read a.txt"));
+        assert!(rows[read.rows.start - 1].trim().is_empty());
+        assert!(rows[read.rows.end].trim().is_empty());
+        assert_eq!(card.item, Item::Card(nodes[2].id));
+        assert!(card.inner && text(card).contains("[compaction]"));
+        // The unsettled bash call is not clickable, as in Pi.
+        assert!(rows.iter().any(|row| row.contains("$ make")));
+        // Padding columns of a box are not part of it; a thinking run's are.
+        assert!(!transcript.click(read.rows.start, 0, 80));
+        assert!(!transcript.click(read.rows.start, 79, 80));
+        assert!(transcript.click(first.rows.start, 0, 80));
+        assert!(!transcript.click(read.rows.end, 5, 80));
+    }
+
+    #[test]
+    fn a_click_toggles_one_item_until_its_global_toggle_resets_it() {
+        let (mut transcript, nodes) = clickable();
+        let shown = |transcript: &mut Transcript| lines(transcript, 80);
+        // One thinking run opens; the other stays folded.
+        let (row, _) = region_row(&mut transcript, |item| {
+            matches!(item, Item::Thinking { run: 1, .. })
+        });
+        assert!(transcript.click(row, 3, 80));
+        let output = shown(&mut transcript);
+        assert!(output.contains("Second run of thought."));
+        assert!(!output.contains("First run of thought."));
+        assert_eq!(output.matches("Thinking...").count(), 1);
+        // A read opens to its whole output, and the skill and compaction
+        // cards to their bodies.
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Tool(_)));
+        assert!(transcript.click(row, 3, 80));
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Skill { .. }));
+        assert!(transcript.click(row, 3, 80));
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Card(_)));
+        assert!(transcript.click(row, 3, 80));
+        let output = shown(&mut transcript);
+        assert!(output.contains("line 12"));
+        assert!(output.contains("Source: /skills/fix-slop/SKILL.md"));
+        assert!(output.contains("The summary of earlier work."));
+        // A second click closes it again.
+        let (row, _) = region_row(&mut transcript, |item| matches!(item, Item::Card(_)));
+        assert!(transcript.click(row, 3, 80));
+        assert!(!shown(&mut transcript).contains("The summary of earlier work."));
+        // Paging the same nodes keeps the clicks.
+        transcript.replace(&nodes);
+        assert!(shown(&mut transcript).contains("line 12"));
+        // Ctrl+O resets boxes and cards; the thinking run keeps its click.
+        transcript.set_visibility(false, true);
+        transcript.set_visibility(false, false);
+        let output = shown(&mut transcript);
+        assert!(!output.contains("line 12"));
+        assert!(!output.contains("Source: /skills"));
+        assert!(output.contains("Second run of thought."));
+        // Ctrl+T resets thinking runs.
+        transcript.set_visibility(true, false);
+        transcript.set_visibility(false, false);
+        assert!(!shown(&mut transcript).contains("Second run of thought."));
+        // With everything expanded, a click collapses one item.
+        transcript.set_visibility(true, true);
+        let (row, _) = region_row(&mut transcript, |item| {
+            matches!(item, Item::Thinking { run: 0, .. })
+        });
+        assert!(transcript.click(row, 3, 80));
+        let output = shown(&mut transcript);
+        assert!(!output.contains("First run of thought."));
+        assert!(output.contains("Second run of thought."));
+        // Another chat drops them.
+        transcript.replace(&[node(NodePayload::Message(Message::text(
+            Role::User,
+            "other",
+        )))]);
+        assert!(transcript.overrides.is_empty());
     }
 
     #[test]
