@@ -468,6 +468,8 @@ struct App {
     prefetch: Option<patches::Prefetch>,
     /// The transcript item Alt+O focused.
     focus: Option<focus::Focus>,
+    /// The rows regular mode's last draw highlighted for that focus.
+    printed: focus::Printed,
 }
 
 impl Default for App {
@@ -550,6 +552,7 @@ impl Default for App {
             patches: Default::default(),
             prefetch: None,
             focus: None,
+            printed: Default::default(),
         }
     }
 }

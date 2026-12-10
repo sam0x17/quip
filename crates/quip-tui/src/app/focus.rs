@@ -17,7 +17,10 @@
 //! where any change takes a full reprint, so focus starts on and moves among
 //! only the items whose rows are all inside that window. An item that
 //! output has since pushed above it keeps focus, and toggling it reprints
-//! once: like Ctrl+O, the toggle first fetches the diffs it shows.
+//! once: like Ctrl+O, the toggle first fetches the diffs it shows. Leaving
+//! it, or moving off it, takes no reprint: the rows of it in scrollback keep
+//! the highlight, as a live row there keeps its spinner frame, until a full
+//! reprint for another reason draws them again (design 3.13).
 
 use super::{App, Screen, patches::Change};
 use crate::{
@@ -29,7 +32,10 @@ use ratatui::{
     style::{Modifier, Style},
     text::Line,
 };
-use std::ops::Range;
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+};
 
 /// Said when Alt+O finds no item to focus.
 pub(super) const NOTHING_TO_INSPECT: &str = "No items to inspect on screen.";
@@ -68,6 +74,18 @@ impl Reveal {
     fn when(fullscreen: bool, reveal: Self) -> Self {
         if fullscreen { reveal } else { Self::No }
     }
+}
+
+/// What regular mode's last draw gave the highlight, while it gave any.
+#[derive(Debug, Default)]
+pub(super) struct Printed {
+    /// The terminal's width and height.
+    size: (u16, u16),
+    /// The document rows drawn with the highlight.
+    rows: Vec<Range<usize>>,
+    /// A hash of each document row as drawn, by which the next draw tells
+    /// whether it changes any row in scrollback.
+    hashes: Vec<u64>,
 }
 
 impl Focus {
@@ -255,6 +273,9 @@ impl App {
     /// are. Focus ends while the transcript cannot take it.
     pub(super) fn draw_focus(&mut self, lines: &mut [Line<'static>], offset: usize) {
         self.view.focus = None;
+        if self.fullscreen {
+            self.printed = Printed::default();
+        }
         if self.focus.is_none() {
             return;
         }
@@ -271,6 +292,57 @@ impl App {
             select(line, selected);
         }
         self.view.focus = Some(rows);
+    }
+
+    /// Regular mode, for a `size` terminal: give the rows of `document`
+    /// (without the dock) that the last draw highlighted and left in
+    /// scrollback the highlight again, so that focus leaving them or moving
+    /// off them takes no full reprint, which would also clear the
+    /// terminal's scrollback. They lose it when a row above the window
+    /// changes, since that takes a full reprint anyway, or the terminal's
+    /// size does. Then remember what this draw highlights.
+    pub(super) fn hold_highlight(&mut self, document: &mut [Line<'static>], size: (u16, u16)) {
+        let printed = std::mem::take(&mut self.printed);
+        let above = self.view.shown.start;
+        let mut rows: Vec<Range<usize>> = self.view.focus.iter().cloned().collect();
+        let held: Vec<Range<usize>> = printed
+            .rows
+            .iter()
+            .map(|rows| rows.start..rows.end.min(above))
+            .filter(|rows| !rows.is_empty())
+            .collect();
+        if printed.size == size
+            && !held.is_empty()
+            && above <= document.len()
+            && above <= printed.hashes.len()
+        {
+            let selected = role("selectedBg");
+            let originals: Vec<Line<'static>> = held
+                .iter()
+                .flat_map(|rows| document[rows.clone()].iter().cloned())
+                .collect();
+            for row in held.iter().cloned().flatten() {
+                select(&mut document[row], selected);
+            }
+            let unchanged = document[..above]
+                .iter()
+                .zip(&printed.hashes)
+                .all(|(line, &hash)| digest(line) == hash);
+            if unchanged {
+                rows.extend(held);
+            } else {
+                for (row, line) in held.iter().cloned().flatten().zip(originals) {
+                    document[row] = line;
+                }
+            }
+        }
+        if !rows.is_empty() {
+            self.printed = Printed {
+                size,
+                rows,
+                hashes: document.iter().map(digest).collect(),
+            };
+        }
     }
 
     /// Scroll a fullscreen view `height` rows tall to show the focused item
@@ -301,6 +373,13 @@ impl App {
                 .scroll_to((rows.end + 1).saturating_sub(height).min(rows.start), false);
         }
     }
+}
+
+/// A hash of `line` as drawn: its text and styles.
+fn digest(line: &Line<'_>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    line.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Give `line` the `selected` background, over the backgrounds of a box or

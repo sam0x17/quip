@@ -2,10 +2,11 @@
 //! `goldens/compact.json`, drawn with the default appearance: the newest
 //! item takes `selectedBg`, Up and Down move between items, Enter and Space
 //! show one more level as a click does, and Esc or Alt+O leaves without
-//! aborting a turn. Any other key leaves and is handled as usual. In
-//! regular mode focus stays among the items inside the rewind window, and a
-//! toggle of an item that output pushed above it reprints once, with the
-//! diff it shows already in (TX-16).
+//! aborting a turn. Any other key, or a paste, leaves and is handled as
+//! usual. In regular mode focus stays among the items inside the rewind
+//! window, a toggle of an item that output pushed above it reprints once,
+//! with the diff it shows already in, and leaving that item reprints nothing
+//! (TX-16).
 
 use super::{super::*, Goldens, compact::*};
 use crate::{
@@ -463,8 +464,8 @@ fn selected_rows(lines: &[Line<'static>]) -> Vec<String> {
 /// moves among only the items inside the rewind window, and none of those
 /// moves or toggles takes a full reprint. A toggle of an item that rows
 /// after it pushed into scrollback first fetches the diff it shows, then
-/// reprints once with it; leaving focus there reprints once more. After
-/// every draw the terminal shows exactly the document.
+/// reprints once with it; leaving focus there takes no reprint. After every
+/// draw the terminal shows exactly the document.
 #[test]
 fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
     let _palette = TestPalette::Dark.install();
@@ -573,10 +574,152 @@ fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
     assert_eq!(plan, InlinePlan::Unchanged);
     assert_eq!(fulls.get(), 2);
 
-    // Leaving takes the highlight off rows in scrollback: one reprint.
+    // Leaving takes no reprint: the rows in scrollback keep the highlight
+    // and those inside the window lose it.
+    let edit = app.view.focus.clone().expect("the edit keeps focus");
+    let above = app.view.shown.start;
+    assert!(edit.start < above, "{edit:?} {above}");
     press(&mut app, &actions, KeyCode::Esc);
     let (plan, selected, _) = draw(&mut app);
-    assert_eq!(plan, InlinePlan::Full);
-    assert!(selected.is_empty());
-    assert_eq!(fulls.get(), 3);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(
+        selected.len(),
+        above.min(edit.end) - edit.start,
+        "{selected:#?}"
+    );
+    assert!(
+        selected.contains(&" edit src/calc.py".into()),
+        "{selected:#?}"
+    );
+    assert_eq!(fulls.get(), 2);
+}
+
+/// A regular-mode app on the calc fix turn, the terminal model it draws to,
+/// and how many full reprints its draws took.
+struct Regular {
+    app: App,
+    replay: Replay,
+    fulls: usize,
+    size: (u16, u16),
+}
+
+impl Regular {
+    fn new() -> Self {
+        let (width, height) = (120, 40);
+        let mut app = attached(TURN);
+        app.fullscreen = false;
+        let mut regular = Self {
+            app,
+            replay: Replay::new(width, height),
+            fulls: 0,
+            size: (width, height),
+        };
+        regular.draw();
+        regular
+    }
+
+    /// Draw as the run loop does, check that the terminal shows the
+    /// document, and return the plan and the highlighted rows.
+    fn draw(&mut self) -> (InlinePlan, Vec<String>) {
+        let (width, height) = self.size;
+        self.app.poll_prefetch();
+        let lines = self.app.inline_document(width, height);
+        self.finish(lines)
+    }
+
+    fn finish(&mut self, lines: Vec<Line<'static>>) -> (InlinePlan, Vec<String>) {
+        let plan = self.replay.draw(lines.clone());
+        self.app
+            .inline_drawn(self.size.0, lines.len() - self.replay.rows_on_screen());
+        self.replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        self.fulls += usize::from(plan == InlinePlan::Full);
+        (plan, selected_rows(&lines))
+    }
+
+    /// Add status lines until the focused item's first row is in
+    /// scrollback, and return whether its last row is too.
+    fn push_focus_above(&mut self) -> bool {
+        for line in 0..100 {
+            let focus = self.app.view.focus.clone().expect("an item is focused");
+            if focus.start < self.app.view.shown.start {
+                return focus.end <= self.app.view.shown.start;
+            }
+            self.app
+                .transcript
+                .add_notice(format!("Output {line}"), false);
+            let (plan, _) = self.draw();
+            assert_ne!(plan, InlinePlan::Full);
+        }
+        panic!("the focused item stayed inside the window");
+    }
+}
+
+/// Leaving focus on an item that output pushed into scrollback, with Esc or
+/// a typed character, takes no full reprint, which would also clear the
+/// terminal's scrollback: its rows there keep the highlight. So does moving
+/// off it into the window. The next full reprint for another reason, here
+/// Ctrl+O, draws them without it, and quitting rewrites none of them.
+#[test]
+fn regular_mode_leaving_an_item_in_scrollback_takes_no_reprint() {
+    let _palette = TestPalette::Dark.install();
+    let (actions, mut asked) = mpsc::channel(16);
+
+    for leave in [KeyCode::Esc, KeyCode::Char('x')] {
+        let mut regular = Regular::new();
+        alt_o(&mut regular.app, &actions);
+        let (plan, selected) = regular.draw();
+        assert_ne!(plan, InlinePlan::Full);
+        assert_eq!(selected, [" Thinking..."]);
+        assert!(regular.push_focus_above());
+
+        press(&mut regular.app, &actions, leave);
+        assert!(regular.app.focus.is_none());
+        let (plan, selected) = regular.draw();
+        assert_ne!(plan, InlinePlan::Full, "{leave:?}");
+        assert_eq!(selected, [" Thinking..."], "{leave:?}");
+        regular
+            .app
+            .transcript
+            .add_notice("More output".into(), false);
+        let (plan, selected) = regular.draw();
+        assert_ne!(plan, InlinePlan::Full);
+        assert_eq!(selected, [" Thinking..."]);
+        assert_eq!(regular.fulls, 0);
+
+        // Ctrl+O reprints for its own sake, without the old highlight.
+        control(&mut regular.app, &actions, 'o');
+        serve_patches(&mut regular.app, &actions, &mut asked);
+        let (plan, selected) = regular.draw();
+        assert_eq!(plan, InlinePlan::Full);
+        assert!(selected.is_empty(), "{selected:#?}");
+        assert_eq!(regular.draw().0, InlinePlan::Unchanged);
+        assert_eq!(regular.fulls, 1);
+    }
+
+    // Down from the rerun's row in scrollback to the thinking row inside
+    // the window, then Esc there and quit.
+    let mut regular = Regular::new();
+    alt_o(&mut regular.app, &actions);
+    press(&mut regular.app, &actions, KeyCode::Up);
+    let (_, selected) = regular.draw();
+    assert_eq!(selected.len(), 1);
+    let rerun = selected[0].clone();
+    assert!(rerun.starts_with(" Ran sleep 3;"), "{rerun:?}");
+    assert!(regular.push_focus_above());
+    press(&mut regular.app, &actions, KeyCode::Down);
+    let (plan, selected) = regular.draw();
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(selected, [rerun.clone(), " Thinking...".into()]);
+    press(&mut regular.app, &actions, KeyCode::Esc);
+    let (plan, selected) = regular.draw();
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(selected, std::slice::from_ref(&rerun));
+    let (width, height) = regular.size;
+    let lines = regular.app.exit_document(width, height);
+    let (plan, selected) = regular.finish(lines);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(selected, [rerun]);
+    assert_eq!(regular.fulls, 0);
 }

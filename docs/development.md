@@ -923,8 +923,10 @@ scrollback, where any change takes a full reprint. So there Alt-O starts on,
 and Up and Down move among, only the items whose rows are all below that line;
 with none, Alt-O says `No items to inspect on screen.` An item that output
 pushes above that line keeps focus. Toggling it reprints the chat once, after
-fetching the diffs it shows, as Ctrl-O does, and leaving it or moving off it
-reprints once more to clear its highlight.
+fetching the diffs it shows, as Ctrl-O does. Leaving it or moving off it
+reprints nothing: its rows still on the screen lose the highlight, and those
+in scrollback keep it, as a live row there keeps its spinner frame, until a
+full reprint for another reason, such as Ctrl-O, draws them again.
 
 Agent tools have rows of their own, as Claude Code's background agents do.
 Pi has no agent tools, so no switch governs these rows, and the `Pi 1.8`
@@ -1541,9 +1543,10 @@ it shows exactly the document, scrollback included, after each update (TX-16).
 Further tests check that Ctrl-O and the `Pi 1.8` preset each take one full
 render with the diff already shown, that late diffs take at most one more,
 that a live row in scrollback holds still (TX-12), and that Alt-O's focus
-stays inside the window, toggles boxes there without a full render, and
-toggles an item pushed above the window with one that already shows its diff
-(TX-11).
+stays inside the window, toggles boxes there without a full render, toggles
+an item pushed above the window with one that already shows its diff, and
+leaves that item, or moves off it, without one, its rows in scrollback keeping
+the highlight until Ctrl-O reprints them (TX-11).
 The cursor can climb only over the document rows still on the screen: at most
 one row less than the terminal's height, and fewer after the document shrinks,
 because the rows above it have scrolled into scrollback. A change above that
@@ -1601,7 +1604,7 @@ and returns the row, leaves with Esc while the turn goes on, moves to an edit
 and opens its diff, and leaves on a typed character that reaches the editor.
 In regular mode on a 12-row terminal it keeps focus on an edit that the
 answer pushes into scrollback, and counts one scrollback clear for the toggle,
-with the diff in, and one for leaving. `pi_oracle.py` compares Quip with Pi
+with the diff in, and none for leaving. `pi_oracle.py` compares Quip with Pi
 1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
 `~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
 The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and

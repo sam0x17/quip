@@ -527,6 +527,7 @@ impl App {
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
         let top_on_screen = self.inline_top_on_screen();
         let mut surface = self.surface(width, height);
+        self.hold_highlight(&mut surface.document, (width, height));
         let first_visible = (surface.document.len() + surface.dock.len())
             .saturating_sub(usize::from(height.saturating_sub(1)));
         self.view.shown = first_visible.min(surface.document.len())..surface.document.len();
@@ -590,7 +591,11 @@ impl App {
             return Vec::new();
         }
         self.input.close_hint_until = None;
-        let surface = self.surface(width, height);
+        let mut surface = self.surface(width, height);
+        if !self.fullscreen {
+            // Rows in scrollback keep the highlight they were printed with.
+            self.hold_highlight(&mut surface.document, (width, height));
+        }
         let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
         if let Some(session) = &self.session
             && (!self.transcript.is_empty() || self.goal.is_some())
