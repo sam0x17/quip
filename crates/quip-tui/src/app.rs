@@ -2,6 +2,7 @@ mod attachments;
 mod compaction;
 pub(crate) mod completion;
 mod delete;
+mod dialog;
 mod extensions;
 mod input;
 mod models;

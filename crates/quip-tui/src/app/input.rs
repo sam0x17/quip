@@ -266,13 +266,7 @@ impl App {
                     true,
                 );
             }
-            KeyCode::Char('o') if control && !alt => {
-                self.tools = !self.tools;
-                self.transcript.set_visibility(self.thinking, self.tools);
-                let state = if self.tools { "expanded" } else { "collapsed" };
-                self.transcript
-                    .add_notice(format!("Tool output: {state}"), true);
-            }
+            KeyCode::Char('o') if control && !alt => self.toggle_tool_output(),
             KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
             KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),
             KeyCode::PageUp | KeyCode::PageDown => {
@@ -347,6 +341,15 @@ impl App {
     /// The transcript is on screen unless the standalone picker owns it.
     fn transcript_visible(&self) -> bool {
         !(self.screen == Screen::Picker && self.session.is_none())
+    }
+
+    /// Ctrl+O, which Pi's questions in a chat pass on too.
+    pub(super) fn toggle_tool_output(&mut self) {
+        self.tools = !self.tools;
+        self.transcript.set_visibility(self.thinking, self.tools);
+        let state = if self.tools { "expanded" } else { "collapsed" };
+        self.transcript
+            .add_notice(format!("Tool output: {state}"), true);
     }
 
     fn toggle_search(&mut self) {
