@@ -22,13 +22,15 @@
 //! on drop and becomes a [`Secret`]. Standard error is kept only for error
 //! text: its first 4 KiB are scrubbed with the snapshot's secrets, the
 //! resolution's and the command's own output, cut to 512 bytes, and one line
-//! of that is shown.
+//! of that is shown. A process that exits calls [`stop_all`], which kills
+//! the groups still running and refuses new runs, so a hung command can't
+//! hold the exit.
 
 mod cache;
 mod run;
 
 pub use cache::{Clock, CommandCredential, CredentialCache, Fresh, Runner, SystemClock};
-pub use run::{CommandFailure, FailureKind, jwt_expiry, run};
+pub use run::{CommandFailure, FailureKind, jwt_expiry, run, stop_all};
 
 use crate::{EnvView, Secret, guidance, scrub::Scrubber};
 use std::{

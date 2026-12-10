@@ -346,7 +346,12 @@ impl CommandCredential {
                 }
                 Err(mut error) => {
                     error.attempts = attempt;
+                    let stopped = error.kind == super::FailureKind::Stopped;
                     failure = Some(error);
+                    if stopped {
+                        // The process is exiting: no attempt would run.
+                        break;
+                    }
                 }
             }
         }

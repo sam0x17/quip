@@ -5,12 +5,13 @@ use crate::{Secret, scrub::Scrubber, spawn::find_program};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
+    collections::HashSet,
     fmt, io,
     io::Read,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -39,6 +40,9 @@ pub enum FailureKind {
     NotUtf8,
     /// It printed more than [`MAX_CREDENTIAL_BYTES`].
     TooLarge,
+    /// The process is exiting: [`stop_all`] killed the run, or it was not
+    /// started.
+    Stopped,
 }
 
 /// A failed run: what happened, how many runs in a row failed, and at most
@@ -75,6 +79,7 @@ impl CommandFailure {
             FailureKind::TooLarge => {
                 format!("printed more than {} KiB", MAX_CREDENTIAL_BYTES / 1024)
             }
+            FailureKind::Stopped => "was stopped because Quip is exiting".into(),
         }
     }
 }
@@ -91,9 +96,69 @@ impl fmt::Display for CommandFailure {
 
 impl std::error::Error for CommandFailure {}
 
+/// The process groups of the credential commands running in this process,
+/// and whether [`stop_all`] has run.
+#[derive(Default)]
+struct Running {
+    groups: HashSet<i32>,
+    stopped: bool,
+}
+
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+fn running<T>(work: impl FnOnce(&mut Running) -> T) -> T {
+    let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    work(running.get_or_insert_with(Running::default))
+}
+
+/// Kills the process group of every credential command running in this
+/// process and refuses new runs, which fail [`FailureKind::Stopped`].
+///
+/// A process calls it as it exits: a run blocks a thread of the async
+/// runtime's blocking pool, and dropping the runtime waits for that thread,
+/// so a hung `apiKeyHelper` or `ant` would otherwise hold the exit for its
+/// whole timeout, up to three times over.
+pub fn stop_all() {
+    running(|running| {
+        running.stopped = true;
+        for group in running.groups.drain() {
+            if let Some(group) = Pid::from_raw(group) {
+                kill_group(group);
+            }
+        }
+    });
+}
+
+/// A running command's group in [`RUNNING`], removed on drop.
+struct Registered(i32);
+
+impl Registered {
+    /// Registers `group`, or `None` once [`stop_all`] has run.
+    fn new(group: Pid) -> Option<Self> {
+        let raw = group.as_raw_nonzero().get();
+        running(|running| {
+            (!running.stopped).then(|| {
+                running.groups.insert(raw);
+                Self(raw)
+            })
+        })
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        running(|running| running.groups.remove(&self.0));
+    }
+}
+
 /// Runs `spec` once and reads its trimmed standard output into a secret.
-/// Blocks for at most the spec's timeout and a little more.
+/// Blocks for at most the spec's timeout and a little more, or until
+/// [`stop_all`] kills it.
 pub fn run(spec: &CommandSpec) -> Result<Secret, CommandFailure> {
+    let stopped = || CommandFailure::new(FailureKind::Stopped, None);
+    if running(|running| running.stopped) {
+        return Err(stopped());
+    }
     let program = program_path(spec).ok_or(CommandFailure::new(FailureKind::NotFound, None))?;
     let mut command = Command::new(program);
     command
@@ -113,6 +178,12 @@ pub fn run(spec: &CommandSpec) -> Result<Secret, CommandFailure> {
         CommandFailure::new(kind, None)
     })?;
     let group = Pid::from_child(&child);
+    // Registered under the same lock `stop_all` takes, so a run either is
+    // killed by it or sees it and stops here.
+    let Some(_registered) = Registered::new(group) else {
+        stop(&mut child, group);
+        return Err(stopped());
+    };
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         stop(&mut child, group);
         return Err(CommandFailure::new(
@@ -151,6 +222,9 @@ pub fn run(spec: &CommandSpec) -> Result<Secret, CommandFailure> {
     let text = std::str::from_utf8(&output).ok().map(str::trim);
     let line = || stderr_line(&window, cut, spec, text);
     if !status.success() {
+        if running(|running| running.stopped) {
+            return Err(stopped());
+        }
         let kind = status.code().map_or(FailureKind::Signal, FailureKind::Exit);
         return Err(CommandFailure::new(kind, line()));
     }

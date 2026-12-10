@@ -485,10 +485,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         export_cli::capture_local_offset();
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(arguments))
+        .build()?;
+    let result = runtime.block_on(run(arguments));
+    // A credential command still running, such as a hung `apiKeyHelper`
+    // whose request was dropped, holds a thread of the blocking pool, and
+    // dropping the runtime waits for it: stop it first.
+    quip_runtime::providers::stop_credential_commands();
+    drop(runtime);
+    result
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
