@@ -747,6 +747,24 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     );
 }
 
+/// Live settings replace it before each model request; a daemon or embedder
+/// started without them blocks images as the settings it started from say.
+#[test]
+fn execution_blocks_images_as_its_startup_settings_say() {
+    let blocks = |settings: &Settings| {
+        settings
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+            .unwrap()
+            .unwrap()
+            .request_options
+            .block_images
+    };
+    let mut settings = external(None);
+    assert!(!blocks(&settings));
+    settings.images.block_images = true;
+    assert!(blocks(&settings));
+}
+
 #[test]
 fn built_in_skills_are_on_by_default_and_written_only_when_turned_off() {
     let defaults = Settings::default().to_toml().unwrap();

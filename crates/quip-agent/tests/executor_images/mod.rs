@@ -506,6 +506,38 @@ async fn a_changed_image_setting_applies_to_the_next_request_of_a_turn() {
     )));
 }
 
+/// Without an image policy, the request options decide, as for an embedder
+/// or a daemon started without live settings.
+#[tokio::test]
+async fn request_options_block_images_without_an_image_policy() {
+    let server = FakeServer::start(vec![answer("It shows a terminal.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    assert!(fixture.executor.image_policy.is_none());
+    fixture.executor.request_options.block_images = true;
+    let source = screenshot(&fixture, 0);
+    fixture.append(user_image("What does this show?", source));
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests = server.finish().await;
+    let [request] = &requests[..] else {
+        panic!("one request: {requests:?}");
+    };
+    assert!(sent_images(request).is_empty());
+    let prompt = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message_text(message).starts_with("What does this"))
+        .unwrap();
+    assert_eq!(
+        message_text(prompt),
+        format!(
+            "What does this show?{}",
+            quip_agent::bridge::BLOCKED_IMAGE_TEXT
+        )
+    );
+}
+
 #[test]
 fn a_multi_mebibyte_image_fits_both_one_million_and_32k_token_contexts() {
     for (name, bytes) in [
