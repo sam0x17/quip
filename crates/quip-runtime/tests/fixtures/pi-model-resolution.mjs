@@ -150,6 +150,9 @@ const collation = [
   "a", "A", "b", "B", "ab", "aB", "Ab", "aab", "aAb", "a b", "a_b", "a-b", "a-B", "A-b", "a,b", "a;b", "a:b", "a!b",
   "a?b", "a.b", "a'b", "a\"b", "a(b", "a)b", "a[b", "a]b", "a{b", "a}b", "a@b", "a*b", "a/b", "a\\b", "a&b", "a#b",
   "a%b", "a`b", "a^b", "a+b", "a<b", "a=b", "a>b", "a|b", "a~b", "a$b", "a0b", "a9b", "a1", "a10", "a2", "a\u0001b",
+  // ICU weights tab, line feed, vertical tab, form feed, carriage return and
+  // next line as whitespace before the space, and ignores other controls.
+  "a\tb", "a\nb", "a\u000bb", "a\fb", "a\rb", "a\u0085b", "a\u001fb", "a\u007fb", "a\u009fb", "\tab", "ab\n",
   "gpt-6.2-sol", "gpt-6.2-sol-mini", "gpt-6.2-sol-20261101", "claude-sonnet-5-5", "claude-sonnet-5-5-20261001",
   "Mixed_Case-Model", "mixed-case-model", "MIXED_CASE_MODEL", "zai/glm-5", "qwen4-abliterated", "qwen4-standard", "",
   "oMLX", "OpenAI-compatible", "llama.cpp", "claude", "codex", "gateway", "gateway/eu",

@@ -387,17 +387,18 @@ fn single_provider(models: &[&ChatModel]) -> bool {
 }
 
 /// JavaScript's `a.localeCompare(b)` under the root collation, which Pi uses
-/// to order ids and providers. It is exact for ASCII: letters compare
-/// without case first, and punctuation sorts before digits in ICU's order
-/// (` _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$`), so `a_b` precedes `a-b` and both
-/// precede `ab`. Only then does lowercase precede uppercase, position by
-/// position. Control characters are ignored. Other characters sort after
-/// ASCII by code point, which approximates ICU's order.
+/// to order ids and providers. It is exact for ASCII and the C1 controls:
+/// letters compare without case first, and whitespace and punctuation sort
+/// before digits in ICU's order (tab, line feed, vertical tab, form feed,
+/// carriage return, next line, then `` _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$``),
+/// so `a_b` precedes `a-b` and both precede `ab`. Only then does lowercase
+/// precede uppercase, position by position. The other control characters
+/// are ignored. Other characters sort after ASCII by code point, which
+/// approximates ICU's order.
 pub fn locale_compare(a: &str, b: &str) -> Ordering {
     let keys = |text: &str| -> Vec<(u32, bool)> {
         text.chars()
-            .filter(|c| !c.is_control())
-            .map(|c| (primary_weight(c), c.is_ascii_uppercase()))
+            .filter_map(|c| primary_weight(c).map(|weight| (weight, c.is_ascii_uppercase())))
             .collect()
     };
     let (a, b) = (keys(a), keys(b));
@@ -407,17 +408,21 @@ pub fn locale_compare(a: &str, b: &str) -> Ordering {
         .then_with(|| a.iter().map(|key| key.1).cmp(b.iter().map(|key| key.1)))
 }
 
-fn primary_weight(c: char) -> u32 {
-    const PUNCTUATION: &str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
-    if let Some(index) = PUNCTUATION.find(c) {
-        return index as u32;
+/// `None` for a character the collation ignores.
+fn primary_weight(c: char) -> Option<u32> {
+    const VARIABLE: &str = "\t\n\u{b}\u{c}\r\u{85} _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
+    if let Some(index) = VARIABLE.chars().position(|variable| variable == c) {
+        return Some(index as u32);
     }
-    let base = PUNCTUATION.len() as u32;
-    match c {
+    if c.is_control() {
+        return None;
+    }
+    let base = VARIABLE.chars().count() as u32;
+    Some(match c {
         '0'..='9' => base + (c as u32 - '0' as u32),
         'a'..='z' | 'A'..='Z' => base + 10 + (c.to_ascii_lowercase() as u32 - 'a' as u32),
         _ => 0x100 + c as u32,
-    }
+    })
 }
 
 #[cfg(test)]
