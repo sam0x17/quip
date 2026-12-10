@@ -1167,6 +1167,43 @@ The theme reader differs from Pi's in three ways:
 - Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
   Pi does not.
 
+The terminal's key bindings follow Pi 1.8.0's keybinding code, recorded in
+`crates/quip-tui/tests/fixtures/pi-keys.json` by the `pi-keys.mjs` script next
+to it. Pi picks its default keys when its keybindings module loads, so the
+script loads that module once each for Linux, macOS and WSL. The file holds:
+
+- Pi's 90 actions on each platform, in Pi's order, with their default keys,
+  descriptions and hint text;
+- Pi's 59 legacy action names;
+- Pi's verdict on 121 values under its keybinding schema;
+- 40 key lists in Pi's hint text, as shown on Linux and on macOS;
+- 28 keybinding documents loaded through Pi's file loader on each platform, with
+  the keys each action ends up with;
+- 36 terminal inputs, each as legacy bytes and as a CSI-u sequence, with the
+  keys Pi matches for each, with and without a Windows Terminal session;
+- Pi's `/hotkeys` text for its default keys and for a fixture keybinding file,
+  on Linux and on macOS;
+- the SHA-256 of every Pi module that ran.
+
+Unit tests check the same counts. Recapture it as the theme file is captured:
+
+```bash
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-keys.mjs \
+  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
+  > crates/quip-tui/tests/fixtures/pi-keys.json
+```
+
+crossterm reads some legacy bytes and the CSI-u report of another key as the
+same key event, so Quip matches every key that Pi matches for either. Tab is
+also Ctrl+I, Enter Ctrl+M and Esc Ctrl+[. Ctrl+J is also Enter. Ctrl+4, Ctrl+5
+and Ctrl+7 are also Ctrl+\, Ctrl+] and Ctrl+_ or Ctrl+-. Ctrl+H is also
+Backspace, or Ctrl+Backspace in Windows Terminal, and Ctrl+Alt+H is also
+Alt+Backspace. Alt adds to each of these. Alt+B and Alt+F, with or without
+Shift, are also Alt+Left and Alt+Right, and Alt+P and Alt+N are also Alt+Up and
+Alt+Down. In addition, a key such as `!` that a terminal types with
+Shift also matches when the terminal reports the Shift, which Pi's CSI-u
+reading does not.
+
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.
 Passing CPU-only CI makes no claim about the Mac's 1M-token profile or Linux

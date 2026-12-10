@@ -282,24 +282,6 @@ fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result
     queue!(output, SetAttribute(Attribute::Reset))
 }
 
-/// Pi 1.8.0 swaps several fullscreen bindings on Windows and WSL, where
-/// terminals intercept Ctrl+Shift+F and Ctrl+Shift+Up/Down. WSL shells set
-/// one of these variables; services and some terminals only reveal the
-/// kernel name, as in Pi's `isWSL`.
-pub(crate) fn windows_keybindings() -> bool {
-    static WINDOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WINDOWS.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && (["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"]
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-                || std::fs::read_to_string("/proc/version").is_ok_and(|release| {
-                    let release = release.to_ascii_lowercase();
-                    release.contains("microsoft") || release.contains("wsl")
-                }))
-    })
-}
-
 fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
     // Legacy terminals ignore this push. Terminals with CSI-u can report
     // Shift+Ctrl+P distinctly from Ctrl+P without a startup probe.

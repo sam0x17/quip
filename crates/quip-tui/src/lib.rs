@@ -9,6 +9,7 @@ pub use clipboard::macos::write_macos_clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;
+mod keymap;
 mod markdown;
 mod network;
 mod palette;

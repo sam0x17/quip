@@ -757,7 +757,7 @@ impl Rows {
         if cfg!(target_os = "macos") {
             bindings = bindings.replace("Alt+", "Option+");
         }
-        if crate::terminal::windows_keybindings() {
+        if crate::keymap::Platform::detect().wsl {
             // Pi 1.8.0 binds fewer fullscreen keys on Windows and WSL.
             for (key, windows) in [
                 ("Ctrl+Up/Ctrl+Shift+Up", "Ctrl+Up"),

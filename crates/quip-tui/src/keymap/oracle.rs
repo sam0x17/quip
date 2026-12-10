@@ -1,0 +1,258 @@
+//! Parity with Pi 1.8.0, checked against `tests/fixtures/pi-keys.json`, which
+//! `tests/fixtures/pi-keys.mjs` captures from Pi's own keybinding code.
+
+use super::{
+    Action, KeyId, Keymap, Platform,
+    actions::{LEGACY_NAMES, PI_ACTIONS},
+    key::format_key_text,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::Value;
+use std::{collections::BTreeSet, sync::OnceLock};
+
+fn oracle() -> &'static Value {
+    static ORACLE: OnceLock<Value> = OnceLock::new();
+    ORACLE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../tests/fixtures/pi-keys.json")).unwrap()
+    })
+}
+
+fn array(value: &Value) -> &Vec<Value> {
+    value
+        .as_array()
+        .unwrap_or_else(|| panic!("expected an array, found {value}"))
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    array(value)
+        .iter()
+        .map(|key| key.as_str().unwrap())
+        .collect()
+}
+
+/// The platforms the oracle was captured on.
+fn platforms() -> [(&'static str, Platform); 3] {
+    [
+        ("linux", Platform::default()),
+        (
+            "darwin",
+            Platform {
+                darwin: true,
+                ..Platform::default()
+            },
+        ),
+        (
+            "wsl",
+            Platform {
+                wsl: true,
+                ..Platform::default()
+            },
+        ),
+    ]
+}
+
+#[test]
+fn oracle_holds_every_documented_case() {
+    // The counts in docs/development.md; a truncated recapture fails here.
+    let oracle = oracle();
+    for (platform, _) in platforms() {
+        assert_eq!(array(&oracle["keybindings"][platform]).len(), PI_ACTIONS);
+        assert_eq!(array(&oracle["files"][platform]).len(), 28, "{platform}");
+    }
+    assert_eq!(array(&oracle["migrations"]).len(), 59);
+    assert_eq!(array(&oracle["grammar"]).len(), 121);
+    for platform in ["linux", "darwin"] {
+        assert_eq!(array(&oracle["keytext"][platform]).len(), 40);
+        assert!(oracle["hotkeys"][platform]["defaults"].is_string());
+        assert!(oracle["hotkeys"][platform]["fixture"].is_string());
+    }
+    assert_eq!(array(&oracle["legacy"]["keys"]).len(), 84);
+    assert_eq!(array(&oracle["legacy"]["rows"]).len(), 36);
+}
+
+#[test]
+fn oracle_was_captured_from_pi_1_8_0() {
+    let oracle = oracle();
+    assert_eq!(oracle["pi_version"], "1.8.0");
+    for path in [
+        "dist/core/keybindings.js",
+        "dist/core/key-id-schema.js",
+        "dist/modes/interactive/components/keybinding-hints.js",
+        "dist/modes/interactive/interactive-mode.js",
+        "dist/utils/wsl.js",
+        "node_modules/@earendil-works/pi-tui/dist/keybindings.js",
+        "node_modules/@earendil-works/pi-tui/dist/keys.js",
+    ] {
+        assert!(oracle["sources"][path].is_string(), "{path}");
+    }
+}
+
+#[test]
+fn actions_match_pi_on_every_platform() {
+    for (name, platform) in platforms() {
+        let expected = array(&oracle()["keybindings"][name]);
+        let keymap = Keymap::defaults(platform);
+        for (action, expected) in Action::ALL.iter().zip(expected) {
+            let info = action.info();
+            assert_eq!(expected["id"], info.id, "{name}");
+            assert_eq!(
+                expected["description"], info.description,
+                "{name} {}",
+                info.id
+            );
+            assert_eq!(
+                strings(&expected["defaults"]),
+                action.default_keys(platform),
+                "{name} {}",
+                info.id
+            );
+            assert_eq!(expected["text"], keymap.text(*action), "{name} {}", info.id);
+            assert_eq!(
+                expected["display"],
+                keymap.display(*action),
+                "{name} {}",
+                info.id
+            );
+        }
+        // Quip's own actions follow Pi's and use IDs Pi does not have.
+        for action in &Action::ALL[PI_ACTIONS..] {
+            assert!(
+                expected.iter().all(|pi| pi["id"] != action.id()),
+                "{}",
+                action.id()
+            );
+            assert!(!action.is_pi());
+        }
+    }
+}
+
+#[test]
+fn legacy_names_match_pi() {
+    let expected = array(&oracle()["migrations"]);
+    assert_eq!(expected.len(), LEGACY_NAMES.len());
+    for ((name, action), expected) in LEGACY_NAMES.iter().zip(expected) {
+        assert_eq!(expected[0], *name);
+        assert_eq!(expected[1], action.id(), "{name}");
+    }
+}
+
+#[test]
+fn key_grammar_matches_pi() {
+    for case in array(&oracle()["grammar"]) {
+        let Some(text) = case["value"].as_str() else {
+            continue;
+        };
+        assert_eq!(
+            KeyId::parse(text).is_ok(),
+            case["accepted"].as_bool().unwrap(),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn key_text_matches_pi() {
+    for (name, darwin) in [("linux", false), ("darwin", true)] {
+        for case in array(&oracle()["keytext"][name]) {
+            let key = case["key"].as_str().unwrap();
+            assert_eq!(
+                case["text"],
+                format_key_text(key, darwin, false),
+                "{name} {key:?}"
+            );
+            assert_eq!(
+                case["display"],
+                format_key_text(key, darwin, true),
+                "{name} {key:?}"
+            );
+        }
+    }
+}
+
+/// The crossterm 0.29 event for each legacy row (`event/sys/unix/parse.rs`): control bytes are
+/// Ctrl+letter except Tab, Enter and Backspace (0x7F); 0x1C-0x1F are Ctrl+4 to Ctrl+7, NUL is
+/// Ctrl+Space, and an ESC prefix adds Alt. In raw mode a line feed is Ctrl+J, and an uppercase
+/// letter carries Shift. Its CSI-u sequence reads as the same key.
+fn legacy_event(label: &str) -> KeyEvent {
+    let none = KeyModifiers::NONE;
+    let ctrl = KeyModifiers::CONTROL;
+    let alt = KeyModifiers::ALT;
+    let shift = KeyModifiers::SHIFT;
+    let (code, modifiers) = match label {
+        "ctrl-h" => (KeyCode::Char('h'), ctrl),
+        "backspace" => (KeyCode::Backspace, none),
+        "alt-backspace" => (KeyCode::Backspace, alt),
+        "ctrl-alt-h" => (KeyCode::Char('h'), ctrl | alt),
+        "space" => (KeyCode::Char(' '), none),
+        "ctrl-space" => (KeyCode::Char(' '), ctrl),
+        "alt-space" => (KeyCode::Char(' '), alt),
+        "ctrl-4" => (KeyCode::Char('4'), ctrl),
+        "ctrl-5" => (KeyCode::Char('5'), ctrl),
+        "ctrl-6" => (KeyCode::Char('6'), ctrl),
+        "ctrl-7" => (KeyCode::Char('7'), ctrl),
+        "ctrl-alt-4" => (KeyCode::Char('4'), ctrl | alt),
+        "ctrl-alt-5" => (KeyCode::Char('5'), ctrl | alt),
+        "ctrl-alt-7" => (KeyCode::Char('7'), ctrl | alt),
+        "ctrl-a" => (KeyCode::Char('a'), ctrl),
+        "ctrl-alt-a" => (KeyCode::Char('a'), ctrl | alt),
+        "ctrl-p" => (KeyCode::Char('p'), ctrl),
+        "shift-p" => (KeyCode::Char('P'), shift),
+        "ctrl-shift-p" => (KeyCode::Char('p'), ctrl | shift),
+        "tab" => (KeyCode::Tab, none),
+        "back-tab" => (KeyCode::BackTab, shift),
+        "alt-tab" => (KeyCode::Tab, alt),
+        "enter" => (KeyCode::Enter, none),
+        "alt-enter" => (KeyCode::Enter, alt),
+        "ctrl-j" => (KeyCode::Char('j'), ctrl),
+        "escape" => (KeyCode::Esc, none),
+        "alt-b" => (KeyCode::Char('b'), alt),
+        "alt-f" => (KeyCode::Char('f'), alt),
+        "alt-p" => (KeyCode::Char('p'), alt),
+        "alt-n" => (KeyCode::Char('n'), alt),
+        "alt-shift-b" => (KeyCode::Char('B'), alt | shift),
+        "alt-shift-f" => (KeyCode::Char('F'), alt | shift),
+        "alt-left" => (KeyCode::Left, alt),
+        "ctrl-up" => (KeyCode::Up, ctrl),
+        "bang" => (KeyCode::Char('!'), none),
+        "shift-bang" => (KeyCode::Char('!'), shift),
+        other => panic!("no crossterm event for legacy row {other}"),
+    };
+    KeyEvent::new(code, modifiers)
+}
+
+/// crossterm cannot tell a row's legacy bytes from its CSI-u sequence, so Quip matches every key
+/// Pi matches for either. The one addition is Quip's own: a shifted symbol also matches without
+/// Shift.
+#[test]
+fn legacy_input_matches_what_pi_matches_for_either_encoding() {
+    let legacy = &oracle()["legacy"];
+    let keys: Vec<KeyId> = strings(&legacy["keys"])
+        .into_iter()
+        .map(|text| KeyId::parse(text).unwrap())
+        .collect();
+    for row in array(&legacy["rows"]) {
+        let label = row["label"].as_str().unwrap();
+        let event = legacy_event(label);
+        for (variant, windows_terminal) in [("plain", false), ("windows_terminal", true)] {
+            let mut expected = BTreeSet::new();
+            for reading in ["legacy", "kitty"] {
+                if let Some(matched) = row[reading][variant].as_array() {
+                    expected.extend(matched.iter().map(|key| key.as_str().unwrap()));
+                }
+            }
+            if label == "shift-bang" {
+                expected.insert("!");
+            }
+            let platform = Platform {
+                windows_terminal,
+                ..Platform::default()
+            };
+            let actual: BTreeSet<&str> = keys
+                .iter()
+                .filter(|key| key.matches(&event, &platform))
+                .map(KeyId::raw)
+                .collect();
+            assert_eq!(actual, expected, "{label} ({variant})");
+        }
+    }
+}

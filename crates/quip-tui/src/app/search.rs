@@ -8,7 +8,7 @@
 mod index;
 
 use super::scroll::Scroll;
-use crate::{app::render::truncate, editor::Editor, palette::role, terminal::windows_keybindings};
+use crate::{app::render::truncate, editor::Editor, keymap::Platform, palette::role};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use index::{Index, Key};
 use ratatui::{
@@ -41,7 +41,7 @@ pub(super) enum Command {
 
 /// `tui.altScreen.search`: Ctrl+Shift+F, or Ctrl+F with Windows key bindings.
 pub(super) fn toggle_key(key: KeyEvent) -> bool {
-    let expected = if windows_keybindings() {
+    let expected = if Platform::detect().wsl {
         KeyModifiers::CONTROL
     } else {
         KeyModifiers::CONTROL | KeyModifiers::SHIFT
@@ -74,7 +74,7 @@ pub(super) fn command(key: KeyEvent) -> Option<Command> {
 pub(super) fn prompt_jump(key: KeyEvent) -> Option<Direction> {
     let control = KeyModifiers::CONTROL;
     let accepted = key.modifiers == control
-        || (!windows_keybindings() && key.modifiers == control | KeyModifiers::SHIFT);
+        || (!Platform::detect().wsl && key.modifiers == control | KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Up if accepted => Some(Direction::Previous),
         KeyCode::Down if accepted => Some(Direction::Next),
