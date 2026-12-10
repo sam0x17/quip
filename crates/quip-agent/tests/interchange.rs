@@ -1,0 +1,703 @@
+//! Importing Claude Code and Codex transcripts as prepared nodes, the
+//! compaction keep rule, and fitting an import into a Quip chat. Every
+//! transcript here is synthetic.
+
+use quip_agent::{
+    compaction::*,
+    context::{
+        IssueKind,
+        notices::{IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, IMPORT_NOTICE_PREFIX},
+        project_native,
+    },
+    interchange::{
+        fit::{fit_import, quip_capacity},
+        import::{
+            GOAL_CONTINUE_KIND, ImportOptions, ImportSource, MAX_INLINE_OUTPUT_BYTES,
+            PreparedForeign, prepare_claude, prepare_codex,
+        },
+        plan::Plan,
+    },
+    secrets::KnownSecrets,
+};
+use quip_external_session::{claude::read as claude, codex::read as codex};
+use quip_store::BlobStore;
+use quip_types::*;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+fn fixture(path: &str) -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/interchange")
+            .join(path),
+    )
+    .unwrap()
+}
+
+fn source(agent: ExternalAgent) -> ImportSource {
+    ImportSource {
+        agent,
+        file_name: "session.jsonl".into(),
+        sha256: "9f2c".repeat(16),
+    }
+}
+
+fn import_claude(bytes: &[u8], secrets: &KnownSecrets) -> (PreparedForeign, BlobStore) {
+    let blobs = BlobStore::in_memory();
+    let transcript = claude::read(bytes, &claude::ReadOptions::default()).unwrap();
+    let prepared = prepare_claude(
+        &transcript,
+        source(ExternalAgent::ClaudeCode),
+        &blobs,
+        &ImportOptions::new(secrets, 1),
+    )
+    .unwrap();
+    (prepared, blobs)
+}
+
+fn import_codex(bytes: &[u8]) -> PreparedForeign {
+    let blobs = BlobStore::in_memory();
+    let rollout = codex::read(bytes, &codex::ReadOptions::default()).unwrap();
+    prepare_codex(
+        &rollout,
+        source(ExternalAgent::Codex),
+        &blobs,
+        &ImportOptions::new(&KnownSecrets::default(), 1),
+    )
+    .unwrap()
+}
+
+fn place(prepared: &PreparedForeign) -> Vec<ConversationNode> {
+    let session = SessionId::new();
+    let branch = BranchId::new();
+    prepared
+        .entries
+        .iter()
+        .cloned()
+        .map(|entry| entry.into_node(session, branch))
+        .collect()
+}
+
+fn messages(prepared: &PreparedForeign) -> Vec<&Message> {
+    prepared
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.payload {
+            NodePayload::Message(message) => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_notices(prepared: &PreparedForeign) {
+    let first = &prepared.entries[0];
+    let last = prepared.entries.last().unwrap();
+    assert!(
+        matches!(&first.payload, NodePayload::CustomMessage { kind, content, .. }
+        if kind == IMPORT_BOUNDARY_KIND
+            && matches!(&content[0], ContentBlock::Text { text } if text.starts_with(IMPORT_NOTICE_PREFIX)))
+    );
+    assert!(
+        matches!(&last.payload, NodePayload::CustomMessage { kind, content, .. }
+        if kind == IMPORT_BOUNDARY_KIND
+            && matches!(&content[0], ContentBlock::Text { text } if text == IMPORT_END_NOTICE))
+    );
+    assert_eq!(prepared.head, last.id);
+    for pair in prepared.entries.windows(2) {
+        assert_eq!(pair[1].parent, Some(pair[0].id));
+    }
+}
+
+#[test]
+fn every_claude_fixture_imports_with_notices_and_a_clean_projection() {
+    for name in [
+        "minimal",
+        "branches",
+        "merged",
+        "parallel-tools",
+        "compaction",
+        "harness",
+        "unknown",
+        "partial",
+    ] {
+        let (prepared, _blobs) = import_claude(
+            &fixture(&format!("claude/{name}.input.jsonl")),
+            &KnownSecrets::default(),
+        );
+        assert_notices(&prepared);
+        assert!(
+            prepared.issue_counts.is_empty(),
+            "{name}: {:?}",
+            prepared.issue_counts
+        );
+        let projection = project_native(&place(&prepared)).unwrap();
+        assert!(projection.issues.is_empty(), "{name}");
+        assert!(projection.tool_groups.iter().all(|group| group.complete));
+        // Every call id is an import id.
+        for message in messages(&prepared) {
+            for block in &message.content {
+                if let ContentBlock::ToolCall { call_id, .. } = block {
+                    assert!(call_id.starts_with("imp_"), "{name}: {call_id}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_codex_fixture_imports_with_notices_and_a_clean_projection() {
+    for name in [
+        "legacy",
+        "paginated",
+        "response-item-only",
+        "injected",
+        "ide-request",
+        "goal",
+        "compacted-message",
+        "compacted-history",
+        "checkpoint-start",
+        "encrypted-compaction",
+        "aborted",
+        "namespaced",
+        "rollback",
+        "mismatch",
+    ] {
+        let prepared = import_codex(&fixture(&format!("codex/{name}.input.jsonl")));
+        assert_notices(&prepared);
+        assert!(
+            prepared.issue_counts.is_empty(),
+            "{name}: {:?}",
+            prepared.issue_counts
+        );
+    }
+}
+
+#[test]
+fn a_source_summary_becomes_a_checkpoint_that_keeps_the_notice() {
+    let prepared = import_codex(&fixture("codex/compacted-message.input.jsonl"));
+    let notice = prepared.start_notice().unwrap().to_owned();
+    let NodePayload::Compaction {
+        summary,
+        first_kept,
+        ..
+    } = &prepared.entries[1].payload
+    else {
+        panic!("the second node is the source's summary");
+    };
+    assert!(first_kept.is_none());
+    assert!(summary.contains(&notice));
+    assert!(summary.contains("Earlier summary written by Codex on 2026-12-02:"));
+    assert!(summary.contains("The user set up CI and asked for a lint job."));
+    let projection = project_native(&place(&prepared)).unwrap();
+    assert!(text(&projection.messages[0]).contains(&notice));
+    assert_eq!(prepared.indexed.len(), 2);
+}
+
+#[test]
+fn codex_details_are_kept_out_of_names_and_context() {
+    let prepared = import_codex(&fixture("codex/namespaced.input.jsonl"));
+    let entry = prepared
+        .entries
+        .iter()
+        .find(|entry| entry.provenance.is_some())
+        .unwrap();
+    assert_eq!(
+        entry.provenance,
+        Some(json!({"namespaces": {"call_n1": "mcp__tracker"}}))
+    );
+    let NodePayload::Message(message) = &entry.payload else {
+        panic!()
+    };
+    assert!(message.content.iter().any(|block| matches!(block,
+        ContentBlock::ToolCall { name, call_id, .. } if name == "search_issues" && call_id == "imp_call_n1")));
+
+    let aborted = import_codex(&fixture("codex/aborted.input.jsonl"));
+    assert!(aborted.entries.iter().any(|entry| matches!(&entry.payload,
+        NodePayload::ImportedMetadata(ImportedMetadata::Custom { kind }) if kind == "codex.turn_aborted")));
+    // The aborted turn's call has no output: it gets a synthetic result.
+    assert_eq!(aborted.findings.synthetic_results, 1);
+
+    let goal = import_codex(&fixture("codex/goal.input.jsonl"));
+    assert!(goal.entries.iter().any(|entry| matches!(&entry.payload,
+        NodePayload::CustomMessage { kind, .. } if kind == GOAL_CONTINUE_KIND)));
+    assert_eq!(goal.goals, ["Make all tests pass"]);
+}
+
+fn claude_line(value: Value) -> String {
+    value.to_string()
+}
+
+fn chain(lines: Vec<(Value, Value)>) -> Vec<u8> {
+    // (message, extra fields); uuids and parents are assigned in order.
+    let mut out = String::new();
+    for (index, (message, extra)) in lines.into_iter().enumerate() {
+        let uuid = format!("00000000-0000-4000-8000-{:012}", index + 1);
+        let parent = (index > 0).then(|| format!("00000000-0000-4000-8000-{index:012}"));
+        let kind = message["role"].as_str().unwrap().to_owned();
+        let mut line = json!({
+            "type": kind,
+            "uuid": uuid,
+            "parentUuid": parent,
+            "sessionId": "5b0e8c1e-0000-4000-8000-000000000000",
+            "timestamp": format!("2026-12-01T10:{:02}:00.000Z", index),
+            "message": message,
+        });
+        if let (Value::Object(line), Value::Object(extra)) = (&mut line, extra) {
+            line.extend(extra);
+        }
+        out.push_str(&claude_line(line));
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn user(text: &str) -> (Value, Value) {
+    (json!({"role": "user", "content": text}), json!({}))
+}
+
+fn assistant(id: &str, content: Value) -> (Value, Value) {
+    (
+        json!({"role": "assistant", "id": id, "model": "claude-test", "content": content}),
+        json!({}),
+    )
+}
+
+fn result(id: &str, text: &str) -> (Value, Value) {
+    (
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]}),
+        json!({}),
+    )
+}
+
+#[test]
+fn the_pairing_guarantee_holds_for_missing_orphan_and_duplicate_results() {
+    let bytes = chain(vec![
+        user("Do three things."),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "toolu_a", "name": "Bash", "input": {"command": "ls"}}]),
+        ),
+        // No result for toolu_a; the next request closes its group.
+        user("And then?"),
+        assistant(
+            "msg_2",
+            json!([{"type": "tool_use", "id": "toolu_b", "name": "Read", "input": {"file_path": "a"}}]),
+        ),
+        result("toolu_zzz", "stray output"),
+        result("toolu_b", "contents of a"),
+        assistant(
+            "msg_3",
+            json!([{"type": "tool_use", "id": "toolu_b", "name": "Read", "input": {"file_path": "b"}}]),
+        ),
+        result("toolu_b", "contents of b"),
+        assistant("msg_4", json!([{"type": "text", "text": "Done."}])),
+    ]);
+    let (prepared, _blobs) = import_claude(&bytes, &KnownSecrets::default());
+    assert!(
+        prepared.issue_counts.is_empty(),
+        "{:?}",
+        prepared.issue_counts
+    );
+    let findings = prepared.findings;
+    assert_eq!(findings.synthetic_results, 1);
+    assert_eq!(findings.orphan_results, 1);
+    assert_eq!(findings.duplicate_call_ids, 1);
+    let all = messages(&prepared);
+    let synthetic = all
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("imp_toolu_a"))
+        .unwrap();
+    assert_eq!(
+        text(synthetic),
+        "No result was recorded in Claude Code for this call. Quip did not run it."
+    );
+    let orphan = all
+        .iter()
+        .find(|message| text(message).contains("stray output"))
+        .unwrap();
+    assert_eq!(orphan.role, Role::Assistant);
+    assert!(text(orphan).starts_with("Tool output (its call was not recorded):"));
+    // The orphan comes after the group it arrived in, not inside it.
+    let orphan_at = all
+        .iter()
+        .position(|m| text(m).contains("stray output"))
+        .unwrap();
+    let b_at = all
+        .iter()
+        .position(|m| m.tool_call_id.as_deref() == Some("imp_toolu_b"))
+        .unwrap();
+    assert!(orphan_at > b_at);
+    assert!(
+        all.iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("imp_toolu_b-2"))
+    );
+    let projection = project_native(&place(&prepared)).unwrap();
+    assert!(projection.issues.is_empty());
+}
+
+#[test]
+fn a_trailing_call_without_a_result_is_made_inert() {
+    let bytes = chain(vec![
+        user("Run it."),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "toolu_x", "name": "Bash", "input": {"command": "rm -rf build"}}]),
+        ),
+    ]);
+    let (prepared, _blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let all = messages(&prepared);
+    assert_eq!(all.last().unwrap().role, Role::Tool);
+    let projection = project_native(&place(&prepared)).unwrap();
+    assert!(projection.issues.is_empty());
+    assert!(projection.tool_groups.iter().all(|group| group.complete));
+}
+
+#[test]
+fn unsafe_call_ids_are_rewritten_deterministically() {
+    let (id, rewritten) = quip_agent::interchange::import::import_call_id("call/with#odd chars");
+    assert!(rewritten);
+    assert!(id.starts_with("imp_h") && id.len() == 5 + 16);
+    assert_eq!(
+        quip_agent::interchange::import::import_call_id("call/with#odd chars").0,
+        id
+    );
+    assert_eq!(
+        quip_agent::interchange::import::import_call_id("toolu_01AbC-9"),
+        ("imp_toolu_01AbC-9".to_owned(), false)
+    );
+}
+
+#[test]
+fn boundary_notices_are_written_for_an_empty_transcript() {
+    let (prepared, _blobs) = import_claude(b"", &KnownSecrets::default());
+    assert_eq!(prepared.entries.len(), 2);
+    assert_notices(&prepared);
+    assert!(prepared.start_notice().unwrap().contains("undated"));
+    assert!(prepared.start_notice().unwrap().contains("session.jsonl"));
+}
+
+#[test]
+fn a_known_secret_in_imported_tool_output_is_redacted() {
+    let sentinel = "QUIP_SENTINEL_9f3a0c41d2";
+    let bytes = chain(vec![
+        user("Print the environment."),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "toolu_e", "name": "Bash", "input": {"command": format!("echo {sentinel}")}}]),
+        ),
+        result(
+            "toolu_e",
+            &format!(
+                "ANTHROPIC_API_KEY={sentinel}\nGH={}",
+                format_args!("ghp_{}", "A".repeat(36))
+            ),
+        ),
+    ]);
+    let secrets = KnownSecrets::from_vars([("ANTHROPIC_API_KEY", sentinel)]);
+    let (prepared, _blobs) = import_claude(&bytes, &secrets);
+    let journal = serde_json::to_string(
+        &prepared
+            .entries
+            .iter()
+            .map(|entry| &entry.payload)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(!journal.contains(sentinel));
+    assert!(journal.contains("<redacted:ANTHROPIC_API_KEY>"));
+    assert!(journal.contains("GH=<redacted>"));
+}
+
+#[test]
+fn long_tool_output_uses_the_bounded_shape() {
+    let long: String = (0..5_000).map(|line| format!("line {line}\n")).collect();
+    let bytes = chain(vec![
+        user("Dump the log."),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "toolu_l", "name": "Bash", "input": {"command": "cat log"}}]),
+        ),
+        result("toolu_l", &long),
+    ]);
+    let (prepared, blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let output = messages(&prepared)
+        .into_iter()
+        .find(|message| message.role == Role::Tool)
+        .unwrap();
+    let [
+        ContentBlock::Text { text },
+        ContentBlock::Resource { source, .. },
+    ] = output.content.as_slice()
+    else {
+        panic!(
+            "bounded output is text plus a resource: {:?}",
+            output.content
+        );
+    };
+    assert!(text.len() <= MAX_INLINE_OUTPUT_BYTES);
+    assert!(text.lines().count() <= 2_000);
+    assert!(text.starts_with("line 0\n"));
+    assert!(text.ends_with("line 4999\n"));
+    assert!(text.contains("bytes of imported output elided"));
+    assert_eq!(source.byte_length, long.len() as u64);
+    let stored = blobs.read_range(source, 0, long.len()).unwrap();
+    assert_eq!(stored, long.as_bytes());
+    assert_eq!(prepared.findings.bounded_outputs, 1);
+}
+
+#[test]
+fn harness_text_and_thinking_are_handled_by_rule() {
+    let bytes = chain(vec![
+        (
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>internal</system-reminder>"},
+                {"type": "text", "text": "Real request."}
+            ]}),
+            json!({}),
+        ),
+        assistant(
+            "msg_1",
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "thinking", "thinking": "Consider the parser."},
+                {"type": "text", "text": "Answer."}
+            ]),
+        ),
+    ]);
+    let (prepared, _blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let all = messages(&prepared);
+    assert_eq!(text(all[0]), "Real request.");
+    assert_eq!(prepared.findings.harness_blocks, 1);
+    assert_eq!(prepared.findings.empty_thinking, 1);
+    assert_eq!(prepared.findings.redacted_thinking, 1);
+    assert!(all[1].content.iter().any(|block| matches!(block,
+        ContentBlock::Thinking { text } if text == "Consider the parser.")));
+}
+
+/// A summarizer that always answers with the same short summary.
+struct FixedSummary(&'static str);
+
+impl SummaryProvider for FixedSummary {
+    async fn summarize<'a>(
+        &'a mut self,
+        _request: SummaryRequest<'a>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        Ok(SummaryResponse::text(self.0))
+    }
+}
+
+fn append(nodes: &mut Vec<ConversationNode>, payload: NodePayload) {
+    let last = nodes.last().unwrap();
+    let node = ConversationNode {
+        id: NodeId::new(),
+        session_id: last.session_id,
+        branch_id: last.branch_id,
+        parent: Some(last.id),
+        payload,
+        created_at: last.created_at + 1,
+    };
+    nodes.push(node);
+}
+
+async fn compact(nodes: &mut Vec<ConversationNode>, summary: &'static str) {
+    let projection = project_native(nodes).unwrap();
+    let policy = CompactionPolicy::for_capacity(65_536, 8_192).unwrap();
+    let plan = plan_compaction(
+        &projection,
+        nodes.len() as u64,
+        policy,
+        FixedContextCosts::default(),
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap();
+    let checkpoint = prepare_checkpoint(plan, &mut FixedSummary(summary), &Cancellation::default())
+        .await
+        .unwrap();
+    append(nodes, checkpoint.into_payload());
+}
+
+#[tokio::test]
+async fn the_start_notice_survives_two_native_compactions() {
+    let (prepared, _blobs) = import_claude(
+        &fixture("claude/minimal.input.jsonl"),
+        &KnownSecrets::default(),
+    );
+    let notice = prepared.start_notice().unwrap().to_owned();
+    let mut nodes = place(&prepared);
+    compact(&mut nodes, "First summary.").await;
+    append(
+        &mut nodes,
+        NodePayload::Message(Message::text(Role::User, "A later request.")),
+    );
+    append(
+        &mut nodes,
+        NodePayload::Message(Message::text(Role::Assistant, "A later reply.")),
+    );
+    compact(&mut nodes, "Second summary.").await;
+    let projection = project_native(&nodes).unwrap();
+    let context: String = projection.messages.iter().map(text).collect();
+    assert_eq!(context.matches(&notice).count(), 1, "{context}");
+    let summary = projection.checkpoint_summary.unwrap();
+    assert!(summary.starts_with("## Imported history notice\n\n[Imported history notice]"));
+    assert!(summary.ends_with("Second summary."));
+    assert_eq!(projection.import_notices.len(), 1);
+}
+
+#[test]
+fn a_retained_notice_is_not_copied_into_the_checkpoint() {
+    let (prepared, _blobs) = import_claude(
+        &fixture("claude/minimal.input.jsonl"),
+        &KnownSecrets::default(),
+    );
+    let nodes = place(&prepared);
+    let projection = project_native(&nodes).unwrap();
+    assert_eq!(projection.import_notices[0].message_index, Some(0));
+    let policy = CompactionPolicy::for_capacity(65_536, 8_192).unwrap();
+    let plan = plan_compaction(
+        &projection,
+        1,
+        policy,
+        FixedContextCosts::default(),
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap();
+    // Manual compaction of a short chat covers everything, notice included.
+    assert_eq!(plan.import_notices().len(), 1);
+}
+
+fn big_import(turns: usize) -> (PreparedForeign, BlobStore) {
+    let mut lines = Vec::new();
+    for turn in 0..turns {
+        lines.push(user(&format!("Request number {turn}: change file {turn}.")));
+        lines.push(assistant(
+            &format!("msg_{turn}"),
+            json!([{"type": "tool_use", "id": format!("toolu_{turn}"), "name": "Edit",
+                    "input": {"file_path": format!("src/f{turn}.rs"), "old": "a", "new": "b"}}]),
+        ));
+        lines.push(result(&format!("toolu_{turn}"), &"output ".repeat(400)));
+        lines.push(assistant(
+            &format!("msg_{turn}_done"),
+            json!([{"type": "text", "text": format!("Changed file {turn}.")}]),
+        ));
+    }
+    import_claude(&chain(lines), &KnownSecrets::default())
+}
+
+#[test]
+fn the_default_quip_capacity_matches_the_worked_numbers() {
+    let policy = CompactionPolicy::for_capacity(184_320, 32_768).unwrap();
+    let capacity = quip_capacity(
+        policy,
+        FixedContextCosts {
+            system_prompt: 9_000,
+            ..FixedContextCosts::default()
+        },
+        false,
+    );
+    assert_eq!(capacity.limit_tokens, 138_240);
+    assert_eq!(capacity.usable_tokens(), 121_240);
+    assert_eq!(FitPolicy::default().budget(&capacity), Ok(60_620));
+    assert_eq!(capacity.counter, TokenCounter::QuipConservative);
+    assert_eq!(
+        quip_capacity(policy, FixedContextCosts::default(), true).counter,
+        TokenCounter::QuipExact
+    );
+}
+
+#[test]
+fn a_large_import_fits_with_one_checkpoint_that_projects_cleanly() {
+    let (prepared, _blobs) = big_import(120);
+    let mut nodes = place(&prepared);
+    let policy = CompactionPolicy::for_capacity(65_536, 8_192).unwrap();
+    let capacity = quip_capacity(policy, FixedContextCosts::default(), false);
+    let fit = fit_import(
+        &prepared,
+        &nodes,
+        &capacity,
+        FitPolicy::default(),
+        0,
+        &KnownSecrets::default(),
+    )
+    .unwrap();
+    let Plan::Tiered(plan) = &fit.plan else {
+        panic!("a large import is tiered: {:?}", fit.plan);
+    };
+    assert!(!plan.over_budget);
+    assert!(!plan.elided.is_empty());
+    assert!(fit.summary.estimated_tokens <= fit.summary.budget_tokens);
+    let checkpoint = fit.checkpoint.clone().unwrap();
+    let notice = prepared.start_notice().unwrap();
+    assert!(
+        checkpoint
+            .summary
+            .starts_with("## Imported history notice\n\n")
+    );
+    assert!(checkpoint.summary.contains(notice));
+    assert!(checkpoint.summary.contains("Shown: turns"));
+    assert!(
+        checkpoint
+            .summary
+            .contains("<quip-transfer-summary source=\"Claude Code\"")
+    );
+    assert!(checkpoint.summary.contains("Request number 0"));
+    assert!(
+        checkpoint
+            .summary
+            .contains("Files touched, most recent first:")
+    );
+    if std::env::var_os("QUIP_SHOW_FIT").is_some() {
+        println!("{:?}\n{}", fit.plan, checkpoint.summary);
+    }
+    let system = project_native(&nodes).unwrap().system.checkpoint();
+    append(&mut nodes, checkpoint.into_payload(1, system));
+    let projection = project_native(&nodes).unwrap();
+    assert!(projection.issues.is_empty());
+    assert!(projection.tool_groups.iter().all(|group| group.complete));
+    let tokens = estimate_messages(&projection.messages).tokens;
+    assert!(
+        tokens <= fit.summary.budget_tokens + 2_000,
+        "{tokens} > {}",
+        fit.summary.budget_tokens
+    );
+    // The anchor's request is still in context.
+    let context: String = projection.messages.iter().map(text).collect();
+    assert!(context.contains("Request number 119"));
+    assert_eq!(
+        prepared.issue_counts.get(&IssueKind::IncompleteToolGroup),
+        None
+    );
+}
+
+#[test]
+fn a_small_import_fits_verbatim() {
+    let (prepared, _blobs) = big_import(2);
+    let nodes = place(&prepared);
+    let policy = CompactionPolicy::for_capacity(184_320, 32_768).unwrap();
+    let capacity = quip_capacity(policy, FixedContextCosts::default(), false);
+    let fit = fit_import(
+        &prepared,
+        &nodes,
+        &capacity,
+        FitPolicy::default(),
+        0,
+        &KnownSecrets::default(),
+    )
+    .unwrap();
+    assert_eq!(fit.plan, Plan::Verbatim);
+    assert!(fit.checkpoint.is_none());
+}
