@@ -530,14 +530,21 @@ fn clip(spans: Vec<Span<'static>>, columns: usize) -> Vec<Span<'static>> {
     clipped
 }
 
-/// A wall time as rows show it, or `None` under one second.
+/// A wall time as rows show it, or `None` under one second. Tenths are
+/// rounded before the unit is chosen, so 59.96 seconds is `1m 0s`.
 fn elapsed(milliseconds: u64) -> Option<String> {
-    let seconds = milliseconds / 1000;
-    Some(match seconds {
-        0 => return None,
-        1..60 => format!("{:.1}s", milliseconds as f64 / 1000.0),
-        60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
+    if milliseconds < 1000 {
+        return None;
+    }
+    let tenths = (milliseconds + 50) / 100;
+    if tenths < 600 {
+        return Some(format!("{}.{}s", tenths / 10, tenths % 10));
+    }
+    let seconds = (milliseconds / 1000).max(60);
+    Some(if seconds < 3600 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60)
     })
 }
 
@@ -560,9 +567,17 @@ mod tests {
     #[test]
     fn times_under_a_second_are_left_out_and_longer_ones_use_units() {
         assert_eq!(elapsed(999), None);
+        assert_eq!(elapsed(1_000).as_deref(), Some("1.0s"));
         assert_eq!(elapsed(3_100).as_deref(), Some("3.1s"));
+        assert_eq!(elapsed(3_149).as_deref(), Some("3.1s"));
+        assert_eq!(elapsed(3_150).as_deref(), Some("3.2s"));
         assert_eq!(elapsed(59_949).as_deref(), Some("59.9s"));
+        // Rounded to tenths, these would be 60.0s.
+        assert_eq!(elapsed(59_950).as_deref(), Some("1m 0s"));
+        assert_eq!(elapsed(59_999).as_deref(), Some("1m 0s"));
+        assert_eq!(elapsed(60_000).as_deref(), Some("1m 0s"));
         assert_eq!(elapsed(65_000).as_deref(), Some("1m 5s"));
+        assert_eq!(elapsed(3_599_999).as_deref(), Some("59m 59s"));
         assert_eq!(elapsed(3_725_000).as_deref(), Some("1h 02m"));
     }
 
