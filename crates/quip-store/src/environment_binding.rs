@@ -15,6 +15,45 @@
 //! the journal.
 
 use crate::*;
+use std::collections::BTreeMap;
+
+/// How many chats name one environment snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnvironmentReferences {
+    pub sessions: u32,
+    pub archived_sessions: u32,
+}
+
+impl Store {
+    /// Every snapshot that a chat names, deleted and agent chats included,
+    /// with how many chats name it. Runs, tools and goals hold no snapshot ID
+    /// and resolve through their chat, so a snapshot missing here is
+    /// referenced by nothing the journal keeps. Read-only: it never takes a
+    /// schema step and uses the binding step's index once it exists.
+    pub fn environment_references(&self) -> Result<BTreeMap<EnvironmentId, EnvironmentReferences>> {
+        let mut statement = self.connection.prepare(
+            "SELECT json_extract(record, '$.environment'), archived FROM sessions
+             WHERE json_extract(record, '$.environment') IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        let mut references = BTreeMap::<_, EnvironmentReferences>::new();
+        for row in rows {
+            let (id, archived) = row?;
+            let id = id
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid environment ID".into()))?;
+            let counts = references.entry(id).or_default();
+            if archived {
+                counts.archived_sessions = counts.archived_sessions.saturating_add(1);
+            } else {
+                counts.sessions = counts.sessions.saturating_add(1);
+            }
+        }
+        Ok(references)
+    }
+}
 
 pub(super) struct Refresh<'a> {
     pub session_id: SessionId,

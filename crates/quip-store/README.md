@@ -133,6 +133,10 @@ takes the source's effective directory, override included, and its snapshot.
 Naming a snapshot lets an imported chat that was never bound be copied. A fork
 writes no binding and takes no schema step.
 
+`environment_references` counts the live and deleted chats that name each
+snapshot. Runs, tools and goals hold no snapshot ID, so a snapshot that no chat
+names is referenced by nothing the journal keeps. The query is read-only.
+
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.
 

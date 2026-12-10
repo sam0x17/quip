@@ -1,6 +1,6 @@
 use quip_store::{
-    AgentActor, AgentPolicy, BlobStore, CommandDisposition, PiImportRequest, PreparedImport, Store,
-    StoreError,
+    AgentActor, AgentPolicy, BlobStore, CommandDisposition, EnvironmentReferences, PiImportRequest,
+    PreparedImport, Store, StoreError,
 };
 use quip_types::*;
 use std::{
@@ -939,4 +939,102 @@ fn children_spawned_under_an_override_run_there_until_the_parent_clears_it() {
     for id in [research.id, shared.id] {
         assert_eq!(fixture.get(id).effective_cwd(), PROJECT);
     }
+}
+
+#[test]
+fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    fixture.spawn(root, AgentWorkspace::Research);
+    let deleted_snapshot = EnvironmentId::new();
+    let CommandResult::Session(deleted) = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: PROJECT.into(),
+                name: "Deleted".into(),
+                environment: Some(deleted_snapshot),
+            }),
+            3,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected a session");
+    };
+    fixture.spawn(deleted.id, AgentWorkspace::Shared);
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: deleted.id,
+                expected_revision: 0,
+            }),
+            4,
+        )
+        .unwrap();
+    // An imported chat that was never bound names no snapshot.
+    fixture
+        .store
+        .import_pi(
+            &PiImportRequest {
+                command_id: CommandId::new(),
+                expected_revision: None,
+                cwd_override: None,
+            },
+            PreparedImport {
+                source_identity: "qwen-pi:references".into(),
+                format_version: 3,
+                converter_version: 1,
+                source: BlobRef {
+                    sha256: "12".repeat(32),
+                    byte_length: 64,
+                    media_type: "application/x-ndjson".into(),
+                },
+                original_session_id: "pi-references".into(),
+                name: None,
+                source_cwd: None,
+                parent_session: None,
+                created_at: None,
+                entries: Vec::new(),
+                reopened_head: None,
+                heads: Vec::new(),
+                issue_counts: BTreeMap::new(),
+                read_only: false,
+            },
+            5,
+        )
+        .unwrap();
+    let version = fixture.version();
+    let expected = BTreeMap::from([
+        (
+            fixture.environment,
+            EnvironmentReferences {
+                sessions: 2,
+                archived_sessions: 0,
+            },
+        ),
+        (
+            deleted_snapshot,
+            EnvironmentReferences {
+                sessions: 0,
+                archived_sessions: 2,
+            },
+        ),
+    ]);
+    assert_eq!(fixture.store.environment_references().unwrap(), expected);
+    assert_eq!(fixture.version(), version);
+
+    // The binding step's index gives the same answer.
+    fixture.set_override(root, Some("/alt"), false, 6).unwrap();
+    assert_eq!(fixture.version(), BINDING_SCHEMA);
+    assert_eq!(fixture.store.environment_references().unwrap(), expected);
+    let refreshed = EnvironmentId::new();
+    fixture.refresh(root, refreshed, None, false, 7).unwrap();
+    let references = fixture.store.environment_references().unwrap();
+    assert_eq!(references[&fixture.environment].sessions, 1);
+    assert_eq!(references[&refreshed].sessions, 1);
 }
