@@ -100,6 +100,8 @@
           "bytes": 29715747104,
           "gpu_resident_bytes": 17644137984,
           "gpu_resident_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: every tensor except per_layer_token_embd and token_embd",
+          "mtp_bytes": 486792192,
+          "mtp_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: the 30 tensors of blk.40, the multi-token prediction block, included in gpu_resident_bytes; both Q3_K_M variants have identical tensor tables",
           "sha256": "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713",
           "download_url": "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-Q3_K_M.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
@@ -140,6 +142,8 @@
           "bytes": 29715747712,
           "gpu_resident_bytes": 17644137984,
           "gpu_resident_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: every tensor except per_layer_token_embd and token_embd",
+          "mtp_bytes": 486792192,
+          "mtp_provenance": "header-only GGUF tensor accounting of the verified file on the RTX 4090 qualification host, 2026-12-09: the 30 tensors of blk.40, the multi-token prediction block, included in gpu_resident_bytes; both Q3_K_M variants have identical tensor tables",
           "sha256": "f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13",
           "download_url": "https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF/resolve/e5f9144f581c49e996fcd679039991ca77d894e1/OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"

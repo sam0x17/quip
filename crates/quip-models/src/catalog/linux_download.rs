@@ -21,6 +21,10 @@ pub struct LinuxFileBytes {
     /// the file (metadata, the host-side PLE table and token embedding) stays
     /// in host memory.
     pub gpu_resident: u64,
+    /// The part of `gpu_resident` that belongs to the multi-token prediction
+    /// block, zero for a file without one. Whether the backend allocates it
+    /// depends on its revision and speculative decoding settings.
+    pub mtp: u64,
 }
 
 impl LinuxFileBytes {
@@ -29,6 +33,11 @@ impl LinuxFileBytes {
     pub fn host_resident(self) -> u64 {
         self.size.saturating_sub(self.gpu_resident)
     }
+
+    /// GPU-resident tensor bytes without the multi-token prediction block.
+    pub fn gpu_resident_without_mtp(self) -> u64 {
+        self.gpu_resident.saturating_sub(self.mtp)
+    }
 }
 
 struct PinnedFile {
@@ -36,6 +45,7 @@ struct PinnedFile {
     size: u64,
     sha256: &'static str,
     gpu_resident_bytes: u64,
+    mtp_bytes: u64,
 }
 
 impl PinnedFile {
@@ -43,6 +53,7 @@ impl PinnedFile {
         LinuxFileBytes {
             size: self.size,
             gpu_resident: self.gpu_resident_bytes,
+            mtp: self.mtp_bytes,
         }
     }
 }
@@ -50,9 +61,12 @@ impl PinnedFile {
 // GPU-resident bytes come from a header-only GGUF tensor accounting of the
 // verified files on the RTX 4090 qualification host (2026-12-09). Every
 // Q3_K_M tensor except `per_layer_token_embd` (the 10,986.6 MiB PLE table)
-// and `token_embd` is placed on the GPU: 16,826.8 MiB. The F16 projector's
-// tensors all go to the GPU: 857.6 MiB. Both variants share these layouts.
+// and `token_embd` is placed on the GPU: 16,826.8 MiB. Of that, the 30
+// tensors of the multi-token prediction block `blk.40` take 464.2 MiB. The
+// F16 projector's tensors all go to the GPU: 857.6 MiB. Both variants have
+// the same tensor table: names, shapes, types and offsets hash identically.
 const Q3_K_M_GPU_RESIDENT_BYTES: u64 = 17_644_137_984;
+const Q3_K_M_MTP_BYTES: u64 = 486_792_192;
 const F16_PROJECTOR_GPU_RESIDENT_BYTES: u64 = 899_263_424;
 
 struct PinnedFiles {
@@ -68,12 +82,14 @@ const ABLITERATED: PinnedFiles = PinnedFiles {
         size: 29_715_747_712,
         sha256: "f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13",
         gpu_resident_bytes: Q3_K_M_GPU_RESIDENT_BYTES,
+        mtp_bytes: Q3_K_M_MTP_BYTES,
     },
     projector: PinnedFile {
         path: "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
         size: 899_283_680,
         sha256: "7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186",
         gpu_resident_bytes: F16_PROJECTOR_GPU_RESIDENT_BYTES,
+        mtp_bytes: 0,
     },
 };
 
@@ -83,12 +99,14 @@ const STANDARD: PinnedFiles = PinnedFiles {
         size: 29_715_747_104,
         sha256: "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713",
         gpu_resident_bytes: Q3_K_M_GPU_RESIDENT_BYTES,
+        mtp_bytes: Q3_K_M_MTP_BYTES,
     },
     projector: PinnedFile {
         path: "mmproj-Qwen4-35B-A3B-f16.gguf",
         size: 899_283_168,
         sha256: "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
         gpu_resident_bytes: F16_PROJECTOR_GPU_RESIDENT_BYTES,
+        mtp_bytes: 0,
     },
 };
 
@@ -100,7 +118,7 @@ fn pinned_files(variant: ModelVariant) -> &'static PinnedFiles {
 }
 
 /// Return the GGUF weights and projector filenames relative to the model
-/// directory, with their pinned sizes and GPU-resident bytes.
+/// directory, with their pinned sizes, GPU-resident and MTP bytes.
 pub fn linux_model_files(entry: &CatalogEntry) -> LinuxModelFiles {
     let files = pinned_files(entry.variant);
     LinuxModelFiles {
@@ -175,6 +193,22 @@ mod tests {
             let mib = |bytes: u64| (bytes as f64 / MIB * 10.0).round() / 10.0;
             assert_eq!(mib(files.weights_bytes.gpu_resident), 16_826.8);
             assert_eq!(mib(files.projector_bytes.gpu_resident), 857.6);
+            // The multi-token prediction block `blk.40` and the rest.
+            assert_eq!(files.weights_bytes.mtp, 486_792_192);
+            assert_eq!(mib(files.weights_bytes.mtp), 464.2);
+            assert_eq!(
+                files.weights_bytes.gpu_resident_without_mtp(),
+                17_157_345_792
+            );
+            assert_eq!(
+                mib(files.weights_bytes.gpu_resident_without_mtp()),
+                16_362.5
+            );
+            assert_eq!(files.projector_bytes.mtp, 0);
+            assert_eq!(
+                files.projector_bytes.gpu_resident_without_mtp(),
+                files.projector_bytes.gpu_resident
+            );
             // The host-side remainder holds the 10,986.6 MiB PLE table and the
             // 515.3 MiB token embedding plus a little metadata.
             assert!((11_501..11_513).contains(&(files.weights_bytes.host_resident() >> 20)));
@@ -229,6 +263,9 @@ mod tests {
         // Recorded only for files that were accounted on the qualification host.
         #[serde(default)]
         gpu_resident_bytes: Option<u64>,
+        // Recorded only for accounted files with a multi-token prediction block.
+        #[serde(default)]
+        mtp_bytes: Option<u64>,
         sha256: String,
         download_url: String,
     }
@@ -289,6 +326,7 @@ mod tests {
                 assert_eq!(actual.sha256(), expected.sha256);
                 assert_eq!(resolver_url(pin, path), expected.download_url);
                 assert_eq!(expected.gpu_resident_bytes, Some(bytes.gpu_resident));
+                assert_eq!(expected.mtp_bytes.unwrap_or(0), bytes.mtp);
                 assert_eq!(expected.bytes, bytes.size);
             }
         }

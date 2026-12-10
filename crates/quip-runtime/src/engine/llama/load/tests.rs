@@ -12,7 +12,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use tokio::sync::RwLock;
 
 const EXPECTED: WeightPlacement = WeightPlacement {
-    gpu_bytes: 17_644_137_984,
+    gpu_bytes: 17_157_345_792,
     host_bytes: 29_715_747_712 - 17_644_137_984,
 };
 const CONTEXT: u32 = 184_320;
@@ -276,7 +276,7 @@ async fn a_load_with_model_file_pages_resident_is_unloaded() {
     assert_eq!(
         error,
         "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the worker \
-         holds 16,076 MiB of the model file in memory; full offload stays under 4,206 MiB), so \
+         holds 16,076 MiB of the model file in memory; full offload stays under 4,090 MiB), so \
          Quip unloaded it. The weights and the 184,320-token context must fit in free GPU \
          memory; free GPU memory or lower context_tokens"
     );
@@ -285,7 +285,7 @@ async fn a_load_with_model_file_pages_resident_is_unloaded() {
 
 #[tokio::test]
 async fn a_load_short_of_the_pinned_gpu_bytes_is_unloaded() {
-    let short = 17_644_137_984 * 97 / 100 - 1;
+    let short = 17_157_345_792 * 99 / 100 - 1;
     let harness = Harness::gpu(FULL_RSS_KIB, Some(memory(short, 12_060_602_368))).await;
     let (error, worker) = spilled(&harness).await;
     assert!(
@@ -293,7 +293,7 @@ async fn a_load_short_of_the_pinned_gpu_bytes_is_unloaded() {
         "{error}"
     );
     assert!(
-        error.contains("full offload puts at least 16,321 MiB there"),
+        error.contains("full offload puts at least 16,198 MiB there"),
         "{error}"
     );
     assert_unloaded(&harness, worker).await;

@@ -30,7 +30,7 @@ fn fixture(root: &Path) -> LlamaConfig {
         output_tokens: 256,
         idle_timeout_seconds: 60,
         placement: WeightPlacement {
-            gpu_bytes: 17_644_137_984,
+            gpu_bytes: 17_157_345_792,
             host_bytes: 12_071_609_728,
         },
         working_directory: directory(&state.join("generation-1")),

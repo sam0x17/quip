@@ -4,10 +4,11 @@ use serde_json::json;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// The pinned Q3_K_M weights: 17,644,137,984 GPU-resident bytes of a
-/// 29,715,747,712-byte file.
+/// Full offload of the pinned Q3_K_M weights: 17,644,137,984 GPU-resident
+/// bytes of a 29,715,747,712-byte file, of which b13085 allocates all but
+/// the 486,792,192-byte MTP block.
 const EXPECTED: WeightPlacement = WeightPlacement {
-    gpu_bytes: 17_644_137_984,
+    gpu_bytes: 17_157_345_792,
     host_bytes: 29_715_747_712 - 17_644_137_984,
 };
 
@@ -49,7 +50,7 @@ fn a_load_is_full_only_when_the_signals_say_so() {
         Verdict::Spilled(Evidence::FileResident { .. })
     ));
     // Expert tensors moved from CUDA0 to Host.
-    let minimum = EXPECTED.gpu_bytes * 97 / 100;
+    let minimum = EXPECTED.gpu_bytes * 99 / 100;
     assert!(matches!(
         classify(
             EXPECTED,
@@ -91,20 +92,67 @@ fn a_load_is_full_only_when_the_signals_say_so() {
 }
 
 #[test]
+fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
+    use quip_models::catalog::{LLAMA_CPP_CANDIDATE_REVISION, MODEL_CATALOG, linux_model_files};
+    // The rules hold for the measured backend only. A new pin fails here
+    // until they are rechecked on hardware.
+    assert_eq!(RULES_BACKEND_REVISION, LLAMA_CPP_CANDIDATE_REVISION);
+    for entry in MODEL_CATALOG {
+        assert_eq!(
+            entry.linux_candidate.backend_source_revision,
+            RULES_BACKEND_REVISION
+        );
+        let bytes = linux_model_files(&entry).weights_bytes;
+        let placement = WeightPlacement::full_offload(bytes);
+        // No MTP tensors are allocated with spec-type none, and they are not
+        // in host memory either.
+        assert_eq!(placement.gpu_bytes, 17_157_345_792);
+        assert_eq!(placement.gpu_bytes, bytes.gpu_resident - bytes.mtp);
+        assert_eq!(placement.host_bytes, bytes.size - bytes.gpu_resident);
+        // The measured load is full, with 163 MiB to spare.
+        assert_eq!(
+            classify(placement, measured_full(), Some(gib(0.55))),
+            Verdict::Full
+        );
+        let spare = 17_157_376_512 - placement.minimum_gpu();
+        assert!(spare > 163 << 20, "{spare}");
+        // Moving the expert tensors of the smallest layer (330 MiB) to the
+        // CPU is a spill.
+        assert!(matches!(
+            classify(
+                placement,
+                report(17_157_376_512 - 346_030_080, 12_060_602_368 + 346_030_080),
+                Some(gib(0.55))
+            ),
+            Verdict::Spilled(Evidence::GpuShort { .. })
+        ));
+        // A later backend that also allocates the MTP block still passes.
+        assert_eq!(
+            classify(
+                placement,
+                report(17_157_376_512 + bytes.mtp, 12_060_602_368),
+                Some(gib(0.55))
+            ),
+            Verdict::Full
+        );
+    }
+}
+
+#[test]
 fn evidence_names_the_measured_and_limit_sizes() {
     let Verdict::Spilled(evidence) = classify(EXPECTED, measured_full(), Some(gib(15.7))) else {
         panic!("a 15.7 GiB file-backed RSS is a spill");
     };
     assert_eq!(
         evidence.to_string(),
-        "the worker holds 16,076 MiB of the model file in memory; full offload stays under 4,206 MiB"
+        "the worker holds 16,076 MiB of the model file in memory; full offload stays under 4,090 MiB"
     );
     let Verdict::Spilled(evidence) = classify(EXPECTED, report(gib(15.5), gib(12.0)), None) else {
         panic!("15.5 GiB on CUDA0 is a spill");
     };
     assert_eq!(
         evidence.to_string(),
-        "the router reports 15,872 MiB of weights on the GPU; full offload puts at least 16,321 MiB there"
+        "the router reports 15,872 MiB of weights on the GPU; full offload puts at least 16,198 MiB there"
     );
 }
 

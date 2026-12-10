@@ -99,10 +99,7 @@ impl ManagedLlamaPlan {
             context_tokens: self.managed.context_tokens,
             output_tokens: self.managed.output_tokens,
             idle_timeout_seconds: self.managed.idle_timeout_seconds,
-            placement: WeightPlacement {
-                gpu_bytes: files.weights_bytes.gpu_resident,
-                host_bytes: files.weights_bytes.host_resident(),
-            },
+            placement: WeightPlacement::full_offload(files.weights_bytes),
             working_directory: work.clone(),
         })
         .await

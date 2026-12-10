@@ -7,12 +7,15 @@
 //!
 //! 1. The per-device memory report the worker sends the router when it is
 //!    ready, forwarded in the router's `status_change` event on `/models/sse`.
-//!    Full offload holds at least 97% of the pinned GPU-resident weight bytes
-//!    on `CUDA0` and at most the host-side file bytes plus 5% on `Host`. The
-//!    projector is not in this report.
+//!    Full offload holds at least 99% of the weight bytes the pinned backend
+//!    allocates on the GPU on `CUDA0` and at most the host-side file bytes
+//!    plus 5% on `Host`. The projector is not in this report.
 //! 2. The worker's file-backed RSS right after load. Full offload keeps
 //!    0.2-0.8 GiB of the mmapped model file resident; a load with tensors on
-//!    the CPU kept 15.7 GiB. The limit is 25% of the GPU-resident bytes.
+//!    the CPU kept 15.7 GiB. The limit is 25% of the GPU bytes.
+//!
+//! The thresholds hold only for the llama.cpp revision they were measured on,
+//! `b13085` (`aa16847d7`); a test fails when the backend pin changes.
 //!
 //! A load is full when every available signal says so and both are available,
 //! or when the memory report is missing and the RSS signal says so. Any spill
@@ -23,6 +26,7 @@ mod tests;
 
 use super::{CONTROL_TIMEOUT, Router};
 use crate::capacity::grouped;
+use quip_models::catalog::LinuxFileBytes;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::{
@@ -45,22 +49,44 @@ const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 const MIB: u64 = 1024 * 1024;
 
+/// The llama.cpp source revision (`b13085`) these placement rules were
+/// measured on. The MTP exclusion, the tolerances and the file-backed RSS
+/// signal all depend on how that backend allocates and maps weights, so a new
+/// backend pin must recheck them on hardware before this constant follows it.
+#[cfg(test)]
+const RULES_BACKEND_REVISION: &str = "aa16847d7c49c1094d076dc8e1cdd2413b485a98";
+
 /// Where full offload puts the weights file's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WeightPlacement {
-    /// Pinned GPU-resident tensor bytes of the weights file.
+    /// Tensor bytes of the weights file that full offload allocates on the
+    /// GPU.
     pub gpu_bytes: u64,
     /// File bytes that stay in host memory, an upper bound on host tensors.
     pub host_bytes: u64,
 }
 
 impl WeightPlacement {
-    // b13085 reported 17,157,376,512 `CUDA0` bytes for the pinned 16,826.8 MiB
-    // of Q3_K_M tensors (97.2%): the 464 MiB MTP block is not allocated while
-    // speculative decoding is off. Moving any expert tensor to the CPU takes
-    // hundreds of MiB more.
+    /// Full offload of a pinned weights file by llama.cpp `b13085` with
+    /// `spec-type = none`. That backend allocates no multi-token prediction
+    /// tensors without speculative decoding: on the RTX 4090 it reported 17,157,376,512 `CUDA0` bytes for
+    /// the Q3_K_M weights, 30,720 bytes of buffer padding above their
+    /// 17,157,345,792 tensor bytes outside the MTP block.
+    pub fn full_offload(bytes: LinuxFileBytes) -> Self {
+        Self {
+            gpu_bytes: bytes.gpu_resident_without_mtp(),
+            host_bytes: bytes.host_resident(),
+        }
+    }
+
+    // GPU buffers only pad tensors up, and both Q3_K_M variants have the same
+    // tensor table, so the measured load sits 30,720 bytes above `gpu_bytes`.
+    // The 1% tolerance (163 MiB for Q3_K_M) is about half the smallest
+    // layer-sized spill: the expert tensors of one layer take 330-528 MiB.
+    // With fit off llama.cpp moves no tensor to the CPU at all, so this
+    // signal is a backstop.
     fn minimum_gpu(self) -> u64 {
-        (u128::from(self.gpu_bytes) * 97 / 100) as u64
+        (u128::from(self.gpu_bytes) * 99 / 100) as u64
     }
 
     fn maximum_host(self) -> u64 {
