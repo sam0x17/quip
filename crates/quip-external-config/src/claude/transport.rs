@@ -162,9 +162,29 @@ pub enum TransportChoice {
     /// Run `claude auth status --json`, then choose again with
     /// [`LoginKind::refined`].
     Refine,
-    /// The resolver's guidance; with `session_hint`, followed by
-    /// [`crate::guidance::CLAUDE_SESSION_HINT`].
-    Guidance { session_hint: bool },
+    /// The resolver's guidance, followed by the hint's sentence if any.
+    Guidance { hint: Option<SessionHint> },
+}
+
+/// The sentence after the guidance of a kind the transport could serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionHint {
+    /// An opt-in kind under `enabled = "auto"`:
+    /// [`crate::guidance::CLAUDE_SESSION_AVAILABLE`].
+    Available,
+    /// The kill switch, `enabled = "off"`:
+    /// [`crate::guidance::CLAUDE_SESSION_OFF`].
+    Off,
+}
+
+impl SessionHint {
+    pub fn guidance(self) -> crate::guidance::Guidance {
+        match self {
+            Self::Available => crate::guidance::CLAUDE_SESSION_AVAILABLE,
+            Self::Off => crate::guidance::CLAUDE_SESSION_OFF,
+        }
+    }
 }
 
 /// Chooses the transport. `user_settings` is the first credential, endpoint
@@ -185,25 +205,25 @@ pub fn choose(
         }
         LoginKind::Direct => TransportChoice::Direct,
         LoginKind::NotEligible | LoginKind::SignedOut | LoginKind::Unknown => {
-            TransportChoice::Guidance {
-                session_hint: false,
-            }
+            TransportChoice::Guidance { hint: None }
         }
-        _ if policy.transport == TransportSetting::Direct => TransportChoice::Guidance {
-            session_hint: false,
-        },
-        LoginKind::NoUsableCredential if session_off => TransportChoice::Guidance {
-            session_hint: false,
-        },
+        _ if policy.transport == TransportSetting::Direct => {
+            TransportChoice::Guidance { hint: None }
+        }
+        LoginKind::NoUsableCredential if session_off => TransportChoice::Guidance { hint: None },
         LoginKind::NoUsableCredential => TransportChoice::Refine,
-        _ if session_off => TransportChoice::Guidance { session_hint: true },
+        _ if session_off => TransportChoice::Guidance {
+            hint: Some(SessionHint::Off),
+        },
         LoginKind::Subscription | LoginKind::SetupToken => {
             TransportChoice::Session(plan(kind, policy, user_settings))
         }
         _ if policy.enabled == SessionEnabled::On || forced || policy.opt_in_smoke_recorded => {
             TransportChoice::Session(plan(kind, policy, user_settings))
         }
-        _ => TransportChoice::Guidance { session_hint: true },
+        _ => TransportChoice::Guidance {
+            hint: Some(SessionHint::Available),
+        },
     }
 }
 

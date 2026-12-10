@@ -3,7 +3,7 @@
 use quip_external_config::claude::{
     auth_status::LoginState,
     transport::{
-        LoginKind, OPT_IN_SMOKE_RECORDED, SessionEnabled, SessionPlan, SessionProfile,
+        LoginKind, OPT_IN_SMOKE_RECORDED, SessionEnabled, SessionHint, SessionPlan, SessionProfile,
         SettingSources, TransportChoice, TransportPolicy, TransportSetting, choose,
     },
 };
@@ -38,10 +38,13 @@ fn session(profile: SessionProfile, sources: SettingSources, notice: bool) -> Tr
     })
 }
 
-const GUIDE: TransportChoice = TransportChoice::Guidance {
-    session_hint: false,
+const GUIDE: TransportChoice = TransportChoice::Guidance { hint: None };
+const HINT: TransportChoice = TransportChoice::Guidance {
+    hint: Some(SessionHint::Available),
 };
-const HINT: TransportChoice = TransportChoice::Guidance { session_hint: true };
+const OFF: TransportChoice = TransportChoice::Guidance {
+    hint: Some(SessionHint::Off),
+};
 
 #[test]
 fn defaults_serve_subscription_kinds_and_leave_the_others_to_guidance() {
@@ -142,11 +145,12 @@ fn the_kill_switch_and_direct_never_choose_a_session() {
             }
         }
     }
-    // With the switch off, eligible kinds get the session sentence;
+    // With the switch off, eligible kinds get the sentence that says so;
     // transport = "direct" keeps the resolver's guidance alone.
     let off = policy(TransportSetting::Auto, SessionEnabled::Off);
-    assert_eq!(choose(LoginKind::Subscription, &off, None), HINT);
-    assert_eq!(choose(LoginKind::KeychainKey, &off, None), HINT);
+    assert_eq!(choose(LoginKind::Subscription, &off, None), OFF);
+    assert_eq!(choose(LoginKind::SetupToken, &off, None), OFF);
+    assert_eq!(choose(LoginKind::KeychainKey, &off, None), OFF);
     assert_eq!(choose(LoginKind::NoUsableCredential, &off, None), GUIDE);
     let direct = policy(TransportSetting::Direct, SessionEnabled::On);
     assert_eq!(choose(LoginKind::Subscription, &direct, None), GUIDE);
@@ -287,5 +291,47 @@ fn settings_parse_from_their_toml_spellings() {
             "notice": true,
             "user_settings": null
         })
+    );
+}
+
+/// The guidance a subscription kind shows when the transport doesn't serve
+/// it never says that Quip can't use the login, and the kill switch's
+/// sentence says how to turn it on.
+#[test]
+fn guidance_for_an_unserved_subscription_reads_as_one_message() {
+    use quip_external_config::guidance::{CLAUDE_SETUP_TOKEN, CLAUDE_SUBSCRIPTION};
+    let off = policy(TransportSetting::Auto, SessionEnabled::Off);
+    for (kind, guidance) in [
+        (LoginKind::Subscription, CLAUDE_SUBSCRIPTION),
+        (LoginKind::SetupToken, CLAUDE_SETUP_TOKEN),
+    ] {
+        let TransportChoice::Guidance { hint: Some(hint) } = choose(kind, &off, None) else {
+            panic!("{kind:?}");
+        };
+        let text = format!("{} {}", guidance.text, hint.guidance().text);
+        assert!(!text.contains("can only be used by Claude Code"), "{text}");
+        assert!(!text.contains("doesn't use it"), "{text}");
+        assert!(
+            text.contains("only through the Claude-session transport"),
+            "{text}"
+        );
+        assert!(text.contains("enabled = \"off\""), "{text}");
+        assert_eq!(hint.guidance().code, "claude.session_off");
+    }
+    assert_eq!(
+        CLAUDE_SUBSCRIPTION.text,
+        "Claude Code is signed in with a Claude subscription, which Quip can use only through the Claude-session transport. To use Claude in Quip without it, set an API key (ANTHROPIC_API_KEY), sign in with `ant auth login` (Console billing), or point ANTHROPIC_BASE_URL at a gateway that holds its own API credentials."
+    );
+    assert_eq!(
+        SessionHint::Off.guidance().text,
+        "The Claude-session transport, which can use your Claude Code login, is off: [providers.claude.session] enabled = \"off\". See `quip provider session claude` to turn it on."
+    );
+    assert_eq!(
+        SessionHint::Available.guidance().code,
+        "claude.session_available"
+    );
+    assert_eq!(
+        serde_json::to_value(choose(LoginKind::Subscription, &off, None)).unwrap(),
+        serde_json::json!({"transport": "guidance", "hint": "off"})
     );
 }

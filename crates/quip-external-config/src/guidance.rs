@@ -43,16 +43,19 @@ pub const CODEX_LEGACY_PROFILE_PROVIDER: &str =
 pub const CODEX_LEGACY_PROFILE_EXPORT: &str =
     "Export again after fixing it; until then `codex resume` would fail too.";
 
-/// Claude Code is signed in with a claude.ai subscription.
+/// Claude Code is signed in with a claude.ai subscription. Shown only when
+/// the Claude-session transport doesn't serve it, so it says how to use
+/// Claude without that transport.
 pub const CLAUDE_SUBSCRIPTION: Guidance = Guidance {
     code: "claude.subscription",
-    text: "Claude Code is signed in with a Claude subscription. Subscription logins can only be used by Claude Code itself. To use Claude in Quip, set an API key (ANTHROPIC_API_KEY), sign in with `ant auth login` (Console billing), or point ANTHROPIC_BASE_URL at a gateway that holds its own API credentials.",
+    text: "Claude Code is signed in with a Claude subscription, which Quip can use only through the Claude-session transport. To use Claude in Quip without it, set an API key (ANTHROPIC_API_KEY), sign in with `ant auth login` (Console billing), or point ANTHROPIC_BASE_URL at a gateway that holds its own API credentials.",
 };
 
-/// `CLAUDE_CODE_OAUTH_TOKEN` is the only credential.
+/// `CLAUDE_CODE_OAUTH_TOKEN` is the only credential. Shown only when the
+/// Claude-session transport doesn't serve it.
 pub const CLAUDE_SETUP_TOKEN: Guidance = Guidance {
     code: "claude.setup_token",
-    text: "CLAUDE_CODE_OAUTH_TOKEN is a Claude subscription token for running Claude Code itself, so Quip doesn't use it. Set ANTHROPIC_API_KEY or sign in with `ant auth login`.",
+    text: "CLAUDE_CODE_OAUTH_TOKEN is a Claude subscription token, which Quip can use only through the Claude-session transport. To use Claude in Quip without it, set ANTHROPIC_API_KEY or sign in with `ant auth login`.",
 };
 
 /// A credential starts with `sk-ant-oat`.
@@ -121,9 +124,19 @@ pub const CLAUDE_SUBSCRIPTION_GATEWAY: Guidance = Guidance {
     text: "<host> appears to serve a subscription login upstream; Quip supports gateways that hold their own API credentials.",
 };
 
-/// The sentence after an eligible kind's guidance when the Claude-session
-/// transport doesn't serve it (CT §3.2).
-pub const CLAUDE_SESSION_HINT: &str = "Quip can use your Claude Code login through the Claude-session transport; see `quip provider session claude`.";
+/// The sentence after an opt-in kind's guidance when the Claude-session
+/// transport could serve it but isn't turned on for it (CT §3.2).
+pub const CLAUDE_SESSION_AVAILABLE: Guidance = Guidance {
+    code: "claude.session_available",
+    text: "Quip can use your Claude Code login through the Claude-session transport; see `quip provider session claude`.",
+};
+
+/// The sentence after an eligible kind's guidance when the kill switch
+/// turned the Claude-session transport off (CT §3.2, §3.3).
+pub const CLAUDE_SESSION_OFF: Guidance = Guidance {
+    code: "claude.session_off",
+    text: "The Claude-session transport, which can use your Claude Code login, is off: [providers.claude.session] enabled = \"off\". See `quip provider session claude` to turn it on.",
+};
 
 /// A Claude-session transport that loads user settings, which it doesn't by
 /// default, because a credential, endpoint or transport variable comes from
