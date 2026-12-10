@@ -2359,8 +2359,9 @@ depends on an unpublished one. It lists each package's files, requires the
 library and binary sources, README, and the MIT license, rejects files outside
 the declared source/test and package-metadata paths, and requires every
 `include_str!` and `include_bytes!` in a packaged file to name a file in the
-same package. `quip-cli` packages the repository README as its own. To
-inspect the same inputs locally:
+same package. It also requires every `quip-*` dependency snippet in the
+Markdown documentation to name the workspace version. `quip-cli` packages the
+repository README as its own. To inspect the same inputs locally:
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1

@@ -74,8 +74,11 @@ it builds against the published `quip-tools` SDK like any other extension.
 1. **Version.** Set `workspace.package.version` in `Cargo.toml` and the
    version of every `quip-*` entry under `[workspace.dependencies]`. Also update
    the `quip-types` requirement that `quip-external-config` and `quip-tools`
-   declare directly, and the version in the hello extension's README. Then
-   refresh the lockfile, which changes only the workspace entries:
+   declare directly, and the `quip-tools` dependency snippets in
+   `crates/quip-tools/README.md` and `examples/hello-extension/README.md`. CI
+   fails if a `quip-*` dependency snippet in the documentation names another
+   version. Then refresh the lockfile, which changes only the workspace
+   entries:
 
    ```sh
    cargo update --workspace

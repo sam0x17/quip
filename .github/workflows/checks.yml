@@ -253,4 +253,14 @@ jobs:
                       embedded = posixpath.normpath(path.parent / literal)
                       assert embedded in files, f"{name}: {filename} embeds unpackaged {literal}"
               print(f"{name}: metadata and {len(files)} package paths checked")
+
+          # Dependency snippets in the documentation name the workspace version.
+          version = local["quip-cli"]["version"]
+          snippet = re.compile(r'^(quip-[a-z-]+) = (?:"([^"]*)"|\{.*\bversion = "([^"]*)")', re.M)
+          for pattern in ("*.md", "docs/**/*.md", "crates/*/*.md", "examples/*/*.md"):
+              for document in sorted(root.glob(pattern)):
+                  for match in snippet.finditer(document.read_text()):
+                      found = match[2] or match[3]
+                      assert found == version, f"{document}: {match[1]} {found}, expected {version}"
+          print(f"documentation dependency snippets name {version}")
           PY

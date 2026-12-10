@@ -152,7 +152,7 @@ output with newline-delimited JSON. The `extension` module needs the `sdk`
 feature, which `native` includes. Build an extension with only the SDK feature:
 
 ```toml
-quip-tools = { version = "0.1.0-alpha.1", default-features = false, features = ["sdk"] }
+quip-tools = { version = "0.1.0", default-features = false, features = ["sdk"] }
 ```
 
 Implement `extension::Extension` and pass it to `extension::serve`:
