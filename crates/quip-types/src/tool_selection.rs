@@ -36,7 +36,7 @@ const DEFAULT_NAMES_BUILT_IN: &str = concat!(
 );
 
 /// A chat's tool flags, stored as given: validated, with each entry trimmed and
-/// empty entries dropped.
+/// empty entries dropped. Validation refuses an empty or untrimmed entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFlags {
@@ -286,6 +286,17 @@ fn validate_entries(field: &str, entries: &[String]) -> Result<(), String> {
     }) {
         return Err(format!(
             "{field} entries must be nonempty single lines of at most {MAX_TOOL_ENTRY_BYTES} bytes"
+        ));
+    }
+    // A padded name matches nothing, so a padded exclusion would leave its
+    // tool enabled. Command-line lists are already trimmed by
+    // `parse_tool_list`.
+    if entries
+        .iter()
+        .any(|entry| entry.trim_matches(is_js_whitespace) != entry)
+    {
+        return Err(format!(
+            "{field} entries must not start or end with whitespace"
         ));
     }
     Ok(())
@@ -1455,6 +1466,33 @@ mod tests {
             }),
             "exclude holds more than 256 entries"
         );
+        // Entries are stored trimmed, as parse_tool_list leaves them.
+        for entry in [" bash", "bash ", "\u{a0}read", "read\u{feff}", " "] {
+            assert_eq!(
+                invalid(ToolFlags {
+                    exclude: vec![entry.into()],
+                    ..ToolFlags::default()
+                }),
+                "exclude entries must not start or end with whitespace",
+                "{entry:?}"
+            );
+            assert_eq!(
+                invalid(ToolFlags {
+                    tools: Some(vec![entry.into()]),
+                    ..ToolFlags::default()
+                }),
+                "tools entries must not start or end with whitespace",
+                "{entry:?}"
+            );
+        }
+        let parsed = ToolFlags {
+            tools: Some(parse_tool_list(
+                "\u{feff} read\u{a0}, a b ,\u{3000}grep\u{2028}",
+            )),
+            exclude: parse_tool_list(" bash ,\tmcp__* "),
+            ..ToolFlags::default()
+        };
+        assert_eq!(parsed.validate(), Ok(()));
         let largest = ToolFlags {
             tools: Some(vec!["x".repeat(256); 256]),
             exclude: vec!["*".into(); 256],
@@ -1512,6 +1550,23 @@ mod tests {
         assert_eq!(
             settings.validate().unwrap_err(),
             "tools.exclude holds more than 256 entries"
+        );
+        // A padded exclusion would match nothing and leave the tool on.
+        let settings = ToolSettings {
+            default: None,
+            exclude: strings(&["bash ", "\u{a0}read"]),
+        };
+        assert_eq!(
+            settings.validate().unwrap_err(),
+            "tools.exclude entries must not start or end with whitespace"
+        );
+        let settings = ToolSettings {
+            default: Some(strings(&[" read"])),
+            exclude: Vec::new(),
+        };
+        assert_eq!(
+            settings.validate().unwrap_err(),
+            "tools.default entries must not start or end with whitespace"
         );
     }
 
