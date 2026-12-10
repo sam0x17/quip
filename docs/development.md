@@ -1293,8 +1293,10 @@ histories into `goldens/baseline.json`. `pi_oracle.py` compares Quip with Pi
 1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
 `~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
 The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and
-Quip, both in regular mode, through the same five scripted edits and fails
-unless every edit's box has the same text and style runs in both. The
+Quip, both in regular mode, through the same eight scripted edits and fails
+unless every edit's box has the same text and style runs in both. Three of
+them need the edit's file facts: a change four lines before the end of its
+file, a nine-line file and a file without a final line break. The
 harness's terminal erases with the current background, as xterm does, so
 rows Quip pads with an erase compare equal to rows Pi pads with spaces.
 
