@@ -16,6 +16,7 @@ mod palette;
 pub mod settings;
 mod terminal;
 mod transcript;
+pub mod update_prompt;
 
 pub use agent_lines::resume_badges;
 
