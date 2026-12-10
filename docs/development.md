@@ -1030,7 +1030,10 @@ when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
 an already loaded body. Configure discovery in the `[skills]` table using
 `enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
-`disabled_skills`. Changes apply at the next daemon start.
+`disabled_skills`. Changes apply at the next daemon start. Each turn reloads
+loaded skills whose files changed. A turn whose agent permissions allow no file
+reads offers no `load_skill` and keeps loaded skills as they are; the next turn
+that may read files reloads them.
 
 ### Project instructions and prompt templates
 
