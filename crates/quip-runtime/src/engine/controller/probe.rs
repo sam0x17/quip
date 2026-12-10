@@ -68,8 +68,9 @@ pub(crate) enum ProbeStop {
     /// A lifecycle stop or restart: production stays stopped unless the
     /// daemon stays after all.
     Daemon,
-    /// `quip engine stop`: production stays stopped, and the engine is
-    /// inhibited once the probe has ended.
+    /// `quip engine stop`: a production engine the probe stopped stays
+    /// stopped and is inhibited when the probe ends, and the held stop
+    /// runs after it.
     Inhibit,
 }
 
@@ -611,6 +612,13 @@ impl ProbeHost for DaemonHost {
             return Ok(());
         }
         if flags.inhibit.load(Ordering::Acquire) || managed.inhibited {
+            // `quip engine stop` asked for this, and production must stay
+            // stopped across a daemon restart even if that stop never runs.
+            if !managed.inhibited
+                && let Err(error) = managed.record_intent(true)
+            {
+                eprintln!("quip: could not record that the engine was stopped: {error}");
+            }
             managed.show_next_capacity(&paths);
             self.left_stopped = true;
             return Ok(());

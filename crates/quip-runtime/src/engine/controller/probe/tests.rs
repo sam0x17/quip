@@ -1099,6 +1099,86 @@ async fn stopping_the_engine_or_the_daemon_ends_a_probe_within_the_bound() {
     );
 }
 
+fn intent(harness: &Harness) -> Option<Vec<u8>> {
+    Directory::open(&harness.paths.state)
+        .unwrap()
+        .unwrap()
+        .read(INTENT_FILE, 64)
+        .unwrap()
+}
+
+/// `quip engine stop` while a probe engine takes long to stop waits for the
+/// probe to end, then answers with the engine stopped and inhibited, which
+/// a daemon restart keeps. A daemon that stops before the held stop runs
+/// still leaves the engine inhibited.
+#[tokio::test]
+async fn an_engine_stop_outlasting_a_slow_probe_end_still_inhibits_the_engine() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    let mut client = harness.start().await;
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let pid = harness.script.measuring().await;
+    harness.script.hold_cancel();
+    let mut stopper = Client::connect(&harness.paths).await.unwrap();
+    let stop =
+        tokio::spawn(
+            async move { engine(&mut stopper, EngineCommand::Stop { force: false }).await },
+        );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!stop.is_finished());
+    assert!(alive(pid));
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!(status.probe.unwrap().phase, CapacityPhase::Measuring);
+    harness.script.let_cancel();
+    let stopped = bounded(stop).await.unwrap().unwrap();
+    assert!(stopped.inhibited);
+    assert_eq!(stopped.process_id, None);
+    assert!(!alive(pid));
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Cancelled);
+    assert_eq!(intent(&harness).as_deref(), Some(INHIBITED));
+    let generations = harness.generations();
+    drop(client);
+    harness.stop().await;
+    let mut client = harness.start().await;
+    assert_eq!(harness.generations(), generations);
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!((status.process_id, status.inhibited), (None, true));
+
+    // The daemon stops while `quip engine stop` waits for the probe.
+    engine(&mut client, EngineCommand::Start).await.unwrap();
+    assert_eq!(
+        intent(&harness).as_deref(),
+        Some(b"enabled-v1\n".as_slice())
+    );
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let pid = harness.script.measuring().await;
+    harness.script.hold_cancel();
+    let mut stopper = Client::connect(&harness.paths).await.unwrap();
+    let stop = tokio::spawn(async move {
+        stopper
+            .request(ClientAction::Engine(EngineCommand::Stop { force: false }))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!stop.is_finished());
+    let script = harness.script.clone();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        script.let_cancel();
+    });
+    drop(client);
+    harness.stop().await;
+    release.await.unwrap();
+    assert!(bounded(stop).await.unwrap().is_err());
+    assert!(!alive(pid));
+    assert_eq!(intent(&harness).as_deref(), Some(INHIBITED));
+    let generations = harness.generations();
+    let mut client = harness.start().await;
+    assert_eq!(harness.generations(), generations);
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!((status.process_id, status.inhibited), (None, true));
+    harness.stop().await;
+}
+
 /// The capacity status once the last run's detail says `text`, asking
 /// again while an engine transition answers busy.
 async fn run_saying(client: &mut Client, text: &str) -> CapacityRun {

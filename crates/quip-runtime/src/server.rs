@@ -16,6 +16,7 @@ use base64::Engine;
 use quip_store::{BlobStore, Store};
 use quip_types::*;
 use std::{
+    collections::VecDeque,
     future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
@@ -315,6 +316,9 @@ async fn serve_inner(
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
         let mut probe: Option<ProbeHandle> = None;
+        // `quip engine stop` requests that arrived during a probe, which run
+        // once it has ended.
+        let mut held_stops: VecDeque<(EngineControl, EngineCommand)> = VecDeque::new();
         let display_profile = execution.as_ref().map(|config| match &config.engine_routes {
             Some(routes) => DisplaySource::Engine(routes.clone()),
             None => DisplaySource::Startup(Arc::new(config.display_profile())),
@@ -351,6 +355,14 @@ async fn serve_inner(
             lifecycle.advance(&journal, supervisor.as_ref()).await;
             if let Some(routes) = &engine_routes {
                 routes.set_owners(supervisor.as_ref().map_or(0, Supervisor::engine_owners));
+            }
+            if engine_change.is_none() && let Some((control, command)) = held_stops.pop_front() {
+                if admission.is_open() {
+                    engine_change = Some(engine_command(engine.take().expect("engine controller"), &paths, control, command));
+                } else {
+                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                }
+                continue;
             }
             if engine_change.is_none()
                 && admission.is_open()
@@ -429,14 +441,10 @@ async fn serve_inner(
                             let _ = control.reply.send(reply);
                             continue;
                         };
-                        let Some((mut controller, end)) = bounded_change(&mut engine_change).await else {
-                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the capacity probe has not stopped yet; retry")));
-                            continue;
-                        };
-                        if let Some((earlier, result)) = settle_change(&mut controller, end, &mut probe) {
-                            let _ = earlier.reply.send(result.map(ServerResult::Engine));
-                        }
-                        engine_change = Some(engine_command(controller, &paths, control, command));
+                        // The stop runs once the probe has ended, however
+                        // long its engine takes to stop; the probe leaves
+                        // production stopped and inhibited meanwhile.
+                        held_stops.push_back((control, command));
                         continue;
                     }
                     if engine_change.is_some() {

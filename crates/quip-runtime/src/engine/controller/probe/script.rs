@@ -36,6 +36,9 @@ pub(crate) struct ScriptedProbe {
     /// in `Applying`.
     hold_launch: watch::Sender<bool>,
     launching: watch::Sender<bool>,
+    /// Keep a cancelled measurement and its probe engine running while
+    /// set, as an engine that takes long to stop does.
+    hold_cancel: watch::Sender<bool>,
 }
 
 /// Shared between a test and the daemon it runs.
@@ -54,6 +57,7 @@ impl ScriptedProbe {
             engine: watch::channel(None).0,
             hold_launch: watch::channel(false).0,
             launching: watch::channel(false).0,
+            hold_cancel: watch::channel(false).0,
         })
     }
 
@@ -90,6 +94,15 @@ impl ScriptedProbe {
     /// Resolves once a relaunch waits in [`Self::hold_launch`].
     pub async fn launch_held(&self) {
         let _ = self.launching.subscribe().wait_for(|held| *held).await;
+    }
+
+    /// Hold cancelled measurements until [`Self::let_cancel`].
+    pub fn hold_cancel(&self) {
+        self.hold_cancel.send_replace(true);
+    }
+
+    pub fn let_cancel(&self) {
+        self.hold_cancel.send_replace(false);
     }
 
     /// Wait here while the test holds relaunches.
@@ -173,6 +186,14 @@ impl Measurement for ScriptedMeasurement {
             () = cx.cancel.cancelled() => true,
             _ = release.wait_for(|released| *released) => false,
         };
+        if cancelled {
+            let _ = self
+                .script
+                .hold_cancel
+                .subscribe()
+                .wait_for(|held| !*held)
+                .await;
+        }
         if let Some(group) = rustix::process::Pid::from_raw(pid as i32) {
             let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
