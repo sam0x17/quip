@@ -291,12 +291,12 @@ The global settings file controls which MCP servers an unrestricted root chat ca
 
 Local protocol 4 adds a per-chat MCP request for the planned `/mcp` manager: a
 view of the chat's servers, Reconnect, and applying a saved enabled flag. A
-daemon refuses every request from a client of another protocol version, so run
-`quip restart` after updating. Until the controls are implemented, a daemon
-with an inference endpoint answers this request with "MCP controls are not
-available yet". A daemon started without one answers with an empty view that
-says it runs no MCP servers. A connection must bind an ephemeral chat before
-sending it this request, as for other commands.
+daemon refuses every request from a client of another protocol version except
+lifecycle requests, so run `quip restart` after updating. Until the controls
+are implemented, a daemon with an inference endpoint answers this request with
+"MCP controls are not available yet". A daemon started without one answers
+with an empty view that says it runs no MCP servers. A connection must bind an
+ephemeral chat before sending it this request, as for other commands.
 
 ### Native extensions
 
@@ -692,10 +692,13 @@ Current limits:
 - Attachments from a rejected import can remain in the content-addressed blob
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
-  local protocol 2; this build uses protocol 4. An older daemon answers most
-  requests from this client with a protocol mismatch and closes the connection
-  on the new ones, which the client reports with a hint. Run `quip restart`
-  after updating.
+  local protocol 2, and those from before the per-chat MCP request use protocol
+  3; this build uses protocol 4. Older daemons still accept lifecycle requests
+  such as `quip restart`. A protocol-3 daemon answers every other request from
+  this client with a version mismatch and keeps the connection open. A
+  protocol-2 daemon does the same for the requests it can read but closes the
+  connection on actions it cannot read, which the client reports with a hint.
+  Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip migration bind-session` while the daemon is
   stopped.
