@@ -988,6 +988,7 @@ impl<W: Write> Renderer<'_, W> {
             NodePayload::InterruptedAssistant {
                 content,
                 reason,
+                partial_response,
                 failure,
                 ..
             } => {
@@ -996,15 +997,18 @@ impl<W: Write> Renderer<'_, W> {
                 self.content(content, &result)?;
                 match failure {
                     // Pi's failed assistant message (`stopReason: "error"`).
-                    Some(failure) => self.page.element(
-                        "<div class=\"error-text\">Error: ",
-                        if failure.message.is_empty() {
-                            "Unknown error"
-                        } else {
-                            &failure.message
-                        },
-                        "</div></div>\n",
-                    ),
+                    Some(failure) => {
+                        self.started_calls(partial_response)?;
+                        self.page.element(
+                            "<div class=\"error-text\">Error: ",
+                            if failure.message.is_empty() {
+                                "Unknown error"
+                            } else {
+                                &failure.message
+                            },
+                            "</div></div>\n",
+                        )
+                    }
                     None => self.page.element(
                         "<div class=\"error-text\">Interrupted (not executed): ",
                         reason,
@@ -1347,6 +1351,25 @@ impl<W: Write> Renderer<'_, W> {
                     self.page.raw("</div></div></details>")?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The tool calls a failed attempt had started, saved in its
+    /// `partial_response`, as Pi's template draws calls without a result.
+    /// Their partial arguments stay in blobs; the box names the tool only.
+    fn started_calls(&mut self, partial_response: &serde_json::Value) -> Result<()> {
+        let calls = partial_response
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array);
+        for call in calls.into_iter().flatten() {
+            self.page.element(
+                "<div class=\"tool-execution pending\"><div class=\"tool-header\"><span class=\"tool-name\">",
+                call.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                "</span></div></div>",
+            )?;
         }
         Ok(())
     }

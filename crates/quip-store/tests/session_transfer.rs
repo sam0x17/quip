@@ -1080,6 +1080,45 @@ fn html_ends_a_failed_attempt_with_pi_error_line() {
         ],
     );
     assert!(!body.contains("Error: "), "{body}");
+
+    // The calls a failed attempt had started, as the executor saves them,
+    // precede the error as Pi's boxes for calls without a result.
+    let mut target = journal();
+    let started = rewrite(
+        &failed_attempt(
+            &exported,
+            json!({"message": "stream ended before [DONE]", "cause": "stream_truncated"}),
+        ),
+        |_, record| {
+            if record["payload"]["type"] == "interrupted_assistant" {
+                record["payload"]["data"]["partial_response"] = json!({
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "fragment-1",
+                        "name": "write<x>",
+                        "arguments_blob": {
+                            "sha256": "a".repeat(64),
+                            "byte_length": 24,
+                            "media_type": "text/plain",
+                        },
+                    }],
+                    "finish_reason": "None",
+                });
+            }
+        },
+    );
+    let (imported, _) = import(&mut target, &started, EnvironmentId::new()).unwrap();
+    let page = html(&target, imported.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "Alternate answer",
+            "<div class=\"tool-execution pending\"><div class=\"tool-header\"><span class=\"tool-name\">write&lt;x&gt;</span></div></div>",
+            "<div class=\"error-text\">Error: stream ended before [DONE]</div></div>",
+        ],
+    );
+    assert!(!body.contains("fragment-1"), "{body}");
 }
 
 #[test]
