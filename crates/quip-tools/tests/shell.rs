@@ -1073,9 +1073,17 @@ async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
     assert_eq!(watched.await.unwrap(), None);
     let spool = quip_tools::Spool::open(&path).unwrap();
     let before = spool.len().unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Each pass of the loop sleeps 20 ms, which a busy host, or one that
+    // runs the test at background priority, stretches to 100 ms or more.
+    // Wait for the output rather than for a set time.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while spool.len().unwrap() <= before + 20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the released job keeps writing to its spool");
     assert_eq!(liveness(&identity), Liveness::Running);
-    assert!(spool.len().unwrap() > before + 20);
     assert!(!spool.complete().unwrap());
     assert!(kill_group(&identity).unwrap());
     let pid = rustix::process::Pid::from_raw(identity.pid as i32).unwrap();
