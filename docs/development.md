@@ -201,12 +201,16 @@ records the largest stable context, its date, and the profile it applies to:
 - the model weights and, for GGUF weights, the installed quantization tier;
 - the instance count and PLE offload.
 
-On Linux, the GPU UUIDs come from the driver's
-`/proc/driver/nvidia/gpus/*/information` files. Without a persistence
+Quip reads these facts without running another program: on a Mac from
+sysctl values, on Linux from `/proc`. On Linux, the GPU UUIDs come from the
+driver's `/proc/driver/nvidia/gpus/*/information` files. Without a persistence
 daemon, the driver lists a UUID only once something has opened the GPU since
 boot. When one is missing, Quip opens that GPU's device file once, as
 `nvidia-smi` does, and reads the file again, so the doctor and the daemon
-digest the same facts.
+digest the same facts. A process's cgroup memory limits are not host facts:
+the doctor runs in the terminal's cgroup and the daemon in its service's, so
+the limits would make every receipt look stale from one of them. They are read
+per process, as inputs to a memory budget.
 
 The daemon ignores a receipt for a different host or profile, or one below
 the 16,384-token minimum, and the doctor reports a notice that names the
@@ -461,6 +465,19 @@ daemon. It installs Lightpanda when enabled. `quip setup --model qwen4-standard`
 chooses that model for activation. A rerun uses the saved model and verifies
 existing files. If the default model directory is absent, setup looks for the
 same pinned model in qwen-pi and can reuse it from its original location.
+
+Before it downloads anything, setup checks every requirement and names each
+one the machine misses with the required and found values, for example:
+
+```
+Quip's managed inference cannot run on this Mac:
+  - Unified memory: need at least 96 GiB for the resident 8-bit profile; found 64 GiB
+To use another inference server instead, set mode = "external_qwen" with `quip settings edit`.
+```
+
+An x86_64 build of Quip running under Rosetta is refused with a request to
+install the arm64 build. `quip doctor` prints the same requirements on one
+line.
 
 To reduce unified memory use, run `quip settings edit` and set
 `qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
