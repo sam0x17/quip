@@ -117,7 +117,7 @@ pub(super) fn archive(
             },
             now,
         )?;
-        agents::turns::settle_cancelled(c, run.id)?;
+        agents::turns::settle_cancelled(c, run.id, now)?;
     }
     let mut result = None;
     for member in members {

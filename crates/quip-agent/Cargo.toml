@@ -6,16 +6,31 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Agent execution, goals, and coordination for Quip"
+description = "Turn execution, context reconstruction, compaction and goals for the Quip coding agent"
+documentation = "https://docs.rs/quip-agent"
+keywords = ["agent", "llm", "coding-agent", "compaction", "quip"]
+categories = ["development-tools", "artificial-intelligence"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ need the workspace;
+    # they run in CI, not from the package.
+    "!tests/context_projection.rs",
+    "!tests/interchange.rs",
+    "!tests/pi_conversion.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
 
 [dependencies]
 quip-types.workspace = true
+quip-external-session.workspace = true
+quip-secrets.workspace = true
 quip-store.workspace = true
 quip-models.workspace = true
 quip-tools = { workspace = true, features = ["native"] }
@@ -29,3 +44,4 @@ base64 = "0.22.1"
 
 [dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true

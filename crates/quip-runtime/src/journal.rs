@@ -1,7 +1,7 @@
 //! A bounded queue to the daemon's sole database owner.
 
 use quip_agent::executor::{Journal, JournalFuture};
-use quip_store::{CommandExecution, InputAdvance, Store, StoreError};
+use quip_store::{CommandExecution, InputAdvance, InputBoundary, Store, StoreError};
 use quip_types::*;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -119,11 +119,9 @@ impl Journal for JournalHandle {
     fn advance_input(
         &self,
         lease: RunLease,
-        final_response: bool,
+        boundary: InputBoundary,
     ) -> JournalFuture<'_, InputAdvance> {
-        Box::pin(
-            self.call(move |store| store.advance_input(lease, final_response, crate::now_ms())),
-        )
+        Box::pin(self.call(move |store| store.advance_input_at(lease, boundary, crate::now_ms())))
     }
 
     fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {
@@ -166,5 +164,17 @@ impl Journal for JournalHandle {
         limit: u32,
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(self.call(move |store| store.pending_agent_context(id, limit)))
+    }
+
+    fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        Box::pin(self.call(move |store| store.mail_envelope(id, &items, crate::now_ms())))
+    }
+
+    fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(self.call(move |store| store.checkpoint_notes(id)))
     }
 }

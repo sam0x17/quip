@@ -1,6 +1,10 @@
 # quip-models
 
-Bounded OpenAI-compatible chat-completion streaming for the [Quip workspace](https://github.com/sam0x17/quip). Publication is disabled.
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
+Bounded OpenAI-compatible chat-completion streaming for the [Quip workspace](https://github.com/sam0x17/quip).
 
 `OpenAiProvider` accepts a full chat-completions URL, an explicit capability profile, and transport limits. `ProviderProfile::qwen_omlx` preserves the existing Qwen settings: `off`, `low`, `high`, or `xhigh` reasoning, `max_tokens`, streaming usage, tools, and images. Reasoning defaults to high. Generic profiles opt in to optional capabilities; neither profile sends a developer role or `store` field.
 
@@ -33,6 +37,8 @@ async fn example() -> quip_models::Result<()> {
 ```
 
 Partial text, thinking, usage, and raw tool fragments remain available through `partial()` after an error. A finish event alone does not authorize tool execution: `result()` appears only after terminal stream validation and complete object-shaped JSON arguments. Length truncation, missing completion markers, malformed frames, and capacity errors remain distinct. `require_done = false` explicitly permits endpoints that end cleanly after a finish reason without sending `[DONE]`.
+
+Each `ModelError` says where it can be retried. `transient` is set at the site that observed the failure: `Connect` for a refused or dropped connection before any response, `Timeout` for response headers or stream inactivity past the read timeout and for a 408, `StreamReset` for a transport failure after response bytes, `StreamTruncated` for a stream that ends without its completion marker or mid-event, `ServerError` for a 500, 502, 503, 504, 520, 524, 525 or 529 and for a status-less error body with server-error or transient wording, `EngineBusy` for a model that is still loading (oMLX's 409 "is already being loaded", llama.cpp's 503 `unavailable_error`), `RateLimited` for a 429, and `ProviderFinishError` for `finish_reason: "error"` or `"network_error"`. Authentication, invalid requests (including oMLX's other 409s), quota and billing wording, memory and context capacity, protocol and limit violations, cancellation, and length truncation are never transient. A llama.cpp 500 needs transient wording, because llama.cpp reports any handler exception as a 500. Other load wording, such as llama.cpp's "error loading model: ...", is not `EngineBusy`. A body `code` from 400 to 599, llama.cpp's integer or a gateway's string, stands in for a missing status, and `exceed_context_size_error` is a context overflow. Other 4xx statuses decide even when the body has transient wording. Pi's wording is matched with `-`, `_` and whitespace ignored, and a status-less body that names 429, 500, 502, 503, 504, 520, 524 or 525, or a socket error code such as `ECONNRESET` or `EPIPE`, as a whole token is transient. Matching uses Pi 1.8's retry wording on the whole diagnostic body (at most 64 KiB), which is matched but never shown; the error's message stays the redacted 4 KiB prefix. `retry_after_ms` holds a delta-seconds `Retry-After`, capped at ten minutes; HTTP dates are ignored. The crate only classifies: it never repeats a request itself.
 
 Dropping a request future or stream cancels its network work; `cancel()` records a typed cancellation and keeps partial output. No background request task survives its owner. Redirects and ambient proxies are disabled by default. Proxy use is explicit. Authentication, query credentials, and URLs are omitted or redacted from diagnostics. The configurable read timeout measures inactivity, so continued streaming does not hit a total-duration limit.
 

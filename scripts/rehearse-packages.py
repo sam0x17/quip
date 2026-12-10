@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Quip's .crate archives and install the CLI from an offline registry."""
+"""Build Quip's .crate archives, run their tests and install the CLI from an offline registry."""
 
 import graphlib
 import hashlib
@@ -78,6 +78,21 @@ def check_lock(archive, checksums, package_name):
             raise ValueError(f"{archive.name}: unexpected source or checksum for {key}")
 
 
+def test_archive(archive, unpacked, cargo, env):
+    """Runs the package's own tests from its archive, against the staged registry."""
+    with tarfile.open(archive, mode="r:gz") as bundle:
+        # The data filter exists from Python 3.12 and in later 3.11 releases.
+        safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        bundle.extractall(unpacked, **safe)
+    manifest = unpacked / archive.name.removesuffix(".crate") / "Cargo.toml"
+    subprocess.run(
+        [*cargo, "test", "--manifest-path", str(manifest), "--locked", "--offline",
+         "--all-features", "--no-fail-fast"],
+        cwd=unpacked, env=env, check=True,
+    )
+    print(f"Tested {archive.name}", flush=True)
+
+
 def rehearse(tmp):
     data = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"], cwd=ROOT
@@ -117,7 +132,8 @@ def rehearse(tmp):
         name: [d["name"] for d in p["dependencies"] if d.get("path")]
         for name, p in local.items()
     }
-    for name in graphlib.TopologicalSorter(deps).static_order():
+    order = list(graphlib.TopologicalSorter(deps).static_order())
+    for name in order:
         p = local[name]
         subprocess.run(
             [*cargo, "package", "-p", name, "--locked", "--offline"],
@@ -129,6 +145,16 @@ def rehearse(tmp):
         stage(registry, p, archive, checksum)
         checksums[(name, p["version"])] = checksum
         print(f"Verified {archive.name} sha256 {checksum}", flush=True)
+
+    # Test the published packages once every archive is staged, so that a
+    # packaging failure shows up before the long test runs.
+    unpacked = tmp / "unpacked"
+    unpacked.mkdir()
+    for name in order:
+        if local[name]["publish"] == []:
+            continue
+        archive = tmp / "target" / "package" / f"{name}-{local[name]['version']}.crate"
+        test_archive(archive, unpacked, cargo, env)
 
     cli = local["quip-cli"]
     subprocess.run(

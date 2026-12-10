@@ -14,6 +14,8 @@ mod browser;
 #[cfg(feature = "server")]
 pub mod capacity;
 #[cfg(feature = "client")]
+pub mod chat_setup;
+#[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
 mod context_page;
@@ -26,6 +28,16 @@ mod execution;
 #[cfg(feature = "server")]
 mod extensions;
 #[cfg(feature = "server")]
+mod interchange;
+#[cfg(feature = "client")]
+pub mod interchange_client;
+#[cfg(feature = "client")]
+mod interchange_export;
+#[cfg(feature = "client")]
+mod interchange_import;
+#[cfg(feature = "server")]
+mod interchange_render;
+#[cfg(feature = "server")]
 mod journal;
 #[cfg(feature = "server")]
 mod live;
@@ -33,6 +45,8 @@ mod live;
 mod mcp;
 #[cfg(feature = "server")]
 pub mod migration;
+#[cfg(feature = "client")]
+pub mod model_select;
 #[cfg(feature = "server")]
 mod preparation;
 #[cfg(feature = "client")]
@@ -57,10 +71,10 @@ pub mod update_queue;
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc};
-pub use environment::EnvironmentStore;
+pub use client::{Client, proxy_rpc, reconciliation};
+pub use environment::{EnvironmentStore, SessionCreation};
 #[cfg(feature = "server")]
-pub use execution::ExecutionConfig;
+pub use execution::{ExecutionConfig, JobConfig};
 pub use lifecycle::read_shutdown_receipt;
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
@@ -70,9 +84,11 @@ pub use quip_types::AgentSettings;
 pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_with_options};
 #[cfg(feature = "server")]
 pub use settings::{
-    AppliedSettings, AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings,
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings, SettingsError,
-    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
+    CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings, MAX_SETTINGS_BYTES,
+    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION, Settings,
+    SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
+    SettingsStamp, SettingsStore, SkillPreferences, applied_state,
 };
 #[cfg(feature = "server")]
 pub use state::StateGuard;

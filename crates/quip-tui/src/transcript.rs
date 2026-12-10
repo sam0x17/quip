@@ -7,8 +7,8 @@ mod tool;
 use crate::markdown::{MarkdownOptions, render_markdown};
 
 use quip_types::{
-    AgentMailOrigin, BlobRef, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
-    TextBlobKind, image::ImageDimensions,
+    AnswerRun, BlobRef, ContentBlock, ConversationNode, MailEnvelope, MailStaging, NodeId,
+    NodePayload, Role, SessionId, TextBlobKind, image::ImageDimensions,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -160,6 +160,34 @@ struct Entry {
     kind: EntryKind,
     sections: Vec<Section>,
     bytes: usize,
+    turn: TurnMark,
+}
+
+/// What an entry tells the labels drawn around turns that agent mail
+/// started. Nodes carry no run; a turn is read from its entries and from
+/// where the run that staged each mail node says it staged it.
+#[derive(Default)]
+enum TurnMark {
+    #[default]
+    Other,
+    /// A user message starts a turn.
+    User,
+    /// A tool result.
+    InTurn,
+    /// An assistant message with tool calls: one model request of a turn.
+    Request,
+    /// Agent mail from these senders. With framing, it opens a one-turn
+    /// answer run: its start label and the state it returns to.
+    Mail {
+        senders: Vec<String>,
+        answer: Option<(String, &'static str)>,
+        staging: Option<MailStaging>,
+    },
+    /// Answer-run framing staged apart from the mail it frames.
+    Framing(String, &'static str),
+    /// A reply that ends a turn: an assistant message without tool calls,
+    /// or interrupted output.
+    Ends,
 }
 
 struct Notice {
@@ -551,7 +579,74 @@ impl Transcript {
                 self.render_notices(&mut rows, width, None);
             }
             let (results, consumed_results) = self.tool_results();
+            // An unseen start of history may be mid-turn, so the first mail
+            // in the window gets no header then.
+            let mut turn_open = self.earlier_history;
+            // The open answer run's return, and the model requests it made.
+            let mut back: Option<&'static str> = None;
+            let mut requests = 0u8;
+            // An answer run that ended without a final response, at its
+            // request limit or stopped, is closed by the next entry that
+            // another run wrote.
+            let close = |rows: &mut Rows, back: &mut Option<&'static str>| {
+                if let Some(end) = back.take() {
+                    turn_label(rows, &format!("Back to {end}"), width);
+                }
+            };
             for (entry_index, entry) in self.entries.iter().enumerate() {
+                match &entry.turn {
+                    TurnMark::User => {
+                        close(&mut rows, &mut back);
+                        turn_open = true;
+                    }
+                    TurnMark::InTurn => turn_open = true,
+                    TurnMark::Request => {
+                        if back.is_some() && requests >= AnswerRun::REQUEST_LIMIT {
+                            close(&mut rows, &mut back);
+                        }
+                        requests = requests.saturating_add(1);
+                        turn_open = true;
+                    }
+                    TurnMark::Mail {
+                        senders,
+                        answer,
+                        staging,
+                    } => {
+                        if let Some((start, end)) = answer {
+                            close(&mut rows, &mut back);
+                            turn_label(&mut rows, start, width);
+                            back = Some(end);
+                            requests = 0;
+                        } else {
+                            // A work run staged it, so an answer run before
+                            // it has ended.
+                            if matches!(
+                                staging,
+                                Some(MailStaging::Turn | MailStaging::FinalBoundary)
+                            ) {
+                                close(&mut rows, &mut back);
+                            }
+                            // Mail at a final boundary continues the turn
+                            // before it rather than starting one.
+                            if !turn_open && *staging != Some(MailStaging::FinalBoundary) {
+                                turn_label(
+                                    &mut rows,
+                                    &crate::agent_lines::mail_turn(senders),
+                                    width,
+                                );
+                            }
+                        }
+                        turn_open = true;
+                    }
+                    TurnMark::Framing(start, end) => {
+                        close(&mut rows, &mut back);
+                        turn_label(&mut rows, start, width);
+                        back = Some(end);
+                        requests = 0;
+                        turn_open = true;
+                    }
+                    TurnMark::Ends | TurnMark::Other => {}
+                }
                 if !consumed_results.contains(&entry_index) {
                     entry.render(
                         &mut rows,
@@ -564,6 +659,10 @@ impl Transcript {
                                 .map(|&index| &self.entries[index])
                         },
                     );
+                }
+                if matches!(entry.turn, TurnMark::Ends) {
+                    close(&mut rows, &mut back);
+                    turn_open = false;
                 }
                 self.render_notices(&mut rows, width, Some(entry.id));
             }
@@ -1313,11 +1412,84 @@ impl Builder {
             kind,
             sections: self.sections,
             bytes: self.bytes,
+            turn: TurnMark::Other,
         }
     }
 }
 
 fn preview(node: &ConversationNode) -> Entry {
+    let mut entry = entry(node);
+    entry.turn = turn_mark(node);
+    entry
+}
+
+fn turn_mark(node: &ConversationNode) -> TurnMark {
+    match &node.payload {
+        NodePayload::Message(message) => match message.role {
+            Role::User => TurnMark::User,
+            Role::Assistant
+                if message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall { .. })) =>
+            {
+                TurnMark::Request
+            }
+            Role::Assistant => TurnMark::Ends,
+            Role::Tool => TurnMark::InTurn,
+            Role::System => TurnMark::Other,
+        },
+        NodePayload::InterruptedAssistant { .. } => TurnMark::Ends,
+        NodePayload::AgentMail {
+            items,
+            framing,
+            envelope,
+        } => {
+            let mut senders = Vec::new();
+            // A chat's notes to itself, such as the copy of what the user
+            // sent as it, name no sender.
+            for item in items
+                .iter()
+                .take(MAX_BLOCKS)
+                .filter(|item| item.item.mail.from != item.item.mail.to)
+            {
+                let name = mail_party(envelope.as_deref(), item.item.mail.from)
+                    .unwrap_or_else(|| item.item.mail.from.to_string().chars().take(8).collect());
+                if !senders.contains(&name) {
+                    senders.push(name);
+                }
+            }
+            TurnMark::Mail {
+                senders,
+                answer: framing.as_deref().map(crate::agent_lines::answer_run),
+                staging: envelope.as_ref().and_then(|envelope| envelope.staging),
+            }
+        }
+        NodePayload::CustomMessage { kind, content, .. } if kind == "answer_framing" => {
+            let text = content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            let (start, back) = crate::agent_lines::answer_run(&text);
+            TurnMark::Framing(start, back)
+        }
+        _ => TurnMark::Other,
+    }
+}
+
+/// The name a mail envelope records for `id`, as its recipient saw it.
+fn mail_party(envelope: Option<&MailEnvelope>, id: SessionId) -> Option<String> {
+    envelope?
+        .parties
+        .iter()
+        .find(|party| party.id == id)
+        .map(|party| fragment(&party.name))
+}
+
+fn entry(node: &ConversationNode) -> Entry {
     let mut builder = Builder::new();
     let mut kind = EntryKind::Diagnostic;
     match &node.payload {
@@ -1402,7 +1574,9 @@ fn preview(node: &ConversationNode) -> Entry {
                 builder.content(content, true, Tone::Default, false);
             }
         }
-        NodePayload::AgentMail { items } => {
+        NodePayload::AgentMail {
+            items, envelope, ..
+        } => {
             kind = EntryKind::Custom { collapsed: None };
             builder.section("Agent activity", "", Kind::Plain, Tone::CustomLabel);
             for item in items.iter().take(MAX_BLOCKS) {
@@ -1411,24 +1585,29 @@ fn preview(node: &ConversationNode) -> Entry {
                     break;
                 }
                 let mail = &item.item.mail;
-                let origin = match item.context.as_ref().map(|context| context.origin) {
-                    Some(AgentMailOrigin::Agent) => "Agent",
-                    Some(AgentMailOrigin::User) => "User",
-                    None => "Legacy",
+                let context = item.context.as_ref();
+                // Kind, origin, sender and the eight characters of the ID
+                // that `/agents reply` takes. A chat's note to itself names
+                // no sender.
+                let from = if mail.from == mail.to {
+                    String::new()
+                } else {
+                    format!(
+                        " from {}",
+                        mail_party(envelope.as_deref(), mail.from)
+                            .unwrap_or_else(|| mail.from.to_string())
+                    )
                 };
-                let mail_kind = match mail.kind {
-                    MailKind::Update => "update",
-                    MailKind::Question => "question",
-                    MailKind::Answer => "answer",
-                    MailKind::Redirect => "redirect",
-                    MailKind::Result => "result",
-                };
-                builder.section(
-                    &format!("{origin} {mail_kind} from {}", mail.from),
-                    &mail.body,
-                    Kind::Markdown,
-                    Tone::Default,
+                let mut title = format!(
+                    "{} {}{from} · {}",
+                    crate::agent_lines::origin_label(context.map(|context| context.origin)),
+                    crate::agent_lines::kind_label(mail.kind),
+                    crate::agents::short(mail.id)
                 );
+                if context.is_some_and(|context| context.sent_from.is_some()) {
+                    title.push_str(" · sent from a one-turn answer run");
+                }
+                builder.section(&title, &mail.body, Kind::Markdown, Tone::Default);
             }
             builder.omitted |= items.len() > MAX_BLOCKS;
         }
@@ -1475,6 +1654,19 @@ fn size_images(entry: &mut Entry, sizes: &HashMap<String, Option<ImageDimensions
         }
     }
     changed
+}
+
+/// A label between entries for a turn that agent mail started or a one-turn
+/// answer run.
+fn turn_label(rows: &mut Rows, text: &str, width: u16) {
+    rows.push(Line::raw(""));
+    rows.padded(
+        &fragment(text),
+        width,
+        crate::palette::role("accent"),
+        Style::default(),
+        true,
+    );
 }
 
 fn fragment(text: &str) -> String {
@@ -1647,8 +1839,8 @@ fn json_preview(value: &serde_json::Value, limit: usize) -> (String, bool) {
 mod tests {
     use super::*;
     use quip_types::{
-        AgentInboxItem, AgentMail, AgentMailContext, BlobRef, BranchId, MailId, MailItem, Message,
-        RunId, SessionId, SystemPatch,
+        AgentInboxItem, AgentMail, AgentMailContext, AgentMailOrigin, BlobRef, BranchId, MailId,
+        MailItem, MailKind, Message, RunId, SystemPatch,
     };
 
     fn node(payload: NodePayload) -> ConversationNode {
@@ -2070,6 +2262,7 @@ mod tests {
                 usage: None,
                 reason: "stream ended".into(),
                 partial_response: serde_json::json!({"raw_tool_argument":"secret fragment"}),
+                failure: None,
             }),
             node(NodePayload::CustomMessage {
                 kind: "hidden".into(),
@@ -2081,6 +2274,7 @@ mod tests {
                 first_kept: None,
                 source_revision: 1,
                 system_checkpoint: SystemPatch::default(),
+                controller_notes: None,
             }),
         ]);
         let output = lines(&mut transcript, 120);
@@ -2115,11 +2309,9 @@ mod tests {
                         attachments: Vec::new(),
                     },
                 },
-                context: origin.map(|origin| AgentMailContext {
-                    id,
-                    correlation_id: id,
-                    origin,
-                }),
+                context: origin.map(|origin| AgentMailContext::new(id, id, origin)),
+                accepted_at: None,
+                state: None,
             }
         };
         let mut transcript = Transcript::new();
@@ -2134,6 +2326,8 @@ mod tests {
                 mail(2, Some(AgentMailOrigin::User), MailKind::Answer, "Yes."),
                 mail(3, None, MailKind::Update, "Earlier correspondence."),
             ],
+            framing: None,
+            envelope: None,
         }));
         assert!(matches!(
             transcript.entries[0].kind,
@@ -2383,6 +2577,336 @@ mod tests {
         assert!(shown.contains("[Image: [image/png] 800x600]"), "{shown}");
         assert!(shown.contains("[Image: [image/gif]]"), "{shown}");
         assert!(shown.contains("[Image: [image/webp]]"), "{shown}");
+    }
+
+    /// Mail from `from` to `to`, named in a format 2 envelope.
+    fn named_mail(
+        (from, from_name): (SessionId, &str),
+        to: SessionId,
+        kind: MailKind,
+        body: &str,
+        framing: Option<&str>,
+        sent_from: Option<quip_types::SentFrom>,
+    ) -> NodePayload {
+        let id = MailId::new();
+        let mut context = AgentMailContext::new(id, id, AgentMailOrigin::Agent);
+        context.sent_from = sent_from;
+        NodePayload::AgentMail {
+            items: vec![AgentInboxItem::new(
+                MailItem {
+                    sequence: 1,
+                    mail: AgentMail {
+                        id,
+                        from,
+                        to,
+                        reply_to: None,
+                        kind,
+                        body: body.into(),
+                        attachments: Vec::new(),
+                    },
+                },
+                Some(context),
+            )],
+            framing: framing.map(Into::into),
+            envelope: Some(Box::new(MailEnvelope {
+                format: MailEnvelope::FORMAT,
+                parties: vec![quip_types::MailParty {
+                    id: from,
+                    name: from_name.into(),
+                    relation: quip_types::MailRelation::Other,
+                }],
+                ..MailEnvelope::default()
+            })),
+        }
+    }
+
+    fn paused_by_parent() -> String {
+        quip_types::AnswerCause::Paused {
+            why: "paused by your parent".into(),
+        }
+        .framing("agent_send")
+    }
+
+    fn reply(text: &str) -> NodePayload {
+        NodePayload::Message(Message::text(Role::Assistant, text))
+    }
+
+    #[test]
+    fn answer_run_labels_in_child_and_parent() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        // The framing the store writes for an agent its parent paused.
+        let framing = paused_by_parent();
+        // The child, paused by its parent, is woken for one turn to answer.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::User,
+            "Build the parser.",
+        ))));
+        transcript.append(&node(reply("Paused here.")));
+        let question = named_mail(
+            (parent, "Parent chat"),
+            child,
+            MailKind::Question,
+            "Which grammar?",
+            Some(&framing),
+            None,
+        );
+        let NodePayload::AgentMail { items, .. } = &question else {
+            unreachable!();
+        };
+        let short = crate::agents::short(items[0].item.mail.id);
+        transcript.append(&node(question));
+        transcript.append(&node(reply("The PEG one.")));
+        let output = lines(&mut transcript, 120);
+        let start = output
+            .find("Woken for one turn to answer mail (paused by parent)")
+            .expect(&output);
+        let answer = output.find("The PEG one.").unwrap();
+        let back = output.find("Back to paused").expect(&output);
+        assert!(start < answer && answer < back, "{output}");
+        assert!(!output.contains("Woken by mail from"), "{output}");
+        // Mail items show kind, origin, sender and the end of the ID that
+        // `/agents reply` takes.
+        assert!(
+            output.contains(&format!("Agent question from Parent chat · {short}")),
+            "{output}"
+        );
+
+        // The parent reads the answer in a turn the mail started, labelled
+        // as sent from the child's answer run.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(reply("Waiting on the child.")));
+        transcript.append(&node(named_mail(
+            (child, "Builder"),
+            parent,
+            MailKind::Answer,
+            "The PEG one.",
+            None,
+            Some(quip_types::SentFrom {
+                answer_run: RunId::new(),
+                chain: 1,
+            }),
+        )));
+        transcript.append(&node(reply("Noted.")));
+        let output = lines(&mut transcript, 120);
+        assert!(output.contains("Woken by mail from Builder"), "{output}");
+        assert!(output.contains("Agent answer from Builder · "), "{output}");
+        assert!(
+            output.contains("· sent from a one-turn answer run"),
+            "{output}"
+        );
+        assert!(!output.contains("Back to"), "{output}");
+
+        // Mail read mid-turn, after a tool call, gets no header.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::User,
+            "Go.",
+        ))));
+        transcript.append(&node(named_mail(
+            (child, "Builder"),
+            parent,
+            MailKind::Update,
+            "Started.",
+            None,
+            None,
+        )));
+        assert!(!lines(&mut transcript, 120).contains("Woken by mail"));
+    }
+
+    /// `named_mail`, as the run that staged it records where.
+    fn staged_mail(
+        from: (SessionId, &str),
+        to: SessionId,
+        body: &str,
+        framing: Option<&str>,
+        staging: MailStaging,
+    ) -> NodePayload {
+        let mut payload = named_mail(from, to, MailKind::Update, body, framing, None);
+        if let NodePayload::AgentMail {
+            envelope: Some(envelope),
+            ..
+        } = &mut payload
+        {
+            envelope.staging = Some(staging);
+        }
+        payload
+    }
+
+    fn call(name: &str) -> NodePayload {
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = vec![ContentBlock::ToolCall {
+            call_id: format!("call-{name}"),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        }];
+        NodePayload::Message(message)
+    }
+
+    fn result(name: &str) -> NodePayload {
+        let mut message = Message::text(Role::Tool, "ok");
+        message.tool_call_id = Some(format!("call-{name}"));
+        NodePayload::Message(message)
+    }
+
+    #[test]
+    fn mail_at_a_final_boundary_continues_the_turn_and_mail_after_one_starts_a_turn() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        for (staging, header) in [
+            (MailStaging::FinalBoundary, false),
+            (MailStaging::Turn, true),
+        ] {
+            let mut transcript = Transcript::new();
+            transcript.append(&node(NodePayload::Message(Message::text(
+                Role::User,
+                "Build it.",
+            ))));
+            transcript.append(&node(reply("Done.")));
+            transcript.append(&node(staged_mail(
+                (child, "Builder"),
+                parent,
+                "Tests pass.",
+                None,
+                staging,
+            )));
+            transcript.append(&node(reply("Noted.")));
+            let output = lines(&mut transcript, 120);
+            assert_eq!(
+                output.contains("Woken by mail from Builder"),
+                header,
+                "{staging:?}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_run_without_a_final_response_ends_before_the_next_run_writes() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        let framing = &paused_by_parent();
+        // Stopped after a tool call; the resumed run reads its note first.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(staged_mail(
+            (parent, "Parent chat"),
+            child,
+            "Which grammar?",
+            Some(framing),
+            MailStaging::AnswerRun,
+        )));
+        transcript.append(&node(call("read")));
+        transcript.append(&node(result("read")));
+        // Mail the answer run read mid-turn keeps it open.
+        transcript.append(&node(staged_mail(
+            (parent, "Parent chat"),
+            child,
+            "Also the lexer?",
+            None,
+            MailStaging::AnswerRun,
+        )));
+        transcript.append(&node(staged_mail(
+            (child, "Builder"),
+            child,
+            "The user resumed you. Continue your assignment.",
+            None,
+            MailStaging::Turn,
+        )));
+        transcript.append(&node(reply("Parser built.")));
+        let output = lines(&mut transcript, 120);
+        let lexer = output.find("Also the lexer?").expect(&output);
+        let back = output.find("Back to paused").expect(&output);
+        let resumed = output.find("The user resumed you").expect(&output);
+        assert!(lexer < back && back < resumed, "{output}");
+        assert_eq!(output.matches("Back to").count(), 1, "{output}");
+        assert!(!output.contains("Woken by mail"), "{output}");
+
+        // At its request limit: the next request is the resumed run's.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(staged_mail(
+            (parent, "Parent chat"),
+            child,
+            "Which grammar?",
+            Some(framing),
+            MailStaging::AnswerRun,
+        )));
+        for _ in 0..AnswerRun::REQUEST_LIMIT {
+            transcript.append(&node(call("read")));
+            transcript.append(&node(result("read")));
+        }
+        transcript.append(&node(call("write")));
+        transcript.append(&node(result("write")));
+        transcript.append(&node(reply("Parser built.")));
+        let output = lines(&mut transcript, 120);
+        let back = output.find("Back to paused").expect(&output);
+        assert!(back < output.find("write").unwrap(), "{output}");
+        assert!(back < output.find("Parser built.").unwrap(), "{output}");
+        assert_eq!(output.matches("Back to").count(), 1, "{output}");
+
+        // The user's next prompt also follows its end.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::CustomMessage {
+            kind: "answer_framing".into(),
+            content: vec![ContentBlock::text(framing)],
+            display: false,
+        }));
+        transcript.append(&node(call("read")));
+        transcript.append(&node(result("read")));
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::User,
+            "Carry on.",
+        ))));
+        transcript.append(&node(reply("Parser built.")));
+        let output = lines(&mut transcript, 120);
+        let back = output.find("Back to paused").expect(&output);
+        assert!(back < output.find("Carry on.").unwrap(), "{output}");
+        assert_eq!(output.matches("Back to").count(), 1, "{output}");
+    }
+
+    #[test]
+    fn a_chats_note_to_itself_names_no_sender() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        let NodePayload::AgentMail {
+            mut items,
+            framing,
+            envelope,
+        } = named_mail(
+            (child, "Builder"),
+            parent,
+            MailKind::Question,
+            "Keep the old API?",
+            None,
+            None,
+        )
+        else {
+            unreachable!()
+        };
+        let NodePayload::AgentMail { items: note, .. } = named_mail(
+            (parent, "Parent chat"),
+            parent,
+            MailKind::Status,
+            "The user, acting as you, sent an update to Builder.",
+            None,
+            None,
+        ) else {
+            unreachable!()
+        };
+        items.extend(note);
+        let mut transcript = Transcript::new();
+        transcript.append(&node(reply("Waiting.")));
+        transcript.append(&node(NodePayload::AgentMail {
+            items,
+            framing,
+            envelope,
+        }));
+        let output = lines(&mut transcript, 120);
+        let header = output
+            .lines()
+            .find(|line| line.contains("Woken by mail from"))
+            .expect(&output);
+        assert!(
+            header.trim_end().ends_with("Woken by mail from Builder"),
+            "{output}"
+        );
+        assert!(output.contains("Agent status · "), "{output}");
+        assert!(!output.contains("from Parent chat"), "{output}");
     }
 
     #[test]

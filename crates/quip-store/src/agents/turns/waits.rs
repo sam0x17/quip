@@ -1,15 +1,17 @@
 //! Delegation waits with exact run authority and durable wake decisions.
 
 use super::*;
-use std::collections::HashSet;
 
 pub(super) struct StoredWait {
+    session: SessionId,
     lease: RunLease,
     invocation: ToolInvocationId,
     pub(super) dependency: SessionId,
     pub(super) condition: AgentWait,
     goal: Option<GoalId>,
     retired: bool,
+    /// When the wait times out; absent when the call set no timeout.
+    timeout_at: Option<TimestampMs>,
 }
 
 impl Store {
@@ -26,9 +28,33 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let waiting = register(&tx, lease, invocation, wait)?;
+        let waiting = register(&tx, lease, invocation, wait, now)?;
         tx.commit()?;
         Ok(waiting)
+    }
+
+    /// Whether this `agent_wait` call committed a registration and, if so,
+    /// whether it still holds the turn. A call whose dependency is already
+    /// settled has nothing to wait for, whether or not it committed, so it
+    /// reports `Some(false)`. `None` means the call changed nothing.
+    pub fn registered_agent_wait(
+        &self,
+        lease: RunLease,
+        invocation: ToolInvocationId,
+    ) -> Result<Option<bool>> {
+        let c = &self.connection;
+        let session_id = run(c, lease.run_id)?.session_id;
+        if let Some(wait) = last_registration(c, session_id)?
+            && wait.lease == lease
+            && wait.invocation == invocation
+        {
+            return Ok(Some(!wait.retired && !resolved(c, &wait)?));
+        }
+        let tool = tool(c, invocation)?;
+        let Ok(condition) = serde_json::from_value::<AgentWait>(tool.arguments.clone()) else {
+            return Ok(None);
+        };
+        Ok(already_resolved(c, session_id, &condition)?.then_some(false))
     }
 
     pub fn agent_wait(&self, session_id: SessionId) -> Result<Option<AgentWait>> {
@@ -39,10 +65,8 @@ impl Store {
         let Some(wait) = stored(&self.connection, session_id)? else {
             return Ok(false);
         };
-        Ok(
-            resolved(&self.connection, &wait)?
-                || wake_mail(&self.connection, session_id)?.is_some(),
-        )
+        Ok(resolved(&self.connection, &wait)?
+            || wake_mail(&self.connection, &self.limits, session_id)?.is_some())
     }
 }
 
@@ -51,6 +75,7 @@ fn register(
     lease: RunLease,
     invocation: ToolInvocationId,
     condition: &AgentWait,
+    now: TimestampMs,
 ) -> Result<bool> {
     let run = commands::executing_run(c, lease, false)?;
     require_admission(c, run.session_id)?;
@@ -70,6 +95,13 @@ fn register(
             "no coordinated agents are registered".into(),
         ));
     }
+    let timeout = condition.timeout_seconds();
+    if timeout.is_some_and(|seconds| !(1..=AgentWait::MAX_TIMEOUT_SECONDS).contains(&seconds)) {
+        return Err(StoreError::Invalid(format!(
+            "Not waiting: timeout_seconds must be between 1 and {}.",
+            AgentWait::MAX_TIMEOUT_SECONDS
+        )));
+    }
     if let Some(previous) = last_registration(c, run.session_id)?
         && previous.lease == lease
     {
@@ -81,7 +113,7 @@ fn register(
         ));
     }
     let dependency = match condition {
-        AgentWait::Child { agent_id } => {
+        AgentWait::Child { agent_id, .. } => {
             let agent = find_agent(c, *agent_id)?.ok_or_else(|| missing_agent(*agent_id))?;
             if agent.parent_id != run.session_id {
                 return Err(StoreError::Invalid(
@@ -90,35 +122,42 @@ fn register(
             }
             agent.id
         }
-        AgentWait::Answer { correlation_id } => {
-            let question = typed_question(c, *correlation_id)?;
-            if question.from != run.session_id {
-                return Err(StoreError::Invalid(
-                    "an answer wait requires the executor's own question".into(),
-                ));
+        AgentWait::Answer { correlation_id, .. } => match typed_question(c, *correlation_id) {
+            Ok(question) if question.from == run.session_id => question.to,
+            Ok(_) | Err(StoreError::NotFound { .. }) => {
+                return Err(StoreError::Invalid(format!(
+                    "Not waiting: {} is not a question you sent. {}",
+                    short_id(correlation_id),
+                    mail::own_question_list(c, run.session_id)?
+                )));
             }
-            question.to
-        }
+            Err(error) => return Err(error),
+        },
     };
+    let timeout_at = timeout.map(|seconds| now.saturating_add(u64::from(seconds) * 1000));
     let next = StoredWait {
+        session: run.session_id,
         lease,
         invocation,
         dependency,
         condition: *condition,
         goal: goals::goal_for_executor(c, run.session_id, lease)?,
         retired: false,
+        timeout_at,
     };
     if resolved(c, &next)? {
         retire(c, run.session_id)?;
         return Ok(false);
     }
-    admit_wait(c, run.session_id, dependency)?;
+    admit_wait(c, run.session_id, condition, dependency)?;
     c.execute(
-        "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, goal_id, retired)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+        "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, goal_id,
+                                 retired, registered_at, timeout_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
          ON CONFLICT(session_id) DO UPDATE SET run_id = excluded.run_id, epoch = excluded.epoch,
              invocation_id = excluded.invocation_id, dependency_id = excluded.dependency_id,
-             wait = excluded.wait, goal_id = excluded.goal_id, retired = 0",
+             wait = excluded.wait, goal_id = excluded.goal_id, retired = 0,
+             registered_at = excluded.registered_at, timeout_at = excluded.timeout_at",
         params![
             run.session_id.to_string(),
             lease.run_id.to_string(),
@@ -127,16 +166,20 @@ fn register(
             dependency.to_string(),
             json(condition)?,
             next.goal.map(|goal| goal.to_string()),
+            sql_integer(now)?,
+            timeout_at.map(sql_integer).transpose()?,
         ],
     )?;
     Ok(true)
 }
 
+/// An agent's question by its own mail ID. A question that replies to earlier
+/// mail shares that mail's correlation, so the wait names the question itself.
 fn typed_question(c: &Connection, id: MailId) -> Result<AgentMail> {
     let record = c
         .query_row(
             "SELECT m.record FROM mail m JOIN agent_mail a ON a.id = m.id
-         WHERE m.id = ?1 AND a.correlation_id = m.id
+         WHERE m.id = ?1
            AND json_extract(a.record, '$.origin') = 'agent'
            AND json_extract(m.record, '$.mail.kind') = 'question'",
             [id.to_string()],
@@ -151,40 +194,65 @@ fn typed_question(c: &Connection, id: MailId) -> Result<AgentMail> {
     Ok(serde_json::from_str::<MailItem>(&record)?.mail)
 }
 
-fn admit_wait(c: &Connection, owner: SessionId, target: SessionId) -> Result<()> {
-    let mut visited = HashSet::new();
-    let mut current = target;
-    let mut woken_peer = None;
-    loop {
-        if current == owner {
-            // A queued question can let the parent run and answer while the
-            // child waits. Retire that parent's old wait in this transaction
-            // so the durable graph never contains a cycle.
-            if let Some(peer) = woken_peer {
-                retire(c, peer)?;
-                return Ok(());
-            }
-            return Err(StoreError::Conflict(format!(
-                "agent wait from {owner} to {target} would create a dependency cycle"
-            )));
-        }
-        if !visited.insert(current) {
-            return Err(StoreError::Corrupt(
-                "persisted agent waits contain a dependency cycle".into(),
-            ));
-        }
-        let Some(wait) = stored(c, current)? else {
-            return Ok(());
-        };
-        if resolved(c, &wait)? {
-            return Ok(());
-        }
-        if woken_peer.is_none() && wake_mail(c, current)?.is_some() {
-            woken_peer = Some(current);
-        }
-        current = wait.dependency;
+/// An answer wait is always admitted: its owner is woken by the answer
+/// itself, so that edge cannot deadlock. A child wait is refused only when
+/// the child is waiting for this agent's answer to a question this agent has
+/// already read, since neither side would ever run again. Mail goes one level
+/// at a time, so only the child itself can have sent that question.
+fn admit_wait(
+    c: &Connection,
+    owner: SessionId,
+    condition: &AgentWait,
+    target: SessionId,
+) -> Result<()> {
+    if matches!(condition, AgentWait::Answer { .. }) {
+        return Ok(());
     }
+    let question = c
+        .query_row(
+            ADMIT_CHILD_WAIT,
+            params![owner.to_string(), target.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(question) = question else {
+        return Ok(());
+    };
+    let question: MailId = question
+        .parse()
+        .map_err(|_| StoreError::Corrupt("invalid question mail ID".into()))?;
+    let name = session_label(c, target)?;
+    Err(StoreError::Conflict(format!(
+        "Not waiting: answer question {} from {name} first. {name} is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {}.",
+        short_id(question),
+        mail::answer_call(target, question)
+    )))
 }
+
+/// A question from the child (?2) that the waiting parent (?1) has read and
+/// not answered, while the child waits for it explicitly or implicitly.
+pub(super) const ADMIT_CHILD_WAIT: &str = concat!(
+    "SELECT q.id FROM mail q
+         JOIN agent_mail qa ON qa.id = q.id
+         JOIN mailbox_cursors b ON b.session_id = q.recipient
+     WHERE q.recipient = ?1 AND q.sender = ?2 AND q.sequence <= b.consumed
+       AND ",
+    agent_question!(),
+    " AND ",
+    unanswered!(),
+    " AND (EXISTS(SELECT 1 FROM agent_waits w WHERE w.session_id = q.sender
+                  AND w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
+                  AND json_extract(w.wait, '$.correlation_id') = q.id)
+            OR (EXISTS(SELECT 1 FROM agents x WHERE x.id = q.sender
+                       AND x.state = 'waiting'
+                       AND json_extract(x.record, '$.reason') = 'awaiting answer')
+                AND ",
+    unreplied!(),
+    " AND NOT ",
+    wait_timed_out!("0"),
+    "))
+     ORDER BY q.sequence LIMIT 1"
+);
 
 pub(crate) fn condition(c: &Connection, id: SessionId) -> Result<Option<AgentWait>> {
     Ok(stored(c, id)?.map(|wait| wait.condition))
@@ -206,6 +274,9 @@ pub(in crate::agents) fn recover_registered_wait(
         .then_some(wait.condition))
 }
 
+/// The session's live wait. A retired wait, one left behind by a goal or
+/// branch change, and an answer wait whose answer the session has read are
+/// over.
 pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>> {
     let Some(wait) = last_registration(c, id)? else {
         return Ok(None);
@@ -213,10 +284,39 @@ pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
     if wait.retired
         || wait.goal != goals::active_id(c, id)?
         || session(c, id)?.active_branch != run(c, wait.lease.run_id)?.branch_id
+        || answer_read(c, id, &wait.condition)?
     {
         return Ok(None);
     }
     Ok(Some(wait))
+}
+
+/// Retire the session's answer wait once it has read the answer that
+/// resolves it. The consuming transaction calls this, so a run that reads the
+/// answer before it ends is not woken again for it with nothing new to read.
+pub(in crate::agents) fn retire_read_answer(c: &Connection, id: SessionId) -> Result<()> {
+    if let Some(wait) = last_registration(c, id)?
+        && !wait.retired
+        && answer_read(c, id, &wait.condition)?
+    {
+        retire(c, id)?;
+    }
+    Ok(())
+}
+
+/// Whether `condition` is an answer wait whose answer `id` has consumed.
+fn answer_read(c: &Connection, id: SessionId, condition: &AgentWait) -> Result<bool> {
+    let AgentWait::Answer { correlation_id, .. } = condition else {
+        return Ok(false);
+    };
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail m
+             JOIN mailbox_cursors b ON b.session_id = m.recipient
+         WHERE m.reply_to = ?1 AND m.recipient = ?2 AND m.sequence <= b.consumed
+           AND json_extract(m.record, '$.mail.kind') = 'answer')",
+        params![correlation_id.to_string(), id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn retire(c: &Connection, id: SessionId) -> Result<()> {
@@ -231,18 +331,32 @@ fn last_registration(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
     if !schema_available(c)? {
         return Ok(None);
     }
-    let record = c.query_row(
-        "SELECT run_id, epoch, invocation_id, dependency_id, wait, goal_id, retired FROM agent_waits WHERE session_id = ?1",
-        [id.to_string()],
-        |row| Ok((row.get::<_, String>(0)?, read_u64(row, 1)?, row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-            row.get::<_, bool>(6)?)),
-    ).optional()?;
+    let record = c
+        .query_row(
+            "SELECT run_id, epoch, invocation_id, dependency_id, wait, goal_id, retired, timeout_at
+         FROM agent_waits WHERE session_id = ?1",
+            [id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    read_u64(row, 1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
     record
         .map(
-            |(run_id, epoch, tool_id, session_id, record, goal, retired)| {
+            |(run_id, epoch, tool_id, session_id, record, goal, retired, timeout_at)| {
                 check_record(&record)?;
                 Ok(StoredWait {
+                    session: id,
+                    timeout_at: timeout_at.map(|at| at.max(0) as u64),
                     lease: RunLease {
                         run_id: parse_run_id(&run_id)?,
                         epoch,
@@ -267,17 +381,145 @@ fn last_registration(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
         .transpose()
 }
 
+/// Whether `session`'s wait on `condition` would resolve at once, as
+/// registering it does without inserting a row. A condition that names no
+/// valid dependency is not resolved; registering it is refused.
+pub(in crate::agents) fn already_resolved(
+    c: &Connection,
+    session: SessionId,
+    condition: &AgentWait,
+) -> Result<bool> {
+    let dependency = match *condition {
+        AgentWait::Child { agent_id, .. } => match find_agent(c, agent_id)? {
+            Some(agent) if agent.parent_id == session => agent.id,
+            _ => return Ok(false),
+        },
+        AgentWait::Answer { correlation_id, .. } => match typed_question(c, correlation_id) {
+            Ok(question) if question.from == session => question.to,
+            Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        },
+    };
+    resolved_on(c, dependency, condition)
+}
+
+/// Whether the wait is over: its dependency settled, or it timed out, which
+/// the notice that says so records.
 pub(super) fn resolved(c: &Connection, wait: &StoredWait) -> Result<bool> {
-    // The answer's authenticated correlation and participants were checked when
-    // accepting it. A terminated recipient can no longer answer the question.
-    if find_agent(c, wait.dependency)?.is_some_and(|agent| agent.state.is_terminal()) {
+    Ok(resolved_on(c, wait.dependency, &wait.condition)? || timed_out(c, wait)?)
+}
+
+fn timeout_key(wait: &StoredWait) -> String {
+    format!("timeout:{}", wait.invocation)
+}
+
+fn timed_out(c: &Connection, wait: &StoredWait) -> Result<bool> {
+    if wait.timeout_at.is_none() {
+        return Ok(false);
+    }
+    let notice = notices::derived_id(wait.session, wait.session, &timeout_key(wait));
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail WHERE id = ?1)",
+        [notice.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// End each live wait whose timeout has passed at `now` with a notice to its
+/// waiter, which wakes it. Returns when the next live wait times out.
+pub(in crate::agents) fn time_out_waits(
+    c: &Connection,
+    limits: &MailLimits,
+    now: TimestampMs,
+) -> Result<Option<TimestampMs>> {
+    let sessions: Vec<String> = c
+        .prepare(
+            "SELECT session_id FROM agent_waits
+             WHERE retired = 0 AND timeout_at IS NOT NULL ORDER BY session_id",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut next: Option<TimestampMs> = None;
+    for session in sessions {
+        let session: SessionId = session
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid wait session ID".into()))?;
+        let Some(wait) = stored(c, session)? else {
+            continue;
+        };
+        let Some(at) = wait.timeout_at else {
+            continue;
+        };
+        if resolved(c, &wait)? {
+            continue;
+        }
+        if at > now {
+            next = Some(next.map_or(at, |next| next.min(at)));
+            continue;
+        }
+        let seconds = match wait.condition.timeout_seconds().unwrap_or_default() {
+            1 => "1 second".to_owned(),
+            seconds => format!("{seconds} seconds"),
+        };
+        let name = session_label(c, wait.dependency)?;
+        let text = match wait.condition {
+            AgentWait::Child { .. } => format!(
+                "Your wait for {name} timed out after {seconds}; it has not finished. Wait again with agent_wait, or carry on without it."
+            ),
+            AgentWait::Answer { correlation_id, .. } => format!(
+                "Your wait for the answer to question {} from {name} timed out after {seconds}. You no longer wait for it: carry on without it, and you can end your turn and report before it comes. The question stays open, and an answer still reaches you as mail. To wait again, call agent_wait.",
+                short_id(correlation_id)
+            ),
+        };
+        notices::send_notice(
+            c,
+            limits,
+            DEFAULT_PENDING_MAIL,
+            (session, session),
+            MailEvent::WaitTimedOut {
+                wait: wait.condition,
+            },
+            &timeout_key(&wait),
+            text,
+            now,
+        )?;
+    }
+    Ok(next)
+}
+
+/// Whether the live wait of `mail`'s recipient is resolved once `mail` is
+/// accepted: it is the answer the wait names, or the wait already resolved.
+/// Either way the recipient's next claim starts a turn for the wait.
+pub(in crate::agents) fn resolved_by(c: &Connection, mail: &AgentMail) -> Result<bool> {
+    let Some(wait) = stored(c, mail.to)? else {
+        return Ok(false);
+    };
+    if let AgentWait::Answer { correlation_id, .. } = wait.condition
+        && mail.kind == MailKind::Answer
+        && mail.reply_to == Some(correlation_id)
+    {
         return Ok(true);
     }
-    match wait.condition {
-        AgentWait::Child { .. } => Ok(false),
-        AgentWait::Answer { correlation_id } => Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_mail a JOIN mail m ON m.id = a.id
-             WHERE a.correlation_id = ?1 AND m.reply_to = ?1
+    resolved(c, &wait)
+}
+
+fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> Result<bool> {
+    let agent = find_agent(c, dependency)?;
+    match *condition {
+        AgentWait::Child { .. } => Ok(agent.is_some_and(|agent| agent.state.is_terminal())),
+        // A finished agent still answers, in a one-turn answer run; a
+        // cancelled one or a deleted chat cannot.
+        AgentWait::Answer { .. }
+            if agent.is_some_and(|agent| agent.state == AgentState::Cancelled)
+                || session(c, dependency)?.archived =>
+        {
+            Ok(true)
+        }
+        // The answer's authenticated correlation and participants were
+        // checked when accepting it.
+        // An answer names the question it answers in reply_to.
+        AgentWait::Answer { correlation_id, .. } => Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail m WHERE m.reply_to = ?1
                AND json_extract(m.record, '$.mail.kind') = 'answer')",
             [correlation_id.to_string()],
             |row| row.get(0),
@@ -285,15 +527,67 @@ pub(super) fn resolved(c: &Connection, wait: &StoredWait) -> Result<bool> {
     }
 }
 
-pub(super) fn wake_mail(c: &Connection, id: SessionId) -> Result<Option<MailSequence>> {
-    Ok(c.query_row(
-        "SELECT m.sequence FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
-            JOIN agent_mail a ON a.id = m.id
-         WHERE m.recipient = ?1 AND m.sequence > b.consumed
-           AND json_extract(m.record, '$.mail.kind') IN ('question','redirect','result')
-         ORDER BY m.sequence LIMIT 1",
-        [id.to_string()],
-        |row| read_u64(row, 0),
+/// The first unread message that wakes the session, and its ID. See
+/// `wakes!`.
+pub(super) fn wake_mail(
+    c: &Connection,
+    limits: &MailLimits,
+    id: SessionId,
+) -> Result<Option<(MailSequence, MailId)>> {
+    c.query_row(
+        WAKE_MAIL,
+        params![id.to_string(), limits.chatter_limit],
+        |row| Ok((read_u64(row, 0)?, row.get::<_, String>(1)?)),
     )
-    .optional()?)
+    .optional()?
+    .map(|(sequence, mail)| {
+        Ok((
+            sequence,
+            mail.parse()
+                .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?,
+        ))
+    })
+    .transpose()
 }
+
+/// The first message an answer run answers, and its ID: unread waking mail,
+/// or waking mail a turn staged and stopped before its model replied. See
+/// `answer_wanted!`.
+pub(super) fn answer_mail(
+    c: &Connection,
+    limits: &MailLimits,
+    id: SessionId,
+) -> Result<Option<(MailSequence, MailId)>> {
+    c.query_row(
+        ANSWER_MAIL,
+        params![id.to_string(), limits.chatter_limit],
+        |row| Ok((read_u64(row, 0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()?
+    .map(|(sequence, mail)| {
+        Ok((
+            sequence,
+            mail.parse()
+                .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?,
+        ))
+    })
+    .transpose()
+}
+
+pub(super) const ANSWER_MAIL: &str = concat!(
+    "SELECT m.sequence, m.id FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+        JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND ",
+    answer_wanted!(),
+    " AND ",
+    wakes!("?2"),
+    " ORDER BY m.sequence LIMIT 1"
+);
+
+pub(super) const WAKE_MAIL: &str = concat!(
+    "SELECT m.sequence, m.id FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+        JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND m.sequence > b.consumed AND ",
+    wakes!("?2"),
+    " ORDER BY m.sequence LIMIT 1"
+);

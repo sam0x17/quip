@@ -1,0 +1,19 @@
+# Quip settings for this machine, from `quip settings init`.
+schema_version = 1
+revision = 0
+system_prompt = "" # Appended to the base prompt.
+
+# The model backend.
+[execution]
+mode = "journal_only"
+
+# Skill discovery.
+[skills]
+enabled = true
+codex = true
+claude = true
+claude_plugins = true
+additional_dirs = []
+disabled_skills = []
+
+# End of local settings.

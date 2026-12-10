@@ -1,6 +1,7 @@
 use quip_runtime::{
-    AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
-    Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    AppliedSettings, AppliedState, Client, CredentialMode, ExecutionSettings, RuntimeError,
+    RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    applied_state,
     capacity::{CapacityTarget, grouped},
     engine::omlx::{OmlxError, provision},
     lifecycle_status,
@@ -9,7 +10,7 @@ use quip_runtime::{
         SystemCommandRunner,
     },
 };
-use quip_types::{ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, ServerResult};
+use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ServerResult};
 use serde::Serialize;
 use std::{
     env,
@@ -117,20 +118,18 @@ pub(crate) async fn run(
         .as_ref()
         .ok()
         .and_then(|daemon| daemon.as_ref()?.context_tokens);
-    let identity = report_daemon(
+    let status = report_daemon(
         &mut report,
         daemon.map(|daemon| daemon.map(|live| live.status)),
     );
+    let identity = status.as_ref().map(|status| &status.identity);
     let installed = report_service(&mut report, service);
     if cfg!(target_os = "linux") && installed {
         let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
         let uid = rustix::process::geteuid().as_raw();
         check_linger(&mut report, &SystemCommandRunner, uid, &home).await;
     }
-    let credential_mode = if identity
-        .as_ref()
-        .map_or(installed, |daemon| daemon.service_id.is_some())
-    {
+    let credential_mode = if identity.map_or(installed, |daemon| daemon.service_id.is_some()) {
         CredentialMode::Service
     } else {
         CredentialMode::Foreground
@@ -139,7 +138,7 @@ pub(crate) async fn run(
         &mut report,
         paths,
         &executable,
-        identity.as_ref(),
+        status.as_ref(),
         credential_mode,
         live_context,
     );
@@ -281,7 +280,7 @@ fn socket_error(error: RuntimeError) -> &'static str {
 fn report_daemon(
     report: &mut Report,
     daemon: Result<Option<LifecycleStatus>, &'static str>,
-) -> Option<DaemonIdentity> {
+) -> Option<LifecycleStatus> {
     let daemon = match daemon {
         Ok(Some(daemon)) => daemon,
         Ok(None) => {
@@ -315,7 +314,7 @@ fn report_daemon(
             daemon.identity.pid
         ),
     );
-    Some(daemon.identity)
+    Some(daemon)
 }
 
 async fn inspect_service(
@@ -434,7 +433,7 @@ fn check_settings(
     report: &mut Report,
     paths: &RuntimePaths,
     executable: &Path,
-    identity: Option<&DaemonIdentity>,
+    daemon: Option<&LifecycleStatus>,
     credential_mode: CredentialMode,
     live_context: Option<u64>,
 ) {
@@ -472,7 +471,7 @@ fn check_settings(
             report,
             snapshot.as_ref().map(|snapshot| &snapshot.stamp),
             record.as_ref(),
-            identity,
+            daemon,
         ),
         Err(error) => report.record("applied_settings", Status::Failed, error.to_string()),
     }
@@ -551,11 +550,13 @@ fn check_lightpanda(report: &mut Report, settings: &Settings) {
     report.record("lightpanda", status, detail);
 }
 
+/// A running daemon has applied the saved settings when it started from them
+/// or applied every later change without a restart.
 fn check_applied(
     report: &mut Report,
     desired: Option<&SettingsStamp>,
     applied: Option<&AppliedSettings>,
-    identity: Option<&DaemonIdentity>,
+    daemon: Option<&LifecycleStatus>,
 ) {
     let Some(applied) = applied else {
         report.record(
@@ -569,25 +570,58 @@ fn check_applied(
         || "startup defaults".into(),
         |stamp| format!("revision {}", stamp.revision),
     );
-    let (status, detail) = if identity != Some(&applied.daemon) {
-        (Status::Notice, format!("Last daemon loaded {revision}."))
-    } else if applied.captured.as_ref() != desired {
-        (
+    let Some(daemon) = daemon.filter(|daemon| daemon.identity == applied.daemon) else {
+        report.record(
+            "applied_settings",
             Status::Notice,
-            format!("The running daemon loaded {revision}. Saved settings differ from startup."),
-        )
-    } else if applied.has_overrides {
-        (
-            Status::Notice,
-            format!("The running daemon loaded {revision} with startup overrides."),
-        )
-    } else {
-        (
+            format!("Last daemon loaded {revision}."),
+        );
+        return;
+    };
+    let (status, detail) = match applied_state(desired, Some(applied), daemon) {
+        AppliedState::Started => (
             Status::Ok,
             format!("The running daemon loaded the saved settings at {revision}."),
-        )
+        ),
+        AppliedState::AppliedLive => (
+            Status::Ok,
+            format!(
+                "The running daemon loaded {revision} and applied saved revision {} without a restart.",
+                desired.map_or(0, |stamp| stamp.revision)
+            ),
+        ),
+        AppliedState::RestartRequired { paths } => (
+            Status::Notice,
+            format!(
+                "The running daemon loaded {revision}. Saved changes to {} take effect at the next daemon start.",
+                summarize(&paths)
+            ),
+        ),
+        AppliedState::Overrides => (
+            Status::Notice,
+            format!("The running daemon loaded {revision} with startup overrides."),
+        ),
+        AppliedState::Invalid { error } => (
+            Status::Notice,
+            format!(
+                "The running daemon loaded {revision} and keeps its last valid settings: {error}"
+            ),
+        ),
+        AppliedState::Pending | AppliedState::Unrecorded => (
+            Status::Notice,
+            format!("The running daemon loaded {revision}. Saved settings differ from startup."),
+        ),
     };
     report.record("applied_settings", status, detail);
+}
+
+/// Up to four paths, then a count of the rest.
+fn summarize(paths: &[String]) -> String {
+    let mut shown = paths.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+    if paths.len() > 4 {
+        shown.push_str(&format!(" and {} more", paths.len() - 4));
+    }
+    shown
 }
 
 fn check_backend(

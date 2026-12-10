@@ -404,6 +404,19 @@ impl App {
             }));
             lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
+        if let Some(summary) = &self.mailbox {
+            let agent_lines = crate::agent_lines::pending(summary, quip_runtime::now_ms());
+            if !agent_lines.is_empty() {
+                let dim = role("dim");
+                lines.push(Line::raw(""));
+                lines.extend(agent_lines.iter().map(|line| {
+                    clip_line(
+                        Line::styled(safe_text(line).replace('\n', " "), dim),
+                        usize::from(width),
+                    )
+                }));
+            }
+        }
         (lines, prompts)
     }
 
@@ -888,6 +901,17 @@ impl App {
                 format!("agent {label} · {} · {right}", agent.model)
             } else {
                 right
+            };
+            let badges = row
+                .coordination
+                .mail
+                .as_ref()
+                .map(crate::agent_lines::resume_badges)
+                .unwrap_or_default();
+            let right = if badges.is_empty() {
+                right
+            } else {
+                format!("{badges} · {right}")
             };
             let right = match row.coordination.child_count {
                 0 => right,

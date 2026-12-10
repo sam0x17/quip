@@ -4,11 +4,15 @@
 //! checkpoint with a compare-and-swap against `source_revision`. Dropping the
 //! preparation future cancels its in-flight summary future and creates no result.
 
-use crate::context::{NativeProjection, SystemState, compaction_message, user_shell_message};
+use crate::context::{
+    NativeProjection, SystemState, compaction_message,
+    notices::{neutralize_notice_lines, split_import_notices, with_import_notices_and_end},
+    user_shell_message,
+};
 use quip_store::BlobStore;
 use quip_types::{
-    BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
-    Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
+    BlobRef, CheckpointNotes, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message,
+    NodeId, NodePayload, Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +54,20 @@ impl TokenEstimate {
 
 fn byte_tokens(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(8))
+}
+
+/// The most UTF-8 bytes whose conservative estimate fits in `tokens`.
+pub(crate) fn bytes_within(tokens: u64) -> u64 {
+    tokens.saturating_mul(8) / 9
+}
+
+/// What controller notes add to the checkpoint message that restates them.
+pub fn notes_tokens(notes: &str) -> u64 {
+    if notes.trim().is_empty() {
+        0
+    } else {
+        estimate_text(notes.trim()).tokens.saturating_add(1)
+    }
 }
 
 pub fn estimate_text(text: &str) -> TokenEstimate {
@@ -472,6 +490,9 @@ impl Cancellation {
 pub struct CompactionPlan<'a> {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
+    /// The kept agent mail node shown as excerpts, because the whole of it
+    /// does not fit.
+    pub excerpted_mail: Option<NodeId>,
     pub estimated_tokens_before: TokenEstimate,
     pub estimated_retained_tokens: TokenEstimate,
     pub fixed_costs: FixedContextCosts,
@@ -479,6 +500,8 @@ pub struct CompactionPlan<'a> {
     pub maximum_summary_tokens: u64,
     messages: &'a [Message],
     previous_summary: &'a str,
+    import_notices: Vec<String>,
+    import_end: bool,
     system_checkpoint: SystemPatch,
     blob_store: Option<&'a BlobStore>,
     instructions: Option<&'a str>,
@@ -490,6 +513,16 @@ impl<'a> CompactionPlan<'a> {
     }
     pub fn previous_summary(&self) -> &'a str {
         self.previous_summary
+    }
+    /// Import start notices the checkpoint covers; the prepared summary
+    /// starts with them verbatim.
+    pub fn import_notices(&self) -> &[String] {
+        &self.import_notices
+    }
+    /// The checkpoint also covers the import end notice, which the prepared
+    /// summary ends with.
+    pub fn import_end(&self) -> bool {
+        self.import_end
     }
     /// Deferred bodies are verified only when their source is reached. Retained
     /// messages and later chunks are not opened while constructing the plan.
@@ -509,6 +542,10 @@ pub struct PreparedCheckpoint {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
     pub summary: String,
+    /// What the controller restates after the summary; empty for nothing.
+    /// The plan that produced the checkpoint must have budgeted for it.
+    pub controller_notes: String,
+    pub excerpted_mail: Option<NodeId>,
     pub system_checkpoint: SystemPatch,
     pub estimated_tokens_before: TokenEstimate,
     pub summarized_bytes: u64,
@@ -520,12 +557,25 @@ impl PreparedCheckpoint {
     pub fn matches_revision(&self, current: Revision) -> bool {
         self.source_revision == current
     }
+    /// Restate `notes` after the summary. The plan must have counted
+    /// `notes_tokens(notes)` among its fixed costs.
+    #[must_use]
+    pub fn with_controller_notes(mut self, notes: String) -> Self {
+        self.controller_notes = notes;
+        self
+    }
+
     pub fn into_payload(self) -> NodePayload {
+        let notes = CheckpointNotes {
+            text: self.controller_notes,
+            excerpted_mail: self.excerpted_mail,
+        };
         NodePayload::Compaction {
             summary: self.summary,
             first_kept: self.first_kept,
             source_revision: self.source_revision,
             system_checkpoint: self.system_checkpoint,
+            controller_notes: (notes != CheckpointNotes::default()).then_some(notes),
         }
     }
 }
@@ -538,15 +588,18 @@ pub fn estimate_messages_for_context(messages: &[Message], replay_thinking: bool
     TokenEstimate::new(
         messages
             .iter()
-            .map(|message| {
-                let bytes = Fragments::messages(std::slice::from_ref(message))
-                    .with_replay_thinking(replay_thinking)
-                    .map(|piece| piece.byte_length())
-                    .fold(0_u64, u64::saturating_add);
-                byte_tokens(bytes)
-            })
+            .map(|message| byte_tokens(message_bytes(message, replay_thinking)))
             .fold(0_u64, u64::saturating_add),
     )
+}
+
+/// The bytes of one message as the estimate renders it, which every token
+/// counter in [`crate::context::counters`] starts from.
+pub fn message_bytes(message: &Message, replay_thinking: bool) -> u64 {
+    Fragments::messages(std::slice::from_ref(message))
+        .with_replay_thinking(replay_thinking)
+        .map(|piece| piece.byte_length())
+        .fold(0_u64, u64::saturating_add)
 }
 
 fn summary_fixed_tokens() -> u64 {
@@ -624,10 +677,27 @@ pub fn plan_compaction<'a>(
     if count == 0 {
         return Ok(None);
     }
+    // Start notices the checkpoint may have to keep are charged up front.
+    let all_notices: Vec<&str> = projection
+        .import_notices
+        .iter()
+        .map(|notice| notice.text.as_str())
+        .collect();
+    let notice_tokens = if all_notices.is_empty() {
+        0
+    } else {
+        estimate_text(&with_import_notices_and_end(
+            &all_notices,
+            "",
+            !projection.import_ends.is_empty(),
+        ))
+        .tokens
+    };
     let available = policy
         .trigger_tokens()
         .checked_sub(fixed.total())
         .and_then(|value| value.checked_sub(estimate_messages(&[compaction_message("")]).tokens))
+        .and_then(|value| value.checked_sub(notice_tokens))
         .ok_or(CompactionError::FixedContextTooLarge)?;
     let summary_room = policy
         .context_window
@@ -642,7 +712,9 @@ pub fn plan_compaction<'a>(
     if summary_limit == 0 {
         return Err(CompactionError::FixedContextTooLarge);
     }
-    let prior = projection.checkpoint_summary.as_deref().unwrap_or("");
+    // The summarizer sees the earlier summary without its kept notices,
+    // which the new checkpoint carries verbatim instead.
+    let prior = split_import_notices(projection.checkpoint_summary.as_deref().unwrap_or("")).body;
     // A previous summary can be larger than this profile's output limit and
     // still fit as request input. When it cannot fit, or has no later messages,
     // stream its already projected checkpoint message through bounded chunks.
@@ -701,6 +773,57 @@ pub fn plan_compaction<'a>(
             retained = candidate;
         }
     }
+    // Compaction that must make room still keeps the newest mail the model
+    // has not read: whole when it fits, otherwise as excerpts. Mail right
+    // after a carried summary keeps its place too, as when an earlier
+    // recovery kept it: the summary is summarized again instead. Mail that
+    // starts the projection is summarized as before, since a checkpoint needs
+    // something to summarize.
+    let mut excerpted_mail = None;
+    if matches!(
+        reason,
+        CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
+    ) && let Some(unread) = &projection.unread_mail
+        && (unread.start > start || (carry_prior && unread.start == start))
+        && unread.start < keep
+        && unread.start + 2 <= count
+        && boundaries.contains(&unread.start)
+    {
+        let room = available.saturating_sub(summary_limit);
+        let whole = estimate(unread.start..count);
+        let shortened = unread.excerpt.as_ref().map(|excerpt| {
+            whole
+                .saturating_sub(estimate(unread.start + 1..unread.start + 2))
+                .saturating_add(
+                    estimate_messages_for_context(
+                        std::slice::from_ref(excerpt),
+                        policy.replay_thinking,
+                    )
+                    .tokens,
+                )
+        });
+        if whole <= room {
+            keep = unread.start;
+            retained = whole;
+        } else if let Some(tokens) = shortened.filter(|tokens| *tokens <= room) {
+            keep = unread.start;
+            retained = tokens;
+            excerpted_mail = Some(unread.node_id);
+        }
+        if keep == start {
+            start = 0;
+            previous_summary = "";
+        }
+    }
+    // Mail an earlier checkpoint showed as excerpts stays so while kept: the
+    // estimates above counted its excerpts.
+    let excerpted_mail = excerpted_mail.or_else(|| {
+        projection.excerpted_mail.filter(|node| {
+            ids.iter()
+                .position(|id| id == node)
+                .is_some_and(|index| index >= keep)
+        })
+    });
     if keep == start {
         if carry_prior && reason == CompactionReason::Threshold {
             // The newer tail can all remain while an older summary itself
@@ -714,9 +837,21 @@ pub fn plan_compaction<'a>(
             return Ok(None);
         }
     }
+    let import_notices: Vec<String> = projection
+        .import_notices
+        .iter()
+        .filter(|notice| notice.message_index.is_none_or(|index| index < keep))
+        .map(|notice| notice.text.clone())
+        .collect();
+    let import_end = !import_notices.is_empty()
+        && projection
+            .import_ends
+            .iter()
+            .any(|end| end.is_none_or(|index| index < keep));
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
+        excerpted_mail,
         estimated_tokens_before: estimated,
         estimated_retained_tokens: TokenEstimate::new(retained),
         fixed_costs: fixed,
@@ -724,6 +859,8 @@ pub fn plan_compaction<'a>(
         maximum_summary_tokens: summary_limit,
         messages: &projection.messages[start..keep],
         previous_summary,
+        import_notices,
+        import_end,
         system_checkpoint: projection.system.checkpoint(),
         blob_store: None,
         instructions: None,
@@ -855,7 +992,14 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         progress,
     )
     .await?;
-    let checkpoint_tokens = estimate_messages(&[compaction_message(&result.text)]).tokens;
+    // The model's text cannot pose as a kept notice: a line that starts like
+    // one is escaped before the real notices are put on top.
+    let summary = with_import_notices_and_end(
+        &plan.import_notices,
+        &neutralize_notice_lines(&result.text),
+        plan.import_end,
+    );
+    let checkpoint_tokens = estimate_messages(&[compaction_message(&summary)]).tokens;
     let checkpoint_limit = plan
         .policy
         .trigger_tokens()
@@ -871,7 +1015,9 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     Ok(PreparedCheckpoint {
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
-        summary: result.text,
+        summary,
+        controller_notes: String::new(),
+        excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,
         summarized_bytes: result.progress.summarized_bytes,

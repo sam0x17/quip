@@ -1,9 +1,9 @@
 use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
 use quip_tools::native::Cancellation;
 use quip_types::{
-    AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
-    AgentWorkspaceChange, AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition,
-    ToolInvocation, ToolInvocationId,
+    AGENT_REASON_BYTES, AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs,
+    AgentWait, AgentWorkspaceChange, AgentWorkspaceChangeKind, MailId, RunLease, SystemPatch,
+    ToolDefinition, ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,10 +35,20 @@ pub enum CoordinatedCall {
     List(AgentListArgs),
     Send(AgentSendArgs),
     Wait(AgentWait),
-    Interrupt(AgentTargetArgs),
+    Interrupt(AgentInterruptArgs),
     FollowUp(AgentFollowUpArgs),
     Result(AgentTargetArgs),
+    MailRead(AgentMailReadArgs),
     Workspace(AgentId, AgentWorkspaceChange),
+}
+
+/// The most messages one `agent_mail_read` call names.
+pub const MAIL_READ_LIMIT: usize = 16;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMailReadArgs {
+    pub mail: Vec<MailId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,9 +66,20 @@ pub struct AgentTargetArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AgentInterruptArgs {
+    pub agent_id: AgentId,
+    /// Why the parent pauses the child, which the child reads when it next
+    /// answers mail.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentFollowUpArgs {
     pub agent_id: AgentId,
-    pub objective: String,
+    #[serde(default)]
+    pub objective: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +92,10 @@ struct WorkspaceTarget {
 }
 
 const WAIT_MARKER: &str = "agent_wait_registered";
+
+/// The result of a coordination call that a stopped turn never dispatched.
+/// Nothing ran, so the call is a known refusal rather than an unknown effect.
+pub const NOT_RUN: &str = "Not run: the turn was stopped before this call ran.";
 
 /// Schemas a persistent chat's coordinated-agent tools add to every request.
 pub fn coordinated_tool_definitions() -> Vec<ToolDefinition> {
@@ -89,12 +114,13 @@ pub(super) enum ModelTool {
     Interrupt,
     FollowUp,
     Result,
+    MailRead,
     GitIntegrate,
     GitCleanup,
 }
 
 impl ModelTool {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Spawn,
         Self::List,
         Self::Send,
@@ -102,12 +128,19 @@ impl ModelTool {
         Self::Interrupt,
         Self::FollowUp,
         Self::Result,
+        Self::MailRead,
         Self::GitIntegrate,
         Self::GitCleanup,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    /// Agent coordination commits in one journal transaction, so its outcome
+    /// is always known. Git workspace changes run Git and can stay uncertain.
+    pub(super) const fn coordination(self) -> bool {
+        !matches!(self, Self::GitIntegrate | Self::GitCleanup)
     }
 
     const fn name(self) -> &'static str {
@@ -119,6 +152,7 @@ impl ModelTool {
             Self::Interrupt => "agent_interrupt",
             Self::FollowUp => "agent_follow_up",
             Self::Result => "agent_result",
+            Self::MailRead => "agent_mail_read",
             Self::GitIntegrate => "git_integrate",
             Self::GitCleanup => "git_worktree",
         }
@@ -133,6 +167,7 @@ impl ModelTool {
             Self::Interrupt => serde_json::from_value(args).map(CoordinatedCall::Interrupt),
             Self::FollowUp => serde_json::from_value(args).map(CoordinatedCall::FollowUp),
             Self::Result => serde_json::from_value(args).map(CoordinatedCall::Result),
+            Self::MailRead => serde_json::from_value(args).map(CoordinatedCall::MailRead),
             Self::GitIntegrate | Self::GitCleanup => {
                 let args: WorkspaceTarget = serde_json::from_value(args)?;
                 Ok(CoordinatedCall::Workspace(
@@ -163,7 +198,7 @@ impl ModelTool {
         };
         let mut definition = match self {
             Self::Spawn => schema(
-                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory.",
+                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Its messages, questions and result arrive automatically and wake you; do not poll.",
                 json!({"objective": text(), "name": text(), "model": text(),
                     "workspace": {"enum": ["worktree", "research", "shared"]},
                     "permissions": {"type": "object", "properties": {
@@ -179,34 +214,42 @@ impl ModelTool {
                 &[],
             ),
             Self::Send => schema(
-                "Send a durable message to your parent or a direct child. For an answer, set reply_to to the question's message ID.",
+                "Send a durable message to your parent or a direct child. It reaches the recipient automatically as part of its conversation and wakes it if it is idle. Use question when you need a reply; the answer arrives automatically, so you do not need agent_wait. For an answer, set reply_to to the question's message ID; an answer that sets neither reply_to nor recipient answers the only open question you owe. A reply goes to the other participant of the message in reply_to, so recipient can be left out. Messages from your agents arrive automatically; do not poll for them. The result says when the recipient will see the message. Do not send acknowledgement-only messages.",
                 json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
                 "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
                     "type": "object", "properties": {"sha256": {"type": "string"},
                         "byte_length": {"type": "integer", "minimum": 0}, "media_type": {"type": "string"}},
                     "required": ["sha256", "byte_length", "media_type"], "additionalProperties": false
                 }}}),
-                &["recipient", "kind", "body"],
+                &["kind", "body"],
             ),
             Self::Wait => schema(
-                "Wait for a child to reach a terminal state or for an answer to a sent question. The turn closes and the daemon wakes it when the dependency settles.",
-                json!({"kind": {"enum": ["child", "answer"]}, "agent_id": id(), "correlation_id": id()}),
+                "Wait for a child to reach a terminal state, or for the answer to a question you sent. The turn closes and Quip wakes it when the dependency settles, or after timeout_seconds if you set it. Answers arrive automatically: ending your turn with an unanswered question already waits for it.",
+                json!({"kind": {"enum": ["child", "answer"]}, "agent_id": id(), "correlation_id": id(),
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": AgentWait::MAX_TIMEOUT_SECONDS}}),
                 &["kind"],
             ),
             Self::Interrupt => schema(
-                "Pause a direct child and request cancellation of its active turn.",
-                json!({"agent_id": id()}),
+                "Pause a direct child at its next boundary: its model response stops, a tool it started finishes, and it starts nothing new. It still answers mail in one turn, and reads your reason then. Resume it with agent_follow_up.",
+                json!({"agent_id": id(), "reason": {"type": "string", "minLength": 1,
+                    "maxLength": AGENT_REASON_BYTES}}),
                 &["agent_id"],
             ),
             Self::FollowUp => schema(
-                "Give a direct child a new objective and resume eligible work in its existing session.",
+                "Resume a direct child you paused, reopen a finished child with a new objective, or give a running child a new objective. The objective is sent as redirect mail.",
                 json!({"agent_id": id(), "objective": text()}),
-                &["agent_id", "objective"],
+                &["agent_id"],
             ),
             Self::Result => schema(
                 "Read the current state and result of a direct child.",
                 json!({"agent_id": id()}),
                 &["agent_id"],
+            ),
+            Self::MailRead => schema(
+                "Read whole agent messages you sent or received, by message ID. Use it when your conversation shows a message only as an excerpt.",
+                json!({"mail": {"type": "array", "items": id(), "minItems": 1,
+                    "maxItems": MAIL_READ_LIMIT}}),
+                &["mail"],
             ),
             Self::GitIntegrate | Self::GitCleanup => {
                 let commit = json!({"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"});
@@ -362,9 +405,7 @@ impl Executor {
             ));
         };
         if cancellation.is_cancelled() {
-            return Ok(refusal(
-                "The turn was cancelled before coordinated dispatch.",
-            ));
+            return Ok(refusal(NOT_RUN));
         }
         let CoordinatedResult {
             mut result,

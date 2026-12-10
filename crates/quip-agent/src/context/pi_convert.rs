@@ -500,6 +500,7 @@ impl EntryConverter<'_> {
                     first_kept: (kept != index).then_some(self.ids[kept]),
                     source_revision: self.graph.depth(index) as Revision,
                     system_checkpoint,
+                    controller_notes: None,
                 })
             }
             PiEntryKind::ContextEdit => {
@@ -564,7 +565,8 @@ impl EntryConverter<'_> {
 
     fn custom(&self, raw: &Value) -> Result<NodePayload, ContentError> {
         Ok(NodePayload::CustomMessage {
-            kind: required(raw, "customType")?.into(),
+            // Pi never writes Quip's import notices; its kind is renamed.
+            kind: quip_types::foreign_custom_kind(required(raw, "customType")?.into()),
             content: self.content.blocks(&raw["content"], Role::User, true)?,
             display: raw["display"].as_bool().unwrap_or(false),
         })

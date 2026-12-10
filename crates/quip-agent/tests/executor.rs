@@ -9,7 +9,7 @@ use quip_agent::{
     },
 };
 use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
-use quip_store::{BlobStore, CommandExecution, Store};
+use quip_store::{BlobStore, CommandExecution, InputBoundary, Store};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
 };
@@ -45,6 +45,9 @@ mod coordinated_execution;
 #[path = "executor_images/mod.rs"]
 mod image_execution;
 
+#[path = "executor_retry/mod.rs"]
+mod retry_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -53,23 +56,31 @@ struct MemoryJournal {
     pause_before_start: AtomicBool,
     pause_before_completion: AtomicBool,
     expected_custom_prompt_before_tool: Mutex<Option<String>>,
+    /// Cancelled once the next tool start commits, before the tool is dispatched.
+    cancel_after_start: Mutex<Option<Cancellation>>,
+    /// Runs once on the store just before the next retry schedule commits.
+    before_retry_schedule: Mutex<Option<StoreHook>>,
 }
+
+type StoreHook = Box<dyn FnOnce(&mut Store, RunLease) + Send>;
 
 impl Journal for MemoryJournal {
     fn advance_input(
         &self,
         lease: RunLease,
-        final_response: bool,
+        boundary: InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
         Box::pin(async move {
             let mut store = self.store.lock().unwrap();
-            if final_response && self.pause_before_completion.swap(false, Ordering::SeqCst) {
+            if matches!(boundary, InputBoundary::Final)
+                && self.pause_before_completion.swap(false, Ordering::SeqCst)
+            {
                 store.execute(
                     &CommandRequest::new(Command::RequestRunPause { lease }),
                     1_000,
                 )?;
             }
-            store.advance_input(lease, final_response, 1_000)
+            store.advance_input_at(lease, boundary, 1_000)
         })
     }
 
@@ -127,6 +138,14 @@ impl Journal for MemoryJournal {
                     1_000,
                 )?;
             }
+            if let Command::RecordModelRetry {
+                lease,
+                update: ModelRetryUpdate::Schedule { .. },
+            } = &request.command
+                && let Some(hook) = self.before_retry_schedule.lock().unwrap().take()
+            {
+                hook(&mut store, *lease);
+            }
             if let Command::AppendNode {
                 session_id,
                 branch_id,
@@ -154,6 +173,11 @@ impl Journal for MemoryJournal {
                 )?;
             }
             let applied = store.execute_with_disposition(&request, 1_000)?;
+            if matches!(request.command, Command::StartTool { .. })
+                && let Some(cancellation) = self.cancel_after_start.lock().unwrap().take()
+            {
+                cancellation.cancel();
+            }
             if replay {
                 // Simulate an already committed start whose original receipt
                 // did not reach this executor. It grants no new launch authority.
@@ -204,6 +228,18 @@ impl Journal for MemoryJournal {
         limit: u32,
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async move { self.store.lock().unwrap().pending_agent_context(id, limit) })
+    }
+
+    fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        Box::pin(async move { self.store.lock().unwrap().mail_envelope(id, &items, 1_000) })
+    }
+
+    fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(async move { self.store.lock().unwrap().checkpoint_notes(id) })
     }
 }
 
@@ -409,6 +445,8 @@ impl Fixture {
             pause_before_start: AtomicBool::new(false),
             pause_before_completion: AtomicBool::new(false),
             expected_custom_prompt_before_tool: Mutex::new(None),
+            cancel_after_start: Mutex::new(None),
+            before_retry_schedule: Mutex::new(None),
         });
         let executor = Executor {
             journal: journal.clone(),
@@ -433,6 +471,7 @@ impl Fixture {
                 limits: ToolLimits::default(),
                 artifacts: Arc::new(StoredArtifacts(blobs)),
                 process_observer: Arc::new(NoProcesses),
+                jobs: None,
             },
             policy: CompactionPolicy::mac_qwen(),
             request_options: RequestOptions::default(),
@@ -446,6 +485,8 @@ impl Fixture {
             permissions: None,
             permission_ceiling: None,
             coordinated: None,
+            retry_policy: None,
+            retry_clock: None,
         };
         Self {
             root,
@@ -579,6 +620,7 @@ async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
 }
 
 struct FakeServer {
+    address: std::net::SocketAddr,
     endpoint: EndpointConfig,
     sent: Arc<Notify>,
     sent_count: Arc<AtomicUsize>,
@@ -588,11 +630,9 @@ struct FakeServer {
 impl FakeServer {
     async fn start(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = EndpointConfig::new(&format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint =
+            EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap();
         let sent = Arc::new(Notify::new());
         let notify = sent.clone();
         let sent_count = Arc::new(AtomicUsize::new(0));
@@ -630,6 +670,7 @@ impl FakeServer {
             requests
         });
         Self {
+            address,
             endpoint,
             sent,
             sent_count,

@@ -521,10 +521,13 @@ async fn skill_checkpoint_uses_captured_home_and_keeps_instruction_bodies_lazy()
     let metadata: Vec<Value> = serde_json::from_str(index.rsplit("\n\n").next().unwrap()).unwrap();
     assert_eq!(
         metadata.len(),
-        1,
+        2,
         "the captured catalog must exclude daemon ambient sources"
     );
     assert_eq!(metadata[0]["name"], "runtime-captured-skill");
+    // Quip's own skill comes last, from its state directory.
+    assert_eq!(metadata[1]["name"], "conversation-transfer");
+    assert_eq!(metadata[1]["source"]["kind"], "builtin");
     assert!(
         PathBuf::from(metadata[0]["path"].as_str().unwrap())
             .starts_with(fs::canonicalize(&codex).unwrap())

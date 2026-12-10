@@ -9,6 +9,7 @@ pub(super) struct InspectedTools {
 }
 
 impl Executor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_tool(
         &self,
         lease: RunLease,
@@ -16,6 +17,7 @@ impl Executor {
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
         cancellation: Cancellation,
+        answer: Option<AnswerTools>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
@@ -36,7 +38,7 @@ impl Executor {
                             call_id,
                             name: name.clone(),
                             arguments: arguments.clone(),
-                            effect: effect(&name),
+                            effect: tool_effect(&name),
                         },
                     )
                     .await?
@@ -112,7 +114,11 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = if !owner.tool_permitted(&name, owner.current_permissions()) {
+                let result = if let Some(tools) = answer
+                    && !answer_permits(tools, &name, &arguments)
+                {
+                    Err(ToolError::Refused(answer_refusal(tools)))
+                } else if !owner.tool_permitted(&name, owner.current_permissions()) {
                     Err(ToolError::Refused(format!(
                         "Tool {name} exceeds this agent's permissions."
                     )))
@@ -195,6 +201,11 @@ impl Executor {
                     .and_then(serde_json::Value::as_bool)
                     == Some(true) =>
             {
+                debug_assert!(
+                    !ModelTool::named(&tool.name).is_some_and(ModelTool::coordination),
+                    "coordination tool {} reported an unknown outcome",
+                    tool.name
+                );
                 self.persist_uncertain(lease, branch, &tool, &result)
                     .await?;
                 return self
@@ -204,6 +215,14 @@ impl Executor {
             }
             Ok(result) => bridge::tool_outcome(result),
             Err(ToolError::Refused(reason)) => bridge::tool_outcome(refusal(reason)),
+            // Coordination calls journal their effect atomically and report
+            // anything uncertain explicitly, so every other error is a result.
+            Err(error)
+                if ModelTool::named(&tool.name).is_some()
+                    && !matches!(error, ToolError::Uncertain(_)) =>
+            {
+                bridge::tool_outcome(refusal(error.to_string()))
+            }
             Err(error)
                 if matches!(error, ToolError::Uncertain(_))
                     || tool.effect != EffectKind::ReadOnly =>
@@ -292,6 +311,7 @@ impl Executor {
             partial_response: serde_json::json!({"kind":"tool_uncertainty","tool_id":tool.id}),
             content: vec![ContentBlock::text(format!("Tool {} ({}) requires reconciliation. Its observed output and process diagnostics are saved below.", tool.name, tool.id)),
                 ContentBlock::Resource { source, description: "Observed tool output; effect remains uncertain".into() }],
+            failure: None,
         }).await?;
         Ok(())
     }
@@ -316,6 +336,7 @@ impl Executor {
         &self,
         run: RunId,
         pending: &[(String, String, serde_json::Value)],
+        latest_group: &[String],
     ) -> Result<InspectedTools, ExecutorError> {
         let wanted = pending
             .iter()
@@ -333,6 +354,11 @@ impl Executor {
             }
             after = page.last().map(|tool| tool.id);
             for tool in page {
+                // An answer run gave an unknown outcome a placeholder result;
+                // it stays unknown until the user reconciles it.
+                if tool.state == ToolState::OutcomeUnknown && tool.result_node_id.is_some() {
+                    continue;
+                }
                 if matches!(tool.state, ToolState::Started | ToolState::OutcomeUnknown) {
                     result.blocker = Some(
                         "an earlier tool requires reconciliation before execution can continue"
@@ -345,7 +371,9 @@ impl Executor {
                         Some("a prepared tool is absent from the current context".into());
                     return Ok(result);
                 }
-                result.waiting |= tool.state == ToolState::Settled && wait_registered(&tool);
+                result.waiting |= tool.state == ToolState::Settled
+                    && latest_group.contains(&tool.call_id)
+                    && wait_registered(&tool);
                 if wanted.contains(tool.call_id.as_str()) {
                     result.pending.insert(tool.call_id.clone(), tool);
                 }
@@ -387,6 +415,17 @@ impl ProcessObserver for JournalObserver {
             Ok(())
         })
     }
+}
+
+/// The calls of the complete tool group that ends the context. A registered
+/// wait ends the run only from there: once mail or input follows the group,
+/// the run has moved past it.
+pub(super) fn latest_tool_group(projection: &NativeProjection) -> &[String] {
+    projection
+        .tool_groups
+        .last()
+        .filter(|group| group.complete && group.end_exclusive == projection.messages.len())
+        .map_or(&[], |group| group.tool_call_ids.as_slice())
 }
 
 pub(super) fn pending_calls(
@@ -437,11 +476,41 @@ pub(super) fn pending_calls(
         .collect())
 }
 
-fn effect(name: &str) -> EffectKind {
+/// Whether an answer run may execute the call: read-only file tools and
+/// skills while it has its worktree, the agent read tools, and mail that
+/// updates, asks or answers. Everything else is refused as a result.
+pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Value) -> bool {
     match name {
-        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result" => {
-            EffectKind::ReadOnly
+        "agent_list" | "agent_result" | "agent_mail_read" => true,
+        "agent_send" => matches!(
+            arguments.get("kind").and_then(serde_json::Value::as_str),
+            Some("update" | "question" | "answer")
+        ),
+        "read" | "grep" | "find" | "ls" | "load_skill" => tools == AnswerTools::ReadAndMail,
+        _ => false,
+    }
+}
+
+fn answer_refusal(tools: AnswerTools) -> String {
+    let allowed = match tools {
+        AnswerTools::ReadAndMail => {
+            "read, grep, find, ls, load_skill, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
         }
+        AnswerTools::MailOnly => {
+            "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read"
+        }
+    };
+    format!(
+        "Not available while you are answering mail. You can use {allowed}. End your turn when you have replied; your task continues when you are resumed."
+    )
+}
+
+/// How a native or coordination tool affects the world, by name. Tools this
+/// executor does not know are `Unknown`.
+pub fn tool_effect(name: &str) -> EffectKind {
+    match name {
+        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result"
+        | "agent_mail_read" => EffectKind::ReadOnly,
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
         | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
