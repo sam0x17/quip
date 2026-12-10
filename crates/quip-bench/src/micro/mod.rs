@@ -13,6 +13,7 @@
 
 mod projection;
 mod store;
+mod stream;
 
 use crate::{
     Error,
@@ -28,7 +29,7 @@ use std::{
 use tempfile::TempDir;
 
 /// The groups this module provides, in the order the target runs them.
-pub const GROUPS: [&str; 2] = ["projection", "store"];
+pub const GROUPS: [&str; 3] = ["projection", "stream", "store"];
 
 /// How large the inputs are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +170,7 @@ impl Context {
 pub fn cases(group: &str, context: &Context) -> Result<Vec<Case>, Error> {
     match group {
         "projection" => projection::cases(context),
+        "stream" => stream::cases(context),
         "store" => store::cases(context),
         _ => Err(Error::Generation(format!("no benchmark group {group:?}"))),
     }

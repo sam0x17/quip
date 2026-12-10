@@ -14,7 +14,7 @@
 //! the same 320-node tail, whose last answer carries [`tail_marker`].
 
 mod clock;
-mod corpus;
+pub(crate) mod corpus;
 mod mix;
 mod png;
 mod rng;
