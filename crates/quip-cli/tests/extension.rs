@@ -1,5 +1,7 @@
 use quip_runtime::{Settings, SettingsStore};
-use quip_types::{ClientAction, ClientRequest, ExtensionStatus, ServerResponse, ServerResult};
+use quip_types::{
+    ClientAction, ClientRequest, ExtensionStatus, ResourceSource, ServerResponse, ServerResult,
+};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -129,6 +131,8 @@ async fn status_queries_the_daemon_and_selects_an_extension() {
             commands: vec!["hello".into()],
             panels: vec!["status".into()],
             last_error: None,
+            source: ResourceSource::Global,
+            project_root: None,
         },
         ExtensionStatus {
             name: "other".into(),
@@ -139,6 +143,8 @@ async fn status_queries_the_daemon_and_selects_an_extension() {
             commands: Vec::new(),
             panels: Vec::new(),
             last_error: Some("extension request timed out".into()),
+            source: ResourceSource::Global,
+            project_root: None,
         },
     ];
     let (_, result) = tokio::join!(

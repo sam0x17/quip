@@ -93,12 +93,19 @@ pub struct McpServerStatus {
     pub enabled: bool,
     pub connected_sessions: u32,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's definition.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// Raw text after an extension command's name.
 pub const MAX_EXTENSION_COMMAND_ARGUMENT_BYTES: usize = 16 * 1024;
 
-/// A globally configured native extension and its processes across chats.
+/// A native extension, from global settings or one project folder, and its
+/// processes across chats.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionStatus {
     pub name: String,
@@ -112,6 +119,12 @@ pub struct ExtensionStatus {
     pub commands: Vec<String>,
     pub panels: Vec<String>,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's executable.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// A slash command offered by an extension in one chat.
@@ -557,6 +570,14 @@ pub enum ClientAction {
     // mcp-reload
     /// Read or change one chat's MCP connections.
     Mcp(Box<McpSessionRequest>),
+    // project-trust
+    /// Read the trust of a chat's folder and the resources it defines. Never
+    /// writes.
+    GetProjectTrust {
+        session_id: SessionId,
+    },
+    /// Save a trust choice for a chat's folder, or for the chat alone.
+    SetProjectTrust(Box<ProjectTrustUpdate>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -636,6 +657,9 @@ pub enum ServerResult {
     // mcp-reload
     /// The chat's MCP servers after the requested action.
     McpSession(Box<McpSessionView>),
+    // project-trust
+    /// A chat folder's trust, also after a choice was saved.
+    ProjectTrust(Box<ProjectTrustView>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

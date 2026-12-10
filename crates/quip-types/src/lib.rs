@@ -15,6 +15,7 @@ mod live;
 mod message;
 mod protocol;
 mod transfer;
+mod trust;
 
 pub mod skill_block;
 
@@ -30,12 +31,13 @@ pub use live::*;
 pub use message::*;
 pub use protocol::*;
 pub use transfer::*;
+pub use trust::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
 /// journal events they write, which earlier clients cannot decode. Version 4
-/// added per-chat MCP views and controls; a client relies on the handshake to
-/// know its daemon serves them.
+/// added per-chat MCP views and controls and project trust requests; a client
+/// relies on the handshake to know its daemon serves them.
 pub const PROTOCOL_VERSION: u32 = 4;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;

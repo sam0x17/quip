@@ -1,6 +1,7 @@
 use quip_runtime::{Settings, SettingsStore};
 use quip_types::{
-    ClientAction, ClientRequest, McpServerStatus, McpTransport, ServerResponse, ServerResult,
+    ClientAction, ClientRequest, McpServerStatus, McpTransport, ResourceSource, ServerResponse,
+    ServerResult,
 };
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -106,6 +107,8 @@ async fn status_queries_the_daemon_and_selects_a_server() {
         enabled: true,
         connected_sessions: 2,
         last_error: Some("MCP request timed out".into()),
+        source: ResourceSource::Global,
+        project_root: None,
     };
     let (_, result) = tokio::join!(
         async {

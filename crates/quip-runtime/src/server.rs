@@ -1121,6 +1121,11 @@ fn dispatch(
                 "text resources are supplied by the runtime".into(),
             ));
         }
+        ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "project trust is supplied by the runtime".into(),
+            ));
+        }
         ClientAction::GetDisplayProfile => {
             return Err(quip_store::StoreError::Invalid(
                 "display profile is supplied by the runtime".into(),

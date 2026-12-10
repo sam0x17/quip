@@ -26,7 +26,7 @@ use quip_tools::{
 };
 use quip_types::{
     ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome, ExtensionPanel,
-    ExtensionStatus, RunLease, SessionId, ToolDefinition,
+    ExtensionStatus, ResourceSource, RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
@@ -391,6 +391,8 @@ impl Extensions {
                 commands: Vec::new(),
                 panels: Vec::new(),
                 last_error: None,
+                source: ResourceSource::Global,
+                project_root: None,
             };
             let mut latest: Option<(Instant, Health)> = None;
             for chat in self.chats.values() {

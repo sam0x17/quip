@@ -32,8 +32,8 @@ use quip_tools::{
 };
 use quip_types::{
     AgentPermissions, MAX_MCP_VIEW_TOOLS, McpConnectionState, McpServerRef, McpServerScope,
-    McpServerStatus, McpServerView, McpSessionAction, McpSessionView, McpToolView, RunLease,
-    SessionId, ToolDefinition,
+    McpServerStatus, McpServerView, McpSessionAction, McpSessionView, McpToolView, ResourceSource,
+    RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
@@ -512,6 +512,8 @@ impl McpServers {
                 transport: server.transport(),
                 connected_sessions: 0,
                 last_error: None,
+                source: ResourceSource::Global,
+                project_root: None,
             };
             let mut latest = None;
             if status.enabled {
