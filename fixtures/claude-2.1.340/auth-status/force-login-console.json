@@ -1,0 +1,11 @@
+{
+  "loggedIn": true,
+  "authMethod": "oauth_token",
+  "apiProvider": "firstParty",
+  "analyticsDisabled": true,
+  "projectsDirectory": "/home/u/.claude/projects",
+  "configDirectory": "/home/u/.claude",
+  "loginExpiresAt": null,
+  "forcedLoginMethod": "console",
+  "consoleProfileSignInOffered": true
+}

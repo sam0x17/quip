@@ -336,7 +336,31 @@ fn the_fakes_refuse_other_invocations_and_non_empty_homes() {
     // The fake codex marks its home like the real one, so a reuse fails.
     assert_eq!(run("codex", "CODEX_HOME", &home, &["--version"]), Some(0));
     assert_eq!(run("codex", "CODEX_HOME", &home, &["--version"]), Some(98));
-    std::fs::write(home.join("settings.json"), "{}").unwrap();
+    // A credential or configuration file in a temporary home has its own
+    // status, so a test can tell it from a merely reused home.
+    std::fs::remove_dir_all(&home).unwrap();
+    for name in [".credentials.json", "settings.json", ".claude.json"] {
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join(name), "{}").unwrap();
+        assert_eq!(
+            run("claude", "CLAUDE_CONFIG_DIR", &home, &["--version"]),
+            Some(95),
+            "{name}"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    for name in ["auth.json", "config.toml"] {
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join(name), "").unwrap();
+        assert_eq!(
+            run("codex", "CODEX_HOME", &home, &["--version"]),
+            Some(95),
+            "{name}"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("other"), "").unwrap();
     assert_eq!(
         run("claude", "CLAUDE_CONFIG_DIR", &home, &["--version"]),
         Some(98)
@@ -369,3 +393,169 @@ fn versions_parse_from_both_clis() {
     assert_eq!(parse_version(b"no version here"), None);
     assert_eq!(parse_version(&[0xff, 0xfe]), None);
 }
+
+/// The explicit-only row: `auth status --json` answers from a fixture with
+/// the real config dir, but only with nonessential traffic off and outside
+/// another session. Every other argv still exits 97.
+#[test]
+fn the_fake_claude_answers_auth_status_from_fixtures_only() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.root.path().join("home/.claude");
+    std::fs::create_dir_all(&config).unwrap();
+    // A real config dir holds settings and credentials; this row allows it.
+    std::fs::write(config.join("settings.json"), "{}").unwrap();
+    std::fs::write(config.join(".credentials.json"), "{}").unwrap();
+    let fixture = sandbox.root.path().join("auth-status.json");
+    std::fs::write(&fixture, AUTH_NONE).unwrap();
+    let run = |arguments: &[&str], extra: &[(&str, &str)]| {
+        let mut command = Command::new(sandbox.root.path().join("bin/claude"));
+        command
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .env("FAKE_CLI_LOG", sandbox.log())
+            .env("FAKE_CLAUDE_AUTH", &fixture)
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    };
+    let output = run(
+        &["auth", "status", "--json"],
+        &[("FAKE_CLAUDE_AUTH_EXIT", "1")],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, AUTH_NONE.as_bytes());
+    let output = run(
+        &["auth", "status", "--json"],
+        &[("FAKE_CLAUDE_AUTH_STDERR", "warning: something")],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, b"warning: something\n");
+    let refused = [
+        (
+            &["auth", "status", "--json"][..],
+            &[("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "0")][..],
+            96,
+        ),
+        (&["auth", "status", "--json"], &[("CLAUDECODE", "1")], 94),
+        (
+            &["auth", "status", "--json"],
+            &[("CLAUDE_CODE_CHILD_X", "1")],
+            94,
+        ),
+        (
+            &["auth", "status", "--json"],
+            &[("FAKE_CLAUDE_AUTH", "/nonexistent")],
+            93,
+        ),
+        (&["auth", "status", "--text"], &[], 95),
+        (&["auth", "status"], &[], 95),
+        (&["auth", "login"], &[], 95),
+        (&["-p", "hi"], &[], 95),
+        (&["--input-format", "stream-json"], &[], 95),
+        (&["setup-token"], &[], 95),
+    ];
+    for (arguments, extra, status) in refused {
+        let output = run(arguments, extra);
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{arguments:?} {extra:?}"
+        );
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+    }
+    // The real config dir fails the temporary-home check (95); with an empty
+    // directory the same argv reach the allowlist check.
+    let empty = sandbox.root.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    for arguments in [
+        &["auth", "status", "--text"][..],
+        &["auth", "status"],
+        &["auth", "login"],
+        &["auth", "logout"],
+        &["-p", "hi"],
+        &["--input-format", "stream-json", "-p"],
+        &["setup-token"],
+        &["--version", "--debug"],
+    ] {
+        let status = Command::new(sandbox.root.path().join("bin/claude"))
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_CONFIG_DIR", &empty)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(97), "{arguments:?}");
+    }
+    let logged = sandbox.invocations();
+    assert!(
+        logged
+            .iter()
+            .all(|(program, home, _)| program == "claude" && home == &config),
+        "{logged:?}"
+    );
+}
+
+/// Every fixture is the JSON Claude Code 2.1.340 printed, with the fields
+/// Quip reads.
+#[test]
+fn the_auth_status_fixtures_parse_as_json_with_a_login_state() {
+    for (name, text) in AUTH_FIXTURES {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(value["loggedIn"].is_boolean(), "{name}");
+        assert!(value["authMethod"].is_string(), "{name}");
+        assert!(
+            value.get("email").is_none_or(serde_json::Value::is_null),
+            "{name}"
+        );
+    }
+}
+
+const AUTH_NONE: &str = include_str!("../../../fixtures/claude-2.1.340/auth-status/none.json");
+
+const AUTH_FIXTURES: [(&str, &str); 11] = [
+    ("none", AUTH_NONE),
+    (
+        "api-key",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key.json"),
+    ),
+    (
+        "auth-token",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/auth-token.json"),
+    ),
+    (
+        "api-key-and-auth-token",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-and-auth-token.json"),
+    ),
+    (
+        "setup-token",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/setup-token.json"),
+    ),
+    (
+        "api-key-helper",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-helper.json"),
+    ),
+    (
+        "bedrock",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/bedrock.json"),
+    ),
+    (
+        "anthropic-aws",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/anthropic-aws.json"),
+    ),
+    (
+        "claude-ai",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/claude-ai.json"),
+    ),
+    (
+        "login-managed-key",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/login-managed-key.json"),
+    ),
+    (
+        "force-login-console",
+        include_str!("../../../fixtures/claude-2.1.340/auth-status/force-login-console.json"),
+    ),
+];

@@ -8,11 +8,12 @@
 #
 #   codex<TAB>CODEX_HOME=<dir><TAB><arguments>
 #
-# The run fails with 98 unless CODEX_HOME names an existing, empty directory:
-# Quip must give every spawn a fresh temporary home and never the user's. Like
-# the real CLI, a successful run then writes helper files into that home, so
-# tests can check that Quip deletes it. FAKE_CODEX_VERSION overrides the
-# version and FAKE_CODEX_CATALOG names a JSON file to print as the catalog.
+# The run fails with 98 unless CODEX_HOME names an existing, empty directory
+# (95 when it holds a credential or configuration file): Quip must give every
+# spawn a fresh temporary home and never the user's. Like the real CLI, a
+# successful run then writes helper files into that home, so tests can check
+# that Quip deletes it. FAKE_CODEX_VERSION overrides the version and
+# FAKE_CODEX_CATALOG names a JSON file to print as the catalog.
 #
 # The default catalog is shaped like the real one: Codex 0.175 prints about
 # 900 KB because every model carries its base instructions, so each entry here
@@ -27,6 +28,12 @@ if [ -z "$home" ] || [ ! -d "$home" ] || [ -L "$home" ]; then
     echo "fake codex: CODEX_HOME is not an existing directory" >&2
     exit 98
 fi
+for name in auth.json config.toml .credentials.json settings.json models_cache.json; do
+    if [ -e "$home/$name" ] || [ -L "$home/$name" ]; then
+        echo "fake codex: the temporary home holds $name" >&2
+        exit 95
+    fi
+done
 if [ -n "$(ls -A "$home")" ]; then
     echo "fake codex: CODEX_HOME is not empty" >&2
     exit 98

@@ -1,0 +1,147 @@
+{
+  "claude_code": "2.1.340",
+  "method": "see README.md",
+  "cases": [
+    {
+      "name": "control",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}}",
+      "applied": true
+    },
+    {
+      "name": "syntax_error",
+      "settings": "{\"env\": {\n",
+      "applied": false
+    },
+    {
+      "name": "top_level_array",
+      "settings": "[\"x\"]",
+      "applied": false
+    },
+    {
+      "name": "model_number",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"model\": 7}",
+      "applied": false
+    },
+    {
+      "name": "model_null",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"model\": null}",
+      "applied": false
+    },
+    {
+      "name": "model_string",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"model\": \"opus\"}",
+      "applied": true
+    },
+    {
+      "name": "available_models_string",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"availableModels\": \"x\"}",
+      "applied": false
+    },
+    {
+      "name": "available_models_numbers",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"availableModels\": [1, 2]}",
+      "applied": false
+    },
+    {
+      "name": "available_models_null",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"availableModels\": null}",
+      "applied": false
+    },
+    {
+      "name": "api_key_helper_number",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"apiKeyHelper\": 5}",
+      "applied": false
+    },
+    {
+      "name": "env_string",
+      "settings": "{\"env\": \"x\", \"apiKeyHelper\": \"/bin/echo QUIP-FIXTURE-HELPER-0123456789\"}",
+      "applied": false
+    },
+    {
+      "name": "env_array",
+      "settings": "{\"env\": [\"x\"], \"apiKeyHelper\": \"/bin/echo QUIP-FIXTURE-HELPER-0123456789\"}",
+      "applied": false
+    },
+    {
+      "name": "env_value_number",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": 12345678901234}}",
+      "applied": true,
+      "note": "coerced to a string"
+    },
+    {
+      "name": "env_value_bool",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": true}}",
+      "applied": true,
+      "note": "coerced to a string"
+    },
+    {
+      "name": "env_value_null",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": null, \"ANTHROPIC_AUTH_TOKEN\": \"QUIP-FIXTURE-TOKEN-0123456789\"}}",
+      "applied": true,
+      "note": "Claude Code sets the string \"null\"; Quip drops the entry and reports it"
+    },
+    {
+      "name": "env_value_object",
+      "settings": "{\"env\": {\"ANTHROPIC_AUTH_TOKEN\": {\"a\": 1}, \"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}}",
+      "applied": true,
+      "note": "Claude Code sets \"[object Object]\"; Quip drops the entry and reports it"
+    },
+    {
+      "name": "env_value_array",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\", \"ANTHROPIC_MODEL\": [\"a\"]}}",
+      "applied": true,
+      "note": "Quip drops the entry and reports it"
+    },
+    {
+      "name": "auto_compact_window_string",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"autoCompactWindow\": \"big\"}",
+      "applied": true,
+      "note": "Quip drops the key and reports it"
+    },
+    {
+      "name": "auto_compact_window_negative",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"autoCompactWindow\": -5}",
+      "applied": true,
+      "note": "Quip drops the key and reports it"
+    },
+    {
+      "name": "auto_compact_window_float",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"autoCompactWindow\": 1.5}",
+      "applied": true,
+      "note": "Quip drops the key and reports it"
+    },
+    {
+      "name": "force_login_method_number",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"forceLoginMethod\": 5}",
+      "applied": true,
+      "note": "Quip drops the key and reports it"
+    },
+    {
+      "name": "force_login_method_unknown",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"forceLoginMethod\": \"nonsense\"}",
+      "applied": true
+    },
+    {
+      "name": "allowed_providers_list",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"allowedProviders\": [\"customEndpoint\"]}",
+      "applied": true
+    },
+    {
+      "name": "allowed_providers_string",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"allowedProviders\": \"x\"}",
+      "applied": true,
+      "note": "Quip drops the key and reports it"
+    },
+    {
+      "name": "unknown_key",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"someFutureKey\": {\"x\": [1]}}",
+      "applied": true
+    },
+    {
+      "name": "duplicate_env",
+      "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}, \"env\": {}}",
+      "applied": true,
+      "note": "the last env object wins, so no key is set"
+    }
+  ]
+}
