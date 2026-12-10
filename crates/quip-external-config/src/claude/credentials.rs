@@ -14,7 +14,8 @@
 //! 2. the two header slots, filled independently: `Authorization: Bearer`
 //!    from `ANTHROPIC_AUTH_TOKEN`, `x-api-key` from `ANTHROPIC_API_KEY`;
 //! 3. the OAuth-shape guard on every filled slot:
-//!    `Refused(claude.oauth_shaped_token)`;
+//!    `Refused(claude.oauth_shaped_token)` (and, at step 6, on every custom
+//!    header value);
 //! 4. `apiKeyHelper` for a slot the environment leaves empty:
 //!    `Unsupported(claude.helper_not_yet)` until slice 3;
 //! 5. with neither slot: `CLAUDE_CODE_OAUTH_TOKEN` gives
@@ -88,6 +89,14 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
 /// The prefix of claude.ai OAuth tokens, an observed convention.
 pub const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
+
+/// Whether a credential or header value holds a claude.ai OAuth token. The
+/// prefix counts anywhere in the value, so leading whitespace (which servers
+/// strip from a header value) or a word such as `Bearer` before it doesn't
+/// hide the token.
+pub fn is_oauth_shaped(value: &str) -> bool {
+    value.contains(OAUTH_TOKEN_PREFIX)
+}
 
 /// Headers `ANTHROPIC_CUSTOM_HEADERS` may not set.
 const REFUSED_HEADERS: &[&str] = &[
@@ -642,7 +651,7 @@ fn verdict(
     let bearer = env.take("ANTHROPIC_AUTH_TOKEN");
     let api_key = env.take("ANTHROPIC_API_KEY");
     for (secret, origin) in bearer.iter().chain(api_key.iter()) {
-        if secret.starts_with(OAUTH_TOKEN_PREFIX) {
+        if is_oauth_shaped(secret.value()) {
             return Verdict::Refused(reason(
                 guidance::CLAUDE_OAUTH_SHAPED_TOKEN,
                 &[("source", &origin.label())],
@@ -694,10 +703,23 @@ fn verdict(
             text: guidance::CLAUDE_PLAIN_HTTP.render(&[("host", &base_url.host)]),
         });
     }
-    let headers = env
-        .get("ANTHROPIC_CUSTOM_HEADERS")
-        .map(|(value, _)| custom_headers(value.value(), notices))
-        .unwrap_or_default();
+    let headers = match env.get("ANTHROPIC_CUSTOM_HEADERS") {
+        Some((value, origin)) => {
+            let headers = custom_headers(value.value(), notices);
+            if let Some(header) = headers
+                .iter()
+                .find(|header| is_oauth_shaped(header.value.value()))
+            {
+                let source = format!("the {} header of {}", header.name, origin.label());
+                return Verdict::Refused(reason(
+                    guidance::CLAUDE_OAUTH_SHAPED_TOKEN,
+                    &[("source", &source)],
+                ));
+            }
+            headers
+        }
+        None => Vec::new(),
+    };
     let betas = env
         .get("ANTHROPIC_BETAS")
         .map(|(value, _)| {

@@ -234,6 +234,67 @@ fn an_oauth_shaped_credential_is_refused_from_every_source() {
 }
 
 #[test]
+fn an_oauth_token_behind_whitespace_a_scheme_or_in_a_header_is_refused() {
+    let oauth = Sentinel::oauth_shaped();
+    let refused = |tree: &Tree, shell: &[(&str, &str)]| {
+        let (config, resolved) = run(tree, shell);
+        let Verdict::Refused(reason) = &resolved.verdict else {
+            panic!("not refused: {:?}", resolved.verdict.code());
+        };
+        assert_eq!(reason.code, "claude.oauth_shaped_token");
+        oauth.assert_absent("the refusal", rendered(&config, &resolved));
+        reason.text.clone()
+    };
+    for value in [
+        format!(" {}", oauth.as_str()),
+        format!("\t{}", oauth.as_str()),
+        format!("\n{}", oauth.as_str()),
+        format!("Bearer {}", oauth.as_str()),
+    ] {
+        refused(&Tree::new(), &[("ANTHROPIC_AUTH_TOKEN", &value)]);
+        let tree = Tree::new();
+        tree.file(USER, &settings_env(&[("ANTHROPIC_API_KEY", &value)]));
+        refused(&tree, &[]);
+    }
+    // A custom header value, from the shell or from settings, next to a
+    // usable credential.
+    let key = Sentinel::new();
+    let headers = format!("X-Team: core\nX-Upstream-Auth:  {}", oauth.as_str());
+    let text = refused(
+        &Tree::new(),
+        &[
+            ("ANTHROPIC_API_KEY", key.as_str()),
+            ("ANTHROPIC_CUSTOM_HEADERS", &headers),
+        ],
+    );
+    assert_eq!(
+        text,
+        "The credential from the x-upstream-auth header of ANTHROPIC_CUSTOM_HEADERS from the environment looks like a Claude subscription token, and Quip doesn't send those anywhere. Use a Console API key or `ant auth login` instead."
+    );
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[(
+            "ANTHROPIC_CUSTOM_HEADERS",
+            &format!("X-Up: Bearer {}", oauth.as_str()),
+        )]),
+    );
+    let text = refused(&tree, &[("ANTHROPIC_API_KEY", key.as_str())]);
+    assert!(text.contains(
+        "the x-up header of ANTHROPIC_CUSTOM_HEADERS from the env block of user settings"
+    ));
+    // A credential that only looks similar is fine.
+    let (_, resolved) = run(
+        &Tree::new(),
+        &[(
+            "ANTHROPIC_API_KEY",
+            "sk-ant-api03-QUIP-NOT-OAUTH-0123456789",
+        )],
+    );
+    assert!(matches!(resolved.verdict, Verdict::Ready(_)));
+}
+
+#[test]
 fn a_helper_blocks_until_both_slots_come_from_the_environment() {
     let key = Sentinel::new();
     let token = Sentinel::new();
