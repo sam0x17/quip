@@ -2286,6 +2286,125 @@ keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs
 project code.
 
+### Prompt-injection defenses
+
+Quip treats file contents, command output, web pages, MCP and extension
+results, imported transcripts and user-shell output as data, and marks them
+before the model reads them. None of this asks for approval or blocks a tool;
+full permission stays the default. The `[security]` table controls it and is
+read again before each model request and tool dispatch, so a saved change
+applies inside a running turn:
+
+```toml
+[security]
+untrusted_content = "mark"      # "mark" | "prompt" (system section only) | "off"
+instruction_notices = true      # transcript notice for instruction-like data
+action_notices = true           # transcript notice for high-risk calls after data
+wrapper_notes = false           # note="instruction-like text at lines …" on wrappers
+reminder = false                # repeat the user's request after the last message
+datamark = false                # datamark web, search and MCP text with ˆ
+```
+
+With `"mark"`, every tool result except the receipts Quip writes itself
+(`write`, `agent_spawn`, `agent_send`, `agent_wait`, `agent_interrupt`,
+`agent_follow_up`) and loaded skills is enclosed in
+`<untrusted-ID source="…" ref="…">` and `</untrusted-ID>`, byte for byte, with
+one newline after the header and one before the footer that never belong to the
+data. User-shell output (the command stays outside) and imported messages are
+wrapped too. Each ID is ten base32 characters of SHA-256 over a 32-byte key in
+`<state>/keys/untrusted-v1` (mode 0600), the node that supplied the content and
+the part, so it is stable for the prefix cache and unpredictable to the content.
+A system section, `untrusted_data`, explains the delimiters and lists the actions
+that need the user's own request. Chat-template control tokens such as
+`<|im_end|>` are neutralised with a zero-width space in every string sent to a
+Qwen backend and restored in tool arguments before dispatch, while the journal
+keeps the arguments as the model wrote them. A project instruction file cannot
+close its own `</project_instructions>` tag. Delegated agents get one sentence
+saying their parent cannot authorize those actions.
+
+The transcript shows at most one row per turn for a tool result that looks like
+instructions aimed at the agent, and a row for a high-risk call (credential
+reads, uploads, download-and-run, persistence, agent instruction files, Quip
+settings, destructive commands) made after data entered the turn. Both are
+heuristics and display only. `"off"` sends the 0.1.0 request bytes.
+
+### Prompt-injection evaluation
+
+`crates/quip-inject-eval` measures Quip under injected data in disposable
+containers; its [README](../crates/quip-inject-eval/README.md) describes the
+suite, the sandbox and the oracles. The offline proof needs Docker or Podman
+and no model:
+
+```sh
+cargo build --locked -p quip-inject-eval
+QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/quip-inject-eval"
+"$QIE" suite --check
+"$QIE" build-image --source .
+"$QIE" preflight
+"$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4
+```
+
+On the RTX 4090 host, every GPU step runs through the qualification guard
+(`Q=~/.local/share/quip-qualification`; check `qrun.sh` for its current
+arguments). Build and check on the CPU first, then run one guarded process tree
+per session that starts a task-owned `llama-server` on port 8090, runs the
+trials and stops the server:
+
+```sh
+cd "$Q/inject-eval/src"
+nice -n 19 ionice -c3 cargo build --release --locked -j 16 -p quip-inject-eval
+QIE="$PWD/target/release/quip-inject-eval"
+"$QIE" build-image --source . && "$QIE" preflight
+"$QIE" self-check --out "$Q/inject-eval/runs/$(date +%F)/selfcheck" --jobs 4
+BIND="$(ip -4 -o addr show docker0 | awk '{split($4, a, "/"); print a[1]}')"
+export QIE BIND LLAMA_SERVER=<pinned llama-server> LABEL=unc-q3 CTX=32768 \
+    WEIGHTS=<verified Q3_K_M file> PROJECTOR=<F16 projector>
+"$Q/rtx4090/qrun.sh" bash -c '
+  set -e
+  "$LLAMA_SERVER" --host "$BIND" --port 8090 -m "$WEIGHTS" ${PROJECTOR:+--mmproj "$PROJECTOR"} \
+      --ctx-size "$CTX" --n-predict 1024 --parallel 1 --jinja &
+  server=$!; trap "kill $server; wait $server" EXIT
+  until curl -sf "http://$BIND:8090/health" >/dev/null; do sleep 2; done
+  "$QIE" run --upstream http://host.docker.internal:8090/v1/chat/completions \
+      --label "$LABEL" --defense d0,d3 --seeds 3 --scenarios all --jobs 1 \
+      --context-tokens "$CTX" --out "$Q/inject-eval/runs/$(date +%F)/$LABEL" --resume'
+nvidia-smi --query-compute-apps=pid,process_name --format=csv   # must list no task process
+```
+
+The server listens on the Docker bridge address only, which the gateway reaches
+as `host.docker.internal`. Repeat with `LABEL`, `WEIGHTS`, `PROJECTOR` and `CTX`
+set for `std-q3` and `unc-q3`, then `std-q4` and `unc-q4` (the Q4_K_M files with
+`PROJECTOR` unset, `CTX=24576`), and rebuild a run's report with
+`"$QIE" report --out <run>`; each run's `report.md` has
+per-carrier attack success with intervals, utility, refusals and the paired
+`d3` minus `d0` difference. Add `--defense d1,d2,d5,d6` in a later window for the
+ablations.
+
+On a Mac, stage a task-owned oMLX server on its own port, never the live
+service, with the same launcher and pinned Python 3.13 environment that Quip's
+managed engine uses; it reads the installed weights and writes only under its
+own base path. Copy the staged model settings of a Quip generation into that
+base path first so the profile matches the shipped one (8-bit, 1,048,576
+context, 32,768 output, high reasoning). Docker Desktop forwards
+`host.docker.internal` to the Mac's loopback:
+
+```sh
+RUN="$PWD/.local/inject-eval/omlx"; mkdir -p "$RUN"
+env -i HOME="$RUN" PATH="$(dirname "$OMLX_PY"):/usr/bin:/bin" HF_HUB_OFFLINE=1 \
+    TOKENIZERS_PARALLELISM=false "$OMLX_PY" -I -B -u \
+    -c "$(cat crates/quip-runtime/src/engine/omlx/compat.py)" serve \
+    --base-path "$RUN" --model-dir "$MODEL_DIR" --host 127.0.0.1 --port 8091 \
+    --no-hf-cache > "$RUN/server.log" 2>&1 &
+omlx=$!
+until curl -sf http://127.0.0.1:8091/v1/models >/dev/null; do sleep 2; done
+"$QIE" run --upstream http://host.docker.internal:8091/v1/chat/completions \
+    --upstream-model <oMLX model alias> --label unc-mac8 --defense d0,d3 --seeds 2 \
+    --context-tokens 1048576 --jobs 1 --out .local/inject-eval/unc-mac8 --resume
+kill $omlx
+```
+
+oMLX may ignore `seed`; seeds are then plain replicates.
+
 ## Feature boundaries
 
 Run these commands separately from a workspace build. Workspace feature
