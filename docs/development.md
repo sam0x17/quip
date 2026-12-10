@@ -79,6 +79,23 @@ answering a summary of it. A request over a request size limit, such as 16
 images or 32 MiB of images, summarizes everything before its newest message or
 tool group, then retries once.
 
+The executor's compaction policy can carry the `[context]` settings: automatic
+compaction on or off, a reserve and a recent tail. A configured reserve stays
+between the output limit and a quarter of the window, so compaction never
+starts below three quarters of it, and a configured recent tail between one
+token and a sixteenth of the window. Both are applied again when a chat ceiling
+or the window a tokenizer reports lowers the window. When a configured reserve
+leaves no room below the trigger for the system prompt, the tool schemas and a
+summary, but the automatic reserve would, that request uses the automatic one.
+With automatic compaction off, a request over the trigger is sent as it is, as
+in Pi. A request that would need compaction to fit blocks instead: a token
+count or generation that reports the context over capacity, a request over a
+size limit, or an estimate that leaves no room for the output. The run stops
+with "Context exceeds the model's capacity and auto-compaction is off. Run
+/compact, or turn on Auto-compact in /pi-settings." `/compact` still works. The
+daemon does not pass these settings to the executor yet, so every chat still
+compacts automatically with automatic budgets.
+
 The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 32,768-token output ceiling. These are the existing Mac profile's settings.
 Use `--model`, `--context-tokens`, and `--output-tokens` for another supported
