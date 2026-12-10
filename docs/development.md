@@ -1666,16 +1666,24 @@ level directly. `/thinking` keeps Pi's thinking selector, with Pi's
 "Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
 the default level, the chat model state's `thinking_default`, with ` · default`.
 Enter sets the chat's level. Ctrl+S, as in Pi, also saves the selected level
-as `[thinking].default`: Quip writes the default first, as Pi does, and then
-sets the chat's level, so the receipt already carries the new default. The
-status reads `Default thinking level: LEVEL`, or `Thinking level: LEVEL ·
-default not saved: REASON` when the write fails; the chat's level is set either
-way. Ctrl+S never writes `[thinking.models]`. The write changes only that key
-in the settings file, keeping comments, and goes to the newest saved revision:
-when another writer saves between its read and its write, it reads again, up
-to three more times. Without a settings file the write is refused and creates
-none; a save from `/settings` or `quip settings init` creates the file. Ctrl+P
-and Shift+Tab still cycle models and levels.
+as `[thinking].default`. Pi sets the session's level and then queues the
+settings write without waiting for it, so Quip sends the chat's change at
+once, as Enter does, and writes the default beside it. The chat's model
+controls wait only for the change's receipt, never for the settings file, so a
+write that waits for the settings lock while `quip setup` or a settings
+activation holds it does not hold them. Once both the receipt and the write
+are in, the status reads `Default thinking level: LEVEL`, or `Thinking level:
+LEVEL · default not saved: REASON` when the write fails; the chat's level is
+set either way. A saved default makes the client read the chat's model state
+again, so the selector marks it. A refused chat change, or another model
+change made while the write waits, reports itself instead. Ctrl+S never writes
+`[thinking.models]`. The write changes only that key in the settings file,
+keeping comments, and goes to the newest saved revision: when another writer
+saves between its read and its write, it reads again, up to three more times.
+Preference writes land in the order they were made, as Pi queues its settings
+writes, so a second Ctrl+S saves the second level. Without a settings file the
+write is refused and creates none; a save from `/settings` or `quip settings
+init` creates the file. Ctrl+P and Shift+Tab still cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of Pi's levels, else `[thinking].default`,
