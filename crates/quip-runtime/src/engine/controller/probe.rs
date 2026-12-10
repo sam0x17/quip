@@ -242,6 +242,19 @@ pub(crate) fn wire_phase(phase: ProbePhase) -> CapacityPhase {
     }
 }
 
+/// A run the controller reports while no probe runs. A record left in a
+/// running phase, because its end could not be written or recovery could
+/// not mark it, has ended without saying how, and is reported as
+/// interrupted so that no client follows it.
+fn ended_run(mut run: CapacityRun) -> CapacityRun {
+    if !run.phase.is_finished() {
+        run.phase = CapacityPhase::Interrupted;
+        run.progress = None;
+        run.detail = Some("the probe ended without recording how; none is running".into());
+    }
+    run
+}
+
 /// A recorded run, as a client sees it.
 fn recorded_run(run: &ProbeRun) -> CapacityRun {
     CapacityRun {
@@ -272,7 +285,8 @@ impl EnginePlan {
 
 impl EngineController {
     /// The capacity production uses, or will at its next start, and the
-    /// latest probe run.
+    /// latest probe run, which has ended: while a probe runs, the server
+    /// answers from its [`ProbeHandle`] instead.
     pub(crate) fn capacity_status(&self, paths: &RuntimePaths) -> CapacityStatus {
         let Some(managed) = &self.managed else {
             return CapacityStatus {
@@ -296,7 +310,7 @@ impl EngineController {
         CapacityStatus {
             backend: managed.plan.backend(),
             current: Some(summary(&managed.routes.capacity().capacity)),
-            run,
+            run: run.map(ended_run),
         }
     }
 

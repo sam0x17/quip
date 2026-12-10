@@ -218,16 +218,17 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
              leaves production stopped; the result applies at the next `quip engine start`.",
         )?;
     }
-    let ended = follow_command(&mut client, args, &mut output, SystemClock, ctrl_c()).await?;
+    let ended = follow_command(&mut client, args, &mut output, SystemClock, CtrlC::new()).await?;
     let Some(status) = ended else {
         return Ok(());
     };
     let run = status.run.as_ref();
-    // `--cancel` succeeded once the run has ended, however it ended.
-    let code = if args.cancel {
-        0
-    } else {
-        run.map_or(1, |run| exit_code(run.phase))
+    // `--cancel` succeeded once the run has ended, however it ended; a
+    // phase this client does not know may not be an end.
+    let code = match run {
+        Some(run) if run.phase == CapacityPhase::Unknown => 1,
+        _ if args.cancel => 0,
+        run => run.map_or(1, |run| exit_code(run.phase)),
     };
     if let Some(proposal) = run.and_then(|run| run.proposal.clone())
         && !args.json
@@ -459,8 +460,29 @@ impl Clock for SystemClock {
     }
 }
 
-async fn ctrl_c() {
-    if tokio::signal::ctrl_c().await.is_err() {
+/// Interrupts as a follower sees them.
+pub(crate) trait Interrupts {
+    /// Resolves at the next interrupt.
+    fn next(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+/// Ctrl-C, listened for from creation on, so a press while the probe starts
+/// is not lost and every later press is seen.
+struct CtrlC(Option<tokio::signal::unix::Signal>);
+
+impl CtrlC {
+    fn new() -> Self {
+        Self(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok())
+    }
+}
+
+impl Interrupts for CtrlC {
+    async fn next(&mut self) {
+        if let Some(signal) = &mut self.0
+            && signal.recv().await.is_some()
+        {
+            return;
+        }
         std::future::pending::<()>().await;
     }
 }
@@ -495,23 +517,35 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
     }
 }
 
+/// A run that has not ended, in a phase this client knows. A phase from a
+/// later daemon may be an end, so it is not followed.
 fn active(run: &CapacityRun) -> bool {
-    !run.phase.is_finished()
+    !run.phase.is_finished() && run.phase != CapacityPhase::Unknown
 }
 
+/// The exit status of a follower that a second interrupt stopped, as for
+/// any command Ctrl-C ends.
+const STOPPED_FOLLOWING: i32 = 130;
+
 /// Start, apply or cancel what `args` asks for and follow the run until it
-/// ends, cancelling it when `interrupt` resolves. Returns the final status,
-/// or `None` when `--cancel` found nothing running.
+/// ends, cancelling it at the first interrupt and no longer following it at
+/// the second. Returns the final status, or `None` when `--cancel` found
+/// nothing running. A run in a phase this client does not know ends the
+/// following, since it may already have ended.
 pub(crate) async fn follow_command(
     client: &mut impl CapacityClient,
     args: &ProbeArgs,
     output: &mut Output,
     mut clock: impl Clock,
-    interrupt: impl Future<Output = ()>,
+    mut interrupts: impl Interrupts,
 ) -> Result<Option<CapacityStatus>> {
     output.dry_run = args.dry_run;
     let current = client.request(CapacityCommand::Status).await?;
-    let running = current.run.as_ref().filter(|run| active(run)).cloned();
+    let running = current
+        .run
+        .as_ref()
+        .filter(|run| active(run) || (args.cancel && run.phase == CapacityPhase::Unknown))
+        .cloned();
     let (run_id, before) = if args.cancel {
         let Some(run) = running else {
             output.line("No probe is running.")?;
@@ -538,14 +572,20 @@ pub(crate) async fn follow_command(
         output.event(&status, clock.now())?;
         (run.run_id, status.current)
     };
-    let mut interrupt = std::pin::pin!(interrupt);
     let mut cancelled = args.cancel;
     loop {
         tokio::select! {
             biased;
-            () = &mut interrupt, if !cancelled => {
+            () = interrupts.next() => {
+                if cancelled {
+                    output.stop_following()?;
+                    return Err(ProbeExit(STOPPED_FOLLOWING).into());
+                }
                 cancelled = true;
-                output.line("Cancelling the probe; production comes back with its limits.")?;
+                output.line(
+                    "Cancelling the probe; production comes back with its limits. Press Ctrl-C \
+                     again to stop waiting.",
+                )?;
                 client.request(CapacityCommand::Cancel).await?;
             }
             () = clock.sleep(POLL) => {}
@@ -562,7 +602,7 @@ pub(crate) async fn follow_command(
             .into());
         }
         output.event(&status, clock.now())?;
-        if run.phase.is_finished() {
+        if run.phase.is_finished() || run.phase == CapacityPhase::Unknown {
             output.finished(&status, before.as_ref())?;
             return Ok(Some(status));
         }
@@ -759,6 +799,18 @@ impl Output {
         Ok(())
     }
 
+    /// A second interrupt: the follower leaves while the daemon still
+    /// cancels the run.
+    fn stop_following(&mut self) -> io::Result<()> {
+        if let Some(spinner) = self.spinner.take() {
+            spinner.finish_and_clear();
+        }
+        self.line(
+            "Stopped waiting; the daemon still cancels the probe and brings production back. \
+             Run `quip probe --status` to see how it ends.",
+        )
+    }
+
     /// The run's end: before and after, or why nothing changed.
     fn finished(
         &mut self,
@@ -825,6 +877,14 @@ impl Output {
             }
             CapacityPhase::Cancelled => {
                 self.line(&format!("The probe was cancelled: {detail}."))?;
+            }
+            CapacityPhase::Unknown => {
+                self.line(&format!(
+                    "Probe run {} is in a phase this quip does not know, from a newer daemon, so \
+                     it cannot follow the run; it may have ended. Run `quip probe --status` with \
+                     the quip that matches the daemon.",
+                    run.run_id
+                ))?;
             }
             phase => {
                 self.line(&format!("The probe {}: {detail}.", phase_label(phase)))?;

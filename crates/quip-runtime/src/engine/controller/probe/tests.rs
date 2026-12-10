@@ -1435,6 +1435,46 @@ async fn a_daemon_that_died_during_a_probe_recovers_at_its_next_start() {
     harness.stop().await;
 }
 
+/// With no probe running, a run record left in a running phase, as when
+/// its end could not be written, is reported as interrupted, so a client
+/// does not follow it as running.
+#[tokio::test]
+async fn an_unfinished_run_record_without_a_probe_reads_as_interrupted() {
+    let mut harness = Harness::new(None);
+    harness.initialize().await;
+    let mut client = harness.start().await;
+    let now = crate::now_ms();
+    crate::capacity::write_probe_run(
+        &harness.paths.state,
+        &crate::capacity::ProbeRun {
+            schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "left-measuring".into(),
+            phase: crate::capacity::ProbePhase::Measuring,
+            backend: harness.profile.backend.clone(),
+            model: harness.profile.model.clone(),
+            started_at_ms: now,
+            updated_at_ms: now,
+            engine: None,
+            previous_receipt: None,
+            candidate: None,
+            detail: None,
+            measurements: None,
+        },
+    )
+    .unwrap();
+    let run = capacity(&mut client, CapacityCommand::Status)
+        .await
+        .run
+        .unwrap();
+    assert_eq!(run.run_id, "left-measuring");
+    assert_eq!(run.phase, CapacityPhase::Interrupted);
+    assert_eq!(
+        run.detail.as_deref(),
+        Some("the probe ended without recording how; none is running")
+    );
+    harness.stop().await;
+}
+
 /// While `quip engine stop` holds the engine, an explicit probe measures,
 /// writes its receipt and leaves production stopped; `quip engine start`
 /// launches with it. Setup's probe is refused.

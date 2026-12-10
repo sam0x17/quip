@@ -136,6 +136,18 @@ impl CapacityClient for Daemon {
     }
 }
 
+/// Ctrl-C pressed this many times as soon as the follower listens.
+struct Presses(u32);
+
+impl Interrupts for Presses {
+    async fn next(&mut self) {
+        if self.0 == 0 {
+            std::future::pending::<()>().await;
+        }
+        self.0 -= 1;
+    }
+}
+
 /// Time that passes only as the follower sleeps.
 #[derive(Clone, Default)]
 struct FakeClock(Arc<Mutex<Duration>>);
@@ -234,8 +246,8 @@ fn ended(phase: CapacityPhase, detail: &str) -> CapacityStatus {
     status(Some(run))
 }
 
-struct Followed {
-    result: Option<CapacityStatus>,
+struct Followed<T = Option<CapacityStatus>> {
+    result: T,
     lines: Vec<String>,
     sent: Vec<CapacityCommand>,
 }
@@ -246,8 +258,23 @@ async fn follow(
     args: &[&str],
     replies: Vec<CapacityStatus>,
     mode: Mode,
-    interrupt: impl Future<Output = ()>,
+    interrupts: Presses,
 ) -> Followed {
+    let followed = attempt(args, replies, mode, interrupts).await;
+    Followed {
+        result: followed.result.unwrap(),
+        lines: followed.lines,
+        sent: followed.sent,
+    }
+}
+
+/// [`follow`], keeping an error.
+async fn attempt(
+    args: &[&str],
+    replies: Vec<CapacityStatus>,
+    mode: Mode,
+    interrupts: Presses,
+) -> Followed<Result<Option<CapacityStatus>>> {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let mut daemon = Daemon {
         replies: replies.into(),
@@ -260,10 +287,9 @@ async fn follow(
         &parse(args).unwrap(),
         &mut output,
         FakeClock::default(),
-        interrupt,
+        interrupts,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(daemon.replies.is_empty(), "unused replies");
     let sent = sent.lock().unwrap().clone();
     Followed {
@@ -271,6 +297,15 @@ async fn follow(
         lines: buffer.lines(),
         sent,
     }
+}
+
+/// The exit status a follower's error carries.
+fn exit_status(result: &Result<Option<CapacityStatus>>) -> Option<i32> {
+    result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<ProbeExit>())
+        .map(|exit| exit.0)
 }
 
 /// `--json` writes one event per change of the run and the final status as
@@ -292,7 +327,7 @@ async fn json_prints_one_event_per_change_and_the_final_status_last() {
             "applied 589,824 tokens with 1 instance",
         ),
     ];
-    let followed = follow(&["--json"], replies, Mode::Json, std::future::pending()).await;
+    let followed = follow(&["--json"], replies, Mode::Json, Presses(0)).await;
     assert_eq!(
         followed.sent,
         [
@@ -349,7 +384,7 @@ async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
         CapacityPhase::Applied,
         "applied 589,824 tokens with 1 instance",
     ));
-    let followed = follow(&[], replies, Mode::Lines, std::future::pending()).await;
+    let followed = follow(&[], replies, Mode::Lines, Presses(0)).await;
     assert_eq!(
         followed.lines,
         [
@@ -378,7 +413,7 @@ async fn an_interrupt_cancels_and_a_deferred_run_says_why() {
         status(Some(run(CapacityPhase::Restoring, None))),
         ended(CapacityPhase::Cancelled, "cancelled"),
     ];
-    let followed = follow(&[], replies, Mode::Lines, async {}).await;
+    let followed = follow(&[], replies, Mode::Lines, Presses(1)).await;
     assert_eq!(
         followed.sent[2..],
         [
@@ -401,7 +436,7 @@ async fn an_interrupt_cancels_and_a_deferred_run_says_why() {
             "GPU …6789 was in use by another process",
         ),
     ];
-    let followed = follow(&[], replies, Mode::Lines, std::future::pending()).await;
+    let followed = follow(&[], replies, Mode::Lines, Presses(0)).await;
     assert_eq!(
         followed.lines.last().unwrap(),
         "probe: The probe was deferred (gpu busy): GPU …6789 was in use by another process. \
@@ -419,7 +454,7 @@ async fn a_running_probe_is_followed_and_cancel_needs_one() {
         status(Some(measuring)),
         ended(CapacityPhase::Applied, "applied"),
     ];
-    let followed = follow(&[], replies, Mode::Lines, std::future::pending()).await;
+    let followed = follow(&[], replies, Mode::Lines, Presses(0)).await;
     assert_eq!(
         followed.sent,
         [CapacityCommand::Status, CapacityCommand::Status]
@@ -433,7 +468,7 @@ async fn a_running_probe_is_followed_and_cancel_needs_one() {
         &["--cancel"],
         vec![status(Some(ended(CapacityPhase::Failed, "x").run.unwrap()))],
         Mode::Lines,
-        std::future::pending(),
+        Presses(0),
     )
     .await;
     assert!(followed.result.is_none());
@@ -447,7 +482,7 @@ async fn a_running_probe_is_followed_and_cancel_needs_one() {
             "measured 589,824 tokens with 1 instance; not applied (dry run)",
         ),
     ];
-    let followed = follow(&["--dry-run"], replies, Mode::Lines, std::future::pending()).await;
+    let followed = follow(&["--dry-run"], replies, Mode::Lines, Presses(0)).await;
     assert_eq!(
         followed.lines[followed.lines.len() - 2..],
         [
@@ -455,6 +490,116 @@ async fn a_running_probe_is_followed_and_cancel_needs_one() {
             "probe: Apply it within 7 days with `quip probe --apply r1`.",
         ]
     );
+}
+
+/// A second Ctrl-C stops following a run the first one cancelled, and the
+/// first one already does for `--cancel`; the daemon still ends the run.
+#[tokio::test]
+async fn a_second_interrupt_stops_following() {
+    let restoring = || status(Some(run(CapacityPhase::Restoring, None)));
+    let followed = attempt(
+        &[],
+        vec![
+            status(None),
+            status(Some(run(CapacityPhase::Pending, None))),
+            restoring(),
+            restoring(),
+        ],
+        Mode::Lines,
+        Presses(2),
+    )
+    .await;
+    assert_eq!(exit_status(&followed.result), Some(130));
+    assert_eq!(
+        followed.sent[1..],
+        [
+            CapacityCommand::Start(CapacityProbeRequest::default()),
+            CapacityCommand::Cancel,
+            CapacityCommand::Status,
+        ]
+    );
+    assert_eq!(
+        followed.lines[followed.lines.len() - 3..],
+        [
+            "probe: Cancelling the probe; production comes back with its limits. Press Ctrl-C \
+             again to stop waiting.",
+            "probe: restoring production",
+            "probe: Stopped waiting; the daemon still cancels the probe and brings production \
+             back. Run `quip probe --status` to see how it ends.",
+        ]
+    );
+
+    let measuring = || status(Some(run(CapacityPhase::Measuring, None)));
+    let followed = attempt(
+        &["--cancel"],
+        vec![measuring(), restoring()],
+        Mode::Lines,
+        Presses(1),
+    )
+    .await;
+    assert_eq!(exit_status(&followed.result), Some(130));
+    assert_eq!(
+        followed.sent,
+        [CapacityCommand::Status, CapacityCommand::Cancel]
+    );
+}
+
+/// A phase from a later daemon may be an end: it is not followed as a
+/// running probe, and following stops when a run reaches one, saying so.
+#[tokio::test]
+async fn a_phase_this_client_does_not_know_ends_the_following() {
+    let unknown = |run_id: &str| {
+        let mut run = run(CapacityPhase::Unknown, None);
+        run.run_id = run_id.into();
+        status(Some(run))
+    };
+    // A later daemon's last run is not followed; a new one starts.
+    let followed = follow(
+        &[],
+        vec![
+            unknown("r0"),
+            status(Some(run(CapacityPhase::Pending, None))),
+            unknown("r1"),
+        ],
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert_eq!(
+        followed.sent[..2],
+        [
+            CapacityCommand::Status,
+            CapacityCommand::Start(CapacityProbeRequest::default()),
+        ]
+    );
+    assert_eq!(
+        followed.lines.last().unwrap(),
+        "probe: Probe run r1 is in a phase this quip does not know, from a newer daemon, so it \
+         cannot follow the run; it may have ended. Run `quip probe --status` with the quip that \
+         matches the daemon."
+    );
+    assert_eq!(
+        followed.result.unwrap().run.unwrap().phase,
+        CapacityPhase::Unknown
+    );
+
+    // `--cancel` still asks the daemon to cancel such a run.
+    let followed = follow(
+        &["--cancel"],
+        vec![unknown("r1"), unknown("r1"), unknown("r1")],
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert_eq!(
+        followed.sent,
+        [
+            CapacityCommand::Status,
+            CapacityCommand::Cancel,
+            CapacityCommand::Status
+        ]
+    );
+    assert!(followed.lines[0].starts_with("probe: Cancelling probe run r1."));
 }
 
 fn omlx(instances: Option<u32>) -> Settings {
