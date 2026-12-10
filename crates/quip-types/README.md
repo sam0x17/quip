@@ -52,6 +52,16 @@ so older binaries ignore it; one that rewrites the record drops it.
 `ChatModelChange::ScopedThinking` replaces it inside a `Batch` or alone.
 Protocol 4 added the request and the change.
 
+A chat's model state and the `GetDisplayProfile` reply carry a
+`DisplayProfile`. Its optional `context_policy` is the `ContextPolicyView` a
+turn starting now gets under the `[context]` settings: whether compaction is
+automatic, the trigger, and a `ContextBudget` each for the reserve and the
+recent tail with the tokens in effect, the configured value (`None` when sized
+automatically) and a `ContextClamp` naming why the two differ. The field is
+omitted when absent, so older clients ignore it and profiles from older
+daemons decode with `None`. A clamp reason from a newer Quip decodes as
+`Unknown`.
+
 `fuzzy` is a port of Pi 1.8's fuzzy matcher (`fuzzy_match` and
 `fuzzy_filter`). It scores lowercase UTF-16 code units in `f64` with Pi's
 operation order, so scores, ties and orderings equal Pi's. `PiThinkingLevel`
