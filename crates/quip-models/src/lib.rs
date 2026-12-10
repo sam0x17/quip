@@ -5,6 +5,7 @@ mod assembler;
 pub mod catalog;
 mod classify;
 pub mod download;
+pub mod external;
 mod model_provider;
 mod provider;
 mod request;

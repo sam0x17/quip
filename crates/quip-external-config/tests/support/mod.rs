@@ -2,6 +2,8 @@
 //! and a recording spawner. Every fixture here is synthetic.
 #![allow(dead_code)]
 
+pub mod sentinel;
+
 use quip_external_config::{CliQuery, EnvView, RootedFs, SpawnError, SpawnOutput, Spawner};
 use std::{
     cell::RefCell,
