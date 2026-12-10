@@ -104,16 +104,37 @@ impl KnownSecrets {
         N: AsRef<str>,
         V: AsRef<str>,
     {
+        Self::with_credentials(vars, std::iter::empty::<(&str, &str)>())
+    }
+
+    /// As [`Self::from_vars`], plus `credentials` whatever their names:
+    /// values a resolver selected to authenticate, such as a token from a
+    /// settings file's env block. The length and path rules still apply.
+    pub fn with_credentials<N, V, M, W>(
+        vars: impl IntoIterator<Item = (N, V)>,
+        credentials: impl IntoIterator<Item = (M, W)>,
+    ) -> Self
+    where
+        N: AsRef<str>,
+        V: AsRef<str>,
+        M: AsRef<str>,
+        W: AsRef<str>,
+    {
+        let usable = |value: &str| {
+            value.chars().count() >= MIN_SECRET_CHARS
+                && !value.starts_with('/')
+                && !value.starts_with('~')
+        };
         let mut pairs: Vec<(String, String)> = vars
             .into_iter()
-            .filter(|(name, value)| {
-                let value = value.as_ref();
-                is_secret_name(name.as_ref())
-                    && value.chars().count() >= MIN_SECRET_CHARS
-                    && !value.starts_with('/')
-                    && !value.starts_with('~')
-            })
+            .filter(|(name, value)| is_secret_name(name.as_ref()) && usable(value.as_ref()))
             .map(|(name, value)| (name.as_ref().to_owned(), value.as_ref().to_owned()))
+            .chain(
+                credentials
+                    .into_iter()
+                    .filter(|(_, value)| usable(value.as_ref()))
+                    .map(|(name, value)| (name.as_ref().to_owned(), value.as_ref().to_owned())),
+            )
             .collect();
         // Deterministic: the same environment always yields the same output.
         pairs.sort();
@@ -195,6 +216,13 @@ impl KnownSecrets {
             Cow::Borrowed(_) => redacted,
             Cow::Owned(owned) => Cow::Owned(owned),
         }
+    }
+
+    /// Redacts the known values only, as `<redacted:NAME>`, and nothing
+    /// that merely looks like a token: for tool output, which can hold a
+    /// file the model edits next.
+    pub fn redact_values<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redact_known(text)
     }
 
     fn redact_known<'a>(&self, text: &'a str) -> Cow<'a, str> {
