@@ -881,10 +881,157 @@ the same bytes were imported before. `status` is `new`, `unchanged` or
 `earlier_import_exists`. Exit codes: 3 when the import is refused, 6 when a
 choice is needed, 7 when the store, session or file is not found.
 
+#### Exporting a session
+
+```sh
+quip session export CHAT --to claude --dry-run          # plan without writing
+quip session export CHAT --to claude --yes
+quip session export CHAT --to codex --fill 0.8 --yes --json
+quip session export CHAT --to codex --codex-provider ID --node NODE --yes
+```
+
+`--to claude|codex` writes the chat's active branch, or the branch ending at
+`--node`, as a new Claude Code session or Codex thread, and prints the command
+that resumes it and the folder to run it in. It never appends to or replaces
+an existing file. A destination path and `--format` belong to the HTML and
+JSONL export and cannot be combined with `--to`.
+
+The client resolves the target in-process, as a `claude` or `codex` started in
+the current folder would see it; the session is recorded in that folder.
+
+- **Claude Code.** The store is `$CLAUDE_CONFIG_DIR` or `~/.claude` (missing:
+  exit 7). The model is `--model`, else `ANTHROPIC_MODEL` from the effective
+  environment (the process environment with the user and managed settings'
+  `env` applied), else the highest settings layer's `model`, else
+  `ANTHROPIC_DEFAULT_MODEL`, else `default`, with aliases resolved. The
+  working window is 400K for 1M models and the context otherwise;
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` caps the context at 200K and
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` replaces the
+  working window, capped at the context. The capacity is the compaction
+  threshold (working window less 33,000) less 30,000 tokens of Claude Code's
+  own context and 16,000 for the first turn: at the default fill a 1M model
+  gets a budget of 160,500 tokens, a 200K model (or `DISABLE_1M`) 60,500, and
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000` 460,500. Project
+  `.claude/settings*.json` files are not read yet, and a notice says so when
+  they set `env`, `model` or `autoCompactWindow`. `version` comes from
+  `claude --version` and the git branch from the repository's `HEAD` file
+  (git is not run; a detached head records none). The file goes into
+  `projects/<slug>/`. For a slug over 200 characters it goes into the hashed
+  directory that already holds a session recorded in this folder, else into
+  `<state>/interchange/claude-sessions/`, and the resume command names its
+  absolute path. `message.model` is written only with `--model`, without a
+  `claude/` or `codex/` prefix.
+- **Codex.** The home is `$CODEX_HOME` (which must exist, exit 7) or
+  `~/.codex`. A top-level `profile =` key in the system, user or managed
+  layer exits 3 with the shared guidance, because Codex refuses to start with
+  it. The provider is the one Codex resolves now: a `requirements.toml` pin,
+  else the highest non-project layer's `model_provider`, else `openai`. It
+  must be a built-in id or have a `[model_providers.<id>]` table, or the
+  export exits 3, since Codex would refuse to resume the thread.
+  `--codex-provider` accepts only configured ids and never one against a
+  requirements or managed-config pin (exit 3). When the newest 20 interactive
+  threads (`source` cli or vscode, Quip's own exports left out) written after
+  the configuration last changed use another provider, a warning names it and
+  the flag that selects it; the computed provider is still stamped. The model
+  is `--model`, else `model` from the layers, else Codex's catalog default;
+  when the default depends on the login type, the one with the smaller window
+  sizes the export. The catalog is `model_catalog_json`, else
+  `models_cache.json` written by the same `codex --version`, else
+  `codex debug models --bundled`, else a 272,000-token window at 95% with a
+  notice. The window follows Codex's formula, and the capacity is its working
+  limit less 16,000 tokens of scaffold and 16,000 for the first turn: a 272K
+  model gives 244,800 and a budget of 106,400 at the default fill. An export
+  holds at most 4,000 response items (Codex's cap is 16,320). `cli_version`
+  is `codex --version`, or `0.0.0` when Codex is absent. The file goes into
+  `sessions/YYYY/MM/DD/`, dated in the local time zone, read before the CLI
+  starts any thread.
+
+Only `claude --version`, `codex --version` and `codex debug models --bundled`
+run, each with a fresh, empty, owner-only home that is deleted afterwards.
+
+The daemon's `ExportExternal` reads the branch from a snapshot, so a running
+turn is not blocked. When a run is on the exported head, its newest
+assistant step with unanswered tool calls is left out with a notice.
+Ephemeral chats, empty chats and targets with fewer than 8,192 usable tokens
+are refused (exit 3; the message names the window). The chat's snapshot
+supplies the known secret values, which are redacted with token shapes before
+anything is clipped. The plan is the importer's planner with the target's
+counter and item cap; nothing is journaled.
+
+- **Shapes.** When the whole branch fits as recorded, or with long outputs and
+  messages shortened, and it has no earlier checkpoint, the note opens the
+  first request. Otherwise a Claude Code session opens with a
+  `compact_boundary` and its summary (the note and the extractive summary
+  block), and a Codex thread with a `quip-note` turn whose prompt is the note
+  and the summary block, so Codex counts one more turn than the export reports.
+  The note says the conversation continues from a Quip chat, which turns are
+  shown, how to get the full chat, and when a running step was left out. It
+  never tells the model to treat the history as established. Requests in a
+  row (a note before a prompt, or prompt-only turns) become one request in
+  both agents, and a turn shown without its request continues the one before.
+- **Tools as text.** A call is `[tool: name] key=value, …` (each value at most
+  300 characters) followed by `[result]`, `[error]` or `[no result
+  recorded]` and the output in a `tool-output` fence one backtick longer than
+  any run in it (at least three). Long outputs keep a head and a tail of at
+  most 600 characters around `[… N chars elided …]`; a turn shows at most 80
+  calls in full (24 for a tightened request), the first 16 (8) and the
+  newest, with `… N more tool calls not shown (bash ×19, edit ×2) …`.
+  Thinking is dropped and images become `[image not exported]`.
+- **Identity.** The Claude session id is a UUIDv4 from
+  `sha256("claude-session" ‖ command id)` and line ids hash
+  `sha256("claude-line" ‖ command id)`; the Codex thread id is a UUIDv7 of the
+  creation time with bits from `sha256("codex-thread" ‖ command id)`. Line
+  times are the request's creation time plus one millisecond per line. A
+  repeated command therefore renders the same bytes, and a dry run reports the
+  fit the export writes.
+- **Writing.** The bytes are staged on the connection; the client reads them,
+  checks their SHA-256, creates missing folders (0700) and calls
+  `quip_external_session::fs::create_new`. It writes `.<name>.quip-tmp` with
+  `O_CREAT|O_EXCL|O_NOFOLLOW` at 0600, fsyncs it, renames it without
+  replacement (falling back to `link` and `unlink` where the file system
+  lacks that), and fsyncs the folder. An identical file already there counts
+  as written (`"written": false`); other bytes under the name fail with exit 1
+  and are left alone; the temporary file never outlives a failure.
+
+The writers (`quip_external_session::{claude,codex}::write`) are library
+APIs: pure functions of a header and typed entries that validate before
+returning bytes (alternation, tool results answering the previous calls in
+order, id patterns, a summary only after its boundary) and report failures by
+entry index without content. The Claude writer covers text, images, tool use
+and results, signed and redacted thinking and the compact pair; the Codex
+writer covers prompts, assistant text, function calls and their outputs, in
+Codex's legacy item shapes.
+
+`--json` prints one object:
+
+```json
+{"type":"export_result","target":"codex","chat_id":"…","head":"…",
+ "external_session_id":"…","file":"rollout-2026-12-09T09-00-00-….jsonl",
+ "path":"/…/.codex/sessions/2026/12/09/rollout-….jsonl","written":true,
+ "capacity":{"limit_tokens":244800,"usable_tokens":212800,"source":"catalog",
+             "model":"…","model_source":"default","window":{"…":"…"}},
+ "fit":{"plan":"tiered","budget_tokens":106400,"estimated_tokens":101950,
+        "counter":"open_ai_estimate","turns":82,"verbatim_turns":22,
+        "condensed_turns":60,"summarized_turns":0,"items":1210,
+        "over_budget":false,"condensed":true,"summary":{"kind":"none"}},
+ "provider":{"id":"…","source":"user_config","configured":true,
+             "recent_threads_checked":20,"recent_threads_agree":true,
+             "recent_threads_provider":null},
+ "warnings":[],"notices":[],"redactions":1,"images_omitted":0,
+ "thinking_omitted":0,"in_flight_excluded":false,"length":51234,
+ "sha256":"…","resume":["codex","resume","…"],"resume_cwd":"/…"}
+```
+
+A dry run prints the same object with `"dry_run": true`, no `path` and a null
+`resume`. Without a TTY an export needs `--yes` (exit 6). Exit codes: 1 when
+another file has the export's name, 3 when the target is unusable or the
+daemon refuses, 7 when the store or chat is not found. Quip never runs the
+resume command; trying it is up to you.
+
 #### Reading, converting and fitting transcripts
 
-`quip session import --from` uses these libraries; nothing exports a
-conversation yet.
+`quip session import --from` and `quip session export --to` use these
+libraries.
 
 **Readers** (`quip_external_session::{claude,codex}::read`) take a
 transcript's bytes and return the conversation the other tool would resume.
@@ -1046,14 +1193,25 @@ bare wrapper is reported. When the index does not fit, its lines shorten from
 180 to 120, 80 and 40 characters, then collapse to one line per day, then the
 oldest days are dropped.
 
-Adopted defaults for the transfer work, pending the remaining batches: the
-importing slice comes first; fits fill half the usable window unless
-`--fill` or `--budget-tokens` say otherwise; Codex exports are stamped with the
-resolved provider and warn on a mismatch; the built-in skill coexists with
-others by its description; no live resume checks are run; an import uses the
-importing folder unless `--use-recorded-cwd` is given; the sanitized source is
-kept locally and left out of Quip exports; and an import over 64 MiB
-materializes the newest window and indexes the rest.
+The transfer work is built to these adopted defaults, each reversible until
+the design's open decisions are made:
+
+- D-1: the CLI slice ships first (new-chat imports and new-file exports, no
+  TUI or re-import yet).
+- D-3: fits fill half the usable window unless `--fill` or `--budget-tokens`
+  say otherwise.
+- D-4: Codex exports are stamped with the provider Codex resolves now and
+  warn when recent threads use another; `--codex-provider` takes configured
+  ids only.
+- D-7: the built-in skill coexists with others by its description, and a user
+  skill of the same name shadows it.
+- D-9: no live resume check against the user's own Claude Code or Codex runs;
+  tests use the fake CLIs only.
+- D-10: an import uses the importing folder unless `--use-recorded-cwd` is
+  given.
+- D-11: the sanitized source is kept locally and left out of Quip exports.
+- D-12: an import over 64 MiB materializes the newest window and indexes the
+  rest.
 
 The reader fixtures in `fixtures/interchange/{claude,codex}` are synthetic.
 Each `*.input.jsonl` has an `*.expected.json` digest; after a deliberate change,
@@ -1459,7 +1617,10 @@ redaction live in `quip-agent`.
 x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
 example extension with only the SDK, and builds the TUI in isolation with its
-normal/build/development dependency boundary enforced.
+normal/build/development dependency boundary enforced. On Linux it also mounts
+a 64 KiB tmpfs and checks that writing a Claude Code or Codex session file
+there reports the full file system and leaves nothing behind
+(`QUIP_TEST_TINY_FS`).
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
