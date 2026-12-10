@@ -196,7 +196,7 @@ impl InferenceGate for LlamaGate {
             // and the router never loads the model on its own, so no request
             // reaches a worker whose placement is unchecked.
             self.loader
-                .ensure_loaded()
+                .ensure_loaded(&self.activity)
                 .await
                 .map_err(|error| error.to_string())
         })

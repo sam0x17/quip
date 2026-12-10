@@ -16,7 +16,10 @@
 //! be verified is unloaded and waits the same way, and so does a failed load
 //! that is known to fit or failed beside another compute process. While
 //! waiting, Quip loads again at most once per retry interval, because each
-//! attempt may read the weights from disk.
+//! attempt may read the weights from disk. A model that was already loaded
+//! when another compute job appeared stays loaded while the dispatch waits,
+//! but the wait counts as idle time, so the idle release frees its VRAM after
+//! the usual period.
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +27,7 @@ mod tests;
 use super::{
     GpuRead, LlamaError, ModelState, Router,
     gpu::{Admission, GpuState, LoadNeed, admission},
+    idle::{Activity, GpuWait},
     placement::{Mark, PlacementCheck, Verdict, Worker, WorkerVram, classify},
     vram::{ExpectedVram, FullLoad},
 };
@@ -277,20 +281,37 @@ impl Loader {
     /// Make sure the model is loaded with verified placement, waiting while
     /// the GPU cannot take it. A model that is already loaded and verified
     /// sends nothing but a status read and, with GPU offload, one GPU reading.
-    pub async fn ensure_loaded(&self) -> Result<(), LoadError> {
+    /// While the dispatch waits, `activity` lets the idle release unload the
+    /// model between readings.
+    pub async fn ensure_loaded(&self, activity: &Activity) -> Result<(), LoadError> {
         let mut verified = self.verified.lock().await;
         let _waiting = Waiting(&self.waiting);
         let mut failure = None;
+        let mut wait: Option<GpuWait<'_>> = None;
         loop {
-            let message = match self.pass(&mut verified, failure.as_ref()).await? {
-                Pass::Ready => return Ok(()),
-                Pass::Wait(message) => message,
-                Pass::Failed(failed) => {
+            let reading = match &wait {
+                Some(wait) => Some(wait.reading().await),
+                None => None,
+            };
+            let message = match self.pass(&mut verified, failure.as_ref()).await {
+                Ok(Pass::Wait(message)) => message,
+                Ok(Pass::Failed(failed)) => {
                     let message = failed.message.clone();
                     failure = Some(failed);
                     message
                 }
+                done => {
+                    // The lease holds the model again before idle release
+                    // can start another unload.
+                    drop(wait.take());
+                    drop(reading);
+                    return done.map(|_| ());
+                }
             };
+            if wait.is_none() {
+                wait = Some(activity.wait_for_gpu());
+            }
+            drop(reading);
             self.waiting.replace(Some(message));
             self.clock.sleep(self.timing.gpu_poll).await;
         }

@@ -371,6 +371,41 @@ fn unload_waits_for_every_lease_and_a_full_idle_period() {
 }
 
 #[test]
+fn a_gpu_wait_lets_the_idle_period_run_despite_the_leases_queued_behind_it() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let activity = Activity::new();
+        let transition = Arc::new(RwLock::new(()));
+        let begin =
+            |idle| activity.begin_unload(idle, transition.clone().try_read_owned().unwrap());
+        let (waiting, queued) = (activity.lease(), activity.lease());
+        assert!(begin(Duration::ZERO).is_none());
+        let wait = activity.wait_for_gpu();
+        // The idle period starts with the wait.
+        assert!(begin(Duration::from_secs(60)).is_none());
+        let unloading = begin(Duration::ZERO).unwrap();
+        // The next reading waits for the unload to end.
+        let mut reading = Box::pin(wait.reading());
+        assert!(
+            timeout(Duration::from_millis(20), &mut reading)
+                .await
+                .is_err()
+        );
+        drop(unloading);
+        let reading = reading.await;
+        // Ending the wait makes the leases hold the model again.
+        drop(wait);
+        drop(reading);
+        assert!(begin(Duration::ZERO).is_none());
+        drop((waiting, queued));
+        assert!(begin(Duration::ZERO).is_some());
+    });
+}
+
+#[test]
 fn status_distinguishes_loaded_sleeping_and_unloaded_models() {
     let activity = |state| model_activity(state, (0, 0));
     assert_eq!(

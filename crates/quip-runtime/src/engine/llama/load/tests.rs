@@ -449,7 +449,7 @@ async fn an_unowned_listener_gets_no_load_request() {
     let fake = FakeRouter::start().await;
     let loader = Loader::new(fake.router(false), ROUTER_PID, CONTEXT, None, timing());
     assert_eq!(
-        loader.ensure_loaded().await,
+        loader.ensure_loaded(&idle::Activity::new()).await,
         Err(LoadError::ListenerUnavailable)
     );
     assert_eq!(fake.load_requests(), 0);
@@ -798,6 +798,101 @@ async fn a_loaded_model_waits_for_another_compute_job_without_unloading() {
         .unwrap();
     assert_eq!(harness.fake.load_requests(), 1);
     assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+/// The idle controller over the harness's gate, with a short idle period,
+/// until dropped.
+struct IdleRelease(tokio::task::JoinHandle<()>);
+
+impl Drop for IdleRelease {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn idle_release(harness: &Harness) -> IdleRelease {
+    IdleRelease(tokio::spawn(idle::run(
+        harness.gate.activity.clone(),
+        harness.gate.transition.clone(),
+        harness.fake.router(true),
+        Duration::from_millis(200),
+    )))
+}
+
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !done() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never happened"));
+}
+
+#[tokio::test]
+async fn a_loaded_model_waiting_for_another_compute_job_is_released_after_the_idle_period() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.dispatch().await.unwrap();
+    let worker = harness.fake.model_pid().unwrap();
+    harness.fake.with(|state| state.gpu.foreign = python(600));
+    let mut controller = None;
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            // The waiting dispatch holds its lease, but sends the router
+            // nothing until the GPU is free.
+            controller = Some(idle_release(&harness));
+            eventually("the idle unload", || harness.fake.unload_requests() == 1).await;
+            harness.fake.wait_for("unloaded").await;
+            assert!(!alive(worker));
+            // The next reading waits for the free memory a load needs.
+            harness.clock.poll_for(Duration::from_secs(5)).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!(
+                    "GPU has 23,466 MiB free; {RECORDED_NEED} Process 48213 (python3) uses 600 MiB."
+                )
+            );
+            harness.fake.with(|state| state.gpu.foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(harness.fake.unload_requests(), 1);
+    assert!(alive(harness.fake.model_pid().unwrap()));
+    drop(controller);
+}
+
+#[tokio::test]
+async fn a_dispatch_leaving_its_gpu_wait_waits_for_an_idle_unload_in_progress() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.dispatch().await.unwrap();
+    let worker = harness.fake.model_pid().unwrap();
+    harness.fake.with(|state| {
+        state.gpu.foreign = python(600);
+        state.unload_delay = Duration::from_millis(300);
+    });
+    let mut controller = None;
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            controller = Some(idle_release(&harness));
+            eventually("the idle unload", || harness.fake.unload_requests() == 1).await;
+            // The other job ends while the worker is still exiting. The next
+            // reading must not find the exiting worker loaded and verified.
+            assert_eq!(harness.fake.status(), "loaded");
+            harness.fake.with(|state| state.gpu.foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert!(!alive(worker));
+    assert_eq!(harness.fake.load_requests(), 2);
+    let reloaded = harness.fake.model_pid().unwrap();
+    assert_ne!(reloaded, worker);
+    assert!(alive(reloaded));
+    drop(controller);
 }
 
 #[tokio::test]
