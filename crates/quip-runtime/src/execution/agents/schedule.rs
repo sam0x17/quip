@@ -44,7 +44,7 @@ impl Supervisor {
 
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
         self.stop_ineligible_children().await?;
-        if !self.engine_available() {
+        if !self.engine_available() || self.dispatch_closed() {
             return Ok(());
         }
         let mut after = None;

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
     capacity::{
-        CapacityTarget, ContextCapacity,
+        AppliedCapacity, CapacityTarget, ContextCapacity,
         host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi, ReadHostFacts},
         plan::OverheadEstimate,
     },
@@ -116,6 +116,31 @@ impl ManagedLlamaPlan {
         CapacityTarget::llama(&self.managed, tier, &(self.host)())
     }
 
+    /// The profile a capacity probe measures, with the weights verified at
+    /// preflight, and the host facts behind its fingerprint, from one
+    /// reading of the host.
+    pub(crate) fn probe_target(&self) -> Option<(CapacityTarget, HostFacts)> {
+        let facts = (self.host)();
+        let target = CapacityTarget::llama(&self.managed, self.tier, &facts)?;
+        Some((target, facts))
+    }
+
+    /// The model's catalog entry and the quantization tier verified at
+    /// preflight.
+    pub(crate) fn installed(&self) -> (&'static CatalogEntry, GgufTier) {
+        (self.catalog, self.tier)
+    }
+
+    /// The weights and projector files a probe load reads.
+    pub(crate) fn weight_files(&self) -> Option<[PathBuf; 2]> {
+        let weights = self.verified_weights().ok()?;
+        let files = weights.tier.files;
+        Some([
+            weights.directory.join(files.weights),
+            weights.directory.join(files.projector),
+        ])
+    }
+
     /// The capacity a launch with the weights verified at preflight
     /// resolves from the receipts saved under `state`.
     pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
@@ -123,10 +148,26 @@ impl ManagedLlamaPlan {
     }
 
     fn resolve_tier(&self, state: &Path, tier: GgufTier) -> ContextCapacity {
-        self.capacity_target(tier).map_or_else(
-            || ContextCapacity::configured(u64::from(self.managed.configured_context_tokens())),
-            |target| target.resolve(state),
-        )
+        self.resolve_launch(state, tier).0
+    }
+
+    /// [`Self::resolve_tier`], with the record of applying it from one
+    /// reading of the receipt. A router runs one instance.
+    fn resolve_launch(
+        &self,
+        state: &Path,
+        tier: GgufTier,
+    ) -> (ContextCapacity, Option<AppliedCapacity>) {
+        let Some(target) = self.capacity_target(tier) else {
+            return (
+                ContextCapacity::configured(u64::from(self.managed.configured_context_tokens())),
+                None,
+            );
+        };
+        let lookup = target.lookup(state);
+        let capacity = target.resolve_lookup(lookup.clone());
+        let applied = AppliedCapacity::new(&target.profile, &lookup, &capacity, 1, crate::now_ms());
+        (capacity, Some(applied))
     }
 
     /// The `ctx-size` and `predict` a generation with `capacity` launches
@@ -201,7 +242,7 @@ impl ManagedLlamaPlan {
         Directory::create(&work).map_err(super::state_error)?;
         // The capacity profile follows the verified tier, as the launched
         // files do.
-        let capacity = self.resolve_tier(&paths.state, weights.tier);
+        let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier);
         let engine = launch(self.launch_config(
             (environment.executable(), environment.library_directory()),
             &weights,
@@ -216,6 +257,7 @@ impl ManagedLlamaPlan {
         generations::remove_leftover_probes(&lease_dir, "llama.cpp");
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.capacity = capacity;
+        config.launched = launched;
         config.managed_inference = Some(ManagedInference::single(
             config.provider.clone(),
             engine.gate(),

@@ -2,6 +2,7 @@ use super::*;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    net::TcpStream,
     num::NonZeroU16,
     os::unix::fs::symlink,
 };
@@ -63,7 +64,9 @@ pub(crate) fn mock_python(directory: &Path) -> std::path::PathBuf {
         format!(
             "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
              if [ \"$1\" = --port ]; then export QUIP_OMLX_TEST_PORT=\"$2\"; fi\n\
-             shift\ndone\nexec '{}' --ignored --exact engine::omlx::tests::mock_server\n",
+             shift\ndone\nexport QUIP_OMLX_TEST_DIR='{}'\n\
+             exec '{}' --ignored --exact engine::omlx::tests::mock_server\n",
+            directory.to_str().unwrap().replace('\'', "'\\''"),
             runner.to_str().unwrap().replace('\'', "'\\''")
         ),
     )
@@ -78,6 +81,18 @@ fn mock_server() {
     let Ok(port) = std::env::var("QUIP_OMLX_TEST_PORT") else {
         return;
     };
+    // A test makes the next launches fail by counting them down here.
+    if let Ok(dir) = std::env::var("QUIP_OMLX_TEST_DIR") {
+        let failures = Path::new(&dir).join("fail-launches");
+        if let Some(count) = fs::read_to_string(&failures)
+            .ok()
+            .and_then(|count| count.trim().parse::<u32>().ok())
+            .filter(|count| *count > 0)
+        {
+            fs::write(&failures, (count - 1).to_string()).unwrap();
+            std::process::exit(1);
+        }
+    }
     let listen = TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap())).unwrap();
     // A staged generation names its key and aliases. Without one, the
     // fixture's prepared launch uses the fixture key and two aliases.
@@ -108,6 +123,7 @@ fn mock_server() {
         reader.read_line(&mut line).unwrap();
         let route = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
         let mut authenticated = false;
+        let mut length = 0;
         loop {
             line.clear();
             if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
@@ -117,6 +133,22 @@ fn mock_server() {
                 key.eq_ignore_ascii_case("authorization")
                     && value.trim() == format!("Bearer {api_key}")
             });
+            if let Some((key, value)) = line.trim().split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        // Inference goes to the test's model server named in the Python
+        // directory's `upstream` file.
+        if authenticated && matches!(route.as_str(), "/v1/chat/completions" | "/v1/tokenize") {
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            let upstream = std::env::var("QUIP_OMLX_TEST_DIR")
+                .ok()
+                .and_then(|dir| fs::read_to_string(Path::new(&dir).join("upstream")).ok());
+            std::thread::spawn(move || proxy(stream, &route, &body, upstream.as_deref()));
+            continue;
         }
         let mode = fs::read_to_string("fixture-mode").unwrap_or_default();
         let pid = if mode == "foreign" {
@@ -169,6 +201,30 @@ fn mock_server() {
             body.len()
         );
     }
+}
+
+/// Forward one inference request to the test's model server at
+/// `upstream`, a `host:port`, and copy its answer back.
+fn proxy(mut client: TcpStream, route: &str, body: &[u8], upstream: Option<&str>) {
+    let Some(upstream) = upstream else {
+        let _ = write!(
+            client,
+            "HTTP/1.1 503 Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    };
+    let Ok(mut server) = TcpStream::connect(upstream.trim()) else {
+        return;
+    };
+    let _ = write!(
+        server,
+        "POST {route} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        upstream.trim(),
+        body.len()
+    );
+    let _ = server.write_all(body);
+    let _ = std::io::copy(&mut server, &mut client);
 }
 
 #[tokio::test]

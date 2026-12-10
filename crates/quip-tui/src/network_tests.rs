@@ -1994,6 +1994,7 @@ fn engine_status_from(backend: EngineBackend, gpu_wait: Option<&str>) -> ServerR
         activity: None,
         affected_runs: Vec::new(),
         gpu_wait: gpu_wait.map(str::to_owned),
+        probe: None,
     })
 }
 

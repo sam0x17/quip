@@ -1,0 +1,195 @@
+//! Capacity probe requests and status between clients and the daemon
+//! (design sections 2.3, 7.2 and 8.2).
+//!
+//! A probe runs inside the daemon as an engine transition. Clients start,
+//! watch and cancel it through [`crate::ClientAction::Capacity`], and engine
+//! status carries the running run so a turn held for the probe can say why.
+//! Every field a later daemon may add has a default, so older replies still
+//! decode.
+
+use crate::TimestampMs;
+use serde::{Deserialize, Serialize};
+
+/// A capacity request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum CapacityCommand {
+    /// Start a probe run. While one runs, the reply reports that run and
+    /// nothing new starts.
+    Start(CapacityProbeRequest),
+    /// The capacity production uses and the latest run.
+    Status,
+    /// Cancel the running probe. Production comes back with the limits it
+    /// had.
+    Cancel,
+}
+
+/// One requested probe run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityProbeRequest {
+    #[serde(default)]
+    pub scope: CapacityScope,
+    #[serde(default)]
+    pub start: CapacityStart,
+    /// Measure and write a candidate receipt without applying it.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// How long to wait for turns to finish before deferring, or the
+    /// daemon's default of ten minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u64>,
+    /// Also validate PLE SSD offload on a Mac when the settings do not pin
+    /// it.
+    #[serde(default)]
+    pub include_offload: bool,
+    #[serde(default)]
+    pub trigger: CapacityTrigger,
+}
+
+/// What a probe measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityScope {
+    /// The context ceiling and, when the count is automatic, how many
+    /// instances fit.
+    #[default]
+    Full,
+    /// The context ceiling at the instance count production runs.
+    ContextOnly,
+}
+
+/// When a probe may stop the production engine (design section 8.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityStart {
+    /// Only once no turn runs and no inference is active, queued or loading.
+    /// Never delays a turn.
+    Idle,
+    /// Hold new turns and goal continuations, let running turns finish,
+    /// then start.
+    #[default]
+    TurnBoundary,
+    /// Start once in-flight requests finish. A running turn's next model
+    /// request waits for the probe and then continues.
+    RequestBoundary,
+}
+
+/// Who asked for a probe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityTrigger {
+    /// `quip probe`, `/probe` or a re-probe action.
+    #[default]
+    Explicit,
+    /// The probe at the end of `quip setup`.
+    Setup,
+    /// `auto_probe = "idle"`.
+    Automatic,
+}
+
+/// A probe run's phase, as `probe-run.json` records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityPhase {
+    Requested,
+    /// Waiting for running work to finish.
+    Pending,
+    /// Stopping the production engine.
+    Stopping,
+    Measuring,
+    Deciding,
+    /// Writing the receipt and launching production with it.
+    Applying,
+    /// Relaunching production with the previous limits.
+    Restoring,
+    Applied,
+    /// Production relaunched unchanged with a recommendation.
+    Proposed,
+    Cancelled,
+    /// Another workload or busy work stopped the run; nothing changed.
+    Deferred,
+    Failed,
+    /// The daemon stopped during the run.
+    Interrupted,
+}
+
+impl CapacityPhase {
+    pub fn is_finished(self) -> bool {
+        matches!(
+            self,
+            Self::Applied
+                | Self::Proposed
+                | Self::Cancelled
+                | Self::Deferred
+                | Self::Failed
+                | Self::Interrupted
+        )
+    }
+}
+
+/// The capacity production uses, or will at its next start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacitySummary {
+    pub context_tokens: u64,
+    pub instances: u32,
+    /// The context follows measurements instead of a pin.
+    pub automatic: bool,
+    /// When the measurement that set the limit was taken, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_at: Option<TimestampMs>,
+    /// Why the limit has its value.
+    pub reason: String,
+}
+
+/// Where a running probe is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityProgress {
+    pub step: u32,
+    pub steps: u32,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    /// A line to show once, such as what a cold load costs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+/// A probe run: the one that runs, or the last one recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityRun {
+    pub run_id: String,
+    pub phase: CapacityPhase,
+    pub started_at: TimestampMs,
+    pub updated_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Why a deferred run stopped: `busy`, `gpu_busy`, `memory_pressure` or
+    /// `cold_weights`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<CapacityProgress>,
+    /// The capacity before the run, while the daemon knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<CapacitySummary>,
+    /// The capacity the run applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<CapacitySummary>,
+    /// A pin the client may offer to remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<String>,
+    /// The engine was stopped by `quip engine stop`, so the new receipt
+    /// applies at the next `quip engine start`.
+    #[serde(default)]
+    pub applies_at_next_start: bool,
+}
+
+/// The daemon's capacity and its latest probe run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityStatus {
+    pub backend: crate::EngineBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<CapacitySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<CapacityRun>,
+}

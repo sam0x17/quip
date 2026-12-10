@@ -66,6 +66,10 @@ pub struct EngineStatus {
     /// to finish, while one is. Older daemons omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_wait: Option<String>,
+    /// The capacity probe that runs as the engine's transition, which a
+    /// held model request waits for. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Box<CapacityRun>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,6 +455,9 @@ pub enum ClientAction {
     },
     Lifecycle(LifecycleCommand),
     Engine(EngineCommand),
+    /// Start, watch or cancel a capacity probe. Daemons from before it
+    /// answer `invalid_request`.
+    Capacity(Box<CapacityCommand>),
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
@@ -584,6 +591,7 @@ pub enum ServerResult {
     SessionResources(ResourceInventory),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
     Engine(EngineStatus),
+    Capacity(Box<CapacityStatus>),
     UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
     EphemeralEffectReconciled {
         run_id: RunId,

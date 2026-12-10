@@ -311,6 +311,11 @@ impl OmlxEngine {
         self.admission.clone()
     }
 
+    /// The server's process ID.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub(crate) async fn wait_for_exit(&mut self) -> Result<(), OmlxError> {
         let result = self.child.wait().await;
         self.exited();

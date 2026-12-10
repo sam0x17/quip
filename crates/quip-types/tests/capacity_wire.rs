@@ -1,0 +1,189 @@
+use quip_types::*;
+use serde_json::json;
+
+fn round_trip<T>(value: &T, wire: serde_json::Value)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    assert_eq!(serde_json::to_value(value).unwrap(), wire);
+    assert_eq!(&serde_json::from_value::<T>(wire).unwrap(), value);
+}
+
+#[test]
+fn capacity_commands_have_stable_wire_forms() {
+    round_trip(&CapacityCommand::Status, json!({"type": "status"}));
+    round_trip(&CapacityCommand::Cancel, json!({"type": "cancel"}));
+    round_trip(
+        &CapacityCommand::Start(CapacityProbeRequest {
+            scope: CapacityScope::ContextOnly,
+            start: CapacityStart::RequestBoundary,
+            dry_run: true,
+            wait_seconds: Some(120),
+            include_offload: true,
+            trigger: CapacityTrigger::Setup,
+        }),
+        json!({"type": "start", "data": {
+            "scope": "context_only",
+            "start": "request_boundary",
+            "dry_run": true,
+            "wait_seconds": 120,
+            "include_offload": true,
+            "trigger": "setup",
+        }}),
+    );
+    // Every field has a default: a full probe at a turn boundary, applied,
+    // after the daemon's default wait, as an explicit request.
+    let start: CapacityProbeRequest = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(start, CapacityProbeRequest::default());
+    assert_eq!(
+        (start.scope, start.start, start.trigger),
+        (
+            CapacityScope::Full,
+            CapacityStart::TurnBoundary,
+            CapacityTrigger::Explicit
+        )
+    );
+    assert_eq!(
+        serde_json::to_value(CapacityStart::Idle).unwrap(),
+        json!("idle")
+    );
+    assert_eq!(
+        serde_json::to_value(CapacityTrigger::Automatic).unwrap(),
+        json!("automatic")
+    );
+
+    let request = ClientAction::Capacity(Box::new(CapacityCommand::Status));
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        json!({"type": "capacity", "data": {"type": "status"}})
+    );
+}
+
+#[test]
+fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
+    let status = CapacityStatus {
+        backend: EngineBackend::Omlx,
+        current: Some(CapacitySummary {
+            context_tokens: 262_144,
+            instances: 2,
+            automatic: true,
+            measured_at: Some(1_796_774_400_000),
+            reason: "measured on 2026-12-09".into(),
+        }),
+        run: Some(CapacityRun {
+            run_id: "0193a0b0-0000-7000-8000-000000000000".into(),
+            phase: CapacityPhase::Measuring,
+            started_at: 1_796_774_400_000,
+            updated_at: 1_796_774_460_000,
+            detail: None,
+            deferred: None,
+            progress: Some(CapacityProgress {
+                step: 3,
+                steps: 7,
+                detail: "validating 524,288 tokens".into(),
+                eta_seconds: Some(420),
+                notice: None,
+            }),
+            before: None,
+            after: None,
+            proposal: None,
+            applies_at_next_start: false,
+        }),
+    };
+    round_trip(
+        &status,
+        json!({
+            "backend": "omlx",
+            "current": {
+                "context_tokens": 262_144,
+                "instances": 2,
+                "automatic": true,
+                "measured_at": 1_796_774_400_000_u64,
+                "reason": "measured on 2026-12-09",
+            },
+            "run": {
+                "run_id": "0193a0b0-0000-7000-8000-000000000000",
+                "phase": "measuring",
+                "started_at": 1_796_774_400_000_u64,
+                "updated_at": 1_796_774_460_000_u64,
+                "progress": {
+                    "step": 3,
+                    "steps": 7,
+                    "detail": "validating 524,288 tokens",
+                    "eta_seconds": 420,
+                },
+                "applies_at_next_start": false,
+            },
+        }),
+    );
+    let result = ServerResult::Capacity(Box::new(status.clone()));
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["type"], "capacity");
+    assert!(matches!(
+        serde_json::from_value::<ServerResult>(value).unwrap(),
+        ServerResult::Capacity(decoded) if *decoded == status
+    ));
+
+    // A run with only the required fields reads.
+    let sparse: CapacityRun = serde_json::from_value(json!({
+        "run_id": "run",
+        "phase": "deferred",
+        "started_at": 1,
+        "updated_at": 2,
+    }))
+    .unwrap();
+    assert_eq!(sparse.phase, CapacityPhase::Deferred);
+    assert!(sparse.phase.is_finished());
+    assert!(!CapacityPhase::Applying.is_finished());
+    assert!(!sparse.applies_at_next_start);
+    let none: CapacityStatus = serde_json::from_value(json!({"backend": "none"})).unwrap();
+    assert_eq!((none.current, none.run), (None, None));
+}
+
+#[test]
+fn engine_status_carries_a_running_probe_and_reads_older_daemons() {
+    let probing = EngineStatus {
+        backend: EngineBackend::LlamaCpp,
+        inhibited: false,
+        process_id: None,
+        activity: None,
+        affected_runs: Vec::new(),
+        gpu_wait: None,
+        probe: Some(Box::new(CapacityRun {
+            run_id: "run-1".into(),
+            phase: CapacityPhase::Measuring,
+            started_at: 1,
+            updated_at: 2,
+            detail: None,
+            deferred: None,
+            progress: None,
+            before: None,
+            after: None,
+            proposal: None,
+            applies_at_next_start: false,
+        })),
+    };
+    let value = serde_json::to_value(&probing).unwrap();
+    assert_eq!(value["probe"]["phase"], "measuring");
+    assert_eq!(
+        serde_json::from_value::<EngineStatus>(value).unwrap(),
+        probing
+    );
+    // No probe is left out, so older clients see the shape they know, and
+    // a daemon from before the field reports none.
+    let idle = EngineStatus {
+        probe: None,
+        ..probing
+    };
+    let value = serde_json::to_value(&idle).unwrap();
+    assert!(value.get("probe").is_none(), "{value}");
+    let older: EngineStatus = serde_json::from_value(json!({
+        "backend": "llama_cpp",
+        "inhibited": false,
+        "process_id": null,
+        "activity": null,
+        "affected_runs": [],
+    }))
+    .unwrap();
+    assert_eq!(older, idle);
+}

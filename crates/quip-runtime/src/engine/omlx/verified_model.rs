@@ -60,8 +60,10 @@ pub(crate) fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path
             .mode(0o700)
             .create(path.parent().unwrap())
             .unwrap();
+        // A daemon test builds the plan again for each start.
         std::fs::OpenOptions::new()
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .write(true)
             .mode(0o600)
             .open(path)

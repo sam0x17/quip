@@ -118,6 +118,7 @@ fn waiting_daemon(paths: &RuntimePaths, wait: &str) -> thread::JoinHandle<()> {
                     activity: None,
                     affected_runs: Vec::new(),
                     gpu_wait: Some(wait.clone()),
+                    probe: None,
                 }),
                 other => panic!("unexpected doctor request {other:?}"),
             };

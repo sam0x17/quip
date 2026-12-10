@@ -1,0 +1,376 @@
+//! What a daemon probe measures with: the Mac and Linux searches over probe
+//! engines of the production plan, sampled from this host.
+//!
+//! A run's probe engines live in `probe-<run>` under the production
+//! engine's lease directory and hold its lease, so production cannot start
+//! beside them. Stopping a probe engine also removes that directory and
+//! releases the lease, which a measurement does before it returns, so
+//! production can launch again whatever the measurement ended with.
+
+use super::process_identity;
+use crate::{
+    RuntimePaths,
+    capacity::{
+        CapacityTarget, InstancePolicy, ProbeEngine,
+        host::{GpuInventory, NvidiaSmi, linux::Fincore},
+        plan::{
+            InstanceCost, OverheadEstimate, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE,
+            QuantizationInputs, VramModel, plan_quantization,
+        },
+        probe::{
+            EngineSpec, LinuxMeasurement, LinuxProbeInputs, LinuxSampler, LoadPrediction,
+            MacMeasurement, MacProbeInputs, MacSampler, MeasureContext, Measured, Measurement,
+            OracleError, ProbeEngines, ProbeImage, RecallSession, RecallSpec, StartedEngine,
+            SystemClock, Watched,
+        },
+        read_report,
+    },
+    engine::{
+        EnginePlan, ProbeGenerations,
+        llama::{LlamaOracle, ProbeRouter},
+        omlx::{OmlxEngine, OmlxOracle},
+    },
+};
+use quip_models::vision::ImageTokenProfile;
+use quip_types::{CapacityProbeRequest, CapacityScope};
+use std::{num::NonZeroU32, path::Path, sync::Arc};
+
+/// A measurement the daemon runs.
+pub(in crate::engine) enum DaemonMeasurement {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "an oMLX probe needs macOS")
+    )]
+    Mac(Box<MacMeasurement<OmlxProbeEngines, MacSampler>>),
+    Linux(Box<LinuxMeasurement<LlamaProbeEngines, LinuxSampler>>),
+    #[cfg(test)]
+    Scripted(super::script::ScriptedMeasurement),
+}
+
+impl Measurement for DaemonMeasurement {
+    async fn measure(&mut self, context: &mut MeasureContext<'_>) -> Measured {
+        match self {
+            Self::Mac(measurement) => measurement.measure(context).await,
+            Self::Linux(measurement) => measurement.measure(context).await,
+            #[cfg(test)]
+            Self::Scripted(measurement) => measurement.measure(context).await,
+        }
+    }
+}
+
+impl DaemonMeasurement {
+    /// The measurement of `target` for `request` with probe engines of
+    /// `plan`. Errors name what this host lacks.
+    pub(in crate::engine) async fn new(
+        plan: Arc<EnginePlan>,
+        paths: &RuntimePaths,
+        run_id: &str,
+        target: &CapacityTarget,
+        request: &CapacityProbeRequest,
+    ) -> Result<Self, String> {
+        let config = plan
+            .disabled_execution(paths)
+            .map_err(|error| error.to_string())?;
+        let seed = seed(run_id);
+        match &*plan {
+            EnginePlan::Omlx(omlx) => {
+                let spec = config.probe_recall_spec(
+                    seed,
+                    Some(ProbeImage::largest(ImageTokenProfile::Qwen4Omlx)),
+                );
+                let instances = match request.scope {
+                    CapacityScope::Full => target.instances,
+                    CapacityScope::ContextOnly => {
+                        InstancePolicy::Pinned(target.resolve(&paths.state).instances)
+                    }
+                };
+                let estimate =
+                    read_report(&paths.state, &target.profile.backend, &target.profile.model)
+                        .ok()
+                        .flatten()
+                        .filter(|report| report.profile.host == target.profile.host)
+                        .and_then(|report| report.memory_model)
+                        .map_or(QWEN4_MAC_INSTANCE_ESTIMATE, |model| InstanceCost {
+                            resident_bytes: model.resident_bytes,
+                            bytes_per_token: model.bytes_per_token,
+                            measured: true,
+                        });
+                let inputs = MacProbeInputs {
+                    memory_bytes: omlx.host_memory_bytes(),
+                    model_limit: omlx.model_limit(),
+                    instances,
+                    estimate,
+                    include_offload: request.include_offload,
+                };
+                let engines = OmlxProbeEngines {
+                    plan: plan.clone(),
+                    paths: paths.clone(),
+                    run_id: run_id.to_owned(),
+                    spec,
+                    probe: None,
+                    engine: None,
+                };
+                mac_measurement(engines, inputs)
+            }
+            EnginePlan::Llama(llama) => {
+                let spec = config.probe_recall_spec(
+                    seed,
+                    Some(ProbeImage::largest(ImageTokenProfile::Qwen4LlamaCpp)),
+                );
+                let (entry, tier) = llama.installed();
+                let candidate = entry.linux_candidate;
+                let overhead = OverheadEstimate::find(
+                    candidate.gguf_architecture,
+                    candidate.backend_source_revision,
+                )
+                .ok_or("Quip has no GPU memory estimate for this model and backend")?;
+                let ladder = quip_models::catalog::linux_ladder(entry);
+                let model = ladder
+                    .iter()
+                    .find(|quant| quant.id == tier.id)
+                    .and_then(|quant| {
+                        VramModel::for_tier(quant, ProjectorPlacement::Pinned, overhead)
+                    })
+                    .ok_or("the installed quantization has no GPU memory model")?;
+                let gpu = crate::engine::llama::probe_gpu_uuid()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let model_limit = target.model_limit.unwrap_or(target.configured);
+                let free_bytes = tokio::task::spawn_blocking({
+                    let gpu = gpu.clone();
+                    move || {
+                        NvidiaSmi::system().free_memory().ok().and_then(|rows| {
+                            rows.into_iter()
+                                .find(|row| row.uuid == gpu)
+                                .and_then(|row| row.free_mib)
+                        })
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(|mib| mib.saturating_mul(1 << 20));
+                let quantizations = free_bytes.map_or_else(Vec::new, |free_bytes| {
+                    plan_quantization(
+                        ladder,
+                        &QuantizationInputs {
+                            free_bytes,
+                            model_limit,
+                            projector: ProjectorPlacement::Pinned,
+                            overhead,
+                        },
+                    )
+                    .candidates
+                });
+                let files = llama.weight_files();
+                let prediction = tokio::task::spawn_blocking(move || {
+                    files.map(|files| LoadPrediction::measure(&Fincore::system(), &files))
+                })
+                .await
+                .ok()
+                .flatten()
+                .ok_or("the verified weights are missing")?;
+                let last_swap_out_bytes =
+                    read_report(&paths.state, &target.profile.backend, &target.profile.model)
+                        .ok()
+                        .flatten()
+                        .and_then(|report| {
+                            report
+                                .steps
+                                .iter()
+                                .rev()
+                                .find_map(|step| step.load.as_ref()?.swap_out_pages)
+                        })
+                        .map(|pages| pages.saturating_mul(4096));
+                let inputs = LinuxProbeInputs {
+                    model,
+                    model_limit,
+                    quantization: tier.id.to_owned(),
+                    quantizations,
+                    prediction,
+                    last_swap_out_bytes,
+                };
+                let engines = LlamaProbeEngines {
+                    plan: plan.clone(),
+                    paths: paths.clone(),
+                    run_id: run_id.to_owned(),
+                    spec,
+                    probe: None,
+                    router: None,
+                };
+                Ok(Self::Linux(Box::new(LinuxMeasurement::new(
+                    engines,
+                    LinuxSampler::system(gpu, Arc::new(SystemClock::new())),
+                    Arc::new(SystemClock::new()),
+                    inputs,
+                ))))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_measurement(
+    engines: OmlxProbeEngines,
+    inputs: MacProbeInputs,
+) -> Result<DaemonMeasurement, String> {
+    Ok(DaemonMeasurement::Mac(Box::new(MacMeasurement::new(
+        engines,
+        MacSampler::system(Arc::new(SystemClock::new())),
+        Arc::new(SystemClock::new()),
+        inputs,
+    ))))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mac_measurement(_: OmlxProbeEngines, _: MacProbeInputs) -> Result<DaemonMeasurement, String> {
+    Err("an oMLX probe needs macOS".into())
+}
+
+/// The filler's seed from the run ID (FNV-1a).
+fn seed(run_id: &str) -> u64 {
+    run_id.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// What crash recovery needs to stop probe engine `pid` in `probe`.
+pub(super) fn engine_identity(pid: u32, probe: &Path) -> Option<ProbeEngine> {
+    let (start_time, executable) = process_identity(pid)?;
+    Some(ProbeEngine {
+        pid,
+        start_time,
+        executable,
+        generation: probe.to_owned(),
+    })
+}
+
+fn backend(error: impl std::fmt::Display) -> OracleError {
+    OracleError::Backend(error.to_string())
+}
+
+/// oMLX probe engines of the production plan, one at a time.
+pub(in crate::engine) struct OmlxProbeEngines {
+    plan: Arc<EnginePlan>,
+    paths: RuntimePaths,
+    run_id: String,
+    spec: RecallSpec,
+    probe: Option<ProbeGenerations>,
+    engine: Option<OmlxEngine>,
+}
+
+impl ProbeEngines for OmlxProbeEngines {
+    type Session = RecallSession<OmlxOracle>;
+
+    async fn start(
+        &mut self,
+        spec: EngineSpec,
+    ) -> Result<StartedEngine<Self::Session>, OracleError> {
+        let EnginePlan::Omlx(plan) = &*self.plan else {
+            return Err(OracleError::Backend("not an oMLX engine".into()));
+        };
+        if self.probe.is_none() {
+            self.probe = Some(
+                plan.begin_probe(&self.paths, &self.run_id)
+                    .map_err(backend)?,
+            );
+        }
+        let probe = self.probe.as_ref().expect("probe directory");
+        let engine = plan
+            .start_probe_with_offload(
+                probe,
+                NonZeroU32::new(spec.instances).unwrap_or(NonZeroU32::MIN),
+                u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
+                spec.ple_ssd_offload,
+            )
+            .await
+            .map_err(backend)?;
+        let oracle = OmlxOracle::new(&engine).map_err(backend)?;
+        let pid = engine.pid();
+        let identity = engine_identity(pid, probe.directory());
+        self.engine = Some(engine);
+        Ok(StartedEngine {
+            session: RecallSession::new(oracle, self.spec.clone()),
+            identity,
+            processes: Watched {
+                engine: Some(pid),
+                worker: None,
+            },
+        })
+    }
+
+    async fn stop(&mut self) {
+        if let Some(mut engine) = self.engine.take()
+            && let Err(error) = engine.stop(true).await
+        {
+            eprintln!("quip: could not stop the oMLX probe engine: {error}");
+        }
+        if let Some(probe) = self.probe.take()
+            && let Err(error) = probe.finish()
+        {
+            eprintln!("quip: could not remove the oMLX probe directory: {error}");
+        }
+    }
+}
+
+/// llama.cpp probe routers of the production plan, one at a time.
+pub(in crate::engine) struct LlamaProbeEngines {
+    plan: Arc<EnginePlan>,
+    paths: RuntimePaths,
+    run_id: String,
+    spec: RecallSpec,
+    probe: Option<ProbeGenerations>,
+    router: Option<ProbeRouter>,
+}
+
+impl ProbeEngines for LlamaProbeEngines {
+    type Session = RecallSession<LlamaOracle>;
+
+    async fn start(
+        &mut self,
+        spec: EngineSpec,
+    ) -> Result<StartedEngine<Self::Session>, OracleError> {
+        let EnginePlan::Llama(plan) = &*self.plan else {
+            return Err(OracleError::Backend("not a llama.cpp engine".into()));
+        };
+        if self.probe.is_none() {
+            self.probe = Some(
+                plan.begin_probe(&self.paths, &self.run_id)
+                    .map_err(backend)?,
+            );
+        }
+        let probe = self.probe.as_ref().expect("probe directory");
+        let router = plan
+            .start_probe(
+                probe,
+                u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
+            )
+            .await
+            .map_err(backend)?;
+        let oracle = router.oracle().map_err(backend)?;
+        let pid = router.pid();
+        let identity = engine_identity(pid, probe.directory());
+        self.router = Some(router);
+        Ok(StartedEngine {
+            session: RecallSession::new(oracle, self.spec.clone()),
+            identity,
+            processes: Watched {
+                engine: Some(pid),
+                worker: None,
+            },
+        })
+    }
+
+    async fn stop(&mut self) {
+        if let Some(mut router) = self.router.take()
+            && let Err(error) = router.stop().await
+        {
+            eprintln!("quip: could not stop the llama.cpp probe router: {error}");
+        }
+        if let Some(probe) = self.probe.take()
+            && let Err(error) = probe.finish()
+        {
+            eprintln!("quip: could not remove the llama.cpp probe directory: {error}");
+        }
+    }
+}

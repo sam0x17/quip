@@ -32,6 +32,11 @@ use tokio::{
     task::{Id, JoinError, JoinSet},
 };
 
+/// Why a turn or summary waits while a capacity probe holds dispatch. The
+/// phrase "retry the same command ID" makes clients retry it.
+pub(crate) const PROBE_HOLD: &str =
+    "a hardware probe is waiting for running work to finish; retry the same command ID";
+
 /// Explicit endpoint configuration for development and externally managed engines.
 /// Managed settings and service ownership are added above this layer.
 #[derive(Clone)]
@@ -63,6 +68,9 @@ pub struct ExecutionConfig {
     /// configured limit at startup. Managed engines resolve their own at
     /// each launch.
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
+    /// What a managed launch applied, for `capacity/applied.json`. Only a
+    /// launched generation has one.
+    pub(crate) launched: Option<crate::capacity::AppliedCapacity>,
 }
 
 impl ExecutionConfig {
@@ -175,6 +183,7 @@ impl ExecutionConfig {
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
+            launched: None,
         })
     }
 
@@ -337,6 +346,21 @@ impl Supervisor {
 
     pub fn has_owners(&self) -> bool {
         !self.active.is_empty() || self.has_tasks()
+    }
+
+    /// Turns and summaries that use the engine, which a capacity probe's
+    /// drain waits for.
+    pub fn engine_owners(&self) -> usize {
+        self.active.len() + self.branch_summaries.len()
+    }
+
+    /// A capacity probe holds new turns, goal continuations, agent turns
+    /// and summaries until it ends.
+    pub(crate) fn dispatch_closed(&self) -> bool {
+        self.config
+            .engine_routes
+            .as_ref()
+            .is_some_and(|routes| routes.dispatch_closed())
     }
 
     fn at_active_work_limit(&self) -> bool {
@@ -640,6 +664,9 @@ impl Supervisor {
                 ErrorCode::Busy,
                 "active-run limit reached; retry the same command ID",
             ));
+        }
+        if self.dispatch_closed() {
+            return Err(protocol(ErrorCode::Busy, PROBE_HOLD));
         }
         if let Command::ResumeRun { run_id, .. } = &request.command
             && self.active.contains_key(run_id)

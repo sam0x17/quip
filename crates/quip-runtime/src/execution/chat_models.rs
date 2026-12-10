@@ -47,6 +47,29 @@ impl ExecutionConfig {
     /// instructions, skill indexes, browser and MCP tools add to this per
     /// chat; a turn whose ceiling cannot hold them stops with a message
     /// naming a size that can.
+    /// The production request shape a capacity probe's prompts take: the
+    /// base and custom prompts and the native and coordinated-agent tool
+    /// schemas, with the filler `seed` and `image`.
+    pub(crate) fn probe_recall_spec(
+        &self,
+        seed: u64,
+        image: Option<crate::capacity::probe::ProbeImage>,
+    ) -> crate::capacity::probe::RecallSpec {
+        let mut tools = NativeTools::new().definitions();
+        tools.extend(coordinated_tool_definitions());
+        let mut system = self.base_system_prompt.clone();
+        if !self.custom_system_prompt.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&self.custom_system_prompt);
+        }
+        crate::capacity::probe::RecallSpec {
+            system,
+            tools,
+            seed,
+            image,
+        }
+    }
+
     fn fixed_context_estimate(&self, tools: &NativeTools) -> u64 {
         let mut definitions = tools.definitions();
         definitions.extend(coordinated_tool_definitions());

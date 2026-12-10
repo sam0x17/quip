@@ -1,0 +1,1222 @@
+//! A daemon with a managed oMLX engine (the mock server, whose inference
+//! goes to an in-test model server) and scripted probe measurements, in
+//! private state and config directories whose paths hold spaces, without
+//! `HOME`. Design section 9.3.
+
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+use super::script::{ProbeScript, ScriptedResult};
+use crate::{
+    Client, RuntimeError, RuntimePaths,
+    capacity::{
+        CapacityProfile, CapacityReceipt,
+        host::{HostFacts, MacFacts, PlatformFacts},
+        read_applied, read_capacity_history, read_probe_run, write_receipt,
+    },
+    engine::{
+        controller::{INHIBITED, INTENT_FILE},
+        omlx::{ManagedOmlxPlan, tests::mock_python},
+    },
+    server::{ServeOptions, serve_with_options},
+    settings::{ManagedOmlxSettings, filesystem::Directory},
+};
+use quip_types::*;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    fs,
+    future::Future,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
+
+const MODEL_LIMIT: u64 = 1_048_576;
+// 2026-12-09T00:00:00Z
+const MEASURED_AT: TimestampMs = 1_796_774_400_000;
+
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), future)
+        .await
+        .expect("bounded test step timed out")
+}
+
+fn m5_max() -> HostFacts {
+    HostFacts {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        platform: PlatformFacts::Mac(MacFacts {
+            model: Some("Mac17,6".into()),
+            chip: Some("Apple M5 Max".into()),
+            memory_bytes: Some(256 << 30),
+            os_version: Some("27.2.1".into()),
+            wired_limit_mb: Some(229_376),
+            translated: false,
+        }),
+    }
+}
+
+struct Daemon {
+    shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<crate::Result<()>>,
+}
+
+struct Harness {
+    _root: tempfile::TempDir,
+    paths: RuntimePaths,
+    python: PathBuf,
+    cwd: PathBuf,
+    script: Arc<ProbeScript>,
+    profile: CapacityProfile,
+    daemon: Option<Daemon>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(mut daemon) = self.daemon.take() {
+            let _ = daemon.shutdown.take().map(|shutdown| shutdown.send(()));
+            daemon.task.abort();
+        }
+        // A probe engine a test left running holds nothing but its sleep.
+        if let Some(pid) = self.script.engine()
+            && let Some(group) = rustix::process::Pid::from_raw(pid as i32)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+impl Harness {
+    /// Private directories with spaces in their paths, a mock oMLX whose
+    /// instance count is automatic, and probes that report `result` once
+    /// released.
+    fn new(result: Option<ScriptedResult>) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let (state, config) = (private("state dir"), private("config dir"));
+        let python = private("python dir");
+        let cwd = private("project with spaces");
+        fs::write(
+            cwd.join("notes.txt"),
+            "the tool result survives the probe\n",
+        )
+        .unwrap();
+        let paths = RuntimePaths::new(state, config).unwrap();
+        let profile = Self::plan_in(&paths, &python)
+            .capacity_target()
+            .unwrap()
+            .profile;
+        Self {
+            _root: root,
+            paths,
+            python,
+            cwd,
+            script: ProbeScript::new(result),
+            profile,
+            daemon: None,
+        }
+    }
+
+    fn plan_in(paths: &RuntimePaths, python: &Path) -> ManagedOmlxPlan {
+        let managed = ManagedOmlxSettings::new(mock_python(python));
+        ManagedOmlxPlan::fixture(managed, &paths.config, 256 << 30)
+            .with_host(Arc::new(m5_max))
+            .with_exec_helper(std::env::current_exe().unwrap())
+    }
+
+    /// Save a measurement of `tokens` with `instances` instances.
+    fn measure(&self, instances: u32, tokens: u64) {
+        let profile = CapacityProfile {
+            instances,
+            ..self.profile.clone()
+        };
+        write_receipt(
+            &self.paths.state,
+            &CapacityReceipt::new(profile, tokens, MEASURED_AT, "fixture probe"),
+        )
+        .unwrap();
+    }
+
+    /// Start and stop a daemon once, so the state directory is Quip's
+    /// before a test writes into it.
+    async fn initialize(&mut self) {
+        drop(self.start().await);
+        self.stop().await;
+    }
+
+    fn inhibit(&self) {
+        Directory::open(&self.paths.state)
+            .unwrap()
+            .unwrap()
+            .write(INTENT_FILE, INHIBITED, || Ok(()))
+            .unwrap();
+    }
+
+    fn receipt(&self) -> Option<CapacityReceipt> {
+        crate::capacity::current_receipt(&self.paths.state, &self.profile)
+    }
+
+    /// Start the daemon, retrying while a crashed one still releases the
+    /// state lock, and connect.
+    async fn start(&mut self) -> Client {
+        assert!(self.daemon.is_none());
+        bounded(async {
+            loop {
+                let (shutdown, receiver) = oneshot::channel();
+                let options = ServeOptions {
+                    managed_omlx: Some(Self::plan_in(&self.paths, &self.python)),
+                    probe_script: Some(self.script.clone()),
+                    ..ServeOptions::default()
+                };
+                let paths = self.paths.clone();
+                let task = tokio::spawn(async move {
+                    serve_with_options(paths, options, async {
+                        let _ = receiver.await;
+                    })
+                    .await
+                });
+                loop {
+                    match Client::connect(&self.paths).await {
+                        Ok(client) => {
+                            self.daemon = Some(Daemon {
+                                shutdown: Some(shutdown),
+                                task,
+                            });
+                            return client;
+                        }
+                        Err(RuntimeError::Io(_)) if !task.is_finished() => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) if !task.is_finished() => panic!("connect: {error}"),
+                        Err(_) => break,
+                    }
+                }
+                let ended = task.await.unwrap();
+                assert!(
+                    ended
+                        .as_ref()
+                        .is_err_and(|error| error.to_string().contains("lock")),
+                    "the daemon exited before accepting clients: {ended:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+    }
+
+    async fn stop(&mut self) {
+        let mut daemon = self.daemon.take().unwrap();
+        daemon.shutdown.take().unwrap().send(()).unwrap();
+        bounded(daemon.task).await.unwrap().unwrap();
+    }
+
+    /// End the daemon as a crash does: nothing it would clean up at a stop
+    /// runs, so a probe engine is left behind.
+    async fn crash(&mut self) {
+        let daemon = self.daemon.take().unwrap();
+        daemon.task.abort();
+        let _ = daemon.task.await;
+    }
+
+    fn generations(&self) -> BTreeSet<PathBuf> {
+        let Ok(entries) = fs::read_dir(self.paths.state.join("managed-omlx")) else {
+            return BTreeSet::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("generation-")
+            })
+            .collect()
+    }
+
+    /// The generation staged most recently.
+    fn newest_generation(&self) -> PathBuf {
+        self.generations()
+            .into_iter()
+            .max_by_key(|path| fs::metadata(path).unwrap().modified().unwrap())
+            .expect("a staged generation")
+    }
+
+    fn probe_directories(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.paths.state.join("managed-omlx"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with("probe-")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn session(&self, client: &mut Client) -> Session {
+        let environment = crate::EnvironmentStore::open(&self.paths.state)
+            .unwrap()
+            .save(vec![
+                (OsString::from("SHELL"), OsString::from("/bin/sh")),
+                (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            ])
+            .unwrap();
+        let response = ask(
+            client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: self.cwd.to_str().unwrap().into(),
+                name: "probe fixture".into(),
+                environment: Some(environment),
+            }))),
+        )
+        .await
+        .unwrap();
+        let ServerResult::Command(outcome) = response else {
+            panic!("expected a command receipt");
+        };
+        let CommandResult::Session(session) = outcome.result else {
+            panic!("expected a session");
+        };
+        session
+    }
+}
+
+/// The aliases and context windows a staged generation names, and its
+/// sampling defaults.
+fn staged(generation: &Path) -> (usize, BTreeSet<u64>, (u64, u64)) {
+    let read = |name: &str| {
+        serde_json::from_slice::<Value>(&fs::read(generation.join(name)).unwrap()).unwrap()
+    };
+    let models = read("model_settings.json");
+    let models = models["models"].as_object().unwrap().values();
+    let aliases = models.clone().count();
+    let windows = models
+        .map(|model| model["max_context_window"].as_u64().unwrap())
+        .collect();
+    let sampling = &read("settings.json")["sampling"];
+    (
+        aliases,
+        windows,
+        (
+            sampling["max_context_window"].as_u64().unwrap(),
+            sampling["max_tokens"].as_u64().unwrap(),
+        ),
+    )
+}
+
+async fn ask(client: &mut Client, action: ClientAction) -> Result<ServerResult, ProtocolError> {
+    match bounded(client.request(action)).await {
+        Ok(result) => Ok(result),
+        Err(RuntimeError::Remote(error)) => Err(error),
+        Err(error) => panic!("request failed: {error}"),
+    }
+}
+
+async fn capacity(client: &mut Client, command: CapacityCommand) -> CapacityStatus {
+    match ask(client, ClientAction::Capacity(Box::new(command))).await {
+        Ok(ServerResult::Capacity(status)) => *status,
+        other => panic!("expected capacity status, got {other:?}"),
+    }
+}
+
+async fn engine(
+    client: &mut Client,
+    command: EngineCommand,
+) -> Result<EngineStatus, ProtocolError> {
+    ask(client, ClientAction::Engine(command))
+        .await
+        .map(|result| {
+            let ServerResult::Engine(status) = result else {
+                panic!("expected engine status");
+            };
+            status
+        })
+}
+
+fn start(start: CapacityStart) -> CapacityCommand {
+    CapacityCommand::Start(CapacityProbeRequest {
+        start,
+        ..CapacityProbeRequest::default()
+    })
+}
+
+/// The run once `done` holds for it.
+async fn run_until(client: &mut Client, done: impl Fn(&CapacityRun) -> bool) -> CapacityRun {
+    bounded(async {
+        loop {
+            if let Some(run) = capacity(client, CapacityCommand::Status).await.run
+                && done(&run)
+            {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+async fn finished(client: &mut Client) -> CapacityRun {
+    run_until(client, |run| run.phase.is_finished()).await
+}
+
+async fn chat_limit(client: &mut Client, session: &Session) -> u64 {
+    let Ok(ServerResult::ChatModels(state)) = ask(
+        client,
+        ClientAction::GetChatModels {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected chat models");
+    };
+    state.context_limit
+}
+
+fn alive(pid: u32) -> bool {
+    super::process_identity(pid).is_some()
+}
+
+fn begin_turn(session: &Session) -> CommandRequest {
+    CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        expected_revision: 0,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "Read notes.txt and report it."),
+    })
+}
+
+fn turn_run(result: Result<ServerResult, ProtocolError>) -> Run {
+    let Ok(ServerResult::Command(outcome)) = result else {
+        panic!("expected a turn receipt, got {result:?}");
+    };
+    let CommandResult::Run(run) = outcome.result else {
+        panic!("expected a run");
+    };
+    run
+}
+
+async fn get_run(client: &mut Client, id: RunId) -> Run {
+    let Ok(ServerResult::Run(run)) = ask(client, ClientAction::GetRun { run_id: id }).await else {
+        panic!("expected a run");
+    };
+    run
+}
+
+async fn settled(client: &mut Client, id: RunId) -> Run {
+    bounded(async {
+        loop {
+            let run = get_run(client, id).await;
+            if !matches!(run.state, RunState::Running | RunState::Waiting) {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+async fn phase(client: &mut Client, id: RunId) -> Option<TurnPhase> {
+    let Ok(ServerResult::TurnPreview(preview)) = ask(
+        client,
+        ClientAction::GetTurnPreview {
+            run_id: id,
+            after: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected a turn preview");
+    };
+    preview.map(|preview| preview.phase)
+}
+
+/// The test's model server, which the mock oMLX forwards inference to.
+struct Upstream(TcpListener);
+
+impl Upstream {
+    async fn start(harness: &Harness) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        fs::write(
+            harness.python.join("upstream"),
+            listener.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        Self(listener)
+    }
+
+    /// The next chat request, answering token counts on the way.
+    async fn chat(&self) -> (TcpStream, Value) {
+        bounded(async {
+            loop {
+                let (stream, _) = self.0.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let mut stream = stream.into_inner();
+                if path == "/v1/tokenize" {
+                    reply(
+                        &mut stream,
+                        "application/json",
+                        r#"{"count":1,"tokens":[1]}"#,
+                    )
+                    .await;
+                    continue;
+                }
+                return (stream, serde_json::from_slice(&body).unwrap());
+            }
+        })
+        .await
+    }
+}
+
+fn delta(value: Value, finish: Value) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"choices":[{"index":0,"delta":value,"finish_reason":finish}]})
+    )
+}
+
+fn tool_call(id: &str, name: &str, arguments: Value) -> String {
+    delta(
+        json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}),
+        json!("tool_calls"),
+    ) + "data: [DONE]\n\n"
+}
+
+fn answer(text: &str) -> String {
+    delta(json!({ "content": text }), json!("stop")) + "data: [DONE]\n\n"
+}
+
+async fn reply(stream: &mut TcpStream, content_type: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+}
+
+async fn sse(stream: &mut TcpStream, body: &str) {
+    reply(stream, "text/event-stream", body).await;
+}
+
+fn has_tool_result(request: &Value) -> bool {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("the tool result survives the probe"))
+        })
+}
+
+const RESULT_262K: ScriptedResult = ScriptedResult {
+    context_tokens: 262_144,
+    instances: 1,
+};
+
+/// Setup's flow on an idle daemon: the receipt is written, production
+/// relaunches with it and records it in `applied.json`, chats see the new
+/// limit without a daemon restart, and the history records the change.
+#[tokio::test]
+async fn an_idle_probe_applies_its_receipt_without_a_daemon_restart() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.script.release();
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    assert_eq!(chat_limit(&mut client, &session).await, MODEL_LIMIT);
+    let first = harness.newest_generation();
+    assert_eq!(staged(&first).1, [MODEL_LIMIT].into());
+
+    let started = capacity(&mut client, start(CapacityStart::Idle)).await;
+    assert_eq!(
+        started.current.as_ref().unwrap().context_tokens,
+        MODEL_LIMIT
+    );
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    assert_eq!(run.run_id, started.run.unwrap().run_id);
+    assert_eq!(run.before.as_ref().unwrap().context_tokens, MODEL_LIMIT);
+    assert_eq!(run.after.as_ref().unwrap().context_tokens, 262_144);
+    assert!(!run.applies_at_next_start);
+
+    let receipt = harness.receipt().expect("the probe's receipt");
+    assert_eq!(receipt.context_tokens, 262_144);
+    let generation = harness.newest_generation();
+    assert_ne!(generation, first);
+    assert_eq!(
+        staged(&generation),
+        (1, [262_144].into(), (262_144, 32_768))
+    );
+    let applied = read_applied(&harness.paths.state).unwrap().unwrap();
+    assert_eq!(applied.receipt_digest, Some(receipt.digest()));
+    assert_eq!((applied.context_tokens, applied.instances), (262_144, 1));
+    assert_eq!(chat_limit(&mut client, &session).await, 262_144);
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(status.current.unwrap().context_tokens, 262_144);
+    assert!(
+        engine(&mut client, EngineCommand::Status)
+            .await
+            .unwrap()
+            .process_id
+            .is_some()
+    );
+    assert!(harness.probe_directories().is_empty());
+
+    let history = read_capacity_history(&harness.paths.state)
+        .unwrap()
+        .unwrap();
+    let [event] = history.events.as_slice() else {
+        panic!("one history entry: {history:?}");
+    };
+    assert_eq!(event.run_id, run.run_id);
+    assert_eq!(event.before.as_ref().unwrap().context_tokens, MODEL_LIMIT);
+    assert_eq!(event.after.context_tokens, 262_144);
+    harness.stop().await;
+}
+
+/// `TurnBoundary` lets a running turn finish, tool call and later request
+/// included, while new turns wait behind the barrier; the probe then runs
+/// and the waiting turn is accepted afterward.
+#[tokio::test]
+async fn a_turn_boundary_probe_lets_running_turns_finish_and_holds_new_ones() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    let other = harness.session(&mut client).await;
+    let running = turn_run(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(begin_turn(&session))),
+        )
+        .await,
+    );
+    let (mut stream, _) = upstream.chat().await;
+
+    capacity(&mut client, start(CapacityStart::TurnBoundary)).await;
+    run_until(&mut client, |run| run.phase == CapacityPhase::Pending).await;
+    // A new turn waits behind the barrier; the client retries it.
+    let held = begin_turn(&other);
+    let refused = ask(&mut client, ClientAction::StartTurn(Box::new(held.clone()))).await;
+    let Err(error) = refused else {
+        panic!("a new turn waits during the drain: {refused:?}");
+    };
+    assert_eq!(error.code, ErrorCode::Busy);
+    assert!(
+        error.message.contains("retry the same command ID"),
+        "{error:?}"
+    );
+
+    // The running turn's tool call and next request go on.
+    sse(
+        &mut stream,
+        &tool_call("read-1", "read", json!({"path": "notes.txt"})),
+    )
+    .await;
+    let (mut stream, second) = upstream.chat().await;
+    assert!(has_tool_result(&second));
+    assert_eq!(
+        capacity(&mut client, CapacityCommand::Status)
+            .await
+            .run
+            .unwrap()
+            .phase,
+        CapacityPhase::Pending
+    );
+    sse(&mut stream, &answer("Done.")).await;
+    let run = settled(&mut client, running.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+
+    // The probe starts once the turn has finished, then dispatch reopens.
+    let engine_pid = harness.script.measuring().await;
+    assert!(alive(engine_pid));
+    harness.script.release();
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
+    let accepted = turn_run(ask(&mut client, ClientAction::StartTurn(Box::new(held))).await);
+    let (mut stream, request) = upstream.chat().await;
+    assert_eq!(request["max_tokens"], 32_768);
+    sse(&mut stream, &answer("Done.")).await;
+    assert_eq!(
+        settled(&mut client, accepted.id).await.state,
+        RunState::Completed
+    );
+    harness.stop().await;
+}
+
+async fn goal(client: &mut Client, session: &Session, id: GoalId) -> GoalView {
+    let Ok(ServerResult::Goal(Some(view))) = ask(
+        client,
+        ClientAction::GetGoal {
+            session_id: session.id,
+            goal_id: Some(id),
+        },
+    )
+    .await
+    else {
+        panic!("expected a goal view");
+    };
+    *view
+}
+
+/// The goal once its attempt has ended with `status`.
+async fn goal_settled(
+    client: &mut Client,
+    session: &Session,
+    id: GoalId,
+    status: GoalStatusKind,
+) -> GoalView {
+    bounded(async {
+        loop {
+            let view = goal(client, session, id).await;
+            if view.record.checkpoint.status == status && view.record.checkpoint.attempt.is_none() {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+/// A goal's running attempt is a running turn to `TurnBoundary`: it
+/// finishes, and the continuation that comes due during the probe is not
+/// claimed until the probe ends. Nothing is revoked, and the held time is
+/// not charged as an attempt without progress.
+#[tokio::test]
+async fn a_turn_boundary_probe_holds_goal_continuations_without_charging_them() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    let request = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: "Summarize notes.txt.".into(),
+                criteria: vec!["Cover the fixture's result.".into()],
+            },
+        },
+    };
+    let id = GoalId(request.id.0);
+    let Ok(ServerResult::GoalCommand(_)) =
+        ask(&mut client, ClientAction::GoalCommand(Box::new(request))).await
+    else {
+        panic!("expected a goal receipt");
+    };
+    let (mut stream, first) = upstream.chat().await;
+    assert!(first.to_string().contains("Cover the fixture's result."));
+
+    capacity(&mut client, start(CapacityStart::TurnBoundary)).await;
+    run_until(&mut client, |run| run.phase == CapacityPhase::Pending).await;
+    sse(&mut stream, &answer("All done.")).await;
+    let waiting = goal_settled(&mut client, &session, id, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    let due = waiting.work_items[0].eligible_at.expect("a retry time");
+
+    // The probe runs once the attempt has ended; the continuation comes due
+    // while it measures and stays unclaimed.
+    harness.script.measuring().await;
+    while crate::now_ms() <= due {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = goal(&mut client, &session, id).await;
+    assert!(held.record.checkpoint.attempt.is_none(), "{held:?}");
+    assert_eq!(held.record.checkpoint.status, GoalStatusKind::Waiting);
+    assert_eq!(held.work_items[0].consecutive_unchanged, 1);
+
+    harness.script.release();
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
+    let (mut stream, continuation) = upstream.chat().await;
+    assert_eq!(continuation["max_tokens"], 32_768);
+    sse(&mut stream, &answer("The work is finished.")).await;
+    let waiting = goal_settled(&mut client, &session, id, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 2);
+    harness.stop().await;
+}
+
+/// `RequestBoundary` takes the engine at once: a running turn's next
+/// request waits as `WaitingForModel`, then continues against the new limit
+/// with its tool result. A turn cancelled while it waits pauses.
+#[tokio::test]
+async fn a_request_boundary_probe_holds_the_next_request_until_production_is_back() {
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 131_072,
+        instances: 1,
+    }));
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    let other = harness.session(&mut client).await;
+    let running = turn_run(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(begin_turn(&session))),
+        )
+        .await,
+    );
+    let (mut stream, first) = upstream.chat().await;
+    assert_eq!(first["max_tokens"], 32_768);
+
+    capacity(&mut client, start(CapacityStart::RequestBoundary)).await;
+    // The request in flight finishes before production stops.
+    sse(
+        &mut stream,
+        &tool_call("read-1", "read", json!({"path": "notes.txt"})),
+    )
+    .await;
+    harness.script.measuring().await;
+    bounded(async {
+        while phase(&mut client, running.id).await != Some(TurnPhase::WaitingForModel) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!(status.process_id, None);
+    assert_eq!(status.probe.unwrap().phase, CapacityPhase::Measuring);
+
+    // A second turn that is cancelled while it waits pauses.
+    let cancelled = turn_run(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(begin_turn(&other))),
+        )
+        .await,
+    );
+    bounded(async {
+        while phase(&mut client, cancelled.id).await != Some(TurnPhase::WaitingForModel) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    ask(
+        &mut client,
+        ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
+            lease: cancelled.lease(),
+        }))),
+    )
+    .await
+    .unwrap();
+    let paused = settled(&mut client, cancelled.id).await;
+    assert_eq!(paused.state, RunState::Paused, "{:?}", paused.reason);
+
+    harness.script.release();
+    let (mut stream, second) = upstream.chat().await;
+    assert!(has_tool_result(&second));
+    assert_eq!(second["max_tokens"], 16_384);
+    sse(&mut stream, &answer("Done.")).await;
+    let run = settled(&mut client, running.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
+    assert_eq!(chat_limit(&mut client, &session).await, 131_072);
+    harness.stop().await;
+}
+
+/// A drain that outlasts the wait defers the run and changes nothing; a
+/// second start meanwhile reports the run that is pending.
+#[tokio::test]
+async fn a_probe_that_cannot_drain_defers_and_a_second_start_reports_it() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.script.release();
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    let running = turn_run(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(begin_turn(&session))),
+        )
+        .await,
+    );
+    let (mut stream, _) = upstream.chat().await;
+    let process = engine(&mut client, EngineCommand::Status)
+        .await
+        .unwrap()
+        .process_id;
+    let generations = harness.generations();
+
+    let first = capacity(
+        &mut client,
+        CapacityCommand::Start(CapacityProbeRequest {
+            wait_seconds: Some(1),
+            ..CapacityProbeRequest::default()
+        }),
+    )
+    .await
+    .run
+    .unwrap();
+    let second = capacity(&mut client, start(CapacityStart::Idle))
+        .await
+        .run
+        .unwrap();
+    assert_eq!(second.run_id, first.run_id);
+
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Deferred, "{run:?}");
+    assert_eq!(run.deferred.as_deref(), Some("busy"));
+    assert!(harness.receipt().is_none());
+    assert_eq!(harness.generations(), generations);
+    assert_eq!(
+        engine(&mut client, EngineCommand::Status)
+            .await
+            .unwrap()
+            .process_id,
+        process
+    );
+    sse(&mut stream, &answer("Done.")).await;
+    assert_eq!(
+        settled(&mut client, running.id).await.state,
+        RunState::Completed
+    );
+    harness.stop().await;
+}
+
+/// Cancelling a pending or measuring probe, or a measurement that fails,
+/// keeps the receipt that was in place and brings production back with
+/// it; the probe engine's process group is gone.
+#[tokio::test]
+async fn an_ended_probe_restores_the_old_receipt_and_production() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.initialize().await;
+    harness.measure(1, 524_288);
+    let previous = harness.receipt().unwrap();
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+
+    // Pending.
+    let running = turn_run(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(begin_turn(&session))),
+        )
+        .await,
+    );
+    let (mut stream, _) = upstream.chat().await;
+    capacity(&mut client, start(CapacityStart::TurnBoundary)).await;
+    run_until(&mut client, |run| run.phase == CapacityPhase::Pending).await;
+    capacity(&mut client, CapacityCommand::Cancel).await;
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Cancelled);
+    sse(&mut stream, &answer("Done.")).await;
+    settled(&mut client, running.id).await;
+
+    // Measuring.
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let pid = harness.script.measuring().await;
+    let measuring = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!(measuring.probe.unwrap().phase, CapacityPhase::Measuring);
+    assert_eq!(
+        read_probe_run(&harness.paths.state)
+            .unwrap()
+            .unwrap()
+            .engine
+            .unwrap()
+            .pid,
+        pid
+    );
+    capacity(&mut client, CapacityCommand::Cancel).await;
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Cancelled, "{run:?}");
+    assert!(!alive(pid));
+
+    // A failed measurement.
+    harness.script.set_result(None);
+    harness.script.release();
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Failed);
+
+    assert_eq!(harness.receipt(), Some(previous));
+    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
+    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    assert!(
+        engine(&mut client, EngineCommand::Status)
+            .await
+            .unwrap()
+            .process_id
+            .is_some()
+    );
+    assert!(harness.probe_directories().is_empty());
+    harness.stop().await;
+}
+
+/// A receipt-only apply that changes the automatic instance count stages
+/// two aliases; a launch that fails with the new receipt puts the previous
+/// one back and relaunches with one.
+#[tokio::test]
+async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 262_144,
+        instances: 2,
+    }));
+    harness.script.release();
+    let mut client = harness.start().await;
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    assert_eq!(run.after.unwrap().instances, 2);
+    assert_eq!(
+        staged(&harness.newest_generation()),
+        (2, [262_144].into(), (262_144, 32_768))
+    );
+    let applied = read_applied(&harness.paths.state).unwrap().unwrap();
+    assert_eq!(applied.instances, 2);
+    let two = harness.receipt().unwrap();
+
+    // The next production launch fails once.
+    harness.script.set_result(Some(ScriptedResult {
+        context_tokens: 131_072,
+        instances: 1,
+    }));
+    fs::write(harness.python.join("fail-launches"), "1").unwrap();
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Failed, "{run:?}");
+    assert!(
+        run.detail
+            .as_deref()
+            .unwrap()
+            .contains("previous limits are restored"),
+        "{run:?}"
+    );
+    assert_eq!(harness.receipt(), Some(two));
+    assert_eq!(
+        staged(&harness.newest_generation()),
+        (2, [262_144].into(), (262_144, 32_768))
+    );
+    assert!(
+        engine(&mut client, EngineCommand::Status)
+            .await
+            .unwrap()
+            .process_id
+            .is_some()
+    );
+    harness.stop().await;
+}
+
+/// `quip engine stop` and `quip stop` during a probe end it within the
+/// bound; engine status is answered while it measures.
+#[tokio::test]
+async fn stopping_the_engine_or_the_daemon_ends_a_probe_within_the_bound() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    let mut client = harness.start().await;
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let pid = harness.script.measuring().await;
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!(
+        status.probe.as_ref().unwrap().phase,
+        CapacityPhase::Measuring
+    );
+    let refused = engine(&mut client, EngineCommand::Restart { force: false })
+        .await
+        .unwrap_err();
+    assert!(refused.message.contains("capacity probe"), "{refused:?}");
+
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(30),
+        engine(&mut client, EngineCommand::Stop { force: false }),
+    )
+    .await
+    .expect("engine stop within the bound")
+    .unwrap();
+    assert!(stopped.inhibited);
+    assert_eq!(stopped.process_id, None);
+    assert!(!alive(pid));
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Cancelled);
+    assert!(harness.receipt().is_none());
+
+    // A daemon stop during the next probe.
+    engine(&mut client, EngineCommand::Start).await.unwrap();
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let pid = harness.script.measuring().await;
+    let generations = harness.generations();
+    let status = crate::lifecycle::lifecycle_status(&mut client)
+        .await
+        .unwrap();
+    let ticket = ShutdownTicket::new(&status, false);
+    let prepared = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::lifecycle::prepare_shutdown(&mut client, &ticket),
+    )
+    .await
+    .expect("prepare within the bound")
+    .unwrap();
+    assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
+    assert!(!alive(pid));
+    // Production was not relaunched for a daemon that stops.
+    assert_eq!(harness.generations(), generations);
+    crate::lifecycle::commit_shutdown(&mut client, &ticket)
+        .await
+        .unwrap();
+    let daemon = harness.daemon.take().unwrap();
+    bounded(daemon.task).await.unwrap().unwrap();
+    assert_eq!(
+        read_probe_run(&harness.paths.state).unwrap().unwrap().phase,
+        crate::capacity::ProbePhase::Cancelled
+    );
+}
+
+/// A daemon that dies while measuring or applying leaves its probe engine
+/// and record; the next start stops the engine by identity, takes the
+/// lease back, restores the previous receipt and launches production.
+#[tokio::test]
+async fn a_daemon_that_died_during_a_probe_recovers_at_its_next_start() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.initialize().await;
+    harness.measure(1, 524_288);
+    let previous = harness.receipt().unwrap();
+    let mut client = harness.start().await;
+
+    // Measuring.
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let orphan = harness.script.measuring().await;
+    drop(client);
+    harness.crash().await;
+    assert!(alive(orphan), "a crash leaves the probe engine running");
+    assert_eq!(
+        read_probe_run(&harness.paths.state).unwrap().unwrap().phase,
+        crate::capacity::ProbePhase::Measuring
+    );
+    let mut client = harness.start().await;
+    assert!(!alive(orphan));
+    let run = capacity(&mut client, CapacityCommand::Status)
+        .await
+        .run
+        .unwrap();
+    assert_eq!(run.phase, CapacityPhase::Interrupted);
+    assert_eq!(harness.receipt(), Some(previous.clone()));
+    assert!(
+        engine(&mut client, EngineCommand::Status)
+            .await
+            .unwrap()
+            .process_id
+            .is_some()
+    );
+    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
+
+    // Applying, before production launched with the new receipt.
+    harness.script.release();
+    harness.script.hold_launch();
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    bounded(harness.script.launch_held()).await;
+    assert_eq!(harness.receipt().unwrap().context_tokens, 262_144);
+    drop(client);
+    harness.crash().await;
+    harness.script.let_launch();
+    assert_eq!(
+        read_probe_run(&harness.paths.state).unwrap().unwrap().phase,
+        crate::capacity::ProbePhase::Applying
+    );
+    let mut client = harness.start().await;
+    assert_eq!(harness.receipt(), Some(previous));
+    let run = capacity(&mut client, CapacityCommand::Status)
+        .await
+        .run
+        .unwrap();
+    assert_eq!(run.phase, CapacityPhase::Interrupted);
+    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
+    assert!(harness.probe_directories().is_empty());
+    harness.stop().await;
+}
+
+/// While `quip engine stop` holds the engine, an explicit probe measures,
+/// writes its receipt and leaves production stopped; `quip engine start`
+/// launches with it. Setup's probe is refused.
+#[tokio::test]
+async fn an_inhibited_engine_measures_and_applies_at_the_next_engine_start() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.script.release();
+    harness.initialize().await;
+    harness.inhibit();
+    let generations = harness.generations();
+    let applied = read_applied(&harness.paths.state).unwrap();
+    let mut client = harness.start().await;
+    assert_eq!(harness.generations(), generations);
+
+    let setup = ask(
+        &mut client,
+        ClientAction::Capacity(Box::new(CapacityCommand::Start(CapacityProbeRequest {
+            trigger: CapacityTrigger::Setup,
+            ..CapacityProbeRequest::default()
+        }))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(setup.code, ErrorCode::Conflict);
+
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    assert!(run.applies_at_next_start);
+    assert!(
+        run.detail
+            .as_deref()
+            .unwrap()
+            .contains("Applied at next engine start (engine stopped by quip engine stop)."),
+        "{run:?}"
+    );
+    assert_eq!(harness.generations(), generations);
+    assert_eq!(read_applied(&harness.paths.state).unwrap(), applied);
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert!(status.inhibited);
+    assert_eq!(
+        capacity(&mut client, CapacityCommand::Status)
+            .await
+            .current
+            .unwrap()
+            .context_tokens,
+        262_144
+    );
+
+    engine(&mut client, EngineCommand::Start).await.unwrap();
+    assert_eq!(staged(&harness.newest_generation()).1, [262_144].into());
+    let applied = read_applied(&harness.paths.state).unwrap().unwrap();
+    assert_eq!(
+        applied.receipt_digest,
+        Some(harness.receipt().unwrap().digest())
+    );
+    harness.stop().await;
+}

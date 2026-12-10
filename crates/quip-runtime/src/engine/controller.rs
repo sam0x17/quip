@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result, RuntimeError, RuntimePaths,
-    capacity::ContextCapacity,
+    capacity::{AppliedCapacity, ContextCapacity, write_applied},
     execution::{GenerationCapacity, protocol},
     settings::filesystem::Directory,
 };
@@ -16,17 +16,34 @@ use quip_types::*;
 use std::{
     collections::BTreeSet,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+
+mod probe;
+
+#[cfg(test)]
+pub(crate) use probe::ProbeScript;
+pub(crate) use probe::{PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop};
 
 pub(super) const INTENT_FILE: &str = "inference-engine";
 pub(super) const INHIBITED: &[u8] = b"inhibited-v1\n";
 const ENABLED: &[u8] = b"enabled-v1\n";
 
 pub(crate) struct EngineControl {
-    pub command: EngineCommand,
+    pub request: EngineRequest,
     pub reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
+}
+
+/// What a client asks of the engine controller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EngineRequest {
+    Engine(EngineCommand),
+    Capacity(CapacityCommand),
 }
 
 pub(crate) enum EnginePlan {
@@ -87,7 +104,27 @@ pub(crate) struct EngineRoutes {
     /// What chats see of the engine's capacity: the current generation's,
     /// or while none is published, the last launched or resolved one.
     capacity: Mutex<Arc<GenerationCapacity>>,
-    transition: tokio::sync::Mutex<()>,
+    /// Held by every engine command, and by a capacity probe from its drain
+    /// until production is back, so a route request waits instead of
+    /// failing.
+    transition: Arc<tokio::sync::Mutex<()>>,
+    dispatch: Dispatch,
+}
+
+/// How often a probe's drain looks at local inference again.
+const IDLE_POLL: Duration = Duration::from_millis(100);
+
+/// A capacity probe's hold on dispatch (design section 8.1).
+struct Dispatch {
+    /// New turns, goal continuations, agent turns and summaries wait.
+    closed: AtomicBool,
+    /// A probe holds the engine: requests wait on the transition rather
+    /// than meeting a stopped engine, so goals are not parked as if it were
+    /// disabled.
+    probing: AtomicBool,
+    /// Turns and summaries the supervisor runs, which the server loop
+    /// publishes before each wait.
+    owners: watch::Sender<usize>,
 }
 
 struct Generation {
@@ -104,12 +141,72 @@ impl EngineRoutes {
         Self {
             current: Mutex::default(),
             capacity: Mutex::new(capacity),
-            transition: tokio::sync::Mutex::default(),
+            transition: Arc::default(),
+            dispatch: Dispatch {
+                closed: AtomicBool::new(false),
+                probing: AtomicBool::new(false),
+                owners: watch::channel(0).0,
+            },
         }
     }
 
+    /// Whether a model request can expect an engine: one is published, or a
+    /// capacity probe holds requests until production is back.
     pub fn is_available(&self) -> bool {
         self.current.lock().expect("engine routes mutex").is_some()
+            || self.dispatch.probing.load(Ordering::Acquire)
+    }
+
+    /// A capacity probe holds new turns, goal continuations, agent turns
+    /// and summaries until it ends.
+    pub(crate) fn dispatch_closed(&self) -> bool {
+        self.dispatch.closed.load(Ordering::Acquire)
+    }
+
+    /// Publish how many turns and summaries the supervisor runs.
+    pub(crate) fn set_owners(&self, owners: usize) {
+        self.dispatch.owners.send_if_modified(|current| {
+            let changed = *current != owners;
+            *current = owners;
+            changed
+        });
+    }
+
+    fn close_dispatch(&self) {
+        self.dispatch.closed.store(true, Ordering::Release);
+    }
+
+    fn open_dispatch(&self) {
+        self.dispatch.closed.store(false, Ordering::Release);
+    }
+
+    fn set_probing(&self, probing: bool) {
+        self.dispatch.probing.store(probing, Ordering::Release);
+    }
+
+    fn is_idle(&self) -> bool {
+        *self.dispatch.owners.borrow() == 0 && self.local_activity() == (0, 0)
+    }
+
+    /// Resolve once no turn or summary runs and no local inference is
+    /// active or queued.
+    async fn idle(&self) {
+        let mut owners = self.dispatch.owners.subscribe();
+        loop {
+            owners.borrow_and_update();
+            if self.is_idle() {
+                return;
+            }
+            tokio::select! {
+                _ = owners.changed() => {}
+                () = tokio::time::sleep(IDLE_POLL) => {}
+            }
+        }
+    }
+
+    /// Replace what chats see of a stopped engine's capacity.
+    fn show_capacity(&self, capacity: Arc<GenerationCapacity>) {
+        *self.capacity.lock().expect("engine capacity mutex") = capacity;
     }
 
     /// The current generation's capacity, which stays the last one's while
@@ -213,14 +310,32 @@ impl EngineRoutes {
 pub(crate) struct EngineController {
     managed: Option<Managed>,
     external: bool,
+    /// The last probe run this daemon ended, with the limits before and
+    /// after it, which `probe-run.json` does not keep.
+    last_probe: Option<CapacityRun>,
+    #[cfg(test)]
+    probe_script: Option<Arc<ProbeScript>>,
 }
 
 struct Managed {
-    plan: EnginePlan,
+    plan: Arc<EnginePlan>,
     directory: Directory,
     routes: Arc<EngineRoutes>,
     process: Option<ManagedEngine>,
     inhibited: bool,
+    /// A probe ended without relaunching production because the daemon was
+    /// stopping. Production starts again if the daemon stays.
+    relaunch_pending: bool,
+}
+
+/// Record what a launch applied. The record is for doctor and crash
+/// recovery, so failing to write it never fails the launch.
+fn record_applied(paths: &RuntimePaths, applied: Option<AppliedCapacity>) {
+    if let Some(applied) = applied
+        && let Err(error) = write_applied(&paths.state, &applied)
+    {
+        eprintln!("quip: could not record the applied engine capacity: {error}");
+    }
 }
 
 impl EngineController {
@@ -234,6 +349,9 @@ impl EngineController {
                 Self {
                     managed: None,
                     external: external.is_some(),
+                    last_probe: None,
+                    #[cfg(test)]
+                    probe_script: None,
                 },
                 external,
             ));
@@ -250,6 +368,9 @@ impl EngineController {
             Some(ENABLED) | None => false,
             Some(_) => return Err(state_error("invalid managed engine intent")),
         };
+        // A probe the previous daemon did not finish holds production's
+        // lease or replaced its receipt (design section 8.4).
+        let last_probe = probe::recover(paths).await;
         let (mut config, process) = if inhibited {
             (plan.disabled_execution(paths)?, None)
         } else {
@@ -266,22 +387,47 @@ impl EngineController {
                     .expect("managed inference routes"),
                 capacity,
             );
+            record_applied(paths, config.launched.take());
         }
         let managed = Managed {
-            plan,
+            plan: Arc::new(plan),
             directory,
             routes,
             process,
             inhibited,
+            relaunch_pending: false,
         };
         config.engine_routes = Some(managed.routes.clone());
         Ok((
             Self {
                 managed: Some(managed),
                 external: false,
+                last_probe,
+                #[cfg(test)]
+                probe_script: None,
             },
             Some(config),
         ))
+    }
+
+    /// The routes of the daemon-owned engine.
+    pub fn routes(&self) -> Option<Arc<EngineRoutes>> {
+        self.managed.as_ref().map(|managed| managed.routes.clone())
+    }
+
+    /// Production should start again: a probe skipped its relaunch for a
+    /// daemon stop that did not happen, and `quip engine stop` did not
+    /// inhibit the engine since.
+    pub fn needs_relaunch(&self) -> bool {
+        self.managed.as_ref().is_some_and(|managed| {
+            managed.relaunch_pending && !managed.inhibited && managed.process.is_none()
+        })
+    }
+
+    /// Run probes with `script` instead of measuring.
+    #[cfg(test)]
+    pub(crate) fn script_probes(&mut self, script: Arc<ProbeScript>) {
+        self.probe_script = Some(script);
     }
 
     pub fn process(&mut self) -> Option<&mut ManagedEngine> {
@@ -319,6 +465,7 @@ impl EngineController {
                     activity: None,
                     affected_runs: Vec::new(),
                     gpu_wait: None,
+                    probe: None,
                 })
             } else {
                 Err(protocol(
@@ -367,7 +514,13 @@ impl Managed {
     }
 
     async fn start(&mut self, paths: &RuntimePaths) -> Result<()> {
-        if self.routes.is_available() {
+        if self
+            .routes
+            .current
+            .lock()
+            .expect("engine routes mutex")
+            .is_some()
+        {
             return Ok(());
         }
         if self.process.is_some() {
@@ -377,7 +530,7 @@ impl Managed {
             )
             .into());
         }
-        let (mut config, process) = self.plan.launch(paths).await?;
+        let (config, process) = self.plan.launch(paths).await?;
         self.process = Some(process);
         if let Err(error) = self.record_intent(false) {
             self.process
@@ -388,6 +541,23 @@ impl Managed {
             self.process = None;
             return Err(error);
         }
+        self.publish(paths, config);
+        self.relaunch_pending = false;
+        Ok(())
+    }
+
+    /// Launch production without changing the recorded intent, as a probe
+    /// does to bring it back.
+    async fn relaunch(&mut self, paths: &RuntimePaths) -> Result<()> {
+        let (config, process) = self.plan.launch(paths).await?;
+        self.process = Some(process);
+        self.publish(paths, config);
+        self.relaunch_pending = false;
+        Ok(())
+    }
+
+    /// Route chats to a launched generation and record what it applied.
+    fn publish(&self, paths: &RuntimePaths, mut config: ExecutionConfig) {
         let capacity = Arc::new(GenerationCapacity::new(&config));
         self.routes.publish(
             config
@@ -396,7 +566,18 @@ impl Managed {
                 .expect("managed inference routes"),
             capacity,
         );
-        Ok(())
+        record_applied(paths, config.launched.take());
+    }
+
+    /// Show chats the capacity the next launch resolves, while production
+    /// stays stopped.
+    fn show_next_capacity(&self, paths: &RuntimePaths) {
+        match self.plan.disabled_execution(paths) {
+            Ok(config) => self
+                .routes
+                .show_capacity(Arc::new(GenerationCapacity::new(&config))),
+            Err(error) => eprintln!("quip: could not resolve the engine capacity: {error}"),
+        }
     }
 
     async fn stop(&mut self, force: bool) -> Result<Vec<RunId>> {
@@ -439,6 +620,7 @@ impl Managed {
             }),
             affected_runs,
             gpu_wait: self.process.as_ref().and_then(ManagedEngine::gpu_wait),
+            probe: None,
         })
     }
 }

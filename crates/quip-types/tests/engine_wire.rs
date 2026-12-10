@@ -51,6 +51,7 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
         activity: None,
         affected_runs: Vec::new(),
         gpu_wait: Some(message.into()),
+        probe: None,
     };
     let value = serde_json::to_value(&waiting).unwrap();
     assert_eq!(value["gpu_wait"], json!(message));

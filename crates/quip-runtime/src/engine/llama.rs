@@ -119,6 +119,12 @@ impl GpuDevice {
     }
 }
 
+/// The UUID of the GPU a probe router loads on, which the probe's sampler
+/// watches.
+pub(crate) async fn probe_gpu_uuid() -> Result<String, LlamaError> {
+    Ok(GpuDevice::select().await?.uuid)
+}
+
 /// A staged generation, ready to start.
 struct Prepared {
     command: Command,

@@ -6,7 +6,7 @@ use super::{
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
     capacity::{
-        CapacityTarget, ContextCapacity,
+        AppliedCapacity, CapacityTarget, ContextCapacity,
         host::{HostFacts, ReadHostFacts},
     },
     engine::generations::{self, ProbeGenerations},
@@ -96,13 +96,53 @@ impl ManagedOmlxPlan {
         )
     }
 
+    /// The profile a capacity probe measures and the host facts behind its
+    /// fingerprint, from one reading of the host.
+    pub(crate) fn probe_target(&self) -> Option<(CapacityTarget, HostFacts)> {
+        let facts = (self.host)();
+        let target = CapacityTarget::omlx_with_maximum(
+            &self.managed,
+            maximum_instances_for_memory(self.host_memory_bytes).max(1),
+            &facts,
+        )?;
+        Some((target, facts))
+    }
+
+    /// This Mac's unified memory, as the plan read it.
+    pub(crate) fn host_memory_bytes(&self) -> u64 {
+        self.host_memory_bytes
+    }
+
+    /// The model's own context limit.
+    pub(crate) fn model_limit(&self) -> u64 {
+        u64::from(self.catalog.mac_profile.context_tokens)
+    }
+
     /// The capacity a launch stages, from the receipts saved under `state`:
     /// the context ceiling and the instance count.
     pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
-        self.capacity_target().map_or_else(
-            || ContextCapacity::configured(u64::from(self.catalog.mac_profile.context_tokens)),
-            |target| target.resolve(state),
-        )
+        self.resolve_launch(state).0
+    }
+
+    /// [`Self::resolve`], with the record of applying it from one reading of
+    /// the receipt.
+    fn resolve_launch(&self, state: &Path) -> (ContextCapacity, Option<AppliedCapacity>) {
+        let Some(target) = self.capacity_target() else {
+            return (
+                ContextCapacity::configured(u64::from(self.catalog.mac_profile.context_tokens)),
+                None,
+            );
+        };
+        let lookup = target.lookup(state);
+        let capacity = target.resolve_lookup(lookup.clone());
+        let applied = AppliedCapacity::new(
+            &target.profile,
+            &lookup,
+            &capacity,
+            capacity.instances,
+            crate::now_ms(),
+        );
+        (capacity, Some(applied))
     }
 
     /// Stage and start a generation with the capacity resolved now. Its
@@ -127,7 +167,7 @@ impl ManagedOmlxPlan {
         ));
         owned_directory(&cache).map_err(engine_error)?;
         // A pinned count ignores the receipt's; an automatic one adopts it.
-        let capacity = self.resolve(&paths.state);
+        let (capacity, launched) = self.resolve_launch(&paths.state);
         let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
         let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
 
@@ -182,6 +222,7 @@ impl ManagedOmlxPlan {
         let first = admission.try_acquire(0).map_err(engine_error)?;
         let mut execution = self.execution(first.endpoint_config().map_err(engine_error)?)?;
         execution.capacity = capacity;
+        execution.launched = launched;
         // One slot per staged alias.
         execution.managed_inference = Some(ManagedInference::new(
             admission.clone(),
@@ -223,6 +264,24 @@ impl ManagedOmlxPlan {
         instances: NonZeroU32,
         context_tokens: u32,
     ) -> RuntimeResult<OmlxEngine> {
+        self.start_probe_with_offload(
+            probe,
+            instances,
+            context_tokens,
+            self.managed.qwen4_ple_ssd_offload,
+        )
+        .await
+    }
+
+    /// [`Self::start_probe`] with PLE SSD offload on or off, as a probe
+    /// measures the offload alternative the settings do not pin.
+    pub async fn start_probe_with_offload(
+        &self,
+        probe: &ProbeGenerations,
+        instances: NonZeroU32,
+        context_tokens: u32,
+        ple_ssd_offload: bool,
+    ) -> RuntimeResult<OmlxEngine> {
         check_capacity(instances, self.host_memory_bytes).map_err(engine_error)?;
         // One engine at a time: the lease keeps production out, not an
         // earlier probe engine that has not stopped.
@@ -246,7 +305,7 @@ impl ManagedOmlxPlan {
                     &generation,
                     self.host_memory_bytes,
                     Staging::Probe,
-                    self.managed.qwen4_ple_ssd_offload,
+                    ple_ssd_offload,
                 )
                 .map_err(engine_error)?;
             match prepared
@@ -320,6 +379,12 @@ impl ManagedOmlxPlan {
     /// Read the host facts with `host` instead of detecting them.
     pub(crate) fn with_host(mut self, host: ReadHostFacts) -> Self {
         self.host = host;
+        self
+    }
+
+    /// Run tools with `exec_helper`, which a daemon checks exists.
+    pub(crate) fn with_exec_helper(mut self, exec_helper: PathBuf) -> Self {
+        self.exec_helper = exec_helper;
         self
     }
 }

@@ -5,6 +5,7 @@
 
 mod agent;
 mod appearance;
+mod capacity;
 mod chat_models;
 mod command;
 mod goal;
@@ -18,6 +19,7 @@ mod transfer;
 
 pub use agent::*;
 pub use appearance::Appearance;
+pub use capacity::*;
 pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
@@ -32,6 +34,12 @@ pub use transfer::*;
 pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
 /// journal events they write, which earlier clients cannot decode.
+///
+/// Capacity requests did not change it: an older daemon answers one with a
+/// decodable `invalid_request`, a newer client reads an older daemon's
+/// engine status without the probe, and an older client ignores it. A bump
+/// would instead refuse every request between a new client and an older
+/// daemon.
 pub const PROTOCOL_VERSION: u32 = 3;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;

@@ -28,6 +28,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         }),
         affected_runs: Vec::new(),
         gpu_wait: None,
+        probe: None,
     };
     let external = EngineStatus {
         backend: EngineBackend::External,
@@ -36,6 +37,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         activity: None,
         affected_runs: Vec::new(),
         gpu_wait: None,
+        probe: None,
     };
     let refuses_external_control = ProtocolError {
         code: ErrorCode::InvalidRequest,
@@ -141,6 +143,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
         activity: None,
         affected_runs: Vec::new(),
         gpu_wait: Some(message.into()),
+        probe: None,
     };
     let external = ProtocolError {
         code: ErrorCode::InvalidRequest,

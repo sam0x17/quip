@@ -48,6 +48,10 @@ impl Supervisor {
     }
 
     pub fn goal_deadline(&self) -> Option<TimestampMs> {
+        // A probe's end wakes goals again.
+        if self.dispatch_closed() {
+            return None;
+        }
         if !self.engine_available() || !self.at_active_work_limit() {
             self.goal_wake_at
         } else {
@@ -56,6 +60,9 @@ impl Supervisor {
     }
 
     pub async fn schedule_goals(&mut self) -> Result<()> {
+        if self.dispatch_closed() {
+            return Ok(());
+        }
         let page = self
             .journal
             .call(|store| store.ready_goals(crate::now_ms(), None, 1))

@@ -10,7 +10,12 @@ pub mod omlx;
 mod verified_model;
 
 use crate::{Result, RuntimeError, execution::protocol};
-pub(crate) use controller::{EngineControl, EngineController, EnginePlan, EngineRoutes};
+#[cfg(test)]
+pub(crate) use controller::ProbeScript;
+pub(crate) use controller::{
+    EngineControl, EngineController, EnginePlan, EngineRequest, EngineRoutes, PROBE_CANCEL_BOUND,
+    ProbeEnd, ProbeHandle, ProbeStop,
+};
 pub use generations::{ProbeEngineClaim, ProbeGenerations};
 pub use linux_managed::{
     ManagedLlamaPlan, candidate_host, check_candidate_host, runs_managed_llama,

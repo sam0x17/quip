@@ -1,8 +1,8 @@
 use crate::{
     ExecutionConfig,
     engine::{
-        EngineControl, EngineController, EnginePlan, EngineRoutes, ManagedLlamaPlan,
-        omlx::ManagedOmlxPlan,
+        EngineControl, EngineController, EnginePlan, EngineRequest, EngineRoutes, ManagedLlamaPlan,
+        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, omlx::ManagedOmlxPlan,
     },
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
@@ -30,17 +30,84 @@ use tokio::{
     task::JoinSet,
 };
 
-type EngineChange = Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    EngineController,
-                    EngineControl,
-                    std::result::Result<EngineStatus, ProtocolError>,
-                ),
-            > + Send,
-    >,
->;
+type EngineChange = Pin<Box<dyn Future<Output = (EngineController, ChangeEnd)> + Send>>;
+
+/// How an engine transition ended.
+enum ChangeEnd {
+    /// An engine command, answered once it has run.
+    Command(
+        EngineControl,
+        std::result::Result<EngineStatus, ProtocolError>,
+    ),
+    /// A capacity probe.
+    Probe(ProbeEnd),
+    /// Production started again after a probe left it stopped for a daemon
+    /// stop that did not happen.
+    Relaunch(std::result::Result<EngineStatus, ProtocolError>),
+}
+
+/// Run `command` as the engine's transition, answering `control` when it
+/// ends.
+fn engine_command(
+    mut controller: EngineController,
+    paths: &RuntimePaths,
+    control: EngineControl,
+    command: EngineCommand,
+) -> EngineChange {
+    let paths = paths.clone();
+    Box::pin(async move {
+        let result = controller.command(&paths, command).await;
+        (controller, ChangeEnd::Command(control, result))
+    })
+}
+
+/// Start production again as the engine's transition.
+fn relaunch(mut controller: EngineController, paths: &RuntimePaths) -> EngineChange {
+    let paths = paths.clone();
+    Box::pin(async move {
+        let result = controller.command(&paths, EngineCommand::Start).await;
+        (controller, ChangeEnd::Relaunch(result))
+    })
+}
+
+/// Wait at most [`PROBE_CANCEL_BOUND`] for the running transition to end.
+async fn bounded_change(
+    change: &mut Option<EngineChange>,
+) -> Option<(EngineController, ChangeEnd)> {
+    let ended = tokio::time::timeout(PROBE_CANCEL_BOUND, change.as_mut()?)
+        .await
+        .ok()?;
+    *change = None;
+    Some(ended)
+}
+
+/// Settle a transition that ended: keep a probe's run, and return the
+/// command to answer, if one ended.
+fn settle_change(
+    controller: &mut EngineController,
+    end: ChangeEnd,
+    probe: &mut Option<ProbeHandle>,
+) -> Option<EngineControlReply> {
+    match end {
+        ChangeEnd::Command(control, result) => Some((control, result)),
+        ChangeEnd::Probe(end) => {
+            *probe = None;
+            controller.ended_probe(&end);
+            None
+        }
+        ChangeEnd::Relaunch(result) => {
+            if let Err(error) = result {
+                eprintln!("quip: could not start the engine again after a capacity probe: {error}");
+            }
+            None
+        }
+    }
+}
+
+type EngineControlReply = (
+    EngineControl,
+    std::result::Result<EngineStatus, ProtocolError>,
+);
 
 struct SocketFile {
     path: PathBuf,
@@ -85,6 +152,9 @@ pub struct ServeOptions {
     pub managed_llama: Option<ManagedLlamaPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
+    /// Probes run this script instead of measuring.
+    #[cfg(test)]
+    pub(crate) probe_script: Option<Arc<crate::engine::ProbeScript>>,
 }
 
 pub type ReadyCallback = Box<dyn FnOnce(&DaemonIdentity) -> Result<()> + Send>;
@@ -227,7 +297,13 @@ async fn serve_inner(
             .map_err(RuntimeError::State)?;
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
-        let (engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let (mut engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        #[cfg(test)]
+        if let Some(script) = options.probe_script.take() {
+            engine.script_probes(script);
+        }
+        let engine_routes = engine.routes();
         // A managed engine resolved its receipt when it launched, and does
         // again at each later launch; only an external endpoint applies one here.
         if let Some(config) = &mut execution {
@@ -235,6 +311,7 @@ async fn serve_inner(
         }
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
+        let mut probe: Option<ProbeHandle> = None;
         let display_profile = execution.as_ref().map(|config| match &config.engine_routes {
             Some(routes) => DisplaySource::Engine(routes.clone()),
             None => DisplaySource::Startup(Arc::new(config.display_profile())),
@@ -269,6 +346,15 @@ async fn serve_inner(
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
+            if let Some(routes) = &engine_routes {
+                routes.set_owners(supervisor.as_ref().map_or(0, Supervisor::engine_owners));
+            }
+            if engine_change.is_none()
+                && admission.is_open()
+                && engine.as_ref().is_some_and(EngineController::needs_relaunch)
+            {
+                engine_change = Some(relaunch(engine.take().expect("engine controller"), &paths));
+            }
             let goal_deadline = if admission.is_open() {
                 supervisor.as_ref().and_then(Supervisor::goal_deadline)
             } else {
@@ -278,6 +364,33 @@ async fn serve_inner(
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
+                    // A lifecycle stop first ends a probe. Production stays
+                    // stopped when the daemon will stop: a forced stop, or one
+                    // with no work to refuse it. A refused stop relaunches it.
+                    if let Some(handle) = probe.as_ref().filter(|_| !matches!(control.command, LifecycleCommand::Inspect)) {
+                        let stopping = match &control.command {
+                            LifecycleCommand::Prepare { ticket } => {
+                                ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
+                            }
+                            _ => false,
+                        };
+                        handle.stop(if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel });
+                        let Some((mut controller, end)) = bounded_change(&mut engine_change).await else {
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the capacity probe has not stopped yet; retry")));
+                            continue;
+                        };
+                        let reply = settle_change(&mut controller, end, &mut probe);
+                        engine = Some(controller);
+                        if let Some((control, result)) = reply {
+                            let _ = control.reply.send(result.map(ServerResult::Engine));
+                        }
+                        if let Some(supervisor) = &mut supervisor {
+                            supervisor.notify_agent_scheduler();
+                            if let Err(error) = supervisor.wake_engine_goals().await {
+                                break Err(error);
+                            }
+                        }
+                    }
                     if engine_change.is_some() && !matches!(control.command, LifecycleCommand::Inspect) {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
@@ -291,12 +404,75 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = engine_controls.recv() => {
+                    if let Some(handle) = &probe {
+                        // A probe answers from its progress; `quip engine
+                        // stop` ends it first and then inhibits the engine.
+                        let reply = match &control.request {
+                            EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
+                            EngineRequest::Capacity(CapacityCommand::Status | CapacityCommand::Start(_)) => {
+                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                            }
+                            EngineRequest::Capacity(CapacityCommand::Cancel) => {
+                                handle.stop(ProbeStop::Cancel);
+                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                            }
+                            EngineRequest::Engine(EngineCommand::Stop { .. }) => {
+                                handle.stop(ProbeStop::Inhibit);
+                                Err(handle.busy())
+                            }
+                            EngineRequest::Engine(_) => Err(handle.busy()),
+                        };
+                        let EngineRequest::Engine(command @ EngineCommand::Stop { .. }) = control.request else {
+                            let _ = control.reply.send(reply);
+                            continue;
+                        };
+                        let Some((mut controller, end)) = bounded_change(&mut engine_change).await else {
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the capacity probe has not stopped yet; retry")));
+                            continue;
+                        };
+                        if let Some((earlier, result)) = settle_change(&mut controller, end, &mut probe) {
+                            let _ = earlier.reply.send(result.map(ServerResult::Engine));
+                        }
+                        engine_change = Some(engine_command(controller, &paths, control, command));
+                        continue;
+                    }
                     if engine_change.is_some() {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
                     }
-                    if control.command == EngineCommand::Status {
-                        let result = engine.as_mut().expect("engine controller").command(&paths, control.command).await;
+                    let command = match control.request.clone() {
+                        EngineRequest::Engine(command) => command,
+                        EngineRequest::Capacity(CapacityCommand::Status | CapacityCommand::Cancel) => {
+                            let status = engine.as_ref().expect("engine controller").capacity_status(&paths);
+                            let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+                            continue;
+                        }
+                        EngineRequest::Capacity(CapacityCommand::Start(request)) => {
+                            if !admission.is_open() {
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                                continue;
+                            }
+                            let controller = engine.take().expect("engine controller");
+                            match controller.begin_probe(&paths, request).await {
+                                Ok((handle, transition)) => {
+                                    let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(handle.capacity_status()))));
+                                    probe = Some(handle);
+                                    engine_change = Some(Box::pin(async move {
+                                        let (controller, end) = transition.await;
+                                        (controller, ChangeEnd::Probe(end))
+                                    }));
+                                }
+                                Err(refused) => {
+                                    let (controller, error) = *refused;
+                                    engine = Some(controller);
+                                    let _ = control.reply.send(Err(error));
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if command == EngineCommand::Status {
+                        let result = engine.as_mut().expect("engine controller").command(&paths, command).await;
                         let _ = control.reply.send(result.map(ServerResult::Engine));
                         continue;
                     }
@@ -304,26 +480,27 @@ async fn serve_inner(
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                         continue;
                     }
-                    let mut controller = engine.take().expect("engine controller");
-                    let paths = paths.clone();
-                    engine_change = Some(Box::pin(async move {
-                        let result = controller.command(&paths, control.command).await;
-                        (controller, control, result)
-                    }));
+                    let controller = engine.take().expect("engine controller");
+                    engine_change = Some(engine_command(controller, &paths, control, command));
                 },
-                (controller, control, result) = async {
+                (mut controller, end) = async {
                     engine_change.as_mut().expect("engine transition").await
                 }, if engine_change.is_some() => {
                     engine_change = None;
+                    let reply = settle_change(&mut controller, end, &mut probe);
                     engine = Some(controller);
                     if let Some(supervisor) = &mut supervisor {
                         supervisor.notify_agent_scheduler();
                         if let Err(error) = supervisor.wake_engine_goals().await {
-                            let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            if let Some((control, _)) = reply {
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            }
                             continue;
                         }
                     }
-                    let _ = control.reply.send(result.map(ServerResult::Engine));
+                    if let Some((control, result)) = reply {
+                        let _ = control.reply.send(result.map(ServerResult::Engine));
+                    }
                 },
                 result = async {
                     engine.as_mut().and_then(EngineController::process)
@@ -395,8 +572,17 @@ async fn serve_inner(
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(change) = engine_change {
-            let (controller, _, _) = change.await;
+        if let Some(handle) = &probe {
+            handle.stop(ProbeStop::Daemon);
+        }
+        if probe.is_some() {
+            // A probe that does not end in time is recovered at the next
+            // start from its record.
+            if let Some((controller, _)) = bounded_change(&mut engine_change).await {
+                engine = Some(controller);
+            }
+        } else if let Some(change) = engine_change {
+            let (controller, _) = change.await;
             engine = Some(controller);
         }
         if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
@@ -613,9 +799,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Ok(ServerResult::DisplayProfile(
                 display_profile.as_ref().map(DisplaySource::current),
             ))
-        } else if let ClientAction::Engine(command) = request.action {
+        } else if let ClientAction::Engine(_) | ClientAction::Capacity(_) = &request.action {
+            let request = match request.action {
+                ClientAction::Engine(command) => EngineRequest::Engine(command),
+                ClientAction::Capacity(command) => EngineRequest::Capacity(*command),
+                _ => unreachable!("engine request"),
+            };
             let (reply, response) = oneshot::channel();
-            match engine.try_send(EngineControl { command, reply }) {
+            match engine.try_send(EngineControl { request, reply }) {
                 Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                 Err(_) => Err(protocol(
                     ErrorCode::Busy,
@@ -1020,6 +1211,7 @@ fn dispatch(
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
         | ClientAction::Engine(_)
+        | ClientAction::Capacity(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
