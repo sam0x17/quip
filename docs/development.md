@@ -236,18 +236,20 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 
-The doctor's `environment_snapshots` check lists the environment snapshots
-through the running daemon, or, while none runs, from the bound state directory
-itself, as `quip env list --offline` does. It gives a notice for each chat whose
-snapshot file is gone, with the `quip session refresh-env CHAT_ID` command that
-binds it again (ten at most, then a count), and a line with the number of
-snapshot files and how many of them no chat names and were last modified over
-an hour ago, the ones `quip env purge` deletes. The `mcp_credentials` check
-reads the snapshots of root chats, the chats that connect to MCP servers, and
-gives a notice for each enabled MCP server whose bearer token variable they do
-not set, with the number of chats and `/env refresh` as the fix. Both name
-snapshots and chats by ID, and servers and variables by the names in the
-settings; neither shows a snapshot's variable names or values.
+The doctor's `environment_snapshots` check reads every environment snapshot of a
+bound state directory in one pass, from the directory and the journal
+themselves, as `quip env list --offline` does but without pages, whether or not
+the daemon runs; the journal is opened read-only. It gives a notice for each
+chat whose snapshot file is gone, with the `quip session refresh-env CHAT_ID`
+command that binds it again (ten at most, then a count), and a line with the
+number of snapshot files and how many of them no chat names and were last
+modified over an hour ago, the ones `quip env purge` deletes. The
+`mcp_credentials` check reads the snapshots of root chats, the chats that
+connect to MCP servers, and gives a notice for each enabled MCP server whose
+bearer token variable they do not set, with the number of chats and `/env
+refresh` as the fix. Both name snapshots and chats by ID, and servers and
+variables by the names in the settings; neither shows a snapshot's variable
+names or values.
 
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The

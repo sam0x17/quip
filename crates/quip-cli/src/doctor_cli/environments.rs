@@ -5,7 +5,10 @@
 //! the settings, never a name or value from a snapshot.
 
 use super::{Report, Status};
-use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, Settings, SettingsStore};
+use quip_runtime::{
+    EnvironmentStore, RuntimePaths, Settings, SettingsStore,
+    binding::{self, BindingCheck},
+};
 use quip_types::*;
 use std::{
     collections::BTreeMap,
@@ -18,29 +21,36 @@ const CREDENTIALS: &str = "mcp_credentials";
 /// The chats whose snapshot is gone that the report names one by one.
 const NAMED_MISSING: usize = 10;
 
-/// Where the doctor reads the snapshots from.
-pub(super) enum Source {
-    /// The running daemon of these directories.
-    Daemon,
-    /// The journal and snapshot directory themselves, while no daemon runs.
-    Offline,
-}
-
-/// Every snapshot, and the chats to refresh for those whose file is gone.
-#[derive(Default)]
-struct Snapshots {
-    items: Vec<EnvironmentSummary>,
-    missing: Vec<SnapshotHolder>,
-}
-
-pub(super) async fn check(report: &mut Report, paths: &RuntimePaths, source: Source) {
-    let snapshots = match tokio::time::timeout(Duration::from_secs(8), read(paths, source)).await {
-        Ok(Ok(snapshots)) => snapshots,
-        Ok(Err(problem)) => {
+/// The snapshot checks of a state directory bound to these directories. The
+/// directory and the journal are read once, directly, whether or not the
+/// daemon runs: the journal is opened read-only, which a running daemon does
+/// not notice, and one pass costs no more than a page of `quip env list`
+/// through the daemon, so a large store does not run out of time.
+pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
+    // Without a binding to these directories there are no snapshots of
+    // theirs to read; the daemon and service checks say why.
+    if !matches!(binding::check(paths), BindingCheck::Bound) {
+        return;
+    }
+    let survey = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || quip_runtime::survey_offline(&paths))
+    };
+    let snapshots = match tokio::time::timeout(Duration::from_secs(8), survey).await {
+        Ok(Ok(Ok(survey))) => survey.page,
+        Ok(Ok(Err(error))) => {
             report.record(
                 SNAPSHOTS,
                 Status::Notice,
-                format!("Could not list the environment snapshots: {problem}"),
+                format!("Could not list the environment snapshots: {error}."),
+            );
+            return;
+        }
+        Ok(Err(_)) => {
+            report.record(
+                SNAPSHOTS,
+                Status::Notice,
+                "Could not list the environment snapshots: the listing stopped.",
             );
             return;
         }
@@ -93,54 +103,10 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths, source: Sou
     report_credentials(report, &servers, loaded);
 }
 
-async fn read(paths: &RuntimePaths, source: Source) -> Result<Snapshots, String> {
-    let mut client = match source {
-        Source::Daemon => Some(
-            Client::connect(paths)
-                .await
-                .map_err(|error| format!("{error}."))?,
-        ),
-        Source::Offline => None,
-    };
-    let mut snapshots = Snapshots::default();
-    let mut after = None;
-    loop {
-        let page = match &mut client {
-            Some(client) => {
-                let action = ClientAction::Environments(EnvironmentAction::List {
-                    after,
-                    limit: MAX_ENVIRONMENT_PAGE,
-                });
-                match client.request(action).await {
-                    Ok(ServerResult::EnvironmentList(page)) => page,
-                    Ok(_) => return Err("the daemon returned the wrong result type.".into()),
-                    Err(RuntimeError::Remote(error)) => return Err(format!("{}.", error.message)),
-                    Err(error) => return Err(format!("{error}.")),
-                }
-            }
-            None => {
-                let paths = paths.clone();
-                tokio::task::spawn_blocking(move || {
-                    quip_runtime::list_offline(&paths, after, MAX_ENVIRONMENT_PAGE)
-                })
-                .await
-                .map_err(|_| "the listing stopped.".to_owned())?
-                .map_err(|error| format!("{error}."))?
-            }
-        };
-        snapshots.items.extend(page.items);
-        snapshots.missing.extend(page.missing);
-        match page.next {
-            Some(next) => after = Some(next),
-            None => return Ok(snapshots),
-        }
-    }
-}
-
 /// One warning for each chat whose snapshot is gone, up to
 /// [`NAMED_MISSING`], and a line with the snapshots that no chat names and
 /// that are old enough for `quip env purge` to delete.
-fn report_snapshots(report: &mut Report, snapshots: &Snapshots, now: TimestampMs) {
+fn report_snapshots(report: &mut Report, snapshots: &EnvironmentPage, now: TimestampMs) {
     for missing in snapshots.missing.iter().take(NAMED_MISSING) {
         report.record(
             SNAPSHOTS,
@@ -346,7 +312,7 @@ mod tests {
             })
             .collect();
         missing.sort();
-        let snapshots = Snapshots {
+        let snapshots = EnvironmentPage {
             items: vec![
                 item(0, 0, NOW - 2 * HOUR),
                 item(0, 0, NOW - HOUR / 2),
@@ -355,6 +321,7 @@ mod tests {
                 item(0, 0, NOW - HOUR),
             ],
             missing: missing.clone(),
+            ..EnvironmentPage::default()
         };
         let mut report = empty();
         report_snapshots(&mut report, &snapshots, NOW);
@@ -398,9 +365,10 @@ mod tests {
         );
 
         let mut report = empty();
-        let mut snapshots = Snapshots {
+        let mut snapshots = EnvironmentPage {
             items: vec![item(0, 0, NOW - 2 * HOUR), item(1, 0, NOW)],
             missing: missing[..11].to_vec(),
+            ..EnvironmentPage::default()
         };
         report_snapshots(&mut report, &snapshots, NOW);
         let lines = self::lines(&report);
@@ -434,7 +402,7 @@ mod tests {
             )]
         );
         let mut report = empty();
-        report_snapshots(&mut report, &Snapshots::default(), NOW);
+        report_snapshots(&mut report, &EnvironmentPage::default(), NOW);
         assert_eq!(
             self::lines(&report),
             [(SNAPSHOTS, "ok", "No environment snapshot files.")]

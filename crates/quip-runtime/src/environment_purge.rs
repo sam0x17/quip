@@ -100,11 +100,11 @@ pub(crate) async fn serve(
 }
 
 /// List the snapshots as the daemon does, without it, as `quip env list
-/// --offline` and `quip doctor` do when no daemon runs. The journal is read
-/// read-only, with no schema step and no lock, so this changes nothing and
-/// works while a daemon runs too. Refused for a state directory without a
-/// binding or bound to other directories, and when its journal is missing or
-/// empty, since which snapshots its chats name is then unknown.
+/// --offline` does. The journal is read read-only, with no schema step and
+/// no lock, so no journal data is written and this works while a daemon
+/// runs too. Refused for a state directory without a binding or bound to
+/// other directories, and when its journal is missing or empty, since which
+/// snapshots its chats name is then unknown.
 pub fn list_offline(
     paths: &RuntimePaths,
     after: Option<EnvironmentId>,
@@ -113,6 +113,32 @@ pub fn list_offline(
     if let Some(problem) = page_problem(limit) {
         return Err(RuntimeError::State(problem.into()));
     }
+    list_journal(paths, after, usize::from(limit))
+}
+
+/// Every snapshot at once, as `quip doctor` reads them: [`list_offline`]
+/// without pages, so the directory and the journal are each read once
+/// however many snapshots there are. It works, and is refused, as
+/// `list_offline` does, whether or not a daemon runs.
+pub fn survey_offline(paths: &RuntimePaths) -> crate::Result<SnapshotSurvey> {
+    Ok(SnapshotSurvey {
+        page: list_journal(paths, None, usize::MAX)?,
+    })
+}
+
+/// What [`survey_offline`] read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotSurvey {
+    /// Every snapshot, as one page with no next one.
+    pub page: EnvironmentPage,
+}
+
+/// [`list_offline`] of up to `limit` snapshots.
+fn list_journal(
+    paths: &RuntimePaths,
+    after: Option<EnvironmentId>,
+    limit: usize,
+) -> crate::Result<EnvironmentPage> {
     match binding::check(paths) {
         BindingCheck::Bound => {}
         BindingCheck::Absent => return Err(RuntimeError::State(NO_BINDING.into())),
@@ -121,12 +147,16 @@ pub fn list_offline(
     }
     let database = paths.database();
     let references = quip_store::read_environment_references(&database)
-        .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?
+        .map_err(journal_error)?
         .ok_or_else(|| RuntimeError::State(NO_JOURNAL_LIST.into()))?;
-    let listing = list(&paths.state, &references, after, usize::from(limit))?;
+    let listing = list(&paths.state, &references, after, limit)?;
     let holders = quip_store::read_environment_holders(&database, &listing.unloadable())
-        .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?;
+        .map_err(journal_error)?;
     Ok(listing.finish(holders))
+}
+
+fn journal_error(error: quip_store::StoreError) -> RuntimeError {
+    RuntimeError::State(format!("cannot read the journal: {error}"))
 }
 
 /// Why a listing cannot use `limit`.

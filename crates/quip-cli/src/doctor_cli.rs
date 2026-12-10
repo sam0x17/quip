@@ -120,20 +120,6 @@ pub(crate) async fn run(
         .as_ref()
         .ok()
         .and_then(|daemon| daemon.as_ref()?.context_tokens);
-    // The snapshots are listed by the daemon of these directories, or, while
-    // none runs, read from a state directory bound to them.
-    let snapshots = match &daemon {
-        Ok(Some(_)) => Some(environments::Source::Daemon),
-        Ok(None)
-            if matches!(
-                quip_runtime::binding::check(paths),
-                quip_runtime::binding::BindingCheck::Bound
-            ) =>
-        {
-            Some(environments::Source::Offline)
-        }
-        _ => None,
-    };
     let status = report_daemon(
         &mut report,
         daemon.map(|daemon| daemon.map(|live| live.status)),
@@ -158,9 +144,7 @@ pub(crate) async fn run(
         credential_mode,
         live_context,
     );
-    if let Some(source) = snapshots {
-        environments::check(&mut report, paths, source).await;
-    }
+    environments::check(&mut report, paths).await;
 
     report.write(json, io::stdout().lock())?;
     if report

@@ -814,6 +814,7 @@ fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
     let paths = RuntimePaths::new(&fixture.state, root.join("config")).unwrap();
     let error = list_offline(&paths, None, 10).unwrap_err();
     assert_eq!(error.to_string(), NO_BINDING);
+    assert_eq!(survey_offline(&paths).unwrap_err().to_string(), NO_BINDING);
     assert!(!fixture.state.join("daemon.lock").exists());
     assert!(!root.join("config").exists());
 
@@ -827,6 +828,10 @@ fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
     // Bound, but with no journal yet: which snapshots chats name is unknown.
     assert_eq!(
         list_offline(&paths, None, 10).unwrap_err().to_string(),
+        NO_JOURNAL_LIST
+    );
+    assert_eq!(
+        survey_offline(&paths).unwrap_err().to_string(),
         NO_JOURNAL_LIST
     );
     let ids = ordered(2);
@@ -867,6 +872,8 @@ fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
     missing.sort();
     // The daemon still holds the state lock: a listing reads past it.
     let page = list_offline(&paths, None, 10).unwrap();
+    // A survey reads every snapshot at once, as one page.
+    assert_eq!(survey_offline(&paths).unwrap().page, page);
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, kept);
     assert_eq!(
@@ -889,6 +896,10 @@ fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
     let elsewhere = RuntimePaths::new(&fixture.state, root.join("other-config")).unwrap();
     assert!(matches!(
         list_offline(&elsewhere, None, 10),
+        Err(RuntimeError::BindingMismatch(_))
+    ));
+    assert!(matches!(
+        survey_offline(&elsewhere),
         Err(RuntimeError::BindingMismatch(_))
     ));
 }
