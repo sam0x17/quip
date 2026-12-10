@@ -83,7 +83,8 @@ enum Mode {
     Main,
     Model,
     Instances,
-    /// Confirm a count that differs from the one measured.
+    /// Confirm a count that differs from the one measured, or automatic
+    /// while it runs another count than the measurement recommends.
     InstanceChange(Box<Draft>),
     Unavailable(&'static str, &'static str),
     Appearance,
@@ -414,7 +415,7 @@ impl Modal {
     /// RAM limit allows.
     fn instance_options(&self) -> Vec<String> {
         match &self.instance_report {
-            Some(report) => std::iter::once(format!("Automatic ({})", report.recommended))
+            Some(report) => std::iter::once(automatic_label(report))
                 .chain(
                     report
                         .rows
@@ -459,9 +460,18 @@ impl Modal {
             return;
         };
         if self.selected == 0 {
+            // Automatic runs the measured count until a probe measures the
+            // recommended one, so the switch asks first when they differ.
+            let changed = !managed.automatic;
             managed.automatic = true;
-            managed.instances = NonZeroU32::new(report.recommended).unwrap_or(NonZeroU32::MIN);
-            self.accept_edit(candidate);
+            managed.instances = NonZeroU32::new(report.measured).unwrap_or(NonZeroU32::MIN);
+            if !changed || report.measured == report.recommended {
+                self.accept_edit(candidate);
+            } else if let Err(error) = self.session.validate(&candidate) {
+                self.error = Some(error);
+            } else {
+                self.show(Mode::InstanceChange(Box::new(candidate)));
+            }
             return;
         }
         let row = &report.rows[self.selected - 1];
@@ -668,9 +678,7 @@ impl Modal {
                     format!("{} seconds", managed.idle_timeout_seconds)
                 };
                 let instances = match &self.instance_report {
-                    Some(report) if managed.automatic => {
-                        format!("Automatic ({})", report.recommended)
-                    }
+                    Some(report) if managed.automatic => automatic_label(report),
                     Some(report) => format!(
                         "{} (saved; recommended {})",
                         managed.instances, report.recommended
@@ -818,7 +826,7 @@ impl Modal {
                             );
                             self.instance_options()
                         }
-                        Mode::InstanceChange(_) => {
+                        Mode::InstanceChange(candidate) => {
                             push_text(
                                 &mut rows,
                                 INSTANCE_TITLE,
@@ -828,14 +836,28 @@ impl Modal {
                             );
                             if let Some(report) = &self.instance_report {
                                 rows.push(Line::raw(""));
+                                let automatic = candidate
+                                    .managed_omlx
+                                    .is_some_and(|managed| managed.automatic);
                                 push_text(
                                     &mut rows,
-                                    &format!(
-                                        "Changing instances invalidates the capacity measurement. \
-                                         Quip uses {} until it is measured again ({}).",
-                                        grouped(report.fallback_tokens),
-                                        report.probe_duration
-                                    ),
+                                    &if automatic {
+                                        format!(
+                                            "Automatic runs {}, the measured count, until a \
+                                             probe measures the recommended {} ({}).",
+                                            instance_count(report.measured),
+                                            report.recommended,
+                                            report.probe_duration
+                                        )
+                                    } else {
+                                        format!(
+                                            "Changing instances invalidates the capacity \
+                                             measurement. Quip uses {} until it is measured \
+                                             again ({}).",
+                                            grouped(report.fallback_tokens),
+                                            report.probe_duration
+                                        )
+                                    },
                                     " ",
                                     width,
                                     muted,
@@ -992,6 +1014,25 @@ impl Modal {
             let _ = sender.send(outcome);
         });
     }
+}
+
+/// Automatic with the count it runs now, the measured one, and the count a
+/// probe would measure when that differs: `Automatic (2)` or `Automatic (1
+/// until a probe; recommended 2)`.
+fn automatic_label(report: &InstanceReport) -> String {
+    if report.measured == report.recommended {
+        format!("Automatic ({})", report.measured)
+    } else {
+        format!(
+            "Automatic ({} until a probe; recommended {})",
+            report.measured, report.recommended
+        )
+    }
+}
+
+/// `1 instance` or `2 instances`.
+fn instance_count(count: u32) -> String {
+    format!("{count} instance{}", if count == 1 { "" } else { "s" })
 }
 
 pub(super) fn input_hint(muted: Style) -> Line<'static> {
@@ -1689,6 +1730,105 @@ mod tests {
                 assert!(probed.is_empty());
             }
         }
+    }
+
+    /// After a measurement under the historical pin of one, automatic runs
+    /// the measured count, not the recommended one, until a probe measures
+    /// that: the label says both, and switching to it from the pin asks to
+    /// apply and probe.
+    #[tokio::test]
+    async fn automatic_shows_the_measured_count_until_a_probe_measures_the_recommended_one() {
+        let (mut host, _) = measured_modal();
+        let report = host.instance_report.as_mut().unwrap();
+        report.measured = 1;
+        report.rows[0].detail = "1,048,576 measured".into();
+        report.rows[1].detail = "1,048,576 predicted".into();
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+
+        // An automatic draft holds the count it runs now.
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            automatic: true,
+            idle_timeout_seconds: 900,
+        });
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: Automatic (1 until a probe; recommended 2)"
+        );
+
+        // The historical pin of one.
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            automatic: false,
+            idle_timeout_seconds: 900,
+        });
+        for choice in INSTANCE_CHANGE_CHOICES {
+            host.session.saved.lock().unwrap().clear();
+            host.session.probed.lock().unwrap().clear();
+            let mut modal = Modal::open(&host, &paths, None).unwrap();
+            assert_eq!(
+                modal.main_options()[1],
+                "Separate model instances: 1 (saved; recommended 2)"
+            );
+            select(&mut modal, 1);
+            assert_eq!(
+                modal.instance_options()[0],
+                "Automatic (1 until a probe; recommended 2)"
+            );
+            select(&mut modal, 0);
+            assert!(matches!(modal.mode, Mode::InstanceChange(_)));
+            assert!(modal.draft == host.initial);
+            let text = text(&mut modal).join("\n");
+            assert!(
+                text.contains(
+                    "Automatic runs 1 instance, the measured count, until a probe measures the \
+                     recommended 2 (about 10 minutes)."
+                ),
+                "{text}"
+            );
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Instances));
+                assert!(modal.draft == host.initial);
+                continue;
+            }
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(outcome.close);
+            let managed = modal.draft.managed_omlx.unwrap();
+            assert_eq!((managed.instances.get(), managed.automatic), (1, true));
+            let (saved, probed) = (
+                host.session.saved.lock().unwrap().len(),
+                host.session.probed.lock().unwrap().len(),
+            );
+            if choice == "Apply and probe" {
+                assert_eq!((saved, probed), (0, 1));
+            } else {
+                assert_eq!((saved, probed), (1, 0));
+            }
+        }
+
+        // With the recommended count measured, automatic needs no probe.
+        host.instance_report.as_mut().unwrap().measured = 2;
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        select(&mut modal, 1);
+        select(&mut modal, 0);
+        assert!(matches!(modal.mode, Mode::Main));
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (2, true));
     }
 
     #[test]

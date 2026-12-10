@@ -1088,26 +1088,28 @@ async fn an_ended_probe_restores_the_old_receipt_and_production() {
     harness.stop().await;
 }
 
-/// A receipt-only apply that changes the automatic instance count from one
-/// to two stages two aliases. A launch that fails with the new receipt puts
-/// the previous one back and relaunches with its count: one slot after a
-/// failed change to two, two after a failed change back to one.
 /// Earlier releases always saved `instances = 1`, which pins one instance,
-/// so a measurement of two does not apply. Once `quip probe --unpin`
-/// removes the key through the settings transaction, the daemon that
-/// transaction starts resolves the measured ceiling at the measured count.
+/// so a probe under that pin measures one even when its report recommends
+/// two. Once `quip probe --unpin` removes the key through the settings
+/// transaction, the daemon that transaction starts resolves the same
+/// measurement under the automatic policy: one instance at the measured
+/// ceiling, until a full probe measures and applies the recommended two.
 #[tokio::test]
-async fn a_daemon_without_the_historical_instances_pin_resolves_the_measurement() {
-    let mut harness = Harness::new(None);
+async fn a_daemon_without_the_historical_instances_pin_keeps_the_measured_count_until_a_probe() {
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 557_056,
+        instances: 2,
+    }));
+    harness.script.release();
     harness.instances = std::num::NonZeroU32::new(1);
     harness.initialize().await;
-    harness.measure(2, 573_440);
+    harness.measure(1, 573_440);
     let mut client = harness.start().await;
     let pinned = capacity(&mut client, CapacityCommand::Status)
         .await
         .current
         .unwrap();
-    assert_eq!((pinned.context_tokens, pinned.instances), (FALLBACK, 1));
+    assert_eq!((pinned.context_tokens, pinned.instances), (573_440, 1));
     assert_eq!(staged(&harness.newest_generation()).0, 1);
     drop(client);
     harness.stop().await;
@@ -1118,12 +1120,25 @@ async fn a_daemon_without_the_historical_instances_pin_resolves_the_measurement(
         .await
         .current
         .unwrap();
-    assert_eq!((unpinned.context_tokens, unpinned.instances), (573_440, 2));
+    assert_eq!((unpinned.context_tokens, unpinned.instances), (573_440, 1));
     assert!(unpinned.automatic);
     let (aliases, windows, _) = staged(&harness.newest_generation());
-    assert_eq!((aliases, windows), (2, [573_440].into()));
+    assert_eq!((aliases, windows), (1, [573_440].into()));
+
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    let after = run.after.unwrap();
+    assert_eq!((after.context_tokens, after.instances), (557_056, 2));
+    let (aliases, windows, _) = staged(&harness.newest_generation());
+    assert_eq!((aliases, windows), (2, [557_056].into()));
+    harness.stop().await;
 }
 
+/// A receipt-only apply that changes the automatic instance count from one
+/// to two stages two aliases. A launch that fails with the new receipt puts
+/// the previous one back and relaunches with its count: one slot after a
+/// failed change to two, two after a failed change back to one.
 #[tokio::test]
 async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
     let mut harness = Harness::new(Some(ScriptedResult {

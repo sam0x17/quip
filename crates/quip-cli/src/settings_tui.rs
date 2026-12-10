@@ -73,12 +73,13 @@ impl Source for SettingsSource {
             ExecutionSettings::JournalOnly => (None, None, None),
         };
         let instance_report = instance_report(&original, paths, max_instances);
-        // Automatic shows the count the measurement recommends.
+        // Automatic shows the count it runs: the matching measurement's, until
+        // a probe measures the recommended one.
         let managed_omlx = managed_omlx.map(|mut managed| {
             if managed.automatic
                 && let Some(count) = instance_report
                     .as_ref()
-                    .and_then(|report| std::num::NonZeroU32::new(report.recommended))
+                    .and_then(|report| std::num::NonZeroU32::new(report.measured))
             {
                 managed.instances = count;
             }
@@ -143,7 +144,7 @@ impl Session for EditSession {
     fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, control: SaveControl) -> SaveFuture {
         Box::pin(async move {
             let applied = Arc::clone(&self).save_with_progress(draft, control).await?;
-            Ok(self.probe_context(applied).await)
+            Ok(self.probe_saved(applied).await)
         })
     }
 
@@ -477,30 +478,47 @@ impl EditSession {
 }
 
 impl EditSession {
-    /// After a save, measure the context of the daemon that runs the saved
-    /// settings, as `quip probe --context-only` does. A daemon that does
-    /// not run them yet, such as a foreground one, is not probed.
-    async fn probe_context(&self, applied: Applied) -> Applied {
-        let later = "Run `quip probe --context-only` once the daemon runs these settings.";
-        let saved = self.store.load().map(|snapshot| snapshot.stamp);
+    /// After a save, measure the daemon that runs the saved settings: the
+    /// context at a saved count, as `quip probe --context-only` does, or a
+    /// full probe, which chooses an automatic count. A daemon that does not
+    /// run them yet, such as a foreground one, is not probed.
+    async fn probe_saved(&self, applied: Applied) -> Applied {
+        let saved = self.store.load();
+        let scope = saved
+            .as_ref()
+            .map_or(CapacityScope::ContextOnly, |snapshot| {
+                probe_scope(&snapshot.settings)
+            });
+        let (command, measuring) = match scope {
+            CapacityScope::Full => (
+                "quip probe",
+                "Measuring this Mac's capacity, which chooses the instance count",
+            ),
+            _ => (
+                "quip probe --context-only",
+                "Measuring the context for the new instance count",
+            ),
+        };
         let message = match (connect(&self.paths).await, saved) {
-            (Ok((mut client, status)), Ok(stamp))
-                if self.is_applied(&status, &stamp).unwrap_or(false) =>
+            (Ok((mut client, status)), Ok(snapshot))
+                if self.is_applied(&status, &snapshot.stamp).unwrap_or(false) =>
             {
-                match start_context_probe(&mut client).await {
+                match start_probe(&mut client, scope).await {
                     Ok(run) => format!(
-                        "{} Measuring the context for the new instance count (probe run {run}); \
-                         `quip probe --status` shows its progress.",
+                        "{} {measuring} (probe run {run}); `quip probe --status` shows its \
+                         progress.",
                         applied.message
                     ),
                     Err(error) => format!(
-                        "{} The probe did not start: {error}. Run `quip probe --context-only` to \
-                         measure.",
+                        "{} The probe did not start: {error}. Run `{command}` to measure.",
                         applied.message
                     ),
                 }
             }
-            _ => format!("{} {later}", applied.message),
+            _ => format!(
+                "{} Run `{command}` once the daemon runs these settings.",
+                applied.message
+            ),
         };
         Applied {
             message,
@@ -509,11 +527,23 @@ impl EditSession {
     }
 }
 
-/// Start a context-only probe that lets running turns finish first, and
+/// What a probe after a save measures: everything when the oMLX instance
+/// count is automatic, so the probe chooses it, and otherwise the context
+/// at the saved count.
+fn probe_scope(settings: &Settings) -> CapacityScope {
+    match &settings.execution {
+        ExecutionSettings::ManagedOmlx(managed) if managed.instances.is_none() => {
+            CapacityScope::Full
+        }
+        _ => CapacityScope::ContextOnly,
+    }
+}
+
+/// Start a probe of `scope` that lets running turns finish first, and
 /// return its run ID.
-async fn start_context_probe(client: &mut Client) -> Result<String, String> {
+async fn start_probe(client: &mut Client, scope: CapacityScope) -> Result<String, String> {
     let request = CapacityCommand::Start(CapacityProbeRequest {
-        scope: CapacityScope::ContextOnly,
+        scope,
         start: CapacityStart::TurnBoundary,
         dry_run: false,
         wait_seconds: None,
@@ -1227,7 +1257,12 @@ mod tests {
             command
         });
         let mut client = Client::connect(&paths).await.unwrap();
-        assert_eq!(start_context_probe(&mut client).await.unwrap(), "r9");
+        assert_eq!(
+            start_probe(&mut client, CapacityScope::ContextOnly)
+                .await
+                .unwrap(),
+            "r9"
+        );
         assert_eq!(
             daemon.await.unwrap(),
             CapacityCommand::Start(CapacityProbeRequest {
@@ -1239,6 +1274,121 @@ mod tests {
                 trigger: CapacityTrigger::Explicit,
             })
         );
+    }
+
+    /// A session over `settings` saved in fresh directories, and the
+    /// snapshot it saved.
+    fn saved_session(settings: Settings) -> (tempfile::TempDir, EditSession, SettingsSnapshot) {
+        let (root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let snapshot = store.initialize(settings).unwrap();
+        let session = EditSession {
+            paths,
+            store,
+            stamp: Some(snapshot.stamp.clone()),
+            original: snapshot.settings.clone(),
+            max_instances: Some(2),
+        };
+        (root, session, snapshot)
+    }
+
+    /// Managed oMLX settings with `instances` saved, or automatic.
+    fn omlx_settings(instances: Option<u32>) -> Settings {
+        let mut managed = ManagedOmlxSettings::new("/fixture/python".into());
+        managed.instances = instances.and_then(NonZeroU32::new);
+        Settings {
+            execution: ExecutionSettings::ManagedOmlx(managed),
+            ..Settings::default()
+        }
+    }
+
+    /// Serve the daemon `identity` and record the probe it was asked for.
+    fn probe_daemon(
+        paths: &RuntimePaths,
+        identity: quip_types::DaemonIdentity,
+    ) -> tokio::task::JoinHandle<Vec<ClientAction>> {
+        crate::fake_daemon::serve(paths, move |action| match action {
+            ClientAction::Lifecycle(quip_types::LifecycleCommand::Inspect) => {
+                Ok(crate::fake_daemon::lifecycle(identity.clone()))
+            }
+            ClientAction::Capacity(_) => Ok(ServerResult::Capacity(Box::new(
+                quip_types::CapacityStatus {
+                    backend: quip_types::EngineBackend::Omlx,
+                    current: None,
+                    run: Some(quip_types::CapacityRun {
+                        run_id: "r9".into(),
+                        phase: quip_types::CapacityPhase::Pending,
+                        started_at: 1,
+                        updated_at: 1,
+                        detail: None,
+                        deferred: None,
+                        progress: None,
+                        before: None,
+                        after: None,
+                        proposal: None,
+                        applies_at_next_start: false,
+                    }),
+                },
+            ))),
+            other => panic!("unexpected request {other:?}"),
+        })
+    }
+
+    /// The probe scope each request in `asked` started.
+    fn started_scopes(asked: &[ClientAction]) -> Vec<CapacityScope> {
+        asked
+            .iter()
+            .filter_map(|action| match action {
+                ClientAction::Capacity(command) => match &**command {
+                    CapacityCommand::Start(request) => Some(request.scope),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Apply and probe measures the daemon that runs the saved settings: the
+    /// context at a saved count, and everything for an automatic count, so
+    /// the probe can choose the recommended one.
+    #[tokio::test]
+    async fn the_probe_after_a_save_chooses_an_automatic_count() {
+        for (instances, scope, message) in [
+            (
+                Some(1),
+                CapacityScope::ContextOnly,
+                "Settings applied. Measuring the context for the new instance count (probe run \
+                 r9); `quip probe --status` shows its progress.",
+            ),
+            (
+                None,
+                CapacityScope::Full,
+                "Settings applied. Measuring this Mac's capacity, which chooses the instance \
+                 count (probe run r9); `quip probe --status` shows its progress.",
+            ),
+        ] {
+            let (_root, session, snapshot) = saved_session(omlx_settings(instances));
+            let identity = crate::fake_daemon::identity(&session.paths, true);
+            session
+                .store
+                .record_applied(
+                    &session.paths.state,
+                    Some(&snapshot),
+                    &snapshot.settings,
+                    &identity,
+                    1,
+                )
+                .unwrap();
+            let daemon = probe_daemon(&session.paths, identity);
+            let applied = session
+                .probe_saved(Applied {
+                    message: "Settings applied.".into(),
+                    profile: None,
+                })
+                .await;
+            assert_eq!(applied.message, message);
+            assert_eq!(started_scopes(&daemon.await.unwrap()), [scope]);
+        }
     }
 
     /// Without a daemon that runs the saved settings, nothing is probed and
@@ -1258,7 +1408,7 @@ mod tests {
             max_instances: Some(2),
         };
         let applied = session
-            .probe_context(Applied {
+            .probe_saved(Applied {
                 message: "Settings saved. Restart the foreground daemon to apply them.".into(),
                 profile: None,
             })

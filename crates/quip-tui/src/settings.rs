@@ -28,7 +28,8 @@ pub struct Draft {
 pub struct ManagedOmlxDraft {
     /// The saved count, or the count automatic uses now.
     pub instances: NonZeroU32,
-    /// No count is saved, so the measurement's recommendation applies.
+    /// No count is saved: the matching measurement's count applies, and a
+    /// full probe measures the count it recommends.
     pub automatic: bool,
     pub idle_timeout_seconds: u32,
 }
@@ -38,10 +39,12 @@ pub struct ManagedOmlxDraft {
 /// the RAM limit allows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceReport {
-    /// The count the measurement recommends, which automatic uses.
+    /// The count the measurement recommends, which the next full probe
+    /// measures when the count is automatic.
     pub recommended: u32,
-    /// The count the measurement ran with. Any other saved count runs at
-    /// the conservative fallback until it is measured.
+    /// The count the measurement ran with, which automatic runs until a
+    /// probe measures another. Any other saved count runs at the
+    /// conservative fallback until it is measured.
     pub measured: u32,
     /// Each count up to the RAM limit, in order.
     pub rows: Vec<InstanceRow>,
@@ -105,9 +108,10 @@ pub trait Session: Send + Sync {
         }
     }
 
-    /// Save as [`Session::save_with_progress`] does, then measure the
-    /// context of the daemon that applied the settings, as `/probe
-    /// --context-only` does. A host that cannot probe only saves.
+    /// Save as [`Session::save_with_progress`] does, then measure the daemon
+    /// that applied the settings: the context at a saved count, as `quip
+    /// probe --context-only` does, or a full probe, which chooses an
+    /// automatic count. A host that cannot probe only saves.
     fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, control: SaveControl) -> SaveFuture {
         self.save_with_progress(draft, control)
     }

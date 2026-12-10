@@ -55,13 +55,15 @@ pub(crate) fn serve(
 }
 
 /// A daemon for `paths` that the user service runs when `service`, and
-/// otherwise one started in the foreground.
+/// otherwise one started in the foreground. It names the directories as a
+/// daemon does, resolved, once they exist.
 pub(crate) fn identity(paths: &RuntimePaths, service: bool) -> DaemonIdentity {
+    let resolved = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.into());
     DaemonIdentity {
         instance_id: CommandId::new(),
         pid: std::process::id(),
-        state_dir: paths.state.clone(),
-        config_dir: paths.config.clone(),
+        state_dir: resolved(&paths.state),
+        config_dir: resolved(&paths.config),
         executable: "/fixture/quip".into(),
         service_id: service.then(|| "dev.quip.test".into()),
     }
