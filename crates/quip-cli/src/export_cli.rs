@@ -161,12 +161,17 @@ pub async fn run(paths: &RuntimePaths, args: ExportArgs) -> Result<(), Box<dyn E
     })
     .await?
     .map_err(export_error)?;
+    // A process of the chat itself (the skill's `bash` call) names it in
+    // QUIP_SESSION_ID: the step it runs in is then this export.
+    let from_chat = std::env::var_os(quip_tools::SESSION_ID_VARIABLE)
+        .is_some_and(|id| id.to_str() == Some(args.id.to_string().as_str()));
     let request = ExternalExportRequestOptions {
         session_id: args.id,
         node: args.node,
         policy,
         command_id: CommandId::new(),
         created_at: quip_runtime::now_ms(),
+        from_chat,
     };
     let mut client = Client::connect(paths).await?;
     let prepared = prepare_external_export(&mut client, &resolved, request, args.dry_run)

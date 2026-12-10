@@ -447,6 +447,11 @@ pub struct ExternalExportRequest {
     /// Plan and render without staging anything.
     #[serde(default)]
     pub dry_run: bool,
+    /// Asked for by a process of the chat itself (its `QUIP_SESSION_ID`), so
+    /// a step left out as still running is the one making the export, and
+    /// the export says so at its end.
+    #[serde(default)]
+    pub from_chat: bool,
 }
 
 /// A rendered export, staged on the connection unless it was a dry run.
@@ -763,12 +768,14 @@ mod tests {
             policy: FitPolicy::default(),
             created_at: 1_796_824_800_000,
             dry_run: false,
+            from_chat: false,
         };
         let mut value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["target"]["agent"], "codex");
         let object = value.as_object_mut().unwrap();
         object.remove("policy");
         object.remove("dry_run");
+        object.remove("from_chat");
         let decoded: ExternalExportRequest = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, request);
     }

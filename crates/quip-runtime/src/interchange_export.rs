@@ -602,6 +602,9 @@ pub struct ExternalExportRequestOptions {
     pub policy: FitPolicy,
     pub command_id: CommandId,
     pub created_at: TimestampMs,
+    /// The export runs in a process of the chat itself: `QUIP_SESSION_ID`
+    /// names `session_id` ([`ExternalExportRequest::from_chat`]).
+    pub from_chat: bool,
 }
 
 async fn transfer(
@@ -636,6 +639,7 @@ pub async fn prepare_external_export(
         policy: request.policy,
         created_at: request.created_at,
         dry_run,
+        from_chat: request.from_chat,
     }));
     match transfer(client, action).await? {
         SessionTransferResult::ExportedExternal(prepared)

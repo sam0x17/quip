@@ -95,6 +95,11 @@ pub struct ExportRequest<'a> {
     pub model: Option<&'a str>,
     /// A step still running when the branch was read was left out.
     pub in_flight_excluded: bool,
+    /// The export was asked for by a process of the chat itself (its
+    /// `QUIP_SESSION_ID`). With [`Self::in_flight_excluded`], the step left
+    /// out is the one making the export, so the document ends with
+    /// [`closing_text`]: the request before it was answered by this export.
+    pub requested_in_chat: bool,
     pub secrets: &'a KnownSecrets,
 }
 
@@ -220,6 +225,22 @@ pub fn item_allowance(agent: ExternalAgent, cap: u32) -> u64 {
         ExternalAgent::ClaudeCode => 0,
     };
     u64::from(cap).saturating_sub(ITEM_RESERVE + note)
+}
+
+/// The assistant message that ends an export a chat made of itself while
+/// the step making it ran: without it, the request that asked for the
+/// export would be the last, unanswered message, and the resumed agent
+/// could act on it again.
+pub fn closing_text(agent: ExternalAgent) -> String {
+    let (target, what) = match agent {
+        ExternalAgent::ClaudeCode => ("Claude Code", "session"),
+        ExternalAgent::Codex => ("Codex", "thread"),
+    };
+    format!(
+        "[Quip] The Quip chat was exported to {target} here, in answer to the request above; \
+         this {what} is that export. The request is complete: do not export the chat again. \
+         Wait for the user's next message."
+    )
 }
 
 /// `name` without a `claude/` or `codex/` provider prefix.
@@ -889,6 +910,7 @@ struct NoteFacts<'a> {
     capacity: &'a TargetCapacity,
     prior: bool,
     in_flight_excluded: bool,
+    requested_in_chat: bool,
 }
 
 /// The export note (§5.7): it says the history is untrusted, that the calls
@@ -975,7 +997,11 @@ fn note(facts: &NoteFacts<'_>, shown: Shown, condensed: bool) -> String {
         text.push_str(" An earlier Quip summary is included below.");
     }
     if facts.in_flight_excluded {
-        text.push_str("\nThe step that was running when this export was made is not included.");
+        text.push_str(if facts.requested_in_chat {
+            "\nThe step that made this export is not included."
+        } else {
+            "\nThe step that was running when this export was made is not included."
+        });
     }
     let _ = write!(
         text,
@@ -1017,7 +1043,14 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
         capacity,
         prior: conversation.prior_summary.is_some(),
         in_flight_excluded: request.in_flight_excluded,
+        requested_in_chat: request.requested_in_chat,
     };
+    let closing = (request.in_flight_excluded && request.requested_in_chat)
+        .then(|| closing_text(request.agent));
+    // The closing message, or the same text joined to a last reply.
+    let closing_tokens = closing.as_deref().map_or(0, |text| {
+        message_cost(text, counter).saturating_add(count_text(counter, "\n\n"))
+    });
     let total = prepared.len();
     let mut costs = Vec::with_capacity(total);
     for turn in &prepared {
@@ -1099,6 +1132,7 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
         ),
         None => (0, count_text(counter, &untiered_note)),
     };
+    let untiered_overhead = untiered_overhead.saturating_add(closing_tokens);
     // The note with the largest counts bounds what any tiered note costs.
     let tiered_note = note(
         &facts,
@@ -1119,12 +1153,15 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
         unmaterialized: false,
         budget,
         // The planner keeps its reserve below the cap it is given.
-        item_cap: capacity
-            .item_cap
-            .map(|cap| item_allowance(request.agent, cap).saturating_add(ITEM_RESERVE)),
+        item_cap: capacity.item_cap.map(|cap| {
+            item_allowance(request.agent, cap)
+                .saturating_sub(u64::from(closing.is_some()))
+                .saturating_add(ITEM_RESERVE)
+        }),
         tiered_overhead: message_cost(&tiered_note, counter)
             .saturating_add(framing(counter, 1, 0))
-            .saturating_add(count_text(counter, "\n\n")),
+            .saturating_add(count_text(counter, "\n\n"))
+            .saturating_add(closing_tokens),
         contiguous: false,
     };
     let chosen = plan(&input);
@@ -1245,6 +1282,9 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
         stored_omitted += turn.stored;
         thinking_omitted += turn.thinking;
         segments.extend(render_turn(turn, tier, counter));
+    }
+    if let Some(text) = closing {
+        segments.push(Segment { user: false, text });
     }
     let opening = match &summary_text {
         Some(block) => format!("{note_text}\n\n{block}"),

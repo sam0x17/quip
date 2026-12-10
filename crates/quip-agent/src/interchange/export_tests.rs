@@ -147,6 +147,7 @@ fn request<'a>(
         exported_at: NOW,
         model: None,
         in_flight_excluded: false,
+        requested_in_chat: false,
         secrets,
     }
 }
@@ -741,6 +742,116 @@ fn an_unanswered_trailing_step_is_dropped_as_in_flight() {
     assert!(text.contains("The step that was running when this export was made is not included."));
     assert!(!text.contains("quip session export\\\"}"));
     assert!(matches!(entries.last(), Some(cw::Entry::User(_))));
+    // Asked for by another process, the export only names the missing step:
+    // nothing says whether the request was answered.
+    assert!(!text.contains("[Quip]"));
+}
+
+/// The chat exported itself: the step left out is the export, so the
+/// request that asked for it must not end the document unanswered, or the
+/// resumed agent may export again. A closing reply says it was done here.
+#[test]
+fn an_export_the_chat_made_of_itself_ends_by_saying_it_was_made_there() {
+    let secrets = KnownSecrets::default();
+    // The request alone (one turn), and the same request after a preview
+    // step that stays in the export.
+    let mut alone = small_chat();
+    alone.user("Hand this chat over.");
+    let mut previewed = small_chat();
+    previewed.user("Hand this chat over.").tools(
+        "",
+        &[(
+            "bash",
+            json!({"command": "quip session export \"$QUIP_SESSION_ID\" --to claude --dry-run"}),
+            "{\"type\":\"export_result\",\"dry_run\":true}",
+        )],
+    );
+    // A long chat, which a small budget condenses.
+    let mut long = long_chat(30);
+    long.user("Hand this chat over.");
+    let mut condensed = 0;
+    for (agent, capacity) in [
+        (ExternalAgent::ClaudeCode, claude_capacity()),
+        (ExternalAgent::Codex, codex_capacity()),
+    ] {
+        let closing = closing_text(agent);
+        for chat in [&alone, &previewed, &long] {
+            let mut nodes = chat.nodes.clone();
+            nodes.push(ConversationNode {
+                payload: NodePayload::Message(Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolCall {
+                        call_id: "call_export".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "quip session export \"$QUIP_SESSION_ID\" --yes"}),
+                    }],
+                    tool_call_id: None,
+                    model: None,
+                    usage: None,
+                }),
+                ..chat.nodes[0].clone()
+            });
+            assert!(drop_in_flight_step(&mut nodes));
+            for policy in [
+                FitPolicy::default(),
+                FitPolicy::with_fill(0.5, Some(9_000)).unwrap(),
+            ] {
+                let mut exported = request(agent, &nodes, &capacity, policy, &secrets);
+                exported.in_flight_excluded = true;
+                exported.requested_in_chat = true;
+                let rendered = render_export(&exported).unwrap();
+                condensed += u32::from(rendered.stats.condensed);
+                let last = match &rendered.document {
+                    ExportDocument::Claude(entries) => match entries.last() {
+                        Some(cw::Entry::Assistant { content, .. }) => match content.as_slice() {
+                            [cw::AssistantBlock::Text(text)] => text.clone(),
+                            other => panic!("{other:?}"),
+                        },
+                        other => panic!("the export ends with {other:?}"),
+                    },
+                    ExportDocument::Codex(turns) => {
+                        let turn = turns.last().unwrap();
+                        assert!(turn.prompt.ends_with("Hand this chat over."), "{turn:?}");
+                        match turn.items.last() {
+                            Some(xw::TurnItem::Assistant(text)) => text.clone(),
+                            other => panic!("the export ends with {other:?}"),
+                        }
+                    }
+                };
+                assert!(last.ends_with(&closing), "{last}");
+                assert!(!format!("{:?}", rendered.document).contains("--yes"));
+                let text = format!("{:?}", rendered.document);
+                assert!(text.contains("The step that made this export is not included."));
+                // The writers take it, and the estimate covers it.
+                match &rendered.document {
+                    ExportDocument::Claude(entries) => {
+                        claude_bytes(entries);
+                    }
+                    ExportDocument::Codex(turns) => {
+                        codex_bytes(turns);
+                    }
+                }
+                assert!(
+                    rendered.fit.estimated_tokens <= rendered.fit.budget_tokens,
+                    "{:?}",
+                    rendered.fit
+                );
+            }
+        }
+    }
+    assert!(condensed > 0, "no condensed export was checked");
+    // Without a step left out there is nothing to close.
+    let capacity = claude_capacity();
+    let mut settled = request(
+        ExternalAgent::ClaudeCode,
+        &alone.nodes,
+        &capacity,
+        FitPolicy::default(),
+        &secrets,
+    );
+    settled.requested_in_chat = true;
+    let text = format!("{:?}", render_export(&settled).unwrap().document);
+    assert!(!text.contains("[Quip]"), "{text}");
 }
 
 #[test]

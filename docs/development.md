@@ -979,7 +979,13 @@ with the target's counter and item cap; nothing is journaled.
   and the summary block, so Codex counts one more turn than the export reports.
   The note says the conversation continues from a Quip chat, which turns are
   shown, how to get the full chat, and when a running step was left out. It
-  never tells the model to treat the history as established. Requests in a
+  never tells the model to treat the history as established. When a process
+  of the chat itself asked for the export (its `QUIP_SESSION_ID` names the
+  chat) and a running step was left out, that step is the export, so the
+  document ends with a reply from Quip: the chat was exported here in answer
+  to the request above, the request is complete, and the agent should wait
+  for the user's next message. Without it, the request for the export would
+  be the last, unanswered message, and the resumed agent could export again. Requests in a
   row (a note before a prompt, or prompt-only turns) become one request in
   both agents, and a turn shown without its request continues the one before.
 - **Tools as text.** A call is `[tool: name] key=value, …` (each value at most

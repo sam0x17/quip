@@ -367,6 +367,7 @@ fn request(session: SessionId, command_id: CommandId) -> ExternalExportRequestOp
         policy: FitPolicy::default(),
         command_id,
         created_at: CREATED,
+        from_chat: false,
     }
 }
 

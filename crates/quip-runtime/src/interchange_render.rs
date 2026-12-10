@@ -207,9 +207,16 @@ fn notices(
     agent: ExternalAgent,
     capacity: &TargetCapacity,
     in_flight: bool,
+    from_chat: bool,
 ) -> Vec<String> {
     let mut notices = Vec::new();
-    if in_flight {
+    if in_flight && from_chat {
+        notices.push(
+            "The step making this export is not included; the export ends by saying the chat \
+             was exported at that point."
+                .to_owned(),
+        );
+    } else if in_flight {
         notices
             .push("The step that was running when the chat was read is not included.".to_owned());
     }
@@ -230,7 +237,7 @@ fn notices(
         notices.push(format!(
             "The latest turn alone holds more than {} items, the most this export allows \
              under a {cap}-item limit.",
-            item_allowance(agent, cap)
+            item_allowance(agent, cap).saturating_sub(u64::from(in_flight && from_chat))
         ));
     }
     match rendered.stats.images_omitted {
@@ -315,6 +322,7 @@ pub(crate) async fn export(
             exported_at: request.created_at,
             model,
             in_flight_excluded: in_flight,
+            requested_in_chat: request.from_chat,
             secrets: &known,
         })
         .map_err(|error| match error {
@@ -356,7 +364,13 @@ pub(crate) async fn export(
             stored_omitted: rendered.stats.stored_omitted,
             thinking_omitted: rendered.stats.thinking_omitted,
             in_flight_excluded: in_flight,
-            notices: notices(&rendered, agent, &request.capacity, in_flight),
+            notices: notices(
+                &rendered,
+                agent,
+                &request.capacity,
+                in_flight,
+                request.from_chat,
+            ),
             staged: staged.is_some(),
         };
         Ok((staged, prepared))
@@ -386,6 +400,7 @@ mod tests {
             policy: FitPolicy::default(),
             created_at: 1_796_824_800_000,
             dry_run: true,
+            from_chat: false,
         }
     }
 
@@ -441,6 +456,7 @@ mod tests {
             ExternalAgent::ClaudeCode,
             &capacity,
             false,
+            false,
         );
         assert_eq!(planned, [shortened]);
         // An estimate over the budget that the planner did not expect is
@@ -451,12 +467,14 @@ mod tests {
             ExternalAgent::ClaudeCode,
             &capacity,
             false,
+            false,
         );
         assert_eq!(unplanned, [estimate]);
         let verbatim = notices(
             &rendered(Plan::Verbatim, 10_500, false),
             ExternalAgent::ClaudeCode,
             &capacity,
+            false,
             false,
         );
         assert_eq!(verbatim, [estimate]);
@@ -465,6 +483,7 @@ mod tests {
                 &rendered(tiered(false), 9_000, false),
                 ExternalAgent::ClaudeCode,
                 &capacity,
+                false,
                 false
             )
             .is_empty()
@@ -473,7 +492,7 @@ mod tests {
         omitted.stats.images_omitted = 2;
         omitted.stats.stored_omitted = 1;
         assert_eq!(
-            notices(&omitted, ExternalAgent::ClaudeCode, &capacity, false),
+            notices(&omitted, ExternalAgent::ClaudeCode, &capacity, false, false),
             [
                 "2 images were not exported; placeholders mark them where shown.",
                 "1 stored file or skill was not exported; a placeholder marks it where shown."
@@ -488,11 +507,26 @@ mod tests {
             ..capacity
         };
         assert_eq!(
-            notices(&crowded, ExternalAgent::Codex, &codex, false),
+            notices(&crowded, ExternalAgent::Codex, &codex, false, false),
             [
                 "The latest turn alone holds more than 3935 items, the most this export allows \
               under a 4000-item limit."
             ]
+        );
+        // An export the chat made of itself also closes with a reply, which
+        // takes one more item; its notice names the step it left out.
+        assert_eq!(
+            notices(&crowded, ExternalAgent::Codex, &codex, true, true),
+            [
+                "The step making this export is not included; the export ends by saying the \
+                 chat was exported at that point.",
+                "The latest turn alone holds more than 3934 items, the most this export allows \
+              under a 4000-item limit."
+            ]
+        );
+        assert_eq!(
+            notices(&crowded, ExternalAgent::Codex, &codex, true, false)[0],
+            "The step that was running when the chat was read is not included."
         );
     }
 
