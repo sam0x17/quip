@@ -15,6 +15,7 @@
 //! harness: it is never published, and product crates may use it only as a
 //! path-only development dependency.
 
+pub mod daemon;
 pub mod fake_backend;
 pub mod fixtures;
 pub mod guard;

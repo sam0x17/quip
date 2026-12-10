@@ -1,10 +1,12 @@
 //! `quip-perf`, Quip's performance harness (performance design 4.2, 4.13).
 //!
-//! This build has the `report`, `baseline` and `fixtures` commands; the
-//! measuring commands (`smoke`, `run`, `live`) come with the scenarios.
+//! This build has the `report`, `baseline` and `fixtures` commands, and the
+//! internal `__daemon` and `__alloc-probe` that scenarios start as processes
+//! of their own; the measuring commands (`smoke`, `run`, `live`) come with
+//! the scenarios.
 
 use quip_bench::{
-    Error,
+    Error, daemon,
     fixtures::{FixtureCache, admission},
     guard::Guard,
     report::{
@@ -23,7 +25,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const USAGE: &str = "\
@@ -105,6 +107,20 @@ Options:
       --rebuild              Build again even when a valid fixture exists
   -h, --help                 Show this help";
 
+const DAEMON_USAGE: &str = "\
+Usage: quip-perf __daemon --state-dir <DIR> --config-dir <DIR> [--until-stdin-closes]
+
+Internal: scenarios start it. Serves the journal in the state directory with
+no model endpoint, as `quip_runtime::serve` does, and prints \"ready\" once it
+accepts clients. A fixture copy that no daemon has bound yet is bound first.
+Directories of live installations are refused. Stops on SIGINT or SIGTERM.
+
+Options:
+      --state-dir <DIR>       The state directory, a fixture copy
+      --config-dir <DIR>      The config directory
+      --until-stdin-closes    Also stop when standard input closes
+  -h, --help                  Show this help";
+
 enum Failure {
     /// Bad arguments: the message and the usage to show.
     Usage(String, &'static str),
@@ -147,11 +163,13 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
         Some("report") => report_command(rest),
         Some("baseline") => baseline_command(rest),
         Some("fixtures") => fixtures_command(rest),
+        Some("__daemon") => daemon_command(rest),
         Some("help" | "-h" | "--help") => {
             let usage = match rest.first().and_then(|topic| topic.to_str()) {
                 Some("report") => REPORT_USAGE,
                 Some("baseline") => BASELINE_USAGE,
                 Some("fixtures") => FIXTURES_USAGE,
+                Some("__daemon") => DAEMON_USAGE,
                 None => USAGE,
                 Some(other) => {
                     return Err(Failure::Usage(format!("no command {other:?}"), USAGE));
@@ -577,5 +595,97 @@ fn fixtures_command(args: &[OsString]) -> Result<ExitCode, Failure> {
             fixture.directory.display()
         );
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn daemon_command(args: &[OsString]) -> Result<ExitCode, Failure> {
+    let options = Options::parse(
+        args,
+        &["--until-stdin-closes"],
+        &["--state-dir", "--config-dir"],
+        DAEMON_USAGE,
+    )?;
+    if options.help {
+        println!("{DAEMON_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (Some(state), Some(config)) = (options.path("--state-dir"), options.path("--config-dir"))
+    else {
+        return Err(Failure::Usage(
+            "--state-dir and --config-dir are required".into(),
+            DAEMON_USAGE,
+        ));
+    };
+    if !options.positionals.is_empty() {
+        return Err(Failure::Usage("unexpected argument".into(), DAEMON_USAGE));
+    }
+    let guard = Guard::from_environment()?;
+    let state = guard.check_state(&state)?;
+    let config = guard.check_directory(&config)?;
+    fs::create_dir_all(&config)?;
+    let paths = quip_runtime::RuntimePaths::new(&state, &config)?;
+    if daemon::needs_adoption(&paths.state) {
+        daemon::adopt(&paths)?;
+    }
+    let until_stdin_closes = options.flag("--until-stdin-closes");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let (closed, stdin_closed) = tokio::sync::oneshot::channel::<()>();
+        if until_stdin_closes {
+            std::thread::Builder::new()
+                .name("quip-perf-stdin".into())
+                .spawn(move || {
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                    let _ = closed.send(());
+                })?;
+        } else {
+            drop(closed);
+        }
+        let shutdown = async move {
+            let stdin = async {
+                if until_stdin_closes {
+                    let _ = stdin_closed.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                () = stdin => {}
+            }
+        };
+        let server = tokio::spawn(quip_runtime::serve(paths.clone(), shutdown));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match quip_runtime::Client::connect(&paths).await {
+                Ok(_) => break,
+                Err(_) if !server.is_finished() && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => {
+                    if server.is_finished() {
+                        server
+                            .await
+                            .map_err(|error| Error::Fixture(error.to_string()))??;
+                        return Err(Error::Fixture(
+                            "the daemon stopped before it accepted a client".into(),
+                        ));
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        println!("{}", daemon::READY);
+        server
+            .await
+            .map_err(|error| Error::Fixture(error.to_string()))??;
+        Ok::<_, Error>(())
+    })?;
     Ok(ExitCode::SUCCESS)
 }

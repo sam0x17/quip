@@ -157,6 +157,9 @@ fn help_version_and_usage_errors() {
         &["fixtures", "--seed", "x"],
         &["fixtures", "--context-tokens", "x"],
         &["fixtures", "no-such-profile"],
+        &["__daemon"],
+        &["__daemon", "--state-dir", "state"],
+        &["__daemon", "--state-dir", "s", "--config-dir", "c", "extra"],
     ] {
         let output = sandbox.quip_perf(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}\n{}", text(&output));
@@ -521,4 +524,23 @@ fn fixtures_build_once_then_come_from_the_cache() {
     assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("refused"));
     assert!(!live.exists());
+}
+
+#[test]
+fn the_daemon_refuses_live_state_directories() {
+    let sandbox = Sandbox::new();
+    let live = sandbox.home.join(".quip");
+    let config = sandbox.base.join("config");
+    let refused = sandbox.quip_perf(&[
+        "__daemon",
+        "--state-dir",
+        live.to_str().unwrap(),
+        "--config-dir",
+        config.to_str().unwrap(),
+    ]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("refused"));
+    assert!(!live.exists() && !config.exists());
+    let help = sandbox.quip_perf(&["help", "__daemon"]);
+    assert!(stdout(&help).starts_with("Usage: quip-perf __daemon"));
 }

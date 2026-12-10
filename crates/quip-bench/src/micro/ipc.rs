@@ -13,8 +13,13 @@
 //! no turn preview, so those round trips cost less than on a daemon with an
 //! executor.
 
-use super::{Case, Context, Throughput, current_thread};
-use crate::{Error, fixtures::Fixture, synth::Profile};
+use super::{Case, Context, Throughput};
+use crate::{
+    Error,
+    daemon::{self, JournalDaemon},
+    fixtures::Fixture,
+    synth::Profile,
+};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_test_support::dirs::RuntimeDirs;
 use quip_types::{
@@ -22,15 +27,12 @@ use quip_types::{
     ServerResult, SessionExportFormat, SessionId, SessionTransferAction, SessionTransferResult,
 };
 use std::{
-    fs,
     hint::black_box,
-    io::ErrorKind,
     rc::Rc,
     sync::Arc,
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Runtime, sync::oneshot, task::JoinSet};
+use tokio::{runtime::Runtime, task::JoinSet};
 
 /// Clients that run at once.
 const CONCURRENCY: [usize; 3] = [1, 4, 16];
@@ -40,85 +42,26 @@ const PAGE: u32 = 100;
 /// A daemon serving a copy of a fixture's state until dropped.
 pub(super) struct Daemon {
     pub(super) paths: RuntimePaths,
-    shutdown: Option<oneshot::Sender<()>>,
-    thread: Option<JoinHandle<quip_runtime::Result<()>>>,
-    /// The temporary root, removed after the daemon stops; a daemon that
-    /// only binds it has none.
-    _dirs: Option<RuntimeDirs>,
+    /// Stopped before the root it serves is removed.
+    _daemon: JournalDaemon,
+    _dirs: RuntimeDirs,
 }
 
 impl Daemon {
     /// Starts on a copy of `fixture`'s state in a short `/tmp` root, which
     /// keeps the socket path within macOS's limit, and waits until it
-    /// accepts a client. A daemon binds only an empty state directory, so a
-    /// first daemon binds it and stops, its files other than the binding and
-    /// lock make way, and the fixture's state moves in.
+    /// accepts a client.
     pub(super) fn start(fixture: &Fixture) -> Result<Self, Error> {
         let dirs = RuntimeDirs::new("micro");
+        fixture.copy_state(&dirs.state)?;
         let paths = RuntimePaths::new(&dirs.state, &dirs.config)?;
-        drop(Self::serve(paths.clone(), None)?);
-        let staged = fixture.copy_state(&dirs.path().join("fixture"))?;
-        for entry in fs::read_dir(&dirs.state)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == "binding.json" || name == "daemon.lock" {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        for entry in fs::read_dir(&staged)? {
-            let entry = entry?;
-            fs::rename(entry.path(), dirs.state.join(entry.file_name()))?;
-        }
-        Self::serve(paths, Some(dirs))
-    }
-
-    fn serve(paths: RuntimePaths, dirs: Option<RuntimeDirs>) -> Result<Self, Error> {
-        let (shutdown, stop) = oneshot::channel();
-        let serving = paths.clone();
-        let thread = std::thread::Builder::new()
-            .name("quip-micro-daemon".into())
-            .spawn(move || {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(4)
-                    .enable_all()
-                    .build()?
-                    .block_on(quip_runtime::serve(serving, async {
-                        let _ = stop.await;
-                    }))
-            })?;
-        let mut daemon = Self {
+        daemon::adopt(&paths)?;
+        let daemon = JournalDaemon::start(paths.clone())?;
+        Ok(Self {
             paths,
-            shutdown: Some(shutdown),
-            thread: Some(thread),
+            _daemon: daemon,
             _dirs: dirs,
-        };
-        let runtime = current_thread()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match runtime.block_on(Client::connect(&daemon.paths)) {
-                Ok(_) => return Ok(daemon),
-                Err(RuntimeError::Io(error))
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                    ) && Instant::now() < deadline =>
-                {
-                    if daemon.thread.as_ref().is_some_and(JoinHandle::is_finished) {
-                        let result = daemon.thread.take().expect("checked").join();
-                        return Err(Error::Fixture(format!(
-                            "the benchmark daemon stopped before it accepted a client: {result:?}"
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
+        })
     }
 
     pub(super) fn connect(&self, runtime: &Runtime) -> Result<Client, Error> {
@@ -133,17 +76,6 @@ impl Daemon {
                     .expect("connect to the benchmark daemon")
             })
             .collect()
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 

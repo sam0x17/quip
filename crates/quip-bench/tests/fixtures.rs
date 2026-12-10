@@ -3,6 +3,7 @@
 
 use quip_bench::{
     Error,
+    daemon::DaemonProcess,
     fixtures::{
         Fixture, FixtureCache, MANIFEST_FORMAT,
         admission::{self, Admission},
@@ -10,10 +11,12 @@ use quip_bench::{
     guard::{Guard, HARNESS_MARKER},
     synth::{self, MemorySink, Profile, TAIL_NODES, tail_marker},
 };
-use quip_runtime::EnvironmentStore;
+use quip_runtime::{Client, EnvironmentStore};
 use quip_store::{BlobStore, SCHEMA_VERSION, Store};
 use quip_test_support::process::ChildGuard;
-use quip_types::{Command, CommandId, CommandRequest, ContentBlock, NodePayload};
+use quip_types::{
+    ClientAction, Command, CommandId, CommandRequest, ContentBlock, NodePayload, ServerResult,
+};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -575,4 +578,61 @@ fn the_guard_keeps_caches_and_copies_out_of_live_installations() {
     std::fs::create_dir_all(managed.join("service")).unwrap();
     std::fs::write(managed.join("service/owner.json"), "{}").unwrap();
     refused(fixture.copy_state(&managed.join("state")).map(|_| ()));
+}
+
+#[test]
+fn the_daemon_command_serves_a_copied_fixture_bound_to_its_new_location() {
+    let cache = cache();
+    let fixture = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let target = fixture.manifest.target.clone();
+    let quip_perf = Path::new(env!("CARGO_BIN_EXE_quip-perf"));
+    let daemon = DaemonProcess::start(quip_perf, &fixture).unwrap();
+    let paths = daemon.paths().clone();
+    // The binding names the copy, and the cache still holds none.
+    let binding: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(paths.state.join("binding.json")).unwrap()).unwrap();
+    assert_eq!(binding["state"], paths.state.to_str().unwrap());
+    assert_eq!(binding["config"], paths.config.to_str().unwrap());
+    assert!(paths.state.join(HARNESS_MARKER).is_file());
+    assert!(!fixture.directory.join("binding.json").exists());
+
+    // The daemon, in a process of its own, serves the fixture's history.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let page = runtime.block_on(async {
+        let mut client = Client::connect(&paths).await.unwrap();
+        let bound = client
+            .request(ClientAction::BindSession {
+                session_id: target.session_id,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(&bound, ServerResult::BoundSession { session, ephemeral: false }
+                if session.id == target.session_id),
+            "{bound:?}"
+        );
+        match client
+            .request(ClientAction::ReadBranch {
+                branch_id: target.branch_id,
+                before: None,
+                limit: 100,
+            })
+            .await
+            .unwrap()
+        {
+            ServerResult::Nodes(nodes) => nodes,
+            other => panic!("ReadBranch answered {other:?}"),
+        }
+    });
+    assert_eq!(page.len(), 100);
+    assert_eq!(page[0].id, target.head);
+    assert_ne!(daemon.id(), std::process::id());
+
+    // Closing its input stops it, and its private root goes with it.
+    let status = daemon.stop().unwrap();
+    assert!(status.success(), "{status}");
+    assert!(runtime.block_on(Client::connect(&paths)).is_err());
 }
