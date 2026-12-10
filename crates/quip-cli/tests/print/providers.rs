@@ -1,0 +1,564 @@
+//! `quip provider` and doctor's provider lines (EP §6.8, §8.2), with a
+//! temporary HOME, the fake Claude CLI on `PATH` and FakeAnthropic on
+//! loopback. Credentials are sentinels, and no output may hold one.
+
+use super::fake_providers::{FakeAnthropic, Scripted, anthropic};
+use super::*;
+use quip_runtime::{
+    RuntimePaths,
+    settings::{
+        ClaudeProviderSettings, ProviderEnabled, ProvidersSettings, Settings, SettingsStore,
+    },
+};
+use serde_json::{Value, json};
+use std::{path::PathBuf, process::Output};
+
+const TOKEN: &str = "quip-sentinel-provider-token-0001";
+const KEY: &str = "quip-sentinel-provider-key-0002";
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+
+/// A temporary HOME with `~/.claude`, the fake `claude` on `PATH`, and Quip
+/// state and config directories.
+pub(super) struct Providers {
+    _root: tempfile::TempDir,
+    pub(super) paths: RuntimePaths,
+    pub(super) home: PathBuf,
+    /// The working directory commands run in.
+    pub(super) project: PathBuf,
+    bin: PathBuf,
+}
+
+impl Providers {
+    pub(super) fn new(enabled: ProviderEnabled) -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("quip-provider-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::copy(format!("{FIXTURES}/fake-cli/claude"), bin.join("claude")).unwrap();
+        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let fixture = Self {
+            _root: root,
+            paths,
+            home,
+            project,
+            bin,
+        };
+        fixture.enable(enabled);
+        fixture
+    }
+
+    pub(super) fn enable(&self, enabled: ProviderEnabled) {
+        let store = SettingsStore::open(&self.paths.config).unwrap();
+        let settings = Settings {
+            providers: ProvidersSettings {
+                claude: ClaudeProviderSettings {
+                    enabled,
+                    ..ClaudeProviderSettings::default()
+                },
+            },
+            ..Settings::default()
+        };
+        match store.load() {
+            Ok(snapshot) => {
+                let revision = snapshot.settings.revision;
+                store
+                    .update(
+                        &snapshot.stamp,
+                        Settings {
+                            revision,
+                            ..settings
+                        },
+                    )
+                    .unwrap();
+            }
+            Err(_) => {
+                store.initialize(settings).unwrap();
+            }
+        }
+    }
+
+    /// `~/.claude/settings.json` with this `env` block.
+    pub(super) fn settings_env(&self, env: Value) {
+        std::fs::write(
+            self.home.join(".claude/settings.json"),
+            json!({ "env": env }).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The CLI with only this fixture's environment and `env`, in HOME.
+    pub(super) fn command(&self, env: &[(&str, &str)]) -> ProcessCommand {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+            .env("TMPDIR", "/tmp")
+            .env("QUIP_TEST_DENY_EGRESS", "1")
+            .env(
+                "FAKE_CLAUDE_AUTH",
+                format!("{FIXTURES}/claude-2.1.340/auth-status/auth-token.json"),
+            )
+            .current_dir(&self.project)
+            .stdin(Stdio::null())
+            .arg("--state-dir")
+            .arg(&self.paths.state)
+            .arg("--config-dir")
+            .arg(&self.paths.config);
+        command.envs(env.iter().copied());
+        command
+    }
+
+    pub(super) fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(env).args(args).output().unwrap()
+    }
+}
+
+pub(super) fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+/// No sentinel in stdout or stderr.
+pub(super) fn assert_no_secret(output: &Output) {
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(!text.contains(KEY), "{text}");
+    }
+}
+
+fn auth_fixture(name: &str) -> String {
+    format!("{FIXTURES}/claude-2.1.340/auth-status/{name}.json")
+}
+
+#[test]
+fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+
+    let show = fixture.run(&["provider", "show", "claude"], &env);
+    assert_eq!(show.status.code(), Some(0), "{show:?}");
+    assert_no_secret(&show);
+    let text = stdout(&show);
+    for line in [
+        "Claude (Claude Code 2.1.340)",
+        "  status      ready",
+        "  config      ~/.claude",
+        &format!("  endpoint    {base}  (ANTHROPIC_BASE_URL, environment)"),
+        "  credential  Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings env)",
+        "  default     claude-opus-5-5  (Claude Code's default)",
+        "  billing     unknown (custom endpoint)",
+    ] {
+        assert!(
+            text.lines().any(|candidate| candidate == line),
+            "{line}\n{text}"
+        );
+    }
+    let opus = text
+        .lines()
+        .find(|line| line.starts_with("  models      claude-opus-5-5 "))
+        .unwrap_or_else(|| panic!("{text}"));
+    for cell in ["1M api", "400K default", "128K out", "medium*", "images"] {
+        assert!(opus.contains(cell), "{cell}: {opus}");
+    }
+
+    let json = fixture.run(&["provider", "show", "claude", "--json"], &env);
+    assert_eq!(json.status.code(), Some(0), "{json:?}");
+    assert_no_secret(&json);
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["provider"], "claude");
+    assert_eq!(value["status"], "ready");
+    assert_eq!(value["reason"], Value::Null);
+    assert_eq!(value["cli_version"], "2.1.340");
+    assert_eq!(value["endpoint"], "127.0.0.1");
+    assert_eq!(
+        value["credential"]["slots"],
+        json!([{
+            "header": "authorization",
+            "source": "ANTHROPIC_AUTH_TOKEN",
+            "layer": "user settings env",
+        }])
+    );
+    assert_eq!(value["default_model"], "claude/claude-opus-5-5");
+    let model = &value["models"][0];
+    assert_eq!(model["id"], "claude/claude-opus-5-5");
+    assert_eq!(model["wire_model"], "claude-opus-5-5");
+    assert_eq!(model["api_window"], 1_000_000);
+    assert_eq!(
+        model["context_choices"],
+        json!([200_000, 400_000, 1_000_000])
+    );
+    assert_eq!(model["context_default"], 400_000);
+    assert_eq!(model["compaction_trigger"], 367_000);
+    assert_eq!(model["default_effort"], "medium");
+    assert_eq!(model["image_tier"], "anthropic_high_res");
+
+    let list = fixture.run(&["provider", "list"], &env);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    assert_eq!(
+        stdout(&list),
+        "provider  enabled  status    detail\n\
+         claude    auto     ready     Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) via 127.0.0.1\n\
+         codex     off      disabled  not enabled\n"
+    );
+    let list = fixture.run(&["provider", "list", "--json"], &env);
+    let value: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(value["providers"][0]["status"], "ready");
+    assert_eq!(value["providers"][0]["credential"], "auth_token");
+    assert_eq!(value["providers"][1]["provider"], "codex");
+
+    assert!(fake.requests().is_empty(), "show and list send nothing");
+}
+
+#[test]
+fn provider_show_exits_3_when_unusable_and_7_for_a_missing_directory() {
+    let fixture = Providers::new(ProviderEnabled::On);
+    let show = fixture.run(&["provider", "show", "claude"], &[]);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    let text = stdout(&show);
+    assert!(
+        text.contains("  status      unavailable (claude.no_usable_credential)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  reason      Quip found no Claude credential"),
+        "{text}"
+    );
+    assert!(!text.contains("models"), "{text}");
+
+    // An OAuth-shaped token is refused, and its value never shown.
+    let shaped = format!("sk-ant-oat01-{TOKEN}");
+    let refused = fixture.run(
+        &["provider", "show", "claude", "--json"],
+        &[("ANTHROPIC_AUTH_TOKEN", &shaped)],
+    );
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert_no_secret(&refused);
+    let value: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(value["verdict"], "refused");
+    assert_eq!(value["reason"]["code"], "claude.oauth_shaped_token");
+
+    // Project settings are named, not applied.
+    std::fs::create_dir(fixture.project.join(".claude")).unwrap();
+    std::fs::write(
+        fixture.project.join(".claude/settings.json"),
+        json!({ "env": { "ANTHROPIC_API_KEY": KEY } }).to_string(),
+    )
+    .unwrap();
+    let project = fixture.run(&["provider", "show", "claude"], &[]);
+    assert_no_secret(&project);
+    let text = stdout(&project);
+    assert!(
+        text.lines().any(
+            |line| line.starts_with("  project     Project Claude settings in ")
+                && line.ends_with("/project are not used by Quip yet")
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("unavailable (claude.no_usable_credential)"),
+        "{text}"
+    );
+    // In HOME, `.claude` is the user's own settings directory.
+    let home = fixture.run(&["provider", "show", "claude", "--cwd", "../home"], &[]);
+    assert!(!stdout(&home).contains("project"), "{}", stdout(&home));
+
+    let missing = fixture.run(&["provider", "show", "claude", "--cwd", "no-such-dir"], &[]);
+    assert_eq!(missing.status.code(), Some(7), "{missing:?}");
+
+    let codex = fixture.run(&["provider", "show", "codex"], &[]);
+    assert_eq!(codex.status.code(), Some(3), "{codex:?}");
+    assert_eq!(stdout(&codex), "Codex: not enabled\n");
+}
+
+#[test]
+fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+
+    fake.push(Scripted::json(
+        200,
+        json!({ "data": [], "has_more": false }),
+    ));
+    let ok = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    assert_no_secret(&ok);
+    assert_eq!(
+        stdout(&ok),
+        "[ok] providers.claude.cli  Claude Code 2.1.340 on PATH\n\
+         [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
+         [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
+         [ok] providers.claude.reachable  GET /v1/models 200\n"
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, "/v1/models?limit=1");
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+
+    fake.push(anthropic::error(404, "not_found_error", "no models api"));
+    let gateway = fixture.run(&["provider", "check"], &env);
+    assert_eq!(gateway.status.code(), Some(0), "{gateway:?}");
+    assert!(stdout(&gateway).contains(
+        "[ok] providers.claude.reachable  GET /v1/models 404 (reachable, without a Models API)\n"
+    ));
+
+    fake.push(anthropic::error(401, "authentication_error", "invalid"));
+    let rejected = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(rejected.status.code(), Some(9), "{rejected:?}");
+    assert_no_secret(&rejected);
+    assert!(stdout(&rejected).contains(
+        "[failed] providers.claude.reachable  GET /v1/models 401: 127.0.0.1 rejected the \
+         Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env)\n"
+    ));
+
+    // Claude Code reports another credential than the one Quip sends.
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let differs = fixture.run(
+        &["provider", "check", "claude"],
+        &[
+            ("ANTHROPIC_BASE_URL", &base),
+            ("FAKE_CLAUDE_AUTH", &auth_fixture("api-key")),
+        ],
+    );
+    assert_eq!(differs.status.code(), Some(0), "{differs:?}");
+    assert!(stdout(&differs).contains(
+        "[notice] providers.claude.login  claude auth status reports authMethod api_key, \
+         apiKeySource ANTHROPIC_API_KEY, apiProvider firstParty; Quip uses Bearer token \
+         (ANTHROPIC_AUTH_TOKEN, user settings env)\n"
+    ));
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let unreachable = fixture.run(
+        &["provider", "check", "claude"],
+        &[("ANTHROPIC_BASE_URL", &format!("http://{address}"))],
+    );
+    assert_eq!(unreachable.status.code(), Some(8), "{unreachable:?}");
+    assert_no_secret(&unreachable);
+    assert!(
+        stdout(&unreachable).contains(&format!(
+            "[failed] providers.claude.reachable  {} did not answer GET /v1/models",
+            address.ip()
+        )),
+        "{}",
+        stdout(&unreachable)
+    );
+
+    // Without a credential nothing is sent; Claude Code's answer narrows
+    // the reason.
+    std::fs::remove_file(fixture.home.join(".claude/settings.json")).unwrap();
+    let before = fake.requests().len();
+    let subscription = fixture.run(
+        &["provider", "check", "claude"],
+        &[("FAKE_CLAUDE_AUTH", &auth_fixture("claude-ai"))],
+    );
+    assert_eq!(subscription.status.code(), Some(3), "{subscription:?}");
+    let text = stdout(&subscription);
+    assert!(
+        text.contains("[failed] providers.claude.credential  Claude Code is signed in with a Claude subscription"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[notice] providers.claude.login  claude auth status narrows the reason to claude.subscription\n"),
+        "{text}"
+    );
+    assert!(!text.contains("reachable"), "{text}");
+    assert_eq!(fake.requests().len(), before);
+}
+
+#[test]
+fn doctor_reports_claude_as_notices_unless_it_is_on() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Off);
+    fixture.settings_env(json!({ "ANTHROPIC_API_KEY": KEY }));
+    let base = fake.base_url();
+    let env = [
+        ("ANTHROPIC_BASE_URL", base.as_str()),
+        ("FAKE_CLAUDE_AUTH", &*auth_fixture("api-key")),
+    ];
+    let checks = |output: &Output| -> Vec<(String, String, String)> {
+        assert_no_secret(output);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|check| check["name"].as_str().unwrap().starts_with("providers."))
+            .map(|check| {
+                (
+                    check["name"].as_str().unwrap().to_owned(),
+                    check["status"].as_str().unwrap().to_owned(),
+                    check["detail"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let off = checks(&fixture.run(&["doctor", "--json"], &env));
+    assert_eq!(
+        off,
+        [(
+            "providers.claude".to_owned(),
+            "notice".to_owned(),
+            "Claude models are disabled in settings ([providers.claude] enabled = \"off\")."
+                .to_owned()
+        )]
+    );
+    assert!(fake.requests().is_empty());
+
+    fixture.enable(ProviderEnabled::Auto);
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let auto = checks(&fixture.run(&["doctor", "--json"], &env));
+    let names: Vec<&str> = auto.iter().map(|(name, ..)| name.as_str()).collect();
+    // The agreeing cross-check is not shown.
+    assert_eq!(
+        names,
+        [
+            "providers.claude.cli",
+            "providers.claude.credential",
+            "providers.claude.reachable"
+        ],
+        "{auto:?}"
+    );
+    assert!(auto.iter().all(|(_, status, _)| status == "ok"), "{auto:?}");
+    assert_eq!(
+        auto[1].2,
+        "API key (ANTHROPIC_API_KEY, user settings env) -> 127.0.0.1"
+    );
+
+    fake.push(anthropic::error(403, "permission_error", "no"));
+    let rejected = checks(&fixture.run(&["doctor", "--json"], &env));
+    assert_eq!(rejected[2].1, "notice", "{rejected:?}");
+
+    fixture.enable(ProviderEnabled::On);
+    fake.push(anthropic::error(403, "permission_error", "no"));
+    let output = fixture.run(&["doctor", "--json"], &env);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let on = checks(&output);
+    assert_eq!(on[2].0, "providers.claude.reachable");
+    assert_eq!(on[2].1, "failed", "{on:?}");
+}
+
+/// `--session` reads what the daemon resolved for that chat.
+#[test]
+fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat() {
+    let fixture = Fixture::new();
+    let session_id = fixture.session.id;
+    let mut command = fixture.base_command();
+    command.args([
+        "provider",
+        "show",
+        "claude",
+        "--session",
+        &session_id.to_string(),
+    ]);
+    let mut state = super::model_flags::chat_models(session_id, ChatModelPreferences::default());
+    state.models.push(ChatModel {
+        id: "claude/claude-opus-5-5".into(),
+        name: "Claude Opus 5.5".into(),
+        provider: "Claude".into(),
+        context_tokens: 1_000_000,
+        output_tokens: 128_000,
+        images: true,
+        display_id: Some("claude-opus-5-5".into()),
+        context: Some(ModelContext {
+            choices: vec![200_000, 400_000, 1_000_000],
+            default: 400_000,
+            reason: String::new(),
+        }),
+        external: Some(ExternalModelInfo {
+            provider_id: ExternalProviderId::Claude,
+            wire_model: "claude-opus-5-5".into(),
+            api_window: 1_000_000,
+            efforts: ["low", "medium", "high"]
+                .map(|id| EffortOption {
+                    id: id.into(),
+                    label: id.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+            default_effort: Some("medium".into()),
+            image_tier: Some(ImageTier::AnthropicHighRes),
+            billing: Billing::Unknown,
+            endpoint_label: "llm-gateway.example.com".into(),
+            via: None,
+            untested: false,
+        }),
+        ..ChatModel::default()
+    });
+    state.providers.push(ProviderStatus {
+        provider_id: ExternalProviderId::Claude,
+        state: ProviderState::Ready,
+        code: String::new(),
+        guidance: String::new(),
+        credentials: vec![CredentialSlot {
+            header: "authorization".into(),
+            source: "ANTHROPIC_AUTH_TOKEN".into(),
+            layer: "user settings env".into(),
+        }],
+        endpoint: "llm-gateway.example.com".into(),
+    });
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetChatModels { session_id: id } if id == session_id)
+        );
+        reply(&mut stream, &request, ServerResult::ChatModels(state));
+        // An unknown chat.
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        serde_json::to_writer(
+            stream.get_mut(),
+            &ServerResponse {
+                version: PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result: Err(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    message: "session not found".into(),
+                }),
+            },
+        )
+        .unwrap();
+        stream.get_mut().write_all(b"\n").unwrap();
+        fixture
+    });
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "Claude in chat {session_id}\n\
+             \x20 status      ready\n\
+             \x20 endpoint    llm-gateway.example.com\n\
+             \x20 credential  Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings env)\n\
+             \x20 models      claude-opus-5-5   1M api  400K default  128K out  low medium* high  images\n"
+        )
+    );
+    let missing = command.output().unwrap();
+    let fixture = server.join().unwrap();
+    drop(fixture);
+    assert_eq!(missing.status.code(), Some(7), "{missing:?}");
+}

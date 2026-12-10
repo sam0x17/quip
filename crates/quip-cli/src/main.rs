@@ -23,6 +23,7 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+mod provider_cli;
 mod settings_cli;
 mod settings_tui;
 mod setup_cli;
@@ -239,6 +240,11 @@ enum Action {
     },
     /// Show the running daemon and its durable event cursor.
     Status,
+    /// Inspect the external model providers: Claude Code's configuration as Quip uses it.
+    Provider {
+        #[command(subcommand)]
+        command: provider_cli::ProviderAction,
+    },
     /// Check local configuration, service status, and startup prerequisites.
     Doctor {
         /// Print the diagnostic report as JSON.
@@ -587,6 +593,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
         Action::Engine { command } => engine_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
+        Action::Provider { command } => provider_cli::run(&paths, command).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
@@ -637,6 +644,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Restart { .. }
                 | Action::Engine { .. }
                 | Action::Doctor { .. }
+                | Action::Provider { .. }
                 | Action::Setup(_)
                 | Action::Settings { .. }
                 | Action::Mcp { .. }

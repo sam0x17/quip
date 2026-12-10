@@ -190,9 +190,17 @@ impl ClaudeReport {
             Platform::current(),
             &report.env,
         ));
-        report
-            .notices
-            .extend(settings::project_notice(&RealFs, cwd, &report.env));
+        // In HOME, the project's `.claude` is the user settings directory.
+        let project = cwd.join(".claude");
+        let same = |a: &Path, b: &Path| {
+            a.canonicalize()
+                .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+        };
+        if !same(&project, &dir.path) {
+            report
+                .notices
+                .extend(settings::project_notice(&RealFs, cwd, &report.env));
+        }
         let resolved = credentials::resolve(&config, &report.env, &RealFs);
         report.notices.extend(resolved.notices);
         let endpoint = match resolved.verdict {

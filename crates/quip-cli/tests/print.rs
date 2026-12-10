@@ -1177,6 +1177,13 @@ mod model_flags;
 #[path = "print/list_models.rs"]
 mod list_models;
 
+#[path = "print/providers.rs"]
+mod providers;
+
+#[path = "../../quip-models/tests/support/fake_providers.rs"]
+#[allow(dead_code)]
+mod fake_providers;
+
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
     for (input, query, expansion) in [

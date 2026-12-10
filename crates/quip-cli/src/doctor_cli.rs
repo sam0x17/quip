@@ -1,3 +1,4 @@
+use crate::provider_cli;
 use quip_runtime::{
     AppliedSettings, AppliedState, Client, CredentialMode, ExecutionSettings, RuntimeError,
     RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
@@ -10,7 +11,8 @@ use quip_runtime::{
         SystemCommandRunner,
     },
 };
-use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ServerResult};
+use quip_runtime::{providers::ProcessSpawner, settings::ProviderEnabled};
+use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ProviderState, ServerResult};
 use serde::Serialize;
 use std::{
     env,
@@ -142,6 +144,7 @@ pub(crate) async fn run(
         credential_mode,
         live_context,
     );
+    check_providers(&mut report, paths).await;
 
     report.write(json, io::stdout().lock())?;
     if report
@@ -426,6 +429,64 @@ async fn check_linger(report: &mut Report, runner: &dyn CommandRunner, uid: u32,
             "User lingering is on. systemd keeps the Quip daemon running after logout.",
         ),
         Some(notice) => report.record("service_linger", Status::Notice, notice),
+    }
+}
+
+/// The external providers' lines (EP §8.2), resolved in this process with
+/// the shell's environment and working directory. They are notices, not
+/// failures, unless the provider is `enabled = "on"`.
+async fn check_providers(report: &mut Report, paths: &RuntimePaths) {
+    // An unreadable settings file already failed `desired_settings`.
+    let Ok(settings) = provider_cli::saved_providers(paths) else {
+        return;
+    };
+    if settings.claude.enabled == ProviderEnabled::Off {
+        report.record(
+            "providers.claude",
+            Status::Notice,
+            "Claude models are disabled in settings ([providers.claude] enabled = \"off\").",
+        );
+        return;
+    }
+    let mut claude = match provider_cli::resolve(&settings, None) {
+        Ok(claude) => claude,
+        Err(error) => {
+            report.record("providers.claude", Status::Notice, error.to_string());
+            return;
+        }
+    };
+    let spawner = ProcessSpawner::new(env::temp_dir()).allow_explicit_queries();
+    let (checks, _) =
+        provider_cli::claude_checks(&mut claude, &spawner, provider_cli::Mode::Doctor).await;
+    let on = settings.claude.enabled == ProviderEnabled::On;
+    for check in checks {
+        let status = match check.level {
+            provider_cli::Level::Ok => Status::Ok,
+            provider_cli::Level::Failed if on => Status::Failed,
+            provider_cli::Level::Notice | provider_cli::Level::Failed => Status::Notice,
+        };
+        report.record(check.name, status, check.detail);
+    }
+    // `claude/` ids are reserved while Claude is enabled (EP §6.1, §15 Q11).
+    if claude.state() != ProviderState::Disabled
+        && let Ok(catalog) = SettingsStore::open(&paths.config)
+            .and_then(|store| store.load())
+            .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state))
+    {
+        for model in catalog
+            .models
+            .iter()
+            .filter(|model| model.id.starts_with("claude/"))
+        {
+            report.record(
+                "providers.claude.ids",
+                Status::Notice,
+                format!(
+                    "The local model {} is hidden while Claude models are enabled: claude/ ids are reserved for them.",
+                    model.id
+                ),
+            );
+        }
     }
 }
 
