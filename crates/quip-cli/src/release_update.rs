@@ -136,7 +136,9 @@ async fn launch(paths: &RuntimePaths, updated: bool) -> Option<i32> {
         current: current.to_string(),
         latest: latest.to_string(),
         command: format!("cargo install --locked {PACKAGE}@{latest}"),
-        page: format!("https://crates.io/crates/{PACKAGE}/{latest}"),
+        // Every crates.io release is mirrored by a GitHub release with the
+        // changelog section as its notes (docs/releasing.md), so link there.
+        page: format!("https://github.com/sam0x17/quip/releases/tag/v{latest}"),
     };
     match update_prompt::ask(&offer).await.ok()? {
         Choice::NotNow => None,

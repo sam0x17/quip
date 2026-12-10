@@ -278,7 +278,7 @@ formats the versions, the command and the link. It works the same with
 ```
 
  Update available: Quip 0.1.0 -> 0.1.2
- Release: https://crates.io/crates/quip-cli/0.1.2
+ Release: https://github.com/sam0x17/quip/releases/tag/v0.1.2
 
 → 1. Update now           runs cargo install --locked quip-cli@0.1.2
   2. Not now              ask again next launch
@@ -712,10 +712,10 @@ The implementation review of `cb24892f` (2026-12-10), in its order:
 
 ## Open questions for the owner
 
-1. **Release notes link.** The prompt links the crates.io page for the
-   version, which always exists but shows the README, not changes. Will
-   releases have GitHub tags (`v0.1.2`) with release notes, or a
-   `CHANGELOG.md`? Either would be a better link.
+1. **Release notes link.** Resolved: every crates.io release is mirrored by a
+   GitHub release tagged `vX.Y.Z` with that version's changelog section as
+   its notes (`docs/releasing.md`), so the prompt links
+   `https://github.com/sam0x17/quip/releases/tag/v<version>`.
 2. **How often "Not now" asks again.** Quip asks at every launch until the
    user updates or skips, which is what Codex does and what the request
    lists. Quip is opened often (`quip`, `resume`, `continue`), so a 24-hour
