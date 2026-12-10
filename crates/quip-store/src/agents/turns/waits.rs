@@ -502,13 +502,19 @@ pub(in crate::agents) fn resolved_by(c: &Connection, mail: &AgentMail) -> Result
 }
 
 fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> Result<bool> {
-    // The answer's authenticated correlation and participants were checked when
-    // accepting it. A terminated recipient can no longer answer the question.
-    if find_agent(c, dependency)?.is_some_and(|agent| agent.state.is_terminal()) {
-        return Ok(true);
-    }
+    let agent = find_agent(c, dependency)?;
     match *condition {
-        AgentWait::Child { .. } => Ok(false),
+        AgentWait::Child { .. } => Ok(agent.is_some_and(|agent| agent.state.is_terminal())),
+        // A finished agent still answers, in a one-turn answer run; a
+        // cancelled one or a deleted chat cannot.
+        AgentWait::Answer { .. }
+            if agent.is_some_and(|agent| agent.state == AgentState::Cancelled)
+                || session(c, dependency)?.archived =>
+        {
+            Ok(true)
+        }
+        // The answer's authenticated correlation and participants were
+        // checked when accepting it.
         // An answer names the question it answers in reply_to.
         AgentWait::Answer { correlation_id, .. } => Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM mail m WHERE m.reply_to = ?1

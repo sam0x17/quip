@@ -815,3 +815,71 @@ fn a_root_owner_is_reminded_on_the_user_surface() {
     ));
     assert_eq!(fixture.store.send_due_agent_notices(900_002).unwrap(), None);
 }
+
+/// A finished agent still answers in a one-turn answer run, so a wait for
+/// its answer holds when it finishes, and a wait registered after it
+/// finished is admitted. The answer ends it.
+#[test]
+fn an_answer_wait_on_a_finished_agent_holds_until_it_answers() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, _) = running_child(&mut fixture, root);
+    let lease = fixture.run(root, fixture.branch);
+    let question = ask(
+        &mut fixture,
+        AgentActor::Session { id: root, lease },
+        root,
+        child.id,
+    );
+    let current = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&current, AgentState::Complete),
+        )
+        .unwrap();
+    let wait = AgentWait::Answer {
+        correlation_id: question,
+        timeout_seconds: None,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 9)
+            .unwrap(),
+        "a finished agent can still answer"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .registered_agent_wait(lease, invocation)
+            .unwrap(),
+        Some(true)
+    );
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(
+                child.id,
+                root,
+                MailKind::Answer,
+                Some(question),
+                "fixture.txt",
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .registered_agent_wait(lease, invocation)
+            .unwrap(),
+        Some(false)
+    );
+}
