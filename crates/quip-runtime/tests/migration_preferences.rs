@@ -342,14 +342,11 @@ fn pi_preferences_map_onto_quip_settings_by_the_import_table() {
 fn qwen_pi_bundled_compaction_budgets_keep_quip_automatic() {
     let root = tempfile::tempdir().unwrap();
     let preferences = review_pi(root.path(), QWEN_PI_BUNDLED).unwrap();
+    // The review lists the bundled budgets as unmapped, since nothing is
+    // written for them.
     assert_eq!(
         preferences.review.mapped_fields,
-        names(&[
-            "pi.compaction.enabled",
-            "pi.compaction.keepRecentTokens",
-            "pi.compaction.reserveTokens",
-            "pi.defaultThinkingLevel",
-        ])
+        names(&["pi.compaction.enabled", "pi.defaultThinkingLevel"])
     );
     assert_eq!(
         preferences.review.unmapped_fields,
@@ -357,6 +354,8 @@ fn qwen_pi_bundled_compaction_budgets_keep_quip_automatic() {
             "pi.$schema",
             "pi.branchSummary",
             "pi.cacheWarming",
+            "pi.compaction.keepRecentTokens (qwen-pi default)",
+            "pi.compaction.reserveTokens (qwen-pi default)",
             "pi.defaultModel",
             "pi.defaultProvider",
             "pi.defaultTools",
@@ -389,12 +388,32 @@ fn qwen_pi_bundled_compaction_budgets_keep_quip_automatic() {
     let mut changed: Value = serde_json::from_str(QWEN_PI_BUNDLED).unwrap();
     changed["compaction"]["reserveTokens"] = json!(32_768);
     let root = tempfile::tempdir().unwrap();
-    review_pi(root.path(), &changed.to_string())
-        .unwrap()
-        .apply_global(&mut quip)
-        .unwrap();
+    let preferences = review_pi(root.path(), &changed.to_string()).unwrap();
+    assert!(
+        preferences
+            .review
+            .mapped_fields
+            .contains(&"pi.compaction.reserveTokens".to_owned())
+    );
+    preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.context.reserve_tokens, Some(32_768));
     assert_eq!(quip.context.keep_recent_tokens, Some(4_096));
+
+    // JavaScript reads 65536.0 as 65536, so it is the bundled value too.
+    let pi = json!({ "compaction": { "reserveTokens": 65_536.0, "keepRecentTokens": 16_384 } });
+    let root = tempfile::tempdir().unwrap();
+    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    assert!(preferences.review.mapped_fields.is_empty());
+    assert_eq!(
+        preferences.review.unmapped_fields,
+        names(&[
+            "pi.compaction.keepRecentTokens (qwen-pi default)",
+            "pi.compaction.reserveTokens (qwen-pi default)",
+        ])
+    );
+    let mut quip = Settings::default();
+    preferences.apply_global(&mut quip).unwrap();
+    assert_eq!(quip.context, ContextPreferences::default());
 }
 
 #[test]

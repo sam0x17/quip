@@ -160,7 +160,6 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
         review["mapped_fields"],
         json!([
             "pi.compaction.enabled",
-            "pi.compaction.reserveTokens",
             "pi.defaultThinkingLevel",
             "pi.externalEditor",
         ])
@@ -169,6 +168,7 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
         review["unmapped_fields"],
         json!([
             "pi.compaction.keepRecentTokens (out of range)",
+            "pi.compaction.reserveTokens (qwen-pi default)",
             "pi.editorPaddingX (out of range)",
             "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
             "pi.theme",

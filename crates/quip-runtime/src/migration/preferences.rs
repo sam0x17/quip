@@ -319,11 +319,14 @@ const OUT_OF_RANGE: &str = "out of range";
 const NOT_A_QUIP_MODEL: &str = "not a Quip model";
 /// A second `modelThinkingLevels` level for a model that already has one.
 const CONFLICTING_LEVEL: &str = "conflicting level";
+/// A `compaction` budget equal to qwen-pi's bundled one, for which Quip
+/// keeps its own budget.
+const QWEN_PI_DEFAULT: &str = "qwen-pi default";
 
 /// qwen-pi's bundled `compaction` budgets. They equal Quip's automatic
 /// reserve and recent tail at its 1,048,576-token context, so the import
-/// leaves the automatic budgets in place for them and a stock install keeps
-/// sizing them from the backend's capacity.
+/// leaves the automatic budgets, or a budget saved in Quip, in place for
+/// them and a stock install keeps sizing them from the backend's capacity.
 const QWEN_PI_RESERVE_TOKENS: u64 = 65_536;
 const QWEN_PI_KEEP_RECENT_TOKENS: u64 = 16_384;
 
@@ -656,11 +659,11 @@ fn within(
     })
 }
 
-/// A `[context]` token budget. qwen-pi's bundled value keeps the automatic
-/// budget; any other must be one `[context]` accepts.
+/// A `[context]` token budget. qwen-pi's bundled value keeps Quip's budget
+/// and is reported unmapped; any other must be one `[context]` accepts.
 fn tokens(value: &Value, bundled: u64, setting: &mut Option<u64>) -> Result<Mapping, WrongType> {
     Ok(match whole(value)? {
-        Some(tokens) if tokens == bundled => Mapping::Mapped,
+        Some(tokens) if tokens == bundled => Mapping::Unmapped(QWEN_PI_DEFAULT),
         Some(tokens) if (1..=MAX_CONTEXT_OVERRIDE_TOKENS).contains(&tokens) => {
             *setting = Some(tokens);
             Mapping::Mapped
