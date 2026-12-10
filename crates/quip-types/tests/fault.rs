@@ -491,6 +491,28 @@ mod with_the_feature {
     }
 
     #[test]
+    #[should_panic(
+        expected = "scope \"/tmp/quip fault \" must be UTF-8 without ';' or trailing whitespace"
+    )]
+    fn environment_plans_refuse_a_scope_that_parsing_would_trim() {
+        // Parsing trims each entry, so this scope would come back as
+        // "/tmp/quip fault" and match another directory's sites.
+        let _ = FaultPlan::new()
+            .cli("tool.dispatch.after_start", Action::Pause)
+            .scoped("/tmp/quip fault ")
+            .to_env();
+    }
+
+    #[test]
+    #[should_panic(expected = "must be UTF-8 without ';' or trailing whitespace")]
+    fn environment_plans_refuse_a_scope_with_a_separator() {
+        let _ = FaultPlan::new()
+            .cli("tool.dispatch.after_start", Action::Pause)
+            .scoped("/tmp/a;b")
+            .to_env();
+    }
+
+    #[test]
     fn error_numbers_are_the_platform_errors() {
         for (errno, name) in [
             (Errno::Enospc, "ENOSPC"),

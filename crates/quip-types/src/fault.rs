@@ -535,10 +535,13 @@ impl Fault {
             text.push_str(&format!("@{hit}"));
         }
         if let Some(scope) = &self.scope {
+            // Parsing trims each entry, so a trailing space would be lost.
             let scope = scope
                 .to_str()
-                .filter(|scope| !scope.contains(';'))
-                .unwrap_or_else(|| panic!("scope {scope:?} must be UTF-8 without ';'"));
+                .filter(|scope| !scope.contains(';') && scope.trim_end() == *scope)
+                .unwrap_or_else(|| {
+                    panic!("scope {scope:?} must be UTF-8 without ';' or trailing whitespace")
+                });
             text.push('~');
             text.push_str(scope);
         }
@@ -652,7 +655,8 @@ impl FaultPlan {
     /// # Panics
     ///
     /// Panics without the `fault-injection` feature, for an entry without a
-    /// role, and for a scope that the variable cannot carry.
+    /// role, and for a scope that the variable cannot carry: one that is not
+    /// UTF-8, contains `;` or ends in whitespace.
     pub fn to_env(&self) -> Vec<(OsString, OsString)> {
         require_enabled();
         let faults = self
