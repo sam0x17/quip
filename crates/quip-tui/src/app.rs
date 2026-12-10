@@ -1,4 +1,5 @@
 mod attachments;
+mod collate;
 mod compaction;
 pub(crate) mod completion;
 mod delete;

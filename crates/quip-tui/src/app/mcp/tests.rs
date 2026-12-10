@@ -1747,13 +1747,3 @@ fn typing_mcp_arguments_opens_pis_menu_and_tab_completes_them() {
         _ => panic!("the subcommand did not run"),
     }
 }
-
-#[test]
-fn names_sort_like_javascript_locale_compare() {
-    let mut names = ["zed-2", "Zed_1", "b", "B", "a10", "a9", "a-b", "ab", "a_b"];
-    names.sort_by(|left, right| collate(left, right));
-    assert_eq!(
-        names,
-        ["a_b", "a-b", "a10", "a9", "ab", "b", "B", "Zed_1", "zed-2"]
-    );
-}

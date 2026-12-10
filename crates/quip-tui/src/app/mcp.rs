@@ -9,6 +9,7 @@
 
 use super::{
     App,
+    collate::locale_compare,
     dialog::{Frame, ListKey, SelectItem, SelectList, Selector, SelectorKey},
 };
 use crate::network::{Action, McpCommand, McpReconnect, McpSwitch, McpUpdate};
@@ -18,7 +19,7 @@ use quip_types::{
     McpSessionRequest, McpSessionView, SessionId,
 };
 use ratatui::text::Line;
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::collections::BTreeMap;
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(test)]
@@ -234,29 +235,6 @@ fn rank(state: &McpConnectionState) -> u8 {
     }
 }
 
-/// JavaScript's `localeCompare` for server names, which hold ASCII letters,
-/// digits, `-` and `_`: the root collation puts `_` before `-`, both before
-/// digits and digits before letters, compares letters without case first,
-/// and then puts lowercase first.
-fn collate(left: &str, right: &str) -> Ordering {
-    fn primary(byte: u8) -> u16 {
-        match byte {
-            b'_' => 1,
-            b'-' => 2,
-            b'0'..=b'9' => 10 + u16::from(byte - b'0'),
-            b'a'..=b'z' => 20 + u16::from(byte - b'a'),
-            b'A'..=b'Z' => 20 + u16::from(byte - b'A'),
-            other => 100 + u16::from(other),
-        }
-    }
-    let primary_order = left.bytes().map(primary).cmp(right.bytes().map(primary));
-    primary_order.then_with(|| {
-        left.bytes()
-            .map(|byte| byte.is_ascii_uppercase())
-            .cmp(right.bytes().map(|byte| byte.is_ascii_uppercase()))
-    })
-}
-
 /// The scope in a list description: Pi's `global, project override`, or
 /// the entry's scope.
 fn scope_text(scope: McpServerScope) -> &'static str {
@@ -371,7 +349,7 @@ impl Panel {
                 rows.sort_by(|left, right| {
                     rank(&left.state)
                         .cmp(&rank(&right.state))
-                        .then_with(|| collate(&left.name, &right.name))
+                        .then_with(|| locale_compare(&left.name, &right.name))
                 });
                 let items = rows
                     .into_iter()
