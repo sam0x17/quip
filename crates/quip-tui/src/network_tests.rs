@@ -796,48 +796,61 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
 async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
-        let (session, _) = session();
-        let parent = session.id;
-        let record = |objective: &str, permissions| AgentRecord {
-            id: SessionId::new(),
-            parent_id: parent,
-            root_id: parent,
-            branch_id: BranchId::new(),
-            parent_goal: None,
-            depth: 1,
-            objective: objective.into(),
-            model: "fixture".into(),
-            permissions,
-            workspace: AgentWorkspace::Shared,
-            state: AgentState::Running,
-            reason: None,
-            result: None,
-            revision: 1,
-            created_at: 1,
-            updated_at: 1,
+        let (chat, _) = session();
+        let (name, _) = session();
+        let parent = chat.id;
+        let record = |objective: &str, permissions| {
+            let mut record = child_record(parent, AgentState::Running);
+            record.objective = objective.into();
+            record.permissions = permissions;
+            record.workspace = AgentWorkspace::Shared;
+            record
         };
         let records = vec![
             record("Fix the fixture.", AgentPermissions::FULL),
             record("Read the fixture.", AgentPermissions::RESEARCH),
         ];
         let listed = records.clone();
+        // Each list reads the children, the chat's inbox, and each child's
+        // name, inbox and live run.
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
-            for _ in 0..3 {
-                let request = read_request(&mut stream).await;
-                assert!(matches!(request.action, ClientAction::ListAgents { .. }));
-                reply(&mut stream, &request, ServerResult::Agents(listed.clone())).await;
+            let mut lists = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                let result = match &request.action {
+                    ClientAction::ListAgents { parent_id, .. } => {
+                        assert_eq!(*parent_id, parent);
+                        lists += 1;
+                        ServerResult::Agents(listed.clone())
+                    }
+                    ClientAction::ReadAgentInbox { .. } => ServerResult::AgentInbox(Vec::new()),
+                    ClientAction::GetSession { session_id } => {
+                        let mut child = name.clone();
+                        child.id = *session_id;
+                        child.name = "Fixer".into();
+                        ServerResult::Session(child)
+                    }
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                reply(&mut stream, &request, result).await;
             }
+            assert_eq!(lists, 3);
         });
         let (updates, mut received) = mpsc::channel(8);
         let mut worker = worker(paths);
-        worker.attached = Some(session.clone());
+        worker.attached = Some(chat.clone());
         worker.updates = updates;
         let mut list = async |ceiling| {
             worker
                 .handle(Action::AgentActivity {
-                    session: session.clone(),
+                    session: chat.clone(),
                     action: crate::agents::Action::parse("list").unwrap(),
                     draft: "/agents list".into(),
                     ceiling,
@@ -853,18 +866,20 @@ async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
         assert_eq!(
             rows,
             format!(
-                "{} · running · read files, no shell commands (limited by settings) · Fix the \
-                 fixture.\n{} · running · read files, no shell commands · Read the fixture.",
+                "Fixer · {} · running · read files, no shell commands (limited by settings)\n\
+                 Fix the fixture.\n\
+                 Fixer · {} · running · read files, no shell commands\nRead the fixture.",
                 records[0].id, records[1].id
             )
         );
         let expected = format!(
-            "{} · running · Fix the fixture.\n{} · running · read files, no shell commands · \
-             Read the fixture.",
+            "Fixer · {} · running\nFix the fixture.\n\
+             Fixer · {} · running · read files, no shell commands\nRead the fixture.",
             records[0].id, records[1].id
         );
         assert_eq!(list(None).await, expected);
         assert_eq!(list(Some(AgentPermissions::FULL)).await, expected);
+        drop(worker);
         server.await.unwrap();
     })
     .await
@@ -2280,6 +2295,7 @@ async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
                 session: chat,
                 action,
                 draft: "/reconcile succeeded".into(),
+                ceiling: None,
             })
             .await
             .unwrap();
@@ -2365,6 +2381,7 @@ async fn jobs_command_lists_and_kills_a_background_job() {
                     session: chat.clone(),
                     action: crate::agents::parse_jobs(input).unwrap(),
                     draft: format!("/jobs {input}"),
+                    ceiling: None,
                 })
                 .await
                 .unwrap();
@@ -2471,6 +2488,7 @@ async fn agents_command(worker: &mut Worker, chat: Session, input: &str) {
             session: chat,
             action,
             draft: format!("/agents {input}"),
+            ceiling: None,
         })
         .await
         .unwrap();

@@ -329,9 +329,9 @@ impl Journal for CrashBeforeSettle {
     fn advance_input(
         &self,
         lease: RunLease,
-        final_response: bool,
+        boundary: quip_store::InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
-        self.inner.advance_input(lease, final_response)
+        self.inner.advance_input(lease, boundary)
     }
 
     fn execute_with_disposition(
