@@ -3,6 +3,9 @@
 #[cfg(not(unix))]
 compile_error!("quip-runtime currently supports macOS and Linux");
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 mod environment;
 #[cfg(any(feature = "client", test))]
 mod framing;

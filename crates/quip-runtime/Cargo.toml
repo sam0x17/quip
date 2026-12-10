@@ -60,6 +60,8 @@ ruzstd = { version = "0.9.1", optional = true }
 default = ["client"]
 client = ["dep:sha2", "dep:quip-external-config", "dep:quip-external-session", "dep:quip-secrets"]
 server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "dep:ruzstd", "tokio/process"]
+# The hidden `bench` module the performance harness opens journals through.
+bench = ["server"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sysctl = { version = "0.7.1", optional = true }
