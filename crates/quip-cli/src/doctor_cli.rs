@@ -634,9 +634,20 @@ fn check_applied(
                 summarize(&paths)
             ),
         ),
-        AppliedState::Overrides => (
+        AppliedState::Overrides { changes_applied } => (
             Status::Notice,
-            format!("The running daemon loaded {revision} with startup overrides."),
+            match (changes_applied, desired) {
+                (false, _) => format!(
+                    "The running daemon loaded {revision} with startup overrides. Saved settings differ from startup."
+                ),
+                (true, Some(stamp)) if applied.captured.as_ref() != Some(stamp) => format!(
+                    "The running daemon loaded {revision} with startup overrides and applied saved revision {} without a restart.",
+                    stamp.revision
+                ),
+                (true, _) => {
+                    format!("The running daemon loaded {revision} with startup overrides.")
+                }
+            },
         ),
         AppliedState::Invalid { error } => (
             Status::Notice,

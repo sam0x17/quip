@@ -278,8 +278,12 @@ pub enum AppliedState {
     AppliedLive,
     /// These saved changes take effect at the next daemon start.
     RestartRequired { paths: Vec<String> },
-    /// The daemon runs with command-line overrides of the saved settings.
-    Overrides,
+    /// The daemon runs with command-line overrides of `[execution]`, so the
+    /// saved execution settings apply only when it starts without them. It
+    /// reads the rest of the file as any daemon does, and `changes_applied`
+    /// says whether every change saved since it started is in effect, as a
+    /// change to the agent permissions always is.
+    Overrides { changes_applied: bool },
     /// The daemon cannot read the saved settings and keeps the last valid
     /// ones. The message names keys, never values.
     Invalid { error: String },
@@ -308,9 +312,22 @@ pub fn applied_state(
     let Some(record) = record.filter(|record| record.daemon == status.identity) else {
         return AppliedState::Unrecorded;
     };
+    let saved = saved_state(desired, record, status);
     if record.ran_with_overrides() {
-        return AppliedState::Overrides;
+        return AppliedState::Overrides {
+            changes_applied: saved.is_applied(),
+        };
     }
+    saved
+}
+
+/// [`applied_state`] for the daemon that wrote `record`, apart from its
+/// overrides.
+fn saved_state(
+    desired: Option<&SettingsStamp>,
+    record: &AppliedSettings,
+    status: &LifecycleStatus,
+) -> AppliedState {
     let invalid = || {
         let error = status.settings.as_ref()?.error.clone()?;
         Some(AppliedState::Invalid { error })
@@ -697,6 +714,52 @@ command = "/bin/true"
         assert_eq!(state_of(&saved), AppliedState::AppliedLive);
     }
 
+    /// A daemon run with overrides of `[execution]` reads the agent
+    /// permissions from the file as any other does, so it reports them in
+    /// effect, and still names its overrides.
+    #[test]
+    fn a_daemon_run_with_overrides_says_whether_the_changes_saved_since_are_in_effect() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::open(root.path().join("config")).unwrap();
+        let startup = store.initialize(Settings::default()).unwrap();
+        let daemon = crate::settings::LiveSettings::new(crate::settings::SettingsBaseline::new(
+            store.clone(),
+            Some(startup.clone()),
+            startup.settings.clone(),
+        ));
+        let state_of = |saved: &crate::settings::SettingsSnapshot| {
+            let current = status(Some(daemon.status()));
+            let started = AppliedSettings {
+                has_overrides: true,
+                ..record(&current, Some(startup.stamp.clone()))
+            };
+            assert!(started.ran_with_overrides());
+            applied_state(Some(&saved.stamp), Some(&started), &current)
+        };
+        let applied = AppliedState::Overrides {
+            changes_applied: true,
+        };
+        assert_eq!(state_of(&startup), applied);
+        assert!(
+            !applied.is_applied(),
+            "the saved execution settings are not"
+        );
+
+        let mut settings = startup.settings.clone();
+        settings.agents.permissions.shell = false;
+        let saved = store.update(&startup.stamp, settings.clone()).unwrap();
+        assert_eq!(state_of(&saved), applied);
+
+        settings.lightpanda_idle_timeout_seconds = 5;
+        let saved = store.update(&saved.stamp, settings).unwrap();
+        assert_eq!(
+            state_of(&saved),
+            AppliedState::Overrides {
+                changes_applied: false
+            }
+        );
+    }
+
     #[test]
     fn a_daemon_started_without_a_file_has_no_overrides_unless_it_ran_with_them() {
         let defaults = super::super::digest(Settings::default().to_toml().unwrap().as_bytes());
@@ -733,7 +796,9 @@ command = "/bin/true"
         assert!(overridden.ran_with_overrides());
         assert_eq!(
             applied_state(Some(&stamp), Some(&overridden), &current),
-            AppliedState::Overrides
+            AppliedState::Overrides {
+                changes_applied: true
+            }
         );
     }
 
@@ -853,7 +918,9 @@ command = "/bin/true"
         let overrides = record(&current, None);
         assert_eq!(
             applied_state(Some(&stamp(1)), Some(&overrides), &current),
-            AppliedState::Overrides
+            AppliedState::Overrides {
+                changes_applied: false
+            }
         );
         // Without a readable saved file, the daemon's error explains it.
         let removed = status(live(1, &[], Some("the settings file was removed")));

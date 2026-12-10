@@ -348,7 +348,12 @@ async fn apply(paths: &RuntimePaths, store: &SettingsStore) -> Result<()> {
             "saved changes to {} take effect at the next daemon start; run `quip daemon restart` or restart the foreground daemon",
             paths.join(", ")
         ),
-        AppliedState::Overrides => "the daemon runs with command-line overrides; restart it without them to apply the saved settings".into(),
+        AppliedState::Overrides {
+            changes_applied: true,
+        } => "the daemon runs with command-line overrides of [execution], and every change saved since it started is in effect; restart it without the overrides to use the saved execution settings".into(),
+        AppliedState::Overrides {
+            changes_applied: false,
+        } => "the daemon runs with command-line overrides; restart it without them to apply the saved settings".into(),
         AppliedState::Invalid { error } => format!(
             "the daemon cannot read the saved settings and keeps its last valid ones: {error}"
         ),

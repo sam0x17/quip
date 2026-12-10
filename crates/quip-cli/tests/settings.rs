@@ -384,6 +384,11 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(root: &Path) -> Self {
+        Self::start_with(root, &[])
+    }
+
+    /// A foreground daemon given `overrides` on its command line.
+    fn start_with(root: &Path, overrides: &[&str]) -> Self {
         let socket = root.join("state").join("daemon.sock");
         let mut daemon = Self(
             Command::new(env!("CARGO_BIN_EXE_quip"))
@@ -394,6 +399,7 @@ impl Daemon {
                 .arg("--config-dir")
                 .arg(root.join("config"))
                 .args(["daemon", "run"])
+                .args(overrides)
                 .current_dir(root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -491,6 +497,72 @@ fn apply_reports_hot_saves_as_applied_and_startup_settings_as_pending() {
     ] {
         assert!(!text.contains("quip-private-prompt-sentinel"));
     }
+}
+
+/// A daemon run with an override of `[execution]` reads the agent
+/// permissions from the file as any other does, so it reports a permission
+/// change in effect; only its overrides keep the saved settings from being
+/// applied, as they did before the change.
+#[test]
+fn apply_reports_a_permission_change_in_effect_on_a_daemon_run_with_overrides() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let _daemon = Daemon::start_with(
+        root.path(),
+        &["--endpoint", "http://127.0.0.1:1/v1/chat/completions"],
+    );
+    let in_effect = serde_json::json!({"state": "overrides", "changes_applied": true});
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert_eq!(report["applied"], in_effect);
+
+    success(&cli(root.path(), &["permissions", "no-shell"], None));
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["applied"], in_effect, "{report}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("every change saved since it started is in effect"),
+        "{stderr}"
+    );
+    let doctor = Command::new(env!("CARGO_BIN_EXE_quip"))
+        .env_remove("SHELL")
+        .arg("--state-dir")
+        .arg(root.path().join("state"))
+        .arg("--config-dir")
+        .arg(root.path().join("config"))
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let doctor: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "applied_settings")
+        .unwrap();
+    assert_eq!(check["status"], "notice", "{check}");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("with startup overrides and applied saved revision"),
+        "{check}"
+    );
+
+    // A setting read only at startup is not.
+    receipt(&cli(
+        root.path(),
+        &["set", "lightpanda_idle_timeout_seconds", "5"],
+        None,
+    ));
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert_eq!(
+        report["applied"],
+        serde_json::json!({"state": "overrides", "changes_applied": false})
+    );
 }
 
 #[test]

@@ -191,8 +191,8 @@ settings, `applied_record` (the daemon's startup record), `apply_classes` (the
 table above) and `live`. `live` is `null` when no daemon answers within two
 seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
 `applied`, whose `state` is one of `started`, `applied_live`,
-`restart_required` (with `paths`), `overrides`, `invalid`, `pending` or
-`unrecorded`. `structural` is the revision the daemon started from. `hot` is
+`restart_required` (with `paths`), `overrides` (with `changes_applied`),
+`invalid`, `pending` or `unrecorded`. `structural` is the revision the daemon started from. `hot` is
 the newest valid saved revision whose other settings are in effect.
 `restart_pending` lists saved paths that differ from `structural` and need a
 restart: only `next_daemon_start` paths, so a permission or other live change
@@ -203,7 +203,12 @@ and reports the error, which names keys but never values.
 `settings apply` asks the running daemon to read the saved file and reports the
 same `applied` state. It exits 0 when the saved settings are in effect, 3 when
 a restart or a fix is needed (run `quip daemon restart`, or restart a
-foreground daemon), and 8 when no daemon answers. A saved file this build
+foreground daemon), and 8 when no daemon answers. A daemon run with
+command-line overrides of `[execution]` reports `overrides` and exits 3, since
+the saved execution settings apply only when it starts without them. It reads
+the rest of the file as any daemon does, and `changes_applied` says whether
+every change saved since it started, such as a permission change, is in
+effect. A saved file this build
 cannot read always needs a fix: the command exits 3 with the error, with or
 without a daemon, and `desired_stamp` is `null`. A daemon started without a
 settings file and without command-line overrides applies a file saved later
