@@ -354,6 +354,8 @@ already started is not stopped. A `/settings` save that also changes the
 model or another setting read only at startup writes the permissions first, so
 they apply at once while the rest waits for a restart or a busy service.
 
+#### Changing the permissions
+
 `/permissions` opens a selector laid out as Pi's `/thinking` selector, with
 three presets: `full` (the default), `no-shell` (files, the browser and
 sub-agents, without shell commands) and `read-only` (reading files, the
@@ -398,6 +400,8 @@ them. `/permissions` is a built-in command, so it runs in place of a prompt
 template or extension command with that name, which Pi would run; rename one
 to keep it.
 
+#### Sub-agents
+
 A sub-agent's stored permissions are its cap: the most its parent let it
 have. What it can use is that cap within the current settings, worked out at
 each check. A model that starts a sub-agent without `permissions` gives it its
@@ -427,6 +431,8 @@ agent spawn --permissions` takes the same partial JSON. Sub-agents an older
 Quip started keep the narrower permissions it stored; start them again to
 follow the settings.
 
+#### Refused calls
+
 Quip checks the permissions before each call starts. A call they refuse at
 that check settles without starting, so it never needs reconciliation, even
 after a crash. A narrowing in the moment between that check and the start
@@ -445,6 +451,8 @@ MCP and extension tools need full permissions. Redirecting a sub-agent with
 allowed, as `agent_follow_up` does; other messages are unaffected. The call's
 result records the refused capability and its source under
 `permission_denied`, also for a refusal made as the call runs.
+
+#### Quip's settings and state
 
 A model whose permissions are narrower than full access cannot use `write` or
 `edit` on files in Quip's settings directory (`~/.quip`) or state directory
@@ -468,6 +476,8 @@ MCP server's or an extension's, a Git hook or a shell startup file. Under full
 access nothing is checked. You change the settings in `/settings` or an editor
 as usual.
 
+#### What the model is told
+
 While the permissions are narrower than full access, the system prompt tells
 the model what they allow, what restricts the rest (a research workspace, its
 parent's limits or the settings) and that you can change the settings at any
@@ -489,6 +499,8 @@ permissions allow no file reads offers no `load_skill` and reads no skill file:
 it keeps the loaded skills as they are, except one that skill discovery no
 longer finds, such as one deleted or listed in `disabled_skills`, which it
 drops as any turn does. The next turn that may read files reloads them.
+
+#### Problems in settings.toml
 
 Quip reads the agent permissions, the `lightpanda` switch, `[mcp]` and
 `[extensions]` each from their own part of `settings.toml`. A key or table this
@@ -517,6 +529,8 @@ plus any server, extension or Lightpanda the fix enabled. Browsers, MCP servers
 and extensions that are already open stay open. These messages name keys or a
 line number, never a value.
 
+#### Goals that need a permission
+
 A goal whose work needs something the settings turned off waits for it
 instead of using up its attempts. While the settings keep something from a
 goal attempt, its system prompt asks the model to end its message with a
@@ -532,8 +546,8 @@ shell access the settings keep from it. Browser tools and sub-agents turned
 off by choice do not count for that third attempt. `/goal status` then shows
 `Needs shell commands. Turn them on in /settings, under Agent permissions and
 coordination, and the goal resumes by itself.` or `No progress while shell
-commands and file writes are off. ...`, and the status line shows `goal
-blocked: needs shell commands`. The message names the switches that are off:
+commands and file writes are off. ...`, and the footer shows `goal blocked:
+needs shell commands`. The message names the switches that are off:
 shell commands also need file writes, so with the shell switch on and file
 writes off it says `Needs file writes for shell commands.` Only what a
 settings change can give back counts: a key that names something the chat
@@ -602,7 +616,15 @@ their next model request. `quip mcp disable notes` applies at the next dispatch
 check and closes the server's connections within seconds, also during a turn.
 A request already admitted can finish within its deadline.
 
-The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
+The global settings file controls which MCP servers a root chat can use. Generic
+servers can run commands or modify files, so MCP tools, like extension tools,
+need full [agent permissions](#agent-permissions), and a sub-agent has no
+connection to them. A permission change reaches running chats at their next
+tool call and model request: after a narrowing the next MCP call is refused and
+the next request drops the servers' tools, and full access offers them again.
+A connection that was open at the narrowing closes after 60 idle seconds.
+Lightpanda has its own browser permission. Project manifest review and in-chat
+MCP controls are planned separately.
 
 ### Native extensions
 
@@ -1703,8 +1725,11 @@ cancelling. A running attempt must settle before replacing its goal.
 
 Inside chat, enter `/goal <objective>` to start a goal or `/goal help` to list
 the controls. Add acceptance criteria on separate lines beginning with `- `.
-The footer shows the current goal status. `quip resume` can find a chat by its
-goal objective.
+The footer shows the current goal status, such as `goal blocked: needs shell
+commands` for a goal that waits for an agent permission; it resumes by itself
+once you turn that permission on (see
+[Goals that need a permission](#goals-that-need-a-permission)).
+`quip resume` can find a chat by its goal objective.
 
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
