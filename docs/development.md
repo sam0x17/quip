@@ -1071,8 +1071,13 @@ package inspectors use the hosted runner's Python 3 standard library.
 Every package, including the example under `examples/`, inherits `publish = false`. CI inspects resolved package metadata,
 checks version requirements on local path dependencies, and lists each package's
 files. It requires source targets, README, and the MIT license, and rejects files
-outside the declared source/test and package-metadata paths. To inspect the same
-inputs locally:
+outside the declared source/test and package-metadata paths.
+
+`quip-test-support` is a workspace-only test harness, as `quip-bench` will be.
+A product crate may list a harness only as a development dependency with a path
+and no version, which Cargo strips when it packages the crate. CI rejects a
+normal, build, or versioned dependency on a harness. To inspect the same inputs
+locally:
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1
@@ -1091,9 +1096,12 @@ RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
 Cargo reads the workspace lock and fetches any missing dependencies into its
 usual cache. The script verifies their SHA-256 digests and copies them to a
 temporary local registry. It then runs Cargo offline with a fresh build
-directory and Cargo home. Cargo packages and builds each workspace member in
-dependency order. The script checks each archive's lockfile against the staged
-digests before adding the archive to the registry. Finally it installs
+directory and Cargo home. Cargo packages and builds each workspace member
+except the test harnesses. Normal and build dependencies set the order. The run
+fails if a versioned local development dependency is not yet staged or a crate
+depends on a harness other than through a path-only development dependency.
+The script checks each archive's lockfile against the staged digests before
+adding the archive to the registry. Finally it installs
 `quip-cli` from the registry, checks its version and verifies that `quip path`
 reports the supplied state and config directories. The script removes the
 temporary directory on exit.

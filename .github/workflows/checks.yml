@@ -175,6 +175,9 @@ jobs:
           root = Path(metadata["workspace_root"])
           assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
+          # Workspace-only test harnesses. Product crates may use them only as
+          # path-only development dependencies, which Cargo strips when packaging.
+          harnesses = {"quip-test-support", "quip-bench"}
 
           for package in packages:
               name = package["name"]
@@ -188,6 +191,16 @@ jobs:
               directory = Path(package["manifest_path"]).parent
               assert (directory / "LICENSE").read_bytes() == (root / "LICENSE").read_bytes(), name
               for dependency in package["dependencies"]:
+                  if dependency["name"] in harnesses and name not in harnesses:
+                      assert dependency.get("path") and dependency["kind"] == "dev", (
+                          f"{name}: {dependency['name']} may only be a development dependency",
+                          dependency,
+                      )
+                      assert dependency["req"] == "*", (
+                          f"{name}: {dependency['name']} must be a path-only dependency",
+                          dependency,
+                      )
+                      continue
                   if dependency.get("path"):
                       target = local[dependency["name"]]
                       assert dependency["req"] == "^" + target["version"], (name, dependency)

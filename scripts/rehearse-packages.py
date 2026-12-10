@@ -15,6 +15,9 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+# Workspace-only test harnesses. They are never packaged, and a rehearsed crate
+# may use them only as path-only development dependencies, which Cargo strips.
+HARNESSES = {"quip-test-support", "quip-bench"}
 
 
 def index_path(name):
@@ -78,12 +81,52 @@ def check_lock(archive, checksums, package_name):
             raise ValueError(f"{archive.name}: unexpected source or checksum for {key}")
 
 
+def package_order_dependencies(name, package):
+    """Local crates that must be packaged before this one.
+
+    Only normal and build dependencies order the packages: development
+    dependencies may form cycles through the test harnesses.
+    """
+    order = []
+    for dep in package["dependencies"]:
+        if not dep.get("path"):
+            continue
+        kind = dep.get("kind") or "normal"
+        if dep["name"] in HARNESSES:
+            if kind != "dev" or dep["req"] != "*":
+                raise ValueError(
+                    f"{name} may use the unpublished {dep['name']} only as a path-only "
+                    f"development dependency, not {kind} {dep['req']}"
+                )
+            continue
+        if kind != "dev":
+            order.append(dep["name"])
+    return order
+
+
+def check_dev_order(local, order):
+    """Versioned local development dependencies stay in the packaged manifest,
+    so Cargo resolves them while packaging: they must be staged first."""
+    position = {name: index for index, name in enumerate(order)}
+    for name in order:
+        for dep in local[name]["dependencies"]:
+            if (
+                dep.get("path")
+                and dep.get("kind") == "dev"
+                and dep["name"] in local
+                and position[dep["name"]] > position[name]
+            ):
+                raise ValueError(f"{name} needs {dep['name']} staged before it is packaged")
+
+
 def rehearse(tmp):
     data = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"], cwd=ROOT
     )
     packages = json.loads(data)["packages"]
-    local = {p["name"]: p for p in packages if p["source"] is None}
+    local = {
+        p["name"]: p for p in packages if p["source"] is None and p["name"] not in HARNESSES
+    }
     locked = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     checksums = {(p["name"], p["version"]): p["checksum"] for p in locked if "checksum" in p}
     registry = tmp / "registry"
@@ -113,11 +156,10 @@ def rehearse(tmp):
         "--config", 'source.crates-io.replace-with="rehearsal"',
         "--config", f"source.rehearsal.local-registry={json.dumps(str(registry))}",
     ]
-    deps = {
-        name: [d["name"] for d in p["dependencies"] if d.get("path")]
-        for name, p in local.items()
-    }
-    for name in graphlib.TopologicalSorter(deps).static_order():
+    deps = {name: package_order_dependencies(name, p) for name, p in local.items()}
+    order = list(graphlib.TopologicalSorter(deps).static_order())
+    check_dev_order(local, order)
+    for name in order:
         p = local[name]
         subprocess.run(
             [*cargo, "package", "-p", name, "--locked", "--offline"],
