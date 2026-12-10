@@ -139,9 +139,10 @@ impl McpSession {
     }
 
     /// The tools the last successful discovery offered, as each tool's name
-    /// for the model (prefixed, and shortened with a hash when the server's
-    /// name does not fit) and the name the server gave it, in model-name
-    /// order. Empty before discovery, after a failed one, and after `close`.
+    /// for the model (prefixed, or shortened with a hash when the tool's name
+    /// is too long or contains a dot) and the name the server gave it, in
+    /// model-name order. Empty before discovery, after a failed one, and
+    /// after `close`.
     pub fn offered_tools(&self) -> impl Iterator<Item = (&str, &str)> {
         self.tools
             .iter()

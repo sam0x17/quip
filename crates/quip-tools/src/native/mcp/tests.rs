@@ -447,7 +447,8 @@ async fn standard_http_discovers_pages_and_receives_sse() {
     let definitions = session.definitions(&token).await.unwrap();
     assert_eq!(definitions.len(), 2);
     assert!(definitions[0].name.starts_with("mcp__fixture__check_name_"));
-    // A shortened model name still maps to the name the server gave.
+    // The dot makes a hashed model name, which still maps to the name the
+    // server gave.
     assert_eq!(
         session.offered_tools().collect::<Vec<_>>(),
         [
