@@ -7,6 +7,12 @@
 //! runs the client's real network worker against a daemon and draws a frame
 //! for each update the worker delivers, calling [`Hooks`] around the attach
 //! so a caller can bracket it, for example with allocation counters.
+//!
+//! `HeadlessChat::apply` and [`HeadlessChat::draw`] repeat what `app::run`
+//! does with an update and on a draw tick, and the methods that build
+//! `network::Update`s list every field. A change to those steps or to the
+//! update types must be made here as well, or the benchmarks and allocation
+//! probes measure a frame the client no longer draws.
 
 use super::{App, Screen, scroll::Scroll, search::Search, tree};
 use crate::{
@@ -344,6 +350,7 @@ impl HeadlessChat {
         }
     }
 
+    /// `app::run`'s update arm.
     fn apply(&mut self, update: Update) {
         if matches!(update, Update::Attached { .. }) && self.layout != self.chat_layout {
             self.layout = self.chat_layout;
@@ -354,7 +361,7 @@ impl HeadlessChat {
         self.drain_unhandled();
     }
 
-    /// Draws one frame, as the client's draw tick does: the fullscreen view,
+    /// Draws one frame, as `app::run`'s draw tick does: the fullscreen view,
     /// or the inline document compared with the previous one.
     pub fn draw(&mut self) {
         let (width, height) = self.size();
