@@ -233,26 +233,63 @@ fn trust_requests_and_views_keep_their_wire_tags() {
         );
     }
 
+    // Clients and daemons built apart share these names at one protocol
+    // version, so the whole view is pinned, not only round-tripped.
     let view = view(session_id);
     let result = ServerResult::ProjectTrust(Box::new(view.clone()));
     let wire = serde_json::to_value(&result).unwrap();
-    assert_eq!(wire["type"], "project_trust");
-    assert_eq!(wire["data"]["policy"], "ask");
-    assert_eq!(wire["data"]["prompt"], "changed");
     assert_eq!(
-        wire["data"]["saved"],
-        json!({"path": "/Users/sam/workspace", "trusted": true, "inherited": true})
-    );
-    assert_eq!(
-        wire["data"]["resources"][1],
+        wire,
         json!({
-            "id": "mcp/notes",
-            "kind": "mcp_stdio",
-            "name": "notes",
-            "source": ".quip/mcp.json",
-            "summary": "./server.sh --stdio",
-            "state": {"state": "changed", "parts": ["executable", "referenced"]},
-            "admitted": false,
+            "type": "project_trust",
+            "data": {
+                "session_id": session_id,
+                "root": "/Users/sam/workspace/foo",
+                "parent": "/Users/sam/workspace",
+                "saved": {"path": "/Users/sam/workspace", "trusted": true, "inherited": true},
+                "session_grant": null,
+                "folder": {
+                    "trusted": true,
+                    "source": {"type": "inherited", "path": "/Users/sam/workspace"},
+                },
+                "effective_trusted": true,
+                "child_of": null,
+                "policy": "ask",
+                "prompt": "changed",
+                "manifest_digest": format!("sha256:{}", "0".repeat(64)),
+                "resources": [
+                    {
+                        "id": "mcp/docs",
+                        "kind": "mcp_stdio",
+                        "name": "docs",
+                        "source": ".quip/mcp.json",
+                        "summary": "./server.sh --stdio",
+                        "state": {"state": "approved"},
+                        "admitted": true,
+                    },
+                    {
+                        "id": "mcp/notes",
+                        "kind": "mcp_stdio",
+                        "name": "notes",
+                        "source": ".quip/mcp.json",
+                        "summary": "./server.sh --stdio",
+                        "state": {"state": "changed", "parts": ["executable", "referenced"]},
+                        "admitted": false,
+                    },
+                    {
+                        "id": "extension/lint",
+                        "kind": "extension",
+                        "name": "lint",
+                        "source": ".quip/extensions/lint",
+                        "summary": ".quip/extensions/lint",
+                        "state": {"state": "new"},
+                        "admitted": false,
+                    },
+                ],
+                "omitted_resources": 0,
+                "diagnostics": [".pi/settings.json: Pi project settings are not used"],
+                "store_problem": null,
+            },
         })
     );
     let ServerResult::ProjectTrust(decoded) = serde_json::from_value(wire).unwrap() else {
@@ -261,14 +298,46 @@ fn trust_requests_and_views_keep_their_wire_tags() {
     assert_eq!(*decoded, view);
 
     // A child's view names its root chat and has no saved decision or grant.
+    let child_of = SessionId::new();
     let child = ProjectTrustView {
         saved: None,
         session_grant: None,
-        child_of: Some(SessionId::new()),
+        child_of: Some(child_of),
         prompt: None,
+        ..view.clone()
+    };
+    let wire = round_trip(&child);
+    assert_eq!(wire["child_of"], json!(child_of));
+    assert_eq!(
+        (&wire["saved"], &wire["prompt"]),
+        (&Value::Null, &Value::Null)
+    );
+
+    // The optional fields that the view above leaves empty.
+    let granted = ProjectTrustView {
+        session_grant: Some(false),
+        parent: None,
+        omitted_resources: 3,
+        store_problem: Some(
+            "trust store is invalid; move it aside: /state/trust/projects.json".into(),
+        ),
         ..view
     };
-    round_trip(&child);
+    let wire = round_trip(&granted);
+    assert_eq!(
+        (
+            &wire["session_grant"],
+            &wire["parent"],
+            &wire["omitted_resources"],
+            &wire["store_problem"],
+        ),
+        (
+            &json!(false),
+            &Value::Null,
+            &json!(3),
+            &json!("trust store is invalid; move it aside: /state/trust/projects.json"),
+        )
+    );
 }
 
 #[test]
