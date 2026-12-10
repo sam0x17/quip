@@ -1861,6 +1861,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "quip-inject-eval"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "quip-types",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "quip-models"
 version = "0.1.0"
 dependencies = [

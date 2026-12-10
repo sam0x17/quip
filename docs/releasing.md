@@ -61,6 +61,9 @@ package's tests from its archive.
 `examples/hello-extension` (`quip-hello-extension`) is not published. It is an
 example for extension authors to copy, no published crate depends on it, and
 it builds against the published `quip-tools` SDK like any other extension.
+`crates/quip-inject-eval` (`quip-inject-eval`), the prompt-injection
+evaluation harness, is not published either; `publish = false` keeps
+`cargo publish --workspace` from packaging it.
 
 ## Before a release
 

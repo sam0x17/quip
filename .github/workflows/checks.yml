@@ -203,8 +203,9 @@ jobs:
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
           include = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]*)"\s*\)')
 
-          # Every crate is published to crates.io except the example extension.
-          unpublished = {"quip-hello-extension"}
+          # Every crate is published to crates.io except the example extension
+          # and the prompt-injection evaluation harness.
+          unpublished = {"quip-hello-extension", "quip-inject-eval"}
           assert unpublished <= set(local), "an unpublished package is missing"
           # quip-cli's crates.io page is the repository README.
           readmes = {"quip-cli": "../../README.md"}
