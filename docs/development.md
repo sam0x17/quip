@@ -787,10 +787,20 @@ are kept; older turns become index lines.
   a subagent transcript; `Agent` and `Task` calls are counted, and their
   transcripts are not read.
 - Codex: turns run from `task_started` to `task_complete` (or the `turn_*`
-  aliases). `thread_rolled_back` drops the newest N user turns and everything
-  after them. User messages starting with an injected-context prefix, a
-  transfer marker, and developer and system messages are spliced out; a goal
-  auto-continue is kept as a `codex.goal_continue` custom message. A genuine
+  aliases). User messages starting with an injected-context prefix or a
+  transfer marker, messages with any text item that Codex 0.175 treats as a
+  contextual fragment (AGENTS.md instructions, environment and `<external_*>`
+  context, user shell commands, subagent and message board notifications,
+  skills, aborted-turn notes, internal model context, recommended plugins,
+  hook prompts and three legacy warnings, each matched by its start and end
+  markers), compaction summaries recorded as user messages, and developer and
+  system messages are spliced out; a goal auto-continue is kept as a
+  `codex.goal_continue` custom message. `thread_rolled_back` drops the newest
+  N user turns and everything after them, counting turns as Codex does: a
+  user message that is not contextual and not a compaction summary, an agent
+  message (or an older `inter_agent_communication` record), or an assistant
+  message that is inter-agent mail in JSON starts one; realtime end-of-call
+  input does not. Inter-agent mail reads as an agent message. A genuine
   prompt is marked confirmed by an `item_completed` `UserMessage`, else a
   legacy `user_message`, with the same text ignoring whitespace in the same or
   a neighbouring turn; a file with
@@ -818,17 +828,28 @@ group. Tool output over 16 KiB or 2,000 lines keeps a head and a tail of at most
 600 bytes inline, with the full text in a `Resource` blob. Harness text,
 empty and redacted thinking are dropped and counted; images are admitted by
 signature and size as for Pi imports, and a rejected one leaves a placeholder.
-Codex tool namespaces go into the entry's provenance, never the tool name. The
-prepared nodes are checked with the native projector, and any issue makes the
-import read-only.
+Codex tool namespaces go into the entry's provenance, never the tool name, and
+a call recorded without a name is named `unnamed_tool`. The prepared nodes are
+checked with the native projector, and any issue makes the import read-only.
+The notice's file name is the basename when it is 1 to 120 characters of
+`[A-Za-z0-9._-]`, else `file-<12 hex of its SHA-256>`.
 
 **Keep rule.** When native compaction or a fit checkpoint covers a start
 notice, the notice is copied verbatim to the top of the checkpoint summary
-under `## Imported history notice`, outside the model-written part. The
-summarizer sees the earlier summary without that section, so repeated
-compaction neither drops nor rewrites it.
+under `## Imported history notice`, outside the model-written part. When it
+also covers the end notice, `[End of imported history]` is carried at the
+bottom of the summary. The summarizer sees the earlier summary without those
+parts, so repeated compaction neither drops nor rewrites them. Only text that
+is exactly what Quip generates counts as a notice: a start notice must parse
+and regenerate to the same text, and an end notice at the bottom counts only
+under a kept start notice. A summary line that starts like a notice gets a
+backslash in front, a Pi custom message of the boundary kind becomes
+`foreign:quip.import_boundary`, and a copied chat keeps only genuine notices
+(single-text messages in the exact template) under that kind.
 
-**Secrets** (`quip_agent::secrets::KnownSecrets`). Values of environment
+**Secrets** (`quip_agent::secrets::KnownSecrets`). Imported nodes and the
+prepared import's title, source summary, goals and indexed prompts are
+redacted. Values of environment
 variables whose name has a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`,
 `PASSWD`, `CREDENTIAL(S)` or `PAT` segment, or is one of the known credential
 names, are replaced wherever they occur with `<redacted:NAME>`; values under 8
@@ -858,20 +879,41 @@ the request (over budget) when it does not fit beside 2,000 tokens. The room
 left is split 60/40 into independent pools for older turns in full and older
 turns without tool activity; everything older goes into the summary's index.
 An item cap demotes full turns, then elides conversation turns, keeping 64
-items free. For a Quip chat (`interchange::fit`) the plan becomes one
-checkpoint under the end notice: the start notice, a line saying which turns
-are shown, the extractive summary block, the conversation tier under
-`## Recent conversation (tool activity omitted)`, and the latest request
-under `## Latest request (verbatim)` when it is not kept as a node.
+items free, and the untiered plans keep the same 64 free. Budgets are clamped
+to 2^40 tokens and every sum saturates. The planner also charges an
+untiered overhead (messages outside every turn) and a tiered overhead (the
+checkpoint's fixed parts) against the budget. For a contiguous destination,
+where every node from the first kept one to the head stays, older turns are
+shown in full only beside an anchor shown in full; a shortened anchor leaves
+all the room to the conversation tier.
+
+For a Quip chat (`interchange::fit`) the plan becomes one checkpoint under the
+end notice: the start notice, a line saying which turns are shown, the
+extractive summary block, the conversation tier under `## Recent conversation
+(tool activity omitted)`, and the latest request under `## Latest request
+(verbatim)` when it is not kept as a node. The request is copied whole, its
+blob-stored parts loaded (up to three bytes per budget token, then marked as
+elided), with a note when it had images; conversation-tier turns say how many
+images they leave out. When the fit keeps no node, the end notice is carried
+at the bottom of the checkpoint. The reported estimate is what the context
+holds once the checkpoint is appended, and a fit over budget says so. Imported
+text in the checkpoint is quoted: `<quip-transfer-summary` and
+`</quip-transfer-summary` are escaped as `<\quip-transfer-summary` and
+`<\/quip-transfer-summary` in any letter case, and a line starting with `#`,
+`[Imported history notice]` or `[End of imported history]` gets a backslash
+in front.
 
 The summary block (`interchange::extractive`) is wrapped in
 `<quip-transfer-summary>` and prefaced as a record, not instructions. It holds
 the source's earlier summary (at most 35%), goals and the first request, an
 index line per elided request (`YYYY-MM-DD HH:MM — first line`, short replies
 folded), files and commands (at most 10%), the last reply before the shown
-turns, tool error counts and where the full history is. When the index does
-not fit, its lines shorten from 180 to 120, 80 and 40 characters, then collapse
-to one line per day, then the oldest days are dropped.
+turns, tool error counts and where the full history is. Goals and the first
+request take at most 15%, each line shortened to fit and the rest counted.
+Parts that do not fit are dropped from the end, and a budget too small for the
+bare wrapper is reported. When the index does not fit, its lines shorten from
+180 to 120, 80 and 40 characters, then collapse to one line per day, then the
+oldest days are dropped.
 
 Adopted defaults for the transfer work, pending the remaining batches: the
 importing slice comes first; fits fill half the usable window unless
@@ -886,7 +928,10 @@ The reader fixtures in `fixtures/interchange/{claude,codex}` are synthetic.
 Each `*.input.jsonl` has an `*.expected.json` digest; after a deliberate change,
 rerun the reader tests with `QUIP_BLESS_FIXTURES=1` and review the diff. An
 ignored test reads files listed in `QUIP_INTERCHANGE_SMOKE` with both readers
-and prints counts only.
+and prints counts only. A seeded fuzzer builds structured Claude Code and
+Codex transcripts (random uuid links and flags, every block kind, small tool
+id pools, harness context, mail, compactions and rollbacks) and checks that
+each imports cleanly and fits within its estimate.
 
 ### Persistent goals
 
