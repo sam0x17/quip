@@ -8,6 +8,11 @@ impl Supervisor {
         self.coordination.signal();
     }
 
+    /// Whether work prepared for a session must wait for its directory: a
+    /// shared child that writes runs alone in its checkout. It waits for any
+    /// run, user shell or other chat's background job in an overlapping
+    /// directory, and anything waits for its run or its background jobs. A
+    /// session's own jobs never hold it up: its turns go on beside them.
     pub(in crate::execution) fn workspace_busy(&self, prepared: &PreparedExecution) -> bool {
         let directory = &prepared.tool_context.cwd;
         let shared_writer = prepared.child.as_ref().is_some_and(|child| {
@@ -20,6 +25,9 @@ impl Supervisor {
                     && (active.directory.starts_with(directory)
                         || directory.starts_with(&active.directory))
             })
+            || self
+                .jobs
+                .occupies(prepared.session_id, directory, shared_writer)
     }
 
     /// When deferred agent mail may start its turn, while the scheduler
@@ -74,6 +82,11 @@ impl Supervisor {
         self.agent_wake_at = None;
         // Cancelled agents and deleted chats lose their background jobs.
         self.jobs.kill_orphans().await?;
+        // A goal attempt that a shared workspace held waits for the
+        // deadline that a job's end resets.
+        if self.jobs.take_freed() {
+            self.refresh_goal_wake().await.map_err(runtime_error)?;
+        }
         // Due notices go out first, so the turns they start are claimed in
         // this pass.
         let now = crate::now_ms();
@@ -158,15 +171,20 @@ impl Supervisor {
                     }
                 };
                 prepared.child = child;
-                if self.workspace_busy(&prepared) {
-                    continue;
-                }
+                // A one-turn answer run only reads and sends mail, so it may
+                // run while its shared workspace is busy; other work waits.
+                let answers_only = self.workspace_busy(&prepared);
                 let model = self.coordination.model.clone();
                 let paused_root = self.coordination.settings().mail.paused_root;
                 match self
                     .journal
                     .call(move |store| {
-                        store.try_claim_agent_turn_with(id, &model, paused_root, crate::now_ms())
+                        let now = crate::now_ms();
+                        if answers_only {
+                            store.try_claim_answer_run(id, &model, paused_root, now)
+                        } else {
+                            store.try_claim_agent_turn_with(id, &model, paused_root, now)
+                        }
                     })
                     .await
                 {

@@ -818,12 +818,14 @@ async fn detached_job_timeout_is_a_known_failure() {
 #[tokio::test]
 async fn cancel_and_delete_kill_jobs() {
     const SLOW: &str = "echo started; sleep 30";
+    const KEEP_GOING: &str = "Keep going while it builds.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture
         .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
         .await;
     let root = fixture.session(&mut client).await;
+    let other = super::answers::finished_child(&mut client, &listener, root.id).await;
     let mut requests = Requests::new(&listener);
 
     // The child's build detaches and the child waits for it.
@@ -837,19 +839,79 @@ async fn cancel_and_delete_kill_jobs() {
     say(&mut call, "The build runs.").await;
     child_at(&mut client, child.id, AgentState::Waiting).await;
 
+    // The child's own turns go on beside its build.
+    user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Update,
+        KEEP_GOING,
+    )
+    .await;
+    let (mut call, body) = requests.child().await;
+    assert_model_mail(&body, KEEP_GOING, AgentMailOrigin::User);
+    say(&mut call, "Still building.").await;
+    child_at(&mut client, child.id, AgentState::Waiting).await;
+
+    // The build keeps the shared checkout the child's, as its run did: the
+    // root starts no turn there, for the user or for mail.
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: root.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    let refused = bounded(client.request(ClientAction::StartTurn(Box::new(prompt(
+        &root,
+        branch.context_revision,
+    )))))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message })
+                if message == "a shared child is still working in this directory"
+        ),
+        "{refused:?}"
+    );
+    user_mail(&mut client, (other.id, root.id), MailKind::Update, NEWS).await;
+    requests.none(Duration::from_millis(300)).await;
+
+    // Cancelling the child kills its job, which frees the checkout: the
+    // root's turn starts for the mail it held.
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    control(
+        &mut client,
+        &AgentControlRequest {
+            id: CommandId::new(),
+            session_id: root.id,
+            command: AgentUserCommand::Cancel {
+                agent_id: child.id,
+                expected_revision: waiting.revision,
+            },
+        },
+    )
+    .await;
+    child_at(&mut client, child.id, AgentState::Cancelled).await;
+    no_jobs(&mut client, Some(child.id)).await;
+    let (mut call, body) = requests.root().await;
+    assert_model_mail(&body, NEWS, AgentMailOrigin::User);
+
     // The root detaches two builds.
-    start_turn(&mut client, &root).await;
-    let (mut call, _) = requests.root().await;
     reply(&mut call, &bash("first", SLOW)).await;
     let (_, build) = running_bash(&mut client, root.id).await;
-    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    user_mail(&mut client, (other.id, root.id), MailKind::Update, NEWS).await;
     let (mut call, _) = requests.root().await;
     let killed = detached(&mut client, &build).await;
     reply(&mut call, &bash("second", SLOW)).await;
     let (_, build) = running_bash(&mut client, root.id).await;
     user_mail(
         &mut client,
-        (child.id, root.id),
+        (other.id, root.id),
         MailKind::Update,
         MORE_NEWS,
     )
@@ -857,7 +919,7 @@ async fn cancel_and_delete_kill_jobs() {
     let (call, _) = requests.root().await;
     let deleted = detached(&mut client, &build).await;
     close(&mut client, root.id, call, "Two builds run.").await;
-    assert_eq!(jobs(&mut client, None).await.len(), 3);
+    assert_eq!(jobs(&mut client, None).await.len(), 2);
 
     // The user kills the first; the root hears so.
     let ServerResult::Jobs(ended) =
@@ -882,25 +944,6 @@ async fn cancel_and_delete_kill_jobs() {
     );
     close(&mut client, root.id, call, "Noted.").await;
 
-    // Cancelling the child kills its job, and the root hears of the cancel.
-    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
-    control(
-        &mut client,
-        &AgentControlRequest {
-            id: CommandId::new(),
-            session_id: root.id,
-            command: AgentUserCommand::Cancel {
-                agent_id: child.id,
-                expected_revision: waiting.revision,
-            },
-        },
-    )
-    .await;
-    child_at(&mut client, child.id, AgentState::Cancelled).await;
-    no_jobs(&mut client, Some(child.id)).await;
-    let (call, _) = requests.root().await;
-    close(&mut client, root.id, call, "Noted.").await;
-
     // Deleting the root kills its last job.
     assert!(archive(&mut client, &root).await.is_ok());
     no_jobs(&mut client, None).await;
@@ -911,6 +954,103 @@ async fn cancel_and_delete_kill_jobs() {
             "{job:?}"
         );
     }
+    daemon.stop().await;
+}
+
+/// A root's background build keeps a shared checkout busy for a shared
+/// child that writes, as the root's run did: the child's work waits for the
+/// build's end. A finished shared child still answers mail meanwhile, since
+/// its one-turn answer run only reads and sends mail.
+#[tokio::test]
+async fn a_root_job_holds_shared_work_but_not_answer_runs() {
+    const ASKED: &str = "Which value did you report?";
+    const EDIT: &str = "Edit the fixture.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+    let finished = spawn_shared_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut call, _) = requests.child().await;
+    say(&mut call, RESULT).await;
+    child_at(&mut client, finished.id, AgentState::Complete).await;
+    let (call, _) = requests.root().await;
+    close(&mut client, root.id, call, "Noted.").await;
+
+    // The root's build detaches, and its turn completes.
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.build(0))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (finished.id, root.id), MailKind::Update, NEWS).await;
+    let (call, _) = requests.root().await;
+    detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "The build runs.").await;
+
+    // A new shared child's work waits for the build.
+    let writer = spawn_shared_child(&mut client, root.id, EDIT).await;
+    requests.none(Duration::from_millis(300)).await;
+    assert_eq!(
+        child_at(&mut client, writer.id, AgentState::Pending)
+            .await
+            .state,
+        AgentState::Pending
+    );
+
+    // The finished child answers the user beside it.
+    user_mail(
+        &mut client,
+        (root.id, finished.id),
+        MailKind::Question,
+        ASKED,
+    )
+    .await;
+    let (mut call, body) = requests.child().await;
+    assert_model_mail(&body, ASKED, AgentMailOrigin::User);
+    let text = body["messages"].to_string();
+    assert!(text.contains("Quip woke you for one turn"), "{text}");
+    say(&mut call, "I reported 42.").await;
+    bounded(async {
+        while !client_idle(&mut client, finished.id).await {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(jobs(&mut client, Some(root.id)).await.len(), 1);
+    requests.none(Duration::from_millis(200)).await;
+
+    // The build's end wakes the root and lets the writer start, one at a
+    // time.
+    gate.open().await;
+    assert!(requests.held.is_empty());
+    let (mut built, mut reported, mut wrote) = (false, false, false);
+    while !(built && reported) {
+        let (mut call, body) = request(&listener).await;
+        if from_child(&body) {
+            assert!(body["messages"].to_string().contains(EDIT));
+            assert!(jobs(&mut client, Some(root.id)).await.is_empty());
+            say(&mut call, RESULT).await;
+            wrote = true;
+        } else {
+            let text = body["messages"].to_string();
+            built |= text.contains("finished successfully (exit code 0).");
+            // The first finished child's report is there already.
+            reported |= text.matches("completed its assignment").count() == 2;
+            say(&mut call, "Noted.").await;
+        }
+    }
+    assert!(wrote);
+    child_at(&mut client, writer.id, AgentState::Complete).await;
+    bounded(async {
+        while !client_idle(&mut client, root.id).await {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_no_unknown_effects(&mut client, &[root.id, finished.id, writer.id]).await;
     daemon.stop().await;
 }
 

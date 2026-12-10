@@ -244,6 +244,7 @@ struct ActiveRun {
 }
 
 struct PreparedExecution {
+    session_id: SessionId,
     ephemeral: Option<Arc<EphemeralChat>>,
     tool_context: ToolContext,
     skill_paths: Option<SkillPaths>,
@@ -815,6 +816,7 @@ impl Supervisor {
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
         Ok(PreparedExecution {
+            session_id: session.id,
             ephemeral,
             tool_context,
             skill_paths,
@@ -842,16 +844,32 @@ impl Supervisor {
         answer: Option<AnswerMode>,
     ) {
         let PreparedExecution {
+            session_id: _,
             ephemeral,
             mut tool_context,
             skill_paths,
             root_session,
             child,
         } = prepared;
+        let directory = tool_context.cwd.clone();
+        // An answer run reads and sends mail only, so it writes nothing to a
+        // shared checkout.
+        let shared_writer = answer.is_none()
+            && child.as_ref().is_some_and(|child| {
+                matches!(child.workspace, AgentWorkspace::Shared)
+                    && child.permissions.files == AgentFileAccess::ReadWrite
+            });
         // A long `bash` call of a persistent chat's work turn may detach into
         // a background job. An answer run's single turn does not run one.
         if ephemeral.is_none() && answer.is_none() {
-            tool_context.jobs = Some(self.jobs.host(run.session_id, run.id));
+            tool_context.jobs = Some(self.jobs.host(
+                run.session_id,
+                run.id,
+                jobs::JobPlace {
+                    directory: directory.clone(),
+                    shared_writer,
+                },
+            ));
         }
         let goal_id = goal.as_ref().map(|(id, _)| *id);
         let prompt = match (goal.map(|(_, prompt)| prompt), wake_prompt) {
@@ -875,11 +893,6 @@ impl Supervisor {
             (None, None)
         };
         let provider = self.config.provider.clone();
-        let directory = tool_context.cwd.clone();
-        let shared_writer = child.as_ref().is_some_and(|child| {
-            matches!(child.workspace, AgentWorkspace::Shared)
-                && child.permissions.files == AgentFileAccess::ReadWrite
-        });
         let permissions = child
             .as_ref()
             .map_or(AgentPermissions::FULL, |child| child.permissions);

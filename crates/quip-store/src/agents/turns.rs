@@ -123,6 +123,31 @@ impl Store {
         Ok(result)
     }
 
+    /// Like `try_claim_agent_turn_with`, but claims only a one-turn answer
+    /// run, which reads and sends mail and changes no files. Any other turn
+    /// stays unclaimed, as if the agent were idle, for a later claim: a busy
+    /// shared workspace admits answer runs alone.
+    pub fn try_claim_answer_run(
+        &mut self,
+        session_id: SessionId,
+        model: &str,
+        paused_root: PausedRootMail,
+        now: TimestampMs,
+    ) -> Result<AgentClaim> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = claim(&tx, &limits, paused_root, session_id, model, now)?;
+        if matches!(&result, AgentClaim::Started(claim) if claim.answer.is_none()) {
+            // Dropping the transaction undoes the claim.
+            return Ok(AgentClaim::Idle);
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// What started a run that Quip started without a user prompt, or `None`
     /// for any other run.
     pub fn run_origin(&self, run_id: RunId) -> Result<Option<RunOrigin>> {

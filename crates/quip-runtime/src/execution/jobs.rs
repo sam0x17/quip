@@ -55,7 +55,19 @@ const KILL_WAIT: Duration = Duration::from_secs(10);
 /// the journal refused it.
 const RECORD_RETRY: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(5));
 
+/// Where a job runs, for the shared-workspace rule: a running job keeps its
+/// directory as busy as the run that started it did.
+#[derive(Clone, Debug)]
+pub(super) struct JobPlace {
+    pub(super) directory: PathBuf,
+    /// The job's chat is a shared child that writes.
+    pub(super) shared_writer: bool,
+}
+
 struct Tracked {
+    session: SessionId,
+    /// `None` for a job whose end is being reported, which holds nothing.
+    place: Option<JobPlace>,
     kill: Cancellation,
     by_user: Arc<AtomicBool>,
     release: Cancellation,
@@ -71,6 +83,9 @@ pub(crate) struct JobMonitor {
     signal: Arc<Notify>,
     jobs: StdMutex<HashMap<JobId, Tracked>>,
     stopping: AtomicBool,
+    /// A job ended since the scheduler last asked, so work that waited for
+    /// its directory may start.
+    freed: AtomicBool,
 }
 
 impl JobMonitor {
@@ -81,16 +96,48 @@ impl JobMonitor {
             signal,
             jobs: StdMutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
+            freed: AtomicBool::new(false),
         })
     }
 
-    /// The job host of one run's tool calls.
-    pub(super) fn host(self: &Arc<Self>, session: SessionId, run: RunId) -> Arc<dyn JobHost> {
+    /// The job host of one run's tool calls, which run in `place`.
+    pub(super) fn host(
+        self: &Arc<Self>,
+        session: SessionId,
+        run: RunId,
+        place: JobPlace,
+    ) -> Arc<dyn JobHost> {
         Arc::new(RunJobs {
             monitor: self.clone(),
             session,
             run,
+            place,
         })
+    }
+
+    /// Whether another chat's running job holds a directory that overlaps
+    /// `directory` against work of `session`: any job does against a shared
+    /// child that writes, and a shared writer's job does against anything.
+    pub(super) fn occupies(
+        &self,
+        session: SessionId,
+        directory: &std::path::Path,
+        shared_writer: bool,
+    ) -> bool {
+        let jobs = self.jobs.lock().expect("job table");
+        jobs.values().any(|job| {
+            job.session != session
+                && job.place.as_ref().is_some_and(|place| {
+                    (shared_writer || place.shared_writer)
+                        && (place.directory.starts_with(directory)
+                            || directory.starts_with(&place.directory))
+                })
+        })
+    }
+
+    /// Whether a job ended since the last call.
+    pub(super) fn take_freed(&self) -> bool {
+        self.freed.swap(false, Ordering::SeqCst)
     }
 
     /// Re-attach the jobs a previous daemon left running, by process
@@ -99,13 +146,22 @@ impl JobMonitor {
     pub(super) async fn recover(self: &Arc<Self>) -> Result<()> {
         let jobs = self
             .journal
-            .call(|store| store.running_jobs(None))
+            .call(|store| {
+                store
+                    .running_jobs(None)?
+                    .into_iter()
+                    .map(|job| {
+                        let place = job_place(store, job.session_id)?;
+                        Ok((job, place))
+                    })
+                    .collect::<quip_store::Result<Vec<_>>>()
+            })
             .await
             .map_err(runtime_error)?;
-        for job in jobs {
+        for (job, place) in jobs {
             let reason = match process::liveness(&job.process) {
                 Liveness::Running => {
-                    self.reattach(job);
+                    self.reattach(job, place);
                     continue;
                 }
                 Liveness::Exited | Liveness::Reused => {
@@ -115,11 +171,16 @@ impl JobMonitor {
                 Liveness::Unknown(error) => format!("its process could not be inspected ({error})"),
             };
             // Tracked until its end is recorded, as a running job is.
-            self.track(job.id, move |_, release, _, monitor| async move {
-                monitor
-                    .report(job.id, JobEnding::Lost { reason }, &release)
-                    .await;
-            });
+            self.track(
+                job.id,
+                job.session_id,
+                None,
+                move |_, release, _, monitor| async move {
+                    monitor
+                        .report(job.id, JobEnding::Lost { reason }, &release)
+                        .await;
+                },
+            );
         }
         Ok(())
     }
@@ -211,6 +272,7 @@ impl JobMonitor {
         self: &Arc<Self>,
         session: SessionId,
         run: RunId,
+        place: JobPlace,
         job: BackgroundJob,
     ) -> std::result::Result<String, BackgroundJob> {
         if self.stopping.load(Ordering::SeqCst) {
@@ -245,96 +307,114 @@ impl JobMonitor {
         if !matches!(recorded, Ok(true)) {
             return Err(job);
         }
-        self.track(id, |kill, release, by_user, monitor| async move {
-            let handle = tokio::runtime::Handle::current();
-            // A job's whole life runs on a blocking thread: its cleanup
-            // blocks while it inspects and signals the process group.
-            let released = release.clone();
-            let end =
-                tokio::task::spawn_blocking(move || handle.block_on(job.finish(kill, released)))
-                    .await;
-            let ending = match end {
-                Ok(Some(end)) => JobEnding::Exited {
-                    exit_code: end.exit_code,
-                    timed_out: end.timed_out,
-                    killed: end.killed,
-                    by_user: by_user.load(Ordering::SeqCst),
-                    tail: end.tail,
-                    output: end.output,
-                    notes: end.notes,
-                },
-                // Released for the next daemon, which re-attaches it.
-                Ok(None) => return,
-                Err(_) => JobEnding::Lost {
-                    reason: "Quip stopped watching it".into(),
-                },
-            };
-            monitor.report(id, ending, &release).await;
-        });
+        self.track(
+            id,
+            session,
+            Some(place),
+            |kill, release, by_user, monitor| async move {
+                let handle = tokio::runtime::Handle::current();
+                // A job's whole life runs on a blocking thread: its cleanup
+                // blocks while it inspects and signals the process group.
+                let released = release.clone();
+                let end = tokio::task::spawn_blocking(move || {
+                    handle.block_on(job.finish(kill, released))
+                })
+                .await;
+                let ending = match end {
+                    Ok(Some(end)) => JobEnding::Exited {
+                        exit_code: end.exit_code,
+                        timed_out: end.timed_out,
+                        killed: end.killed,
+                        by_user: by_user.load(Ordering::SeqCst),
+                        tail: end.tail,
+                        output: end.output,
+                        notes: end.notes,
+                    },
+                    // Released for the next daemon, which re-attaches it.
+                    Ok(None) => return,
+                    Err(_) => JobEnding::Lost {
+                        reason: "Quip stopped watching it".into(),
+                    },
+                };
+                monitor.report(id, ending, &release).await;
+            },
+        );
         Ok(id.to_string())
     }
 
     /// Watch a job a previous daemon started, which this daemon cannot
     /// wait for: poll its liveness until it ends, its timeout passes, or it
     /// is killed. Its exit code and output are not observable.
-    fn reattach(self: &Arc<Self>, job: JobRecord) {
+    fn reattach(self: &Arc<Self>, job: JobRecord, place: JobPlace) {
         let poll = self.config.poll;
-        self.track(job.id, move |kill, release, by_user, monitor| async move {
-            let stop = |timed_out: bool, killed: bool| {
-                let process = job.process.clone();
-                async move {
-                    let killed_now = process::kill_group(&process).is_ok_and(|sent| sent);
-                    for _ in 0..100 {
-                        if process::liveness(&process) != Liveness::Running {
-                            break;
+        let (id, session) = (job.id, job.session_id);
+        self.track(
+            id,
+            session,
+            Some(place),
+            move |kill, release, by_user, monitor| async move {
+                let stop = |timed_out: bool, killed: bool| {
+                    let process = job.process.clone();
+                    async move {
+                        let killed_now = process::kill_group(&process).is_ok_and(|sent| sent);
+                        for _ in 0..100 {
+                            if process::liveness(&process) != Liveness::Running {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    JobEnding::Exited {
-                        exit_code: None,
-                        timed_out,
-                        killed,
-                        by_user: by_user.load(Ordering::SeqCst),
-                        tail: String::new(),
-                        output: None,
-                        notes: if killed_now || process::liveness(&process) != Liveness::Running {
-                            Vec::new()
-                        } else {
-                            vec!["Its process group could not be signaled.".into()]
-                        },
-                    }
-                }
-            };
-            let ending = loop {
-                tokio::select! {
-                    () = release.cancelled() => return,
-                    () = kill.cancelled() => break stop(false, true).await,
-                    () = tokio::time::sleep(poll) => {}
-                }
-                if crate::now_ms() >= job.timeout_at {
-                    break stop(true, false).await;
-                }
-                match process::liveness(&job.process) {
-                    Liveness::Running | Liveness::Unknown(_) => {}
-                    Liveness::Exited | Liveness::Reused | Liveness::Rebooted => {
-                        break JobEnding::Exited {
+                        JobEnding::Exited {
                             exit_code: None,
-                            timed_out: false,
-                            killed: false,
-                            by_user: false,
+                            timed_out,
+                            killed,
+                            by_user: by_user.load(Ordering::SeqCst),
                             tail: String::new(),
                             output: None,
-                            notes: Vec::new(),
-                        };
+                            notes: if killed_now || process::liveness(&process) != Liveness::Running
+                            {
+                                Vec::new()
+                            } else {
+                                vec!["Its process group could not be signaled.".into()]
+                            },
+                        }
                     }
-                }
-            };
-            monitor.report(job.id, ending, &release).await;
-        });
+                };
+                let ending = loop {
+                    tokio::select! {
+                        () = release.cancelled() => return,
+                        () = kill.cancelled() => break stop(false, true).await,
+                        () = tokio::time::sleep(poll) => {}
+                    }
+                    if crate::now_ms() >= job.timeout_at {
+                        break stop(true, false).await;
+                    }
+                    match process::liveness(&job.process) {
+                        Liveness::Running | Liveness::Unknown(_) => {}
+                        Liveness::Exited | Liveness::Reused | Liveness::Rebooted => {
+                            break JobEnding::Exited {
+                                exit_code: None,
+                                timed_out: false,
+                                killed: false,
+                                by_user: false,
+                                tail: String::new(),
+                                output: None,
+                                notes: Vec::new(),
+                            };
+                        }
+                    }
+                };
+                monitor.report(job.id, ending, &release).await;
+            },
+        );
     }
 
-    fn track<F, Fut>(self: &Arc<Self>, id: JobId, watch: F)
-    where
+    fn track<F, Fut>(
+        self: &Arc<Self>,
+        id: JobId,
+        session: SessionId,
+        place: Option<JobPlace>,
+        watch: F,
+    ) where
         F: FnOnce(Cancellation, Cancellation, Arc<AtomicBool>, Arc<Self>) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -354,6 +434,8 @@ impl JobMonitor {
         jobs.insert(
             id,
             Tracked {
+                session,
+                place,
                 kill,
                 by_user,
                 release,
@@ -379,9 +461,33 @@ impl JobMonitor {
         })
         .await;
         if recorded {
+            // The job holds its directory no longer; the scheduler starts
+            // what waited for it, and the turn the notice wakes.
+            if let Some(tracked) = self.jobs.lock().expect("job table").get_mut(&id) {
+                tracked.place = None;
+            }
+            self.freed.store(true, Ordering::SeqCst);
             self.signal.notify_one();
         }
     }
+}
+
+/// Where a job of `session` runs: the session's directory, and whether it
+/// is a shared child that writes there.
+fn job_place(store: &Store, session: SessionId) -> quip_store::Result<JobPlace> {
+    let directory = PathBuf::from(store.get_session(session)?.cwd);
+    let shared_writer = match store.get_agent(session) {
+        Ok(agent) => {
+            matches!(agent.workspace, AgentWorkspace::Shared)
+                && agent.permissions.files == AgentFileAccess::ReadWrite
+        }
+        Err(quip_store::StoreError::NotFound { .. }) => false,
+        Err(error) => return Err(error),
+    };
+    Ok(JobPlace {
+        directory,
+        shared_writer,
+    })
 }
 
 /// Run `attempt` until it succeeds, waiting `first` after the first failure
@@ -441,6 +547,7 @@ struct RunJobs {
     monitor: Arc<JobMonitor>,
     session: SessionId,
     run: RunId,
+    place: JobPlace,
 }
 
 impl JobHost for RunJobs {
@@ -469,7 +576,10 @@ impl JobHost for RunJobs {
         &self,
         job: BackgroundJob,
     ) -> JobFuture<'_, std::result::Result<String, BackgroundJob>> {
-        Box::pin(self.monitor.adopt(self.session, self.run, job))
+        Box::pin(
+            self.monitor
+                .adopt(self.session, self.run, self.place.clone(), job),
+        )
     }
 }
 

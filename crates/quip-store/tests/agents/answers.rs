@@ -82,6 +82,51 @@ fn claim(fixture: &mut Fixture, session: SessionId, at: u64) -> Option<quip_stor
         .unwrap()
 }
 
+/// A busy shared workspace admits only answer runs. A claim limited to them
+/// leaves a work turn unclaimed and its agent unchanged for a later claim,
+/// and takes an answer run as a full claim does.
+#[test]
+fn an_answers_only_claim_leaves_work_turns_for_later() {
+    let mut fixture = Fixture::new();
+    let child = fixture.spawn(fixture.root);
+    let pending = fixture.store.get_agent(child.id).unwrap();
+    let skipped = fixture
+        .store
+        .try_claim_answer_run(child.id, "fixture-qwen", PausedRootMail::Hold, 3)
+        .unwrap();
+    assert!(matches!(skipped, AgentClaim::Idle), "{skipped:?}");
+    assert_eq!(fixture.store.get_agent(child.id).unwrap(), pending);
+    assert!(fixture.store.active_run(child.id).unwrap().is_none());
+    let work = claim(&mut fixture, child.id, 4).expect("the child's first turn");
+    assert!(work.answer.is_none());
+    run_state(&mut fixture, work.run.lease(), RunState::Completed);
+
+    // A finished child answers mail in an answer run, which the limited
+    // claim takes.
+    let running = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&running, AgentState::Complete),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(work.run.id, 5).unwrap();
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(fixture.root, child.id, MailKind::Question, None, "Which?"),
+        )
+        .unwrap();
+    let AgentClaim::Started(answer) = fixture
+        .store
+        .try_claim_answer_run(child.id, "fixture-qwen", PausedRootMail::Hold, 9)
+        .unwrap()
+    else {
+        panic!("expected an answer run");
+    };
+    assert!(answer.answer.is_some());
+}
+
 #[test]
 fn paused_root_accepts_child_mail_and_holds_it() {
     let mut fixture = Fixture::new();
