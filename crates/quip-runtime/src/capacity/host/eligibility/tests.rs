@@ -84,6 +84,15 @@ fn every_unmet_linux_requirement_is_listed_with_required_and_found_values() {
             GpuShortfall::Driver
         ]
     );
+    // No option accepts a GPU that misses a requirement.
+    assert_eq!(
+        eligibility
+            .clone()
+            .into_result()
+            .unwrap_err()
+            .unqualified_gpu(),
+        None
+    );
     assert_eq!(
         message(eligibility),
         format!(
@@ -333,6 +342,11 @@ fn an_unqualified_gpu_is_refused_by_default_and_marked_when_allowed() {
         &qualification_host(),
         &gpus(vec![ada.clone()]),
         EligibilityOptions::default(),
+    );
+    // The refusal names the GPU the option would accept.
+    assert_eq!(
+        refused.clone().into_result().unwrap_err().unqualified_gpu(),
+        Some(&ada)
     );
     assert_eq!(
         message(refused),

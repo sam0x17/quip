@@ -337,7 +337,20 @@ fn plan_linux_setup(
     let space = disk(tier)?;
     let purpose = format!("{} weights", tier.id);
     eligibility.require_disk(purpose.as_str(), directory, space.missing, space.free);
-    let eligibility = eligibility.into_result()?;
+    let eligibility = eligibility.into_result().map_err(
+        |refusal| -> Box<dyn std::error::Error + Send + Sync> {
+            // Name the flag that accepts a GPU refused only as unqualified.
+            match refusal.unqualified_gpu() {
+                Some(gpu) if !host.options.allow_unqualified_gpu => format!(
+                    "{refusal}\nTo use the {} anyway, pass --allow-unqualified-gpu; its \
+                     measurements will say the GPU is unqualified.",
+                    gpu.name
+                )
+                .into(),
+                _ => refusal.into(),
+            }
+        },
+    )?;
     notices.splice(0..0, eligibility.notices);
     lines.push(if space.missing == 0 {
         format!(
@@ -1251,6 +1264,8 @@ mod preflight_tests {
             assert!(message.contains(line), "{line:?} missing from:\n{message}");
         }
         assert!(message.contains("mode = \"external_qwen\""), "{message}");
+        // No flag accepts a GPU that misses a requirement.
+        assert!(!message.contains("--allow-unqualified-gpu"), "{message}");
     }
 
     #[test]
@@ -1369,11 +1384,18 @@ mod preflight_tests {
             room,
             &|_| false,
         );
+        let message = refused.unwrap_err().to_string();
         assert!(
-            refused
-                .unwrap_err()
-                .to_string()
-                .contains("NVIDIA GPU: need an RTX 4090"),
+            message.contains("NVIDIA GPU: need an RTX 4090"),
+            "{message}"
+        );
+        // The refusal names the flag that accepts the GPU.
+        assert!(
+            message.ends_with(
+                "\nTo use the NVIDIA RTX 6000 Ada Generation anyway, pass \
+                 --allow-unqualified-gpu; its measurements will say the GPU is unqualified."
+            ),
+            "{message}"
         );
         let allowed = EligibilityOptions {
             allow_unqualified_gpu: true,

@@ -581,6 +581,21 @@ pub struct HostIneligible {
 }
 
 impl HostIneligible {
+    /// A listed GPU that meets every requirement but is not a qualified
+    /// model, which [`EligibilityOptions::allow_unqualified_gpu`] accepts.
+    pub fn unqualified_gpu(&self) -> Option<&GpuDevice> {
+        self.unmet.iter().find_map(|requirement| match requirement {
+            Requirement::Gpu {
+                found: GpuFound::Devices(verdicts),
+                ..
+            } => verdicts
+                .iter()
+                .find(|verdict| verdict.eligible() && !verdict.qualified_model)
+                .map(|verdict| &verdict.device),
+            _ => None,
+        })
+    }
+
     /// The unmet requirements on one line, for a status report.
     pub fn summary(&self) -> String {
         let lines: Vec<String> = self.unmet.iter().map(Requirement::line).collect();
