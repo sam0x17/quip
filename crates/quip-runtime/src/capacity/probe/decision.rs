@@ -11,10 +11,10 @@ use quip_types::TimestampMs;
 /// The most bytes a receipt's method holds.
 pub const MAX_METHOD_BYTES: usize = 1_024;
 /// The most bytes of a step's detail, a reason or a limit in a report, and
-/// of each part of a run's detail.
+/// of an error a run's detail quotes.
 pub const MAX_DETAIL_BYTES: usize = 512;
 /// The most bytes of a run's detail in `probe-run.json` and its outcome.
-pub const MAX_RUN_DETAIL_BYTES: usize = 1_024;
+pub const MAX_RUN_DETAIL_BYTES: usize = 2_048;
 /// The most steps a report keeps: the last ones.
 const MAX_REPORT_STEPS: usize = 64;
 

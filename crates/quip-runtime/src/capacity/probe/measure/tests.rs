@@ -2225,6 +2225,30 @@ async fn a_detail_with_control_characters_or_past_4_kib_still_ends_the_run() {
         )
         .await;
         assert_eq!(next.outcome.phase, ProbePhase::Cancelled);
+
+        // A relaunch that fails after it is still told, however long the
+        // detail before it.
+        let run = probe_run(
+            &state,
+            Production {
+                failed_launches: 1,
+                ..Production::default()
+            },
+            request("relaunch-fails", target.clone()),
+            &mut Scripted(Measured::Failed(detail.clone())),
+            None,
+        )
+        .await;
+        let text = run.outcome.detail.unwrap();
+        clean(&text, MAX_RUN_DETAIL_BYTES);
+        assert!(
+            text.ends_with(
+                "; production did not relaunch: the fake engine refused to launch. Run `quip \
+                 engine start` to retry"
+            ),
+            "{text}"
+        );
+        assert_eq!(read_probe_run(&state).unwrap().unwrap().detail, Some(text));
     }
 
     // In a step, an alternative, a reason or the limit, the report is

@@ -488,9 +488,11 @@ impl<H: ProbeHost> ProbeController<H> {
             if let Err(error) = self.host.launch_production().await {
                 let error = record_text(&error, MAX_DETAIL_BYTES);
                 let detail = outcome.text.take().unwrap_or_default();
-                outcome.text = Some(format!(
-                    "{detail}; production did not relaunch: {error}. Run `quip engine start` to \
-                     retry"
+                outcome.text = Some(append(
+                    &detail,
+                    &format!(
+                        "; production did not relaunch: {error}. Run `quip engine start` to retry"
+                    ),
                 ));
             }
         }
@@ -510,9 +512,10 @@ impl<H: ProbeHost> ProbeController<H> {
             run.detail = None;
             if let Err(error) = write_probe_run(&self.state_dir, run) {
                 let detail = text.take().unwrap_or_default();
-                text = Some(record_text(
-                    &format!("{detail}; the end of the run could not be recorded: {error}"),
-                    MAX_RUN_DETAIL_BYTES,
+                let error = record_text(&error.to_string(), MAX_DETAIL_BYTES);
+                text = Some(append(
+                    &detail,
+                    &format!("; the end of the run could not be recorded: {error}"),
                 ));
             }
         }
@@ -544,12 +547,12 @@ impl Ended {
         }
     }
 
-    /// The outcome with `text`, cleaned and cut so that what follows it
-    /// still fits the record.
+    /// The outcome with `text`, cleaned and cut to what a run's record
+    /// holds.
     fn detail(&mut self, text: impl Into<String>) -> Self {
         Self {
             run_id: std::mem::take(&mut self.run_id),
-            text: Some(record_text(&text.into(), MAX_DETAIL_BYTES)),
+            text: Some(record_text(&text.into(), MAX_RUN_DETAIL_BYTES)),
             deferred: self.deferred.take(),
             receipt: self.receipt.take(),
             report: self.report.take(),
@@ -574,6 +577,14 @@ impl Ended {
             proposal: self.proposal,
         }
     }
+}
+
+/// `detail` followed by `suffix`, with `detail` cut so that the suffix,
+/// which says what to do next, stays in the record.
+fn append(detail: &str, suffix: &str) -> String {
+    let mut text = record_text(detail, MAX_RUN_DETAIL_BYTES.saturating_sub(suffix.len()));
+    text.push_str(suffix);
+    record_text(&text, MAX_RUN_DETAIL_BYTES)
 }
 
 fn receipt_summary(run: &ProbeRun) -> String {
