@@ -143,7 +143,7 @@ Quip sends the same chat body to the server's native input-token count and strea
 
 ### Capacity planning
 
-`quip probe --plan` predicts the managed profile from host facts and the GGUF headers' facts without loading the model. The prediction chooses what setup would download and where a probe would start. It never sets a limit, and no probe exists yet.
+`quip probe --plan` predicts the managed profile from host facts and the GGUF headers' facts without loading the model. The prediction chooses what setup would download and where a probe would start. It never sets a limit, and no command runs a probe yet.
 
 Quip reads a GGUF header itself, under the rules of `gguf.cpp` at the pinned `b13085`: versions 2 and 3, unique non-empty keys and tensor names, a power-of-two `general.alignment`, at most four dimensions, known tensor types whose rows are whole blocks, and aligned, contiguous tensor data that ends inside the file. It stops at 64 MiB of header, 65,536 tensors or 4,096 metadata entries; the Q3_K_M header takes 11.0 MB. The pinned build keeps `token_embd.weight` and `per_layer_token_embd.weight` on the host and puts every other tensor on the GPU. The last `nextn_predict_layers` blocks are the multi-token prediction block. Golden tests rebuild the tensor tables of the Q3_K_M, Q4_K_M and projector files and reproduce the qualification's accounting.
 
@@ -186,6 +186,8 @@ Predicted decision
 ```
 
 This output comes from a test with a fake GPU inventory; the plan has not run on the RTX 4090.
+
+A capacity probe will measure with its own router, which the runtime can now start but no command starts yet. It takes the engine lease, so the production router must have stopped, and runs in `managed-llama/probe-<run>/generation-*`. Its preset is production's at the candidate context, with the output limit a launch derives for it and the same placement keys, so a context that does not fit fails at load instead of spilling. It adds `--models-memory-margin 1024`: with one model there is nothing for the margin to unload, and the flag makes `GET /v1/models` carry `memory.min`, llama.cpp's own estimate at the preset's context from a short-lived measure child, and `memory.effective`, what the loaded worker allocated, both without the projector. Production leaves the flag out because the measure child creates a CUDA context at every router start. The probe router has no idle release, discards its output like production, and runs in its own process group, which its measure child and worker join. Quip lowers that group to nice 19 with `setpriority` right after the spawn, which reaches a child the router has already started, and every later one inherits it. Under the BFQ and CFQ schedulers the default I/O priority follows the nice value, so a cold load's reads drop to the lowest best-effort level; the idle I/O class would need `unsafe` code and is not used. The probe's oracle loads the model with `POST /models/load` and follows the load as a dispatch does, so a failed load reports the worker's exit code. It checks placement with the memory report and the file-backed RSS, unloads a load that is not entirely on the GPU and fails it with the placement facts, then reads the memory figures and sends the recall request with `ignore_eos`. Fake-router tests cover each outcome; none of this has run on the RTX 4090.
 
 ## RTX 4090 qualification
 

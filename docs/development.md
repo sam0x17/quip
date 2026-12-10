@@ -319,6 +319,58 @@ limit:
   without a matching receipt still launches with the limit earlier releases
   used: the model limit on a Mac and 32,768 tokens on Linux.
 
+The runtime library now has the parts a capacity probe measures with, though
+no command runs them yet:
+
+- Probe engines. A probe takes the managed engine's lease, so it can run only
+  while the production engine is stopped, and stages each engine generation
+  in `managed-omlx/probe-<run>/generation-*` or
+  `managed-llama/probe-<run>/generation-*` under the state directory. The
+  production start ignores and never prunes those directories, and the probe
+  removes its directory when it ends; the next probe removes one an
+  interrupted probe left. A probe oMLX generation runs with no idle timeout
+  and no SSD cache, keeps production's prefill memory guard at the
+  `aggressive` tier, and listens on its own ephemeral port with its own key,
+  even when the settings pin a port. A probe llama.cpp router runs the
+  production preset and placement keys at the candidate context, adds
+  `--models-memory-margin 1024` so `GET /v1/models` reports llama.cpp's own
+  memory estimate (`memory.min`) and the loaded worker's allocation
+  (`memory.effective`), has no idle release, and discards its output like
+  production. Its process group runs at nice 19, so under the BFQ and CFQ I/O
+  schedulers a cold load's reads also drop to the lowest best-effort level.
+  Nothing routes chats to a probe engine.
+- The fill-and-recall request, a port of the qualification's
+  `context_probe.py`. It sends Quip's system prompt and tool schemas, then
+  seeded filler words with four random `XXXX-XXXX` markers at the start, a
+  third, two thirds and the end, one synthetic PNG at the backend's largest
+  image size (2,048 pixels a side and 4,098 tokens on oMLX, 1,472 pixels and
+  2,118 tokens on llama.cpp, counting the image delimiters), and an
+  instruction to list the markers and then count. Reasoning is off,
+  temperature 0, and the output limit 256 tokens; llama.cpp also gets
+  `ignore_eos`, so every decode sample is 256 tokens long. The prompt is sized
+  with the backend's own token count: a calibration counts the request
+  without filler and with a 32,768-token sample, and each prompt then takes
+  one to three counts to land within 64 tokens below its target. A prompt
+  passes when the response completes, its first non-empty line lists the four
+  markers in order whatever whitespace separates them, and the backend's
+  reported prompt tokens equal the counted size. Neither the prompt nor the
+  response is stored or logged; a probe keeps only numbers.
+- Oracles that load a probe engine and send it the request. The oMLX oracle
+  loads the model with a short request and reads oMLX's accounting of the
+  model's memory and the guard's dynamic ceiling. A guard refusal becomes the
+  guard's estimate and limit in bytes, with the current, KV, ceiling and
+  margin figures of its message, and a model unloaded by the end of a
+  response fails the step as an eviction. The llama.cpp oracle loads the
+  model explicitly, reports a failed worker's exit code, checks the load's
+  placement as every production load is checked and unloads a load that is
+  not entirely on the GPU, and reads the router's memory figures. A worker
+  that exits during a request reports its exit code. A dropped connection is
+  a disconnect on both.
+
+`tests/capacity_probe.rs` runs the recall request and the oMLX oracle against
+an in-process fake oMLX server that applies the guard's estimate and refusal
+body, and the llama.cpp oracle's tests use the fake router.
+
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
