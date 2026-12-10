@@ -133,7 +133,9 @@ impl ModelChoice {
     /// or to the chat's current one without a choice, as Pi clamps it; a
     /// model without levels takes none. A model change carries the level
     /// even when the chat has it, because a model switch without one takes
-    /// the saved level for the new model, as in Pi.
+    /// the saved level for the new model. Without a chosen level it carries
+    /// the chat's own, as Pi keeps a resumed session's level when
+    /// `--model` gives none; a chat without one follows the saved levels.
     pub fn change(&self, state: &ChatModelState) -> Option<ChatModelChange> {
         let mut changes = Vec::new();
         if let Some(id) = &self.model
@@ -144,8 +146,10 @@ impl ModelChoice {
         let switching = !changes.is_empty();
         let id = self.model.as_deref().unwrap_or(&state.display.model);
         let model = state.models.iter().find(|candidate| candidate.id == id);
+        let own = state.preferences.thinking.filter(|_| switching);
         if let Some(change) = self
             .thinking
+            .or(own.map(PiThinkingLevel::from))
             .and_then(|level| thinking_change(level, model, state, switching))
         {
             changes.push(change);
@@ -518,6 +522,62 @@ mod tests {
                 ChatModelChange::Model("qwen4-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::High),
             ]))
+        );
+    }
+
+    /// Pi keeps a resumed session's own level when `--model` gives none, so
+    /// a model switch without a chosen level carries the chat's own level,
+    /// clamped to the new model, and a saved level does not replace it.
+    #[test]
+    fn a_model_without_a_level_carries_the_chat_level() {
+        let choice = |model: &str| ModelChoice {
+            model: Some(model.into()),
+            thinking: None,
+        };
+        let own = |model: Option<&str>, level| ChatModelPreferences {
+            revision: 3,
+            model: model.map(Into::into),
+            thinking: Some(level),
+            ..ChatModelPreferences::default()
+        };
+        // The chat follows the daemon default, which is the named model.
+        assert_eq!(
+            choice("qwen4-abliterated").change(&state(own(None, ReasoningLevel::Xhigh))),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-abliterated".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+            ]))
+        );
+        assert_eq!(
+            choice("qwen4-standard")
+                .change(&state(own(Some("qwen4-abliterated"), ReasoningLevel::Low))),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-standard".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Low),
+            ]))
+        );
+        // Clamped as Pi clamps it; a model without levels takes none.
+        assert_eq!(
+            choice("off-only").change(&state(own(None, ReasoningLevel::Xhigh))),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("off-only".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Off),
+            ]))
+        );
+        assert_eq!(
+            choice("plain").change(&state(own(None, ReasoningLevel::Xhigh))),
+            Some(ChatModelChange::Model("plain".into()))
+        );
+        // Without a switch nothing changes, and a chat without its own level
+        // follows the saved levels for the new model.
+        assert_eq!(
+            choice("qwen4-standard")
+                .change(&state(own(Some("qwen4-standard"), ReasoningLevel::Xhigh))),
+            None
+        );
+        assert_eq!(
+            choice("qwen4-standard").change(&state(ChatModelPreferences::default())),
+            Some(ChatModelChange::Model("qwen4-standard".into()))
         );
     }
 }

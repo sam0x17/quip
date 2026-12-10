@@ -839,3 +839,94 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
     drop(client);
     daemon.stop().await;
 }
+
+/// `--model` without a level on a chat with its own level keeps that level,
+/// clamped to the model, as Pi restores a resumed session's level when
+/// `pi -c --model X` gives none, even with saved levels that a model switch
+/// would apply. That holds when the flag names the model the chat already
+/// follows and when it names another one with a saved level of its own.
+#[tokio::test]
+async fn launch_flags_without_a_level_keep_the_chat_level() {
+    use super::chat_models::{change, state};
+    use quip_runtime::chat_setup::{self, ModelChoice, PreparedSetup};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = thinking_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    assert_eq!(initial.preferences.model, None);
+    change(
+        &mut client,
+        &initial,
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+    )
+    .await;
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(PiThinkingLevel::Low),
+            models: [("alternate".to_owned(), "off".to_owned())].into(),
+        },
+    );
+    let launch = |model: &str| PreparedSetup {
+        models: ModelChoice {
+            model: Some(model.into()),
+            thinking: None,
+        },
+        name: None,
+    };
+    let shown = |state: &ChatModelState| {
+        (
+            state.display.model.clone(),
+            state.display.thinking.clone(),
+            state.preferences.thinking,
+        )
+    };
+
+    bounded(chat_setup::apply(
+        &mut client,
+        session.id,
+        &launch("primary"),
+        true,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        shown(&state(&mut client, session.id).await),
+        (
+            "primary".into(),
+            "xhigh".into(),
+            Some(ReasoningLevel::Xhigh)
+        )
+    );
+    bounded(chat_setup::apply(
+        &mut client,
+        session.id,
+        &launch("alternate"),
+        true,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        shown(&state(&mut client, session.id).await),
+        (
+            "alternate".into(),
+            "xhigh".into(),
+            Some(ReasoningLevel::Xhigh)
+        )
+    );
+
+    let run = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(
+        (body["model"].as_str(), effort(&body)),
+        (Some("alternate"), "xhigh")
+    );
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
