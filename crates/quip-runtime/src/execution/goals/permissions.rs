@@ -1,0 +1,400 @@
+//! Goal work that waits for a permission the settings turned off.
+//!
+//! An attempt that the agent permissions in settings held back blocks its
+//! item on that permission instead of being charged as an attempt without
+//! progress: when its report names what it needs, when its file changes
+//! cannot be verified without the shell, when a call was refused by the
+//! settings and nothing else moved, and when it would otherwise exhaust its
+//! item. Only a restriction a settings change can lift blocks, so a model
+//! cannot fake one, and a restriction its parent or its workspace made keeps
+//! the usual no-progress handling. The daemon readies the item again once
+//! the settings allow it.
+
+use super::*;
+use quip_types::{AgentCapability, AgentPermissions, AgentWorkspace};
+
+/// The capabilities a block on several names, in the order it names them.
+const ORDER: [AgentCapability; 5] = [
+    AgentCapability::Shell,
+    AgentCapability::FileWrite,
+    AgentCapability::FileRead,
+    AgentCapability::Browser,
+    AgentCapability::Spawn,
+];
+
+/// Where the user turns a permission on.
+const WHERE: &str = "in /settings, under Agent permissions and coordination";
+
+/// What the daemon reads of the settings when it settles or wakes goal work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GoalSettings {
+    /// The agent permissions in settings.
+    pub(crate) permissions: AgentPermissions,
+    /// Whether the daemon offers browser tools at all.
+    pub(crate) browser: bool,
+}
+
+/// What a goal's session may use, as the checks that settle or wake its
+/// work see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PermissionView {
+    /// The most the session may have: full access for a root chat, or a
+    /// child's stored cap within its research workspace.
+    cap: AgentPermissions,
+    /// The agent permissions in settings.
+    settings: AgentPermissions,
+    /// Whether the daemon offers browser tools at all.
+    browser: bool,
+}
+
+impl PermissionView {
+    /// The view of a session whose cap is `cap` under `settings`.
+    pub(crate) fn new(cap: AgentPermissions, settings: AgentPermissions, browser: bool) -> Self {
+        Self {
+            // A cap that allows the shell without file writes allows none.
+            cap: cap.intersect(AgentPermissions::FULL),
+            settings,
+            browser,
+        }
+    }
+
+    /// The view of `session`'s work under `settings`.
+    pub(super) fn of(
+        tx: &GoalTransaction<'_>,
+        session: SessionId,
+        settings: GoalSettings,
+    ) -> StoreResult<Self> {
+        Ok(Self::new(
+            session_cap(tx, session)?,
+            settings.permissions,
+            settings.browser,
+        ))
+    }
+
+    /// Whether the session may use `capability` now.
+    fn allows(&self, capability: AgentCapability) -> bool {
+        capability.allowed_by(self.cap.intersect(self.settings))
+    }
+
+    /// Whether something more deliberate than the settings keeps
+    /// `capability` from the session: its parent's assignment, its research
+    /// workspace, or a daemon without the browser. No settings change lifts
+    /// that.
+    fn excluded(&self, capability: AgentCapability) -> bool {
+        !capability.allowed_by(self.cap)
+            || (capability == AgentCapability::Browser && !self.browser)
+    }
+
+    /// Whether the settings, and nothing more deliberate, keep `capability`
+    /// from the session, so that turning it on in settings gives it back.
+    pub(crate) fn restricts(&self, capability: AgentCapability) -> bool {
+        !self.excluded(capability) && !self.allows(capability)
+    }
+
+    /// What the settings keep from the session, in a block's order.
+    fn restricted(&self) -> Vec<AgentCapability> {
+        ORDER
+            .into_iter()
+            .filter(|capability| self.restricts(*capability))
+            .collect()
+    }
+
+    /// The block for a report's `needs`: the capabilities it names that the
+    /// settings keep from the session, by key, in its order. Other keys are
+    /// ignored, so naming what the session has, or what only its parent or
+    /// workspace can give, blocks nothing.
+    pub(super) fn needs(&self, keys: &[String]) -> Option<BlockReason> {
+        let mut needed = Vec::new();
+        for key in keys {
+            if let Some(capability) = capability(key)
+                && self.restricts(capability)
+                && !needed.contains(&capability)
+            {
+                needed.push(capability);
+            }
+        }
+        (!needed.is_empty()).then(|| needs(&needed))
+    }
+
+    /// The block for file changes that only a shell command can verify,
+    /// while the settings keep the shell from the session.
+    pub(super) fn unverified(&self) -> Option<BlockReason> {
+        self.restricts(AgentCapability::Shell)
+            .then(|| needs(&[AgentCapability::Shell]))
+    }
+
+    /// The directive for an attempt that would be charged as one without
+    /// progress, while the settings held it back: a block on the first
+    /// capability a call was refused by the settings, or, when the charge
+    /// would exhaust the item, on everything the settings keep from the
+    /// session. Otherwise `directive` as it is.
+    pub(super) fn instead_of_charge(
+        &self,
+        goal: &Goal,
+        lease: RunLease,
+        progress: &ProgressSnapshot,
+        directive: AttemptDirective,
+        refused: &[AgentCapability],
+        now: TimestampMs,
+    ) -> StoreResult<AttemptDirective> {
+        let Some(charge) = goal
+            .unchanged_charge(lease, progress, &directive, now)
+            .map_err(goal_error)?
+        else {
+            return Ok(directive);
+        };
+        if !refused.is_empty() {
+            return Ok(AttemptDirective::ObserveBlocked(needs(refused)));
+        }
+        let restricted = self.restricted();
+        if charge.exhausted() && !restricted.is_empty() {
+            return Ok(AttemptDirective::ObserveBlocked(no_progress(&restricted)));
+        }
+        Ok(directive)
+    }
+
+    /// Whether a check of work blocked on `permission`, one capability key
+    /// or several joined by commas, readies it: when the session may use one
+    /// of them now, or when no settings change could give it any.
+    pub(super) fn releases(&self, permission: &str) -> bool {
+        let capabilities: Vec<_> = permission.split(',').filter_map(capability).collect();
+        capabilities.is_empty()
+            || capabilities
+                .iter()
+                .any(|capability| self.allows(*capability))
+            || capabilities
+                .iter()
+                .all(|capability| self.excluded(*capability))
+    }
+}
+
+/// The capability whose key is `key`.
+pub(super) fn capability(key: &str) -> Option<AgentCapability> {
+    [
+        AgentCapability::FileRead,
+        AgentCapability::FileWrite,
+        AgentCapability::Shell,
+        AgentCapability::Browser,
+        AgentCapability::Spawn,
+        AgentCapability::FullAccess,
+    ]
+    .into_iter()
+    .find(|capability| capability.key() == key)
+}
+
+/// The most `session` may have: full access for a root chat, or a child's
+/// stored cap within its research workspace.
+fn session_cap(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<AgentPermissions> {
+    Ok(tx
+        .coordinated_child(session)?
+        .map_or(AgentPermissions::FULL, |child| {
+            if child.workspace == AgentWorkspace::Research {
+                child.permissions.intersect(AgentPermissions::RESEARCH)
+            } else {
+                child.permissions
+            }
+        }))
+}
+
+/// `capabilities` as a sentence names them, with the verb and pronoun that
+/// agree with it.
+fn named(capabilities: &[AgentCapability]) -> (String, &'static str, &'static str) {
+    let labels: Vec<_> = capabilities.iter().map(|need| need.label()).collect();
+    let (verb, pronoun) = match capabilities {
+        [AgentCapability::FileRead] => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let text = match labels.as_slice() {
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => unreachable!("a block names at least one capability"),
+    };
+    (text, verb, pronoun)
+}
+
+/// The block of work that needs `needed`, the first of which it waits for.
+fn needs(needed: &[AgentCapability]) -> BlockReason {
+    let (text, _, pronoun) = named(needed);
+    BlockReason::Permission {
+        permission: needed[0].key().to_owned(),
+        next_action: format!(
+            "Needs {text}. Turn {pronoun} on {WHERE}, and the goal resumes by itself."
+        ),
+    }
+}
+
+/// The block of work that made no progress while the settings kept
+/// `restricted` from it, which waits for any of them.
+fn no_progress(restricted: &[AgentCapability]) -> BlockReason {
+    let (text, verb, pronoun) = named(restricted);
+    BlockReason::Permission {
+        permission: restricted
+            .iter()
+            .map(|capability| capability.key())
+            .collect::<Vec<_>>()
+            .join(","),
+        next_action: format!(
+            "No progress while {text} {verb} off. Turn {pronoun} on {WHERE}, and the goal \
+             resumes by itself, or use /goal resume to retry as is."
+        ),
+    }
+}
+
+/// The settings ceiling a goal attempt's checks last read, so its
+/// settlement knows what the settings kept from the model's last request
+/// even after the user changed them.
+#[derive(Default)]
+pub(crate) struct LastCeiling(std::sync::Mutex<Option<AgentPermissions>>);
+
+impl LastCeiling {
+    /// Remembers what a check read. Settings that cannot be read decide
+    /// nothing, so they leave the last that could.
+    pub(crate) fn record(&self, ceiling: &quip_agent::executor::Ceiling) {
+        use quip_agent::executor::Ceiling;
+        if let Ceiling::Ready(permissions) | Ceiling::Limited { permissions, .. } = ceiling {
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*permissions);
+        }
+    }
+
+    /// The ceiling the last check read, if any read one.
+    pub(crate) fn get(&self) -> Option<AgentPermissions> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The settings a settlement reads: those now within those the attempt's
+/// last check read, so a capability turned on after the model's last request
+/// still counts as off for that request.
+pub(crate) fn settled_settings(
+    now: Option<AgentPermissions>,
+    last: Option<AgentPermissions>,
+) -> AgentPermissions {
+    [now, last]
+        .into_iter()
+        .flatten()
+        .fold(AgentPermissions::FULL, AgentPermissions::intersect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::AgentFileAccess;
+
+    const NO_SHELL: AgentPermissions = AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+
+    #[test]
+    fn only_what_the_settings_keep_from_the_session_counts() {
+        let root = PermissionView::new(AgentPermissions::FULL, AgentPermissions::RESEARCH, true);
+        assert_eq!(
+            root.restricted(),
+            [AgentCapability::Shell, AgentCapability::FileWrite]
+        );
+        assert!(root.restricts(AgentCapability::FullAccess));
+        assert!(!root.restricts(AgentCapability::FileRead));
+        // A child whose parent kept the shell from it: only writes count.
+        let child = PermissionView::new(NO_SHELL, AgentPermissions::RESEARCH, true);
+        assert_eq!(child.restricted(), [AgentCapability::FileWrite]);
+        assert!(!child.restricts(AgentCapability::FullAccess));
+        // A research child: nothing the settings take counts.
+        let research =
+            PermissionView::new(AgentPermissions::RESEARCH, AgentPermissions::RESEARCH, true);
+        assert!(research.restricted().is_empty());
+        // A daemon without the browser.
+        let no_browser = AgentPermissions {
+            browser: false,
+            ..AgentPermissions::FULL
+        };
+        assert!(
+            PermissionView::new(AgentPermissions::FULL, no_browser, false)
+                .restricted()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn needs_name_only_what_the_settings_keep_and_wait_for_the_first() {
+        let view = PermissionView::new(AgentPermissions::FULL, AgentPermissions::RESEARCH, true);
+        let keys = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            view.needs(&keys(&["read", "browser", "file_read", "network"])),
+            None
+        );
+        assert_eq!(
+            view.needs(&keys(&["browser", "shell", "file_write", "shell"])),
+            Some(BlockReason::Permission {
+                permission: "shell".into(),
+                next_action: "Needs shell commands and file writes. Turn them on in /settings, \
+                              under Agent permissions and coordination, and the goal resumes by \
+                              itself."
+                    .into(),
+            })
+        );
+        let files_off = AgentPermissions {
+            files: AgentFileAccess::None,
+            shell: false,
+            ..AgentPermissions::FULL
+        };
+        assert_eq!(
+            PermissionView::new(AgentPermissions::FULL, files_off, true)
+                .needs(&keys(&["file_read"])),
+            Some(BlockReason::Permission {
+                permission: "file_read".into(),
+                next_action: "Needs reading files. Turn it on in /settings, under Agent \
+                              permissions and coordination, and the goal resumes by itself."
+                    .into(),
+            })
+        );
+        assert_eq!(
+            no_progress(&[AgentCapability::Shell, AgentCapability::FileWrite]),
+            BlockReason::Permission {
+                permission: "shell,file_write".into(),
+                next_action: "No progress while shell commands and file writes are off. Turn \
+                              them on in /settings, under Agent permissions and coordination, \
+                              and the goal resumes by itself, or use /goal resume to retry as is."
+                    .into(),
+            }
+        );
+    }
+
+    #[test]
+    fn work_is_readied_once_any_key_is_allowed_or_none_can_be() {
+        let research =
+            PermissionView::new(AgentPermissions::FULL, AgentPermissions::RESEARCH, true);
+        assert!(!research.releases("shell"));
+        assert!(!research.releases("shell,file_write"));
+        assert!(research.releases("file_read"));
+        let no_shell = PermissionView::new(AgentPermissions::FULL, NO_SHELL, true);
+        assert!(no_shell.releases("shell,file_write"));
+        assert!(!no_shell.releases("shell"));
+        // An old record blocked on what the cap excludes.
+        let child = PermissionView::new(NO_SHELL, NO_SHELL, true);
+        assert!(child.releases("shell"));
+        assert!(
+            !PermissionView::new(NO_SHELL, AgentPermissions::RESEARCH, true)
+                .releases("shell,file_write")
+        );
+        assert!(research.releases("unknown"));
+    }
+
+    #[test]
+    fn a_settlement_reads_the_narrower_of_now_and_the_last_check() {
+        assert_eq!(settled_settings(None, None), AgentPermissions::FULL);
+        assert_eq!(
+            settled_settings(Some(AgentPermissions::FULL), Some(NO_SHELL)),
+            NO_SHELL
+        );
+        assert_eq!(
+            settled_settings(Some(AgentPermissions::RESEARCH), None),
+            AgentPermissions::RESEARCH
+        );
+    }
+}

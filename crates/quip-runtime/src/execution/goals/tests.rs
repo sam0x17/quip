@@ -1,5 +1,12 @@
+use super::permissions::PermissionView;
 use super::*;
+use quip_store::AgentActor;
 use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+const FULL: GoalSettings = GoalSettings {
+    permissions: AgentPermissions::FULL,
+    browser: true,
+};
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -89,6 +96,7 @@ impl Fixture {
             self.goal,
             run.lease(),
             engine_restored,
+            FULL,
         )
         .unwrap();
         run
@@ -253,6 +261,7 @@ fn deleting_a_chat_waits_for_its_goal_attempt_then_cancels_the_idle_run() {
         fixture.goal,
         run.lease(),
         false,
+        FULL,
     )
     .unwrap();
     archive_session(&mut fixture.store, &fixture.blobs, &request).unwrap();
@@ -267,5 +276,171 @@ fn deleting_a_chat_waits_for_its_goal_attempt_then_cancels_the_idle_run() {
             .checkpoint
             .status,
         GoalStatusKind::Cancelled
+    );
+}
+
+const NO_SHELL: AgentPermissions = AgentPermissions {
+    shell: false,
+    ..AgentPermissions::FULL
+};
+
+fn settings(permissions: AgentPermissions) -> GoalSettings {
+    GoalSettings {
+        permissions,
+        browser: true,
+    }
+}
+
+impl Fixture {
+    /// Spawns a child of the fixture's chat whose parent gave it
+    /// `permissions`, and returns how its goal work would see `settings`.
+    fn child_view(
+        &mut self,
+        permissions: AgentPermissions,
+        settings: GoalSettings,
+    ) -> PermissionView {
+        let child = SessionId::new();
+        self.store
+            .execute_agent(
+                &AgentRequest {
+                    id: CommandId::new(),
+                    command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        id: child,
+                        parent_id: self.session,
+                        branch_id: BranchId::new(),
+                        parent_goal: None,
+                        name: "Child".into(),
+                        objective: "Check the fixture.".into(),
+                        model: None,
+                        permissions,
+                        workspace: AgentWorkspace::Shared,
+                    })),
+                },
+                AgentActor::User,
+                &quip_store::AgentPolicy::new("fixture-qwen".into()),
+                &self.blobs,
+                2,
+            )
+            .unwrap();
+        let mut view = None;
+        // The store refuses an operation that changes no goal, after the
+        // read the test needs.
+        let _ = self.store.execute_goal_operation(
+            &self.blobs,
+            CommandId::new(),
+            &(child, "view"),
+            crate::now_ms(),
+            |tx| {
+                view = Some(PermissionView::of(tx, child, settings)?);
+                Ok(())
+            },
+        );
+        view.unwrap()
+    }
+
+    fn execute(&mut self, command: Command) {
+        self.store
+            .execute(&CommandRequest::new(command), crate::now_ms())
+            .unwrap();
+    }
+
+    /// Runs an attempt whose calls were each refused for `capability` by
+    /// `source`, then settles it under `permissions` and returns whether its
+    /// work waits for a permission.
+    fn refused(&mut self, refusals: &[(&str, &str)], permissions: AgentPermissions) -> bool {
+        let lease = self.claim().lease();
+        for (capability, source) in refusals {
+            let id = ToolInvocationId::new();
+            self.execute(Command::PrepareTool {
+                lease,
+                id,
+                call_id: id.to_string(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "true"}),
+                effect: EffectKind::Mutating,
+            });
+            self.execute(Command::SettleTool {
+                lease,
+                id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Refused.")],
+                    is_error: true,
+                    structured_content: serde_json::json!({
+                        "permission_denied": {"capability": capability, "source": source},
+                        "not_started": true,
+                    }),
+                },
+            });
+        }
+        self.execute(Command::SetRunState {
+            lease,
+            state: RunState::Completed,
+            reason: None,
+        });
+        settle(
+            &mut self.store,
+            &self.blobs,
+            self.goal,
+            lease,
+            true,
+            settings(permissions),
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn a_call_the_settings_refused_blocks_on_it_without_a_charge() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.refused(&[("file_write", "settings")], AgentPermissions::RESEARCH));
+    let view = fixture.view();
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Blocked);
+    assert_eq!(view.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(
+        view.reason.as_deref(),
+        Some(
+            "Needs file writes. Turn them on in /settings, under Agent permissions and \
+             coordination, and the goal resumes by itself."
+        )
+    );
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+}
+
+/// Neither a parent's assignment nor unreadable settings can be lifted by
+/// turning something on, so their refusals keep the no-progress charge.
+#[test]
+fn refusals_the_settings_cannot_lift_keep_the_no_progress_charge() {
+    for source in ["assignment", "workspace", "settings_unreadable"] {
+        let mut fixture = Fixture::new();
+        assert!(!fixture.refused(&[("shell", source)], NO_SHELL), "{source}");
+        let view = fixture.view();
+        assert_eq!(view.record.checkpoint.status, GoalStatusKind::Waiting);
+        assert_eq!(view.work_items[0].consecutive_unchanged, 1);
+    }
+}
+
+/// A child's goal work counts only what the settings keep from its cap.
+#[test]
+fn a_child_waits_only_for_what_the_settings_keep_from_its_cap() {
+    let mut fixture = Fixture::new();
+    let keys = |key: &str| vec![key.to_owned()];
+    // The parent kept the shell from the child, and so do the settings:
+    // nothing a settings change could give, so a report that needs the
+    // shell blocks nothing.
+    let overlap = fixture.child_view(NO_SHELL, settings(NO_SHELL));
+    assert!(!overlap.restricts(AgentCapability::Shell));
+    assert_eq!(overlap.needs(&keys("shell")), None);
+    assert_eq!(overlap.unverified(), None);
+    // An item blocked on the shell anyway, as an older record could be, is
+    // readied rather than left waiting for a grant the user cannot give.
+    assert!(overlap.releases("shell"));
+    let research = fixture.child_view(NO_SHELL, settings(AgentPermissions::RESEARCH));
+    assert_eq!(research.needs(&keys("shell")), None);
+    assert!(research.needs(&keys("file_write")).is_some());
+    assert!(!research.releases("file_write"));
+    assert!(
+        fixture
+            .child_view(NO_SHELL, settings(AgentPermissions::FULL))
+            .releases("file_write")
     );
 }

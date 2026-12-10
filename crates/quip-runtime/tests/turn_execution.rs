@@ -42,6 +42,8 @@ mod imports;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/permission_goals.rs"]
+mod permission_goals;
 #[path = "turn_execution/permission_notes.rs"]
 mod permission_notes;
 #[path = "turn_execution/permissions_live.rs"]

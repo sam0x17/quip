@@ -178,6 +178,7 @@ impl Fixture {
                 lease,
                 cancellation,
                 task: task.id(),
+                last_ceiling: None,
             },
         );
     }
@@ -230,6 +231,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
                 lease,
                 cancellation: Cancellation::new(),
                 task: task.id(),
+                last_ceiling: None,
             },
         );
 
@@ -349,6 +351,7 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
                 lease,
                 cancellation: Cancellation::new(),
                 task: task.id(),
+                last_ceiling: None,
             },
         );
         let completion = fixture.supervisor.next_completion().await.unwrap();
@@ -429,6 +432,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
                 lease,
                 cancellation,
                 task: task.id(),
+                last_ceiling: None,
             },
         );
     }

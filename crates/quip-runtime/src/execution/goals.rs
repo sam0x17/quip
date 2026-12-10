@@ -3,12 +3,14 @@
 mod archive;
 mod control;
 mod evidence;
+mod permissions;
 #[cfg(test)]
 mod tests;
 
 use super::*;
 pub(crate) use archive::archive_session;
 use control::{close_run, promote, require_owner};
+pub(crate) use permissions::{GoalSettings, LastCeiling};
 use quip_agent::goals::{
     AttemptDirective, Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal,
     GoalCommand, GoalCriteria, GoalError, GoalEvent, GoalOwner, GoalStatus, PauseReason,
@@ -41,7 +43,7 @@ impl Supervisor {
                 let attempt = goal.checkpoint.attempt.ok_or_else(|| {
                     RuntimeError::State("outstanding goal attempt has no lease".into())
                 })?;
-                self.settle_goal(goal.id, attempt.lease).await?;
+                self.settle_goal(goal.id, attempt.lease, None).await?;
             }
         }
         self.wake_engine_goals().await
@@ -229,14 +231,40 @@ impl Supervisor {
         Ok(ServerResult::GoalCommand(outcome))
     }
 
-    pub(super) async fn settle_goal(&mut self, id: GoalId, lease: RunLease) -> Result<()> {
+    /// Settles the attempt under `lease`, whose checks last read `last` as
+    /// the settings ceiling. Returns whether its work now waits for a
+    /// permission.
+    pub(super) async fn settle_goal(
+        &mut self,
+        id: GoalId,
+        lease: RunLease,
+        last: Option<AgentPermissions>,
+    ) -> Result<bool> {
         let blobs = self.blobs.clone();
         let engine_available = self.engine_available();
-        self.journal
-            .call(move |store| settle(store, &blobs, id, lease, engine_available))
+        let settings = self.goal_settings(last);
+        let blocked = self
+            .journal
+            .call(move |store| settle(store, &blobs, id, lease, engine_available, settings))
             .await
             .map_err(runtime_error)?;
-        self.refresh_goal_wake().await.map_err(runtime_error)
+        self.refresh_goal_wake().await.map_err(runtime_error)?;
+        Ok(blocked)
+    }
+
+    /// The settings that goal work is settled or woken under: those now,
+    /// within `last`, what an attempt's checks last read. Settings that
+    /// cannot be read now leave `last`, or full access.
+    fn goal_settings(&self, last: Option<AgentPermissions>) -> GoalSettings {
+        let now = match self.coordination.ceiling() {
+            quip_agent::executor::Ceiling::Ready(permissions)
+            | quip_agent::executor::Ceiling::Limited { permissions, .. } => Some(permissions),
+            quip_agent::executor::Ceiling::Held { .. } => None,
+        };
+        GoalSettings {
+            permissions: permissions::settled_settings(now, last),
+            browser: self.browsers.is_some(),
+        }
     }
 
     pub(crate) async fn wake_engine_goals(&mut self) -> Result<()> {
@@ -391,6 +419,14 @@ pub(crate) fn get_goal(
                 } => Some(ENGINE_DISABLED_RUN_REASON.into()),
                 GoalStatus::Waiting { reason, .. } => Some(format!("{reason:?}")),
                 GoalStatus::Paused { reason } => Some(format!("{reason:?}")),
+                // What the work needs and how to give it.
+                GoalStatus::Blocked {
+                    block:
+                        quip_agent::goals::GoalBlock::Work {
+                            reason: BlockReason::Permission { next_action, .. },
+                            ..
+                        },
+                } => Some(next_action),
                 GoalStatus::Blocked { block } => Some(format!("{block:?}")),
                 _ => None,
             };
@@ -537,13 +573,16 @@ fn claim(
     Ok(spawn)
 }
 
+/// Settles the attempt under `lease` and returns whether its work now waits
+/// for a permission.
 fn settle(
     store: &mut Store,
     blobs: &BlobStore,
     id: GoalId,
     lease: RunLease,
     engine_available: bool,
-) -> StoreResult<()> {
+    settings: GoalSettings,
+) -> StoreResult<bool> {
     let now = crate::now_ms();
     let previous = store.get_goal(id)?;
     if previous
@@ -551,81 +590,92 @@ fn settle(
         .attempt
         .is_none_or(|attempt| attempt.lease != lease)
     {
-        return Ok(());
+        return Ok(false);
     }
-    store
-        .execute_goal_operation(blobs, CommandId::new(), &(id, lease, "settle"), now, |tx| {
-            let record = tx.get_goal(id)?;
-            let mut goal = read_goal(blobs, &record)?;
-            let run = tx.get_run(lease.run_id)?;
-            let mut record = record;
-            if run.pause_requested
-                && !matches!(
-                    goal.status(now),
-                    GoalStatus::Paused { .. } | GoalStatus::Cancelled
-                )
-            {
-                let reason = if run.pause_reason.as_deref() == Some("user_requested_stop") {
-                    PauseReason::RuntimeStopped
-                } else {
-                    PauseReason::TurnAborted
-                };
-                record = mutate(
-                    tx,
-                    blobs,
-                    &record,
-                    &mut goal,
-                    Authority::Controller,
-                    GoalCommand::Pause(reason),
-                    now,
-                )?;
-            }
-            if matches!(goal.status(now), GoalStatus::Cancelled) && !run.state.is_terminal() {
-                close_run(tx, &run)?;
-            }
-            let (progress, directive, proof) =
-                evidence::settle(tx, blobs, &goal, &run, engine_available)?;
-            // A restart can publish a new route before the old executor
-            // reaches the journal. Preserve the wait verdict and wake it here.
-            let engine_restored = engine_available
-                && matches!(
-                    directive,
-                    AttemptDirective::Wait(WaitReason::EngineDisabled)
-                );
-            let transition = goal
-                .apply(
-                    Authority::Controller,
-                    record.checkpoint.controller_revision,
-                    GoalCommand::Settle {
-                        lease,
-                        progress,
-                        directive,
-                    },
-                    now,
-                )
-                .map_err(goal_error)?;
-            let record = if let Some(proof) = proof {
-                #[derive(Serialize)]
-                struct SettlementAudit {
-                    transition: GoalEvent,
-                    proof: evidence::Audit,
-                }
-                let audit = SettlementAudit {
-                    transition: transition.event,
-                    proof,
-                };
-                publish(tx, blobs, &record, &goal, false, &audit, now)?
+    let mut blocked = false;
+    store.execute_goal_operation(blobs, CommandId::new(), &(id, lease, "settle"), now, |tx| {
+        let record = tx.get_goal(id)?;
+        let mut goal = read_goal(blobs, &record)?;
+        let run = tx.get_run(lease.run_id)?;
+        let mut record = record;
+        if run.pause_requested
+            && !matches!(
+                goal.status(now),
+                GoalStatus::Paused { .. } | GoalStatus::Cancelled
+            )
+        {
+            let reason = if run.pause_reason.as_deref() == Some("user_requested_stop") {
+                PauseReason::RuntimeStopped
             } else {
-                publish(tx, blobs, &record, &goal, false, &transition.event, now)?
+                PauseReason::TurnAborted
             };
-            let session = record.session_id;
-            if engine_restored {
-                release_engine_waiters(tx, blobs, record, &mut goal, now)?;
+            record = mutate(
+                tx,
+                blobs,
+                &record,
+                &mut goal,
+                Authority::Controller,
+                GoalCommand::Pause(reason),
+                now,
+            )?;
+        }
+        if matches!(goal.status(now), GoalStatus::Cancelled) && !run.state.is_terminal() {
+            close_run(tx, &run)?;
+        }
+        let permissions = permissions::PermissionView::of(tx, record.session_id, settings)?;
+        let (progress, directive, proof) =
+            evidence::settle(tx, blobs, &goal, &run, engine_available, &permissions, now)?;
+        // A restart can publish a new route before the old executor
+        // reaches the journal. Preserve the wait verdict and wake it here.
+        let engine_restored = engine_available
+            && matches!(
+                directive,
+                AttemptDirective::Wait(WaitReason::EngineDisabled)
+            );
+        let transition = goal
+            .apply(
+                Authority::Controller,
+                record.checkpoint.controller_revision,
+                GoalCommand::Settle {
+                    lease,
+                    progress,
+                    directive,
+                },
+                now,
+            )
+            .map_err(goal_error)?;
+        blocked = matches!(
+            &transition.event,
+            GoalEvent::AttemptSettled { settlement }
+                if matches!(
+                    settlement.verdict,
+                    quip_agent::goals::AttemptVerdict::Blocked {
+                        reason: BlockReason::Permission { .. }
+                    }
+                )
+        );
+        let record = if let Some(proof) = proof {
+            #[derive(Serialize)]
+            struct SettlementAudit {
+                transition: GoalEvent,
+                proof: evidence::Audit,
             }
-            promote(tx, session, now)?;
-            Ok(())
-        })
-        .map(|_| ())
+            let audit = SettlementAudit {
+                transition: transition.event,
+                proof,
+            };
+            publish(tx, blobs, &record, &goal, false, &audit, now)?
+        } else {
+            publish(tx, blobs, &record, &goal, false, &transition.event, now)?
+        };
+        let session = record.session_id;
+        if engine_restored {
+            release_engine_waiters(tx, blobs, record, &mut goal, now)?;
+        }
+        promote(tx, session, now)?;
+        Ok(())
+    })?;
+    Ok(blocked)
 }
 
 fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -> StoreResult<()> {

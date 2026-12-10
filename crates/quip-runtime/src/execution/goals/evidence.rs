@@ -1,5 +1,6 @@
 //! Durable evidence derived from an attempt's native tools and final message.
 
+use super::permissions::{PermissionView, capability};
 use super::*;
 use quip_agent::goals::{
     ArtifactId, ArtifactVersion, AttemptDirective, CompletionContext, CompletionProposal,
@@ -24,9 +25,16 @@ const MAX_VERIFICATION_BYTES: usize = 16_384;
 #[serde(deny_unknown_fields)]
 struct Report {
     revision: Revision,
-    criteria: BTreeMap<CriterionId, CriterionReport>,
+    /// Every criterion's assessment. Only a report that names what the
+    /// work needs may leave it out.
+    #[serde(default)]
+    criteria: Option<BTreeMap<CriterionId, CriterionReport>>,
     #[serde(default)]
     limitations: Vec<String>,
+    /// What the work needs that the agent permissions keep from it, by
+    /// capability key, such as `shell`.
+    #[serde(default)]
+    needs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +54,9 @@ pub(super) struct Audit {
     verification: Vec<CheckedOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rejected: Option<String>,
+    /// The rejection is for verification the shell gives.
+    #[serde(skip)]
+    unverified: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -70,20 +81,28 @@ struct Observations {
     files: BTreeMap<PathBuf, (FileVersion, EventSequence)>,
     checks: BTreeMap<String, CheckedOutcome>,
     unknown: BTreeSet<ToolInvocationId>,
+    /// What the agent permissions in settings refused calls, in order.
+    refused: Vec<AgentCapability>,
 }
 
+/// The settlement of `run`, the goal's attempt. Work that the settings
+/// held back (see [`super::permissions`]) blocks on the permission instead
+/// of being charged; `permissions` is what the session may use, as of the
+/// attempt's last check and now.
 pub(super) fn settle(
     tx: &GoalTransaction<'_>,
     blobs: &BlobStore,
     goal: &Goal,
     run: &Run,
     engine_available: bool,
+    permissions: &PermissionView,
+    now: TimestampMs,
 ) -> StoreResult<(ProgressSnapshot, AttemptDirective, Option<Audit>)> {
     let attempt = goal
         .attempt()
         .ok_or_else(|| StoreError::Corrupt("goal controller is missing its attempt".into()))?;
     let mut progress = goal.work()[&attempt.item].progress.clone();
-    let observed = observe_tools(tx, goal.id(), run, &mut progress)?;
+    let mut observed = observe_tools(tx, goal.id(), run, &mut progress)?;
     if let Some(&invocation) = observed.unknown.first() {
         return Ok((
             progress,
@@ -123,33 +142,56 @@ pub(super) fn settle(
             None,
         ));
     }
+    let refused = std::mem::take(&mut observed.refused);
+    let mut directive = AttemptDirective::Continue;
+    let mut proof = None;
     if run.state == RunState::Completed
         && let Some(node) = tx.completed_goal_message(goal.id(), attempt.lease)?
         && let Some(report) = report(blobs, &node)?
     {
-        let requires_checks = !observed.files.is_empty()
-            || progress
-                .tool_observations
-                .iter()
-                .any(|item| matches!(item, ToolObservation::Effect(_)));
-        let (directive, audit) = evaluate(
-            goal,
-            observed,
-            node.id,
-            report,
-            requires_checks,
-            tx.unresolved_goal_children(goal.id())?,
-        );
-        if let Some(&child) = audit.observations.unresolved_required_children.first() {
-            return Ok((
-                progress,
-                AttemptDirective::Wait(WaitReason::Child { session: child }),
-                Some(audit),
-            ));
+        // The model cannot go on without what the settings turned off, with
+        // or without progress.
+        if let Some(reason) = permissions.needs(&report.needs) {
+            return Ok((progress, AttemptDirective::ObserveBlocked(reason), None));
         }
-        return Ok((progress, directive, Some(audit)));
+        if report.criteria.is_some() {
+            let requires_checks = !observed.files.is_empty()
+                || progress
+                    .tool_observations
+                    .iter()
+                    .any(|item| matches!(item, ToolObservation::Effect(_)));
+            let (proposal, audit) = evaluate(
+                goal,
+                observed,
+                node.id,
+                report,
+                requires_checks,
+                tx.unresolved_goal_children(goal.id())?,
+            );
+            if let Some(&child) = audit.observations.unresolved_required_children.first() {
+                return Ok((
+                    progress,
+                    AttemptDirective::Wait(WaitReason::Child { session: child }),
+                    Some(audit),
+                ));
+            }
+            // Changes that only the shell can verify wait for it.
+            if audit.unverified
+                && let Some(reason) = permissions.unverified()
+            {
+                return Ok((
+                    progress,
+                    AttemptDirective::ObserveBlocked(reason),
+                    Some(audit),
+                ));
+            }
+            directive = proposal;
+            proof = Some(audit);
+        }
     }
-    Ok((progress, AttemptDirective::Continue, None))
+    let directive =
+        permissions.instead_of_charge(goal, attempt.lease, &progress, directive, &refused, now)?;
+    Ok((progress, directive, proof))
 }
 
 fn observe_tools(
@@ -178,6 +220,14 @@ fn observe_tools(
             let Some(outcome) = &tool.outcome else {
                 continue;
             };
+            if outcome.is_error
+                && let Some(capability) = settings_refusal(&outcome.structured_content)
+            {
+                if !observed.refused.contains(&capability) {
+                    observed.refused.push(capability);
+                }
+                continue;
+            }
             match tool.name.as_str() {
                 "agent_result" if !outcome.is_error => {
                     observe_child_result(
@@ -267,6 +317,17 @@ fn observe_tools(
     Ok(observed)
 }
 
+/// The capability that the agent permissions in settings refused a call,
+/// from its result's `permission_denied`. A refusal by settings that cannot
+/// be read is not one: that work waits for the file instead.
+fn settings_refusal(content: &serde_json::Value) -> Option<AgentCapability> {
+    let denied = content.get("permission_denied")?;
+    if denied.get("source")?.as_str()? != "settings" {
+        return None;
+    }
+    capability(denied.get("capability")?.as_str()?)
+}
+
 fn observe_child_result(
     tx: &GoalTransaction<'_>,
     goal: GoalId,
@@ -344,6 +405,7 @@ fn evaluate(
         assessments: BTreeMap::new(),
         verification: Vec::new(),
         rejected: None,
+        unverified: false,
     };
     let mut proposal = CompletionProposal {
         criteria_revision: report.revision,
@@ -376,7 +438,7 @@ fn evaluate(
             }
         }
     }
-    for (criterion, summary) in report.criteria {
+    for (criterion, summary) in report.criteria.unwrap_or_default() {
         if audit.rejected.is_some() {
             break;
         }
@@ -387,17 +449,20 @@ fn evaluate(
         if requires_checks && summary.checks.is_empty() {
             audit.rejected =
                 Some("workspace changes require a successful verification command".into());
+            audit.unverified = true;
             break;
         }
         for command in summary.checks {
             let Some(outcome) = observed.checks.get(&command) else {
                 audit.rejected = Some("reported verification has no settled shell receipt".into());
+                audit.unverified = true;
                 break;
             };
             audit.verification.push(outcome.clone());
             if !outcome.passed || outcome.sequence <= newest_file {
                 audit.rejected =
                     Some("reported verification failed or preceded the latest file change".into());
+                audit.unverified = true;
                 break;
             }
         }
@@ -538,7 +603,10 @@ fn report(blobs: &BlobStore, node: &ConversationNode) -> StoreResult<Option<Repo
     else {
         return Ok(None);
     };
-    Ok(serde_json::from_str(body).ok())
+    // A report names every criterion, unless it names what the work needs.
+    Ok(serde_json::from_str::<Report>(body)
+        .ok()
+        .filter(|report| report.criteria.is_some() || !report.needs.is_empty()))
 }
 
 fn tail(mut file: impl Read + Seek, size: u64) -> StoreResult<String> {

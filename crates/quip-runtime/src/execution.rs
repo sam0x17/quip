@@ -274,6 +274,8 @@ struct ActiveRun {
     cancellation: Cancellation,
     task: Id,
     goal: Option<GoalId>,
+    /// For a goal attempt, the settings ceiling its checks last read.
+    last_ceiling: Option<Arc<goals::LastCeiling>>,
 }
 
 struct PreparedExecution {
@@ -619,9 +621,10 @@ impl Supervisor {
         } else {
             self.previews.finish(lease);
         }
+        let last = run.last_ceiling.as_ref().and_then(|ceiling| ceiling.get());
         self.active.remove(&id);
         if let Some(goal) = goal {
-            self.settle_goal(goal, lease).await?;
+            self.settle_goal(goal, lease, last).await?;
         }
         if coordinated_turn {
             self.finish_agent_turn(id, self.stopping).await?;
@@ -1013,6 +1016,9 @@ impl Supervisor {
             child,
         } = prepared;
         let goal_id = goal.as_ref().map(|(id, _)| *id);
+        // What a goal attempt's checks last read decides whether the
+        // settings held it back when it settles.
+        let last_ceiling = goal_id.map(|_| Arc::new(goals::LastCeiling::default()));
         let prompt = match (goal.map(|(_, prompt)| prompt), wake_prompt) {
             (Some(goal), Some(wake)) => Some(format!("{goal}\n\n{wake}")),
             (goal, wake) => goal.or(wake),
@@ -1094,7 +1100,16 @@ impl Supervisor {
             skill_catalog: None,
             permissions: Some(permissions),
             research_workspace,
-            permission_ceiling: Some(Arc::new(move || coordination.ceiling())),
+            permission_ceiling: Some({
+                let last = last_ceiling.clone();
+                Arc::new(move || {
+                    let ceiling = coordination.ceiling();
+                    if let Some(last) = &last {
+                        last.record(&ceiling);
+                    }
+                    ceiling
+                })
+            }),
             quip_paths: Some(self.protected_paths.clone()),
             coordinated,
             browser: self
@@ -1178,6 +1193,7 @@ impl Supervisor {
                 cancellation,
                 task: task.id(),
                 goal: goal_id,
+                last_ceiling,
             },
         );
     }

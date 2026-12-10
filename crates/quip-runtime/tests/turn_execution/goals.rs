@@ -13,7 +13,7 @@ fn create(session_id: SessionId) -> GoalRequest {
     }
 }
 
-async fn submit(client: &mut Client, request: &GoalRequest) -> GoalOperationOutcome {
+pub(super) async fn submit(client: &mut Client, request: &GoalRequest) -> GoalOperationOutcome {
     let ServerResult::GoalCommand(outcome) =
         ask(client, ClientAction::GoalCommand(Box::new(request.clone()))).await
     else {
@@ -22,7 +22,7 @@ async fn submit(client: &mut Client, request: &GoalRequest) -> GoalOperationOutc
     outcome
 }
 
-async fn view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalView {
+pub(super) async fn view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalView {
     let ServerResult::Goal(Some(view)) = ask(
         client,
         ClientAction::GetGoal {
@@ -37,7 +37,7 @@ async fn view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalVie
     *view
 }
 
-async fn await_status(
+pub(super) async fn await_status(
     client: &mut Client,
     session: SessionId,
     goal: GoalId,
