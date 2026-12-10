@@ -9,7 +9,9 @@
 //! [`fake_backend`] serves scripted model responses with harness-owned
 //! timestamps, and [`proxy`] records the same timestamps between a live run's
 //! daemon and a real engine. [`metrics`] measures the memory and CPU time of
-//! the processes a scenario runs. The scenario runner builds on them. This crate is a workspace
+//! the processes a scenario runs, and [`micro`] holds the microbenchmark
+//! groups the `micro` criterion target runs. The scenario runner builds on
+//! them. This crate is a workspace
 //! harness: it is never published, and product crates may use it only as a
 //! path-only development dependency.
 
@@ -18,6 +20,7 @@ pub mod fixtures;
 pub mod guard;
 pub mod hostinfo;
 pub mod metrics;
+pub mod micro;
 pub mod proxy;
 pub mod report;
 pub mod stats;

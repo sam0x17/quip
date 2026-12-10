@@ -18,7 +18,7 @@ mod corpus;
 mod mix;
 mod png;
 mod rng;
-mod session;
+pub(crate) mod session;
 mod sink;
 mod store_sink;
 mod system;

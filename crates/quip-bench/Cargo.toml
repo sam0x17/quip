@@ -23,13 +23,20 @@ name = "quip-perf"
 path = "src/bin/quip-perf.rs"
 bench = false
 
+# Criterion's own main; `cargo test` runs each case once at test scale.
+[[bench]]
+name = "micro"
+path = "src/benches/micro.rs"
+harness = false
+
 [dependencies]
 quip-types.workspace = true
 quip-store.workspace = true
 # Image limits, stored image dimensions and the compaction trigger.
 quip-agent.workspace = true
-# The image token profile an external endpoint is charged.
-quip-models.workspace = true
+# The image token profile an external endpoint is charged, and the
+# provider's stream and request stages the microbenchmarks time (bench).
+quip-models = { workspace = true, features = ["bench"] }
 # Environment snapshots for sessions that run turns, through the public store,
 # the capacity host fingerprint that matches hardware profiles (server), and
 # the daemon's journal worker for admission and benchmarks (bench).
@@ -58,3 +65,8 @@ uuid.workspace = true
 libproc = "0.15.0"
 # Memory pressure and the timebase, read without starting a process.
 sysctl = "0.7.1"
+
+[dev-dependencies]
+# The microbenchmark runner (performance design 4.1): Apache-2.0 OR MIT, Rust
+# 1.86, without its plots, Rayon or CSV output.
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
