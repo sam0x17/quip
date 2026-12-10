@@ -793,7 +793,7 @@ impl App {
                 self.note_size(width, height);
                 (false, true)
             }
-            Event::FocusLost => (false, self.selection.focus_lost()),
+            Event::FocusLost => (false, self.focus_lost()),
             _ => (false, false),
         }
     }

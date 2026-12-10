@@ -424,6 +424,11 @@ impl Search {
         }
     }
 
+    /// Pi's focus-out: no navigation label stays underlined. Returns whether one was.
+    pub fn clear_hover(&mut self) -> bool {
+        self.hover.take().is_some()
+    }
+
     /// Highlight every visible match under the panel. `area` excludes the
     /// scrollbar column and `top` is the first transcript row shown.
     pub fn highlight(&self, buffer: &mut Buffer, area: Rect, top: usize) {

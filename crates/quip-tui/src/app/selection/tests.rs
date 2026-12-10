@@ -648,3 +648,38 @@ fn focus_loss_cancels_a_fullscreen_drag_in_progress() {
     redraw(&mut app, &mut terminal);
     assert!(!reversed(&terminal, 3).is_empty());
 }
+
+#[test]
+fn focus_loss_drops_the_hover_on_a_search_label() {
+    use crossterm::event::Event;
+    let (mut app, mut terminal) = fullscreen_chat(3, 100, 20);
+    let (tx, _rx) = mpsc::channel(4);
+    app.key(
+        key(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(app.search.is_some());
+    redraw(&mut app, &mut terminal);
+    let row = find_row(&terminal, "↓ Enter");
+    let column = screen(&terminal)[usize::from(row)]
+        .chars()
+        .position(|ch| ch == '↓')
+        .unwrap() as u16;
+    let underlined = |terminal: &Terminal<TestBackend>| {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.width).any(|x| buffer[(x, row)].modifier.contains(Modifier::UNDERLINED))
+    };
+    assert_eq!(
+        app.event(mouse(MouseEventKind::Moved, column, row), &tx),
+        (false, true)
+    );
+    redraw(&mut app, &mut terminal);
+    assert!(underlined(&terminal));
+    assert_eq!(app.event(Event::FocusLost, &tx), (false, true));
+    redraw(&mut app, &mut terminal);
+    assert!(!underlined(&terminal));
+    assert_eq!(app.event(Event::FocusLost, &tx), (false, false));
+}

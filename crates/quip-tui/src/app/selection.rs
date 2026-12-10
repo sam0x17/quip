@@ -532,6 +532,17 @@ impl App {
         }
     }
 
+    /// Pi's focus-out: a drag in progress ends, and a transcript search label loses its hover
+    /// underline. Returns whether the screen must redraw.
+    pub(super) fn focus_lost(&mut self) -> bool {
+        let selection = self.selection.focus_lost();
+        let hover = self
+            .search
+            .as_mut()
+            .is_some_and(super::search::Search::clear_hover);
+        selection || hover
+    }
+
     /// Pi's fullscreen `flash`: show `text` at the top right for `lasts`, below any flash
     /// already showing.
     pub(super) fn screen_flash(&mut self, text: &str, lasts: Duration) {
