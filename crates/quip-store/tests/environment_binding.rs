@@ -466,7 +466,8 @@ fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
         EnvironmentSource::Refreshed
     );
 
-    // Binding it again offline keeps the revision record and drops an override.
+    // Binding it again offline is a refresh into the new directory: the next
+    // revision, and the override goes.
     let request = CommandRequest::new(Command::SetSessionCwdOverride {
         session_id: chat.id,
         expected_revision: 2,
@@ -482,11 +483,124 @@ fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
         Some(SessionBinding {
             environment_revision: 4,
             environment_bound_at: 7,
-            environment_source: EnvironmentSource::Imported,
+            environment_source: EnvironmentSource::Refreshed,
             cwd_override: None,
         })
     );
     assert_eq!(offline.effective_cwd(), "/offline");
+}
+
+/// An imported chat with no transcript, not yet bound to a snapshot.
+fn import_unbound(store: &mut Store, label: &str, now: TimestampMs) -> Session {
+    let imported = store
+        .import_pi(
+            &PiImportRequest {
+                command_id: CommandId::new(),
+                expected_revision: None,
+                cwd_override: None,
+            },
+            PreparedImport {
+                source_identity: format!("qwen-pi:{label}"),
+                format_version: 3,
+                converter_version: 1,
+                source: BlobRef {
+                    sha256: "ab".repeat(32),
+                    byte_length: 64,
+                    media_type: "application/x-ndjson".into(),
+                },
+                original_session_id: format!("pi-{label}"),
+                name: Some("Imported chat".into()),
+                source_cwd: Some("/pi/project".into()),
+                parent_session: None,
+                created_at: Some(now),
+                entries: Vec::new(),
+                reopened_head: None,
+                heads: Vec::new(),
+                issue_counts: BTreeMap::new(),
+                read_only: false,
+            },
+            now,
+        )
+        .unwrap()
+        .revision;
+    store.get_session(imported.session_id).unwrap()
+}
+
+/// `quip migration bind-session` binds an imported chat offline. Once the
+/// journal holds bindings it records the change as an online refresh into the
+/// new directory would, agent chats included. Before that it keeps the plain
+/// binding of earlier builds, as no chat can have a binding record or an
+/// override yet.
+#[test]
+fn binding_an_imported_chat_offline_counts_as_a_refresh_once_bindings_exist() {
+    let mut fixture = Fixture::new();
+    let chat = import_unbound(&mut fixture.store, "offline", 2);
+    let first = EnvironmentId::new();
+    let bound_once = fixture
+        .store
+        .bind_imported_environment(chat.id, chat.metadata_revision, "/first", first, 3)
+        .unwrap();
+    assert_eq!(bound_once.binding, None);
+    assert_eq!(bound_once.environment, Some(first));
+    assert_eq!(bound_once.cwd, "/first");
+    assert!(fixture.version() < BINDING_SCHEMA);
+
+    let research = fixture.spawn(chat.id, AgentWorkspace::Research);
+    let worktree = fixture.worktree(chat.id);
+    fixture
+        .set_override(chat.id, Some("/alt"), true, 4)
+        .unwrap();
+    assert_eq!(fixture.version(), BINDING_SCHEMA);
+    assert_eq!(fixture.get(research.id).effective_cwd(), "/alt");
+
+    let after = fixture.store.last_event_sequence().unwrap();
+    let second = EnvironmentId::new();
+    let revision = fixture.get(chat.id).metadata_revision;
+    let rebound = fixture
+        .store
+        .bind_imported_environment(chat.id, revision, "/second", second, 5)
+        .unwrap();
+    assert_eq!(rebound, fixture.get(chat.id));
+    assert_eq!(rebound.environment, Some(second));
+    assert_eq!(rebound.effective_cwd(), "/second");
+    assert_eq!(rebound.environment_revision(), 2);
+    assert_eq!(rebound.environment_source(), EnvironmentSource::Refreshed);
+    // The research child shared the directory and the snapshot; the worktree
+    // child only the snapshot.
+    let moved = fixture.get(research.id);
+    assert_eq!(moved.environment, Some(second));
+    assert_eq!(moved.cwd, "/second");
+    assert_eq!(moved.effective_cwd(), "/second");
+    assert_eq!(moved.environment_revision(), 2);
+    assert_eq!(
+        moved.environment_source(),
+        EnvironmentSource::Inherited { from: chat.id }
+    );
+    let kept = fixture.get(worktree.id);
+    assert_eq!(kept.environment, Some(second));
+    assert_eq!(kept.cwd, WORKTREE);
+    let bound_events: Vec<SessionId> = fixture
+        .events_since(after)
+        .into_iter()
+        .filter(|event| matches!(event.event, Event::SessionEnvironmentBound { .. }))
+        .map(|event| event.session_id)
+        .collect();
+    assert_eq!(
+        sorted(bound_events),
+        sorted(vec![chat.id, research.id, worktree.id])
+    );
+
+    // A first binding there is recorded as imported.
+    let fresh = import_unbound(&mut fixture.store, "fresh", 6);
+    let bound_first = fixture
+        .store
+        .bind_imported_environment(fresh.id, fresh.metadata_revision, "/fresh", first, 7)
+        .unwrap();
+    assert_eq!(bound_first.environment_revision(), 2);
+    assert_eq!(
+        bound_first.environment_source(),
+        EnvironmentSource::Imported
+    );
 }
 
 #[test]

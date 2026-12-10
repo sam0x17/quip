@@ -144,6 +144,12 @@ fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     )
 }
 
+/// Whether the journal has taken the environment-binding step, so its
+/// session records may hold a binding.
+pub(super) fn environment_binding_active(connection: &Connection) -> Result<bool> {
+    Ok(version(connection)? >= ENVIRONMENT_BINDING_SCHEMA_VERSION)
+}
+
 pub(super) fn activate_environment_binding(
     tx: &Transaction<'_>,
     path: Option<&Path>,

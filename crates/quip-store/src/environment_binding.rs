@@ -76,12 +76,28 @@ pub(super) fn refresh(
         cwd,
         descendants,
     } = request;
-    let mut chat = changeable(c, session_id, "refreshing its environment")?;
+    let chat = changeable(c, session_id, "refreshing its environment")?;
     commands::revision(chat.metadata_revision, expected_revision)?;
     if let Some(cwd) = cwd {
         commands::check_cwd(cwd)?;
     }
     steps.environment_binding()?;
+    let (chat, changed) = replace_snapshot(c, chat, environment, cwd, descendants, now)?;
+    bound(c, chat, changed)
+}
+
+/// Bind `chat` to `environment`, optionally in a new stored directory, with
+/// the next revision, and carry its agent descendants along when asked. Returns
+/// the chat and the descendants that changed. The caller has checked the change
+/// and the journal holds bindings.
+pub(super) fn replace_snapshot(
+    c: &Connection,
+    mut chat: Session,
+    environment: EnvironmentId,
+    cwd: Option<&str>,
+    descendants: bool,
+    now: TimestampMs,
+) -> Result<(Session, Vec<SessionId>)> {
     let previous_environment = chat.environment;
     let previous_cwd = chat.cwd.clone();
     // An imported chat that was never bound cannot have run, so its first
@@ -160,7 +176,7 @@ pub(super) fn refresh(
             changed.push(child.id);
         }
     }
-    bound(c, chat, changed)
+    Ok((chat, changed))
 }
 
 pub(super) fn set_cwd_override(
