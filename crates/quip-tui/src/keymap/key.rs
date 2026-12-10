@@ -349,8 +349,10 @@ fn legacy_aliases(mods: Mods, base: BaseKey, platform: &Platform) -> &'static [P
 ///   Ctrl+_ or Ctrl+-. A legacy line feed (0x0A, crossterm's Ctrl+J) is also Enter.
 /// - Backspace: 0x08 (crossterm's Ctrl+H) is Backspace, or Ctrl+Backspace in Windows Terminal
 ///   ([`legacy_aliases`]), and ESC 0x08 (Ctrl+Alt+H) is Alt+Backspace.
-/// - Alt: an ESC prefix adds Alt to each of these. ESC b, f, p and n are also Alt+Left, Right, Up
-///   and Down, and ESC B and F Alt+Left and Right.
+/// - Alt: an ESC prefix adds Alt to Tab, Enter and crossterm's Ctrl+4, Ctrl+5 and Ctrl+7. It
+///   adds none to the line feed, since Pi reads only ESC CR as Alt+Enter, or to Esc, since
+///   crossterm reads ESC ESC (Pi's Ctrl+Alt+[) as a plain Esc. ESC b, f, p and n are also
+///   Alt+Left, Right, Up and Down, and ESC B and F Alt+Left and Right.
 ///
 /// crossterm cannot tell these bytes from the CSI-u reports of the keys it reads them as, so the
 /// aliases also apply to CSI-u terminals.

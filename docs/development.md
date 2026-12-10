@@ -1197,10 +1197,15 @@ crossterm reads some legacy bytes and the CSI-u report of another key as the
 same key event, so Quip matches every key that Pi matches for either. Tab is
 also Ctrl+I, Enter Ctrl+M and Esc Ctrl+[. Ctrl+J is also Enter. Ctrl+4, Ctrl+5
 and Ctrl+7 are also Ctrl+\, Ctrl+] and Ctrl+_ or Ctrl+-. Ctrl+H is also
-Backspace, or Ctrl+Backspace in Windows Terminal, and Ctrl+Alt+H is also
-Alt+Backspace. Alt adds to each of these. Alt+B and Alt+F, with or without
-Shift, are also Alt+Left and Alt+Right, and Alt+P and Alt+N are also Alt+Up and
-Alt+Down. In addition, a key such as `!` that a terminal types with
+Backspace, or Ctrl+Backspace in Windows Terminal. With Alt, Alt+Tab is also
+Ctrl+Alt+I, Alt+Enter Ctrl+Alt+M, Ctrl+Alt+4, Ctrl+Alt+5 and Ctrl+Alt+7 are
+also Ctrl+Alt+\, Ctrl+Alt+] and Ctrl+Alt+_ or Ctrl+Alt+-, and Ctrl+Alt+H is
+also Alt+Backspace. Ctrl+Alt+J is not Alt+Enter, because Pi reads only ESC CR
+as Alt+Enter. A legacy terminal sends ESC ESC for Ctrl+Alt+[, which Pi matches
+as `ctrl+alt+[`, but crossterm reads those bytes as a plain Esc, so there the
+press acts as Esc and a `ctrl+alt+[` binding never runs. Alt+B and Alt+F, with
+or without Shift, are also Alt+Left and Alt+Right, and Alt+P and Alt+N are also
+Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
 Shift also matches when the terminal reports the Shift, which Pi's CSI-u
 reading does not.
 
