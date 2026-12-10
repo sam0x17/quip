@@ -1,6 +1,6 @@
 //! Apply an approved binary to the user service and its PATH entry.
 
-use crate::source_update;
+use crate::{release_update, source_update};
 use clap::Args;
 use quip_runtime::{
     RuntimePaths,
@@ -47,9 +47,10 @@ pub(crate) fn on_launch(paths: &RuntimePaths) {
         return;
     };
     if !queue.has_pending().unwrap_or(false)
-        && !queue
+        && !(queue
             .source_check_due(quip_runtime::now_ms())
             .unwrap_or(false)
+            && may_follow_main(paths))
     {
         return;
     }
@@ -74,6 +75,20 @@ pub(crate) fn on_launch(paths: &RuntimePaths) {
     }
 }
 
+/// Only a Cargo Git install of the official repository has a source to
+/// check, so a crates.io install never starts the hourly check. An install
+/// this cannot read is checked, as every install was before.
+fn may_follow_main(paths: &RuntimePaths) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return true;
+    };
+    default_install_entry(&home)
+        .map_err(Into::into)
+        .and_then(|entry| install_entry(&entry, &paths.config))
+        .and_then(|entry| Ok(source_update::follows_main(&entry)?))
+        .unwrap_or(true)
+}
+
 fn auto_enabled(paths: &RuntimePaths) -> bool {
     quip_runtime::settings::SettingsStore::open(&paths.config)
         .and_then(|store| store.load())
@@ -81,6 +96,18 @@ fn auto_enabled(paths: &RuntimePaths) -> bool {
 }
 
 pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
+    // A crates.io install updates through Cargo, and only when asked: the
+    // hourly launch process never builds one. A queued update applies first.
+    if !options.automatic
+        && options.from_binary.is_none()
+        && !UpdateQueue::open(&paths)
+            .ok()
+            .flatten()
+            .is_some_and(|queue| queue.has_pending().unwrap_or(true))
+        && let Some(result) = release_update::update_command(&paths).await
+    {
+        return result;
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is unset; a user service needs its home directory")?;
@@ -218,7 +245,11 @@ async fn discover(
     Ok(())
 }
 
-fn manager(paths: &RuntimePaths, home: &Path, executable: PathBuf) -> Result<ServiceManager> {
+pub(crate) fn manager(
+    paths: &RuntimePaths,
+    home: &Path,
+    executable: PathBuf,
+) -> Result<ServiceManager> {
     Ok(ServiceManager::new(
         ServiceSpec::for_current_user(paths.clone(), executable, home.to_owned())?,
         Arc::new(SystemCommandRunner),
@@ -255,7 +286,7 @@ async fn apply(
     Ok(Some(status))
 }
 
-fn busy(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn busy(error: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
         error.downcast_ref::<ServiceError>(),
         Some(ServiceError::Busy(_))

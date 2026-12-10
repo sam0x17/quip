@@ -7,6 +7,7 @@ use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 mod agent_cli;
 mod argv;
 mod asset_download;
+mod cargo_install;
 mod chat_flags;
 mod daemon_cli;
 mod diagnostics;
@@ -23,6 +24,7 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+mod release_update;
 mod settings_cli;
 mod settings_tui;
 mod setup_cli;
@@ -828,6 +830,7 @@ async fn run_chat(
         }
     };
     update_cli::on_launch(&paths);
+    release_update::before_chat(&paths).await;
     quip_tui::run_with_settings(
         paths,
         quip_tui::Launch {
