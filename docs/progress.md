@@ -215,3 +215,16 @@ Verification:
 - In a Linux ARM64 container without network access, the workspace check passed. These crates' tests passed: shared types (50), model library (207), terminal (221) and configuration without credentials (77). The runtime passed 422, with five skipped, and failed only the same `!` race, which passed five times alone. The CLI passed 158 and failed only `secrets_in_listed_titles_and_branches_are_redacted`, the interchange listing test that fails on Linux; main fixes it in `a2a9c57`, which this branch has not merged.
 - A terminal comparison with Pi 1.8 on synthetic configuration found `--list-models` identical with Claude rows. `/model` differs only by Quip's existing model panel and items left to slice 3, and `/login` prints the slice-1 text where Pi opens its sign-in selector. No model request was sent.
 - The tests use the fake `claude`, `FakeAnthropic`, temporary homes and sentinel credentials. No model was called. Hosted CI has not run on these changes.
+
+A review of the tenth external-providers batch led to four fixes. Claude still ships `off`.
+
+- **Terminal safety.** `quip provider list`, `show` and `check` and the doctor's text report now escape control characters. A folder name or settings error can therefore no longer retitle or clear the terminal. `--json` output is unchanged.
+- **Claude off.** `quip provider show claude` and `quip provider check` exit 3 when `[providers.claude] enabled` is `off`, even when Claude Code's configuration is ready, because no chat lists Claude then. Without a provider name, `check` skips an off Claude, as the doctor does: it runs no `claude` and sends nothing, and says that `quip provider check claude` checks it anyway.
+- **Subscription gateways.** When the reachability check gets an answer with Claude subscription rate-limit headers from a host other than Anthropic's, `check` and the doctor add a `providers.claude.guard` notice. The notice says the gateway appears to serve a subscription login upstream. Nothing is refused, and chats do not show the notice yet.
+- **Interrupted checks.** Ctrl-C during `claude auth status` left a private temporary folder behind. A later Quip process now removes such folders at its next `claude` or `codex` query, once the process that made them has exited.
+
+Verification:
+
+- On Rust 1.100, the build passed 1,915 workspace tests, with seven opt-in tests skipped, and the documentation test. fmt, strict Clippy, rustdoc, the client-only, SDK-only and no-SDK tools builds, the TUI and extension builds, the dependency-boundary and package checks, the external configuration tests (98 with credentials, 79 without) and a Rust 1.89 workspace check also passed.
+- In a Linux ARM64 container without network access, the workspace check passed. So did the configuration tests (98 and 79), the CLI's unit tests (63), its provider tests (12) and its doctor tests (5). The provider tests include one that interrupts a real `quip provider check` with Ctrl-C.
+- The tests use the fake `claude`, `FakeAnthropic`, temporary homes and sentinel credentials. No model was called. Hosted CI has not run on these changes.
