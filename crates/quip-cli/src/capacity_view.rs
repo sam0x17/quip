@@ -149,7 +149,7 @@ impl CapacityView {
                 ReceiptLookup::Matched(receipt) => report.profile == receipt.profile,
                 _ => false,
             })
-            .map(|report| report.decision.instances);
+            .map(|report| report.recommended_instances());
         Self {
             target,
             lookup,

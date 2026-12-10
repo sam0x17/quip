@@ -360,6 +360,23 @@ pub struct QuantizationCandidate {
 }
 
 impl CapacityProbeReport {
+    /// The instance count the probe recommends. The decision holds the
+    /// count it measured, which a pin chose; the recommended count is the
+    /// largest one its alternatives allow with nothing against it, which an
+    /// automatic count measures.
+    pub fn recommended_instances(&self) -> u32 {
+        self.alternatives
+            .iter()
+            .filter(|alternative| {
+                alternative.available
+                    && alternative.reason.is_none()
+                    && alternative.ple_ssd_offload.is_none()
+            })
+            .filter_map(|alternative| alternative.instances)
+            .max()
+            .unwrap_or(self.decision.instances)
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != CAPACITY_RECORD_SCHEMA_VERSION {
             return Err("unsupported capacity report schema");
@@ -1202,6 +1219,37 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    /// A pinned count is what the decision measured; the recommendation is
+    /// the largest count the alternatives allow with nothing against it.
+    #[test]
+    fn the_recommended_count_comes_from_the_alternatives_not_the_pin() {
+        let mut report = report();
+        // Only an unavailable second instance: the measured count stands.
+        assert_eq!(report.recommended_instances(), 1);
+        let count = |instances: u32, available: bool, reason: Option<&str>| ProbeAlternative {
+            instances: Some(instances),
+            ple_ssd_offload: None,
+            quantization: None,
+            available,
+            measured: true,
+            context_tokens: available.then_some(403_456),
+            reason: reason.map(Into::into),
+        };
+        report.alternatives = vec![
+            count(1, true, None),
+            count(2, true, None),
+            count(3, true, Some("below half of 1,048,576")),
+            count(4, false, Some("4 resident copies need 234.0 GiB")),
+            ProbeAlternative {
+                instances: None,
+                ple_ssd_offload: Some(true),
+                ..count(5, true, None)
+            },
+        ];
+        assert_eq!(report.decision.instances, 1);
+        assert_eq!(report.recommended_instances(), 2);
     }
 
     #[test]
