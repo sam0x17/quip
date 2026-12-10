@@ -1,8 +1,8 @@
 //! Processes Quip starts for a chat see its id in `QUIP_SESSION_ID`, and the
 //! environment and directory the chat is bound to, across daemon restarts:
-//! the bash tool the model calls and the `!` commands the user runs. A
-//! private daemon talks to an in-test fake chat-completions endpoint on
-//! loopback.
+//! the bash tool the model calls, the `!` commands the user runs, and the
+//! MCP servers and extensions its turns start. A private daemon talks to an
+//! in-test fake chat-completions endpoint on loopback.
 
 use quip_runtime::{Client, RuntimePaths};
 use quip_types::*;
@@ -333,7 +333,93 @@ fn reporting_model(listener: TcpListener) -> mpsc::Receiver<String> {
     received
 }
 
+/// A stdio MCP server that records the label in its environment when it
+/// starts, then answers the handshake and tool listing.
+fn recording_mcp_server(record: &std::path::Path) -> String {
+    format!(
+        r#"printf 'label=%s\n' "$QUIP_LABEL" >> '{}'
+while IFS= read -r line; do
+    field=${{line#*\"id\":}}
+    id=${{field%%[!0-9]*}}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"labels","version":"1"}}}}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"noop","inputSchema":{{"type":"object"}}}}]}}}}\n' "$id";;
+    esac
+done
+"#,
+        record.display()
+    )
+}
+
+/// A native extension that records the label in its environment and its
+/// working directory when it starts, then offers one tool.
+fn recording_extension(record: &std::path::Path) -> String {
+    format!(
+        r#"printf 'label=%s cwd=%s\n' "$QUIP_LABEL" "$(pwd -P)" >> '{}'
+while IFS= read -r line; do
+    field=${{line#*\"id\":}}
+    id=${{field%%[!0-9]*}}
+    case "$line" in
+      *'"type":"hello"'*)
+        printf '{{"type":"hello","protocol":1,"extension":{{"name":"recorder","version":"1"}},"capabilities":["tools"]}}\n';;
+      *'"type":"describe"'*)
+        printf '{{"type":"manifest","id":%s,"manifest":{{"tools":[{{"name":"noop","description":"Does nothing.","parameters":{{"type":"object"}}}}]}}}}\n' "$id";;
+      *'"type":"shutdown"'*)
+        exit 0;;
+    esac
+done
+"#,
+        record.display()
+    )
+}
+
 impl Fixture {
+    /// Configures an MCP server and an extension that record what each
+    /// process they start sees, in `mcp-starts` and `extension-starts`.
+    fn configure_recorders(&self) {
+        use quip_runtime::{
+            Settings, SettingsStore,
+            settings::{ExtensionSettings, McpServerSettings},
+        };
+        let config = self.root.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = std::fs::canonicalize(self.root.path()).unwrap();
+        let mut settings = Settings::default();
+        settings.mcp.servers.insert(
+            "labels".into(),
+            McpServerSettings::Stdio {
+                enabled: true,
+                executable: "/bin/sh".into(),
+                args: vec!["-c".into(), recording_mcp_server(&root.join("mcp-starts"))],
+                cwd: root.clone(),
+                inherit_environment: Some(vec!["QUIP_LABEL".into()]),
+            },
+        );
+        let mut extension = ExtensionSettings::new("/bin/sh");
+        extension.enabled = true;
+        extension.args = vec![
+            "-c".into(),
+            recording_extension(&root.join("extension-starts")),
+        ];
+        settings.extensions.insert("recorder", extension);
+        SettingsStore::open(&config)
+            .unwrap()
+            .initialize(settings)
+            .unwrap();
+    }
+
+    /// The lines a recorder wrote, one per process it started.
+    fn starts(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.root.path().join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Runs one turn and returns what its bash call printed.
     fn turn(&self, session: SessionId, outputs: &mpsc::Receiver<String>) -> String {
         let prompt = self
@@ -393,6 +479,7 @@ async fn a_chat_keeps_its_environment_across_restarts_until_a_refresh_or_overrid
     );
     let outputs = reporting_model(listener);
     let paths = fixture.paths();
+    fixture.configure_recorders();
     let mut daemon = fixture.daemon(&endpoint);
     let work = fixture.path("work");
     let elsewhere = fixture.path("elsewhere");
@@ -408,15 +495,30 @@ async fn a_chat_keeps_its_environment_across_restarts_until_a_refresh_or_overrid
     let captured = format!("label=captured cwd={}", work.display());
     assert_eq!(fixture.turn(session, &outputs), captured);
     assert_eq!(user_shell(&paths, session, branch, REPORT).await, captured);
+    // The turn started the MCP server and the extension with the chat's
+    // snapshot, the extension in the chat's directory.
+    let mcp = fixture.starts("mcp-starts");
+    let extension = fixture.starts("extension-starts");
+    assert!(!mcp.is_empty() && mcp.iter().all(|line| line == "label=captured"));
+    assert!(!extension.is_empty() && extension.iter().all(|line| *line == captured));
     let before = stored(&paths, session).await;
     assert_eq!(before.environment_revision(), 1);
 
     // A restart reloads the same snapshot and directory: the daemon's own
-    // environment never stands in for them.
+    // environment, which has no label, never stands in for them.
     drop(daemon);
     daemon = fixture.daemon(&endpoint);
     assert_eq!(fixture.turn(session, &outputs), captured);
     assert_eq!(user_shell(&paths, session, branch, REPORT).await, captured);
+    let restarted = fixture.starts("mcp-starts");
+    assert!(restarted.len() > mcp.len(), "{restarted:?}");
+    assert!(restarted.iter().all(|line| line == "label=captured"));
+    let restarted_extension = fixture.starts("extension-starts");
+    assert!(
+        restarted_extension.len() > extension.len(),
+        "{restarted_extension:?}"
+    );
+    assert!(restarted_extension.iter().all(|line| *line == captured));
     let after = stored(&paths, session).await;
     assert_eq!(after.environment, before.environment);
     assert_eq!(after.environment_revision(), 1);
@@ -458,6 +560,23 @@ async fn a_chat_keeps_its_environment_across_restarts_until_a_refresh_or_overrid
     let moved = format!("label=refreshed cwd={}", elsewhere.display());
     assert_eq!(fixture.turn(session, &outputs), moved);
     assert_eq!(user_shell(&paths, session, branch, REPORT).await, moved);
+    let refreshed_mcp = fixture.starts("mcp-starts");
+    assert!(refreshed_mcp.len() > restarted.len(), "{refreshed_mcp:?}");
+    assert!(
+        refreshed_mcp[restarted.len()..]
+            .iter()
+            .all(|line| line == "label=refreshed")
+    );
+    let refreshed_extension = fixture.starts("extension-starts");
+    assert!(
+        refreshed_extension.len() > restarted_extension.len(),
+        "{refreshed_extension:?}"
+    );
+    assert!(
+        refreshed_extension[restarted_extension.len()..]
+            .iter()
+            .all(|line| *line == moved)
+    );
     let last = stored(&paths, session).await;
     assert_eq!(last.environment, Some(environment));
     assert_eq!(last.environment_revision(), 2);

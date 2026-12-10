@@ -630,6 +630,213 @@ async fn a_refresh_lets_a_goal_blocked_on_its_snapshot_run_again() {
 }
 
 #[tokio::test]
+async fn a_refresh_lets_a_descendants_goal_blocked_on_the_shared_snapshot_run_again() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let CommandResult::Session(child) = command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: Some(parent.id),
+                cwd: fixture.cwd.to_str().unwrap().into(),
+                name: String::new(),
+                environment: parent.environment,
+            }))),
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected a child chat");
+    };
+    fs::remove_file(snapshot_path(&fixture, &parent)).unwrap();
+    let goal = blocked_goal(&mut client, &child).await;
+    // Refreshing the parent rebinds the child, which shared its snapshot,
+    // and the child's goal runs again.
+    let outcome = refresh_to(&fixture, &mut client, &parent, labelled("fixed")).await;
+    let CommandResult::EnvironmentBound { descendants, .. } = &outcome.result else {
+        panic!("expected a binding receipt, got {:?}", outcome.result);
+    };
+    assert_eq!(descendants, &[child.id]);
+    let call = admitted(&listener, &mut client, &child, goal).await;
+    drop(call);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_root_its_child_woke_while_its_directory_was_missing_runs_after_an_override() {
+    const RESULT: &str = "The fixture value is 42.";
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let root = chat_in(&fixture, &mut client, &gone).await;
+    let run = receipt_run(&command(ask(&mut client, begin(&root, 0)).await));
+    let (mut call, _) = request(&listener).await;
+    let spawn = json!({"objective": "Find the fixture value", "workspace": "research"});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, _) = request(&listener).await;
+    let ServerResult::Agents(children) = ask(
+        &mut client,
+        ClientAction::ListAgents {
+            parent_id: root.id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected the child");
+    };
+    let child = children[0].id;
+    let wait = json!({"kind": "child", "agent_id": child});
+    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+
+    // The child runs, and the root's directory goes away before it reports.
+    let (mut call, _) = request(&listener).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    fs::remove_dir(&gone).unwrap();
+    reply(
+        &mut call,
+        &(delta(json!({"content": RESULT}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    bounded(async {
+        loop {
+            let ServerResult::Agent(record) =
+                ask(&mut client, ClientAction::GetAgent { agent_id: child }).await
+            else {
+                panic!("expected the child");
+            };
+            if record.state == AgentState::Complete {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    // The result wakes the root, which cannot run in a missing directory.
+    assert!(
+        timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err()
+    );
+
+    // The override lets the scheduler claim the wake it skipped.
+    let expected_revision = current(&mut client, &root).await.metadata_revision;
+    change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: root.id,
+            expected_revision,
+            cwd: Some(fixture.cwd.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    let (call, body) = request(&listener).await;
+    let woken = format!("The awaited child {child} is now Complete.");
+    assert!(body["messages"].to_string().contains(&woken), "{body}");
+    // The request belongs to the root's new turn.
+    live_turn(&mut client, root.id).await;
+    drop(call);
+    daemon.stop().await;
+}
+
+async fn live_turn(client: &mut Client, session_id: SessionId) {
+    let ServerResult::ActiveRun(Some(run)) =
+        ask(client, ClientAction::GetActiveRun { session_id }).await
+    else {
+        panic!("expected a live turn for {session_id}");
+    };
+    assert!(matches!(run.state, RunState::Running | RunState::Waiting));
+}
+
+#[tokio::test]
+async fn a_child_spawned_after_a_refresh_during_its_parents_turn_runs_with_the_new_snapshot() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture
+        .session_with_environment(&mut client, labelled("before"))
+        .await;
+    let run = receipt_run(&command(ask(&mut client, begin(&parent, 0)).await));
+    let (mut call, _) = request(&listener).await;
+    // The parent's running turn keeps its snapshot; the child it spawns
+    // after the refresh copies the chat's new one.
+    let outcome = refresh_to(&fixture, &mut client, &parent, labelled("after")).await;
+    assert!(live_run(&outcome));
+    let CommandResult::EnvironmentBound { session, .. } = &outcome.result else {
+        panic!("expected a binding receipt, got {:?}", outcome.result);
+    };
+    let refreshed = session.environment;
+    assert_ne!(refreshed, parent.environment);
+    let spawn = json!({"objective": "Report the label", "workspace": "research"});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, _) = request(&listener).await;
+    let ServerResult::Agents(children) = ask(
+        &mut client,
+        ClientAction::ListAgents {
+            parent_id: parent.id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected the child");
+    };
+    let child = children[0].id;
+    let wait = json!({"kind": "child", "agent_id": child});
+    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+
+    // The child's turn reaches the model, prepared from the new snapshot.
+    let (call, _) = request(&listener).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let ServerResult::Session(spawned) =
+        ask(&mut client, ClientAction::GetSession { session_id: child }).await
+    else {
+        panic!("expected the child's chat");
+    };
+    assert_eq!(spawned.environment, refreshed);
+    live_turn(&mut client, child).await;
+    drop(call);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_refresh_reports_no_live_run_while_the_chats_turn_is_paused() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let chat = fixture.session(&mut client).await;
+    let run = receipt_run(&command(ask(&mut client, begin(&chat, 0)).await));
+    let (call, _) = request(&listener).await;
+    let pause = CommandRequest::new(Command::RequestRunPause { lease: run.lease() });
+    ask(&mut client, ClientAction::CancelTurn(Box::new(pause))).await;
+    let paused = finished_run(&mut client, run.id).await;
+    assert_eq!(paused.state, RunState::Paused, "{:?}", paused.reason);
+    drop(call);
+    // The paused turn resumes with the new snapshot, so nothing still runs
+    // with the old one.
+    let outcome = refresh_to(&fixture, &mut client, &chat, labelled("later")).await;
+    assert!(!live_run(&outcome));
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_repeated_binding_change_lets_a_goal_blocked_since_it_committed_run_again() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
