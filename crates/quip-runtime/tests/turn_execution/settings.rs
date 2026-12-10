@@ -940,3 +940,200 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
     drop(client);
     daemon.stop().await;
 }
+
+/// Starts a daemon from the settings saved now, as `quip daemon run` does.
+async fn goal_daemon(fixture: &Fixture, endpoint: &str, store: &SettingsStore) -> (Daemon, Client) {
+    let saved = store.load().unwrap();
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.skill_settings = saved.settings.skills.skill_settings();
+    fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(saved.clone()),
+                saved.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await
+}
+
+/// The goals of three chats when their daemon stopped without warning.
+struct StoppedGoals {
+    /// Paused by the user.
+    held: (SessionId, GoalView),
+    /// Waiting for a timed retry after an unchanged attempt.
+    waiting: (SessionId, GoalView),
+    /// Its model request was in flight.
+    running: (SessionId, GoalId),
+}
+
+async fn goal_in_new_chat(fixture: &Fixture, client: &mut Client) -> (SessionId, GoalId) {
+    let session = fixture.session(client).await;
+    let create = goals::create(session.id);
+    goals::submit(client, &create).await;
+    (session.id, GoalId(create.id.0))
+}
+
+async fn stop_with_goals_in_flight(
+    fixture: &Fixture,
+    listener: &TcpListener,
+    endpoint: &str,
+    store: &SettingsStore,
+) -> StoppedGoals {
+    let (mut daemon, mut client) = goal_daemon(fixture, endpoint, store).await;
+
+    let (session, held) = goal_in_new_chat(fixture, &mut client).await;
+    let (call, _) = request(listener).await;
+    let current = goals::view(&mut client, session, held).await;
+    let pause = GoalRequest {
+        id: CommandId::new(),
+        session_id: session,
+        command: GoalUserCommand::Pause {
+            target: GoalTarget {
+                id: held,
+                revision: current.record.revision,
+            },
+        },
+    };
+    goals::submit(&mut client, &pause).await;
+    drop(call);
+    let paused = goals::await_status(&mut client, session, held, GoalStatusKind::Paused).await;
+    assert_eq!(paused.reason.as_deref(), Some("UserRequested"));
+    let held = (session, paused);
+
+    let (session, waiting) = goal_in_new_chat(fixture, &mut client).await;
+    let (mut call, _) = request(listener).await;
+    goals::say(&mut call, "All done.").await;
+    let view = goals::await_status(&mut client, session, waiting, GoalStatusKind::Waiting).await;
+    assert!(view.work_items[0].eligible_at.is_some());
+    let waiting = (session, view);
+
+    let running = goal_in_new_chat(fixture, &mut client).await;
+    let (call, _) = request(listener).await;
+    let task = daemon.task.take().unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(daemon);
+    drop(call);
+    drop(client);
+    // The journal worker keeps the state lock until its store has closed.
+    let guard = bounded(async {
+        loop {
+            if let Ok(guard) = quip_runtime::StateGuard::acquire(&fixture.paths) {
+                break guard;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    drop(guard);
+    StoppedGoals {
+        held,
+        waiting,
+        running,
+    }
+}
+
+/// With `resume_after_restart = false`, the next start pauses the goal whose
+/// request was in flight and the one waiting for a timed retry before it
+/// claims either. A goal the user paused keeps its reason, and a paused goal
+/// runs again when the user resumes it.
+#[tokio::test]
+async fn goals_stay_paused_after_a_restart_when_saved_settings_say_so() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.enabled = false;
+    store.initialize(saved).unwrap();
+    let stopped = stop_with_goals_in_flight(&fixture, &listener, &endpoint, &store).await;
+
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.goals.resume_after_restart = false;
+    store.update(&current.stamp, settings).unwrap();
+    let (daemon, mut client) = goal_daemon(&fixture, &endpoint, &store).await;
+
+    let (session, held) = &stopped.held;
+    assert_eq!(
+        &goals::view(&mut client, *session, held.record.id).await,
+        held
+    );
+    for (session, goal) in [
+        (stopped.waiting.0, stopped.waiting.1.record.id),
+        stopped.running,
+    ] {
+        let view = goals::view(&mut client, session, goal).await;
+        assert_eq!(view.record.checkpoint.status, GoalStatusKind::Paused);
+        assert_eq!(view.reason.as_deref(), Some("RuntimeStopped"));
+        assert_eq!(view.record.checkpoint.attempt, None);
+        assert_eq!(view.record.checkpoint.wake_at, None);
+    }
+    // Past the retry's time, the scheduler still sends nothing.
+    let retry_at = stopped.waiting.1.work_items[0].eligible_at.unwrap();
+    sleep(Duration::from_millis(
+        retry_at.saturating_sub(quip_runtime::now_ms()) + 50,
+    ))
+    .await;
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let (session, goal) = stopped.running;
+    let paused = goals::view(&mut client, session, goal).await;
+    let resume = GoalRequest {
+        id: CommandId::new(),
+        session_id: session,
+        command: GoalUserCommand::Resume {
+            target: GoalTarget {
+                id: goal,
+                revision: paused.record.revision,
+            },
+            retry_item: None,
+        },
+    };
+    goals::submit(&mut client, &resume).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(body.to_string().contains("Cover the fixture's result."));
+    goals::say(
+        &mut call,
+        &goals::completion("Covered the fixture's result.", &[]),
+    )
+    .await;
+    goals::await_status(&mut client, session, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+/// By default a restarted daemon continues the goals it stopped, as it did
+/// before `[goals]` existed, and leaves the user's pause alone.
+#[tokio::test]
+async fn goals_continue_after_a_restart_by_default() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.enabled = false;
+    store.initialize(saved).unwrap();
+    let stopped = stop_with_goals_in_flight(&fixture, &listener, &endpoint, &store).await;
+
+    let (daemon, mut client) = goal_daemon(&fixture, &endpoint, &store).await;
+    let (call, _) = request(&listener).await;
+    let (session, held) = &stopped.held;
+    assert_eq!(
+        &goals::view(&mut client, *session, held.record.id).await,
+        held
+    );
+    daemon.stop().await;
+    drop(call);
+}

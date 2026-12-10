@@ -59,7 +59,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
     ("context", ApplyClass::NextTurn),
     ("thinking", ApplyClass::NextTurn),
-    ("goals", ApplyClass::Unused),
+    // Goal recovery reads it when the daemon starts. That is a use, not a
+    // restart the save waits for, so no restart is reported for it.
+    ("goals", ApplyClass::NextUse),
     ("ui", ApplyClass::Unused),
     ("images", ApplyClass::Unused),
 ];
@@ -425,7 +427,7 @@ command = "/bin/true"
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
         ("context", ApplyClass::NextTurn),
         ("thinking", ApplyClass::NextTurn),
-        ("goals", ApplyClass::Unused),
+        ("goals", ApplyClass::NextUse),
         ("ui", ApplyClass::Unused),
         ("images", ApplyClass::Unused),
     ];
@@ -483,6 +485,10 @@ command = "/bin/true"
             ApplyClass::NextTurn
         );
         assert_eq!(class_of(&path("thinking.default")), ApplyClass::NextTurn);
+        assert_eq!(
+            class_of(&path("goals.resume_after_restart")),
+            ApplyClass::NextUse
+        );
         assert_eq!(
             class_of(&path("thinking.models.local-qwen4")),
             ApplyClass::NextTurn

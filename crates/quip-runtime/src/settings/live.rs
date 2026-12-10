@@ -10,13 +10,14 @@
 //! [`SettingsStore::load_cached`] costs: a few metadata calls while the file
 //! is unchanged, and a read, hash and parse after a save. Run preparation
 //! pays that on the daemon loop, as it pays its environment load; lifecycle
-//! inspections and imports read on a blocking thread.
+//! inspections and imports read on a blocking thread. `[goals]` is read once,
+//! by goal recovery when the daemon starts.
 
 use super::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
     apply::restart_pending,
 };
-use quip_types::{ContextPreferences, LiveSettingsStatus, ThinkingPreferences};
+use quip_types::{ContextPreferences, GoalPreferences, LiveSettingsStatus, ThinkingPreferences};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a daemon was started from. Restart reports compare saved settings
@@ -65,6 +66,8 @@ pub struct LiveSettings {
     structural: Option<SettingsStamp>,
     /// The saved settings at startup, or the defaults without a file.
     baseline: Settings,
+    /// The `[goals]` settings the daemon started with.
+    goals: GoalPreferences,
     state: Mutex<LiveState>,
 }
 
@@ -85,6 +88,7 @@ impl LiveSettings {
             effective,
         } = baseline;
         let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
+        let goals = effective.goals;
         let current = HotSettings {
             generation: 0,
             stamp: structural.clone(),
@@ -106,7 +110,14 @@ impl LiveSettings {
             baseline: captured
                 .map(|snapshot| snapshot.settings)
                 .unwrap_or_default(),
+            goals,
         }
+    }
+
+    /// The `[goals]` settings the daemon started with. Goal recovery reads
+    /// them once, at startup, so a later save applies at the next start.
+    pub fn goals_at_startup(&self) -> GoalPreferences {
+        self.goals
     }
 
     /// The values a turn starting now uses. Invalid or removed settings keep

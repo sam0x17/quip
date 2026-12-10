@@ -18,6 +18,13 @@ mod server;
 #[cfg(feature = "server")]
 pub(crate) use server::*;
 
+/// What the daemon logs when its startup recovery paused `count` goals.
+#[cfg(feature = "server")]
+pub(crate) fn goals_paused_at_startup(count: u64) -> String {
+    let goals = if count == 1 { "goal" } else { "goals" };
+    format!("{count} {goals} paused at startup because goals.resume_after_restart is false")
+}
+
 #[cfg(feature = "client")]
 async fn request(client: &mut crate::Client, command: LifecycleCommand) -> Result<LifecycleStatus> {
     match client.request(ClientAction::Lifecycle(command)).await? {
