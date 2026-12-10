@@ -599,6 +599,8 @@ fn managed_by_host_keeps_settings_credentials_out() {
             ("ANTHROPIC_CUSTOM_HEADERS", "x-settings: 1"),
             ("ANTHROPIC_BETAS", "settings-beta"),
             ("CLAUDE_CODE_OAUTH_TOKEN", "x"),
+            ("ANTHROPIC_PROFILE", "work"),
+            ("ANTHROPIC_FEDERATION_RULE_ID", "rule"),
         ]),
     );
     let (_, resolved) = run(
@@ -615,8 +617,19 @@ fn managed_by_host_keeps_settings_credentials_out() {
     assert!(endpoint.headers.is_empty());
     // ANTHROPIC_BETAS from settings still applies.
     assert_eq!(endpoint.betas, ["settings-beta"]);
+    // The setup token, profile and federation rule from settings don't
+    // count either.
     let (_, resolved) = run(&tree, &[("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")]);
     assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_FEDERATION_RULE_ID", "rule")]),
+    );
+    let (_, resolved) = run(&tree, &[("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.verdict.code(), Some("claude.profile_not_yet"));
 }
 
 #[test]

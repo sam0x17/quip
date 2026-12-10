@@ -19,9 +19,9 @@ pub const MANAGED_BY_HOST: &str = "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST";
 /// Settings `env` names that don't apply while [`MANAGED_BY_HOST`] is set.
 /// Observed with Claude Code 2.1.340 for the credential, endpoint, header,
 /// Bedrock and model-name variables and `apiKeyHelper`; the other provider
-/// switches, `ANTHROPIC_PROFILE` and `ANTHROPIC_CUSTOM_MODEL_OPTION` follow
-/// the same rule by inference. `ANTHROPIC_BETAS`, the `model` key and the
-/// window knobs still apply.
+/// switches, `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID` and
+/// `ANTHROPIC_CUSTOM_MODEL_OPTION` follow the same rule by inference.
+/// `ANTHROPIC_BETAS`, the `model` key and the window knobs still apply.
 pub const IGNORED_WHEN_MANAGED_BY_HOST: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -29,6 +29,7 @@ pub const IGNORED_WHEN_MANAGED_BY_HOST: &[&str] = &[
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_CUSTOM_HEADERS",
     "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
