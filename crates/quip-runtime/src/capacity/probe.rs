@@ -15,9 +15,11 @@
 //! only whether the markers were recalled and numbers.
 //!
 //! While a probe measures, a [`Sampler`] watches the host and the probe
-//! engine ([`sample`]) on a [`Clock`] that tests control.
+//! engine ([`sample`]). [`cost`] accounts for what loads cost and how long a
+//! probe may take, on a [`Clock`] that tests control.
 
 mod clock;
+pub mod cost;
 mod image;
 mod recall;
 pub mod sample;
@@ -25,6 +27,7 @@ pub mod sample;
 mod tests;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use cost::{LoadCost, LoadCosts, LoadKind, LoadMeter, LoadPrediction, TimeBudget};
 pub use image::ProbeImage;
 pub use recall::{
     CALIBRATION_SAMPLE_TOKENS, Calibration, MAX_SIZING_COUNTS, Markers, RECALL_OUTPUT_TOKENS,

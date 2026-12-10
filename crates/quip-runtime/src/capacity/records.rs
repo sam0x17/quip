@@ -232,15 +232,38 @@ pub struct PlacementFacts {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProbeLoad {
-    /// Whether the weights came from storage rather than the page cache.
+    /// Whether the weights came from storage rather than the page cache,
+    /// from the worker's storage reads after the load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cold: Option<bool>,
+    /// The worker's `read_bytes` after the load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swap_in_pages: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swap_out_pages: Option<u64>,
+    /// What `fincore` predicted before the load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted: Option<PredictedLoad>,
+    /// The files' bytes in the page cache before the load, when `fincore`
+    /// knew them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
+    /// The size of the files the load reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
+}
+
+/// A load's kind as page-cache residency predicts it before the load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredictedLoad {
+    /// At least 90% of the files is in the page cache.
+    Warm,
+    Cold,
+    /// `fincore` is missing or failed; a probe plans such a load as cold.
+    Unknown,
 }
 
 /// The fitted memory cost of one instance.
@@ -851,6 +874,8 @@ mod tests {
         load.load = Some(ProbeLoad {
             cold: Some(false),
             read_bytes: Some(0),
+            predicted: Some(PredictedLoad::Unknown),
+            file_bytes: Some(30_615_031_392),
             ..ProbeLoad::default()
         });
         CapacityProbeReport {
