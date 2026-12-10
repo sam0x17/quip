@@ -10,7 +10,9 @@ pub struct Appearance {
     /// Pi's `theme` setting. Only the terminal client interprets it, and absent
     /// means Pi's generated `system` theme. Any bounded string is accepted, so
     /// a theme that is missing or unknown never makes the settings unreadable;
-    /// the client falls back to `system` instead.
+    /// the client falls back to `system` instead. That includes control
+    /// characters such as ESC, so a client draws the value only after
+    /// removing them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
 }
@@ -49,6 +51,9 @@ mod tests {
             "a/b/c",
             " padded ",
             "no such theme",
+            // Escape sequences load too; the client strips them when it draws.
+            "\u{1b}[31mred",
+            "\u{1b}]52;c;aGk=\u{7}",
             &"é".repeat(Appearance::MAX_THEME_BYTES / 2),
         ] {
             assert_eq!(theme(accepted).validate(), Ok(()), "{accepted:?}");

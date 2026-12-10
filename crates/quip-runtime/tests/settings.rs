@@ -653,9 +653,16 @@ fn a_theme_setting_is_checked_for_its_bounds_only() {
     };
 
     // The client decides what a name means: three parts, a name no file
-    // defines, and the longest accepted setting all load.
+    // defines, an escape sequence it must strip before drawing, and the
+    // longest accepted setting all load.
     let longest = "é".repeat(quip_types::Appearance::MAX_THEME_BYTES / 2);
-    for accepted in ["a/b/c", "no such theme", " dark ", longest.as_str()] {
+    for accepted in [
+        "a/b/c",
+        "no such theme",
+        " dark ",
+        "\u{1b}]0;title\u{7}",
+        longest.as_str(),
+    ] {
         let settings = Settings::from_toml(&with_theme(accepted)).unwrap();
         assert_eq!(settings.appearance.theme.as_deref(), Some(accepted));
         settings.validate().unwrap();
