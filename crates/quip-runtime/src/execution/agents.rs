@@ -200,11 +200,7 @@ impl Coordination {
             .await
             .map_err(tool_error)?
             .map_or(AgentPermissions::FULL, |record| record.permissions);
-        let limit = if workspace_choice == AgentWorkspaceChoice::Research {
-            cap.intersect(AgentPermissions::RESEARCH)
-        } else {
-            cap
-        };
+        let limit = workspace_limit(cap, workspace_choice == AgentWorkspaceChoice::Research);
         let permissions = args
             .permissions
             .unwrap_or_else(|| current.as_ref().map_or(limit, |agent| agent.permissions));
@@ -297,6 +293,40 @@ impl Coordination {
                 tool_error(error)
             })
         })
+    }
+
+    /// What the model reads for a child it started: the receipt, plus the
+    /// child's `effective_permissions` while the settings narrow its cap,
+    /// and a warning when an explicit request made the cap narrower than a
+    /// spawn without permissions would have.
+    async fn spawn_result(
+        &self,
+        parent: SessionId,
+        outcome: &AgentOutcome,
+    ) -> std::result::Result<ToolResult, ToolError> {
+        let AgentCommandResult::Agent(child) = &outcome.result else {
+            return output(outcome);
+        };
+        let mut receipt = serde_json::to_value(outcome)
+            .map_err(|error| ToolError::Artifact(error.to_string()))?;
+        let effective = child.permissions.intersect(self.settings().permissions);
+        if effective != child.permissions {
+            receipt["effective_permissions"] = serde_json::json!(effective);
+        }
+        let mut result = output(&receipt)?;
+        let cap = self
+            .registered(parent)
+            .await
+            .map_err(tool_error)?
+            .map_or(AgentPermissions::FULL, |record| record.permissions);
+        if child.permissions != workspace_limit(cap, child.workspace == AgentWorkspace::Research) {
+            result.content.push(ContentBlock::text(format!(
+                "Stored permissions: {}. This is narrower than yours, so a settings change will \
+                 not widen this child. Omit permissions to follow the settings.",
+                child.permissions.summary()
+            )));
+        }
+        Ok(result)
     }
 
     async fn send(
@@ -443,7 +473,7 @@ impl CoordinatedTools for ModelCoordination {
                         )
                         .await;
                     match spawned {
-                        Ok(outcome) => output(&outcome)?,
+                        Ok(outcome) => coordination.spawn_result(session, &outcome).await?,
                         Err(SpawnError::Denied(denied)) => denied.result(),
                         Err(SpawnError::Tool(error)) => return Err(error),
                     }
@@ -499,7 +529,8 @@ impl CoordinatedTools for ModelCoordination {
                         "id": child.id, "state": child.state, "objective": child.objective.chars().take(512).collect::<String>(),
                         "workspace": child.workspace,
                     })).collect::<Vec<_>>();
-                    output(&summaries)?
+                    let ceiling = coordination.settings().permissions;
+                    output(&with_effective(summaries, &records, ceiling))?
                 }
                 CoordinatedCall::Result(args) => {
                     let result = coordination
@@ -580,6 +611,34 @@ pub(super) fn direct_child(
         ));
     }
     Ok(record)
+}
+
+/// The most a child of a spawner with `cap` may have: the cap, within
+/// `RESEARCH` in a `research` workspace. A spawn that leaves its
+/// permissions out stores exactly this.
+fn workspace_limit(cap: AgentPermissions, research: bool) -> AgentPermissions {
+    if research {
+        cap.intersect(AgentPermissions::RESEARCH)
+    } else {
+        cap
+    }
+}
+
+/// Adds `effective_permissions` to each `agent_list` entry whose child the
+/// settings narrow below its cap: what that child can use now. With the
+/// settings at full access, as almost always, nothing is added.
+fn with_effective(
+    mut entries: Vec<serde_json::Value>,
+    records: &[AgentRecord],
+    ceiling: AgentPermissions,
+) -> Vec<serde_json::Value> {
+    for (entry, record) in entries.iter_mut().zip(records) {
+        let effective = record.permissions.intersect(ceiling);
+        if effective != record.permissions {
+            entry["effective_permissions"] = serde_json::json!(effective);
+        }
+    }
+    entries
 }
 
 fn output(value: &impl Serialize) -> std::result::Result<ToolResult, ToolError> {

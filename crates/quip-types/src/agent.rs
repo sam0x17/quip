@@ -53,6 +53,31 @@ impl AgentPermissions {
             && (!requested.browser || self.browser)
             && (!requested.spawn || self.spawn)
     }
+
+    /// What these permissions leave out of full access, in words, such as
+    /// `read files, no shell commands`, or `full access`.
+    pub fn summary(self) -> String {
+        let mut parts = Vec::new();
+        match self.files {
+            AgentFileAccess::None => parts.push("no file access"),
+            AgentFileAccess::Read => parts.push("read files"),
+            AgentFileAccess::ReadWrite => {}
+        }
+        for (allowed, off) in [
+            (self.shell, "no shell commands"),
+            (self.browser, "no browser tools"),
+            (self.spawn, "no sub-agents"),
+        ] {
+            if !allowed {
+                parts.push(off);
+            }
+        }
+        if parts.is_empty() {
+            "full access".into()
+        } else {
+            parts.join(", ")
+        }
+    }
 }
 
 /// One thing the agent permissions allow or not, as a refusal names it.
