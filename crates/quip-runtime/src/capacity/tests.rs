@@ -506,6 +506,9 @@ fn a_receipt_from_host_fingerprint_v1_reads_as_stale_with_the_host_named() {
         "configured backend limit; the saved measurement is for another host or profile (host \
          changed)"
     );
+    let changes = staleness(&receipt, None, &target);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].label(), "host");
 
     // A receipt from before preset digests also names the backend revision.
     let old_revision = CapacityReceipt {
@@ -598,6 +601,10 @@ fn receipt_names_cannot_escape_the_receipt_directory() {
         ..profile()
     };
     assert_eq!(receipt_name(&profile), "_._external-org_model_tag.json");
+    assert_eq!(
+        report_path(Path::new("/state"), &profile.backend, &profile.model),
+        Path::new("/state/capacity/report-_._external-org_model_tag.json")
+    );
     assert_eq!(utc_date(0), "1970-01-01");
     assert_eq!(utc_date(951_782_400_000), "2000-02-29");
     assert_eq!(grouped(1_048_576), "1,048,576");

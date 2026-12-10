@@ -8,12 +8,27 @@
 //! limit for now, so no existing installation changes its limit before Quip
 //! can measure it. A probe writes receipts with [`write_receipt`]; the daemon
 //! reads them at startup.
+//!
+//! The probe's private records, its report, run, candidate and applied
+//! records, live beside the receipts under `<state>/capacity/`.
 
 mod fingerprint;
+mod records;
+mod stale;
 
 pub use fingerprint::{
     HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
 };
+pub use records::{
+    AppliedCapacity, CANDIDATE_LIFETIME_MS, CAPACITY_RECORD_SCHEMA_VERSION, CapacityCandidate,
+    CapacityProbeReport, MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES,
+    MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint, PlacementFacts,
+    PlacementSignal, PlacementVerdict, ProbeAlternative, ProbeConditions, ProbeDecision,
+    ProbeEngine, ProbeLoad, ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    QuantizationCandidate, VramFit, read_applied, read_candidate, read_probe_run, read_report,
+    report_path, write_applied, write_candidate, write_probe_run, write_report,
+};
+pub use stale::{StaleChange, StaleField, staleness};
 
 use crate::settings::{
     ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings, Settings,
@@ -166,6 +181,13 @@ impl InstancePolicy {
         match self {
             Self::Pinned(count) => measured == count,
             Self::Automatic { max } => (1..=max).contains(&measured),
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::Pinned(count) => count.to_string(),
+            Self::Automatic { max } => format!("automatic, at most {max}"),
         }
     }
 }

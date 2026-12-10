@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 /// The fact set and digest version. Receipts from earlier versions are stale.
 pub const HOST_FINGERPRINT_SCHEMA: &str = "quip-capacity-host-v2";
+const MAX_FACTS: usize = 64;
 
 /// One named hardware fact, such as `driver` = `595.91.07`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +102,20 @@ pub fn fingerprint(facts: &[HostFact]) -> String {
     let mut parts = vec![HOST_FINGERPRINT_SCHEMA];
     parts.extend(lines.iter().map(String::as_str));
     super::digest(&parts)
+}
+
+/// Fact lists a report may hold: bounded, named and free of control characters.
+pub(super) fn valid_facts(facts: &[HostFact]) -> bool {
+    facts.len() <= MAX_FACTS
+        && facts.iter().all(|fact| {
+            !fact.name.is_empty()
+                && fact.name.len() <= 64
+                && fact.value.len() <= 1024
+                && !fact.name.contains('=')
+                && ![&fact.name, &fact.value]
+                    .iter()
+                    .any(|text| text.chars().any(char::is_control))
+        })
 }
 
 fn detect() -> Vec<HostFact> {
@@ -434,6 +449,7 @@ mod tests {
         assert_eq!(host_fingerprint(), fingerprint(host_facts()));
         assert!(host_fingerprint().starts_with("sha256:"));
         assert_eq!(host_fingerprint().len(), "sha256:".len() + 64);
+        assert!(valid_facts(host_facts()));
         let memory = if cfg!(target_os = "linux") {
             "memory_gib"
         } else {
