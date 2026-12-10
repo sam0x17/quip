@@ -88,8 +88,8 @@ fn login_names_each_provider_by_labels_then_where_credentials_come_from() {
     let app = attached();
     assert_eq!(
         login(None),
-        "Claude: open a chat to see its status\nCodex: not enabled\nQuip doesn't sign in to \
-         providers. It uses what Claude Code and Codex are configured with; see `quip provider show`."
+        "Claude: open a chat to see its status\nCodex: open a chat to see its status\nQuip \
+         doesn't sign in to providers. It uses what Claude Code and Codex are configured with; see `quip provider show`."
     );
     let mut state = crate::app::tests::model_state(&app);
     assert!(login(Some(&state)).starts_with("Claude: not enabled\nCodex: not enabled\n"));
@@ -116,5 +116,41 @@ fn login_names_each_provider_by_labels_then_where_credentials_come_from() {
     assert!(
         login(Some(&state))
             .starts_with("Claude: unavailable. Quip found no Claude credential it can use.\n")
+    );
+    // Codex gets its own line: a gateway's bearer, a local provider
+    // without a credential, or why it is unusable.
+    state.providers.push(ProviderStatus {
+        provider_id: ExternalProviderId::Codex,
+        state: ProviderState::Ready,
+        code: String::new(),
+        guidance: String::new(),
+        credentials: vec![CredentialSlot {
+            header: "authorization".into(),
+            source: "experimental_bearer_token".into(),
+            layer: "~/.codex/config.toml".into(),
+        }],
+        endpoint: "127.0.0.1".into(),
+    });
+    let text = login(Some(&state));
+    assert!(
+        text.contains(
+            "\nCodex: ready (Bearer token from experimental_bearer_token, ~/.codex/config.toml) \
+             via 127.0.0.1\n"
+        ),
+        "{text}"
+    );
+    state.providers[1].credentials.clear();
+    state.providers[1].endpoint = "localhost".into();
+    assert!(
+        login(Some(&state)).contains("\nCodex: ready (no credential) via localhost\n"),
+        "{}",
+        login(Some(&state))
+    );
+    state.providers[1].state = ProviderState::Unavailable;
+    state.providers[1].guidance = "Codex is signed in with ChatGPT.".into();
+    assert!(
+        login(Some(&state)).contains("\nCodex: unavailable. Codex is signed in with ChatGPT.\n"),
+        "{}",
+        login(Some(&state))
     );
 }

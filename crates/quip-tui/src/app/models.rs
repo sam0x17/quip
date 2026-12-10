@@ -1645,13 +1645,24 @@ fn model_item(model: &ChatModel, marked: bool) -> Item {
     } else {
         &model.name
     };
+    // A Codex model Quip may not drive is listed only on request, marked
+    // (EP §5.3.4).
+    let untested = if model
+        .external
+        .as_ref()
+        .is_some_and(|external| external.untested)
+    {
+        "  untested"
+    } else {
+        ""
+    };
     Item {
         value: ChatModelChange::Model(model.id.clone()),
         label: label.to_owned(),
         description: if name.is_empty() {
-            format!("[{}]", model.provider)
+            format!("[{}]{untested}", model.provider)
         } else {
-            format!("{name}  [{}]", model.provider)
+            format!("{name}  [{}]{untested}", model.provider)
         },
         marked,
         // `provider/label` and the name are what Pi's search covers (EP §6.1).

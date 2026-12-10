@@ -2522,6 +2522,81 @@ mod tests {
         assert!(messages.try_recv().is_err());
     }
 
+    /// A Codex row, as a gateway lists it (EP §5.6.2).
+    fn codex_row(slug: &str, name: &str, untested: bool) -> ChatModel {
+        ChatModel {
+            id: format!("codex/{slug}"),
+            name: name.into(),
+            provider: "Codex".into(),
+            context_tokens: 258_400,
+            output_tokens: 128_000,
+            images: true,
+            display_id: Some(slug.into()),
+            context: Some(ModelContext {
+                choices: vec![65_536, 131_072, 258_400],
+                default: 258_400,
+                reason: format!("{name} has a 272K window, 258K of it usable as Codex counts it."),
+            }),
+            external: Some(ExternalModelInfo {
+                provider_id: ExternalProviderId::Codex,
+                wire_model: slug.into(),
+                api_window: 272_000,
+                efforts: ["low", "medium", "high"]
+                    .map(|id| EffortOption {
+                        id: id.into(),
+                        label: id.into(),
+                        description: format!("{id} effort"),
+                    })
+                    .to_vec(),
+                default_effort: Some("medium".into()),
+                image_tier: Some(ImageTier::OpenAi),
+                billing: Billing::Unknown,
+                endpoint_label: "127.0.0.1".into(),
+                via: Some("Codex provider gateway".into()),
+                untested,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn codex_rows_carry_their_badge_efforts_default_context_and_untested_mark() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models.push(codex_row("gpt-5.5", "GPT-5.5", false));
+        state.models.push(codex_row("gpt-lite", "GPT Lite", true));
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Codex,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "127.0.0.1".into(),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 110);
+        for expected in [
+            "→   gpt-5.5  GPT-5.5  [Codex]",
+            "    gpt-lite  GPT Lite  [Codex]  untested",
+            "  Effort   low · ●medium · high",
+            "  Context  65K ─ 131K ─ ●258K (default)",
+            "Model Name: GPT-5.5 via 127.0.0.1",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        assert!(!text.contains("Recommended"), "{text}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert_eq!(
+            sent_change(&mut messages),
+            ChatModelChange::Model("codex/gpt-5.5".into())
+        );
+    }
+
     #[test]
     fn an_unusable_provider_shows_one_dim_status_line_and_no_rows() {
         let mut app = attached();

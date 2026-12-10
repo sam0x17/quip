@@ -10,35 +10,47 @@ const LOGIN_CLOSING: &str = "Quip doesn't sign in to providers. It uses what Cla
 pub(super) const LOGOUT: &str = "Quip doesn't hold provider logins. Sign out in Claude Code (`claude auth logout`) or Codex (`codex logout`).";
 const CHANGES: &str = "https://github.com/sam0x17/quip/commits/main";
 
-/// `/login` in slice 1 (EP §6.5): a line for each provider as this chat
-/// resolved it, in labels only, then where Quip's provider credentials come
-/// from.
+/// `/login` in slices 1 and 2 (EP §6.5): a line for each provider as this
+/// chat resolved it, in labels only, then where Quip's provider credentials
+/// come from.
 pub(super) fn login(state: Option<&ChatModelState>) -> String {
-    let status = state.and_then(|state| {
-        state
-            .providers
-            .iter()
-            .find(|status| status.provider_id == ExternalProviderId::Claude)
-    });
-    let claude = match (state, status) {
-        (None, _) => "Claude: open a chat to see its status".to_owned(),
-        (Some(_), None) => "Claude: not enabled".to_owned(),
-        (Some(_), Some(status)) => match status.state {
-            ProviderState::Ready => {
-                let slots = status
-                    .credentials
-                    .iter()
-                    .map(|slot| format!("{} from {}, {}", slot.kind(), slot.source, slot.layer))
-                    .collect::<Vec<_>>()
-                    .join(" and ");
-                format!("Claude: ready ({slots}) via {}", status.endpoint)
-            }
-            ProviderState::Unavailable => format!("Claude: unavailable. {}", status.guidance),
-            ProviderState::Disabled => "Claude: not enabled".to_owned(),
-            ProviderState::Unknown => "Claude: status unknown to this version of Quip".to_owned(),
-        },
+    let claude = provider_line(state, ExternalProviderId::Claude);
+    let codex = provider_line(state, ExternalProviderId::Codex);
+    format!("{claude}\n{codex}\n{LOGIN_CLOSING}")
+}
+
+/// One provider's `/login` line.
+fn provider_line(state: Option<&ChatModelState>, provider: ExternalProviderId) -> String {
+    let name = provider.label();
+    let Some(state) = state else {
+        return format!("{name}: open a chat to see its status");
     };
-    format!("{claude}\nCodex: not enabled\n{LOGIN_CLOSING}")
+    let Some(status) = state
+        .providers
+        .iter()
+        .find(|status| status.provider_id == provider)
+    else {
+        return format!("{name}: not enabled");
+    };
+    match status.state {
+        ProviderState::Ready => {
+            let slots = status
+                .credentials
+                .iter()
+                .map(|slot| format!("{} from {}, {}", slot.kind(), slot.source, slot.layer))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            let slots = if slots.is_empty() {
+                "no credential".to_owned()
+            } else {
+                slots
+            };
+            format!("{name}: ready ({slots}) via {}", status.endpoint)
+        }
+        ProviderState::Unavailable => format!("{name}: unavailable. {}", status.guidance),
+        ProviderState::Disabled => format!("{name}: not enabled"),
+        ProviderState::Unknown => format!("{name}: status unknown to this version of Quip"),
+    }
 }
 
 impl App {
