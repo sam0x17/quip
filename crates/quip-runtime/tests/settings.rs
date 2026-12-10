@@ -765,6 +765,44 @@ fn theme_paths_round_trip_with_their_comments_within_their_bounds() {
 }
 
 #[test]
+fn pi_pattern_entries_in_theme_paths_load_and_are_kept_as_written() {
+    // Pi's `themes` takes globs and `!`, `+` and `-` overrides. Quip does
+    // not interpret them yet, but a list copied from Pi must still load.
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let entries = [
+        "!old.json",
+        "~/themes/*.json",
+        "dark?.json",
+        "+keep.json",
+        "-drop.json",
+    ];
+    let list = entries.map(|entry| format!("{entry:?}")).join(", ");
+    let document = initial.toml.replace(
+        "revision = 0\n",
+        &format!("revision = 0\ntheme_paths = [{list}]\n"),
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(edited.settings.theme_paths, entries.map(PathBuf::from));
+    edited.settings.validate().unwrap();
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated
+            .toml
+            .contains(&format!("theme_paths = [{list}]\n")),
+        "{}",
+        unrelated.toml
+    );
+    assert_eq!(
+        store.load().unwrap().settings.theme_paths,
+        entries.map(PathBuf::from)
+    );
+}
+
+#[test]
 fn unsafe_directory_permissions_are_rejected_without_chmod() {
     let fixture = Fixture::new();
     fs::DirBuilder::new()

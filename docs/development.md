@@ -293,13 +293,16 @@ terminal and the second for a dark one. Leaving it out means Pi's generated
 a misspelled or missing theme never makes the settings unreadable; the terminal
 will fall back to `system` for a name it cannot load, as Pi does. The
 top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more Pi
-theme files or directories, as Pi's `themes` setting does. A relative entry
-starts at the config directory, not at the chat's working directory as
-`prompt_paths` does, and a leading `~` names the home directory. It takes at
-most 128 nonempty UTF-8 paths of at most 4096 bytes each, without NUL. The
-terminal does not apply either setting yet. Neither is written at its default.
-A build from before these keys refuses a file that sets one, so remove them
-before rolling back to one.
+theme files or directories. Unlike Pi's `themes` setting, each entry is a plain
+path: Pi's glob entries (with `*` or `?`) and its `!pattern`, `+path` and
+`-path` overrides are not supported yet. Such an entry still loads and is kept
+as written, so a list copied from Pi never makes the settings unreadable. A
+relative entry starts at the config directory, not at the chat's working
+directory as `prompt_paths` does, and a leading `~` names the home directory.
+It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
+NUL. The terminal does not apply either setting yet. Neither is written at its
+default. A build from before these keys refuses a file that sets one, so remove
+them before rolling back to one.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.

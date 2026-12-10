@@ -56,7 +56,8 @@ pub struct Snapshot {
     pub session: Arc<dyn Session>,
     /// The saved `theme_paths`, as written. A relative entry starts at the
     /// config directory and a leading `~` names the home directory; the
-    /// terminal resolves them when it loads themes.
+    /// terminal resolves them when it loads themes. Each entry is a plain
+    /// path, without Pi's glob or `!`, `+` and `-` entries.
     pub theme_paths: Vec<PathBuf>,
 }
 
