@@ -846,7 +846,7 @@ is an error box followed by a dim line. In an ephemeral chat whose call is
 still unknown, that line names the command that settles it, `quip run
 reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
 ephemeral chats' effects. A saved chat's call has no such command yet, and a
-call settled with an unknown effect, such as a command that timed out, has
+call recorded as settled whose result still reports an unknown effect has
 nothing left to settle, so for those the line says to check the effect before
 you continue. With every switch off, as in the `Pi 1.8` preset, the call is
 Pi's box as Pi draws it, with no line.

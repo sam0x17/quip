@@ -147,9 +147,9 @@ pub(super) fn render_tool(
 
 /// How to settle an unknown outcome. `quip run reconcile-effect` settles
 /// only an ephemeral chat's call whose outcome is still unknown: it reads the
-/// ephemeral effects, not a saved chat's calls, and a call settled with an
-/// unknown effect, such as a command that timed out, has nothing left to
-/// settle. Otherwise the line only says to check the effect.
+/// ephemeral effects, not a saved chat's calls, and a call recorded as
+/// settled whose result still reports an unknown effect has nothing left for
+/// it to settle. Otherwise the line only says to check the effect.
 fn unknown_hint(summary: &ToolSummary, ephemeral: bool) -> String {
     if !ephemeral || summary.state != ToolState::OutcomeUnknown {
         return "Outcome unknown. Check the effect before you continue.".into();

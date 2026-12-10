@@ -669,12 +669,8 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         .result("p1", "Permission denied: writes outside the project", true)
         .assistant(vec![bash("x1", "make deploy")])
         .result("x1", "Cancelled by the user.", true)
-        .assistant(vec![bash("t1", "sleep 30")])
-        .result(
-            "t1",
-            "Command timed out after 1 seconds; partial external effects may require reconciliation.",
-            true,
-        )
+        .assistant(vec![bash("t1", "make release")])
+        .result("t1", "The release state could not be confirmed.", true)
         .assistant(vec![bash("u1", "make migrate")]);
     chat.push(NodePayload::InterruptedAssistant {
         run_id: run,
@@ -697,7 +693,7 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         exit_code: None,
         ..summary("x1", "bash")
     })
-    // A command that timed out is settled, with an unknown effect.
+    // A call recorded as settled whose result reports an unknown effect.
     .fact(ToolSummary {
         is_error: Some(true),
         uncertain: true,
@@ -714,7 +710,7 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
         " Permission denied: writes outside the project",
         " $ make deploy",
         " Cancelled by the user.",
-        " $ sleep 30",
+        " $ make release",
         " $ make migrate",
         " Interrupted assistant output (not executed)",
         " Unexecuted tool fragment: bash",
@@ -763,8 +759,8 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
 fn unknown_outcomes_are_pi_boxes_with_every_switch_off() {
     let mut chat = Chat::default();
     chat.user("Go.")
-        .assistant(vec![bash("t1", "sleep 30")])
-        .result("t1", "Command timed out after 1 seconds.", true)
+        .assistant(vec![bash("t1", "make release")])
+        .result("t1", "The release state could not be confirmed.", true)
         .assistant(vec![bash("u1", "make migrate")]);
     chat.fact(ToolSummary {
         is_error: Some(true),
@@ -804,7 +800,7 @@ fn unknown_outcomes_are_pi_boxes_with_every_switch_off() {
                 .style
         };
         assert_eq!(title("make migrate"), theme.tool_pending);
-        assert_eq!(title("sleep 30"), theme.tool_error);
+        assert_eq!(title("make release"), theme.tool_error);
     }
 }
 
