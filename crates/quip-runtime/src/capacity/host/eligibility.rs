@@ -55,14 +55,6 @@ pub enum GpuShortfall {
     ComputeProhibited,
 }
 
-impl GpuShortfall {
-    /// Found only through the best-effort detail query, which the engine's
-    /// GPU selection does not read.
-    fn is_detail(self) -> bool {
-        matches!(self, Self::MigEnabled | Self::ComputeProhibited)
-    }
-}
-
 impl GpuRequirements {
     /// What `device` lacks, with its best-effort `details` when they could be
     /// read. Unknown details are never a shortfall. A model outside the
@@ -112,6 +104,30 @@ impl GpuRequirements {
     /// The device meets every required field and is a qualified model.
     pub fn qualifies(&self, device: &GpuDevice) -> bool {
         self.is_qualified_model(&device.name) && self.shortfalls(device, None).is_empty()
+    }
+
+    /// The GPU managed llama.cpp uses among `devices`: the qualified model
+    /// with the lowest UUID that meets every required field, or, when
+    /// `options` allow unqualified GPUs and no qualified one does, the
+    /// lowest UUID that meets them. Only the device query's fields count,
+    /// because the engine does not read the best-effort details. The engine
+    /// and [`Eligibility::llama`] both select through this, so the check
+    /// covers the GPU the engine launches on.
+    pub fn select<'a>(
+        &self,
+        devices: &'a [GpuDevice],
+        options: EligibilityOptions,
+    ) -> Option<&'a GpuDevice> {
+        let lowest = |qualified_only: bool| {
+            devices
+                .iter()
+                .filter(|device| {
+                    self.shortfalls(device, None).is_empty()
+                        && (!qualified_only || self.is_qualified_model(&device.name))
+                })
+                .min_by(|a, b| a.uuid.cmp(&b.uuid))
+        };
+        lowest(true).or_else(|| lowest(false).filter(|_| options.allow_unqualified_gpu))
     }
 
     /// Such as `an RTX 4090 (compute 8.9, at least 24,000 MiB, driver
@@ -391,9 +407,7 @@ impl Eligibility {
 
     /// Managed llama.cpp: x86_64 Linux, 60 GiB of system RAM and an NVIDIA
     /// GPU that meets [`LLAMA_GPU`]. It checks the GPU the engine would use,
-    /// the qualified one with the lowest UUID, or with unqualified GPUs
-    /// allowed and none qualified, the lowest UUID that otherwise meets the
-    /// required fields.
+    /// chosen by [`GpuRequirements::select`] with the same `options`.
     pub fn llama(facts: &HostFacts, gpus: &dyn GpuInventory, options: EligibilityOptions) -> Self {
         let mut eligibility = Self {
             machine: Machine::Other,
@@ -450,6 +464,9 @@ impl Eligibility {
                 Vec::new()
             }
         };
+        let engine_uuid = need
+            .select(&devices, options)
+            .map(|device| device.uuid.clone());
         let verdicts: Vec<GpuVerdict> = devices
             .into_iter()
             .map(|device| {
@@ -465,21 +482,8 @@ impl Eligibility {
                 }
             })
             .collect();
-        // The engine selects from the required fields alone.
-        let lowest = |qualified: bool| {
-            verdicts
-                .iter()
-                .filter(|verdict| {
-                    verdict
-                        .shortfalls
-                        .iter()
-                        .all(|shortfall| shortfall.is_detail())
-                        && (verdict.qualified_model || !qualified)
-                })
-                .min_by(|a, b| a.device.uuid.cmp(&b.device.uuid))
-        };
-        let selected =
-            lowest(true).or_else(|| lowest(false).filter(|_| options.allow_unqualified_gpu));
+        let selected = engine_uuid
+            .and_then(|uuid| verdicts.iter().find(|verdict| verdict.device.uuid == uuid));
         let Some(selected) = selected else {
             self.unmet.push(Requirement::Gpu {
                 need,

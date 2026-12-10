@@ -2,7 +2,7 @@ use super::LlamaError;
 use crate::capacity::{
     grouped,
     host::{
-        LLAMA_GPU,
+        EligibilityOptions, LLAMA_GPU,
         gpu::{GpuFreeMemory, GpuInventory, NvidiaSmi},
         linux::MemInfo,
     },
@@ -54,24 +54,28 @@ impl GpuState {
 
 impl NvidiaGpu {
     /// The qualified GPU with the lowest UUID, from the system's
-    /// `nvidia-smi`.
+    /// `nvidia-smi`. No setting allows an unqualified GPU yet, so the engine
+    /// selects with the default options, as setup's eligibility check does.
     pub(super) fn select() -> Result<Self, LlamaError> {
-        Self::select_from(Arc::new(NvidiaSmi::system()))
+        Self::select_from(Arc::new(NvidiaSmi::system()), EligibilityOptions::default())
     }
 
-    /// The qualified GPU with the lowest UUID in `inventory`, which later
-    /// readings also use.
-    pub(super) fn select_from(inventory: Arc<dyn GpuInventory>) -> Result<Self, LlamaError> {
-        let device = inventory
+    /// The GPU [`GpuRequirements::select`](crate::capacity::host::GpuRequirements::select)
+    /// chooses in `inventory` with `options`, the one eligibility checks.
+    /// Later readings use the same inventory.
+    pub(super) fn select_from(
+        inventory: Arc<dyn GpuInventory>,
+        options: EligibilityOptions,
+    ) -> Result<Self, LlamaError> {
+        let devices = inventory
             .devices()
-            .map_err(|_| LlamaError::GpuUnavailable)?
-            .into_iter()
-            .filter(|device| LLAMA_GPU.qualifies(device))
-            .min_by(|a, b| a.uuid.cmp(&b.uuid))
+            .map_err(|_| LlamaError::GpuUnavailable)?;
+        let device = LLAMA_GPU
+            .select(&devices, options)
             .ok_or(LlamaError::GpuUnavailable)?;
         Ok(Self {
-            uuid: device.uuid,
-            driver: device.driver.ok_or(LlamaError::GpuUnavailable)?,
+            uuid: device.uuid.clone(),
+            driver: device.driver.clone().ok_or(LlamaError::GpuUnavailable)?,
             inventory,
         })
     }
@@ -306,7 +310,7 @@ mod tests {
             ],
             ..FakeGpus::default()
         };
-        let gpu = NvidiaGpu::select_from(Arc::new(gpus)).unwrap();
+        let gpu = NvidiaGpu::select_from(Arc::new(gpus), EligibilityOptions::default()).unwrap();
         assert_eq!((gpu.uuid(), gpu.driver()), (SELECTED, "580.95.05"));
         let none = FakeGpus {
             devices: vec![device(
@@ -319,7 +323,7 @@ mod tests {
             ..FakeGpus::default()
         };
         assert!(matches!(
-            NvidiaGpu::select_from(Arc::new(none)),
+            NvidiaGpu::select_from(Arc::new(none), EligibilityOptions::default()),
             Err(LlamaError::GpuUnavailable)
         ));
         let failing = FakeGpus {
@@ -327,9 +331,79 @@ mod tests {
             ..FakeGpus::default()
         };
         assert!(matches!(
-            NvidiaGpu::select_from(Arc::new(failing)),
+            NvidiaGpu::select_from(Arc::new(failing), EligibilityOptions::default()),
             Err(LlamaError::GpuUnavailable)
         ));
+    }
+
+    #[test]
+    fn eligibility_checks_the_gpu_the_engine_selects_with_either_option() {
+        use crate::capacity::host::{Eligibility, HostFacts, LinuxFacts, PlatformFacts};
+        const RTX_4090: &str = "NVIDIA GeForce RTX 4090";
+        const ADA: &str = "NVIDIA RTX 6000 Ada Generation";
+        let host = HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(65_520_244),
+                ..LinuxFacts::default()
+            }),
+        };
+        let ada = |uuid| device(uuid, ADA, "8.9", 49_140, "595.91.07");
+        let rtx_4090 = |uuid, driver| device(uuid, RTX_4090, "8.9", 24_564, driver);
+        // Each inventory with the GPU selected without and with unqualified
+        // GPUs allowed.
+        let cases = [
+            // An unqualified GPU that meets every required field.
+            (vec![ada(SELECTED)], [None, Some(SELECTED)]),
+            // A qualified GPU wins over an unqualified one with a lower UUID.
+            (
+                vec![ada(SELECTED), rtx_4090(OTHER, "595.91.07")],
+                [Some(OTHER), Some(OTHER)],
+            ),
+            // A qualified model with too old a driver is never selected.
+            (
+                vec![rtx_4090(SELECTED, "560.35.03"), ada(OTHER)],
+                [None, Some(OTHER)],
+            ),
+            (
+                vec![
+                    rtx_4090(OTHER, "595.91.07"),
+                    rtx_4090(SELECTED, "595.91.07"),
+                ],
+                [Some(SELECTED), Some(SELECTED)],
+            ),
+            (
+                vec![device(
+                    SELECTED,
+                    "NVIDIA GeForce RTX 3080",
+                    "8.6",
+                    10_240,
+                    "560.35.03",
+                )],
+                [None, None],
+            ),
+        ];
+        for (devices, expected) in cases {
+            for (allow_unqualified_gpu, expected) in [false, true].into_iter().zip(expected) {
+                let options = EligibilityOptions {
+                    allow_unqualified_gpu,
+                };
+                let inventory = || FakeGpus {
+                    devices: devices.clone(),
+                    details: Some(Vec::new()),
+                    ..FakeGpus::default()
+                };
+                let checked = Eligibility::llama(&host, &inventory(), options)
+                    .gpu
+                    .map(|gpu| gpu.device.uuid);
+                let launched = NvidiaGpu::select_from(Arc::new(inventory()), options)
+                    .ok()
+                    .map(|gpu| gpu.uuid);
+                assert_eq!(checked, launched, "{devices:?} {options:?}");
+                assert_eq!(launched.as_deref(), expected, "{devices:?} {options:?}");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -381,7 +455,7 @@ mod tests {
             ],
             ..FakeGpus::default()
         };
-        let gpu = NvidiaGpu::select_from(Arc::new(gpus)).unwrap();
+        let gpu = NvidiaGpu::select_from(Arc::new(gpus), EligibilityOptions::default()).unwrap();
         let state = gpu.state(group).unwrap();
         assert_eq!(state.free_mib, 1_104);
         assert_eq!(state.worker_mib(ours), Some(22_944));
@@ -408,7 +482,8 @@ mod tests {
             }],
             ..FakeGpus::default()
         };
-        let gpu = NvidiaGpu::select_from(Arc::new(unreported)).unwrap();
+        let gpu =
+            NvidiaGpu::select_from(Arc::new(unreported), EligibilityOptions::default()).unwrap();
         assert_eq!(
             gpu.state(group).unwrap_err(),
             "could not verify NVIDIA GPU admission"
