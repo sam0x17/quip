@@ -77,6 +77,21 @@ impl Clock {
     }
 }
 
+/// What `/reload` did with a chat's MCP connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Rust 1.89 does not report this type while `reload_chat` is unused, so an
+// expectation here would go unfulfilled there.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the daemon reload (mcp-reload MR9) reports it")
+)]
+pub(crate) enum ChatReload {
+    /// The chat's sessions are closing; its next use connects again.
+    Restarted,
+    /// A turn holds the chat, so its sessions stay.
+    TurnRunning,
+}
+
 /// What a chat may do with its MCP servers, as the supervisor found it.
 pub(crate) enum Access {
     /// An unrestricted root chat, with the environment its servers inherit.
@@ -934,6 +949,43 @@ impl McpServers {
         if !closed.is_empty() {
             self.cleanup = Some(tokio::task::spawn_blocking(move || drop(closed)));
         }
+    }
+
+    /// Restarts one chat's MCP connections for `/reload`, unless a turn holds
+    /// the chat. The chat forgets its sessions, statuses and failures, and a
+    /// task closes the sessions after any call they are answering. A connect
+    /// still running closes what it opens and records nothing. Lightpanda
+    /// is left alone.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the daemon reload (mcp-reload MR9) calls it")
+    )]
+    pub(crate) fn reload_chat(&mut self, session: SessionId) -> ChatReload {
+        let Some(chat) = self.chats.get(&session).cloned() else {
+            return ChatReload::Restarted;
+        };
+        if chat.turns.load(Ordering::Acquire) > 0 {
+            return ChatReload::TurnRunning;
+        }
+        let slots = std::mem::take(&mut *chat.slots.lock().expect("MCP slots lock"));
+        chat.health().clear();
+        if slots.is_empty() {
+            return ChatReload::Restarted;
+        }
+        for slot in slots.values() {
+            slot.retired.store(true, Ordering::Release);
+        }
+        self.tasks.spawn(async move {
+            for slot in slots.into_values() {
+                let previous = {
+                    let mut open = slot.open.lock().await;
+                    slot.clear();
+                    open.take()
+                };
+                close(previous).await;
+            }
+        });
+        ChatReload::Restarted
     }
 
     /// Stops client-started attempts first, so a server that never answers

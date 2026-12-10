@@ -1033,3 +1033,105 @@ async fn a_keepalive_lists_tools_again_after_the_server_changed_them() {
     drop(turn);
     fixture.servers.shutdown().await.unwrap();
 }
+
+/// The notes server, which answers only once `go` exists in its working
+/// directory. It appends its process ID to `starts` at once.
+const LATE: &str = r#"
+printf '%s\n' "$$" >> starts
+while ! test -f go; do /bin/sleep 0.02; done
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"late","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+
+#[tokio::test]
+async fn a_reload_restarts_a_chats_connections_unless_a_turn_holds_it() {
+    let mut fixture = Fixture::new(&[("notes", NOTES)]);
+    fixture.ready();
+    fixture.configure(
+        "remote",
+        McpServerSettings::StreamableHttp {
+            enabled: true,
+            url: "http://127.0.0.1:9/mcp".into(),
+            auth: Some(AuthReference::Environment {
+                name: "QUIP_TEST_MISSING_TOKEN".into(),
+            }),
+        },
+    );
+    let session = SessionId::new();
+    fixture.control(session, CONNECT);
+    let view = fixture.settled(session).await;
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Connected);
+    assert!(failed(row(&view, "remote")), "{view:?}");
+    let [pid] = &fixture.pids()[..] else {
+        panic!("one server started");
+    };
+
+    // A turn holding the chat keeps everything.
+    let turn = fixture.turn(session);
+    assert_eq!(
+        fixture.servers.reload_chat(session),
+        ChatReload::TurnRunning
+    );
+    let view = fixture.control(session, VIEW);
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Connected);
+    assert!(failed(row(&view, "remote")));
+    drop(turn);
+
+    // Otherwise the sessions close and the chat forgets the failure.
+    assert_eq!(fixture.servers.reload_chat(session), ChatReload::Restarted);
+    let view = fixture.control(session, VIEW);
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Starting);
+    assert_eq!(row(&view, "remote").state, McpConnectionState::Starting);
+    timeout(Duration::from_secs(5), async {
+        while alive(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the reload closed the session");
+    assert_eq!(fixture.status("notes").connected_sessions, 0);
+
+    // The next connect starts fresh.
+    fixture.control(session, CONNECT);
+    let view = fixture.settled(session).await;
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Connected);
+    assert!(failed(row(&view, "remote")));
+    assert_eq!(fixture.pids().len(), 2);
+
+    // A chat without MCP state has nothing to restart.
+    assert_eq!(
+        fixture.servers.reload_chat(SessionId::new()),
+        ChatReload::Restarted
+    );
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_connect_still_running_at_a_reload_closes_what_it_opens() {
+    let mut fixture = Fixture::new(&[("notes", LATE)]);
+    let session = SessionId::new();
+    fixture.control(session, CONNECT);
+    wait_for(&fixture.marker("starts")).await;
+    let pid = fixture.pids().remove(0);
+    assert_eq!(fixture.servers.reload_chat(session), ChatReload::Restarted);
+    fs::write(fixture.marker("go"), "").unwrap();
+    timeout(Duration::from_secs(5), async {
+        while alive(&pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the attempt closed its session");
+    let view = fixture.control(session, VIEW);
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Starting);
+    assert_eq!(fixture.status("notes").connected_sessions, 0);
+    fixture.servers.shutdown().await.unwrap();
+}
