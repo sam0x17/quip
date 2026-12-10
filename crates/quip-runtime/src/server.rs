@@ -335,7 +335,10 @@ async fn serve_inner(
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
                         || matches!(&control.action, ClientAction::Compact(action)
-                            if !matches!(action.as_ref(), CompactionAction::Start(_)));
+                            if !matches!(action.as_ref(), CompactionAction::Start(_)))
+                        // A view that starts no connect still answers while the daemon stops.
+                        || matches!(&control.action, ClientAction::Mcp(request)
+                            if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                     } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }

@@ -1,14 +1,20 @@
 //! Daemon-owned sessions with the MCP servers in global settings.
 //!
-//! Each root chat gets at most one session per enabled server, opened when a
-//! turn collects tool definitions. Each server has its own slot in the chat,
-//! whose lock covers that server's discovery and calls only, so a slow server
-//! never delays another. A session closes when its settings change or it is
-//! disabled, after the idle timeout without use while no turn holds the chat,
-//! or when the daemon stops. A chat's status for a server lives while a turn
-//! holds the chat or the server's slot exists, and for the idle timeout after
-//! it was last observed. A failed connect stays in it until a successful
-//! connect or a settings change clears it.
+//! Each root chat gets at most one session per enabled server. A turn opens
+//! it when it collects tool definitions, and the `/mcp` manager can connect,
+//! reconnect or close it. Each server has its own slot in the chat, whose
+//! lock covers that server's discovery and calls only, so a slow server
+//! never delays another. A connect the manager starts runs outside every
+//! lock: a turn waits at most the discovery timeout for it and otherwise
+//! skips the server for that request. A session closes when its settings
+//! change or it is disabled, when its connection has ended or it has been
+//! idle for the idle timeout while no turn holds the chat, or when the
+//! daemon stops. A client that keeps the chat open marks its sessions used.
+//! A chat's status for a server lives while a turn holds the chat or the
+//! server's slot exists, and for the idle timeout after it was last
+//! observed, which such a client also refreshes. A failed connect stays in
+//! it until a successful connect, a settings change, a reconnect or
+//! applying the saved enabled flag clears it.
 
 pub(crate) mod view;
 
@@ -20,31 +26,39 @@ use quip_tools::{
     ToolError, ToolResult,
     native::{
         Cancellation, ToolContext,
-        mcp::{McpEndpoint, McpSession},
+        mcp::{McpEndpoint, McpError, McpSession},
     },
 };
-use quip_types::{McpServerStatus, RunLease, SessionId, ToolDefinition};
+use quip_types::{
+    AgentPermissions, MAX_MCP_VIEW_TOOLS, McpConnectionState, McpServerRef, McpServerScope,
+    McpServerStatus, McpServerView, McpSessionAction, McpSessionView, McpToolView, RunLease,
+    SessionId, ToolDefinition,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
     sync::{
         Arc, Mutex as SyncMutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
-    task::JoinHandle,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch},
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a connect started from the `/mcp` manager may take.
+const PANEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OPEN_SERVERS: usize = 64;
 const MAX_TRACKED_CHATS: usize = 128;
 const NOT_ADVERTISED: &str = "MCP tool was not advertised for this run.";
+const CONNECTION_LIMIT: &str = "MCP server connection limit reached";
+const DISCOVERY_TIMED_OUT: &str = "MCP tool discovery timed out";
 
 type ServerSettings = BTreeMap<String, McpServerSettings>;
 
@@ -62,14 +76,32 @@ impl Clock {
     }
 }
 
+/// What a chat may do with its MCP servers, as the supervisor found it.
+pub(crate) enum Access {
+    /// An unrestricted root chat, with the environment its servers inherit.
+    Full {
+        environment: Vec<(OsString, OsString)>,
+        ephemeral: bool,
+    },
+    /// Every row is unavailable for this reason.
+    Restricted(String),
+}
+
 pub(crate) struct McpServers {
     settings: SettingsStore,
+    settings_path: String,
     agents_from_settings: bool,
     chats: HashMap<SessionId, Arc<Chat>>,
     server_admission: Arc<Semaphore>,
+    /// The last attempt number given out. It increases across the daemon,
+    /// so a slot created again never repeats one.
+    last_attempt: u64,
     clock: Clock,
     idle_timeout: Duration,
     cleanup: Option<JoinHandle<()>>,
+    /// Connects and closes that clients started. They are not supervisor
+    /// work, so a stop aborts them instead of waiting.
+    tasks: JoinSet<()>,
 }
 
 #[derive(Default)]
@@ -83,12 +115,48 @@ struct Chat {
 
 /// One server in one chat. The `open` lock covers that server's discovery
 /// and calls only.
-#[derive(Default)]
 struct Slot {
     open: Mutex<Option<ServerSession>>,
     /// What the open session's last discovery advertised. It changes only
     /// under `open` and can be read without it.
     shared: SyncMutex<Advertisement>,
+    /// The latest attempt a client started for this server.
+    attempt: watch::Sender<Attempt>,
+    /// Set once the chat dropped this slot. An attempt that finishes later
+    /// closes what it opened and records nothing.
+    retired: AtomicBool,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            open: Mutex::default(),
+            shared: SyncMutex::default(),
+            attempt: watch::Sender::new(Attempt::default()),
+            retired: AtomicBool::new(false),
+        }
+    }
+}
+
+/// A connect, reconnect or rediscovery started outside a turn. Number 0
+/// means none has started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Attempt {
+    id: u64,
+    running: bool,
+    /// Rediscovering an open session's tools, which views do not show as
+    /// connecting.
+    rediscovery: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Connect when the slot has no live session.
+    Missing,
+    /// Close the slot's session and connect again.
+    Replace,
+    /// List the open session's tools again after the server changed them.
+    Rediscover,
 }
 
 #[derive(Default)]
@@ -96,6 +164,8 @@ struct Advertisement {
     definitions: Vec<ToolDefinition>,
     /// The run that last received `definitions`.
     lease: Option<RunLease>,
+    /// The tools under the names their server gave, for views.
+    tools: Vec<McpToolView>,
 }
 
 impl Slot {
@@ -113,10 +183,22 @@ impl Slot {
         self.shared().lease = None;
     }
 
-    fn advertise(&self, lease: RunLease, definitions: &[ToolDefinition]) {
+    fn advertise(&self, lease: RunLease, definitions: &[ToolDefinition], tools: Vec<McpToolView>) {
         let mut shared = self.shared();
         shared.definitions = definitions.to_vec();
         shared.lease = Some(lease);
+        shared.tools = tools;
+    }
+
+    /// Records a discovery made outside a turn. The run that received the
+    /// earlier tools keeps them only if they are unchanged.
+    fn install(&self, definitions: Vec<ToolDefinition>, tools: Vec<McpToolView>) {
+        let mut shared = self.shared();
+        if shared.definitions != definitions {
+            shared.definitions = definitions;
+            shared.lease = None;
+        }
+        shared.tools = tools;
     }
 
     /// The tools advertised to `lease`, if it was the last run to receive them.
@@ -133,6 +215,10 @@ impl Slot {
                 .definitions
                 .iter()
                 .any(|definition| definition.name == name)
+    }
+
+    fn retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 }
 
@@ -151,8 +237,9 @@ struct Health {
     connected: bool,
     /// The last tool call's error. A successful call or connect clears it.
     error: Option<String>,
-    /// Why the last connect or discovery failed. Only a successful connect
-    /// or a settings change clears it, however long ago it was recorded.
+    /// Why the last connect or discovery failed. A successful connect, a
+    /// settings change, a reconnect or applying the enabled flag clears
+    /// it, however long ago it was recorded.
     failure: Option<String>,
     observed: Instant,
 }
@@ -181,6 +268,97 @@ enum Outcome {
     Cancelled,
 }
 
+impl Chat {
+    fn slot(&self, name: &str) -> Arc<Slot> {
+        self.slots
+            .lock()
+            .expect("MCP slots lock")
+            .entry(name.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn existing_slot(&self, name: &str) -> Option<Arc<Slot>> {
+        self.slots
+            .lock()
+            .expect("MCP slots lock")
+            .get(name)
+            .cloned()
+    }
+
+    fn health(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Health>> {
+        self.health.lock().expect("MCP health lock")
+    }
+
+    /// Updates the chat's status for a server. A status recorded under other
+    /// settings starts over. An ephemeral chat's errors keep no text, since
+    /// `quip mcp status` shows them to every client.
+    fn record(
+        &self,
+        now: Instant,
+        ephemeral: bool,
+        name: &str,
+        settings: &McpServerSettings,
+        connected: bool,
+        outcome: Outcome,
+    ) {
+        let redact = |error: String| {
+            if ephemeral {
+                "ephemeral tool request failed".to_owned()
+            } else {
+                error
+            }
+        };
+        let mut health = self.health();
+        let status = health
+            .entry(name.to_owned())
+            .or_insert_with(|| Health::new(settings, now));
+        if status.settings != *settings {
+            *status = Health::new(settings, now);
+        }
+        status.connected = connected;
+        status.observed = now;
+        match outcome {
+            Outcome::Connected => {
+                status.error = None;
+                status.failure = None;
+            }
+            Outcome::Failed(error) => status.failure = Some(redact(error)),
+            Outcome::Called(error) => status.error = error.map(redact),
+            Outcome::Cancelled => {}
+        }
+    }
+
+    fn forget_failure(&self, name: &str) {
+        if let Some(status) = self.health().get_mut(name) {
+            status.failure = None;
+        }
+    }
+
+    /// Whether a client's connect should start for this server: it has no
+    /// recorded failure, no running attempt and no live session.
+    fn may_connect(&self, name: &str, settings: &McpServerSettings) -> bool {
+        let failed = self
+            .health()
+            .get(name)
+            .is_some_and(|status| status.settings == *settings && status.failure.is_some());
+        if failed {
+            return false;
+        }
+        let Some(slot) = self.existing_slot(name) else {
+            return true;
+        };
+        if slot.attempt.borrow().running {
+            return false;
+        }
+        slot.open.try_lock().is_ok_and(|open| {
+            !open
+                .as_ref()
+                .is_some_and(|entry| entry.settings == *settings && entry.session.is_connected())
+        })
+    }
+}
+
 struct TurnTools {
     ephemeral: bool,
     settings: SettingsStore,
@@ -190,6 +368,9 @@ struct TurnTools {
     environment: Vec<(OsString, OsString)>,
     server_admission: Arc<Semaphore>,
     clock: Clock,
+    /// The client attempt this run already waited for, per server. The run
+    /// waits for each attempt once.
+    waited: SyncMutex<BTreeMap<String, u64>>,
 }
 
 impl Drop for TurnTools {
@@ -213,12 +394,15 @@ impl McpServers {
         let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
         Ok(Self {
             settings,
+            settings_path: view::settings_path(paths),
             agents_from_settings,
             chats: HashMap::new(),
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
+            last_attempt: 0,
             clock,
             idle_timeout,
             cleanup: None,
+            tasks: JoinSet::new(),
         })
     }
 
@@ -247,13 +431,7 @@ impl McpServers {
         {
             return None;
         }
-        if self.chats.len() >= MAX_TRACKED_CHATS && !self.chats.contains_key(&session) {
-            self.reap();
-            if self.chats.len() >= MAX_TRACKED_CHATS {
-                return None;
-            }
-        }
-        let chat = self.chats.entry(session).or_default().clone();
+        let chat = self.insert(session).ok()?;
         chat.turns.fetch_add(1, Ordering::AcqRel);
         Some(TurnTools {
             ephemeral,
@@ -264,7 +442,19 @@ impl McpServers {
             environment: environment.to_vec(),
             server_admission: self.server_admission.clone(),
             clock: self.clock.clone(),
+            waited: SyncMutex::default(),
         })
+    }
+
+    /// The chat's entry, added if the table has room.
+    fn insert(&mut self, session: SessionId) -> std::result::Result<Arc<Chat>, &'static str> {
+        if self.chats.len() >= MAX_TRACKED_CHATS && !self.chats.contains_key(&session) {
+            self.reap();
+            if self.chats.len() >= MAX_TRACKED_CHATS {
+                return Err(view::TOO_MANY_CHATS);
+            }
+        }
+        Ok(self.chats.entry(session).or_default().clone())
     }
 
     pub(crate) fn has_chats(&self) -> bool {
@@ -285,7 +475,7 @@ impl McpServers {
             let mut latest = None;
             if status.enabled {
                 for chat in self.chats.values() {
-                    let health = chat.health.lock().expect("MCP health lock");
+                    let health = chat.health();
                     let Some(health) = health.get(&status.name).filter(|x| x.settings == server)
                     else {
                         continue;
@@ -302,15 +492,354 @@ impl McpServers {
         Ok(statuses)
     }
 
-    /// Closes sessions whose settings changed or that are disabled, and
-    /// sessions unused for the idle timeout while no turn holds their chat.
-    /// A session answering a request is checked again later. A kept session
-    /// whose connection has ended counts as disconnected. A chat's status for
-    /// a server is kept while a turn holds the chat or the server's slot
-    /// exists, and for the idle timeout after it was last observed, unless
-    /// the server's settings changed. A failure recorded before any session
-    /// opened is kept the same way.
+    /// Applies a client's request for one chat and returns the chat's view
+    /// afterwards. Only a chat with full access connects, and the view never
+    /// waits for a server's lock.
+    pub(crate) fn control(
+        &mut self,
+        session: SessionId,
+        action: &McpSessionAction,
+        access: &Access,
+    ) -> McpSessionView {
+        let mut notices = Vec::new();
+        let servers = load_servers(&self.settings).unwrap_or_else(|error| {
+            notices.push(view::cut(&format!("config: {error}"), view::MAX_TEXT_BYTES));
+            ServerSettings::new()
+        });
+        let (restriction, unavailable) = match access {
+            Access::Restricted(reason) => (Some(reason.clone()), Some(reason.as_str())),
+            Access::Full {
+                environment,
+                ephemeral,
+            } => (
+                None,
+                self.act(session, action, &servers, environment, *ephemeral)
+                    .err(),
+            ),
+        };
+        let chat = self.chats.get(&session).cloned();
+        let rows = servers
+            .iter()
+            .map(|(name, settings)| self.row(chat.as_deref(), name, settings, unavailable))
+            .collect();
+        let mut view = McpSessionView {
+            session_id: session,
+            settings_path: self.settings_path.clone(),
+            notices,
+            restriction,
+            servers: rows,
+        };
+        view::fit(&mut view);
+        view
+    }
+
+    /// Starts what the request asks for. Fails only when the chat table is
+    /// full.
+    fn act(
+        &mut self,
+        session: SessionId,
+        action: &McpSessionAction,
+        servers: &ServerSettings,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+    ) -> std::result::Result<(), &'static str> {
+        match action {
+            McpSessionAction::View { connect, keepalive } => {
+                if *keepalive && let Some(chat) = self.chats.get(&session).cloned() {
+                    self.keepalive(&chat, servers, environment, ephemeral);
+                }
+                if *connect {
+                    let chat = self.insert(session)?;
+                    for (name, settings) in servers {
+                        if settings.enabled() && chat.may_connect(name, settings) {
+                            self.connect(
+                                &chat,
+                                name,
+                                settings,
+                                environment,
+                                ephemeral,
+                                Kind::Missing,
+                            );
+                        }
+                    }
+                }
+            }
+            McpSessionAction::Reconnect {
+                server: McpServerRef::Configured(name),
+                expected_attempt,
+            } => {
+                let Some(settings) = servers.get(name).filter(|settings| settings.enabled()) else {
+                    return Ok(());
+                };
+                let chat = self.insert(session)?;
+                // A retried request finds the attempt it started.
+                let current = chat
+                    .existing_slot(name)
+                    .map_or(0, |slot| slot.attempt.borrow().id);
+                if expected_attempt.is_some_and(|expected| expected < current) {
+                    return Ok(());
+                }
+                chat.forget_failure(name);
+                self.connect(&chat, name, settings, environment, ephemeral, Kind::Replace);
+            }
+            McpSessionAction::Sync {
+                server: McpServerRef::Configured(name),
+            } => match servers.get(name) {
+                Some(settings) if settings.enabled() => {
+                    let chat = self.insert(session)?;
+                    chat.forget_failure(name);
+                    if chat.may_connect(name, settings) {
+                        self.connect(&chat, name, settings, environment, ephemeral, Kind::Missing);
+                    }
+                }
+                _ => {
+                    if let Some(chat) = self.chats.get(&session).cloned() {
+                        self.disconnect(&chat, name);
+                    }
+                }
+            },
+            McpSessionAction::Reconnect {
+                server: McpServerRef::Lightpanda,
+                ..
+            }
+            | McpSessionAction::Sync {
+                server: McpServerRef::Lightpanda,
+            } => {}
+        }
+        Ok(())
+    }
+
+    /// Marks the chat's live sessions used and its statuses observed, and
+    /// lists a session's tools again when its server said they changed.
+    fn keepalive(
+        &mut self,
+        chat: &Arc<Chat>,
+        servers: &ServerSettings,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+    ) {
+        let now = self.clock.now();
+        let slots: Vec<_> = chat
+            .slots
+            .lock()
+            .expect("MCP slots lock")
+            .iter()
+            .map(|(name, slot)| (name.clone(), slot.clone()))
+            .collect();
+        let mut changed = Vec::new();
+        {
+            let mut health = chat.health();
+            for status in health.values_mut() {
+                status.observed = now;
+            }
+            for (name, slot) in slots {
+                // A busy slot is in use already.
+                let Ok(mut open) = slot.open.try_lock() else {
+                    continue;
+                };
+                let Some(entry) = open.as_mut() else {
+                    continue;
+                };
+                let connected = entry.session.is_connected();
+                if let Some(status) = health.get_mut(&name) {
+                    status.connected = connected;
+                }
+                if !connected {
+                    continue;
+                }
+                entry.last_used = now;
+                if entry.session.needs_discovery()
+                    && !slot.attempt.borrow().running
+                    && servers.get(&name) == Some(&entry.settings)
+                {
+                    changed.push((
+                        name,
+                        entry.settings.clone(),
+                        entry.endpoint.clone(),
+                        slot.clone(),
+                    ));
+                }
+            }
+        }
+        for (name, settings, endpoint, slot) in changed {
+            self.spawn_attempt(
+                chat,
+                slot,
+                &name,
+                &settings,
+                endpoint,
+                environment,
+                ephemeral,
+                Kind::Rediscover,
+            );
+        }
+    }
+
+    fn connect(
+        &mut self,
+        chat: &Arc<Chat>,
+        name: &str,
+        settings: &McpServerSettings,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+        kind: Kind,
+    ) {
+        let endpoint = match settings.endpoint(environment) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                let now = self.clock.now();
+                chat.record(
+                    now,
+                    ephemeral,
+                    name,
+                    settings,
+                    false,
+                    Outcome::Failed(error.to_string()),
+                );
+                return;
+            }
+        };
+        let slot = chat.slot(name);
+        self.spawn_attempt(
+            chat,
+            slot,
+            name,
+            settings,
+            endpoint,
+            environment,
+            ephemeral,
+            kind,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an attempt captures one server's whole context"
+    )]
+    fn spawn_attempt(
+        &mut self,
+        chat: &Arc<Chat>,
+        slot: Arc<Slot>,
+        name: &str,
+        settings: &McpServerSettings,
+        endpoint: McpEndpoint,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+        kind: Kind,
+    ) {
+        self.last_attempt += 1;
+        let id = self.last_attempt;
+        slot.attempt.send_replace(Attempt {
+            id,
+            running: true,
+            rediscovery: kind == Kind::Rediscover,
+        });
+        let attempt = AttemptJob {
+            chat: chat.clone(),
+            slot,
+            id,
+            kind,
+            name: name.to_owned(),
+            settings: settings.clone(),
+            endpoint,
+            store: self.settings.clone(),
+            agents_from_settings: self.agents_from_settings,
+            environment: environment.to_vec(),
+            admission: self.server_admission.clone(),
+            clock: self.clock.clone(),
+            ephemeral,
+        };
+        self.tasks.spawn(attempt.run());
+    }
+
+    /// Closes the chat's session with a server that is no longer enabled.
+    fn disconnect(&mut self, chat: &Chat, name: &str) {
+        if let Some(status) = chat.health().get_mut(name) {
+            status.connected = false;
+        }
+        let Some(slot) = chat.existing_slot(name) else {
+            return;
+        };
+        self.tasks.spawn(async move {
+            let previous = {
+                let mut open = slot.open.lock().await;
+                slot.clear();
+                open.take()
+            };
+            close(previous).await;
+        });
+    }
+
+    /// One configured server as the chat sees it now.
+    fn row(
+        &self,
+        chat: Option<&Chat>,
+        name: &str,
+        settings: &McpServerSettings,
+        unavailable: Option<&str>,
+    ) -> McpServerView {
+        let slot = chat.and_then(|chat| chat.existing_slot(name));
+        let health = chat.and_then(|chat| {
+            chat.health()
+                .get(name)
+                .filter(|status| status.settings == *settings)
+                .map(|status| (status.connected, status.failure.clone()))
+        });
+        let attempt = slot
+            .as_ref()
+            .map_or_else(Attempt::default, |slot| *slot.attempt.borrow());
+        let known = health.as_ref().map(|(connected, _)| *connected);
+        let connected = match &slot {
+            None => known.map(|_| false),
+            Some(slot) => match slot.open.try_lock() {
+                Ok(open) => match open.as_ref().filter(|entry| entry.settings == *settings) {
+                    Some(entry) => Some(entry.session.is_connected()),
+                    None => known.map(|_| false),
+                },
+                // A turn is using the session.
+                Err(_) => known,
+            },
+        };
+        let state = view::derive_state(&view::Observed {
+            enabled: settings.enabled(),
+            unavailable,
+            connecting: attempt.running && !attempt.rediscovery,
+            failure: health.as_ref().and_then(|(_, failure)| failure.as_deref()),
+            connected,
+        });
+        let mut tools = match (&state, &slot) {
+            (McpConnectionState::Connected, Some(slot)) => slot.shared().tools.clone(),
+            _ => Vec::new(),
+        };
+        let omitted = tools.len().saturating_sub(MAX_MCP_VIEW_TOOLS);
+        tools.truncate(MAX_MCP_VIEW_TOOLS);
+        McpServerView {
+            server: McpServerRef::Configured(name.to_owned()),
+            name: name.to_owned(),
+            scope: McpServerScope::Global,
+            source: self.settings_path.clone(),
+            override_source: None,
+            transport: Some(settings.transport()),
+            target: view::target(settings),
+            enabled: settings.enabled(),
+            state,
+            attempt: attempt.id,
+            tools,
+            tools_omitted: u32::try_from(omitted).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Closes sessions whose settings changed or that are disabled, and,
+    /// while no turn holds their chat, sessions whose connection ended or
+    /// that were unused for the idle timeout. A session answering a request
+    /// is checked again later. A kept session whose connection has ended
+    /// counts as disconnected. A chat's status for a server is kept while a
+    /// turn holds the chat or the server's slot exists, and for the idle
+    /// timeout after it was last observed, unless the server's settings
+    /// changed. A failure recorded before any session opened is kept the
+    /// same way.
     pub(crate) fn reap(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
         if self
             .cleanup
             .as_ref()
@@ -331,13 +860,20 @@ impl McpServers {
                     return true;
                 };
                 let Some(entry) = open.as_ref() else {
-                    return Arc::strong_count(slot) > 1;
+                    // An empty slot keeps its attempt number while the
+                    // chat's status for the server lasts.
+                    return Arc::strong_count(slot) > 1
+                        || turn_running
+                        || health
+                            .get(name)
+                            .is_some_and(|status| !idle(status.observed));
                 };
+                let alive = entry.session.is_connected();
                 let close = settings.get(name) != Some(&entry.settings)
-                    || (!turn_running && idle(entry.last_used));
+                    || (!turn_running && (!alive || idle(entry.last_used)));
                 // A kept session counts as connected only while its
                 // connection lasts.
-                let connected = !close && entry.session.is_connected();
+                let connected = !close && alive;
                 if let Some(status) = health.get_mut(name) {
                     status.connected = connected;
                 }
@@ -359,7 +895,10 @@ impl McpServers {
         }
     }
 
+    /// Stops client-started attempts first, so a server that never answers
+    /// cannot hold up the stop.
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
+        self.tasks.shutdown().await;
         let chats = std::mem::take(&mut self.chats);
         let close = tokio::task::spawn_blocking(move || drop(chats));
         let previous = match self.cleanup.take() {
@@ -371,6 +910,159 @@ impl McpServers {
     }
 }
 
+/// A connect, reconnect or rediscovery that a client started. It holds no
+/// slot lock while it connects.
+struct AttemptJob {
+    chat: Arc<Chat>,
+    slot: Arc<Slot>,
+    id: u64,
+    kind: Kind,
+    name: String,
+    settings: McpServerSettings,
+    endpoint: McpEndpoint,
+    store: SettingsStore,
+    agents_from_settings: bool,
+    environment: Vec<(OsString, OsString)>,
+    admission: Arc<Semaphore>,
+    clock: Clock,
+    ephemeral: bool,
+}
+
+impl AttemptJob {
+    async fn run(self) {
+        let learned = match self.kind {
+            Kind::Missing | Kind::Replace => self.connect().await,
+            Kind::Rediscover => self.rediscover().await,
+        };
+        if let Some((connected, outcome)) = learned
+            && !self.slot.retired()
+        {
+            self.chat.record(
+                self.clock.now(),
+                self.ephemeral,
+                &self.name,
+                &self.settings,
+                connected,
+                outcome,
+            );
+        }
+        self.slot.attempt.send_if_modified(|attempt| {
+            let current = attempt.id == self.id && attempt.running;
+            if current {
+                attempt.running = false;
+            }
+            current
+        });
+    }
+
+    async fn connect(&self) -> Option<(bool, Outcome)> {
+        if self.kind == Kind::Replace {
+            let previous = {
+                let mut open = self.slot.open.lock().await;
+                self.slot.clear();
+                open.take()
+            };
+            close(previous).await;
+        }
+        let cancellation = Cancellation::new();
+        let connecting = async {
+            let admission = self
+                .admission
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CONNECTION_LIMIT.to_owned())?;
+            let mut session = McpSession::new(self.name.clone(), self.endpoint.clone())
+                .map_err(|error| error.to_string())?;
+            let definitions = session
+                .definitions(&cancellation)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((session, definitions, admission))
+        };
+        let (session, definitions, admission) =
+            match timeout(PANEL_CONNECT_TIMEOUT, connecting).await {
+                Ok(Ok(connected)) => connected,
+                Ok(Err(error)) => return Some((false, Outcome::Failed(error))),
+                Err(_) => return Some((false, Outcome::Failed(McpError::Timeout.to_string()))),
+            };
+        let tools = tool_views(&session, &definitions);
+        let fresh = ServerSession {
+            settings: self.settings.clone(),
+            endpoint: self.endpoint.clone(),
+            session,
+            last_used: self.clock.now(),
+            _admission: admission,
+        };
+        let mut open = self.slot.open.lock().await;
+        // The settings, the chat's access or the chat's slots changed
+        // while connecting.
+        if self.slot.retired() || !self.admitted() {
+            drop(open);
+            close(Some(fresh)).await;
+            return None;
+        }
+        // A turn that connected meanwhile keeps its session.
+        let keep = self.kind == Kind::Missing
+            && open.as_ref().is_some_and(|entry| {
+                entry.settings == self.settings
+                    && entry.endpoint == self.endpoint
+                    && entry.session.is_connected()
+            });
+        let unused = if keep {
+            Some(fresh)
+        } else {
+            let previous = open.replace(fresh);
+            self.slot.install(definitions, tools);
+            previous
+        };
+        drop(open);
+        close(unused).await;
+        Some((true, Outcome::Connected))
+    }
+
+    /// Lists the tools of the session this attempt was started for, unless
+    /// a turn has done so meanwhile. Holds the server's lock for at most the
+    /// discovery timeout.
+    async fn rediscover(&self) -> Option<(bool, Outcome)> {
+        let mut open = self.slot.open.lock().await;
+        let entry = open
+            .as_mut()
+            .filter(|entry| entry.settings == self.settings && entry.endpoint == self.endpoint)?;
+        if !entry.session.is_connected()
+            || !entry.session.needs_discovery()
+            || self.slot.retired()
+            || !self.admitted()
+        {
+            return None;
+        }
+        let cancellation = Cancellation::new();
+        let result = timeout(DISCOVERY_TIMEOUT, entry.session.definitions(&cancellation)).await;
+        let connected = entry.session.is_connected();
+        let error = match result {
+            Ok(Ok(definitions)) => {
+                let tools = tool_views(&entry.session, &definitions);
+                self.slot.install(definitions, tools);
+                return Some((connected, Outcome::Connected));
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => DISCOVERY_TIMED_OUT.to_owned(),
+        };
+        self.slot.clear();
+        Some((connected, Outcome::Failed(error)))
+    }
+
+    fn admitted(&self) -> bool {
+        admitted(
+            &self.store,
+            self.agents_from_settings,
+            &self.environment,
+            &self.name,
+            &self.settings,
+            &self.endpoint,
+        )
+    }
+}
+
 impl TurnTools {
     fn permission_matches(
         &self,
@@ -378,76 +1070,61 @@ impl TurnTools {
         settings: &McpServerSettings,
         endpoint: &McpEndpoint,
     ) -> bool {
-        let Ok(snapshot) = self.settings.load() else {
-            return false;
-        };
-        if self.agents_from_settings
-            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
-        {
+        admitted(
+            &self.settings,
+            self.agents_from_settings,
+            &self.environment,
+            name,
+            settings,
+            endpoint,
+        )
+    }
+
+    /// Waits up to the discovery timeout for an attempt a client started for
+    /// this server, unless this run already waited for it. False when it is
+    /// still running or the request was cancelled.
+    async fn settled(&self, name: &str, slot: &Slot, cancellation: &Cancellation) -> bool {
+        let mut attempt = slot.attempt.subscribe();
+        let current = *attempt.borrow_and_update();
+        if !current.running {
+            return true;
+        }
+        if self.waited().get(name) == Some(&current.id) {
             return false;
         }
-        snapshot.settings.mcp.servers.get(name).is_some_and(|live| {
-            live.enabled()
-                && live == settings
-                && live
-                    .endpoint(&self.environment)
-                    .is_ok_and(|live| &live == endpoint)
-        })
+        let settled = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return false,
+            settled = timeout(DISCOVERY_TIMEOUT, attempt.wait_for(|attempt| !attempt.running)) => {
+                settled.is_ok_and(|settled| settled.is_ok())
+            }
+        };
+        if !settled {
+            self.waited().insert(name.to_owned(), current.id);
+        }
+        settled
     }
 
-    fn slot(&self, name: &str) -> Arc<Slot> {
-        self.chat
-            .slots
-            .lock()
-            .expect("MCP slots lock")
-            .entry(name.to_owned())
-            .or_default()
-            .clone()
+    fn waited(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.waited.lock().expect("MCP wait lock")
     }
 
-    fn existing_slot(&self, name: &str) -> Option<Arc<Slot>> {
-        self.chat
-            .slots
-            .lock()
-            .expect("MCP slots lock")
-            .get(name)
-            .cloned()
-    }
-
-    /// Updates the chat's status for a server. A status recorded under other
-    /// settings starts over.
     fn record(&self, name: &str, settings: &McpServerSettings, connected: bool, outcome: Outcome) {
-        let redact = |error: String| {
-            if self.ephemeral {
-                "ephemeral tool request failed".to_owned()
-            } else {
-                error
-            }
-        };
-        let now = self.clock.now();
-        let mut health = self.chat.health.lock().expect("MCP health lock");
-        let status = health
-            .entry(name.to_owned())
-            .or_insert_with(|| Health::new(settings, now));
-        if status.settings != *settings {
-            *status = Health::new(settings, now);
-        }
-        status.connected = connected;
-        status.observed = now;
-        match outcome {
-            Outcome::Connected => {
-                status.error = None;
-                status.failure = None;
-            }
-            Outcome::Failed(error) => status.failure = Some(redact(error)),
-            Outcome::Called(error) => status.error = error.map(redact),
-            Outcome::Cancelled => {}
-        }
+        self.chat.record(
+            self.clock.now(),
+            self.ephemeral,
+            name,
+            settings,
+            connected,
+            outcome,
+        );
     }
 
     /// Opens or reuses the server's session and returns the tools this run
-    /// may call. Waits only for this server's slot. A cancelled request
-    /// returns no tools and records no failure.
+    /// may call. Waits only for this server's slot. A run waits at most the
+    /// discovery timeout for each connect a client started, and skips the
+    /// server until it finishes. A cancelled request returns no tools and
+    /// records no failure.
     async fn server_definitions(
         &self,
         name: &str,
@@ -457,7 +1134,10 @@ impl TurnTools {
         let endpoint = settings
             .endpoint(&self.environment)
             .map_err(|error| error.to_string())?;
-        let slot = self.slot(name);
+        let slot = self.chat.slot(name);
+        if !self.settled(name, &slot, cancellation).await {
+            return Ok(Vec::new());
+        }
         let mut open = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(Vec::new()),
@@ -477,7 +1157,7 @@ impl TurnTools {
                 .server_admission
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| "MCP server connection limit reached".to_owned())?;
+                .map_err(|_| CONNECTION_LIMIT.to_owned())?;
             let session = McpSession::new(name.to_owned(), endpoint.clone())
                 .map_err(|error| error.to_string())?;
             *open = Some(ServerSession {
@@ -501,21 +1181,30 @@ impl TurnTools {
         slot.withdraw();
         let result = timeout(DISCOVERY_TIMEOUT, entry.session.definitions(cancellation)).await;
         let connected = entry.session.is_connected();
-        let definitions = match result {
-            Ok(Ok(definitions)) => definitions,
+        let error = match result {
+            Ok(Ok(definitions)) => {
+                if !self.permission_matches(name, &entry.settings, &entry.endpoint) {
+                    return Ok(Vec::new());
+                }
+                self.record(name, settings, connected, Outcome::Connected);
+                let tools = tool_views(&entry.session, &definitions);
+                slot.advertise(self.lease, &definitions, tools);
+                return Ok(definitions);
+            }
             Ok(Err(_)) if cancellation.is_cancelled() => {
                 self.record(name, settings, connected, Outcome::Cancelled);
                 return Ok(Vec::new());
             }
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(_) => return Err("MCP tool discovery timed out".to_owned()),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => DISCOVERY_TIMED_OUT.to_owned(),
         };
-        if !self.permission_matches(name, &entry.settings, &entry.endpoint) {
-            return Ok(Vec::new());
+        slot.clear();
+        // A session left without a connection gives its connection permit
+        // back; the next request starts a new one.
+        if let Some(dead) = open.take_if(|entry| !entry.session.is_connected()) {
+            tokio::task::spawn_blocking(move || drop(dead));
         }
-        self.record(name, settings, connected, Outcome::Connected);
-        slot.advertise(self.lease, &definitions);
-        Ok(definitions)
+        Err(error)
     }
 }
 
@@ -565,7 +1254,7 @@ impl ExternalTools for TurnTools {
             {
                 return refusal("MCP server is disabled in global settings.");
             }
-            let Some(slot) = self.existing_slot(server) else {
+            let Some(slot) = self.chat.existing_slot(server) else {
                 return refusal(NOT_ADVERTISED);
             };
             let mut open = tokio::select! {
@@ -606,6 +1295,54 @@ impl ExternalTools for TurnTools {
                 Err(error) => refusal(error.to_string()),
             }
         })
+    }
+}
+
+/// Whether the saved settings still enable this server as connected, and
+/// the agent permissions still allow MCP servers.
+fn admitted(
+    store: &SettingsStore,
+    agents_from_settings: bool,
+    environment: &[(OsString, OsString)],
+    name: &str,
+    settings: &McpServerSettings,
+    endpoint: &McpEndpoint,
+) -> bool {
+    let Ok(snapshot) = store.load() else {
+        return false;
+    };
+    if agents_from_settings && snapshot.settings.agents.permissions != AgentPermissions::FULL {
+        return false;
+    }
+    snapshot.settings.mcp.servers.get(name).is_some_and(|live| {
+        live.enabled()
+            && live == settings
+            && live
+                .endpoint(environment)
+                .is_ok_and(|live| &live == endpoint)
+    })
+}
+
+/// The tools a discovery found, under the names their server gave.
+fn tool_views(session: &McpSession, definitions: &[ToolDefinition]) -> Vec<McpToolView> {
+    let raw: HashMap<&str, &str> = session.offered_tools().collect();
+    definitions
+        .iter()
+        .map(|definition| {
+            let name = raw
+                .get(definition.name.as_str())
+                .copied()
+                .unwrap_or(&definition.name);
+            view::tool(name, &definition.description)
+        })
+        .collect()
+}
+
+/// Drops sessions on a blocking worker, since closing one reaps its
+/// process.
+async fn close<T: Send + 'static>(value: Option<T>) {
+    if let Some(value) = value {
+        let _ = tokio::task::spawn_blocking(move || drop(value)).await;
     }
 }
 
