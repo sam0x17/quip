@@ -35,6 +35,9 @@ fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-# Fixtures build in a temporary directory beside their final one.
+# Fixtures build in a temporary directory beside their final one, and
+# reports are written through one.
 tempfile.workspace = true
+# Report IDs carry the UTC time a run started.
+time.workspace = true
 uuid.workspace = true

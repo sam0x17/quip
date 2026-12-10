@@ -1,0 +1,548 @@
+//! Redaction of reports (performance design 4.12): no host name, user name,
+//! IP or MAC address, paths under `$HOME` become `~`, and endpoints other
+//! than loopback lose their host. Reports hold no environment values; the
+//! harness never records them.
+//!
+//! Every string in a report, and every map key, passes through
+//! [`Redactor::text`], which applies in order:
+//!
+//! 1. URL authorities (`scheme://user@host:port`) that are not loopback, or
+//!    that carry user information, become `<remote>`.
+//! 2. The home directory, as given and as resolved, becomes `~` where it is
+//!    a whole path component.
+//! 3. Any other `/Users/<name>` or `/home/<name>` becomes `/Users/<user>` or
+//!    `/home/<user>` (`/Users/Shared` is kept).
+//! 4. IPv4 and IPv6 addresses other than loopback and unspecified become
+//!    `<ip>`, and MAC addresses `<mac>`.
+//! 5. The host's names become `<host>` and the user's names `<user>`, as
+//!    whole words, ignoring case.
+
+use super::Report;
+use crate::Error;
+use serde_json::Value;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
+    process::Command,
+};
+
+pub const REMOTE: &str = "<remote>";
+pub const HOST: &str = "<host>";
+pub const USER: &str = "<user>";
+pub const IP: &str = "<ip>";
+pub const MAC: &str = "<mac>";
+
+/// Redacts report text for one host and user.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Redactor {
+    /// Home directory spellings, longest first.
+    homes: Vec<String>,
+    /// Host names, longest first.
+    hosts: Vec<String>,
+    /// User names, longest first.
+    users: Vec<String>,
+}
+
+impl Redactor {
+    /// Redacts only what needs no knowledge of the host: endpoints, other
+    /// users' home directories, addresses.
+    pub fn structural() -> Self {
+        Self::default()
+    }
+
+    /// A redactor for `home` and the given host and user names. Empty names
+    /// are ignored.
+    pub fn new<H, U>(home: Option<&Path>, hosts: H, users: U) -> Self
+    where
+        H: IntoIterator,
+        H::Item: Into<String>,
+        U: IntoIterator,
+        U::Item: Into<String>,
+    {
+        let mut homes = Vec::new();
+        if let Some(home) = home {
+            homes.push(home.to_string_lossy().into_owned());
+            if let Ok(resolved) = home.canonicalize() {
+                homes.push(resolved.to_string_lossy().into_owned());
+            }
+        }
+        let homes = sorted(
+            homes
+                .into_iter()
+                .map(|home| home.trim_end_matches('/').to_owned())
+                .filter(|home| home.len() > 1),
+        );
+        let hosts = sorted(hosts.into_iter().map(Into::into).flat_map(|host: String| {
+            // The short name of `host.local` is a name of its own.
+            let short = host.split('.').next().unwrap_or_default().to_owned();
+            [host, short]
+        }));
+        let users = sorted(users.into_iter().map(Into::into));
+        Self {
+            homes,
+            hosts,
+            users,
+        }
+    }
+
+    /// A redactor for this process's `HOME`, host and user, as the system
+    /// reports them.
+    pub fn from_environment() -> Self {
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(std::path::PathBuf::from);
+        let mut hosts = vec![command_output("uname", &["-n"])];
+        if cfg!(target_os = "macos") {
+            for key in ["ComputerName", "LocalHostName", "HostName"] {
+                hosts.push(command_output("/usr/sbin/scutil", &["--get", key]));
+            }
+        }
+        if cfg!(target_os = "linux") {
+            hosts.push(
+                std::fs::read_to_string("/proc/sys/kernel/hostname")
+                    .ok()
+                    .map(|name| name.trim().to_owned()),
+            );
+        }
+        let mut users = vec![command_output("id", &["-un"])];
+        for variable in ["USER", "LOGNAME"] {
+            users.push(std::env::var(variable).ok());
+        }
+        Self::new(
+            home.as_deref(),
+            hosts.into_iter().flatten(),
+            users.into_iter().flatten(),
+        )
+    }
+
+    /// Redacts one string.
+    pub fn text(&self, text: &str) -> String {
+        let text = urls(text);
+        let text = self.home_paths(&text);
+        let text = other_homes(&text);
+        let text = addresses(&text);
+        let text = words(&text, &self.hosts, HOST);
+        words(&text, &self.users, USER)
+    }
+
+    /// Redacts every string and map key of `report`.
+    pub fn report(&self, report: &Report) -> Result<Report, Error> {
+        let mut value = serde_json::to_value(report)?;
+        self.value(&mut value);
+        Ok(serde_json::from_value(value)?)
+    }
+
+    fn value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.text(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.value(item)),
+            Value::Object(map) => {
+                let entries = std::mem::take(map);
+                for (key, mut item) in entries {
+                    self.value(&mut item);
+                    map.insert(self.text(&key), item);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    fn home_paths(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for home in &self.homes {
+            let mut output = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(found) = rest.find(home.as_str()) {
+                let after = &rest[found + home.len()..];
+                let before = rest[..found].chars().next_back();
+                output.push_str(&rest[..found]);
+                if path_ends(after.chars().next()) && !before.is_some_and(continues_path) {
+                    output.push('~');
+                } else {
+                    output.push_str(home);
+                }
+                rest = after;
+            }
+            output.push_str(rest);
+            text = output;
+        }
+        text
+    }
+}
+
+fn sorted(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut names: Vec<String> = names.filter(|name| !name.trim().is_empty()).collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    names.dedup();
+    names
+}
+
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Whether a path that a match ended at stops there: the next character
+/// is a separator or ends the path.
+fn path_ends(next: Option<char>) -> bool {
+    match next {
+        None | Some('/') => true,
+        Some(next) => {
+            next.is_whitespace()
+                || matches!(
+                    next,
+                    '"' | '\'' | '`' | ':' | ',' | ';' | ')' | ']' | '}' | '>' | '|' | '='
+                )
+        }
+    }
+}
+
+/// Whether a character before a match makes it part of a longer path.
+fn continues_path(previous: char) -> bool {
+    previous.is_alphanumeric() || matches!(previous, '/' | '.' | '_' | '-' | '~')
+}
+
+/// Characters that end a URL authority.
+fn ends_authority(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '/' | '?' | '#' | '"' | '\'' | '`' | '<' | '>' | ',' | ';' | ')' | '|' | '\\'
+        )
+}
+
+fn loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// Replaces non-loopback URL authorities, and any with user information.
+fn urls(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find("://") {
+        let scheme_start = rest[..found]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |index| index + 1);
+        let start = found + 3;
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if scheme_start == found {
+            continue;
+        }
+        let end = rest.find(ends_authority).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let (userinfo, host_port) = match authority.rfind('@') {
+            Some(at) => (true, &authority[at + 1..]),
+            None => (false, authority),
+        };
+        let host = if host_port.starts_with('[') {
+            host_port
+                .find(']')
+                .map_or(host_port, |close| &host_port[..=close])
+        } else {
+            host_port.split(':').next().unwrap_or_default()
+        };
+        if !authority.is_empty() && (userinfo || !loopback_host(host)) {
+            output.push_str(REMOTE);
+        } else {
+            output.push_str(authority);
+        }
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// `/Users/<name>` and `/home/<name>` other than the redacted home.
+fn other_homes(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next = ["/Users/", "/home/"]
+            .iter()
+            .filter_map(|prefix| rest.find(prefix).map(|index| (index, *prefix)))
+            .min();
+        let Some((index, prefix)) = next else {
+            break;
+        };
+        let start = index + prefix.len();
+        let before = rest[..index].chars().next_back();
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+            continue;
+        }
+        let end = rest
+            .find(|c: char| path_ends(Some(c)))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() || name == USER || (prefix == "/Users/" && name == "Shared") {
+            continue;
+        }
+        output.push_str(USER);
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn address_char(c: char) -> bool {
+    c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '-')
+}
+
+/// What a run of hex digits, dots, colons and hyphens holds.
+fn address(run: &str) -> Option<&'static str> {
+    if is_mac(run) {
+        return Some(MAC);
+    }
+    if run.contains('-') {
+        return None;
+    }
+    if run.bytes().filter(|byte| *byte == b'.').count() == 3
+        && !run.contains(':')
+        && let Ok(ip) = run.parse::<Ipv4Addr>()
+    {
+        return (!ip.is_loopback() && !ip.is_unspecified()).then_some(IP);
+    }
+    if run.contains(':')
+        && let Ok(ip) = run.parse::<Ipv6Addr>()
+    {
+        let mapped = ip.to_ipv4_mapped();
+        let local = ip.is_loopback()
+            || ip.is_unspecified()
+            || mapped.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified());
+        return (!local).then_some(IP);
+    }
+    None
+}
+
+fn is_mac(run: &str) -> bool {
+    let bytes = run.as_bytes();
+    bytes.len() == 17
+        && (bytes[2] == b':' || bytes[2] == b'-')
+        && bytes.chunks(3).all(|group| {
+            group[0].is_ascii_hexdigit()
+                && group[1].is_ascii_hexdigit()
+                && group.get(2).is_none_or(|separator| *separator == bytes[2])
+        })
+}
+
+/// Replaces IP and MAC addresses in maximal runs of address characters. A
+/// run that is not an address as a whole is tried without trailing
+/// punctuation (`10.0.0.1.` at the end of a sentence) and split at hyphens.
+fn addresses(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(address_char) {
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c| !address_char(c)).unwrap_or(rest.len());
+        output.push_str(&address_run(&rest[..end]));
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn address_run(run: &str) -> String {
+    if let Some(token) = address(run) {
+        return token.to_owned();
+    }
+    if !run.contains(['.', ':', '-']) {
+        return run.to_owned();
+    }
+    let trimmed = run.trim_end_matches(['.', ':', '-']);
+    if trimmed.len() < run.len()
+        && let Some(token) = address(trimmed)
+    {
+        return format!("{token}{}", &run[trimmed.len()..]);
+    }
+    if run.contains('-') {
+        return run
+            .split('-')
+            .map(address_run)
+            .collect::<Vec<_>>()
+            .join("-");
+    }
+    run.to_owned()
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Replaces whole-word, case-insensitive occurrences of `names`.
+fn words(text: &str, names: &[String], token: &str) -> String {
+    let mut text = text.to_owned();
+    for name in names {
+        let mut output = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        let mut previous: Option<char> = None;
+        while !rest.is_empty() {
+            let matched = previous.is_none_or(|c| !word_char(c))
+                && starts_with_ignoring_case(rest, name).is_some_and(|length| {
+                    let next = rest[length..].chars().next();
+                    // A name that spells a token (`<user>`) is left alone.
+                    !next.is_some_and(word_char) && !(previous == Some('<') && next == Some('>'))
+                });
+            if matched {
+                let length = starts_with_ignoring_case(rest, name).unwrap_or_default();
+                output.push_str(token);
+                previous = rest[..length].chars().next_back();
+                rest = &rest[length..];
+            } else {
+                let c = rest.chars().next().unwrap_or_default();
+                output.push(c);
+                previous = Some(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        text = output;
+    }
+    text
+}
+
+/// The byte length of the prefix of `text` that equals `name` ignoring case.
+fn starts_with_ignoring_case(text: &str, name: &str) -> Option<usize> {
+    let mut length = 0;
+    let mut chars = text.chars();
+    for expected in name.chars() {
+        let actual = chars.next()?;
+        if !actual.to_lowercase().eq(expected.to_lowercase()) {
+            return None;
+        }
+        length += actual.len_utf8();
+    }
+    Some(length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redactor() -> Redactor {
+        Redactor::new(
+            Some(Path::new("/Users/sam")),
+            ["Sams-MacBook-Pro.local", "Sam’s MacBook Pro"],
+            ["sam"],
+        )
+    }
+
+    #[test]
+    fn home_paths_become_tilde() {
+        let redactor = redactor();
+        assert_eq!(
+            redactor.text("/Users/sam/workspace/quip/target/release/quip"),
+            "~/workspace/quip/target/release/quip"
+        );
+        assert_eq!(redactor.text("/Users/sam"), "~");
+        assert_eq!(
+            redactor.text("--out=/Users/sam/.local/perf"),
+            "--out=~/.local/perf"
+        );
+        // A sibling of the home directory is not under it, but it names the
+        // user.
+        assert_eq!(redactor.text("/Users/sam.old/x"), "/Users/<user>/x");
+        assert_eq!(redactor.text("/Users/samuel/x"), "/Users/<user>/x");
+        assert_eq!(redactor.text("/home/runner/work"), "/home/<user>/work");
+        assert_eq!(redactor.text("/Users/Shared/x"), "/Users/Shared/x");
+        assert_eq!(redactor.text("/usr/bin/true"), "/usr/bin/true");
+    }
+
+    #[test]
+    fn host_and_user_names_are_whole_words() {
+        let redactor = redactor();
+        assert_eq!(
+            redactor.text("built on Sams-MacBook-Pro.local by sam"),
+            "built on <host> by <user>"
+        );
+        assert_eq!(redactor.text("SAMS-MACBOOK-PRO"), "<host>");
+        assert_eq!(redactor.text("Sam’s MacBook Pro"), "<host>");
+        // Words that merely contain the user name stay.
+        assert_eq!(redactor.text("samples sam_x sam"), "samples sam_x <user>");
+        assert_eq!(redactor.text("sam-disk"), "<user>-disk");
+    }
+
+    #[test]
+    fn endpoints_lose_their_host_unless_loopback() {
+        let redactor = Redactor::structural();
+        assert_eq!(
+            redactor.text("--upstream http://gpu-box.lan:8000/v1/chat/completions"),
+            "--upstream http://<remote>/v1/chat/completions"
+        );
+        assert_eq!(
+            redactor.text("https://user:secret@example.com/x"),
+            "https://<remote>/x"
+        );
+        assert_eq!(
+            redactor.text("http://user:secret@127.0.0.1:9/x"),
+            "http://<remote>/x"
+        );
+        for kept in [
+            "http://127.0.0.1:8000/v1/tokenize",
+            "http://localhost:2455",
+            "http://[::1]:8000/v1",
+            "http://0.0.0.0:80/",
+            "file:///tmp/report.json",
+        ] {
+            assert_eq!(redactor.text(kept), kept);
+        }
+        assert_eq!(
+            redactor.text("http://[fe80::1]:8000/v1"),
+            "http://<remote>/v1"
+        );
+    }
+
+    #[test]
+    fn addresses_are_replaced() {
+        let redactor = Redactor::structural();
+        assert_eq!(redactor.text("peer 10.0.0.12 up"), "peer <ip> up");
+        assert_eq!(redactor.text("ended at 192.168.1.5."), "ended at <ip>.");
+        assert_eq!(redactor.text("fe80::1%en0"), "<ip>%en0");
+        assert_eq!(redactor.text("::ffff:10.1.2.3"), "<ip>");
+        assert_eq!(redactor.text("ether a4:83:e7:01:02:03"), "ether <mac>");
+        assert_eq!(redactor.text("AA-BB-CC-DD-EE-FF"), "<mac>");
+        for kept in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "rustc 1.100.0 (abc123 2026-11-01)",
+            "2026-12-15T18-02-11Z-mac-m5max-128g-b34ec43",
+            "18:02:11",
+            "Linux 6.8.0-48-generic",
+            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "580.95.05",
+        ] {
+            assert_eq!(redactor.text(kept), kept, "{kept}");
+        }
+    }
+
+    #[test]
+    fn names_that_spell_tokens_keep_them() {
+        let redactor = Redactor::new(None, ["mac"], ["user", "host"]);
+        assert_eq!(redactor.text("user on mac"), "<user> on <host>");
+        let once = redactor.text("<user> <host> <mac>");
+        assert_eq!(once, "<user> <host> <mac>");
+    }
+
+    #[test]
+    fn redaction_is_idempotent() {
+        let redactor = redactor();
+        for text in [
+            "/Users/sam/x http://10.0.0.1:8/y sam Sams-MacBook-Pro",
+            "<user> <host> <ip> <mac> <remote> ~",
+        ] {
+            let once = redactor.text(text);
+            assert_eq!(redactor.text(&once), once);
+            assert_eq!(Redactor::structural().text(&once), once);
+        }
+    }
+}

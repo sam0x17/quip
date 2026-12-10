@@ -4,12 +4,13 @@
 //! seed, [`fixtures`] builds them into cached journals through the real
 //! command path, and [`guard`] keeps every path the harness touches away from
 //! live installations. [`stats`] summarizes samples and compares them with
-//! accepted baselines. The fake backend, scenario runner and reports build on
-//! them. This crate is a workspace harness: it is never published, and
+//! accepted baselines, and [`report`] writes, redacts and publishes the
+//! results. The fake backend and scenario runner build on them. This crate is a workspace harness: it is never published, and
 //! product crates may use it only as a path-only development dependency.
 
 pub mod fixtures;
 pub mod guard;
+pub mod report;
 pub mod stats;
 pub mod synth;
 
@@ -28,6 +29,8 @@ pub enum Error {
     Refused(String),
     /// A fixture that cannot be built or used.
     Fixture(String),
+    /// A report or baseline that cannot be read, written or accepted.
+    Report(String),
 }
 
 impl fmt::Display for Error {
@@ -40,6 +43,7 @@ impl fmt::Display for Error {
             Error::Generation(message) => write!(f, "generation: {message}"),
             Error::Refused(message) => write!(f, "refused: {message}"),
             Error::Fixture(message) => write!(f, "fixture: {message}"),
+            Error::Report(message) => write!(f, "report: {message}"),
         }
     }
 }
@@ -51,7 +55,7 @@ impl std::error::Error for Error {
             Error::Runtime(error) => Some(error),
             Error::Io(error) => Some(error),
             Error::Json(error) => Some(error),
-            Error::Generation(_) | Error::Refused(_) | Error::Fixture(_) => None,
+            Error::Generation(_) | Error::Refused(_) | Error::Fixture(_) | Error::Report(_) => None,
         }
     }
 }
