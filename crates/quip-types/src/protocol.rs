@@ -607,9 +607,10 @@ pub enum ClientAction {
         limit: u32,
     },
     /// This chat's nodes after `after`, on every branch, in the order they
-    /// were appended, so each comes after its parent. `after` must be one of
-    /// the chat's nodes. Bounded as [`ClientAction::ReadEvents`] pages are;
-    /// continue from the last returned node.
+    /// were appended, so each comes after its parent. An `after` that is not
+    /// one of the chat's nodes answers [`ErrorCode::NotFound`]. Bounded as
+    /// [`ClientAction::ReadEvents`] pages are; continue from the last
+    /// returned node.
     ReadSessionNodes {
         session_id: SessionId,
         after: Option<NodeId>,

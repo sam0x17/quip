@@ -485,17 +485,20 @@ async fn session_node_pages_read_every_branch_in_append_order() {
         };
         assert_eq!(*stored, *node);
     }
-    // Another chat's node is no cursor for this one.
+    // Neither another chat's node nor an unknown one is found in this chat,
+    // so the session RPC can answer "Entry not found" as Pi does.
     let other = fixture.session(&mut client).await;
-    rejected(
-        bounded(client.request(ClientAction::ReadSessionNodes {
-            session_id: other.id,
-            after: Some(read[0].id),
-            limit: 10,
-        }))
-        .await,
-        ErrorCode::InvalidRequest,
-    );
+    for cursor in [read[0].id, NodeId::new()] {
+        rejected(
+            bounded(client.request(ClientAction::ReadSessionNodes {
+                session_id: other.id,
+                after: Some(cursor),
+                limit: 10,
+            }))
+            .await,
+            ErrorCode::NotFound,
+        );
+    }
     rejected(
         bounded(client.request(ClientAction::ReadSessionNodes {
             session_id: SessionId::new(),

@@ -155,7 +155,7 @@ fn session_node_pages_hold_every_branch_of_one_chat_in_append_order() {
 }
 
 #[test]
-fn session_node_pages_refuse_unknown_chats_foreign_cursors_and_oversized_limits() {
+fn session_node_pages_refuse_unknown_chats_and_cursors_and_oversized_limits() {
     let mut store = Store::in_memory().unwrap();
     let chat = create(&mut store, "paged");
     let other = create(&mut store, "other");
@@ -170,10 +170,11 @@ fn session_node_pages_refuse_unknown_chats_foreign_cursors_and_oversized_limits(
         store.read_session_nodes(SessionId::new(), None, 10),
         Err(StoreError::NotFound { .. })
     ));
+    // Another chat's node is not one of this chat's, as an unknown ID is not.
     for cursor in [foreign, NodeId::new()] {
         assert!(matches!(
             store.read_session_nodes(chat.id, Some(cursor), 10),
-            Err(StoreError::Invalid(message)) if message == "node cursor does not belong to this session"
+            Err(StoreError::NotFound { kind: "node", id }) if id == cursor.to_string()
         ));
     }
     assert!(matches!(

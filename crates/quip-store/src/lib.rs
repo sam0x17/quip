@@ -527,9 +527,9 @@ impl Store {
 
     /// One chat's nodes after `after`, in the order they were appended, read
     /// through the `nodes_session` index. Every node comes after its parent.
-    /// `after` is an exclusive cursor and must be one of this chat's nodes.
-    /// Pages are bounded as [`Store::read_events`] pages are; continue from
-    /// the last returned node.
+    /// `after` is an exclusive cursor; one that is not this chat's node, as
+    /// another chat's is not, is not found. Pages are bounded as
+    /// [`Store::read_events`] pages are; continue from the last returned node.
     pub fn read_session_nodes(
         &self,
         session_id: SessionId,
@@ -548,8 +548,9 @@ impl Store {
                     |row| row.get::<_, i64>(0),
                 )
                 .optional()?
-                .ok_or_else(|| {
-                    StoreError::Invalid("node cursor does not belong to this session".into())
+                .ok_or_else(|| StoreError::NotFound {
+                    kind: "node",
+                    id: node_id.to_string(),
                 })?,
         };
         page_records(
