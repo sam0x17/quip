@@ -160,6 +160,13 @@ pub fn activation(changes: &[SettingsChange]) -> &'static str {
         .map_or("none", ApplyClass::label)
 }
 
+/// Whether the settings editor writes `change` in its live part, before the
+/// changes that wait for a restart: every change below `next_turn`, and the
+/// prompt and skills when the daemon reads them at each turn (`reads_turn`).
+pub fn applies_live(change: &SettingsChange, reads_turn: bool) -> bool {
+    change.class < ApplyClass::NextTurn || (change.class == ApplyClass::NextTurn && reads_turn)
+}
+
 fn diff(
     path: &mut Vec<String>,
     before: Option<&Item>,
@@ -594,8 +601,8 @@ command = "/bin/true"
 
     /// T29. One save changes leaves of every live class and one read at
     /// startup. Each keeps its class, the slowest names the activation, and
-    /// the settings editor's live part leaves only the startup leaf for the
-    /// rest.
+    /// the settings editor's live part leaves the startup leaf for the rest,
+    /// with the prompt when the daemon reads it only at startup.
     #[test]
     fn a_save_splits_into_its_live_leaves_and_those_read_at_startup() {
         let before = Settings::default();
@@ -624,29 +631,32 @@ command = "/bin/true"
             ["lightpanda_idle_timeout_seconds"]
         );
 
-        // The live part, as the editor writes it for a daemon that reads the
-        // prompt at each turn, and the rest it saves after it.
-        let live = before
-            .with_changes(&before, &after, |change| {
-                change.class < ApplyClass::DaemonStart
-            })
-            .unwrap();
-        assert_eq!(activation(&changes(&before, &live).unwrap()), "next_turn");
-        assert!(restart_pending(&before, &live).unwrap().is_empty());
-        assert_eq!(
-            paths(&changes(&live, &after).unwrap()),
-            [("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart)]
-        );
-        let immediate = before
-            .with_changes(&before, &after, |change| {
-                change.class == ApplyClass::Immediate
-            })
-            .unwrap();
-        assert_eq!(
-            activation(&changes(&before, &immediate).unwrap()),
-            "immediate"
-        );
-        assert_eq!(immediate.agents.max_depth, before.agents.max_depth);
+        // The live part the editor writes first, for a daemon that reads the
+        // prompt at each turn and for one that reads it only at startup, and
+        // the rest it saves after it.
+        let restart = ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart);
+        for (reads_turn, slowest, rest) in [
+            (true, "next_turn", vec![restart]),
+            (
+                false,
+                "next_use",
+                vec![restart, ("system_prompt", ApplyClass::NextTurn)],
+            ),
+        ] {
+            let live = before
+                .with_changes(&before, &after, |change| applies_live(change, reads_turn))
+                .unwrap();
+            assert_eq!(
+                activation(&changes(&before, &live).unwrap()),
+                slowest,
+                "{reads_turn}"
+            );
+            assert!(restart_pending(&before, &live).unwrap().is_empty());
+            let left = changes(&live, &after).unwrap();
+            let mut left = paths(&left);
+            left.sort_unstable();
+            assert_eq!(left, rest, "{reads_turn}");
+        }
     }
 
     /// T29. A daemon reports a restart only for the saved leaves it reads at

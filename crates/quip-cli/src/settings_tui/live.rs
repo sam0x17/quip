@@ -8,7 +8,10 @@
 use super::{EditSession, draft, settings_applied};
 use quip_runtime::{
     ApplyClass, Settings, SettingsSnapshot,
-    settings::{SettingsChange, apply::changes},
+    settings::{
+        SettingsChange,
+        apply::{applies_live, changes},
+    },
 };
 use quip_tui::settings::{Applied, SaveControl};
 use quip_types::DisplayProfile;
@@ -78,10 +81,7 @@ impl EditSession {
         let reads_turn = matches!(turn, Some(Ok(true)));
         // Only `next_daemon_start` leaves wait for the rest, and the prompt
         // and skills unless the daemon reads them at each turn.
-        let live = |change: &SettingsChange| {
-            change.class < ApplyClass::NextTurn
-                || (change.class == ApplyClass::NextTurn && reads_turn)
-        };
+        let live = |change: &SettingsChange| applies_live(change, reads_turn);
         let restart = changed
             .iter()
             .any(|change| change.class == ApplyClass::DaemonStart);
