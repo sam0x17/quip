@@ -237,9 +237,7 @@ impl Executor {
             let source =
                 self.blobs
                     .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
-            let mut details = serde_json::json!({"details_blob": source});
-            preserve_wait_marker(&outcome.structured_content, &mut details);
-            outcome.structured_content = details;
+            outcome.structured_content = moved_details(&outcome.structured_content, source);
         }
         let result = self
             .command(Command::SettleToolAndAppend {
@@ -355,6 +353,30 @@ impl Executor {
     }
 }
 
+/// Structured content too large for the journal record moves to a blob.
+/// The record keeps the wait marker and the small facts clients draw the
+/// call from: display facts, the exit code, wall time and uncertainty.
+fn moved_details(structured: &serde_json::Value, source: BlobRef) -> serde_json::Value {
+    let mut details = serde_json::json!({"details_blob": source});
+    preserve_wait_marker(structured, &mut details);
+    for key in ["exit_code", "wall_time_seconds", "outcome_unknown"] {
+        if let Some(value) = structured
+            .get(key)
+            .filter(|value| value.is_number() || value.is_boolean())
+        {
+            details[key] = value.clone();
+        }
+    }
+    if let Some(display) = structured
+        .get("display")
+        .filter(|display| display.is_object())
+        .filter(|display| serialized_size(display, MAX_TOOL_DISPLAY_BYTES).is_some())
+    {
+        details["display"] = display.clone();
+    }
+    details
+}
+
 struct ToolDropGuard(Cancellation);
 impl Drop for ToolDropGuard {
     fn drop(&mut self) {
@@ -445,5 +467,52 @@ fn effect(name: &str) -> EffectKind {
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
         | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn moved_details_keep_small_facts_beside_the_blob() {
+        let source = BlobRef {
+            sha256: "0".repeat(64),
+            byte_length: 40_000,
+            media_type: "application/json".into(),
+        };
+        let structured = json!({
+            "patch": "x".repeat(40_000),
+            "exit_code": 1,
+            "wall_time_seconds": 3.25,
+            "outcome_unknown": false,
+            "agent_wait_registered": true,
+            "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
+        });
+        assert_eq!(
+            moved_details(&structured, source.clone()),
+            json!({
+                "details_blob": source,
+                "agent_wait_registered": true,
+                "exit_code": 1,
+                "wall_time_seconds": 3.25,
+                "outcome_unknown": false,
+                "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
+            })
+        );
+        let oversized = json!({
+            "exit_code": "1",
+            "outcome_unknown": null,
+            "display": {"note": "x".repeat(MAX_TOOL_DISPLAY_BYTES)},
+        });
+        assert_eq!(
+            moved_details(&oversized, source.clone()),
+            json!({"details_blob": source})
+        );
+        assert_eq!(
+            moved_details(&json!({"display": [1]}), source.clone()),
+            json!({"details_blob": source})
+        );
     }
 }
