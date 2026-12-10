@@ -734,6 +734,158 @@ mod tests {
         assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
     }
 
+    /// Mail left unread across the waking-mail upgrade keeps the rule it was
+    /// accepted under: a question, answer, redirect or result, or a reply to
+    /// a question its recipient still waits on, wakes it, and an old update
+    /// does not start a turn in a chat nobody is using.
+    #[test]
+    fn unread_mail_from_before_waking_mail_keeps_its_wake_rule() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
+        let mut store = Store {
+            connection,
+            path: Some(path.clone()),
+            limits: Default::default(),
+        };
+        let create = |store: &mut Store, parent_id| {
+            let CommandResult::Session(session) = store
+                .execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: SessionId::new(),
+                        branch_id: BranchId::new(),
+                        parent_id,
+                        cwd: "/project".into(),
+                        name: "Chat".into(),
+                        environment: None,
+                    }),
+                    1,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("expected a session");
+            };
+            session
+        };
+        // Typed agent mail as the previous release wrote it: no acceptance
+        // time, delivery decision or quiet flag.
+        let mail = |store: &mut Store,
+                    from: SessionId,
+                    to: SessionId,
+                    kind: MailKind,
+                    reply_to: Option<MailId>| {
+            let id = MailId::new();
+            store
+                .execute(
+                    &CommandRequest::new(Command::SendMail {
+                        mail: AgentMail {
+                            id,
+                            from,
+                            to,
+                            reply_to,
+                            kind,
+                            body: "Sent before the upgrade.".into(),
+                            attachments: Vec::new(),
+                        },
+                        lease: None,
+                    }),
+                    2,
+                )
+                .unwrap();
+            let context = AgentMailContext::new(id, id, AgentMailOrigin::Agent);
+            store
+                .connection
+                .execute(
+                    "INSERT INTO agent_mail(id, correlation_id, first_event, last_event, record)
+                     SELECT ?1, ?1, max(sequence), max(sequence), ?2 FROM events",
+                    rusqlite::params![id.to_string(), serde_json::to_string(&context).unwrap()],
+                )
+                .unwrap();
+            id
+        };
+        let agent = |store: &mut Store, child: &Session, reason: Option<&str>| {
+            let record = AgentRecord {
+                id: child.id,
+                parent_id: child.parent_id.unwrap(),
+                root_id: child.parent_id.unwrap(),
+                branch_id: child.active_branch,
+                parent_goal: None,
+                depth: 1,
+                objective: "Keep working.".into(),
+                model: "fixture".into(),
+                permissions: AgentPermissions::FULL,
+                workspace: AgentWorkspace::Shared,
+                state: AgentState::Waiting,
+                reason: reason.map(Into::into),
+                result: None,
+                revision: 1,
+                created_at: 1,
+                updated_at: 1,
+                assignment_event: 1,
+            };
+            store
+                .connection
+                .execute(
+                    "INSERT INTO agents(id, parent_id, root_id, branch_id, depth, state, revision, record)
+                     VALUES (?1, ?2, ?2, ?3, 1, 'waiting', 1, ?4)",
+                    rusqlite::params![
+                        record.id.to_string(),
+                        record.parent_id.to_string(),
+                        record.branch_id.to_string(),
+                        serde_json::to_string(&record).unwrap()
+                    ],
+                )
+                .unwrap();
+        };
+        let root = create(&mut store, None);
+        let updated = create(&mut store, Some(root.id));
+        let asker = create(&mut store, Some(root.id));
+        let asked = create(&mut store, Some(root.id));
+        agent(&mut store, &updated, None);
+        agent(&mut store, &asker, Some("awaiting answer"));
+        agent(&mut store, &asked, None);
+        // The root read the asker's question and replied with an update.
+        let question = mail(&mut store, asker.id, root.id, MailKind::Question, None);
+        store
+            .connection
+            .execute(
+                "UPDATE mailbox_cursors SET delivered = 1, consumed = 1 WHERE session_id = ?1",
+                [root.id.to_string()],
+            )
+            .unwrap();
+        mail(
+            &mut store,
+            root.id,
+            asker.id,
+            MailKind::Update,
+            Some(question),
+        );
+        // Updates both ways between the root and a child, and a question to
+        // another child, are unread.
+        mail(&mut store, updated.id, root.id, MailKind::Update, None);
+        mail(&mut store, root.id, updated.id, MailKind::Update, None);
+        mail(&mut store, root.id, asked.id, MailKind::Question, None);
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            AGENT_COMMS_SCHEMA_VERSION
+        );
+        let mut woken = store.agent_candidates(None, 10).unwrap();
+        woken.sort();
+        let mut expected = vec![asker.id, asked.id];
+        expected.sort();
+        assert_eq!(woken, expected);
+        assert!(!store.agent_wake_pending(updated.id).unwrap());
+        assert!(store.agent_wake_pending(asker.id).unwrap());
+    }
+
     /// A refused deletion leaves the journal at its schema.
     #[test]
     fn a_refused_deletion_takes_no_schema_step() {

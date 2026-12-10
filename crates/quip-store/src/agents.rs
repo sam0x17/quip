@@ -62,6 +62,20 @@ macro_rules! awaited {
     };
 }
 
+/// Mail `m` (with context `a`) replies to a question its recipient sent the
+/// sender earlier and still waits on.
+macro_rules! replies_to_awaited {
+    () => {
+        concat!(
+            "EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
+                    WHERE q.sender = m.recipient AND q.recipient = m.sender
+                      AND qa.first_event < a.first_event AND ",
+            awaited!(),
+            ")"
+        )
+    };
+}
+
 /// Mail `m` (with context `a`) counts toward update-only exchanges on its
 /// edge: an update, or a status that reports neither an outcome nor a stop,
 /// that the user did not write. A child's completion, failure or
@@ -84,10 +98,20 @@ macro_rules! chatter_mail {
 /// update-only exchanges on an edge whose exchanges reached the limit given
 /// by the SQL parameter `$limit`. Such mail waits for the next turn that
 /// starts for another reason.
+///
+/// Mail accepted before waking mail existed has no acceptance time and keeps
+/// the rule it was accepted under: only a question, answer, redirect or
+/// result, or a reply to a question its recipient still waits on, wakes it.
+/// An upgrade then starts no turn for old updates in chats left idle.
 macro_rules! wakes {
     ($limit:literal) => {
         concat!(
             "coalesce(json_extract(a.record, '$.quiet'), 0) = 0
+             AND (a.accepted_at IS NOT NULL
+                  OR json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
+                  OR ",
+            replies_to_awaited!(),
+            ")
              AND NOT (",
             chatter_mail!(),
             "

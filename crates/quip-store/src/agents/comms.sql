@@ -3,8 +3,9 @@
 -- decode, so the step is taken before any of it is written: at the first
 -- spawn, or when a journal that already has agents is opened.
 
--- When each message was accepted. Rows from before this step stay NULL and
--- read as accepted when the journal was upgraded.
+-- When each message was accepted. Rows from before this step stay NULL, read
+-- as accepted when the journal was upgraded, and keep the wake rule they were
+-- accepted under (see `wakes!`).
 ALTER TABLE agent_mail ADD COLUMN accepted_at INTEGER CHECK(accepted_at >= 0);
 -- What accepting each message decided, as its sender was told, so a replay of
 -- the same message tells it the same.

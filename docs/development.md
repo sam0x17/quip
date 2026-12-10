@@ -850,8 +850,11 @@ have run.
 
 The first delegated agent in a journal advances it to schema 12 and saves a
 verified backup of the previous schema; a journal that already has agents takes
-the same step when the daemon opens it. Use a schema 12 binary when rolling
-back a daemon that has done so. Status mail, delivery decisions and run origins
+the same step when the daemon opens it. Mail left unread across that step keeps
+the rule it was accepted under, so only a question, answer, redirect or result,
+or a reply to a question its recipient still waits on, starts a turn; an older
+update is read at the recipient's next turn. Use a schema 12 binary when
+rolling back a daemon that has done so. Status mail, delivery decisions and run origins
 use local protocol 4, so run `quip restart` after updating.
 
 ### Terminal controls
