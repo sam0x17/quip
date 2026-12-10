@@ -318,6 +318,27 @@ url = "https://example.invalid/mcp"
     }
 
     #[test]
+    fn enabling_lightpanda_removes_its_default_key_and_keeps_the_keys_comments_at_the_end() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(
+            root.path(),
+            &DOCUMENT.replace(
+                "lightpanda_executable",
+                "# Browser switch\nlightpanda = false # off for now\nlightpanda_executable",
+            ),
+        );
+        // On is the default, which the settings file omits, so the store
+        // removes the line and moves its comments to the end of the file, as
+        // a /settings save does.
+        let on = save_enabled(&store, &McpServerRef::Lightpanda, true).unwrap();
+        assert!(on.settings.lightpanda);
+        assert_eq!(
+            on.toml,
+            DOCUMENT.replace("revision = 0", "revision = 2") + "# Browser switch\n# off for now\n"
+        );
+    }
+
+    #[test]
     fn a_competing_save_is_read_again_and_the_flag_written_once_more() {
         let root = tempfile::tempdir().unwrap();
         let store = store(root.path(), DOCUMENT);
