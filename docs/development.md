@@ -725,7 +725,8 @@ A persistent chat delegates work through the model tools `agent_spawn`,
 `agent_send`, `agent_wait`, `agent_follow_up`, `agent_interrupt`, `agent_list`
 and `agent_result`. `quip agents SESSION_ID --help` lists the same controls for
 a user acting as that chat. Mail goes one level at a time, between a parent and
-its direct child. Mail to a cancelled or deleted agent is refused.
+its direct child. Mail to a cancelled or deleted agent is refused, and the
+refusal gives the UTC time the agent was cancelled or its chat deleted.
 
 Questions, answers, redirects, and results wake an idle recipient, which reads
 them as part of its next turn. So does any message that replies to a question

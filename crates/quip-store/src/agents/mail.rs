@@ -119,12 +119,20 @@ pub(super) fn send(
         return Ok(saved);
     }
     let recipient = find_agent(c, mail.to)?;
-    let deleted = session(c, mail.to)?.archived;
-    if deleted || recipient.as_ref().map(|agent| agent.state) == Some(AgentState::Cancelled) {
+    let target = session(c, mail.to)?;
+    let refused = if target.archived {
+        Some(("deleted", target.updated_at))
+    } else {
+        recipient
+            .as_ref()
+            .filter(|agent| agent.state == AgentState::Cancelled)
+            .map(|agent| ("cancelled", agent.updated_at))
+    };
+    if let Some((ended, at)) = refused {
         return Err(StoreError::Conflict(format!(
-            "Not sent: {} was {} and cannot receive mail. Use agent_spawn for new work.",
+            "Not sent: {} was {ended} at {} and cannot receive mail. Use agent_spawn for new work.",
             session_label(c, mail.to)?,
-            if deleted { "deleted" } else { "cancelled" }
+            crate::transfer::utc(at)
         )));
     }
     let child_to_parent = find_agent(c, mail.from)?.is_some_and(|agent| agent.parent_id == mail.to);

@@ -1605,8 +1605,16 @@ fn mail_to_a_cancelled_agent_is_refused_with_text() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let child = fixture.spawn(root);
+    // The refusal says when the agent was cancelled.
     fixture
-        .operation(AgentActor::User, &change(&child, AgentState::Cancelled))
+        .store
+        .execute_agent(
+            &change(&child, AgentState::Cancelled),
+            AgentActor::User,
+            &fixture.policy,
+            &fixture.blobs,
+            1_796_825_045_123,
+        )
         .unwrap();
     let error = fixture
         .operation(
@@ -1615,7 +1623,7 @@ fn mail_to_a_cancelled_agent_is_refused_with_text() {
         )
         .unwrap_err();
     assert!(
-        matches!(&error, StoreError::Conflict(text) if text == "Not sent: Research child was cancelled and cannot receive mail. Use agent_spawn for new work."),
+        matches!(&error, StoreError::Conflict(text) if text == "Not sent: Research child was cancelled at 2026-12-09 14:04:05 UTC and cannot receive mail. Use agent_spawn for new work."),
         "{error:?}"
     );
 }

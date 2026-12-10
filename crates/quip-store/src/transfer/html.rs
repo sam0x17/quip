@@ -347,7 +347,7 @@ fn safe_url(value: &str) -> Option<String> {
 }
 
 /// Format milliseconds since the Unix epoch as a UTC date and time.
-fn utc(timestamp: TimestampMs) -> String {
+pub(crate) fn utc(timestamp: TimestampMs) -> String {
     let seconds = timestamp / 1000;
     let days = (seconds / 86_400) as i64;
     let time = seconds % 86_400;

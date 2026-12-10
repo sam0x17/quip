@@ -14,6 +14,7 @@ mod html;
 mod import;
 
 pub use html::HtmlHeader;
+pub(crate) use html::utc;
 pub(crate) use import::is_transferred_session;
 pub use import::{IMPORTED_SYSTEM_PROMPT, SessionImportRequest, without_system_prompt};
 
