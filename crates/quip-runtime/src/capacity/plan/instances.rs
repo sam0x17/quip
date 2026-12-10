@@ -131,6 +131,7 @@ pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
                 measured: inputs.cost.measured,
                 context_tokens: tokens.filter(|_| k <= maximum),
                 reason,
+                resident_bytes: None,
             }
         })
         .collect();
@@ -217,6 +218,7 @@ pub fn plan_linux_instances(
             measured: false,
             context_tokens,
             reason: None,
+            resident_bytes: None,
         },
         ProbeAlternative {
             instances: Some(2),
@@ -226,6 +228,7 @@ pub fn plan_linux_instances(
             measured: false,
             context_tokens: None,
             reason: Some(second),
+            resident_bytes: None,
         },
     ];
     InstancePlan {

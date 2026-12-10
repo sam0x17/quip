@@ -349,6 +349,45 @@ impl Supervisor {
         self.active.len() + self.branch_summaries.len()
     }
 
+    /// The chats a capacity probe would affect: those with a turn running
+    /// and those whose goal continuation is due, which a probe holds. A
+    /// journal error leaves a list empty: the answer only informs a plan.
+    pub(crate) async fn capacity_work(&self) -> CapacityWork {
+        let mut running = Vec::new();
+        for run in self.active.values() {
+            if run.ephemeral.is_none() && !running.contains(&run.session_id) {
+                running.push(run.session_id);
+            }
+        }
+        let now = crate::now_ms();
+        self.journal
+            .call(move |store| {
+                let chat = |session_id: SessionId| CapacityChat {
+                    session_id,
+                    name: store
+                        .get_session(session_id)
+                        .map(|session| session.name)
+                        .unwrap_or_default(),
+                };
+                let mut waiting: Vec<CapacityChat> = Vec::new();
+                for goal in store.ready_goals(now, None, 16)? {
+                    if !running.contains(&goal.session_id)
+                        && !waiting
+                            .iter()
+                            .any(|chat| chat.session_id == goal.session_id)
+                    {
+                        waiting.push(chat(goal.session_id));
+                    }
+                }
+                Ok(CapacityWork {
+                    running: running.into_iter().map(chat).collect(),
+                    waiting,
+                })
+            })
+            .await
+            .unwrap_or_default()
+    }
+
     /// A capacity probe holds new turns, goal continuations, agent turns
     /// and summaries until it ends.
     pub(crate) fn dispatch_closed(&self) -> bool {

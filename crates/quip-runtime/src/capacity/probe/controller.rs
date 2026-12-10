@@ -17,8 +17,9 @@ use super::{
 };
 use crate::capacity::{
     CAPACITY_RECORD_SCHEMA_VERSION, CapacityCandidate, CapacityReceipt, CapacityTarget, HostFact,
-    ProbeEngine, ProbeMeasurements, ProbePhase, ProbeRun, current_receipt, read_probe_run,
-    restore_receipt, write_candidate, write_probe_run, write_receipt, write_report,
+    ProbeEngine, ProbeMeasurements, ProbePhase, ProbeRun, alternative_candidate_id,
+    current_receipt, read_probe_run, restore_receipt, write_candidate, write_probe_run,
+    write_receipt, write_report,
 };
 use std::{
     future::Future,
@@ -401,6 +402,16 @@ impl<H: ProbeHost> ProbeController<H> {
             return self
                 .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
                 .await;
+        }
+        // A validated alternative, such as PLE SSD offload, stays a
+        // candidate a settings change applies without measuring again. One
+        // that cannot be written is only measured again.
+        for alternative in &decision.alternatives {
+            let id = alternative_candidate_id(&request.run_id, alternative.profile.ple_ssd_offload);
+            let _ = write_candidate(
+                &self.state_dir,
+                &CapacityCandidate::new(id, alternative.clone(), crate::now_ms()),
+            );
         }
         let receipt = decision.receipt;
         run.candidate = Some(receipt.clone());

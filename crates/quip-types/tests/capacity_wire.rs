@@ -78,6 +78,7 @@ fn capacity_commands_have_stable_wire_forms() {
 
 #[test]
 fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
+    let session = SessionId::new();
     let status = CapacityStatus {
         backend: EngineBackend::Omlx,
         current: Some(CapacitySummary {
@@ -86,6 +87,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
             automatic: true,
             measured_at: Some(1_796_774_400_000),
             reason: "measured on 2026-12-09".into(),
+            memory: vec![MemoryMode::SsdPle, MemoryMode::SsdPle],
         }),
         run: Some(CapacityRun {
             run_id: "0193a0b0-0000-7000-8000-000000000000".into(),
@@ -106,6 +108,13 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
             proposal: None,
             applies_at_next_start: false,
         }),
+        work: Some(CapacityWork {
+            running: vec![CapacityChat {
+                session_id: session,
+                name: "refactor".into(),
+            }],
+            waiting: Vec::new(),
+        }),
     };
     round_trip(
         &status,
@@ -117,6 +126,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
                 "automatic": true,
                 "measured_at": 1_796_774_400_000_u64,
                 "reason": "measured on 2026-12-09",
+                "memory": ["ssd_ple", "ssd_ple"],
             },
             "run": {
                 "run_id": "0193a0b0-0000-7000-8000-000000000000",
@@ -131,6 +141,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
                 },
                 "applies_at_next_start": false,
             },
+            "work": {"running": [{"session_id": session.to_string(), "name": "refactor"}]},
         }),
     );
     let result = ServerResult::Capacity(Box::new(status.clone()));
@@ -154,7 +165,39 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
     assert!(!CapacityPhase::Applying.is_finished());
     assert!(!sparse.applies_at_next_start);
     let none: CapacityStatus = serde_json::from_value(json!({"backend": "none"})).unwrap();
-    assert_eq!((none.current, none.run), (None, None));
+    assert_eq!((none.current, none.run, none.work), (None, None, None));
+}
+
+#[test]
+fn memory_modes_read_per_instance_and_tolerate_later_modes() {
+    let summary: CapacitySummary = serde_json::from_value(json!({
+        "context_tokens": 1,
+        "instances": 1,
+        "automatic": true,
+        "reason": "r",
+    }))
+    .unwrap();
+    // A daemon before memory modes says nothing about them.
+    assert_eq!(
+        (summary.memory.clone(), summary.memory_mode()),
+        (Vec::new(), None)
+    );
+    let mixed = CapacitySummary {
+        memory: vec![MemoryMode::Resident, MemoryMode::SsdPle],
+        ..summary.clone()
+    };
+    assert_eq!(mixed.memory_mode(), None);
+    let shared = CapacitySummary {
+        memory: vec![MemoryMode::SsdPle; 2],
+        ..summary
+    };
+    assert_eq!(shared.memory_mode(), Some(MemoryMode::SsdPle));
+    assert_eq!(MemoryMode::SsdPle.label(), "SSD-backed embeddings");
+    assert_eq!(
+        serde_json::from_value::<MemoryMode>(json!("quantized_kv")).unwrap(),
+        MemoryMode::Unknown
+    );
+    round_trip(&MemoryMode::Resident, json!("resident"));
 }
 
 #[test]

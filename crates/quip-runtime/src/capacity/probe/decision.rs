@@ -3,8 +3,8 @@
 
 use super::{measure::ProbeResult, search::PROBE_VERSION};
 use crate::capacity::{
-    CAPACITY_RECORD_SCHEMA_VERSION, CapacityProbeReport, CapacityReceipt, CapacityTarget, HostFact,
-    InstancePolicy, ProbeAlternative, ProbeDecision, ProbeStep, grouped,
+    CAPACITY_RECORD_SCHEMA_VERSION, CapacityProbeReport, CapacityProfile, CapacityReceipt,
+    CapacityTarget, HostFact, InstancePolicy, ProbeAlternative, ProbeDecision, ProbeStep, grouped,
 };
 use quip_types::TimestampMs;
 
@@ -22,6 +22,10 @@ const MAX_REPORT_STEPS: usize = 64;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub receipt: CapacityReceipt,
+    /// Receipts for the alternatives validated at their own profile, such
+    /// as PLE SSD offload measured beside the resident profile: candidates
+    /// a settings change can apply without measuring again.
+    pub alternatives: Vec<CapacityReceipt>,
     pub report: CapacityProbeReport,
     /// A change to a pinned setting the probe recommends and never makes.
     pub proposal: Option<String>,
@@ -131,8 +135,49 @@ pub fn decide(
             .collect(),
         quantizations: result.quantizations.clone(),
     };
+    let alternatives = result
+        .alternatives
+        .iter()
+        .filter(|alternative| alternative.is_validated())
+        .filter_map(|alternative| {
+            let ple_ssd_offload = alternative
+                .ple_ssd_offload
+                .filter(|offload| *offload != result.ple_ssd_offload)?;
+            let instances = alternative.instances?;
+            let profile = CapacityProfile {
+                instances,
+                ple_ssd_offload,
+                ..report.profile.clone()
+            };
+            let label = if ple_ssd_offload {
+                "omlx offload"
+            } else {
+                "omlx resident"
+            };
+            let context_tokens = alternative.context_tokens?;
+            Some(CapacityReceipt::new(
+                profile,
+                context_tokens,
+                measured_at_ms,
+                receipt_method(
+                    label,
+                    instances,
+                    &format!(
+                        "validated {context_tokens} as an alternative to the {} profile",
+                        if result.ple_ssd_offload {
+                            "offload"
+                        } else {
+                            "resident"
+                        }
+                    ),
+                    run_id,
+                ),
+            ))
+        })
+        .collect();
     Decision {
         receipt,
+        alternatives,
         report,
         proposal: proposal(target, result),
     }

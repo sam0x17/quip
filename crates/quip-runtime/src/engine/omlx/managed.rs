@@ -98,6 +98,11 @@ impl ManagedOmlxPlan {
 
     /// The profile a capacity probe measures and the host facts behind its
     /// fingerprint, from one reading of the host.
+    /// Whether the settings read Qwen4's per-layer embeddings from the SSD.
+    pub(crate) fn ple_ssd_offload(&self) -> bool {
+        self.managed.qwen4_ple_ssd_offload
+    }
+
     pub(crate) fn probe_target(&self) -> Option<(CapacityTarget, HostFacts)> {
         let facts = (self.host)();
         let target = CapacityTarget::omlx_with_maximum(

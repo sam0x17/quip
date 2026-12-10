@@ -121,6 +121,17 @@ impl EnginePlan {
         }
     }
 
+    /// How each instance holds the model: managed oMLX as its settings
+    /// say, and managed llama.cpp always with SSD-backed embeddings, which
+    /// it maps from the GGUF file.
+    pub(crate) fn memory_mode(&self) -> quip_types::MemoryMode {
+        match self {
+            Self::Omlx(plan) if plan.ple_ssd_offload() => quip_types::MemoryMode::SsdPle,
+            Self::Omlx(_) => quip_types::MemoryMode::Resident,
+            Self::Llama(_) => quip_types::MemoryMode::SsdPle,
+        }
+    }
+
     /// The capacity a launch would resolve now, from the saved receipts.
     fn resolve(&self, state: &Path) -> ContextCapacity {
         match self {

@@ -7,7 +7,7 @@
 //! Every field a later daemon may add has a default, so older replies still
 //! decode.
 
-use crate::{ErrorCode, ProtocolError, TimestampMs};
+use crate::{ErrorCode, ProtocolError, SessionId, TimestampMs};
 use serde::{Deserialize, Serialize};
 
 /// How the daemon's refusal of a new turn or summary begins while a
@@ -174,6 +174,76 @@ pub struct CapacitySummary {
     pub measured_at: Option<TimestampMs>,
     /// Why the limit has its value.
     pub reason: String,
+    /// How each instance holds the model in memory, one entry per
+    /// instance. Empty from a daemon before memory modes, or for an engine
+    /// the daemon does not own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<MemoryMode>,
+}
+
+impl CapacitySummary {
+    /// The memory mode every instance shares, or `None` when the daemon
+    /// did not say or the instances differ.
+    pub fn memory_mode(&self) -> Option<MemoryMode> {
+        let first = *self.memory.first()?;
+        self.memory
+            .iter()
+            .all(|mode| *mode == first)
+            .then_some(first)
+    }
+}
+
+/// How a managed engine instance holds the model's per-layer embeddings
+/// (PLE). The settings choose one mode for every managed oMLX instance;
+/// the type is per instance so a later plan can mix them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryMode {
+    /// The whole model stays in unified memory.
+    #[default]
+    Resident,
+    /// The per-layer embeddings are read from the SSD-backed weights on
+    /// demand, which leaves more memory for context at some speed. Managed
+    /// llama.cpp always runs this way.
+    SsdPle,
+    /// A mode from a later daemon, which this client does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MemoryMode {
+    /// The name settings and status show.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Resident => "Resident",
+            Self::SsdPle => "SSD-backed embeddings",
+            Self::Unknown => "an unknown memory mode",
+        }
+    }
+}
+
+/// The chats a probe would affect, as the daemon sees them when it answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityWork {
+    /// Chats with a turn running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running: Vec<CapacityChat>,
+    /// Chats whose goal continuation is due, which a probe holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<CapacityChat>,
+}
+
+impl CapacityWork {
+    pub fn is_empty(&self) -> bool {
+        self.running.is_empty() && self.waiting.is_empty()
+    }
+}
+
+/// A chat [`CapacityWork`] names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityChat {
+    pub session_id: SessionId,
+    pub name: String,
 }
 
 /// Where a running probe is.
@@ -227,4 +297,8 @@ pub struct CapacityStatus {
     pub current: Option<CapacitySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<CapacityRun>,
+    /// The chats running or waiting, which a status reply carries for a
+    /// client planning a probe. A daemon before this field sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<CapacityWork>,
 }

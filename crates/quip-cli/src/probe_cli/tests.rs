@@ -208,6 +208,7 @@ fn summary(tokens: u64, reason: &str) -> CapacitySummary {
         automatic: true,
         measured_at: None,
         reason: reason.into(),
+        memory: Vec::new(),
     }
 }
 
@@ -241,6 +242,7 @@ fn status(run: Option<CapacityRun>) -> CapacityStatus {
             "conservative automatic limit; not measured on this host",
         )),
         run,
+        work: None,
     }
 }
 

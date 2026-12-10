@@ -669,8 +669,10 @@ pub(crate) mod tests {
                 automatic: true,
                 measured_at: Some(MEASURED_AT),
                 reason: "measured on 2026-12-09".into(),
+                memory: Vec::new(),
             }),
             run: None,
+            work: None,
         };
         assert_eq!(
             status_line(Some(&measured), None).unwrap(),

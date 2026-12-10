@@ -79,6 +79,7 @@ struct Harness {
     profile: CapacityProfile,
     /// The saved `instances`, which earlier releases always wrote as 1.
     instances: Option<std::num::NonZeroU32>,
+    offload: bool,
     daemon: Option<Daemon>,
 }
 
@@ -117,7 +118,7 @@ impl Harness {
         )
         .unwrap();
         let paths = RuntimePaths::new(state, config).unwrap();
-        let profile = Self::plan_in(&paths, &python, None)
+        let profile = Self::plan_in(&paths, &python, None, false)
             .capacity_target()
             .unwrap()
             .profile;
@@ -129,6 +130,7 @@ impl Harness {
             script: ProbeScript::new(result),
             profile,
             instances: None,
+            offload: false,
             daemon: None,
         }
     }
@@ -137,9 +139,11 @@ impl Harness {
         paths: &RuntimePaths,
         python: &Path,
         instances: Option<std::num::NonZeroU32>,
+        offload: bool,
     ) -> ManagedOmlxPlan {
         let managed = ManagedOmlxSettings {
             instances,
+            qwen4_ple_ssd_offload: offload,
             ..ManagedOmlxSettings::new(mock_python(python))
         };
         ManagedOmlxPlan::fixture(managed, &paths.config, 256 << 30)
@@ -187,7 +191,12 @@ impl Harness {
             loop {
                 let (shutdown, receiver) = oneshot::channel();
                 let options = ServeOptions {
-                    managed_omlx: Some(Self::plan_in(&self.paths, &self.python, self.instances)),
+                    managed_omlx: Some(Self::plan_in(
+                        &self.paths,
+                        &self.python,
+                        self.instances,
+                        self.offload,
+                    )),
                     probe_script: Some(self.script.clone()),
                     ..ServeOptions::default()
                 };
@@ -693,6 +702,75 @@ async fn a_dry_run_candidate_applies_later_without_measuring() {
     harness.stop().await;
 }
 
+/// A probe that validated PLE SSD offload beside the resident profile left
+/// a candidate for it. Once the settings switch to SSD-backed embeddings,
+/// which restarts the daemon, applying that candidate is a receipt-only
+/// generation switch: production relaunches with the measured ceiling and
+/// the daemon is not restarted again. The resident daemon refuses it.
+#[tokio::test]
+async fn a_measured_offload_alternative_applies_after_the_memory_mode_switch() {
+    let mut harness = Harness::new(None);
+    let offloaded = Harness::plan_in(&harness.paths, &harness.python, None, true)
+        .capacity_target()
+        .unwrap()
+        .profile;
+    assert!(offloaded.ple_ssd_offload);
+    let candidate_id = crate::capacity::alternative_candidate_id("resident-run", true);
+    let apply = ClientAction::Capacity(Box::new(CapacityCommand::Apply(CapacityApplyRequest {
+        run_id: candidate_id.clone(),
+        start: CapacityStart::Idle,
+        wait_seconds: None,
+    })));
+
+    let mut client = harness.start().await;
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    let current = status.current.unwrap();
+    assert_eq!(current.memory_mode(), Some(MemoryMode::Resident));
+    assert_eq!(status.work, Some(CapacityWork::default()));
+    crate::capacity::write_candidate(
+        &harness.paths.state,
+        &crate::capacity::CapacityCandidate::new(
+            candidate_id.clone(),
+            CapacityReceipt::new(offloaded.clone(), 917_504, MEASURED_AT, "fixture offload"),
+            crate::now_ms(),
+        ),
+    )
+    .unwrap();
+    let refused = ask(&mut client, apply.clone()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    harness.stop().await;
+
+    // The settings change restarts the daemon with offload.
+    harness.offload = true;
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(
+        status.current.unwrap().memory_mode(),
+        Some(MemoryMode::SsdPle)
+    );
+    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+    let first = harness.newest_generation();
+    let Ok(ServerResult::Capacity(_)) = ask(&mut client, apply).await else {
+        panic!("expected the offload candidate to apply");
+    };
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    let after = run.after.unwrap();
+    assert_eq!(after.context_tokens, 917_504);
+    assert_eq!(after.memory, [MemoryMode::SsdPle]);
+    assert_ne!(harness.newest_generation(), first);
+    // The same connection answers: the daemon did not restart.
+    assert_eq!(chat_limit(&mut client, &session).await, 917_504);
+    assert_eq!(
+        crate::capacity::current_receipt(&harness.paths.state, &offloaded)
+            .unwrap()
+            .context_tokens,
+        917_504
+    );
+    harness.stop().await;
+}
+
 /// `TurnBoundary` lets a running turn finish, tool call and later request
 /// included, while new turns wait behind the barrier; the probe then runs
 /// and the waiting turn is accepted afterward.
@@ -711,6 +789,19 @@ async fn a_turn_boundary_probe_lets_running_turns_finish_and_holds_new_ones() {
         .await,
     );
     let (mut stream, _) = upstream.chat().await;
+    // A client planning a probe sees the chat it would wait for.
+    let work = capacity(&mut client, CapacityCommand::Status)
+        .await
+        .work
+        .expect("a managed engine's status names the work");
+    assert_eq!(
+        work.running
+            .iter()
+            .map(|chat| chat.session_id)
+            .collect::<Vec<_>>(),
+        [session.id]
+    );
+    assert!(work.waiting.is_empty(), "{work:?}");
 
     capacity(&mut client, start(CapacityStart::TurnBoundary)).await;
     run_until(&mut client, |run| run.phase == CapacityPhase::Pending).await;

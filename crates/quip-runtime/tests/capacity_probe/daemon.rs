@@ -88,6 +88,7 @@ async fn a_daemon_without_a_managed_engine_answers_capacity_requests() {
             backend: EngineBackend::None,
             current: None,
             run: None,
+            work: None,
         }
     );
     let refused = bounded(client.request(ClientAction::Capacity(Box::new(

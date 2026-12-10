@@ -425,7 +425,11 @@ async fn serve_inner(
                         let reply = match &control.request {
                             EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
                             EngineRequest::Capacity(CapacityCommand::Status) => {
-                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                                let mut status = handle.capacity_status();
+                                if let Some(supervisor) = &supervisor {
+                                    status.work = Some(supervisor.capacity_work().await);
+                                }
+                                Ok(ServerResult::Capacity(Box::new(status)))
                             }
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
@@ -459,8 +463,16 @@ async fn serve_inner(
                     }
                     let command = match control.request.clone() {
                         EngineRequest::Engine(command) => command,
-                        EngineRequest::Capacity(CapacityCommand::Status | CapacityCommand::Cancel) => {
-                            let status = engine.as_ref().expect("engine controller").capacity_status(&paths);
+                        EngineRequest::Capacity(request @ (CapacityCommand::Status | CapacityCommand::Cancel)) => {
+                            let mut status = engine.as_ref().expect("engine controller").capacity_status(&paths);
+                            // A client plans a probe from the chats it would
+                            // affect; only a daemon-owned engine is probed.
+                            if request == CapacityCommand::Status
+                                && status.current.is_some()
+                                && let Some(supervisor) = &supervisor
+                            {
+                                status.work = Some(supervisor.capacity_work().await);
+                            }
                             let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
                             continue;
                         }

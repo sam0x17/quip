@@ -340,6 +340,30 @@ pub struct ProbeAlternative {
     pub context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What one instance keeps resident in this memory mode, as measured,
+    /// when the report's memory model is for another mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
+}
+
+impl ProbeAlternative {
+    /// Whether this alternative was validated at its own profile, so the
+    /// run wrote it a candidate receipt.
+    pub fn is_validated(&self) -> bool {
+        self.measured && self.available && self.context_tokens.is_some()
+    }
+}
+
+/// The candidate ID of a run's validated alternative in the other memory
+/// mode: `<run>-ssd-ple` for PLE SSD offload, `<run>-resident` otherwise.
+/// A run ID leaves room for either suffix.
+pub fn alternative_candidate_id(run_id: &str, ple_ssd_offload: bool) -> String {
+    let suffix = if ple_ssd_offload {
+        "ssd-ple"
+    } else {
+        "resident"
+    };
+    format!("{run_id}-{suffix}")
 }
 
 /// One rung of the quantization ladder in the plan.
@@ -1201,6 +1225,7 @@ mod tests {
                 reason: Some(
                     "a second resident copy needs 58.4 GiB more than this Mac can spare".into(),
                 ),
+                resident_bytes: None,
             }],
             quantizations: vec![QuantizationCandidate {
                 tier: "Q4_K_M".into(),
@@ -1236,6 +1261,7 @@ mod tests {
             measured: true,
             context_tokens: available.then_some(403_456),
             reason: reason.map(Into::into),
+            resident_bytes: None,
         };
         report.alternatives = vec![
             count(1, true, None),

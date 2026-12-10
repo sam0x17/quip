@@ -37,8 +37,9 @@ pub use records::{
     PlacementSignal, PlacementVerdict, PredictedLoad, ProbeAlternative, ProbeConditions,
     ProbeDecision, ProbeEngine, ProbeLoad, ProbeMeasurements, ProbePhase, ProbeRun, ProbeStep,
     ProbeStepKind, ProbeStepOutcome, QuantizationCandidate, RESUME_LIFETIME_MS, VramFit, VramPoint,
-    append_capacity_event, read_applied, read_candidate, read_capacity_history, read_probe_run,
-    read_report, report_path, write_applied, write_candidate, write_probe_run, write_report,
+    alternative_candidate_id, append_capacity_event, read_applied, read_candidate,
+    read_capacity_history, read_probe_run, read_report, report_path, write_applied,
+    write_candidate, write_probe_run, write_report,
 };
 pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 

@@ -1148,6 +1148,7 @@ mod tests {
             measured: true,
             context_tokens,
             reason: reason.map(Into::into),
+            resident_bytes: None,
         }
     }
 
@@ -1248,6 +1249,7 @@ mod tests {
                             proposal: None,
                             applies_at_next_start: false,
                         }),
+                        work: None,
                     },
                 ))),
             };
@@ -1328,6 +1330,7 @@ mod tests {
                         proposal: None,
                         applies_at_next_start: false,
                     }),
+                    work: None,
                 },
             ))),
             other => panic!("unexpected request {other:?}"),

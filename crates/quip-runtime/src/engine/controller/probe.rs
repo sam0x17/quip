@@ -157,6 +157,7 @@ impl ProbeHandle {
             backend: self.engine.backend,
             current: self.before.clone(),
             run: Some(self.run()),
+            work: None,
         }
     }
 
@@ -213,14 +214,16 @@ pub(crate) struct ProbeEnd {
 pub(crate) type ProbeTransition =
     std::pin::Pin<Box<dyn Future<Output = (EngineController, ProbeEnd)> + Send>>;
 
-/// The summary chats see of `capacity`.
-pub(crate) fn summary(capacity: &ContextCapacity) -> CapacitySummary {
+/// The summary chats see of `capacity`, whose every instance holds the
+/// model as `memory` says.
+pub(crate) fn summary(capacity: &ContextCapacity, memory: MemoryMode) -> CapacitySummary {
     CapacitySummary {
         context_tokens: capacity.limit,
         instances: capacity.instances,
         automatic: capacity.automatic,
         measured_at: capacity.measured.map(|measured| measured.at_ms),
         reason: capacity.reason(),
+        memory: vec![memory; capacity.instances.max(1) as usize],
     }
 }
 
@@ -297,6 +300,7 @@ impl EngineController {
                 },
                 current: None,
                 run: None,
+                work: None,
             };
         };
         let recorded = read_probe_run(&paths.state).ok().flatten();
@@ -309,8 +313,12 @@ impl EngineController {
         };
         CapacityStatus {
             backend: managed.plan.backend(),
-            current: Some(summary(&managed.routes.capacity().capacity)),
+            current: Some(summary(
+                &managed.routes.capacity().capacity,
+                managed.plan.memory_mode(),
+            )),
             run: run.map(ended_run),
+            work: None,
         }
     }
 
@@ -419,7 +427,10 @@ impl EngineController {
                 probe: None,
             },
         };
-        let before = Some(summary(&managed.routes.capacity().capacity));
+        let before = Some(summary(
+            &managed.routes.capacity().capacity,
+            managed.plan.memory_mode(),
+        ));
         let routes = managed.routes.clone();
         let run_id = CommandId::new().to_string();
         let plan = managed.plan.clone();
@@ -608,7 +619,7 @@ impl DaemonHost {
         let next_start = applied && self.left_stopped;
         let managed = self.managed();
         let after_capacity = managed.routes.capacity().capacity.clone();
-        let after = applied.then(|| summary(&after_capacity));
+        let after = applied.then(|| summary(&after_capacity, managed.plan.memory_mode()));
         let mut detail = outcome.detail.clone();
         if next_start {
             let note = if managed.inhibited {

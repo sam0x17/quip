@@ -700,10 +700,10 @@ where
 
         let mut alternatives =
             planned(measured(resident_bytes / u64::from(instances))).alternatives;
-        alternatives.push(if offload {
+        if offload {
             // Pinned offload: the resident profile is the alternative, which
             // would load more than the pin set out to save.
-            ProbeAlternative {
+            alternatives.push(ProbeAlternative {
                 instances: None,
                 ple_ssd_offload: Some(false),
                 quantization: None,
@@ -711,18 +711,21 @@ where
                 measured: false,
                 context_tokens: None,
                 reason: Some("not measured: PLE SSD offload is pinned".into()),
-            }
+                resident_bytes: None,
+            });
         } else {
-            self.offload_alternative(
-                stepper,
-                cx,
-                instances,
-                bytes_per_token,
-                calibrated,
-                result.context_tokens,
-            )
-            .await?
-        });
+            let offloaded = self
+                .offload_alternative(
+                    stepper,
+                    cx,
+                    instances,
+                    bytes_per_token,
+                    calibrated,
+                    result.context_tokens,
+                )
+                .await?;
+            alternatives.extend(offloaded);
+        }
         let plan = planned(measured(resident_bytes / u64::from(instances)));
         Ok(self.result(
             result,
@@ -737,8 +740,12 @@ where
     }
 
     /// PLE SSD offload as an alternative to the resident profile: validated
-    /// once when the run asked for it and the soft budget allows a load and
-    /// a validation the size of the `validated` one, else listed unmeasured.
+    /// once at the run's instance count when the run asked for it and the
+    /// soft budget allows a load and a validation the size of the
+    /// `validated` one, else listed unmeasured. A measured offload
+    /// footprint also predicts every other count, as the resident plan
+    /// does, so the report holds each memory mode and count with why it
+    /// fits or not.
     async fn offload_alternative(
         &mut self,
         stepper: &Stepper<S>,
@@ -747,7 +754,7 @@ where
         bytes_per_token: u64,
         calibrated: u64,
         validated: u64,
-    ) -> Result<ProbeAlternative, End> {
+    ) -> Result<Vec<ProbeAlternative>, End> {
         let mut alternative = ProbeAlternative {
             instances: None,
             ple_ssd_offload: Some(true),
@@ -756,21 +763,24 @@ where
             measured: false,
             context_tokens: None,
             reason: None,
+            resident_bytes: None,
         };
         if !self.inputs.include_offload {
-            return Ok(alternative);
+            return Ok(vec![alternative]);
         }
         if !stepper
             .budget
             .allows(Duration::from_secs(60) + self.validation_time(validated))
         {
             alternative.reason = Some("not measured: the soft time budget ran out".into());
-            return Ok(alternative);
+            return Ok(vec![alternative]);
         }
+        let mut resident_one = None;
         let measured = async {
             self.launch(stepper, cx, instances, true).await?;
             self.ensure_loaded(stepper, cx).await?;
             let resident = self.state.resident_bytes.unwrap_or_default() / u64::from(instances);
+            resident_one = Some(resident);
             let context = instance_context(
                 instances,
                 self.state.budget_bytes,
@@ -825,7 +835,39 @@ where
                 alternative.reason = Some(format!("not measured: {detail}"));
             }
         }
-        Ok(alternative)
+        let Some(resident) = resident_one.filter(|_| alternative.measured) else {
+            return Ok(vec![alternative]);
+        };
+        alternative.instances = Some(instances);
+        alternative.resident_bytes = Some(resident);
+        // Every other count, predicted from the measured offload footprint.
+        let plan = plan_mac_instances(&MacInstanceInputs {
+            memory_bytes: self.inputs.memory_bytes,
+            cost: InstanceCost {
+                resident_bytes: resident,
+                bytes_per_token,
+                measured: true,
+            },
+            model_limit: self.inputs.model_limit,
+            pinned: None,
+        });
+        Ok(plan
+            .alternatives
+            .into_iter()
+            .map(|predicted| {
+                if predicted.instances == Some(instances) {
+                    alternative.clone()
+                } else {
+                    ProbeAlternative {
+                        ple_ssd_offload: Some(true),
+                        // Predicted from a measured footprint, not validated.
+                        measured: false,
+                        resident_bytes: Some(resident),
+                        ..predicted
+                    }
+                }
+            })
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]

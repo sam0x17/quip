@@ -1213,9 +1213,42 @@ async fn a_mac_offload_alternative_is_validated_only_when_asked() {
         .unwrap();
     assert!(offload.measured && offload.available);
     assert!(offload.context_tokens.unwrap() > 581_632);
+    // The validated alternative names its count and its measured footprint,
+    // which predicts the other counts in the same mode, each with why it
+    // fits or not.
+    assert_eq!(offload.instances, Some(1));
+    let footprint = offload.resident_bytes.expect("offload footprint");
+    assert!(footprint > 0);
+    let predicted: Vec<_> = report
+        .alternatives
+        .iter()
+        .filter(|alternative| alternative.ple_ssd_offload == Some(true))
+        .filter(|alternative| alternative.instances != Some(1))
+        .collect();
+    assert!(!predicted.is_empty(), "{:?}", report.alternatives);
+    for alternative in predicted {
+        assert!(!alternative.measured, "{alternative:?}");
+        assert_eq!(alternative.resident_bytes, Some(footprint));
+        assert!(alternative.available || alternative.reason.is_some());
+    }
     // The receipt is the resident engine's.
     assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 581_632);
     assert!(!report.decision.ple_ssd_offload);
+    // The validated offload profile is a candidate a settings change to
+    // offload applies without measuring again.
+    let candidate = crate::capacity::read_candidate(&state, "mac-offload-ssd-ple")
+        .unwrap()
+        .expect("offload candidate");
+    assert!(candidate.receipt.profile.ple_ssd_offload);
+    assert_eq!(candidate.receipt.profile.instances, 1);
+    assert_eq!(
+        Some(candidate.receipt.context_tokens),
+        offload.context_tokens
+    );
+    let mut offloaded = target.clone();
+    offloaded.profile.ple_ssd_offload = true;
+    assert!(candidate.is_applicable(&offloaded, crate::now_ms()));
+    assert!(!candidate.is_applicable(&target, crate::now_ms()));
 }
 
 /// A pinned PLE SSD offload is the profile the probe measures: every
@@ -2199,6 +2232,7 @@ fn result_with(detail: &str) -> ProbeResult {
             measured: true,
             context_tokens: None,
             reason: Some(format!("not measured: {detail}")),
+            resident_bytes: None,
         }],
         quantizations: Vec::new(),
         steps: vec![step],
