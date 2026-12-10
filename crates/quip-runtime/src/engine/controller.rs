@@ -351,9 +351,8 @@ impl Managed {
 
     async fn stop(&mut self, force: bool) -> Result<Vec<RunId>> {
         if !force && self.routes.local_activity() != (0, 0) {
-            return Err(
-                protocol(ErrorCode::Busy, "the engine has active or queued inference").into(),
-            );
+            let wait = self.process.as_ref().and_then(ManagedEngine::gpu_wait);
+            return Err(protocol(ErrorCode::Busy, busy(wait.as_deref())).into());
         }
         let permit = match &mut self.process {
             Some(process) if !force => Some(process.prepare_stop().await?),
@@ -391,5 +390,37 @@ impl Managed {
             affected_runs,
             gpu_wait: self.process.as_ref().and_then(ManagedEngine::gpu_wait),
         })
+    }
+}
+
+/// Why an ordinary engine stop or restart is refused while Quip inference is
+/// in flight. A turn waiting for the GPU does not end while another process
+/// holds the memory, so the refusal names the wait and how to end it.
+fn busy(gpu_wait: Option<&str>) -> String {
+    match gpu_wait {
+        Some(wait) => format!(
+            "a turn is waiting for the GPU: {wait} Cancel that turn, or use --force to interrupt it."
+        ),
+        None => "the engine has active or queued inference; use --force to interrupt it".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::busy;
+
+    #[test]
+    fn a_refused_stop_names_the_gpu_wait_and_how_to_end_it() {
+        assert_eq!(
+            busy(Some(
+                "GPU has 1,100 MiB free; the 184,320-token context needs 23,968 MiB."
+            )),
+            "a turn is waiting for the GPU: GPU has 1,100 MiB free; the 184,320-token context \
+             needs 23,968 MiB. Cancel that turn, or use --force to interrupt it."
+        );
+        assert_eq!(
+            busy(None),
+            "the engine has active or queued inference; use --force to interrupt it"
+        );
     }
 }

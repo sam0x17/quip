@@ -291,18 +291,24 @@ impl EditSession {
         }
 
         let manager = self.service(status.identity.executable.clone())?;
-        let activated = manager
+        let activated = match manager
             .activate_settings(&current.stamp, desired, &status.identity)
             .await
-            .map_err(|error| match error {
-                ServiceError::Busy(_) => {
-                    "Settings application deferred. Retry after the current work finishes.".into()
-                }
-                ServiceError::SettingsRestored(_) => {
-                    format!("{error}. Reopen /settings before retrying.")
-                }
-                _ => error.to_string(),
-            })?;
+        {
+            Ok(activated) => activated,
+            Err(ServiceError::Busy(_)) => {
+                // A turn waiting for the GPU does not finish on its own.
+                let wait = match connect(&self.paths).await {
+                    Ok((mut client, _)) => crate::engine_gpu_wait(&mut client).await,
+                    Err(_) => None,
+                };
+                return Err(deferred(wait.as_deref()));
+            }
+            Err(error @ ServiceError::SettingsRestored(_)) => {
+                return Err(format!("{error}. Reopen /settings before retrying."));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         // The transaction checked the exact saved revision before committing.
         // A reconnect is only needed to refresh the terminal's display profile.
         let profile = if let Ok((mut client, live)) = connect(&self.paths).await
@@ -475,6 +481,17 @@ fn staging_error(error: SettingsError) -> String {
     }
 }
 
+/// Why applying settings was deferred while the daemon has active work.
+fn deferred(gpu_wait: Option<&str>) -> String {
+    match gpu_wait {
+        Some(wait) => format!(
+            "Settings application deferred: a turn is waiting for the GPU. {wait} Cancel that \
+             turn, then retry."
+        ),
+        None => "Settings application deferred. Retry after the current work finishes.".into(),
+    }
+}
+
 fn settings_applied(profile: Option<DisplayProfile>) -> Applied {
     Applied {
         message: "Shared settings applied.".into(),
@@ -511,6 +528,21 @@ mod tests {
     use super::*;
     use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
     use std::num::NonZeroU32;
+
+    #[test]
+    fn deferred_settings_name_a_turn_waiting_for_the_gpu() {
+        assert_eq!(
+            deferred(Some(
+                "GPU has 1,100 MiB free; the 184,320-token context needs 23,968 MiB."
+            )),
+            "Settings application deferred: a turn is waiting for the GPU. GPU has 1,100 MiB \
+             free; the 184,320-token context needs 23,968 MiB. Cancel that turn, then retry."
+        );
+        assert_eq!(
+            deferred(None),
+            "Settings application deferred. Retry after the current work finishes."
+        );
+    }
 
     #[tokio::test]
     async fn browser_only_edit_saves_without_service_restart() {
