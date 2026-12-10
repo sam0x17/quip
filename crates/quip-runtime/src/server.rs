@@ -378,6 +378,7 @@ async fn serve_inner(
                         engine: engine_sender.clone(),
                         transfer: TransferServices {
                             database: paths.database(),
+                            state: paths.state.clone(),
                             staging: staging.clone(),
                             journal: journal.clone(),
                             blobs: blobs.clone(),

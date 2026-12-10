@@ -13,9 +13,11 @@ use quip_types::*;
 use std::path::{Path, PathBuf};
 
 /// A fork into a chosen directory or snapshot must name an existing directory
-/// by its canonical path and a private snapshot file of this user. A command
-/// that already committed returns its receipt without the checks, so a retry
-/// still succeeds after the snapshot was purged or the directory removed.
+/// by its canonical path and a private snapshot file of this user, and a new
+/// chat's snapshot must be such a file. Only the file's metadata is read. A
+/// command that already committed returns its receipt without the checks, so
+/// a retry still succeeds after the snapshot was purged or the directory
+/// removed.
 pub(crate) async fn check_command(
     journal: &JournalHandle,
     state: &Path,
@@ -24,15 +26,17 @@ pub(crate) async fn check_command(
     let ClientAction::Execute(request) = action else {
         return Ok(());
     };
-    let Command::ForkSession {
-        cwd, environment, ..
-    } = &request.command
-    else {
-        return Ok(());
+    let (cwd, environment, created) = match &request.command {
+        Command::ForkSession {
+            cwd, environment, ..
+        } if cwd.is_some() || environment.is_some() => (cwd.clone(), *environment, None),
+        Command::CreateSession {
+            id,
+            environment: Some(environment),
+            ..
+        } => (None, Some(*environment), Some(*id)),
+        _ => return Ok(()),
     };
-    if cwd.is_none() && environment.is_none() {
-        return Ok(());
-    }
     let lookup = request.as_ref().clone();
     if journal
         .call(move |store| store.replay_command(&lookup))
@@ -42,7 +46,7 @@ pub(crate) async fn check_command(
     {
         return Ok(());
     }
-    let (cwd, environment, state) = (cwd.clone(), *environment, state.to_owned());
+    let state = state.to_owned();
     tokio::task::spawn_blocking(move || {
         if let Some(cwd) = &cwd
             && !canonical_directory(cwd)
@@ -52,15 +56,27 @@ pub(crate) async fn check_command(
                 "the fork's working directory must be an existing directory named by its canonical path",
             ));
         }
-        if let Some(environment) = environment
-            && EnvironmentStore::check_file(&state, environment).is_err()
-        {
-            return Err(protocol(
+        let Some(environment) = environment else {
+            return Ok(());
+        };
+        let Err(error) = EnvironmentStore::check_file(&state, environment) else {
+            return Ok(());
+        };
+        Err(match created {
+            Some(session_id) => protocol(
+                ErrorCode::InvalidRequest,
+                "the new chat's environment snapshot disappeared or is not a private file of this user; capture the environment again and retry",
+            )
+            .with_detail(ErrorDetail::EnvironmentUnavailable {
+                session_id,
+                environment: Some(environment),
+                problem: problem(&error),
+            }),
+            None => protocol(
                 ErrorCode::InvalidRequest,
                 "the fork's environment snapshot is missing or is not a private file of this user; capture the environment again",
-            ));
-        }
-        Ok(())
+            ),
+        })
     })
     .await
     .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?

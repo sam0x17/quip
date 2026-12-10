@@ -845,7 +845,9 @@ pub(crate) async fn commit(
     };
     let consumed = converted.identity.consumed_sha256.clone();
     let blobs = services.blobs.clone();
+    let state = services.state.clone();
     let stored = blocking(&services.permits, move || {
+        crate::transfer::check_snapshot(&state, environment)?;
         let bundle = read_bundle(file.reader().map_err(internal)?)?;
         if bundle.transcript_sha256 != consumed {
             return Err(changed());

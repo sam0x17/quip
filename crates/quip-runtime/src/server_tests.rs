@@ -71,6 +71,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         engine: mpsc::channel(1).0,
         transfer: TransferServices {
             database: guard.paths.database(),
+            state: guard.paths.state.clone(),
             staging: guard.paths.state.clone(),
             journal: JournalHandle(mpsc::channel(1).0, None),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
@@ -143,6 +144,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         engine: mpsc::channel(1).0,
         transfer: TransferServices {
             database: guard.paths.database(),
+            state: guard.paths.state.clone(),
             staging: guard.paths.state.clone(),
             journal: JournalHandle(mpsc::channel(1).0, None),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),

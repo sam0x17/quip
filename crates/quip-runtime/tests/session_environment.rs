@@ -6,6 +6,7 @@
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, serve};
 use quip_types::*;
 use std::{
+    ffi::OsString,
     fs,
     future::Future,
     io::ErrorKind,
@@ -120,7 +121,11 @@ async fn execute_request(
     }
 }
 
-async fn create(client: &mut Client, cwd: &str) -> Session {
+async fn create(fixture: &Fixture, client: &mut Client, cwd: &str) -> Session {
+    let environment = EnvironmentStore::open(&fixture.paths.state)
+        .unwrap()
+        .save([(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))])
+        .unwrap();
     let outcome = execute(
         client,
         Command::CreateSession {
@@ -129,7 +134,7 @@ async fn create(client: &mut Client, cwd: &str) -> Session {
             parent_id: None,
             cwd: cwd.into(),
             name: "Chat".into(),
-            environment: Some(EnvironmentId::new()),
+            environment: Some(environment),
         },
     )
     .await
@@ -151,7 +156,7 @@ async fn last_event(client: &mut Client) -> EventSequence {
 async fn plain_journal_commands_cannot_change_a_binding() {
     let fixture = Fixture::new();
     let (_daemon, mut client) = fixture.start().await;
-    let chat = create(&mut client, &fixture.cwd()).await;
+    let chat = create(&fixture, &mut client, &fixture.cwd()).await;
     let before = last_event(&mut client).await;
     for command in [
         Command::RefreshSessionEnvironment {
@@ -250,7 +255,7 @@ async fn forks_into_a_chosen_directory_or_snapshot_are_checked_before_they_commi
     )
     .unwrap();
 
-    let chat = create(&mut client, &project).await;
+    let chat = create(&fixture, &mut client, &project).await;
     append(&mut client, &chat, "copy me").await;
     let before = last_event(&mut client).await;
     for (cwd, environment, problem) in [
@@ -389,7 +394,7 @@ async fn a_refresh_or_override_is_checked_before_it_commits_and_values_stay_out_
     ]);
     let relative_shell = save(&[("SHELL", "sh")]);
 
-    let chat = create(&mut client, &project).await;
+    let chat = create(&fixture, &mut client, &project).await;
     let before = last_event(&mut client).await;
     let unusable = |environment, problem| ErrorDetail::EnvironmentUnavailable {
         session_id: chat.id,
@@ -476,4 +481,82 @@ async fn a_refresh_or_override_is_checked_before_it_commits_and_values_stay_out_
         .await
         .unwrap();
     assert_eq!(bound(&outcome).0.effective_cwd(), project);
+}
+
+#[tokio::test]
+async fn a_new_chat_whose_snapshot_disappeared_is_refused_until_it_has_committed() {
+    let fixture = Fixture::new();
+    let (_daemon, mut client) = fixture.start().await;
+    let store = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let snapshot = |id: EnvironmentId| {
+        fixture
+            .paths
+            .state
+            .join("environments")
+            .join(format!("{id}.json"))
+    };
+    let creation = |environment| {
+        CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: fixture.cwd(),
+            name: "Chat".into(),
+            environment: Some(environment),
+        })
+    };
+    let created = |request: &CommandRequest| match &request.command {
+        Command::CreateSession { id, .. } => *id,
+        _ => unreachable!(),
+    };
+    let before = last_event(&mut client).await;
+
+    // Purged between capture and the command: only the file's metadata is
+    // read, so the refusal is the same however the file got its state.
+    let gone = store
+        .save([(OsString::from("PATH"), OsString::from("/bin"))])
+        .unwrap();
+    fs::remove_file(snapshot(gone)).unwrap();
+    let request = creation(gone);
+    let error = execute_request(&mut client, &request).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "the new chat's environment snapshot disappeared or is not a private file of this user; capture the environment again and retry"
+    );
+    assert_eq!(
+        error.detail,
+        Some(ErrorDetail::EnvironmentUnavailable {
+            session_id: created(&request),
+            environment: Some(gone),
+            problem: EnvironmentProblem::Missing,
+        })
+    );
+    let shared = store
+        .save([(OsString::from("PATH"), OsString::from("/bin"))])
+        .unwrap();
+    fs::set_permissions(snapshot(shared), fs::Permissions::from_mode(0o644)).unwrap();
+    let error = execute_request(&mut client, &creation(shared))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.detail,
+            Some(ErrorDetail::EnvironmentUnavailable {
+                problem: EnvironmentProblem::Unreadable,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(last_event(&mut client).await, before);
+
+    // Once the chat exists, a retry gets its receipt even after a purge.
+    let kept = store
+        .save([(OsString::from("PATH"), OsString::from("/bin"))])
+        .unwrap();
+    let request = creation(kept);
+    let first = execute_request(&mut client, &request).await.unwrap();
+    fs::remove_file(snapshot(kept)).unwrap();
+    assert_eq!(execute_request(&mut client, &request).await.unwrap(), first);
 }
