@@ -3,11 +3,24 @@
 
 mod paths;
 
-use super::dialog::{Columns, ListView};
+use super::{
+    App,
+    dialog::{Columns, ListView, SelectItem},
+};
 use crate::editor::{EditError, Editor};
 use ratatui::{style::Style, text::Line};
+use std::sync::LazyLock;
 
 const VISIBLE_ITEMS: usize = 5;
+
+/// Pi's `getArgumentCompletions`: the suggestions for the text after
+/// `/<command> `, or `None` for no menu. An item's value replaces the whole
+/// argument text.
+pub(super) type ArgumentSource = fn(&App, &str) -> Option<Vec<SelectItem>>;
+
+/// Commands that complete their arguments, one row each, such as
+/// `("mcp", App::mcp_arguments)`.
+pub(super) const ARGUMENT_SOURCES: &[(&str, ArgumentSource)] = &[];
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("settings", "Open settings menu"),
@@ -76,7 +89,6 @@ pub(crate) fn is_builtin(name: &str) -> bool {
         || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
 }
 
-#[derive(Default)]
 pub(super) struct Menu {
     start: usize,
     matches: Vec<usize>,
@@ -84,6 +96,99 @@ pub(super) struct Menu {
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
     paths: Option<paths::Search>,
+    arguments: Option<ArgumentMenu>,
+    /// [`ARGUMENT_SOURCES`], which tests replace.
+    sources: &'static [(&'static str, ArgumentSource)],
+}
+
+impl Default for Menu {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            matches: Vec::new(),
+            selected: 0,
+            templates: Vec::new(),
+            extensions: Vec::new(),
+            paths: None,
+            arguments: None,
+            sources: ARGUMENT_SOURCES,
+        }
+    }
+}
+
+/// Suggestions for the argument text `prefix`, which starts at `Menu::start`.
+struct ArgumentMenu {
+    prefix: String,
+    items: Vec<SelectItem>,
+}
+
+/// A slash command and the argument text before the cursor, found as
+/// pi-tui finds them: on the draft's first line, split at the first space
+/// after `/<command>`.
+pub(super) struct Arguments<'a> {
+    /// Byte offset of the argument text in the text before the cursor.
+    pub(super) start: usize,
+    pub(super) command: &'a str,
+    pub(super) text: &'a str,
+}
+
+impl<'a> Arguments<'a> {
+    pub(super) fn find(before_cursor: &'a str) -> Option<Self> {
+        if before_cursor.contains('\n') {
+            return None;
+        }
+        let (command, text) = before_cursor
+            .trim_start()
+            .strip_prefix('/')?
+            .split_once(' ')?;
+        // Pi completes an `@` mention before a command's arguments.
+        if paths::prefix(before_cursor, false).is_some() {
+            return None;
+        }
+        Some(Self {
+            start: before_cursor.len() - text.len(),
+            command,
+            text,
+        })
+    }
+}
+
+/// Characters after which pi-tui's editor opens a closed menu in a slash
+/// command: ASCII letters and digits, `.`, `-`, `_`, and CJK letters.
+/// Spaces and other punctuation only update a menu that is already open.
+pub(super) fn triggers_arguments(ch: char) -> bool {
+    static CJK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"[\p{scx:Han}\p{scx:Hiragana}\p{scx:Katakana}\p{scx:Hangul}\p{scx:Bopomofo}]",
+        )
+        .expect("static CJK expression")
+    });
+    ch.is_ascii_alphanumeric()
+        || matches!(ch, '.' | '-' | '_')
+        || (!ch.is_ascii() && CJK.is_match(ch.encode_utf8(&mut [0; 4])))
+}
+
+/// pi-tui uses the slash-command layout only for a prefix that starts with
+/// `/`, and the default 32-column layout otherwise.
+fn columns(prefix: &str) -> Columns {
+    if prefix.starts_with('/') {
+        Columns::SLASH
+    } else {
+        Columns::DEFAULT
+    }
+}
+
+impl App {
+    /// The suggestions of `command`'s row in the argument sources, if any.
+    pub(super) fn argument_items(&self, command: &str, text: &str) -> Option<Vec<SelectItem>> {
+        let (_, source) = self
+            .input
+            .menu
+            .sources
+            .iter()
+            .find(|(name, _)| *name == command)?;
+        source(self, text)
+    }
 }
 
 /// Pi joins an argument hint and a description with an em dash.
@@ -169,6 +274,34 @@ impl Menu {
         self.selected = 0;
     }
 
+    /// Show a command's argument suggestions, selecting the item whose value
+    /// equals the argument text, or else the first that starts with it, as
+    /// pi-tui does. `None` or no items leaves the menu closed.
+    pub(super) fn set_arguments(
+        &mut self,
+        arguments: &Arguments<'_>,
+        items: Option<Vec<SelectItem>>,
+    ) {
+        self.close();
+        let Some(items) = items.filter(|items| !items.is_empty()) else {
+            return;
+        };
+        self.selected = items
+            .iter()
+            .position(|item| item.value == arguments.text)
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|item| item.value.starts_with(arguments.text))
+            })
+            .unwrap_or_default();
+        self.start = arguments.start;
+        self.arguments = Some(ArgumentMenu {
+            prefix: arguments.text.to_owned(),
+            items,
+        });
+    }
+
     pub(super) fn refresh_paths(
         &mut self,
         before_cursor: &str,
@@ -213,15 +346,22 @@ impl Menu {
     }
 
     fn count(&self) -> usize {
-        self.paths
-            .as_ref()
-            .map_or(self.matches.len(), |search| search.items.len())
+        if let Some(search) = &self.paths {
+            search.items.len()
+        } else if let Some(arguments) = &self.arguments {
+            arguments.items.len()
+        } else {
+            self.matches.len()
+        }
     }
 
     fn item(&self, row: usize) -> (&str, &str) {
         if let Some(search) = &self.paths {
             let item = &search.items[row];
             (&item.label, &item.description)
+        } else if let Some(arguments) = &self.arguments {
+            let item = &arguments.items[row];
+            (item.display(), &item.description)
         } else {
             self.command(self.matches[row])
         }
@@ -238,6 +378,7 @@ impl Menu {
     pub(super) fn close(&mut self) {
         self.matches.clear();
         self.paths = None;
+        self.arguments = None;
         self.selected = 0;
     }
 
@@ -254,8 +395,24 @@ impl Menu {
         };
     }
 
-    /// Enter submits command names. Accepting a path keeps editing the draft.
+    /// Enter submits command names. Accepting a path or an argument keeps
+    /// editing the draft.
     pub(super) fn apply(&mut self, editor: &mut Editor) -> Result<bool, EditError> {
+        if let Some(arguments) = self.arguments.take() {
+            let item = arguments.items.get(self.selected).cloned();
+            self.close();
+            let Some(item) = item else {
+                return Ok(false);
+            };
+            if editor.text().get(self.start..editor.cursor()) != Some(arguments.prefix.as_str()) {
+                return Ok(false);
+            }
+            let quoted = arguments.prefix.starts_with('"') || arguments.prefix.starts_with("@\"");
+            let consume_quote = quoted && item.value.ends_with('"');
+            let inside_quote = item.label.ends_with('/') && item.value.ends_with('"');
+            editor.complete(self.start, &item.value, consume_quote, inside_quote)?;
+            return Ok(false);
+        }
         if let Some(search) = self.paths.take() {
             let Some(item) = search.items.get(self.selected) else {
                 return Ok(false);
@@ -290,7 +447,10 @@ impl Menu {
             count: self.count(),
             selected: self.selected,
             max_visible: VISIBLE_ITEMS,
-            columns: Columns::SLASH,
+            columns: self
+                .arguments
+                .as_ref()
+                .map_or(Columns::SLASH, |arguments| columns(&arguments.prefix)),
         };
         view.rows(width, |row| self.item(row), accent, muted)
     }
@@ -351,6 +511,39 @@ fn score_alignment(name: &str, positions: impl IntoIterator<Item = usize>) -> i6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    /// Pi's `/mcp` argument completion, as a stand-in source.
+    fn mcp_fixture(_: &App, text: &str) -> Option<Vec<SelectItem>> {
+        let mut words = text.split_whitespace();
+        let action = words.next().unwrap_or_default();
+        let Some(server) = words.next().or(text.ends_with(' ').then_some("")) else {
+            return Some(
+                ["login", "logout", "reconnect"]
+                    .into_iter()
+                    .filter(|item| item.starts_with(action))
+                    .map(|item| SelectItem::new(format!("{item} "), item, ""))
+                    .collect(),
+            );
+        };
+        if words.next().is_some() || action != "reconnect" {
+            return None;
+        }
+        let items: Vec<_> = [("notes", "connected · 1 tool"), ("broken", "failed: gone")]
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(server))
+            .map(|(name, state)| SelectItem::new(format!("reconnect {name}"), name, state))
+            .collect();
+        (!items.is_empty()).then_some(items)
+    }
+
+    fn rows(menu: &Menu, width: u16) -> Vec<String> {
+        menu.render(width, Style::default(), Style::default())
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
 
     fn apply_command(menu: &mut Menu, draft: &str) -> String {
         let mut editor = Editor::new();
@@ -548,5 +741,171 @@ mod tests {
         assert!(!menu.open());
         menu.refresh("old\n/res");
         assert!(!menu.open());
+    }
+
+    #[test]
+    fn argument_text_starts_after_the_first_space_of_a_first_line_command() {
+        let found = Arguments::find("  /mcp reconnect no").unwrap();
+        assert_eq!(
+            (found.start, found.command, found.text),
+            (7, "mcp", "reconnect no")
+        );
+        let found = Arguments::find("/mcp ").unwrap();
+        assert_eq!((found.start, found.command, found.text), (5, "mcp", ""));
+        for draft in [
+            "/mcp",
+            "mcp reconnect",
+            "/mcp\treconnect",
+            "first\n/mcp reconnect",
+            "/mcp look at @src",
+            "/mcp look at @\"two words",
+        ] {
+            assert!(Arguments::find(draft).is_none(), "{draft:?}");
+        }
+        assert!(triggers_arguments('a') && triggers_arguments('7'));
+        assert!(triggers_arguments('-') && triggers_arguments('_') && triggers_arguments('.'));
+        // Pi's expression also matches CJK punctuation such as 、 and 。.
+        for ch in ['日', '한', 'ー', '、', '。'] {
+            assert!(triggers_arguments(ch), "{ch:?}");
+        }
+        for ch in [' ', '/', '@', '"', '，', 'é'] {
+            assert!(!triggers_arguments(ch), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn argument_items_select_like_pi_and_replace_the_whole_argument_text() {
+        let mut menu = Menu::default();
+        let app = App::default();
+        let draft = "/mcp reconnect ";
+        let found = Arguments::find(draft).unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        // An argument menu uses pi-tui's default 32-column layout.
+        assert_eq!(
+            rows(&menu, 60),
+            [
+                "→ notes                           connected · 1 tool",
+                "  broken                          failed: gone",
+            ]
+        );
+        let found = Arguments::find("/mcp reconnect b").unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        assert_eq!(
+            rows(&menu, 60),
+            ["→ broken                          failed: gone"]
+        );
+
+        // The exact value wins over earlier prefix matches.
+        let items = vec![
+            SelectItem::new("log", "", ""),
+            SelectItem::new("login", "", "the label falls back to the value"),
+        ];
+        let found = Arguments::find("/x login").unwrap();
+        menu.set_arguments(&found, Some(items.clone()));
+        assert_eq!(menu.selected, 1);
+        let found = Arguments::find("/x lo").unwrap();
+        menu.set_arguments(&found, Some(items.clone()));
+        assert_eq!(menu.selected, 0);
+        let found = Arguments::find("/x zz").unwrap();
+        menu.set_arguments(&found, Some(items));
+        assert_eq!(menu.selected, 0);
+        assert_eq!(rows(&menu, 30)[1], "  login");
+        // A prefix that starts with `/` uses the slash-command layout.
+        let found = Arguments::find("/open /tm").unwrap();
+        menu.set_arguments(
+            &found,
+            Some(vec![SelectItem::new("/tmp", "/tmp", "directory")]),
+        );
+        assert_eq!(rows(&menu, 60), ["→ /tmp        directory"]);
+        menu.set_arguments(&found, Some(Vec::new()));
+        assert!(!menu.open());
+        menu.set_arguments(&found, None);
+        assert!(!menu.open());
+
+        let mut editor = Editor::new();
+        editor.set_text("/mcp rec and more").unwrap();
+        for _ in 0.." and more".len() {
+            editor.left();
+        }
+        let before = editor.text()[..editor.cursor()].to_owned();
+        let found = Arguments::find(&before).unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        assert!(
+            !menu.apply(&mut editor).unwrap(),
+            "an argument never submits"
+        );
+        assert_eq!(editor.text(), "/mcp reconnect and more");
+        assert_eq!(&editor.text()[..editor.cursor()], "/mcp reconnect ");
+        assert!(!menu.open());
+        editor.undo();
+        assert_eq!(editor.text(), "/mcp rec and more");
+
+        // A suggestion for text the user has since changed is dropped.
+        let found = Arguments::find("/mcp rec").unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        editor.set_text("/mcp log").unwrap();
+        assert!(!menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "/mcp log");
+    }
+
+    #[test]
+    fn typing_opens_argument_menus_where_pi_does_and_enter_only_completes() {
+        let mut app = super::super::tests::attached();
+        // The fixture stands in for a built-in that completes arguments.
+        app.input.menu.sources = &[("model", mcp_fixture)];
+        let (tx, mut rx) = mpsc::channel(4);
+        let press = |app: &mut App, code| {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
+        };
+        for ch in "/model".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert!(app.input.menu.open());
+        // A space updates the open command menu into the argument menu.
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(
+            rows(&app.input.menu, 80)
+                .iter()
+                .map(|row| row.trim())
+                .collect::<Vec<_>>(),
+            ["→ login", "logout", "reconnect"]
+        );
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(rows(&app.input.menu, 80), ["→ reconnect"]);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.editor.text(), "/model reconnect ");
+        assert!(!app.input.menu.open());
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(
+            rows(&app.input.menu, 80),
+            ["→ notes                           connected · 1 tool"]
+        );
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.editor.text(), "/model reconnect notes");
+        assert!(!app.input.menu.open());
+        assert!(rx.try_recv().is_err(), "Enter completed without submitting");
+        // Backspace reopens it; Escape closes it, and a space alone does not
+        // reopen a closed menu.
+        press(&mut app, KeyCode::Backspace);
+        assert!(app.input.menu.open());
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.input.menu.open());
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.input.menu.open());
+        press(&mut app, KeyCode::Esc);
+        app.editor.set_text("/model reconnect").unwrap();
+        press(&mut app, KeyCode::Char(' '));
+        assert!(!app.input.menu.open());
+        // Tab with no menu completes paths instead, as Pi forces file
+        // completion outside a command name.
+        press(&mut app, KeyCode::Tab);
+        assert!(app.input.menu.arguments.is_none());
+        // Without a source, a command has no argument menu.
+        app.input.menu.sources = ARGUMENT_SOURCES;
+        app.editor.set_text("/model").unwrap();
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('r'));
+        assert!(!app.input.menu.open());
+        assert!(app.argument_items("model", "r").is_none());
     }
 }

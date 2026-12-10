@@ -1,6 +1,10 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search};
+use super::{
+    Action, App, QueuedInputKind, Screen,
+    completion::{self, Menu},
+    search,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
@@ -326,14 +330,15 @@ impl App {
             KeyCode::Backspace => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Tab if !shift => {
-                self.refresh_completion_mode(true);
+                self.refresh_completion_mode(true, false);
                 return false;
             }
             KeyCode::Char(ch) if !control && !alt => {
                 if let Err(error) = self.editor.type_character(ch) {
                     self.status = error.to_string();
                 }
-                self.refresh_completion();
+                let arguments = menu_was_active || completion::triggers_arguments(ch);
+                self.refresh_completion_mode(false, arguments);
                 return false;
             }
             _ => {}
@@ -412,13 +417,23 @@ impl App {
     }
 
     pub(super) fn refresh_completion(&mut self) {
-        self.refresh_completion_mode(false);
+        self.refresh_completion_mode(false, true);
     }
 
-    fn refresh_completion_mode(&mut self, explicit_tab: bool) {
+    /// Tab forces path completion, as in Pi. A slash command's argument
+    /// menu opens when `arguments` allows it.
+    fn refresh_completion_mode(&mut self, explicit_tab: bool, arguments: bool) {
         let before = &self.editor.text()[..self.editor.cursor()];
         let forced = explicit_tab || self.input.menu.forced_paths();
         self.input.menu.refresh(before);
+        if arguments
+            && !forced
+            && !self.input.menu.open()
+            && let Some(found) = completion::Arguments::find(before)
+        {
+            let items = self.argument_items(found.command, found.text);
+            self.input.menu.set_arguments(&found, items);
+        }
         if !self.input.menu.open() {
             let cwd = self
                 .session

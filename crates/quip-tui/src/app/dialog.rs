@@ -118,7 +118,7 @@ impl SelectItem {
         }
     }
 
-    fn display(&self) -> &str {
+    pub(crate) fn display(&self) -> &str {
         if self.label.is_empty() {
             &self.value
         } else {
