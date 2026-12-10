@@ -9,8 +9,11 @@
 //! (`fixtures/claude-2.1.340/settings-layers.json`): a syntax error, a top
 //! level that is not an object, or a wrong type on `model`,
 //! `availableModels`, `apiKeyHelper` or `env` drops the whole file. Other
-//! keys are lenient: Quip drops a wrong-typed value and reports it. When a
-//! key appears twice, the last one wins, as in JavaScript.
+//! keys are lenient: Quip drops a wrong-typed value and reports it. An `env`
+//! value that is not a string becomes the string Node's `process.env` makes
+//! of it ([`JsString`]), as in Claude Code; one that is null, an object or an
+//! array is also reported. When a key appears twice, the last one wins, as
+//! in JavaScript.
 
 use crate::{
     ConfigError, ConfigErrorKind, EnvView, FileKind, Fs, Notice, PathLabel, Platform, ReadError,
@@ -124,8 +127,9 @@ pub struct ParsedSettings {
 /// Parses one settings file. A syntax error, a top level that is not an
 /// object, or a wrong type on `model`, `availableModels`, `apiKeyHelper` or
 /// `env` rejects the whole file, as Claude Code does. A wrong type on another
-/// allowlisted key, or on an allowlisted `env` entry, drops that value and is
-/// reported.
+/// allowlisted key drops that value and is reported. An allowlisted `env`
+/// entry that is null, an object or an array is converted as Claude Code
+/// converts it, and reported.
 pub fn parse(bytes: &[u8], file: &PathLabel) -> Result<ParsedSettings, ConfigError> {
     parse_into(bytes, file, Sink::default())
 }
@@ -782,24 +786,14 @@ impl<'de> Visitor<'de> for EnvSeed<'_> {
             };
             let path = format!("env.{name}");
             self.wrong.retain(|wrong| *wrong != path);
-            // Claude Code converts numbers and booleans to strings. It also
-            // converts null and objects ("null", "[object Object]"), which no
-            // allowlisted variable can use, so Quip drops and reports those.
-            match map.next_value::<serde_json::Value>()? {
-                serde_json::Value::String(value) => {
-                    self.env.insert(name, value);
-                }
-                serde_json::Value::Number(number) => {
-                    self.env.insert(name, number.to_string());
-                }
-                serde_json::Value::Bool(flag) => {
-                    self.env.insert(name, flag.to_string());
-                }
-                _ => {
-                    self.env.remove(name);
-                    self.wrong.push(path);
-                }
+            // Claude Code converts every value to a string, null and objects
+            // too ("null", "[object Object]"), so a lower layer's value never
+            // comes back. Quip does the same and reports the odd shapes.
+            let mut value = String::new();
+            if !map.next_value_seed(JsString::new(&mut value))? {
+                self.wrong.push(path);
             }
+            self.env.insert(name, value);
         }
         Ok(true)
     }
@@ -873,9 +867,9 @@ fn credential_name(_: &str) -> Option<&'static str> {
     None
 }
 
-/// Reads one credential `env` value straight into a secret. Strings,
-/// numbers and booleans are kept, as Claude Code converts them; anything
-/// else drops the entry and is reported.
+/// Reads one credential `env` value straight into a secret, converted as
+/// Claude Code converts it ([`JsString`]). Null, objects and arrays are
+/// reported too.
 #[cfg(feature = "credentials")]
 fn store_secret<'de, A: MapAccess<'de>>(
     sink: &mut Sink<'_>,
@@ -883,19 +877,16 @@ fn store_secret<'de, A: MapAccess<'de>>(
     map: &mut A,
     wrong: &mut Vec<String>,
 ) -> Result<(), A::Error> {
-    let value = map.next_value_seed(super::credentials::SecretSeed)?;
+    let (secret, plain) = map.next_value_seed(super::credentials::SecretSeed)?;
     let Some(secrets) = sink.as_deref_mut() else {
         return Ok(());
     };
     let path = format!("env.{name}");
     wrong.retain(|wrong| *wrong != path);
-    match value {
-        Some(secret) => secrets.insert(name, secret),
-        None => {
-            secrets.remove(name);
-            wrong.push(path);
-        }
+    if !plain {
+        wrong.push(path);
     }
+    secrets.insert(name, secret);
     Ok(())
 }
 #[cfg(not(feature = "credentials"))]
@@ -906,4 +897,209 @@ fn store_secret<'de, A: MapAccess<'de>>(
     _: &mut Vec<String>,
 ) -> Result<(), A::Error> {
     map.next_value::<IgnoredAny>().map(|_| ())
+}
+
+/// Appends the string Node's `process.env` makes of a JSON value, which is
+/// JavaScript's `String(value)`: strings as they are, booleans as `true` or
+/// `false`, numbers as [`js_number`] writes them, null as `null`, an object
+/// as `[object Object]`, and an array as its elements joined with commas,
+/// null elements empty. Claude Code 2.1.340 was seen to set `null` and
+/// `[object Object]`; the array and number rules are Node's [A: not probed
+/// with Claude Code]. Gives whether the value was a string, number or
+/// boolean.
+pub(crate) struct JsString<'a> {
+    out: &'a mut String,
+    /// Inside an array, where null is the empty string.
+    in_array: bool,
+}
+
+impl<'a> JsString<'a> {
+    pub(crate) fn new(out: &'a mut String) -> Self {
+        Self {
+            out,
+            in_array: false,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for JsString<'_> {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsString<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<bool, E> {
+        self.out.push_str(value);
+        Ok(true)
+    }
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<bool, E> {
+        self.out.push_str(if value { "true" } else { "false" });
+        Ok(true)
+    }
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<bool, E> {
+        // JavaScript numbers are doubles, so large integers round as there.
+        self.visit_f64(value as f64)
+    }
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<bool, E> {
+        self.visit_f64(value as f64)
+    }
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<bool, E> {
+        self.out.push_str(&js_number(value));
+        Ok(true)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        if !self.in_array {
+            self.out.push_str("null");
+        }
+        Ok(false)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        self.out.push_str("[object Object]");
+        Ok(false)
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut index = 0;
+        while seq
+            .next_element_seed(JsElement {
+                out: &mut *self.out,
+                comma: index > 0,
+            })?
+            .is_some()
+        {
+            index += 1;
+        }
+        Ok(false)
+    }
+}
+
+/// One array element, after a comma unless it is the first.
+struct JsElement<'a> {
+    out: &'a mut String,
+    comma: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for JsElement<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if self.comma {
+            self.out.push(',');
+        }
+        deserializer
+            .deserialize_any(JsString {
+                out: self.out,
+                in_array: true,
+            })
+            .map(|_| ())
+    }
+}
+
+/// A number as JavaScript's `String(number)` writes it: the shortest digits
+/// that read back as the same double, `300000` rather than `300000.0`,
+/// `0.000001` but `1e-7`, and `1e+21` from 10^21 up.
+pub(crate) fn js_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    // Rust's `{:e}` gives the same shortest digits: `d[.ddd]e<exponent>`.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("`{:e}` always writes an exponent");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let exponent: i32 = exponent.parse().expect("`{:e}` writes an integer exponent");
+    // value = 0.digits * 10^point, as ECMA-262's Number::toString names it.
+    let count = digits.len() as i32;
+    let point = exponent + 1;
+    let body = if count <= point && point <= 21 {
+        format!("{digits}{}", "0".repeat((point - count) as usize))
+    } else if 0 < point && point <= 21 {
+        let (whole, fraction) = digits.split_at(point as usize);
+        format!("{whole}.{fraction}")
+    } else if -6 < point && point <= 0 {
+        format!("0.{}{digits}", "0".repeat((-point) as usize))
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        let sign = if point > 0 { "+" } else { "-" };
+        format!("{first}{rest}e{sign}{}", (point - 1).abs())
+    };
+    format!("{sign}{body}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_print_as_javascript_prints_them() {
+        // Node's `String(n)` for each value.
+        for (value, expected) in [
+            (1.0, "1"),
+            (32000.0, "32000"),
+            (3e5, "300000"),
+            (1e21, "1e+21"),
+            (123e19, "1.23e+21"),
+            (1e20, "100000000000000000000"),
+            (0.000001, "0.000001"),
+            (1e-7, "1e-7"),
+            (-0.0, "0"),
+            (-1.5, "-1.5"),
+            (12345678901234567890_u64 as f64, "12345678901234567000"),
+            (9007199254740993_u64 as f64, "9007199254740992"),
+            (0.1, "0.1"),
+            (1.5e300, "1.5e+300"),
+            (5e-324, "5e-324"),
+            (123.456, "123.456"),
+            (-2.5e-8, "-2.5e-8"),
+        ] {
+            assert_eq!(js_number(value), expected, "{value:e}");
+        }
+    }
+
+    #[test]
+    fn values_convert_as_node_process_env_converts_them() {
+        // Node's `process.env.X = value` for each JSON value.
+        for (json, expected, plain) in [
+            (r#""text""#, "text", true),
+            ("true", "true", true),
+            ("1.0", "1", true),
+            ("3e5", "300000", true),
+            ("-0", "0", true),
+            ("12345678901234567890", "12345678901234567000", true),
+            ("null", "null", false),
+            (r#"{"a": 1}"#, "[object Object]", false),
+            (
+                r#"["a", ["b", null], {}, true, 2.5]"#,
+                "a,b,,[object Object],true,2.5",
+                false,
+            ),
+            ("[]", "", false),
+            ("[null]", "", false),
+        ] {
+            let mut out = String::new();
+            let mut deserializer = serde_json::Deserializer::from_str(json);
+            let was_plain = JsString::new(&mut out)
+                .deserialize(&mut deserializer)
+                .unwrap();
+            assert_eq!((out.as_str(), was_plain), (expected, plain), "{json}");
+        }
+    }
 }

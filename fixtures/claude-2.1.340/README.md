@@ -40,8 +40,10 @@ written and the method, path and header names of logged requests were kept.
   the layer. A syntax error, a top level that is not an object, or a wrong
   type on `model`, `availableModels`, `apiKeyHelper` or `env` drops the whole
   file; other keys are lenient, and `env` values that are not strings are
-  converted to strings. Quip rejects the same files, and drops (and reports)
-  the lenient keys and `env` entries it cannot use.
+  converted to strings (`null` becomes `"null"`, an object
+  `"[object Object]"`). Quip rejects the same files, drops (and reports) the
+  lenient keys it cannot use, and converts `env` values the same way,
+  reporting null, objects and arrays.
 - `managed-by-host.json`: what `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` does.
   Only a truthy value in the process environment counts. It makes Claude Code
   ignore the provider, endpoint, credential and model-name variables from

@@ -33,10 +33,10 @@
 
 use super::auth_status::{AuthStatus, LoginState};
 use super::env::{ClaudeEnv, EnvSource, IGNORED_WHEN_MANAGED_BY_HOST, effective, managed_by_host};
-use super::settings::{ClaudeLayerKind, ClaudeSettings, plain_label};
+use super::settings::{ClaudeLayerKind, ClaudeSettings, JsString, plain_label};
 use super::transport::LoginKind;
 use crate::{EnvView, FileKind, Fs, Notice, Platform, Secret, guidance, home_dir, scrub::Scrubber};
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer};
 use std::{collections::BTreeMap, fmt, path::Path};
 
 /// Credential, endpoint and transport names read under the feature.
@@ -118,10 +118,6 @@ impl SecretEnv {
         self.values.insert(name, value);
     }
 
-    pub(crate) fn remove(&mut self, name: &str) {
-        self.values.remove(name);
-    }
-
     pub(crate) fn clear(&mut self) {
         self.values.clear();
     }
@@ -162,50 +158,17 @@ impl SecretLayers {
     }
 }
 
-/// Reads a JSON value into a secret: strings as they are, numbers and
-/// booleans as text. `None` for null, arrays and objects.
+/// Reads a JSON value into a secret, converted as Claude Code converts an
+/// `env` value (`settings::JsString`). Also gives whether the value was a
+/// string, number or boolean.
 pub(crate) struct SecretSeed;
 
 impl<'de> DeserializeSeed<'de> for SecretSeed {
-    type Value = Option<Secret>;
+    type Value = (Secret, bool);
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SecretSeed {
-    type Value = Option<Secret>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a string")
-    }
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(Some(Secret::new(value)))
-    }
-    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-        Ok(Some(Secret::from_string(value)))
-    }
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(Some(Secret::new(if value { "true" } else { "false" })))
-    }
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(Some(Secret::from_string(value.to_string())))
-    }
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(Some(Secret::from_string(value.to_string())))
-    }
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        Ok(Some(Secret::from_string(value.to_string())))
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(None)
+        let mut text = zeroize::Zeroizing::new(String::new());
+        let plain = JsString::new(&mut text).deserialize(deserializer)?;
+        Ok((Secret::new(&text), plain))
     }
 }
 

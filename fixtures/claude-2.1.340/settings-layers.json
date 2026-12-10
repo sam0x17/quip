@@ -78,19 +78,19 @@
       "name": "env_value_null",
       "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": null, \"ANTHROPIC_AUTH_TOKEN\": \"QUIP-FIXTURE-TOKEN-0123456789\"}}",
       "applied": true,
-      "note": "Claude Code sets the string \"null\"; Quip drops the entry and reports it"
+      "note": "Claude Code sets the string \"null\"; Quip sets the same string and reports it"
     },
     {
       "name": "env_value_object",
       "settings": "{\"env\": {\"ANTHROPIC_AUTH_TOKEN\": {\"a\": 1}, \"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\"}}",
       "applied": true,
-      "note": "Claude Code sets \"[object Object]\"; Quip drops the entry and reports it"
+      "note": "Claude Code sets \"[object Object]\"; Quip sets the same string and reports it"
     },
     {
       "name": "env_value_array",
       "settings": "{\"env\": {\"ANTHROPIC_API_KEY\": \"QUIP-FIXTURE-KEY-0123456789\", \"ANTHROPIC_MODEL\": [\"a\"]}}",
       "applied": true,
-      "note": "Quip drops the entry and reports it"
+      "note": "Quip sets \"a\", Node's string for the array, and reports it; the value Claude Code set was not captured"
     },
     {
       "name": "auto_compact_window_string",

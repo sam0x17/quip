@@ -142,6 +142,36 @@ fn broken_layers_are_reported_and_skipped() {
     let merged = effective(&view, &settings);
     assert_eq!(merged.value("CLAUDE_CODE_MAX_OUTPUT_TOKENS"), Some("4096"));
     assert!(merged.is_truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT"));
+    // The odd shapes are reported and still applied, converted as Claude
+    // Code converts them, so they hide what lower layers set.
+    assert_eq!(merged.value("ANTHROPIC_MODEL"), Some("a"));
+    assert_eq!(merged.value("CLAUDE_CODE_EFFORT_LEVEL"), Some("null"));
+    let tree = Tree::new();
+    tree.file(USER, r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}"#)
+        .file(MANAGED, r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": null}}"#);
+    let (view, settings) = load(&tree, &[]);
+    assert!(!effective(&view, &settings).is_truthy("CLAUDE_CODE_USE_BEDROCK"));
+    // Numbers are written as JavaScript writes them, so whole floats are
+    // integers and the knobs apply.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        r#"{"env": {"CLAUDE_CODE_DISABLE_1M_CONTEXT": 1.0, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": 32000.0, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": 3e5}}"#,
+    );
+    let (view, settings) = load(&tree, &[]);
+    assert!(settings.errors.is_empty());
+    let merged = effective(&view, &settings);
+    assert!(merged.is_truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT"));
+    assert_eq!(
+        merged
+            .number("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
+            .map(|(value, _)| value),
+        Some(32000)
+    );
+    assert_eq!(
+        merged.value("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+        Some("300000")
+    );
 }
 
 fn wrong_types(errors: &[quip_external_config::ConfigError]) -> Vec<&str> {

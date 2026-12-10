@@ -656,10 +656,6 @@ fn malformed_or_rejected_settings_never_echo_a_credential() {
             "{{\"env\": {{\"ANTHROPIC_API_KEY\": \"{}\"}}, \"env\": \"x\"}}",
             key.as_str()
         ),
-        format!(
-            "{{\"env\": {{\"ANTHROPIC_API_KEY\": [\"{}\"]}}}}",
-            key.as_str()
-        ),
         format!("[\"{}\"]", key.as_str()),
     ] {
         let tree = Tree::new();
@@ -676,6 +672,118 @@ fn malformed_or_rejected_settings_never_echo_a_credential() {
         );
         key.assert_absent("a settings error", rendered(&config, &resolved));
     }
+    // A wrong-typed value is reported, and converted as Claude Code converts
+    // it rather than dropped: an array is its elements joined with commas,
+    // null is "null", so a lower layer's value never comes back.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &format!(
+            "{{\"env\": {{\"ANTHROPIC_API_KEY\": [\"{}\"], \"ANTHROPIC_AUTH_TOKEN\": null}}}}",
+            key.as_str()
+        ),
+    );
+    let shell_token = Sentinel::new();
+    let (config, resolved) = run(&tree, &[("ANTHROPIC_AUTH_TOKEN", shell_token.as_str())]);
+    assert_eq!(
+        config
+            .settings
+            .errors
+            .iter()
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>(),
+        [
+            "~/.claude/settings.json: `env.ANTHROPIC_API_KEY` has the wrong type",
+            "~/.claude/settings.json: `env.ANTHROPIC_AUTH_TOKEN` has the wrong type"
+        ]
+    );
+    let endpoint = ready(&resolved);
+    assert!(
+        endpoint
+            .auth
+            .api_key
+            .as_ref()
+            .unwrap()
+            .secret
+            .matches(key.as_str())
+    );
+    let bearer = endpoint.auth.bearer.as_ref().unwrap();
+    assert!(bearer.secret.matches("null"));
+    assert_eq!(bearer.origin.source, EnvSource::UserSettings);
+    let text = rendered(&config, &resolved);
+    key.assert_absent("a converted settings value", &text);
+    shell_token.assert_absent("a converted settings value", &text);
+}
+
+#[test]
+fn a_wrong_typed_base_url_is_invalid_rather_than_dropped() {
+    let token = Sentinel::new();
+    for value in ["null", "{\"a\": 1}", "[1]"] {
+        let tree = Tree::new();
+        tree.file(
+            USER,
+            &format!(
+                "{{\"env\": {{\"ANTHROPIC_AUTH_TOKEN\": \"{}\", \"ANTHROPIC_BASE_URL\": {value}}}}}",
+                token.as_str()
+            ),
+        );
+        let (_, resolved) = run(&tree, &[("ANTHROPIC_BASE_URL", "https://gw.example.com")]);
+        let reason = resolved.verdict.reason().unwrap();
+        assert_eq!(
+            reason.text,
+            "ANTHROPIC_BASE_URL from the env block of user settings is not an http or https URL, so Quip can't use it.",
+            "{value}"
+        );
+        // A managed null hides the user layer's URL too.
+        let tree = Tree::new();
+        tree.file(
+            USER,
+            &settings_env(&[
+                ("ANTHROPIC_AUTH_TOKEN", token.as_str()),
+                ("ANTHROPIC_BASE_URL", "https://gw.example.com"),
+            ]),
+        )
+        .file(
+            MANAGED,
+            &format!("{{\"env\": {{\"ANTHROPIC_BASE_URL\": {value}}}}}"),
+        );
+        let (_, resolved) = run(&tree, &[]);
+        assert_eq!(resolved.verdict.code(), Some("claude.base_url_invalid"));
+    }
+    // An empty array is the empty string, which unsets the variable, as an
+    // empty string does.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &format!(
+            "{{\"env\": {{\"ANTHROPIC_AUTH_TOKEN\": \"{}\", \"ANTHROPIC_BASE_URL\": []}}}}",
+            token.as_str()
+        ),
+    );
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_BASE_URL", "https://gw.example.com")]);
+    assert_eq!(
+        ready(&resolved).base_url.as_string(),
+        "https://api.anthropic.com"
+    );
+    // Numbers are written as JavaScript writes them.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        r#"{"env": {"ANTHROPIC_API_KEY": 12345678901234.0, "ANTHROPIC_BETAS": 1e21}}"#,
+    );
+    let (config, resolved) = run(&tree, &[]);
+    assert!(config.settings.errors.is_empty());
+    let endpoint = ready(&resolved);
+    assert!(
+        endpoint
+            .auth
+            .api_key
+            .as_ref()
+            .unwrap()
+            .secret
+            .matches("12345678901234")
+    );
+    assert!(endpoint.betas.is_empty(), "1e+21 is not a plain label");
 }
 
 #[test]
