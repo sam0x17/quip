@@ -610,11 +610,9 @@ fn paused_child_blocks_new_execution_but_keeps_the_mail_receipt() {
         fixture.operation(AgentActor::User, &change(&paused, AgentState::Pending)),
         Err(StoreError::Busy(_))
     ));
-    let late = send(child.id, root, MailKind::Result, None, "Late result.");
-    assert!(matches!(
-        fixture.operation(writer, &late),
-        Err(StoreError::Conflict(_))
-    ));
+    // The pausing turn may finish a send it started, but starts no tool.
+    let started = send(child.id, root, MailKind::Update, None, "Still reading.");
+    fixture.operation(writer, &started).unwrap();
     assert_eq!(fixture.operation(writer, &mail).unwrap().outcome, receipt);
     let tool = CommandRequest::new(Command::PrepareTool {
         lease,
@@ -646,12 +644,14 @@ fn paused_child_blocks_new_execution_but_keeps_the_mail_receipt() {
     let pending = fixture.store.get_agent(child.id).unwrap();
     let new_lease = fixture.run_agent(&pending);
     assert_ne!(lease, new_lease);
+    let late = send(child.id, root, MailKind::Result, None, "Late result.");
     assert!(matches!(
         fixture.operation(writer, &late),
         Err(StoreError::Conflict(_))
     ));
-    // The child's message, and Quip's reports of the user's pause and resume.
-    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 3);
+    // The child's two messages, and Quip's reports of the user's pause and
+    // resume.
+    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 4);
 }
 
 #[test]

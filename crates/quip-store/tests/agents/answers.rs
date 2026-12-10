@@ -1042,3 +1042,43 @@ fn an_answer_run_resumed_after_it_ended_restores_its_run() {
         Some(PauseCause::User)
     );
 }
+
+/// A paused child's turn runs to its boundary and may send until it stops
+/// there; agent changes are refused from the moment of the pause.
+#[test]
+fn a_pausing_turn_may_send_until_its_boundary() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    for by_user in [true, false] {
+        let (child, child_lease, actor) = running(&mut fixture);
+        let pauser = if by_user {
+            AgentActor::User
+        } else {
+            parent(&mut fixture)
+        };
+        fixture
+            .operation(pauser, &change(&child, AgentState::Paused))
+            .unwrap();
+        assert!(fixture.store.get_run(child_lease.run_id).unwrap().pause_requested);
+        let sent = accepted(
+            fixture
+                .operation(
+                    actor,
+                    &send(child.id, root, MailKind::Update, None, "Halfway there."),
+                )
+                .unwrap(),
+        );
+        assert_eq!(sent.item.mail.from, child.id);
+        let grandchild = fixture.operation(actor, &child_request(child.id));
+        assert!(
+            matches!(grandchild, Err(StoreError::Conflict(_))),
+            "{grandchild:?}"
+        );
+        stop_at_boundary(&mut fixture, child_lease);
+        let late = fixture.operation(
+            actor,
+            &send(child.id, root, MailKind::Update, None, "Too late."),
+        );
+        assert!(matches!(late, Err(StoreError::Conflict(_))), "{late:?}");
+    }
+}

@@ -1310,9 +1310,12 @@ fn require_sender(
             match purpose {
                 Purpose::Work => require_execution(c, sender, run.branch_id),
                 Purpose::Send if answer_record(c, run.id)?.is_some() => may_execute(c, &run),
+                // A paused agent's turn runs to its boundary, and may send
+                // until it stops there.
                 Purpose::Send => match find_agent(c, sender)? {
                     Some(agent)
-                        if agent.state != AgentState::Running
+                        if !(agent.state == AgentState::Running
+                            || (agent.state == AgentState::Paused && run.pause_requested))
                             || agent.branch_id != run.branch_id =>
                     {
                         Err(StoreError::Conflict(
