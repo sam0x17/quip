@@ -640,7 +640,7 @@ impl HttpPlan {
     /// carries a credential ([`quip_secrets::is_credential_header`]), a
     /// query value also in the encoded form the URL carries it in. A
     /// routing or tag header's value stays in tool output, which can hold a
-    /// file the model edits next; [`Self::scrubber`] still removes it from
+    /// file the model edits next; [`Self::scrub`] still removes it from
     /// error text. The set gives no value back, so nothing outside this
     /// layer can print one.
     pub fn redaction_credentials(&self) -> Credentials {
