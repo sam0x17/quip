@@ -5,6 +5,7 @@ mod extensions;
 mod goals;
 mod mcp;
 mod picker;
+mod resources;
 mod shell;
 mod tree;
 
@@ -440,6 +441,7 @@ pub(crate) async fn work(
         shell: None,
         extensions: Default::default(),
         mcp: Default::default(),
+        resources: Default::default(),
         viewing_older: false,
         staged_import: None,
     };
@@ -514,6 +516,7 @@ struct Worker {
     shell: Option<shell::Job>,
     extensions: extensions::Tasks,
     mcp: mcp::Watch,
+    resources: resources::Reads,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
 }
@@ -631,31 +634,6 @@ impl Worker {
             state,
             change: change.map(|update| update.change),
             error,
-        })
-        .await;
-    }
-
-    async fn resources(&mut self, session_id: SessionId, reloaded: bool) {
-        let inventory = match self
-            .ask(ClientAction::GetSessionResources { session_id })
-            .await
-        {
-            Ok(ServerResult::SessionResources(resources)) => resources,
-            result => {
-                let diagnostic = match result {
-                    Ok(_) => "unexpected resource inventory response".into(),
-                    Err(error) => error.to_string(),
-                };
-                ResourceInventory {
-                    diagnostics: vec![diagnostic],
-                    ..Default::default()
-                }
-            }
-        };
-        self.emit(Update::Resources {
-            session_id,
-            inventory,
-            reloaded,
         })
         .await;
     }
@@ -1006,7 +984,7 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|session| session.id == id)
                 {
-                    self.resources(id, true).await;
+                    self.read_resources(id, true);
                     self.list_extension_commands(id, true);
                 }
             }
@@ -1675,7 +1653,7 @@ impl Worker {
         .await;
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
-        self.resources(id, false).await;
+        self.read_resources(id, false);
         self.list_extension_commands(id, false);
         self.mcp_attached(id);
         self.input_queue = None;
