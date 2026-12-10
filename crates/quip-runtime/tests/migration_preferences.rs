@@ -439,11 +439,10 @@ fn pi_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
             "pi.doubleEscapeAction (out of range)",
             "pi.editorPaddingX (out of range)",
             "pi.images.maxWidth",
-            "pi.modelThinkingLevels.<nonstandard model name> (not a Quip model)",
+            "pi.modelThinkingLevels.<model> (not a Quip model)",
             "pi.modelThinkingLevels.llama/qwen4-standard (conflicting level)",
             "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
             "pi.modelThinkingLevels.omlx/qwen4-abliterated (out of range)",
-            "pi.modelThinkingLevels.qwen4-standard (not a Quip model)",
             "pi.quietStartup (out of range)",
             "pi.treeFilterMode (out of range)",
             "pi.tuiMode (out of range)",
@@ -508,6 +507,58 @@ fn pi_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
 }
 
 #[test]
+fn the_review_names_only_quip_models_among_pi_per_model_levels() {
+    let root = tempfile::tempdir().unwrap();
+    let pi = json!({
+        "modelThinkingLevels": {
+            "https://alice:hunter2@proxy.example.com/qwen4-standard": "low",
+            "corp.internal-host.example:8443/secret-project-model": "high",
+            "private-provider/private-model": "high",
+            "omlx/local-qwen4-private": "high",
+            "alice:hunter2@proxy.example.com/qwen4-abliterated": "medium",
+            "omlx/local-qwen4": "high",
+            "omlx/local-qwen4-2": "low",
+        },
+    });
+    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    // A catalog model keeps its name behind a provider that is not a plain
+    // name.
+    assert_eq!(
+        preferences.review.mapped_fields,
+        names(&["pi.modelThinkingLevels.<provider>/qwen4-abliterated"])
+    );
+    // qwen-pi's own aliases for Quip's model are public; other models are
+    // not named.
+    assert_eq!(
+        preferences.review.unmapped_fields,
+        names(&[
+            "pi.modelThinkingLevels.<model> (not a Quip model)",
+            "pi.modelThinkingLevels.omlx/local-qwen4 (not a Quip model)",
+            "pi.modelThinkingLevels.omlx/local-qwen4-2 (not a Quip model)",
+        ])
+    );
+    let report = serde_json::to_string(&preferences.review).unwrap();
+    for private in [
+        "alice",
+        "hunter2",
+        "proxy.example",
+        "internal-host",
+        "secret-project",
+        "private-provider",
+        "private-model",
+        "qwen4-private",
+    ] {
+        assert!(!report.contains(private), "{private}: {report}");
+    }
+    let mut quip = Settings::default();
+    preferences.apply_global(&mut quip).unwrap();
+    assert_eq!(
+        quip.thinking.models,
+        BTreeMap::from([("qwen4-abliterated".to_owned(), "medium".to_owned())])
+    );
+}
+
+#[test]
 fn dotted_pi_keys_reach_no_row_inside_an_object_as_pi_never_reads_them() {
     // Pi reads `settings.compaction?.enabled`, never a top-level
     // "compaction.enabled", and no key named "*".
@@ -527,7 +578,7 @@ fn dotted_pi_keys_reach_no_row_inside_an_object_as_pi_never_reads_them() {
         names(&[
             "pi.<nonstandard field name>",
             "pi.compaction.<nonstandard field name>",
-            "pi.modelThinkingLevels.<nonstandard model name> (not a Quip model)",
+            "pi.modelThinkingLevels.<model> (not a Quip model)",
         ])
     );
     let mut quip = Settings::default();

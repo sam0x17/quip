@@ -7,10 +7,10 @@ use crate::{
     engine::omlx::validate_preferences,
     settings::{ManagedOmlxSettings, Settings, SettingsError},
 };
-use quip_models::catalog::catalog_entry;
+use quip_models::catalog::{MODEL_CATALOG, catalog_entry};
 use quip_types::{
-    DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, MAX_THINKING_MODEL_ID_BYTES, PiThinkingLevel,
-    QuietStartup, TreeFilterMode, TuiMode, UiPreferences,
+    DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, PiThinkingLevel, QuietStartup, TreeFilterMode,
+    TuiMode, UiPreferences,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -42,8 +42,9 @@ pub enum SettingsImportError {
 }
 
 /// Reviewed source metadata and names of preferences Quip can apply. Values,
-/// prompts, and unrecognized payloads stay private. An unmapped Pi value
-/// that Quip cannot take is named with the reason, such as
+/// prompts, and unrecognized payloads stay private, and so do the provider
+/// and model names of Pi's per-model levels, except Quip's own models. An
+/// unmapped Pi value that Quip cannot take is named with the reason, such as
 /// `pi.editorPaddingX (out of range)`.
 #[derive(Serialize)]
 pub struct SettingsImportReview {
@@ -529,15 +530,20 @@ fn parse_qwen(
 }
 
 fn report_name(section: &str, name: &str) -> String {
-    if name.len() <= 128
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_$-".contains(&byte))
-    {
+    if plain_name(name) {
         format!("{section}.{name}")
     } else {
         format!("{section}.<nonstandard field name>")
     }
+}
+
+/// A name the review may show: at most 128 bytes of ASCII letters, digits,
+/// `_`, `$` and `-`.
+fn plain_name(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_$-".contains(&byte))
 }
 
 /// The row that reads `name`, a key of the object `parent`, or a top-level
@@ -663,18 +669,40 @@ fn whole(value: &Value) -> Result<Option<u64>, WrongType> {
     )
 }
 
-/// A model key of a Pi map, such as `omlx/local-qwen4`, in the review.
+/// A `PROVIDER/ID` key of a Pi map, such as `omlx/qwen4-standard`, in the
+/// review. Only public names appear: `ID` when it is a public model name,
+/// with `PROVIDER` when it is a plain name and `<provider>` otherwise. Any
+/// other key, which can name a private provider, endpoint or model, appears
+/// as `<model>`.
 fn report_model(section: &str, key: &str) -> String {
-    if !key.is_empty()
-        && key.len() <= MAX_THINKING_MODEL_ID_BYTES
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_$-./:@+".contains(&byte))
-    {
-        format!("{section}.{key}")
-    } else {
-        format!("{section}.<nonstandard model name>")
+    match key.split_once('/') {
+        Some((provider, model)) if public_model(model) => {
+            if !provider.is_empty() && plain_name(provider) {
+                format!("{section}.{key}")
+            } else {
+                format!("{section}.<provider>/{model}")
+            }
+        }
+        _ => format!("{section}.<model>"),
     }
+}
+
+/// An ID in Quip's catalog, or the alias Quip's oMLX serves a catalog model
+/// as, by which qwen-pi's Pi knows it: `local-qwen4`, and `local-qwen4-N`
+/// for another instance.
+fn public_model(model: &str) -> bool {
+    catalog_entry(model).is_some()
+        || MODEL_CATALOG.iter().any(|entry| {
+            model
+                .strip_prefix(entry.mac_profile.model_alias)
+                .is_some_and(|slot| {
+                    slot.is_empty()
+                        || slot.strip_prefix('-').is_some_and(|slot| {
+                            (1..=3).contains(&slot.len())
+                                && slot.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                })
+        })
 }
 
 fn overlaps(first: &Path, second: &Path) -> bool {
