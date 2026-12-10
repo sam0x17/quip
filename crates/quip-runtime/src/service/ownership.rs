@@ -12,7 +12,13 @@ use std::{
     },
 };
 
-const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+/// A pending setup holds the settings documents from before and after the
+/// change inline. Both are valid TOML, whose only raw control characters are
+/// tab, CR and LF, so JSON at most doubles each byte. The manifest budget
+/// covers the rest of the record.
+pub(super) const MAX_SETUP_RECORD_BYTES: usize =
+    4 * crate::settings::MAX_SETTINGS_BYTES + MAX_MANIFEST_BYTES;
 pub(super) const CHAT_IMPORT_RECORD: &str = "chat-import.json";
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 const LOCK_MARKER: &[u8] = b"strapon service operation lock v1\n";
@@ -282,7 +288,17 @@ pub(super) fn remove_update(layout: &Layout) -> ServiceResult<()> {
 }
 
 pub(super) fn read_setup(layout: &Layout) -> ServiceResult<Option<setup::PendingSetup>> {
-    match read_private(&layout.directory.join("setup.json"), MAX_MANIFEST_BYTES) {
+    read_setup_within(layout, MAX_SETUP_RECORD_BYTES)
+}
+
+/// Read the setup record under `limit`. Builds before setup records had their
+/// own limit read them with `MAX_MANIFEST_BYTES`; tests use that to check what
+/// such a build reports for a larger record.
+pub(super) fn read_setup_within(
+    layout: &Layout,
+    limit: usize,
+) -> ServiceResult<Option<setup::PendingSetup>> {
+    match read_private(&layout.directory.join("setup.json"), limit) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -291,7 +307,7 @@ pub(super) fn read_setup(layout: &Layout) -> ServiceResult<Option<setup::Pending
 
 pub(super) fn save_setup(layout: &Layout, setup: &setup::PendingSetup) -> ServiceResult<()> {
     let bytes = serde_json::to_vec(setup)?;
-    if bytes.len() > MAX_MANIFEST_BYTES {
+    if bytes.len() > MAX_SETUP_RECORD_BYTES {
         return Err(ServiceError::Invalid(
             "service setup record exceeds size limit".into(),
         ));

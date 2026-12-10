@@ -7,6 +7,9 @@ use crate::settings::{
     SetupSettings,
 };
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PendingSetup {

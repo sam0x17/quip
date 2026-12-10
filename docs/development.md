@@ -173,6 +173,15 @@ daemons apply saved changes on restart. External inference uses its own model
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
+Until the setup transaction finishes, it keeps the settings documents from
+before and after the change in a private record, `service/setup.json` in the
+config directory. Rerun `quip setup` after an interruption to finish or undo
+the change. The record may be four times the settings document limit plus
+512 KiB, so it holds two documents of any allowed size. Builds before this one
+limit it to 512 KiB. They refuse a larger record with `service ownership check
+failed: service file exceeds its size limit` and change nothing, so recover an
+interrupted setup before rolling back to such a build.
+
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, service and socket status, and the
 readiness of the configured model and tools. Its read-only checks include
