@@ -11,6 +11,7 @@ use quip_external_config::{
     claude::{
         credentials::{AuthPlan, BaseUrl, Credential, HELPER_ORIGIN, Origin, TransportEnv},
         env::EnvSource,
+        models::{ModelSource, ResolvedClaudeModel},
     },
     command::{
         CommandCredential, CommandFailure, CommandSpec, CredentialCache, CredentialValue,
@@ -19,8 +20,12 @@ use quip_external_config::{
     scrub::Scrubber,
 };
 use quip_models::{
-    ErrorKind,
+    CompletionRequest, ErrorKind, RequestMessage,
     external::http::{Bearer, HttpClient, HttpPlan, HttpRequest, ResponsesEndpoint, Sent},
+    wire::{
+        anthropic::{AnthropicProvider, AnthropicSettings, Reachability, model::ModelTraits},
+        responses::{ResponsesProvider, ResponsesSettings},
+    },
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::json;
@@ -30,7 +35,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use support::{
     fake_providers::{FakeAnthropic, FakeResponses, Scripted},
@@ -500,4 +505,150 @@ async fn concurrent_requests_share_one_helper_run_and_a_slow_one_is_announced() 
             .iter()
             .all(|label| label == "apiKeyHelper in user settings")
     );
+}
+
+fn claude_provider(base: &str, command: &CommandCredential) -> AnthropicProvider {
+    let model = ResolvedClaudeModel {
+        id: "claude-opus-5-5".into(),
+        alias_of: None,
+        one_m: false,
+        source: ModelSource::Requested,
+    };
+    let plan = HttpPlan::claude(
+        BaseUrl::parse(base).unwrap(),
+        AuthPlan {
+            bearer: Some(helper_slot(command)),
+            api_key: None,
+        },
+        Vec::new(),
+        TransportEnv::default(),
+    );
+    AnthropicProvider::from_plan(
+        plan,
+        Vec::new(),
+        AnthropicSettings::new(&model.id, ModelTraits::from_table(&model)),
+    )
+    .unwrap()
+}
+
+fn hello() -> CompletionRequest {
+    CompletionRequest {
+        messages: vec![RequestMessage::user("hi")],
+        ..CompletionRequest::default()
+    }
+}
+
+fn slow(value: &Sentinel, delay: Duration) -> Arc<Script> {
+    Arc::new(Script {
+        runs: AtomicU32::new(0),
+        answers: vec![Ok(value.as_str().to_owned())],
+        stderr: None,
+        delay,
+    })
+}
+
+/// The 5-second count and probe deadlines and the 10-second discovery
+/// deadline start once the credential commands have their values: a helper
+/// slower than the deadline delays the exchange but doesn't fail it.
+#[tokio::test]
+async fn a_slow_command_runs_before_the_count_probe_and_discovery_deadlines() {
+    let delay = Duration::from_millis(5_500);
+    let value = Sentinel::new();
+    let answer = || Scripted::json(200, json!({"input_tokens": 7, "data": []}));
+    let (counted, probed, listed, codex) = (
+        FakeAnthropic::start().await,
+        FakeAnthropic::start().await,
+        FakeAnthropic::start().await,
+        FakeResponses::start().await,
+    );
+    for fake in [&counted, &probed, &listed] {
+        fake.push(answer());
+    }
+    codex.push(Scripted::json(200, json!({"data": []})));
+    let scripts = [
+        slow(&value, delay),
+        slow(&value, delay),
+        slow(&value, delay),
+        slow(&value, delay),
+    ];
+    let started = Instant::now();
+    let (count, probe, models, codex_probe) = tokio::join!(
+        async {
+            claude_provider(&counted.base_url(), &helper(&scripts[0]))
+                .count_tokens(&hello())
+                .await
+        },
+        async {
+            claude_provider(&probed.base_url(), &helper(&scripts[1]))
+                .probe()
+                .await
+        },
+        async {
+            claude_provider(&listed.base_url(), &helper(&scripts[2]))
+                .discover()
+                .await
+        },
+        async {
+            let plan = HttpPlan::responses(ResponsesEndpoint {
+                provider_id: "gateway".into(),
+                base_url: BaseUrl::parse(&codex.base_url()).unwrap(),
+                bearer: Some(Bearer {
+                    value: CredentialValue::Command(codex_command(&scripts[3])),
+                    variable: "auth.command".into(),
+                    source: "the auth command of model_providers.gateway".into(),
+                }),
+                headers: Vec::new(),
+                query: Vec::new(),
+                transport: TransportEnv::default(),
+                chatgpt_host: None,
+            });
+            ResponsesProvider::from_plan(plan, ResponsesSettings::new("gpt-5.5"))
+                .unwrap()
+                .probe()
+                .await
+        },
+    );
+    assert!(started.elapsed() >= delay);
+    assert_eq!(count.unwrap().input_tokens, 7);
+    assert_eq!(probe.unwrap(), Reachability::Listed(200));
+    assert_eq!(models.unwrap(), Some(Vec::new()));
+    assert_eq!(codex_probe.unwrap(), Reachability::Listed(200));
+    for script in &scripts {
+        assert_eq!(script.runs(), 1);
+    }
+    for fake in [&counted, &probed, &listed] {
+        assert_eq!(
+            fake.requests()[0].header("authorization"),
+            Some(format!("Bearer {}", value.as_str()).as_str())
+        );
+    }
+}
+
+/// A command that runs past its own timeout fails the exchange as that
+/// command, with its reason code, before any request: never as a host that
+/// didn't answer.
+#[tokio::test]
+async fn a_command_past_its_own_timeout_is_its_failure_not_the_hosts() {
+    let fake = FakeAnthropic::start().await;
+    let script = Script::new(vec![Err(FailureKind::TimedOut(Duration::from_secs(60)))]);
+    let provider = claude_provider(&fake.base_url(), &helper(&script));
+    for error in [
+        provider.probe().await.unwrap_err(),
+        provider.count_tokens(&hello()).await.unwrap_err(),
+    ] {
+        assert_eq!(error.kind, ErrorKind::Authentication);
+        assert_eq!(error.provider_code.as_deref(), Some("claude.helper_failed"));
+        assert!(
+            error.message.contains("did not finish within 60 s"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("didn't answer"),
+            "{}",
+            error.message
+        );
+        assert!(!error.is_transient());
+    }
+    assert!(fake.requests().is_empty());
 }

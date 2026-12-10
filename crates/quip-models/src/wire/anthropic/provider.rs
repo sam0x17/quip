@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TokenCount,
-    TokenCountExactness, TransientCause,
+    TokenCountExactness,
     external::http::{
         EndpointKey, ErrorResponse, HttpClient, HttpPlan, HttpRequest, HttpResponse,
         ResponseSignals, Sent,
@@ -31,14 +31,16 @@ use std::{fmt, sync::Arc, time::Duration};
 pub const UNKNOWN_API_WINDOW: u64 = 200_000;
 
 /// The wait for a whole `count_tokens` exchange, headers and body (EP
-/// §5.5).
+/// §5.5). A credential command runs before it starts
+/// ([`HttpClient::exchange`]).
 pub const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(5);
 /// The wait for the Models API's whole answer, an assumption: the design
 /// gives none.
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `count_tokens` answer is one small object.
 const MAX_COUNT_BODY_BYTES: usize = 64 * 1024;
-/// The wait for the reachability check's whole answer (EP §8.1).
+/// The wait for the reachability check's whole answer (EP §8.1), after any
+/// credential command.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What `GET /v1/models?limit=1` says about an endpoint (EP §8.1). A
@@ -400,7 +402,8 @@ impl AnthropicProvider {
     /// Counts the request's input with `POST /v1/messages/count_tokens`:
     /// the Messages body without `max_tokens`, `stream` or the top-level
     /// cache breakpoint, within [`COUNT_TOKENS_TIMEOUT`] for the whole
-    /// exchange. A 404, 405 or 501
+    /// exchange once the credential commands have their values. A 404, 405
+    /// or 501
     /// is remembered for the endpoint, and later calls answer
     /// [`ErrorKind::Unsupported`] without a request. The call never probes
     /// `?beta=true`; it sends the query when the Messages path needed it.
@@ -420,31 +423,29 @@ impl AnthropicProvider {
         }
         let built = self.build(request, &self.thinking(), false)?;
         let body = built.count_tokens_body(&self.settings.limits)?;
-        let exchange = async {
-            let sent = self
-                .shared
-                .client
-                .send(HttpRequest {
-                    query: (memory.beta_query() == BetaQuery::Needed)
-                        .then(|| "beta=true".to_owned()),
-                    headers: Self::headers(&built, false),
-                    timeout: Some(COUNT_TOKENS_TIMEOUT),
-                    ..HttpRequest::post_json("/v1/messages/count_tokens", body)
-                })
-                .await?;
-            let response = match sent {
-                Sent::Success(response) => response,
-                Sent::Failure(failure) if matches!(failure.status, 404 | 405 | 501) => {
-                    self.note_signals(&failure.signals);
-                    memory.set_count_tokens(CountTokensSupport::Unsupported);
-                    return Err(unsupported());
-                }
-                Sent::Failure(failure) => return Err(self.error(&failure)),
-            };
-            self.note_signals(&response.signals);
-            response.bytes(MAX_COUNT_BODY_BYTES).await
+        let request = HttpRequest {
+            query: (memory.beta_query() == BetaQuery::Needed).then(|| "beta=true".to_owned()),
+            headers: Self::headers(&built, false),
+            timeout: Some(COUNT_TOKENS_TIMEOUT),
+            ..HttpRequest::post_json("/v1/messages/count_tokens", body)
         };
-        let body = self.within(COUNT_TOKENS_TIMEOUT, exchange).await?;
+        let body = self
+            .shared
+            .client
+            .exchange(request, Some(COUNT_TOKENS_TIMEOUT), |sent| async move {
+                let response = match sent {
+                    Sent::Success(response) => response,
+                    Sent::Failure(failure) if matches!(failure.status, 404 | 405 | 501) => {
+                        self.note_signals(&failure.signals);
+                        memory.set_count_tokens(CountTokensSupport::Unsupported);
+                        return Err(unsupported());
+                    }
+                    Sent::Failure(failure) => return Err(self.error(&failure)),
+                };
+                self.note_signals(&response.signals);
+                response.bytes(MAX_COUNT_BODY_BYTES).await
+            })
+            .await?;
         let input_tokens = serde_json::from_slice::<Value>(&body)
             .ok()
             .and_then(|value| value.get("input_tokens")?.as_u64())
@@ -472,34 +473,33 @@ impl AnthropicProvider {
         if let Some(models) = memory.models() {
             return Ok(models);
         }
-        let exchange = async {
-            let sent = self
-                .shared
-                .client
-                .send(HttpRequest {
-                    query: Some("limit=1000".into()),
-                    headers: vec![(
-                        HeaderName::from_static("anthropic-version"),
-                        HeaderValue::from_static(ANTHROPIC_VERSION),
-                    )],
-                    timeout: Some(DISCOVERY_TIMEOUT),
-                    ..HttpRequest::get("/v1/models")
-                })
-                .await?;
-            match sent {
-                Sent::Success(response) => {
-                    self.note_signals(&response.signals);
-                    let body = response.bytes(MAX_MODELS_BODY_BYTES).await?;
-                    Ok(Some(parse_models(&body)?))
-                }
-                Sent::Failure(failure) if matches!(failure.status, 401 | 403 | 404) => {
-                    self.note_signals(&failure.signals);
-                    Ok(None)
-                }
-                Sent::Failure(failure) => Err(self.error(&failure)),
-            }
+        let request = HttpRequest {
+            query: Some("limit=1000".into()),
+            headers: vec![(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static(ANTHROPIC_VERSION),
+            )],
+            timeout: Some(DISCOVERY_TIMEOUT),
+            ..HttpRequest::get("/v1/models")
         };
-        let models = self.within(DISCOVERY_TIMEOUT, exchange).await?;
+        let models = self
+            .shared
+            .client
+            .exchange(request, Some(DISCOVERY_TIMEOUT), |sent| async move {
+                match sent {
+                    Sent::Success(response) => {
+                        self.note_signals(&response.signals);
+                        let body = response.bytes(MAX_MODELS_BODY_BYTES).await?;
+                        Ok(Some(parse_models(&body)?))
+                    }
+                    Sent::Failure(failure) if matches!(failure.status, 401 | 403 | 404) => {
+                        self.note_signals(&failure.signals);
+                        Ok(None)
+                    }
+                    Sent::Failure(failure) => Err(self.error(&failure)),
+                }
+            })
+            .await?;
         memory.set_models(models.clone());
         Ok(models)
     }
@@ -508,58 +508,34 @@ impl AnthropicProvider {
     /// free request, `GET /v1/models?limit=1`, within [`PROBE_TIMEOUT`]
     /// (EP §8.1). Nothing is cached, and the body is never read.
     pub async fn probe(&self) -> Result<Reachability> {
-        let exchange = async {
-            let sent = self
-                .shared
-                .client
-                .send(HttpRequest {
-                    query: Some("limit=1".into()),
-                    headers: vec![(
-                        HeaderName::from_static("anthropic-version"),
-                        HeaderValue::from_static(ANTHROPIC_VERSION),
-                    )],
-                    timeout: Some(PROBE_TIMEOUT),
-                    ..HttpRequest::get("/v1/models")
-                })
-                .await?;
-            Ok(match sent {
-                Sent::Success(response) => {
-                    self.note_signals(&response.signals);
-                    Reachability::Listed(response.status.as_u16())
-                }
-                Sent::Failure(failure) => {
-                    self.note_signals(&failure.signals);
-                    match failure.status {
-                        404 => Reachability::NoModelsApi,
-                        401 | 403 => Reachability::Rejected(failure.status),
-                        status => Reachability::Status(status),
-                    }
-                }
-            })
+        let request = HttpRequest {
+            query: Some("limit=1".into()),
+            headers: vec![(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static(ANTHROPIC_VERSION),
+            )],
+            timeout: Some(PROBE_TIMEOUT),
+            ..HttpRequest::get("/v1/models")
         };
-        self.within(PROBE_TIMEOUT, exchange).await
-    }
-
-    /// Runs a whole exchange, headers and body, within `wait`: a server
-    /// that sends headers and then stalls can't hold the caller for the
-    /// body's 300 s idle timeout.
-    async fn within<T>(
-        &self,
-        wait: Duration,
-        exchange: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
-        tokio::time::timeout(wait, exchange)
-            .await
-            .unwrap_or_else(|_| {
-                Err(ModelError::transient(
-                    ErrorKind::Transport,
-                    format!(
-                        "{} didn't answer within the timeout",
-                        self.shared.client.plan().base().host
-                    ),
-                    TransientCause::Timeout,
-                ))
+        self.shared
+            .client
+            .exchange(request, Some(PROBE_TIMEOUT), |sent| async move {
+                Ok(match sent {
+                    Sent::Success(response) => {
+                        self.note_signals(&response.signals);
+                        Reachability::Listed(response.status.as_u16())
+                    }
+                    Sent::Failure(failure) => {
+                        self.note_signals(&failure.signals);
+                        match failure.status {
+                            404 => Reachability::NoModelsApi,
+                            401 | 403 => Reachability::Rejected(failure.status),
+                            status => Reachability::Status(status),
+                        }
+                    }
+                })
             })
+            .await
     }
 
     async fn open(&self, response: HttpResponse, seals_stripped: bool) -> Result<AnthropicStream> {

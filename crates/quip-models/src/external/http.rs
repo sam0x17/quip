@@ -41,7 +41,10 @@
 //!   `apiKeyHelper`) marks the value rejected, and the request is sent
 //!   once more with the command's new value. A command that fails gives
 //!   [`ErrorKind::Authentication`] with its reason code and at most one
-//!   scrubbed line of its standard error.
+//!   scrubbed line of its standard error. A deadline on a whole exchange
+//!   (the count, reachability and discovery calls) starts only once the
+//!   commands have their values ([`HttpClient::exchange`]), so a slow
+//!   command is never reported as a host that didn't answer.
 //! - **Error bodies** are read up to 64 KiB. Messages built from them are
 //!   scrubbed and cut to 500 characters, and provider codes to 64.
 //! - **Response headers** are read only for `retry-after`, `x-should-retry`,
@@ -1159,21 +1162,61 @@ impl HttpClient {
     /// nothing. A status a command re-runs on (401, or 403 for
     /// `apiKeyHelper`) sends the request once more with the command's new
     /// value. An error status reads at most 64 KiB of the body.
-    pub async fn send(&self, mut request: HttpRequest) -> Result<Sent, ModelError> {
+    pub async fn send(&self, request: HttpRequest) -> Result<Sent, ModelError> {
+        self.exchange(request, None, |sent| async move { Ok(sent) })
+            .await
+    }
+
+    /// Sends a request as [`Self::send`] does and hands the outcome to
+    /// `read`, which reads what it needs of the body. With `wait`, the
+    /// network part of the exchange (sending, the response headers and
+    /// `read`) must finish within it, or the exchange fails
+    /// [`ErrorKind::Transport`] naming the host; a request sent once more
+    /// after a rejected command value gets `wait` again.
+    ///
+    /// The credential commands run before that deadline starts, for each
+    /// send: a slow `apiKeyHelper` or `ant` is never cut short by an
+    /// endpoint's deadline, and a command that fails, or runs past its own
+    /// timeout, fails the exchange with its own reason code, not as a host
+    /// that didn't answer.
+    pub async fn exchange<T, F, Fut>(
+        &self,
+        mut request: HttpRequest,
+        wait: Option<Duration>,
+        read: F,
+    ) -> Result<T, ModelError>
+    where
+        F: FnOnce(Sent) -> Fut,
+        Fut: Future<Output = Result<T, ModelError>>,
+    {
         let plan = &self.inner.plan;
         let body = request.body.take().map(Bytes::from);
         let mut rerun = !plan.commands().is_empty();
+        let mut read = Some(read);
         loop {
             let fetched = plan.fetch().await?;
             plan.check_guards(&fetched)?;
-            let response = self.send_once(&request, body.clone(), &fetched).await?;
-            if rerun && plan.reject(response.status(), &fetched) {
-                // The rejected value's response is dropped unread, which
-                // closes its connection.
-                rerun = false;
-                continue;
+            let attempt = async {
+                let response = self.send_once(&request, body.clone(), &fetched).await?;
+                if rerun && plan.reject(response.status(), &fetched) {
+                    // The rejected value's response is dropped unread, which
+                    // closes its connection.
+                    return Ok(None);
+                }
+                let sent = self.finish(response, request.timeout).await?;
+                let read = read.take().expect("an exchange reads one response");
+                read(sent).await.map(Some)
+            };
+            let outcome = match wait {
+                Some(wait) => tokio::time::timeout(wait, attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(no_answer(&plan.base.host))),
+                None => attempt.await,
+            };
+            match outcome? {
+                Some(value) => return Ok(value),
+                None => rerun = false,
             }
-            return self.finish(response, request.timeout).await;
         }
     }
 
@@ -1235,13 +1278,7 @@ impl HttpClient {
         let host = plan.base.host.clone();
         tokio::time::timeout(wait, builder.send())
             .await
-            .map_err(|_| {
-                ModelError::transient(
-                    ErrorKind::Transport,
-                    format!("{host} didn't answer within the timeout"),
-                    TransientCause::Timeout,
-                )
-            })?
+            .map_err(|_| no_answer(&host))?
             .map_err(|error| {
                 let cause = if error.is_timeout() {
                     TransientCause::Timeout
@@ -1316,6 +1353,15 @@ impl HttpClient {
             body: bytes,
         }))
     }
+}
+
+/// The transient error of a host that didn't answer within a deadline.
+fn no_answer(host: &str) -> ModelError {
+    ModelError::transient(
+        ErrorKind::Transport,
+        format!("{host} didn't answer within the timeout"),
+        TransientCause::Timeout,
+    )
 }
 
 /// Cuts scrubbed provider text to `limit` characters, marking the cut.

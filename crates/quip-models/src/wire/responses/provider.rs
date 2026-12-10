@@ -6,7 +6,7 @@ use super::{
     sse::EventMapper,
 };
 use crate::{
-    CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TransientCause,
+    CompletionRequest, ErrorKind, ModelError, Result, StreamLimits,
     external::http::{
         EndpointKey, ErrorResponse, HttpClient, HttpPlan, HttpRequest, HttpResponse,
         ResponseSignals, ResponsesEndpoint, Sent,
@@ -254,46 +254,34 @@ impl ResponsesProvider {
     }
 
     /// Whether the endpoint answers and accepts the credential, with one
-    /// free `GET <base>/models` within [`PROBE_TIMEOUT`] (EP §8.1): 2xx
+    /// free `GET <base>/models` within [`PROBE_TIMEOUT`] once the credential
+    /// command has its value (EP §8.1): 2xx
     /// lists models, 404 is reachable without a models list, and 401 or
     /// 403 rejects the credential.
     pub async fn probe(&self) -> Result<Reachability> {
-        let exchange = async {
-            let sent = self
-                .shared
-                .client
-                .send(HttpRequest {
-                    timeout: Some(PROBE_TIMEOUT),
-                    ..HttpRequest::get("/models")
-                })
-                .await?;
-            Ok(match sent {
-                Sent::Success(response) => {
-                    self.note_signals(&response.signals);
-                    Reachability::Listed(response.status.as_u16())
-                }
-                Sent::Failure(failure) => {
-                    self.note_signals(&failure.signals);
-                    match failure.status {
-                        404 => Reachability::NoModelsApi,
-                        401 | 403 => Reachability::Rejected(failure.status),
-                        status => Reachability::Status(status),
-                    }
-                }
-            })
+        let request = HttpRequest {
+            timeout: Some(PROBE_TIMEOUT),
+            ..HttpRequest::get("/models")
         };
-        tokio::time::timeout(PROBE_TIMEOUT, exchange)
-            .await
-            .unwrap_or_else(|_| {
-                Err(ModelError::transient(
-                    ErrorKind::Transport,
-                    format!(
-                        "{} didn't answer within the timeout",
-                        self.shared.client.plan().base().host
-                    ),
-                    TransientCause::Timeout,
-                ))
+        self.shared
+            .client
+            .exchange(request, Some(PROBE_TIMEOUT), |sent| async move {
+                Ok(match sent {
+                    Sent::Success(response) => {
+                        self.note_signals(&response.signals);
+                        Reachability::Listed(response.status.as_u16())
+                    }
+                    Sent::Failure(failure) => {
+                        self.note_signals(&failure.signals);
+                        match failure.status {
+                            404 => Reachability::NoModelsApi,
+                            401 | 403 => Reachability::Rejected(failure.status),
+                            status => Reachability::Status(status),
+                        }
+                    }
+                })
             })
+            .await
     }
 
     /// Streams a response. A request over the API's 16,384 input items
