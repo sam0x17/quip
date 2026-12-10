@@ -206,7 +206,9 @@ The settings file keeps schema 1 while new tables are added to it, and a build
 refuses a file with a table it does not know. Before rolling back to a build
 without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error.
+name the unknown table in the error. Likewise, before rolling back to a build
+without project trust, remove a `default_project_trust` line, which Quip
+writes only for `always` or `never`.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
@@ -365,6 +367,14 @@ A client learns from that refusal, not from the protocol version, whether its
 daemon serves project trust.
 `quip mcp status` and `quip extension status` print rows from the global
 settings file as before.
+
+The settings file accepts Pi's fallback for a folder that no decision covers:
+`default_project_trust = "ask"`, the default, which the file leaves out,
+`"always"` or `"never"`. Saved decisions will be kept in
+`<state>/trust/projects.json`, a private file outside the journal, so chat
+exports and imports never carry them; a Pi `trust.json` and Pi's
+`defaultProjectTrust` are not imported. The daemon reads neither yet, so
+project MCP servers and extensions still never start.
 
 ### Native extensions
 

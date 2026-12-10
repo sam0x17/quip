@@ -13,7 +13,7 @@ pub(crate) use store::{SettingsActivation, SetupSettings};
 
 use crate::{AgentSettings, ExecutionConfig};
 use quip_models::EndpointConfig;
-use quip_types::{DaemonIdentity, TimestampMs};
+use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -98,6 +98,14 @@ pub struct Settings {
         skip_serializing_if = "lightpanda_default_timeout"
     )]
     pub lightpanda_idle_timeout_seconds: u64,
+    /// Pi's `defaultProjectTrust`: whether a project folder's MCP servers and
+    /// extensions start when neither the chat's grant nor a saved decision
+    /// decides the folder. `ask` (the default, which the file omits) starts
+    /// none until the user decides; `always` starts new and changed ones
+    /// without saving anything, unless the folder is decided untrusted;
+    /// `never` starts none and never asks.
+    #[serde(default, skip_serializing_if = "DefaultProjectTrust::is_ask")]
+    pub default_project_trust: DefaultProjectTrust,
 }
 
 impl Default for Settings {
@@ -119,6 +127,7 @@ impl Default for Settings {
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
+            default_project_trust: DefaultProjectTrust::Ask,
         }
     }
 }

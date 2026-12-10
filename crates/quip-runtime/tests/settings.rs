@@ -559,6 +559,60 @@ fn parsing_errors_do_not_disclose_the_input_document() {
     }
 }
 
+/// Pi's `defaultProjectTrust` as a top-level key: `ask`, the default, is left
+/// out of the file, so a file that never sets it stays readable by older
+/// builds.
+#[test]
+fn default_project_trust_round_trips_and_is_omitted_at_ask() {
+    use quip_types::DefaultProjectTrust::{Always, Ask, Never};
+    let base = Settings::default().to_toml().unwrap();
+    assert!(!base.contains("default_project_trust"));
+    assert_eq!(
+        Settings::from_toml(&base).unwrap().default_project_trust,
+        Ask
+    );
+    for (text, value) in [("ask", Ask), ("always", Always), ("never", Never)] {
+        let settings =
+            Settings::from_toml(&format!("default_project_trust = \"{text}\"\n{base}")).unwrap();
+        assert_eq!(settings.default_project_trust, value);
+        let written = settings.to_toml().unwrap();
+        assert_eq!(
+            written.contains(&format!("default_project_trust = \"{text}\"")),
+            value != Ask,
+            "{written}"
+        );
+        assert_eq!(Settings::from_toml(&written).unwrap(), settings);
+    }
+    for invalid in ["\"sometimes\"", "\"Always\"", "true"] {
+        assert!(matches!(
+            Settings::from_toml(&format!("default_project_trust = {invalid}\n{base}")),
+            Err(SettingsError::Invalid(_))
+        ));
+    }
+
+    // A typed save writes the key and keeps the file's comments; saving the
+    // default again removes it.
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let commented = store
+        .update_document(
+            &initial.stamp,
+            &format!("# Local policy.\n{}", initial.toml),
+        )
+        .unwrap();
+    let mut settings = commented.settings.clone();
+    settings.default_project_trust = Always;
+    let always = store.update(&commented.stamp, settings.clone()).unwrap();
+    assert!(always.toml.contains("default_project_trust = \"always\""));
+    assert!(always.toml.starts_with("# Local policy.\n"));
+    assert_eq!(store.load().unwrap().settings.default_project_trust, Always);
+    settings.default_project_trust = Ask;
+    let ask = store.update(&always.stamp, settings).unwrap();
+    assert!(!ask.toml.contains("default_project_trust"), "{}", ask.toml);
+    assert_eq!(ask.settings.default_project_trust, Ask);
+}
+
 /// A table written by a newer build is named, so a rollback says what to remove.
 /// Key names that could be anything else stay unnamed.
 #[test]

@@ -38,7 +38,7 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     "#;
     let source = source(root.path(), document);
     fs::create_dir_all(source.runtime.join("pi")).unwrap();
-    let pi = br#"{"externalEditor":"private editor","theme":"private theme","extensions":["private command"]}"#;
+    let pi = br#"{"externalEditor":"private editor","theme":"private theme","extensions":["private command"],"defaultProjectTrust":"always"}"#;
     fs::write(source.runtime.join("pi/settings.json"), pi).unwrap();
     let inventory = source.inventory(InventoryLimits::default()).unwrap();
     let preferences = source.review_preferences(inventory).unwrap();
@@ -78,6 +78,13 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     assert!(report.contains("qwen_pi.skills.future_skill"));
     assert!(report.contains("pi.theme"));
     assert!(report.contains("pi.extensions"));
+    // Pi's project trust fallback is reported, never applied: Quip's
+    // decisions pin reviewed resources, which Pi's folder booleans cannot.
+    assert!(report.contains("pi.defaultProjectTrust"));
+    assert_eq!(
+        quip.default_project_trust,
+        quip_types::DefaultProjectTrust::Ask
+    );
     assert!(!report.contains("private "));
     assert_eq!(
         fs::read(source.config.join("settings.toml")).unwrap(),
