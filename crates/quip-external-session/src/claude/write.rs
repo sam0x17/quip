@@ -10,6 +10,8 @@
 //! line per entry, each `parentUuid` naming the line before. A session may
 //! open with a compact pair (a `compact_boundary` and the summary user line
 //! that follows it), the shape Claude Code itself leaves after compacting.
+//! Claude Code sends the summary as user content, so the first message after
+//! it may be either a user or an assistant entry.
 //!
 //! Interchange exports use only text blocks. The structured blocks (tool
 //! calls and results, signed thinking, images) are here so a model transport
@@ -218,7 +220,8 @@ pub enum WriteError {
     BoundaryWithoutSummary { entry: usize },
     /// A compact summary that does not directly follow a compact boundary.
     SummaryWithoutBoundary { entry: usize },
-    /// The first message is not a user entry.
+    /// The first message is not a user entry (after a compact pair, either
+    /// role may come first).
     FirstMessageNotUser { entry: usize },
     /// Two user or two assistant entries in a row.
     NotAlternating { entry: usize },
@@ -468,7 +471,11 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
             Entry::Assistant { .. } => false,
         };
         match previous_user {
-            None if !user => return Err(WriteError::FirstMessageNotUser { entry }),
+            // The compact summary is user content, so a session that opens
+            // with the compact pair may continue with either role.
+            None if !user && start == 0 => {
+                return Err(WriteError::FirstMessageNotUser { entry });
+            }
             Some(previous) if previous == user => {
                 return Err(WriteError::NotAlternating { entry });
             }

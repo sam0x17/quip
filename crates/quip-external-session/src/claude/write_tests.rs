@@ -391,6 +391,21 @@ fn validation_failures_name_the_entry_without_content() {
         assert!(!message.contains(SECRET), "{message}");
         assert!(!message.contains("toolu"), "{message}");
     }
+    // After the compact pair the summary is the user turn, so an assistant
+    // entry may come first.
+    assert!(
+        render(
+            &header(),
+            &[
+                Entry::CompactBoundary { pre_tokens: 1 },
+                Entry::CompactSummary {
+                    text: "summary".into()
+                },
+                assistant(vec![text("continuing")]),
+            ]
+        )
+        .is_ok()
+    );
     let mut relative = header();
     relative.cwd = "work/demo".into();
     assert_eq!(
