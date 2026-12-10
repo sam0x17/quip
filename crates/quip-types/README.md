@@ -18,6 +18,13 @@ width and height from its PNG, JPEG, GIF or WebP header without decoding it,
 as `ImageDimensions`. Vision token estimates in `quip-models` and the terminal
 client's image lines share this one parser.
 
+The public `rpc` module defines version 1 of `quip-rpc`, a session-level JSONL
+protocol modeled on Pi 1.8's `--mode rpc`: the command envelope, `response`
+records with Pi's keys plus Quip's error codes and event ranges, `hello`
+negotiation, the `rpc_ready` record with its limits, and the records only Quip
+writes, such as `resync` and `session_bound`. Its version is separate from the
+daemon's local protocol version.
+
 `TurnPreview` and `PreviewCursor` describe bounded, temporary model progress for
 a particular run lease. A preview is a snapshot; its partial tool arguments are
 never executable. Durable events have their own cursor. Blob upload and range

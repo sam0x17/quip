@@ -995,6 +995,9 @@ each preview replaces the previous display snapshot for its lease. Partial tool
 arguments in a preview are display data only.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
+A session-level RPC modeled on Pi's `--mode rpc` is in development. Its records,
+error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
+separately from the daemon's local protocol.
 
 | Print exit code | Meaning |
 | --- | --- |
