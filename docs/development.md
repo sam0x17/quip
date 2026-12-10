@@ -1122,3 +1122,47 @@ Passing CPU-only CI makes no claim about the Mac's 1M-token profile or Linux
 inference support. Record hardware, versions, commands, and measured results for
 those gates as the plan requires. Keep credentials, private chats, connection
 details, model weights, and runtime databases out of Git and crate contents.
+
+### Test support
+
+`crates/quip-test-support` holds the fakes and checks that Quip's own tests
+share. Depend on it only through a path development dependency (see
+[CI and packaging](#ci-and-packaging)):
+
+```toml
+[dev-dependencies]
+quip-test-support = { path = "../quip-test-support" }
+```
+
+Its default features depend on no Quip crate other than `quip-types`, so the
+terminal client can use them without breaking its dependency boundary. The
+package's own development dependency on `quip-models`, which checks the stream
+fakes against the real client, does not reach crates that use it.
+
+- `bounded` and `dirs`: every fixture wait is bounded, and runtime state,
+  config and working directories are private temporary directories that refuse
+  to resolve inside your home directory or a live installation.
+- `http`, `sse` and `provider`: a scripted loopback HTTP server, OpenAI stream
+  builders, and a fake model endpoint whose request bodies are the model
+  context. A reply can hold, delay, truncate or reset the connection. `finish`
+  fails on an unexpected, oversized or unrequested exchange.
+- `process`: `ChildGuard` kills and reaps a child, and the process group it
+  leads, when a test ends or panics.
+- `oracle`, `ledger` and `canary`: byte-exact document checks, a hidden
+  temporary-file rule, directory snapshots, an effect ledger that counts side
+  effects, and canary secrets with a scan over files, trees and captured
+  output for every common encoding of them.
+
+`fixture_bin(package, name)` returns a binary from any workspace package. The
+first call in a test process runs `cargo build --offline --locked` into
+`<target>/quip-test-fixtures`, a separate target directory that avoids the
+outer build's lock. Set `QUIP_TEST_BIN_<NAME>` (the binary name in upper case,
+`-` as `_`) to use a prebuilt copy instead. The package's `quip-pty-exec`
+binary starts a program in a new session with its pseudo-terminal standard
+input as the controlling terminal, for terminal tests.
+
+Run the package's self-tests with:
+
+```sh
+cargo test -p quip-test-support --all-targets --locked
+```
