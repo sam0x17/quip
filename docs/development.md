@@ -733,8 +733,9 @@ saved Markdown, with colors solved from them. Transcript notices and labels
 use the theme tokens of their Pi counterparts: status and history notices,
 truncation notes and imported-entry notes use `dim`, interrupted output `error`,
 unexecuted tool fragments `warning`, and the labels of custom messages, skills,
-panels and agent activity a bold `customMessageLabel`. The Q logo keeps its own
-colors.
+panels and agent activity a bold `customMessageLabel`. As in Pi, the text of
+those cards uses `customMessageText`, but their labels and the headings, quotes
+and code in their Markdown do not. The Q logo keeps its own colors.
 
 | Control | Behavior |
 | --- | --- |

@@ -43,7 +43,10 @@ pub(crate) struct TranscriptTheme {
     /// they draw, such as Markdown, are cached, so a new generation redraws them.
     pub(crate) generation: u64,
     pub(crate) user: Style,
+    /// The background of custom message cards, which every row of a card carries.
     pub(crate) custom: Style,
+    /// Pi's `customMessageText`: the text of custom message cards. Labels do not inherit it.
+    pub(crate) custom_text: Style,
     pub(crate) tool_pending: Style,
     pub(crate) tool_success: Style,
     pub(crate) tool_error: Style,
@@ -65,7 +68,8 @@ impl TranscriptTheme {
         Self {
             generation: crate::palette::generation(),
             user: role("userMessageBg").patch(role("userMessageText")),
-            custom: role("customMessageBg").patch(role("customMessageText")),
+            custom: role("customMessageBg"),
+            custom_text: role("customMessageText"),
             tool_pending: role("toolPendingBg"),
             tool_success: role("toolSuccessBg"),
             tool_error: role("toolErrorBg"),
@@ -417,8 +421,8 @@ impl Transcript {
                     rows.padded(message, width, rows.theme.error, Style::default(), true);
                 }
                 NoticeContent::Panel(panel) => {
-                    let style = rows.theme.custom;
-                    rows.blank(style);
+                    let (card, text) = (rows.theme.custom, rows.theme.custom_text);
+                    rows.blank(card);
                     let mut title = vec![Span::styled(
                         format!("[{}]", panel.label),
                         rows.theme.custom_label,
@@ -426,17 +430,17 @@ impl Transcript {
                     if !panel.title.is_empty() {
                         title.push(Span::styled(
                             format!(" {}", panel.title),
-                            style.add_modifier(Modifier::BOLD),
+                            text.add_modifier(Modifier::BOLD),
                         ));
                     }
-                    rows.styled(&title, width, style, true);
+                    rows.styled(&title, width, card, true);
                     if !panel.lines.is_empty() {
-                        rows.blank(style);
+                        rows.blank(card);
                     }
                     for line in &panel.lines {
-                        rows.padded(line, width, style, style, true);
+                        rows.padded(line, width, text, card, true);
                     }
-                    rows.blank(style);
+                    rows.blank(card);
                 }
                 NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
                 NoticeContent::Session(info) => info.render(rows, width),
@@ -580,20 +584,20 @@ impl Entry {
                         }
                         Kind::Skill => {
                             rows.blank(base);
-                            let style = rows.theme.custom;
-                            rows.blank(style);
+                            let (card, text) = (rows.theme.custom, rows.theme.custom_text);
+                            rows.blank(card);
                             let mut label = vec![
                                 Span::styled("[skill] ", rows.theme.custom_label),
-                                Span::raw(section.title.as_str()),
+                                Span::styled(section.title.as_str(), text),
                             ];
                             if !tools {
-                                label.push(Span::styled(" (ctrl+o to expand)", MUTED));
+                                label.push(Span::styled(" (ctrl+o to expand)", text.patch(MUTED)));
                             }
-                            rows.styled(&label, width, style, true);
+                            rows.styled(&label, width, card, true);
                             if tools {
-                                rows.padded(&section.body, width, style, style, true);
+                                rows.padded(&section.body, width, text, card, true);
                             }
-                            rows.blank(style);
+                            rows.blank(card);
                             needs_spacer = true;
                         }
                         Kind::Markdown | Kind::Plain => {
@@ -644,26 +648,28 @@ impl Entry {
                 }
             }
             EntryKind::Custom { collapsed } => {
-                let style = rows.theme.custom;
+                let (card, text) = (rows.theme.custom, rows.theme.custom_text);
                 rows.blank(base);
-                rows.blank(style);
+                rows.blank(card);
                 for section in &self.sections {
                     if !section.title.is_empty() {
-                        rows.padded(&section.title, width, rows.theme.custom_label, style, true);
-                        rows.blank(style);
+                        rows.padded(&section.title, width, rows.theme.custom_label, card, true);
+                        rows.blank(card);
                     }
                     if let Some(label) = collapsed.filter(|_| !tools) {
                         let spans = [
-                            Span::raw(label),
-                            Span::styled("ctrl+o", MUTED),
-                            Span::raw(" to expand)"),
+                            Span::styled(label, text),
+                            Span::styled("ctrl+o", text.patch(MUTED)),
+                            Span::styled(" to expand)", text),
                         ];
-                        rows.styled(&spans, width, style, true);
+                        rows.styled(&spans, width, card, true);
                         break;
                     }
-                    rows.markdown(&section.body, width, style, false);
+                    // Pi colors a card's Markdown text, not its headings, quotes or code.
+                    let options = MarkdownOptions::default().text(text);
+                    rows.markdown_with(&section.body, width, card, options);
                 }
-                rows.blank(style);
+                rows.blank(card);
             }
             EntryKind::Tool { id, .. } => {
                 let call = ToolPreview {
@@ -767,13 +773,17 @@ impl Rows {
     }
 
     fn markdown(&mut self, text: &str, width: u16, style: Style, user: bool) {
-        let pad = width >= 4;
-        let content_width = if pad { width - 2 } else { width };
         let options = if user {
             MarkdownOptions::user()
         } else {
             MarkdownOptions::default()
         };
+        self.markdown_with(text, width, style, options);
+    }
+
+    fn markdown_with(&mut self, text: &str, width: u16, style: Style, options: MarkdownOptions) {
+        let pad = width >= 4;
+        let content_width = if pad { width - 2 } else { width };
         for mut line in render_markdown(text, content_width, style, options) {
             line.style = style.patch(line.style);
             if line.spans.is_empty() {
@@ -2121,21 +2131,50 @@ mod tests {
             let mut transcript = Transcript::new();
             transcript.append(&node(NodePayload::Message(skill)));
             transcript.append(&node(NodePayload::AgentMail { items: Vec::new() }));
+            transcript.append(&node(NodePayload::CustomMessage {
+                kind: "note".into(),
+                content: vec![ContentBlock::text(
+                    "# Masthead\n\nBodytext with `snippet`.\n\n> Quoted",
+                )],
+                display: true,
+            }));
             transcript.add_panel("hello", "Greeting", &["panel line".into()]);
             transcript.add_notice("Saved.".into(), true);
             let rows = transcript.rows(80).to_vec();
-            let style = |text: &str| {
+            // A cell takes its row's style, then its span's.
+            let cell = |text: &str| {
                 rows.iter()
-                    .flat_map(|line| &line.spans)
-                    .find(|span| span.content.contains(text))
-                    .map(|span| span.style)
+                    .find_map(|line| {
+                        let span = line.spans.iter().find(|span| span.content.contains(text))?;
+                        Some(line.style.patch(span.style))
+                    })
                     .unwrap_or_else(|| panic!("{text:?} was not drawn"))
             };
-            assert_eq!(style("[skill]"), bold("customMessageLabel"));
-            assert_eq!(style("[Preview truncated"), role("dim"));
-            assert_eq!(style("Agent activity"), bold("customMessageLabel"));
-            assert_eq!(style("[hello]"), bold("customMessageLabel"));
-            assert_eq!(style("Saved."), role("dim"));
+            // Card rows carry only the card's background. Labels are bold customMessageLabel,
+            // never faint card text, and Markdown headings, code and quotes keep their own
+            // styles, as in Pi's Box with a Markdown default text color.
+            let card = |style: Style| role("customMessageBg").patch(style);
+            let text = role("customMessageText");
+            assert_eq!(cell("[skill]"), card(bold("customMessageLabel")));
+            assert_eq!(cell("fix-slop"), card(text));
+            assert_eq!(cell("Agent activity"), card(bold("customMessageLabel")));
+            assert_eq!(cell("[note]"), card(bold("customMessageLabel")));
+            assert_eq!(
+                cell("Masthead"),
+                card(bold("mdHeading").add_modifier(Modifier::UNDERLINED))
+            );
+            assert_eq!(cell("Bodytext"), card(text));
+            assert_eq!(cell("snippet"), card(role("mdCode")));
+            assert_eq!(
+                cell("Quoted"),
+                card(role("mdQuote").add_modifier(Modifier::ITALIC))
+            );
+            assert_eq!(cell("[hello]"), card(bold("customMessageLabel")));
+            // A panel's title is bold card text, as Pi draws a `**title**` in a card.
+            assert_eq!(cell("Greeting"), card(text.add_modifier(Modifier::BOLD)));
+            assert_eq!(cell("panel line"), card(text));
+            assert_eq!(cell("[Preview truncated"), role("text").patch(role("dim")));
+            assert_eq!(cell("Saved."), role("dim"));
 
             let preview = wrap_preview("plain status", 40);
             assert_eq!(preview[0].spans[0].style, role("text"));

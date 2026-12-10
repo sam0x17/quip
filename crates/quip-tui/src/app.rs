@@ -3494,7 +3494,7 @@ mod tests {
             }),
             node(NodePayload::CustomMessage {
                 kind: "note".into(),
-                content: vec![ContentBlock::text("custom body")],
+                content: vec![ContentBlock::text("## Custom heading\n\ncustom body")],
                 display: true,
             }),
             node(NodePayload::ImportedOpaque {
@@ -3517,15 +3517,14 @@ mod tests {
                 ("not-executed", role("warning")),
                 ("Incomplete provider details", role("dim")),
                 ("[note]", bold("customMessageLabel")),
+                ("Custom heading", bold("mdHeading")),
+                ("custom body", role("customMessageText")),
                 ("Imported entry", bold("dim")),
                 ("Unsupported pi-x payload", role("dim")),
             ] {
                 let cell = cell_style(app, 100, 60, text);
                 assert_eq!(cell.fg, Some(token.fg.unwrap_or(Color::Reset)), "{text}");
-                assert!(
-                    cell.add_modifier.contains(token.add_modifier),
-                    "{text}: {cell:?}"
-                );
+                assert_eq!(cell.add_modifier, token.add_modifier, "{text}: {cell:?}");
             }
         };
         app.update_theme();
