@@ -3,6 +3,7 @@
 mod agents;
 mod extensions;
 mod goals;
+mod images;
 mod picker;
 mod shell;
 mod tree;
@@ -129,6 +130,9 @@ pub(crate) enum Action {
     CommitImport,
     /// Discard the staged import.
     CancelImport,
+    /// Read the dimensions of tool-result images from their stored headers.
+    /// The reads run beside a pending chat command.
+    ImageDimensions(Vec<BlobRef>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +262,9 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
+    /// Image dimensions by SHA-256. `None` means the header named none or the
+    /// daemon refused the read. A requested image that is missing was not read.
+    ImageDimensions(Vec<(String, Option<image::ImageDimensions>)>),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -769,6 +776,10 @@ impl Worker {
             self.staged_import = None;
             return Ok(());
         }
+        if let Action::ImageDimensions(sources) = action {
+            self.image_dimensions(sources).await;
+            return Ok(());
+        }
         // Extension commands use their own connections and never wait for a
         // chat command receipt.
         if let Action::RunExtensionCommand(request) = action {
@@ -929,7 +940,9 @@ impl Worker {
                     .await;
                 }
             },
-            Action::CancelImport => unreachable!("handled before action admission"),
+            Action::CancelImport | Action::ImageDimensions(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)

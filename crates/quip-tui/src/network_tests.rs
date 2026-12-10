@@ -1980,3 +1980,109 @@ async fn a_remote_delete_discards_a_staged_import() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let reference = |sha: char, byte_length: u64, media_type: &str| BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length,
+            media_type: media_type.into(),
+        };
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&64_u32.to_be_bytes());
+        png.extend_from_slice(&32_u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        // A JPEG whose first segment runs past the first 64 KiB, so its frame
+        // header is out of reach.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff];
+        jpeg.resize(MAX_BLOB_CHUNK_BYTES as usize, 0);
+        let sources = vec![
+            reference('a', png.len() as u64, "image/png"),
+            reference('b', 1_000_000, "image/jpeg"),
+            // Pi reads the header the media type names.
+            reference('c', png.len() as u64, "image/jpeg"),
+            reference('d', 40, "image/png"),
+            reference('e', 40, "image/png"),
+            reference('f', 40, "image/png"),
+        ];
+        let replies = sources.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for (index, source) in replies.iter().enumerate() {
+                let request = read_request(&mut stream).await;
+                let ClientAction::ReadBlob {
+                    reference,
+                    offset,
+                    length,
+                } = &request.action
+                else {
+                    panic!("expected a blob read");
+                };
+                assert_eq!(reference, source);
+                assert_eq!(*offset, 0);
+                assert_eq!(
+                    u64::from(*length),
+                    source.byte_length.min(u64::from(MAX_BLOB_CHUNK_BYTES))
+                );
+                let chunk = |bytes: &[u8]| ServerResult::BlobChunk {
+                    reference: source.clone(),
+                    offset: 0,
+                    bytes: bytes.to_vec(),
+                };
+                match index {
+                    0 | 2 => reply(&mut stream, &request, chunk(&png)).await,
+                    1 => reply(&mut stream, &request, chunk(&jpeg)).await,
+                    3 => {
+                        let missing = ProtocolError {
+                            code: ErrorCode::NotFound,
+                            message: "blob not found".into(),
+                        };
+                        reply_result(&mut stream, &request, Err(missing)).await;
+                    }
+                    // The daemon goes away before answering the fifth read.
+                    _ => return,
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        let (session, branch) = session();
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch.clone());
+        worker.pending = Some(start_pending(
+            session,
+            branch,
+            Message::text(Role::User, "hello"),
+            "hello".into(),
+        ));
+        worker
+            .handle(Action::ImageDimensions(sources.clone()))
+            .await
+            .unwrap();
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        let size = image::ImageDimensions {
+            width: 64,
+            height: 32,
+        };
+        assert_eq!(
+            read,
+            [
+                (sources[0].sha256.clone(), Some(size)),
+                (sources[1].sha256.clone(), None),
+                (sources[2].sha256.clone(), None),
+                (sources[3].sha256.clone(), None),
+            ]
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(worker.pending.is_some());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

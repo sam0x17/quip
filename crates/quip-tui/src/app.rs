@@ -43,6 +43,8 @@ use tokio::{
 
 /// Transcript rows per mouse wheel event.
 const WHEEL_ROWS: isize = 3;
+/// Image headers the worker reads per request, each at most 64 KiB.
+const IMAGE_READS_PER_BATCH: usize = 8;
 
 pub(crate) async fn run(
     paths: RuntimePaths,
@@ -204,6 +206,7 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
+                    app.read_image_dimensions(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
@@ -1263,6 +1266,18 @@ impl App {
             }
             Update::ImportDirectoryMissing { recorded, fallback } => {
                 self.ask_import_directory(recorded, fallback);
+            }
+            Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
+        }
+    }
+
+    /// Ask the worker to read the dimensions of tool-result images that entered the
+    /// transcript, one batch at a time, when its queue has room.
+    fn read_image_dimensions(&mut self, actions: &mpsc::Sender<Action>) {
+        if let Ok(permit) = actions.try_reserve() {
+            let sources = self.transcript.image_reads(IMAGE_READS_PER_BATCH);
+            if !sources.is_empty() {
+                permit.send(Action::ImageDimensions(sources));
             }
         }
     }
@@ -2756,6 +2771,66 @@ mod tests {
         record.request.branch_id = BranchId::new();
         app.update(Update::Shell(Box::new(record)));
         assert!(app.shells.is_empty());
+    }
+
+    #[test]
+    fn tool_result_images_are_sized_through_the_worker_one_batch_at_a_time() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(16);
+        let branch = app.branch.clone().unwrap();
+        let source = BlobRef {
+            sha256: "a".repeat(64),
+            byte_length: 2_048,
+            media_type: "image/png".into(),
+        };
+        let mut call = Message::text(Role::Assistant, "");
+        call.content = vec![ContentBlock::ToolCall {
+            call_id: "call".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "chart.png"}),
+        }];
+        let mut result = Message::text(Role::Tool, "");
+        result.content = vec![ContentBlock::Image {
+            source: source.clone(),
+        }];
+        result.tool_call_id = Some("call".into());
+        let nodes = [call, result]
+            .into_iter()
+            .map(|message| ConversationNode {
+                id: NodeId::new(),
+                session_id: branch.session_id,
+                branch_id: branch.id,
+                parent: None,
+                payload: NodePayload::Message(message),
+                created_at: 1,
+            })
+            .collect();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+        });
+        app.read_image_dimensions(&tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::ImageDimensions(sources)) if sources == [source.clone()])
+        );
+        app.read_image_dimensions(&tx);
+        assert!(rx.try_recv().is_err());
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            &tx,
+        );
+        assert!(drawn_screen(&mut app, 80, 20).contains(" [Image: [image/png]] "));
+        app.update(Update::ImageDimensions(vec![(
+            source.sha256.clone(),
+            Some(image::ImageDimensions {
+                width: 800,
+                height: 600,
+            }),
+        )]));
+        app.read_image_dimensions(&tx);
+        assert!(rx.try_recv().is_err());
+        assert!(drawn_screen(&mut app, 80, 20).contains(" [Image: [image/png] 800x600] "));
     }
 
     #[test]

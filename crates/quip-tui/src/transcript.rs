@@ -7,8 +7,8 @@ mod tool;
 use crate::markdown::{MarkdownOptions, render_markdown};
 
 use quip_types::{
-    AgentMailOrigin, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
-    TextBlobKind,
+    AgentMailOrigin, BlobRef, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
+    TextBlobKind, image::ImageDimensions,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -28,6 +28,8 @@ const MAX_NODE_BYTES: usize = 16 * 1024;
 const MAX_SCAN_BYTES: usize = 64 * 1024;
 const MAX_BLOCKS: usize = 128;
 const MAX_ROWS: usize = 4096;
+/// Remembered image sizes above which those the window no longer shows are forgotten.
+const MAX_IMAGE_SIZES: usize = 512;
 const TRUNCATED: &str = "\n[Preview truncated; full content remains in saved history.]";
 const HISTORY_NOTICE: &str = "[Earlier saved history is outside this view.]";
 const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchanged.]";
@@ -130,6 +132,9 @@ struct Section {
     body: String,
     kind: Kind,
     tone: Tone,
+    /// A tool-result image, whose body is Pi's fallback line. The line gains the image's
+    /// dimensions once the client reads them from its stored header.
+    image: Option<BlobRef>,
 }
 
 #[derive(Debug)]
@@ -189,6 +194,13 @@ pub(crate) struct Transcript {
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
     cached_prompts: Vec<usize>,
+    /// Dimensions of tool-result images by SHA-256, read from the first chunk of each stored
+    /// image. `None` records a header that named none or a read the daemon refused.
+    image_sizes: HashMap<String, Option<ImageDimensions>>,
+    /// Images whose first chunk is being read.
+    reading_images: HashSet<String>,
+    /// Whether the window may hold images whose dimensions are unknown and not being read.
+    unread_images: bool,
 }
 
 impl Default for Transcript {
@@ -204,6 +216,9 @@ impl Default for Transcript {
             cached_width: None,
             cached_rows: Vec::new(),
             cached_prompts: Vec::new(),
+            image_sizes: HashMap::new(),
+            reading_images: HashSet::new(),
+            unread_images: false,
         }
     }
 }
@@ -233,7 +248,12 @@ impl Transcript {
         if self.entries.is_empty() && node.parent.is_some() {
             self.earlier_history = true;
         }
-        let entry = preview(node);
+        let mut entry = preview(node);
+        size_images(&mut entry, &self.image_sizes);
+        self.unread_images |= entry.images().any(|source| {
+            !self.image_sizes.contains_key(&source.sha256)
+                && !self.reading_images.contains(&source.sha256)
+        });
         self.bytes += entry.bytes;
         self.entries.push_back(entry);
         while self.entries.len() > MAX_NODES || self.bytes > MAX_WINDOW_BYTES {
@@ -243,6 +263,63 @@ impl Transcript {
             }
         }
         self.cached_width = None;
+    }
+
+    /// Up to `limit` tool-result images in the window, newest first, whose dimensions are
+    /// neither known nor being read. They count as being read until the next
+    /// [`Self::set_image_dimensions`], and none are returned while a read is outstanding.
+    pub(crate) fn image_reads(&mut self, limit: usize) -> Vec<BlobRef> {
+        if !self.unread_images || !self.reading_images.is_empty() {
+            return Vec::new();
+        }
+        let mut reads = Vec::new();
+        let mut more = false;
+        for source in self.entries.iter().rev().flat_map(Entry::images) {
+            if self.image_sizes.contains_key(&source.sha256)
+                || self.reading_images.contains(&source.sha256)
+            {
+                continue;
+            }
+            if reads.len() == limit {
+                more = true;
+                break;
+            }
+            self.reading_images.insert(source.sha256.clone());
+            reads.push(source.clone());
+        }
+        self.unread_images = more;
+        reads
+    }
+
+    /// Record what the stored headers said, and redraw the image lines they name. An image that
+    /// was being read but is missing from `read` lost its connection; it is read again once the
+    /// window next changes.
+    pub(crate) fn set_image_dimensions(&mut self, read: Vec<(String, Option<ImageDimensions>)>) {
+        let mut reading = std::mem::take(&mut self.reading_images);
+        for (sha256, dimensions) in read {
+            reading.remove(&sha256);
+            self.image_sizes.insert(sha256, dimensions);
+        }
+        if !reading.is_empty() {
+            self.unread_images = false;
+        }
+        for entry in &mut self.entries {
+            let before = entry.bytes;
+            if size_images(entry, &self.image_sizes) {
+                self.bytes = self.bytes.saturating_sub(before) + entry.bytes;
+                self.cached_width = None;
+            }
+        }
+        if self.image_sizes.len() > MAX_IMAGE_SIZES {
+            let shown: HashSet<&str> = self
+                .entries
+                .iter()
+                .flat_map(Entry::images)
+                .map(|source| source.sha256.as_str())
+                .collect();
+            self.image_sizes
+                .retain(|sha256, _| shown.contains(sha256.as_str()));
+        }
     }
 
     pub(crate) fn set_visibility(&mut self, thinking: bool, tools: bool) {
@@ -515,6 +592,12 @@ impl Transcript {
 }
 
 impl Entry {
+    fn images(&self) -> impl Iterator<Item = &BlobRef> {
+        self.sections
+            .iter()
+            .filter_map(|section| section.image.as_ref())
+    }
+
     fn render<'a>(
         &self,
         rows: &mut Rows,
@@ -938,6 +1021,8 @@ struct Builder {
     reasoning_remaining: usize,
     reasoning_scan_remaining: usize,
     omitted: bool,
+    /// Draw images as Pi's tool-result fallback lines rather than Quip's blob marker.
+    tool_result: bool,
 }
 
 impl Builder {
@@ -949,6 +1034,7 @@ impl Builder {
             reasoning_remaining: 4 * 1024,
             reasoning_scan_remaining: 16 * 1024,
             omitted: false,
+            tool_result: false,
         }
     }
 
@@ -985,6 +1071,7 @@ impl Builder {
             body,
             kind,
             tone,
+            image: None,
         });
     }
 
@@ -1121,6 +1208,14 @@ impl Builder {
                         ),
                     );
                 }
+                ContentBlock::Image { source } if self.tool_result => {
+                    let sections = self.sections.len();
+                    self.section("", &image_fallback(&source.media_type, None), kind, tone);
+                    if let Some(section) = self.sections.get_mut(sections) {
+                        section.image = Some(source.clone());
+                        self.bytes += source.sha256.len() + source.media_type.len();
+                    }
+                }
                 ContentBlock::Image { source } => {
                     let body = format!(
                         "[Image: {}, {} bytes, blob {}]",
@@ -1168,6 +1263,7 @@ impl Builder {
                 body: TRUNCATED.trim_start_matches('\n').into(),
                 kind: Kind::Plain,
                 tone: Tone::Dim,
+                image: None,
             });
             self.bytes += TRUNCATED.len();
         }
@@ -1198,6 +1294,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 let failed = matches!(message.content.first(), Some(ContentBlock::Text { text })
                     if text.trim_end_matches('\n') == "Tool reported an error:");
                 builder.bytes += id.as_ref().map_or(0, String::len);
+                builder.tool_result = true;
                 kind = EntryKind::Tool { id, failed };
                 builder.content(
                     &message.content[usize::from(failed)..],
@@ -1306,6 +1403,37 @@ fn preview(node: &ConversationNode) -> Entry {
         ),
     }
     builder.finish(node.id, kind)
+}
+
+/// Pi's `imageFallback` for a tool-result image, without a file name.
+fn image_fallback(media_type: &str, dimensions: Option<ImageDimensions>) -> String {
+    let media_type = fragment(media_type);
+    match dimensions {
+        Some(ImageDimensions { width, height }) => {
+            format!("[Image: [{media_type}] {width}x{height}]")
+        }
+        None => format!("[Image: [{media_type}]]"),
+    }
+}
+
+/// Name the known dimensions in an entry's image lines. Returns whether a line changed.
+fn size_images(entry: &mut Entry, sizes: &HashMap<String, Option<ImageDimensions>>) -> bool {
+    let mut changed = false;
+    for section in &mut entry.sections {
+        let Some(source) = &section.image else {
+            continue;
+        };
+        let body = image_fallback(
+            &source.media_type,
+            sizes.get(&source.sha256).copied().flatten(),
+        );
+        if section.body != body {
+            entry.bytes = entry.bytes.saturating_sub(section.body.len()) + body.len();
+            section.body = body;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn fragment(text: &str) -> String {
@@ -1979,6 +2107,160 @@ mod tests {
         assert!(output.contains("Can we use UTF-8?"));
         assert!(output.contains("Earlier correspondence."));
         assert!(!output.contains("hidden title"));
+    }
+
+    fn image(sha: char, media_type: &str) -> BlobRef {
+        BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length: 120,
+            media_type: media_type.into(),
+        }
+    }
+
+    fn tool_result(call_id: &str, content: Vec<ContentBlock>) -> ConversationNode {
+        let mut message = Message::text(Role::Tool, "");
+        message.content = content;
+        message.tool_call_id = Some(call_id.into());
+        node(NodePayload::Message(message))
+    }
+
+    fn read_calls(paths: &[&str]) -> ConversationNode {
+        let mut request = Message::text(Role::Assistant, "");
+        request.content = paths
+            .iter()
+            .map(|path| ContentBlock::ToolCall {
+                call_id: (*path).into(),
+                name: "read".into(),
+                arguments: serde_json::json!({ "path": path }),
+            })
+            .collect();
+        node(NodePayload::Message(request))
+    }
+
+    #[test]
+    fn tool_result_images_show_pi_fallback_text_and_gain_their_dimensions_once_read() {
+        let png = image('a', "image/png");
+        let jpeg = image('c', "image/jpeg");
+        let mut user = Message::text(Role::User, "describe this");
+        user.content.push(ContentBlock::Image {
+            source: image('e', "image/png"),
+        });
+        let nodes = [
+            node(NodePayload::Message(user)),
+            read_calls(&["chart.png", "photo.jpg", "again.png"]),
+            tool_result(
+                "chart.png",
+                vec![
+                    ContentBlock::text("Read image file"),
+                    ContentBlock::Image {
+                        source: png.clone(),
+                    },
+                ],
+            ),
+            tool_result(
+                "photo.jpg",
+                vec![ContentBlock::Image {
+                    source: jpeg.clone(),
+                }],
+            ),
+            tool_result(
+                "again.png",
+                vec![ContentBlock::Image {
+                    source: png.clone(),
+                }],
+            ),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        transcript.set_visibility(true, true);
+        let before = lines(&mut transcript, 160);
+        // User messages keep Quip's marker; Pi shows only their text.
+        assert!(
+            before.contains(&format!(
+                "[Image: image/png, 120 bytes, blob {}]",
+                "e".repeat(64)
+            )),
+            "{before}"
+        );
+        assert!(
+            before.contains("read chart.png\n \n Read image file\n [Image: [image/png]]"),
+            "{before}"
+        );
+        assert!(before.contains("read photo.jpg\n \n [Image: [image/jpeg]]"));
+        assert!(before.contains("read again.png\n \n [Image: [image/png]]"));
+        assert!(!before.contains("blob aaaa"));
+
+        // Each image is read once, newest first, and not again while the read is outstanding.
+        assert_eq!(transcript.image_reads(8), [png.clone(), jpeg.clone()]);
+        assert!(transcript.image_reads(8).is_empty());
+        let cached = transcript.rows(160).as_ptr();
+        transcript.set_image_dimensions(vec![
+            (
+                png.sha256.clone(),
+                Some(ImageDimensions {
+                    width: 64,
+                    height: 32,
+                }),
+            ),
+            (jpeg.sha256.clone(), None),
+        ]);
+        assert_ne!(cached, transcript.rows(160).as_ptr());
+        let after = lines(&mut transcript, 160);
+        assert!(after.contains("Read image file\n [Image: [image/png] 64x32]"));
+        assert!(after.contains("read photo.jpg\n \n [Image: [image/jpeg]]\n"));
+        assert!(after.contains("read again.png\n \n [Image: [image/png] 64x32]"));
+        assert!(transcript.image_reads(8).is_empty());
+
+        // Rebuilt entries take the known dimensions without reading again.
+        transcript.replace(&nodes);
+        assert_eq!(lines(&mut transcript, 160), after);
+        assert!(transcript.image_reads(8).is_empty());
+        let bytes: usize = transcript.entries.iter().map(|entry| entry.bytes).sum();
+        assert_eq!(transcript.bytes, bytes);
+    }
+
+    #[test]
+    fn image_reads_come_in_batches_and_wait_for_the_window_after_a_lost_connection() {
+        let older = image('a', "image/png");
+        let newer = image('b', "image/webp");
+        let nodes = [
+            read_calls(&["older.png", "newer.webp"]),
+            tool_result(
+                "older.png",
+                vec![ContentBlock::Image {
+                    source: older.clone(),
+                }],
+            ),
+            tool_result(
+                "newer.webp",
+                vec![ContentBlock::Image {
+                    source: newer.clone(),
+                }],
+            ),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        assert_eq!(transcript.image_reads(1), std::slice::from_ref(&newer));
+        assert!(transcript.image_reads(1).is_empty());
+        // The connection failed before the worker read the header.
+        transcript.set_image_dimensions(Vec::new());
+        assert!(transcript.image_reads(1).is_empty());
+        transcript.replace(&nodes);
+        assert_eq!(transcript.image_reads(1), std::slice::from_ref(&newer));
+        transcript.set_image_dimensions(vec![(newer.sha256.clone(), None)]);
+        assert_eq!(transcript.image_reads(1), std::slice::from_ref(&older));
+        transcript.set_image_dimensions(vec![(
+            older.sha256.clone(),
+            Some(ImageDimensions {
+                width: 800,
+                height: 600,
+            }),
+        )]);
+        assert!(transcript.image_reads(1).is_empty());
+        transcript.set_visibility(true, true);
+        let shown = lines(&mut transcript, 100);
+        assert!(shown.contains("[Image: [image/png] 800x600]"), "{shown}");
+        assert!(shown.contains("[Image: [image/webp]]"), "{shown}");
     }
 
     #[test]

@@ -726,6 +726,17 @@ and input editor. Live previews are temporary snapshots; saved messages replace
 them when committed. Oversized saved text shows a bounded preview and its blob
 reference. Full text remains stored for model replay and print output.
 
+An image in a tool result shows Pi's fallback line, such as
+`[Image: [image/png] 800x600]`, wherever Pi shows the tool's output. The client
+reads the dimensions from the first 64 KiB of the stored image, up to eight
+images per request, and remembers them by content hash while it runs. Until
+the read returns, the line is `[Image: [image/png]]`, and it stays that way
+when the header names no size: an unreadable or missing image, a JPEG whose
+frame header lies beyond the first 64 KiB, or bytes of another format than the
+image's media type. Images in user messages keep Quip's
+`[Image: <type>, <bytes> bytes, blob <hash>]` line, where Pi shows only the
+message text. The terminal does not draw images inline yet.
+
 Colors follow Pi's generated `system` theme. At startup the client asks the
 terminal for its foreground, background and 16 palette colors. It draws with
 Pi's ANSI fallbacks until they arrive, then repaints everything, including
