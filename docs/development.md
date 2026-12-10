@@ -397,10 +397,10 @@ place, and the next rebind removes its temporary file.
 A rebind that moves chats gives each one a `SessionDirectoryChanged` event
 in the journal. Clients from before environment bindings cannot read that
 event, so a page of journal events that holds one, such as `quip events`
-returns, fails for them. Environment bindings therefore take the next local
-protocol version when they merge, and such a client gets a version mismatch
-instead. Update every `quip` that talks to the daemon, and run `quip restart`,
-before rebinding with `--rewrite-worktrees`.
+returns, fails for them. Environment bindings therefore use local protocol 5,
+and such a client gets a version mismatch instead. Update every `quip` that
+talks to the daemon, and run `quip restart`, before rebinding with
+`--rewrite-worktrees`.
 
 ### Lightpanda browser tools
 
@@ -846,11 +846,12 @@ Current limits:
 - Attachments from a rejected import can remain in the content-addressed blob
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
-  local protocol 2, and those from before the chat model catalog and Claude
-  Code and Codex transfers use protocol 3; this build uses protocol 4. A
-  protocol 3 daemon answers every request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to
-  run `quip restart`. Only daemons from before protocol 3 close the connection
+  local protocol 2, those from before the chat model catalog and Claude Code
+  and Codex transfers use protocol 3, and those from before environment
+  bindings use protocol 4; this build uses protocol 5. A protocol 3 or 4
+  daemon answers every request from this client, new actions included, with a
+  version mismatch, which the client reports with a hint to run
+  `quip restart`. Only daemons from before protocol 3 close the connection
   on a request they cannot read; the client reports that with the same hint. A
   terminal still open from an older build gets a mismatch from an updated
   daemon; open it again. Run `quip restart` after updating.

@@ -44,8 +44,12 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// added Claude Code and Codex imports and exports (`InspectForeign`,
 /// `CommitForeign`, `ExportExternal`, their results and the
 /// `ForeignImportPublished` event), `ListChatModels` and the `ScopedThinking`
-/// chat model change.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// chat model change. Version 5 adds environment bindings: the
+/// `SessionDirectoryChanged` journal event, which an offline rebind writes
+/// when it moves chats, and the `SessionEnvironment` refresh and override
+/// action with typed error details. Its number is provisional until the
+/// branch merges.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 
