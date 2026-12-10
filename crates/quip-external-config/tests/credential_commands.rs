@@ -550,6 +550,18 @@ fn a_value_is_reused_for_its_ttl_and_then_run_again() {
     assert!(again.same_entry(&credential));
     assert_eq!(value(&again), "second-value");
     assert_eq!(script.runs(), 2);
+
+    // The same command with another refresh interval or timeout, as two
+    // Codex providers can configure it, keeps its own value.
+    let codex = || spec_of(CommandKind::CodexAuth, Some(Duration::from_secs(60)));
+    assert_eq!(codex().key(), codex().key());
+    for other in [
+        spec_of(CommandKind::CodexAuth, Some(Duration::from_secs(120))),
+        spec_of(CommandKind::CodexAuth, None),
+        codex().with_timeout(Duration::from_secs(9)),
+    ] {
+        assert_ne!(other.key(), codex().key());
+    }
 }
 
 #[test]

@@ -129,8 +129,8 @@ impl CommandKind {
 }
 
 /// A spec's identity: two keyed digests of its kind, program, arguments,
-/// working directory and environment, with keys drawn once per process and
-/// never persisted. It holds no value.
+/// working directory, environment, timeout and refresh, with keys drawn once
+/// per process and never persisted. It holds no value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CommandKey(u64, u64);
 
@@ -149,6 +149,10 @@ struct KeyParts<'a> {
     args: Vec<&'a str>,
     cwd: &'a Path,
     env: Vec<(&'a OsStr, &'a OsStr)>,
+    /// Two Codex providers can run one command with different
+    /// `timeout_ms` and `refresh_interval_ms`; each keeps its own value.
+    timeout: Duration,
+    refresh: Option<Duration>,
 }
 
 /// How to run one credential command. Its `Debug` shows the kind and the
@@ -279,21 +283,13 @@ impl CommandSpec {
         refresh: Option<Duration>,
         known: &Scrubber<'_>,
     ) -> Self {
-        let env = child_env(snapshot);
-        let key = CommandKey::of(&KeyParts {
-            kind,
-            program: program.value(),
-            args: args.iter().map(Secret::value).collect(),
-            cwd: &cwd,
-            env: env.iter().collect(),
-        });
         Self {
             kind,
             label,
             program,
             args,
             cwd,
-            env,
+            env: child_env(snapshot),
             timeout,
             refresh,
             known: known
@@ -301,14 +297,29 @@ impl CommandSpec {
                 .iter()
                 .map(|value| Secret::new(value))
                 .collect(),
-            key,
+            key: CommandKey(0, 0),
         }
+        .keyed()
+    }
+
+    /// `self` with its [`CommandKey`] computed from what it runs.
+    fn keyed(mut self) -> Self {
+        self.key = CommandKey::of(&KeyParts {
+            kind: self.kind,
+            program: self.program.value(),
+            args: self.args.iter().map(Secret::value).collect(),
+            cwd: &self.cwd,
+            env: self.env.iter().collect(),
+            timeout: self.timeout,
+            refresh: self.refresh,
+        });
+        self
     }
 
     /// A copy with another timeout, for tests of the timeout itself.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
-        self
+        self.keyed()
     }
 
     pub fn kind(&self) -> CommandKind {
