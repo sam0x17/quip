@@ -11,7 +11,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
+use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -337,13 +337,8 @@ impl App {
     }
 
     fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
-        let mut lines = header(
-            width,
-            self.tools,
-            self.logo_frame,
-            &self.resources,
-            &self.extension_issues,
-        );
+        let mut lines = header(width, self.tools, self.logo_frame);
+        lines.extend(self.loaded_resources(width));
         let offset = lines.len();
         lines.extend_from_slice(self.transcript.rows(width));
         let mut prompts: Vec<usize> = self
@@ -1018,13 +1013,9 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-fn header(
-    width: u16,
-    expanded: bool,
-    frame: usize,
-    resources: &ResourceInventory,
-    extension_issues: &[String],
-) -> Vec<Line<'static>> {
+/// Pi's startup header: the version, key hints and intro. The listing of
+/// the chat's resources follows it.
+fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
@@ -1089,57 +1080,6 @@ fn header(
                 role("dim"),
             ),
         ]));
-    }
-    if expanded {
-        // Pi draws its warning headings, such as "[Extension issues]", in the
-        // warning color.
-        for (label, entries, style, heading) in [
-            (
-                "[Context]",
-                resources
-                    .instructions
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                role("muted"),
-                role("accent"),
-            ),
-            (
-                "[Prompts]",
-                resources
-                    .templates
-                    .iter()
-                    .map(|t| t.path.as_str())
-                    .collect(),
-                role("muted"),
-                role("accent"),
-            ),
-            (
-                "[Resource diagnostics]",
-                resources.diagnostics.iter().map(String::as_str).collect(),
-                role("warning"),
-                role("warning"),
-            ),
-            (
-                "[Extension issues]",
-                extension_issues.iter().map(String::as_str).collect(),
-                role("warning"),
-                role("warning"),
-            ),
-        ] {
-            if entries.is_empty() {
-                continue;
-            }
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(label, heading));
-            for entry in entries {
-                lines.extend(
-                    wrap_preview(entry, width.saturating_sub(1))
-                        .into_iter()
-                        .map(|line| pad_line(line, style)),
-                );
-            }
-        }
     }
     lines.push(Line::raw(""));
     add_header_logo(&mut lines, width, expanded, frame);
@@ -1285,29 +1225,4 @@ fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
         .input
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write)
-}
-
-#[cfg(test)]
-mod header_tests {
-    use super::*;
-
-    #[test]
-    fn expanded_header_lists_extension_issues() {
-        let issues = ["Extension broken: extension could not start: NotFound".to_owned()];
-        let rows = |expanded| -> Vec<String> {
-            header(100, expanded, 0, &ResourceInventory::default(), &issues)
-                .iter()
-                .map(|line| line.to_string().trim().to_owned())
-                .collect()
-        };
-        let expanded = rows(true);
-        let label = expanded
-            .iter()
-            .position(|row| row == "[Extension issues]")
-            .expect("extension issues section");
-        assert_eq!(expanded[label + 1], issues[0]);
-        let lines = header(100, true, 0, &ResourceInventory::default(), &issues);
-        assert_eq!(lines[label].style, role("warning"));
-        assert!(!rows(false).iter().any(|row| row.contains("Extension")));
-    }
 }

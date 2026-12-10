@@ -1,0 +1,683 @@
+//! Pi 1.8.0's loaded-resources listing (`interactive-mode.js`
+//! `showLoadedResources`, `formatScopeGroups` and `formatDiagnostics`),
+//! drawn between the startup header and the transcript. `[Context]`,
+//! `[Skills]`, `[Prompts]` and `[Extensions]` list compactly and expand
+//! with Ctrl+O as the header does; the diagnostic sections show either way.
+//! See ../PI-LICENSE for the upstream MIT notice.
+
+use super::{App, collate::locale_compare};
+use crate::{palette::role, transcript::safe_text};
+use quip_types::{
+    DiagnosticSeverity, ResourceCollision, ResourceDiagnostic, ResourceInventory, ResourceScope,
+};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
+use std::{
+    collections::HashMap,
+    path::{Component, Path, PathBuf},
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[cfg(test)]
+mod tests;
+
+/// A listing section that the terminal's own loads fill, after the
+/// daemon's sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientSection {
+    /// Pi's `[Theme conflicts]`.
+    ThemeConflicts,
+    /// Quip's `[Keybinding issues]`, for keybinding problems Pi ignores.
+    KeybindingIssues,
+}
+
+/// A diagnostic from a client-side load, drawn as Pi draws resource
+/// diagnostics. themes-keybindings fills these from its loads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClientDiagnostic {
+    pub(crate) section: ClientSection,
+    pub(crate) diagnostic: ResourceDiagnostic,
+}
+
+impl App {
+    /// The listing for the attached chat, after the header's last blank row.
+    pub(super) fn loaded_resources(&self, width: u16) -> Vec<Line<'static>> {
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from);
+        Listing {
+            inventory: &self.resources,
+            extension_issues: &self.extension_issues,
+            client: &self.client_diagnostics,
+            cwd: self.session.as_ref().map(|session| Path::new(&session.cwd)),
+            home: home.as_deref(),
+        }
+        .rows(width, self.tools)
+    }
+}
+
+/// What the listing shows, and the paths it shortens against.
+struct Listing<'a> {
+    inventory: &'a ResourceInventory,
+    /// Sanitized extension diagnostics, which carry no path or severity.
+    extension_issues: &'a [String],
+    client: &'a [ClientDiagnostic],
+    /// The chat's working directory: `[Context]` shows paths relative to it,
+    /// and templates under its `.quip/prompts` or `.pi/prompts` are `project`.
+    cwd: Option<&'a Path>,
+    /// Paths under it show as `~/…`, as Pi's `shortenHomePath` shows them.
+    home: Option<&'a Path>,
+}
+
+/// One logical line of a section: spans whose text may hold newlines, which
+/// start new rows as they do in Pi's `Text`.
+type Spans = Vec<Span<'static>>;
+
+/// An entry of Pi's `buildScopeGroups`.
+struct Entry<'a> {
+    path: &'a str,
+    scope: ResourceScope,
+    package: Option<&'a str>,
+    label: String,
+}
+
+impl Listing<'_> {
+    fn rows(&self, width: u16, expanded: bool) -> Vec<Line<'static>> {
+        let inventory = self.inventory;
+        let mut out = Rows {
+            width: usize::from(width.max(1)),
+            rows: Vec::new(),
+        };
+        // Pi's `showListing`. Quip does not read `[ui].quiet_startup` yet,
+        // so the listing always shows, as with Pi's default.
+        if !inventory.instructions.is_empty() {
+            out.blank();
+            let body = if expanded {
+                inventory
+                    .instructions
+                    .iter()
+                    .map(|path| dim(format!("  {}", self.display(path))))
+                    .collect()
+            } else {
+                vec![compact(
+                    inventory
+                        .instructions
+                        .iter()
+                        .map(|path| self.context_path(path)),
+                    false,
+                )]
+            };
+            out.section("[Context]", role("mdHeading"), body);
+        }
+        if !inventory.skills.is_empty() {
+            let body = if expanded {
+                scope_groups(
+                    inventory
+                        .skills
+                        .iter()
+                        .map(|skill| Entry {
+                            path: &skill.path,
+                            scope: skill.scope,
+                            package: skill.package.as_deref(),
+                            label: self.display(&skill.path),
+                        })
+                        .collect(),
+                )
+            } else {
+                vec![compact(
+                    inventory.skills.iter().map(|skill| skill.name.clone()),
+                    true,
+                )]
+            };
+            out.section("[Skills]", role("mdHeading"), body);
+        }
+        if !inventory.templates.is_empty() {
+            let body = if expanded {
+                scope_groups(
+                    inventory
+                        .templates
+                        .iter()
+                        .map(|template| Entry {
+                            path: &template.path,
+                            scope: self.template_scope(&template.path),
+                            package: None,
+                            label: format!("/{}", template.name),
+                        })
+                        .collect(),
+                )
+            } else {
+                vec![compact(
+                    inventory
+                        .templates
+                        .iter()
+                        .map(|template| format!("/{}", template.name)),
+                    true,
+                )]
+            };
+            out.section("[Prompts]", role("mdHeading"), body);
+        }
+        if !inventory.extensions.is_empty() {
+            let body = if expanded {
+                scope_groups(
+                    inventory
+                        .extensions
+                        .iter()
+                        .map(|extension| Entry {
+                            path: &extension.path,
+                            scope: extension.scope,
+                            package: None,
+                            label: self.display(&extension.path),
+                        })
+                        .collect(),
+                )
+            } else {
+                vec![compact(
+                    inventory
+                        .extensions
+                        .iter()
+                        .map(|extension| extension.name.clone()),
+                    true,
+                )]
+            };
+            out.section("[Extensions]", role("mdHeading"), body);
+        }
+
+        // Pi shows its diagnostics even when the listing is quiet.
+        let sources = self.sources();
+        let client = |section| {
+            self.client
+                .iter()
+                .filter(move |diagnostic| diagnostic.section == section)
+                .map(|diagnostic| &diagnostic.diagnostic)
+        };
+        let legacy =
+            inventory.prompt_diagnostics.is_empty() && inventory.context_diagnostics.is_empty();
+        for (title, lines) in [
+            (
+                "[Skill warnings]",
+                sources.diagnostics(inventory.skill_diagnostics.iter()),
+            ),
+            (
+                "[Prompt conflicts]",
+                sources.diagnostics(inventory.prompt_diagnostics.iter()),
+            ),
+            ("[Extension issues]", plain(self.extension_issues)),
+            (
+                "[Theme conflicts]",
+                sources.diagnostics(client(ClientSection::ThemeConflicts)),
+            ),
+            (
+                "[Keybinding issues]",
+                sources.diagnostics(client(ClientSection::KeybindingIssues)),
+            ),
+            // Quip's own section for context file warnings. A daemon that
+            // predates the structured lists sends them, with prompt
+            // warnings, only as `<path>: <message>` strings.
+            (
+                "[Resource diagnostics]",
+                if legacy {
+                    plain(&inventory.diagnostics)
+                } else {
+                    sources.diagnostics(inventory.context_diagnostics.iter())
+                },
+            ),
+        ] {
+            if !lines.is_empty() {
+                out.section(title, role("warning"), lines);
+            }
+        }
+        out.rows
+    }
+
+    /// Pi's `formatDisplayPath`: a path under the home directory as `~/…`.
+    fn display(&self, path: &str) -> String {
+        let candidate = Path::new(path);
+        let Some(home) = self.home.filter(|_| candidate.is_absolute()) else {
+            return path.to_owned();
+        };
+        match normalize(candidate).strip_prefix(normalize(home)) {
+            Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.to_owned(),
+        }
+    }
+
+    /// Pi's `formatContextPath`: relative to the working directory when the
+    /// file is inside it, otherwise as [`Self::display`] shows it.
+    fn context_path(&self, path: &str) -> String {
+        let Some(cwd) = self.cwd else {
+            return self.display(path);
+        };
+        let cwd = normalize(cwd);
+        let absolute = normalize(&cwd.join(path));
+        match absolute.strip_prefix(&cwd) {
+            Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
+            Ok(rest) => rest.display().to_string(),
+            Err(_) => self.display(&absolute.to_string_lossy()),
+        }
+    }
+
+    /// Templates from the working directory's `.quip/prompts` and
+    /// `.pi/prompts` are `project`, as Pi's project prompts are. The others,
+    /// from the Quip config and Pi agent directories and from global
+    /// `prompt_paths`, are `user`.
+    fn template_scope(&self, path: &str) -> ResourceScope {
+        let parent = Path::new(path).parent();
+        let project = self.cwd.is_some_and(|cwd| {
+            [".quip/prompts", ".pi/prompts"]
+                .iter()
+                .any(|directory| parent == Some(cwd.join(directory).as_path()))
+        });
+        if project {
+            ResourceScope::Project
+        } else {
+            ResourceScope::User
+        }
+    }
+
+    /// Pi's `sourceInfos`: where each loaded resource came from, by path.
+    /// A later entry for the same path replaces an earlier one, in Pi's
+    /// order.
+    fn sources(&self) -> Sources<'_> {
+        let inventory = self.inventory;
+        let mut map = HashMap::new();
+        for extension in &inventory.extensions {
+            map.insert(extension.path.as_str(), (extension.scope, None));
+        }
+        for skill in &inventory.skills {
+            map.insert(skill.path.as_str(), (skill.scope, skill.package.as_deref()));
+        }
+        for template in &inventory.templates {
+            map.insert(
+                template.path.as_str(),
+                (self.template_scope(&template.path), None),
+            );
+        }
+        Sources { listing: self, map }
+    }
+}
+
+struct Sources<'a> {
+    listing: &'a Listing<'a>,
+    map: HashMap<&'a str, (ResourceScope, Option<&'a str>)>,
+}
+
+impl Sources<'_> {
+    /// Pi's `formatPathWithSource`: the path, after the label of the loaded
+    /// resource at it or at its nearest ancestor, such as `user` or
+    /// `plugin:docs (user)`.
+    fn path(&self, path: &str) -> String {
+        let mut current = path;
+        let mut source = self.map.get(current);
+        while source.is_none()
+            && let Some(end) = current.rfind('/')
+        {
+            current = &current[..end];
+            source = self.map.get(current);
+        }
+        let display = self.listing.display(path);
+        let Some(&(scope, package)) = source else {
+            return display;
+        };
+        let scope = match scope {
+            ResourceScope::Project => Some("project"),
+            ResourceScope::User => Some("user"),
+            ResourceScope::Path => None,
+        };
+        match (package, scope) {
+            (None, scope) => format!("{} {display}", scope.unwrap_or("path")),
+            (Some(package), Some(scope)) => format!("{package} ({scope}) {display}"),
+            (Some(package), None) => format!("{package} {display}"),
+        }
+    }
+
+    /// Pi's `formatDiagnostics`: collisions grouped by name, with the winner
+    /// marked `✓` and each skipped copy `✗`, then the other diagnostics as a
+    /// path and an indented message, or the message alone.
+    fn diagnostics<'d>(
+        &self,
+        diagnostics: impl Iterator<Item = &'d ResourceDiagnostic>,
+    ) -> Vec<Spans> {
+        let mut collisions: Vec<(&str, Vec<&ResourceCollision>)> = Vec::new();
+        let mut others = Vec::new();
+        for diagnostic in diagnostics {
+            let Some(collision) = &diagnostic.collision else {
+                others.push(diagnostic);
+                continue;
+            };
+            match collisions
+                .iter_mut()
+                .find(|(name, _)| *name == collision.name)
+            {
+                Some((_, group)) => group.push(collision),
+                None => collisions.push((&collision.name, vec![collision])),
+            }
+        }
+        let mut lines = Vec::new();
+        for (name, group) in collisions {
+            lines.push(vec![styled(
+                format!("  \"{name}\" collision:"),
+                role("warning"),
+            )]);
+            // The marks reset the foreground, so the paths after them keep
+            // the default color.
+            lines.push(vec![
+                Span::styled("    ", role("dim")),
+                Span::styled("✓", role("success")),
+                Span::raw(safe_text(&format!(" {}", self.path(&group[0].winner_path)))),
+            ]);
+            for collision in group {
+                lines.push(vec![
+                    Span::styled("    ", role("dim")),
+                    Span::styled("✗", role("warning")),
+                    Span::raw(safe_text(&format!(
+                        " {} (skipped)",
+                        self.path(&collision.loser_path)
+                    ))),
+                ]);
+            }
+        }
+        for diagnostic in others {
+            let style = role(match diagnostic.severity {
+                DiagnosticSeverity::Error => "error",
+                DiagnosticSeverity::Warning => "warning",
+            });
+            match diagnostic.path.as_deref().filter(|path| !path.is_empty()) {
+                Some(path) => {
+                    lines.push(vec![styled(format!("  {}", self.path(path)), style)]);
+                    lines.push(vec![styled(format!("    {}", diagnostic.message), style)]);
+                }
+                None => lines.push(vec![styled(format!("  {}", diagnostic.message), style)]),
+            }
+        }
+        lines
+    }
+}
+
+/// Diagnostics that are plain strings, as Pi draws a diagnostic without a
+/// path.
+fn plain(diagnostics: &[String]) -> Vec<Spans> {
+    diagnostics
+        .iter()
+        .map(|text| vec![styled(format!("  {text}"), role("warning"))])
+        .collect()
+}
+
+fn styled(text: String, style: Style) -> Span<'static> {
+    Span::styled(safe_text(&text), style)
+}
+
+fn dim(text: String) -> Spans {
+    vec![styled(text, role("dim"))]
+}
+
+/// Pi's `formatCompactList`: trimmed, non-empty labels, sorted unless
+/// `sort` is false, joined with commas on one dim, indented line.
+fn compact(labels: impl Iterator<Item = String>, sort: bool) -> Spans {
+    let mut labels: Vec<String> = labels
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty())
+        .collect();
+    if sort {
+        labels.sort_by(|left, right| locale_compare(left, right));
+    }
+    // Each label is made safe on its own, so a long list is never cut.
+    let labels: Vec<String> = labels.iter().map(|label| safe_text(label)).collect();
+    vec![Span::styled(
+        format!("  {}", labels.join(", ")),
+        role("dim"),
+    )]
+}
+
+/// Pi's `formatScopeGroups`: `project`, `user` and `path` in turn, each with
+/// its entries sorted by path, then its packages by name with their entries.
+fn scope_groups(entries: Vec<Entry<'_>>) -> Vec<Spans> {
+    let mut lines = Vec::new();
+    for (scope, name) in [
+        (ResourceScope::Project, "project"),
+        (ResourceScope::User, "user"),
+        (ResourceScope::Path, "path"),
+    ] {
+        let mut paths: Vec<&Entry> = entries
+            .iter()
+            .filter(|entry| entry.scope == scope && entry.package.is_none())
+            .collect();
+        let mut packages: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.scope == scope)
+            .filter_map(|entry| entry.package)
+            .collect();
+        if paths.is_empty() && packages.is_empty() {
+            continue;
+        }
+        lines.push(vec![Span::raw("  "), Span::styled(name, role("accent"))]);
+        paths.sort_by(|left, right| locale_compare(left.path, right.path));
+        lines.extend(
+            paths
+                .iter()
+                .map(|entry| dim(format!("    {}", entry.label))),
+        );
+        packages.sort_by(|left, right| locale_compare(left, right));
+        packages.dedup();
+        for package in packages {
+            lines.push(vec![
+                Span::raw("    "),
+                styled(package.to_owned(), role("mdLink")),
+            ]);
+            let mut items: Vec<&Entry> = entries
+                .iter()
+                .filter(|entry| entry.scope == scope && entry.package == Some(package))
+                .collect();
+            items.sort_by(|left, right| locale_compare(left.path, right.path));
+            lines.extend(
+                items
+                    .iter()
+                    .map(|entry| dim(format!("      {}", entry.label))),
+            );
+        }
+    }
+    lines
+}
+
+/// Node's `path.resolve` for an absolute path: `.` and `..` resolved
+/// without touching the filesystem.
+fn normalize(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
+/// The listing's rows, each section a Pi `Text` with no padding followed by
+/// one blank row.
+struct Rows {
+    width: usize,
+    rows: Vec<Line<'static>>,
+}
+
+impl Rows {
+    fn blank(&mut self) {
+        self.rows.push(Line::raw(""));
+    }
+
+    fn section(&mut self, title: &'static str, style: Style, body: Vec<Spans>) {
+        self.line(vec![Span::styled(title, style)]);
+        for line in body {
+            self.line(line);
+        }
+        self.blank();
+    }
+
+    /// One line of spans, split at its newlines, each part wrapped.
+    fn line(&mut self, spans: Spans) {
+        let mut logical = Vec::new();
+        for span in spans {
+            let mut parts = span.content.split('\n');
+            if let Some(first) = parts.next().filter(|part| !part.is_empty()) {
+                logical.push(Span::styled(first.to_owned(), span.style));
+            }
+            for part in parts {
+                let line = std::mem::take(&mut logical);
+                self.rows.extend(wrap(&line, self.width));
+                if !part.is_empty() {
+                    logical.push(Span::styled(part.to_owned(), span.style));
+                }
+            }
+        }
+        self.rows.extend(wrap(&logical, self.width));
+    }
+}
+
+/// pi-tui's `wrapTextWithAnsi` for one line of terminal-safe spans. Runs of
+/// spaces and runs of other text are tokens, and so is each CJK grapheme. A
+/// token that does not fit starts the next row, a space run where a row
+/// breaks is dropped, and a word wider than a row is broken by grapheme.
+/// Leading spaces are a token too, so indented text whose first word does
+/// not fit beside them leaves an empty row, as in Pi. Where colored text
+/// breaks at spaces, Pi's next row starts with the color's escape codes, so
+/// a word wider than a row that follows leaves an empty row as well. Rows
+/// lose their trailing spaces.
+fn wrap(spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
+    let graphemes: Vec<(&str, usize, Style)> = spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .graphemes(true)
+                .map(move |grapheme| (grapheme, grapheme.width(), span.style))
+        })
+        .collect();
+    let row = |indices: &[usize]| {
+        let mut end = indices.len();
+        while end > 0
+            && graphemes[indices[end - 1]]
+                .0
+                .chars()
+                .all(char::is_whitespace)
+        {
+            end -= 1;
+        }
+        let mut line: Vec<Span<'static>> = Vec::new();
+        for &index in &indices[..end] {
+            let (text, _, style) = graphemes[index];
+            match line.last_mut().filter(|last| last.style == style) {
+                Some(last) => last.content.to_mut().push_str(text),
+                None => line.push(Span::styled(text.to_owned(), style)),
+            }
+        }
+        Line::from(line)
+    };
+    if graphemes.iter().map(|grapheme| grapheme.1).sum::<usize>() <= width {
+        return vec![row(&(0..graphemes.len()).collect::<Vec<_>>())];
+    }
+
+    // Pi's `splitIntoTokensWithAnsi`.
+    let mut tokens: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0;
+    for index in 0..graphemes.len() {
+        let text = graphemes[index].0;
+        let space = text == " ";
+        if !space && cjk(text) {
+            if start < index {
+                tokens.push(start..index);
+            }
+            tokens.push(index..index + 1);
+            start = index + 1;
+        } else if start < index && (graphemes[index - 1].0 == " ") != space {
+            tokens.push(start..index);
+            start = index;
+        }
+    }
+    if start < graphemes.len() {
+        tokens.push(start..graphemes.len());
+    }
+    // Whether Pi's text has escape codes where a grapheme starts: its style
+    // differs from the one before.
+    let codes_at = |index: usize| {
+        let before = index
+            .checked_sub(1)
+            .map_or(Style::default(), |before| graphemes[before].2);
+        graphemes[index].2 != before
+    };
+
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_width = 0;
+    // The row so far holds escape codes but nothing visible.
+    let mut codes_only = false;
+    for token in tokens {
+        let token_width: usize = graphemes[token.clone()].iter().map(|g| g.1).sum();
+        let whitespace = graphemes[token.clone()]
+            .iter()
+            .all(|grapheme| grapheme.0.chars().all(char::is_whitespace));
+        if token_width > width && !whitespace {
+            if !current.is_empty() || codes_only {
+                rows.push(std::mem::take(&mut current));
+            }
+            let mut piece_width = 0;
+            for index in token {
+                let grapheme_width = graphemes[index].1;
+                if piece_width + grapheme_width > width {
+                    rows.push(std::mem::take(&mut current));
+                    piece_width = 0;
+                }
+                current.push(index);
+                piece_width += grapheme_width;
+            }
+            current_width = piece_width;
+            codes_only = false;
+            continue;
+        }
+        if current_width + token_width > width && current_width > 0 {
+            rows.push(std::mem::take(&mut current));
+            if whitespace {
+                current_width = 0;
+                codes_only = graphemes[token.end - 1].2 != Style::default();
+                continue;
+            }
+            current.extend(token);
+            current_width = token_width;
+            codes_only = false;
+        } else if whitespace && current_width + token_width > width && token.clone().any(codes_at) {
+            codes_only = true;
+        } else {
+            current.extend(token);
+            current_width += token_width;
+        }
+    }
+    if !current.is_empty() || codes_only {
+        rows.push(current);
+    }
+    rows.iter().map(|indices| row(indices)).collect()
+}
+
+/// Pi breaks text before and after each Han, Hiragana, Katakana, Hangul or
+/// Bopomofo character. These are the main blocks of those scripts.
+fn cjk(grapheme: &str) -> bool {
+    grapheme.chars().any(|character| {
+        matches!(
+            u32::from(character),
+            0x1100..=0x11FF
+                | 0x2E80..=0x2FFF
+                | 0x3001..=0x303F
+                | 0x3041..=0x33FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xA960..=0xA97F
+                | 0xAC00..=0xD7FF
+                | 0xF900..=0xFAFF
+                | 0xFF61..=0xFFDC
+                | 0x1AFF0..=0x1B16F
+                | 0x20000..=0x3347F
+        )
+    })
+}

@@ -1,0 +1,833 @@
+//! Expected rows come from Pi 1.8.0: `InteractiveMode.showLoadedResources`
+//! run with Node over the same resources, with `HOME=/home/u`, and drawn by
+//! pi-tui's `Container` at the same width. Pi's sources are local (`user`,
+//! `project`), `cli` for Quip's `path` scope, and `plugin:x` drawn as Pi
+//! draws an npm or git package. Each row is its style runs, with trailing
+//! spaces trimmed.
+
+use super::*;
+use crate::{
+    app::tests::{attached, key},
+    network::Update,
+};
+use crossterm::event::{KeyCode, KeyModifiers};
+use quip_types::{ExtensionInfo, PromptTemplateInfo, SkillInfo};
+
+type Expected = &'static [&'static [(&'static str, &'static str)]];
+
+const HOME: &str = "/home/u";
+const CWD: &str = "/home/u/proj";
+
+fn skill(name: &str, path: &str, scope: ResourceScope, package: Option<&str>) -> SkillInfo {
+    SkillInfo {
+        name: name.into(),
+        description: format!("The {name} skill"),
+        path: path.into(),
+        scope,
+        package: package.map(Into::into),
+        model_invocable: true,
+    }
+}
+
+fn template(name: &str, path: &str) -> PromptTemplateInfo {
+    PromptTemplateInfo {
+        name: name.into(),
+        description: String::new(),
+        argument_hint: None,
+        path: path.into(),
+    }
+}
+
+fn collision(name: &str, winner: &str, loser: &str) -> ResourceDiagnostic {
+    ResourceDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        path: Some(loser.into()),
+        message: format!("name \"{name}\" collision"),
+        collision: Some(ResourceCollision {
+            name: name.into(),
+            winner_path: winner.into(),
+            loser_path: loser.into(),
+        }),
+    }
+}
+
+fn diagnostic(
+    severity: DiagnosticSeverity,
+    path: Option<&str>,
+    message: &str,
+) -> ResourceDiagnostic {
+    ResourceDiagnostic {
+        severity,
+        path: path.map(Into::into),
+        message: message.into(),
+        collision: None,
+    }
+}
+
+/// The resources the Pi fixture loads.
+fn fixture() -> ResourceInventory {
+    use ResourceScope::{Path, Project, User};
+    ResourceInventory {
+        instructions: vec![
+            "/home/u/.pi/agent/AGENTS.md".into(),
+            "/home/u/AGENTS.md".into(),
+            "/home/u/proj/AGENTS.md".into(),
+            "/home/u/proj/sub/CLAUDE.md".into(),
+        ],
+        templates: vec![
+            template("review", "/home/u/proj/.pi/prompts/review.md"),
+            template("fix", "/home/u/.pi/agent/prompts/fix.md"),
+            template("draft", "/home/u/proj/.quip/prompts/draft.md"),
+            template("extra", "/home/u/more/extra.md"),
+        ],
+        skills: vec![
+            skill("zeta", "/home/u/.quip/skills/zeta/SKILL.md", User, None),
+            skill(
+                "alpha",
+                "/home/u/proj/.pi/skills/alpha/SKILL.md",
+                Project,
+                None,
+            ),
+            skill("Beta", "/opt/skills/beta/SKILL.md", User, None),
+            skill(
+                "docs",
+                "/home/u/.claude/plugins/cache/x/skills/docs/SKILL.md",
+                User,
+                Some("plugin:x"),
+            ),
+            skill("cli", "/tmp/cli-skill/SKILL.md", Path, None),
+        ],
+        skill_diagnostics: vec![
+            collision(
+                "zeta",
+                "/home/u/.quip/skills/zeta/SKILL.md",
+                "/home/u/.pi/agent/skills/zeta/SKILL.md",
+            ),
+            diagnostic(
+                DiagnosticSeverity::Warning,
+                Some("/opt/skills/beta/SKILL.md"),
+                "description exceeds 1024 characters",
+            ),
+            collision(
+                "docs",
+                "/home/u/.claude/plugins/cache/x/skills/docs/SKILL.md",
+                "/home/u/.codex/skills/docs/SKILL.md",
+            ),
+            diagnostic(DiagnosticSeverity::Error, None, "skill index exceeds 2 MiB"),
+            collision(
+                "zeta",
+                "/home/u/.quip/skills/zeta/SKILL.md",
+                "/home/u/.claude/skills/zeta/SKILL.md",
+            ),
+        ],
+        prompt_diagnostics: vec![collision(
+            "fix",
+            "/home/u/.pi/agent/prompts/fix.md",
+            "/home/u/more/fix.md",
+        )],
+        extensions: vec![ExtensionInfo {
+            name: "ext-one".into(),
+            path: "/home/u/bin/ext-one".into(),
+            scope: User,
+        }],
+        ..Default::default()
+    }
+}
+
+const ISSUES: &[&str] = &["Extension broken: extension could not start: NotFound"];
+
+fn listing<'a>(
+    inventory: &'a ResourceInventory,
+    issues: &'a [String],
+    client: &'a [ClientDiagnostic],
+) -> Listing<'a> {
+    Listing {
+        inventory,
+        extension_issues: issues,
+        client,
+        cwd: Some(Path::new(CWD)),
+        home: Some(Path::new(HOME)),
+    }
+}
+
+/// Each row's style runs, adjacent runs of one style merged, with trailing
+/// spaces and empty runs removed.
+fn runs(lines: &[Line<'_>]) -> Vec<Vec<(Style, String)>> {
+    lines
+        .iter()
+        .map(|line| {
+            let mut row: Vec<(Style, String)> = Vec::new();
+            for span in &line.spans {
+                let style = line.style.patch(span.style);
+                match row.last_mut().filter(|(last, _)| *last == style) {
+                    Some((_, text)) => text.push_str(&span.content),
+                    None => row.push((style, span.content.to_string())),
+                }
+            }
+            if let Some((_, text)) = row.last_mut() {
+                let trimmed = text.trim_end().len();
+                text.truncate(trimmed);
+            }
+            row.retain(|(_, text)| !text.is_empty());
+            row
+        })
+        .collect()
+}
+
+fn expected(rows: Expected) -> Vec<Vec<(Style, String)>> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|&(name, text)| {
+                    let style = if name == "default" {
+                        Style::default()
+                    } else {
+                        role(name)
+                    };
+                    (style, text.to_owned())
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn text(lines: &[Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+fn assert_rows(actual: &[Line<'_>], rows: Expected) {
+    let expected = expected(rows);
+    let actual = runs(actual);
+    for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(actual, expected, "row {index}");
+    }
+    assert_eq!(actual.len(), expected.len());
+}
+
+fn fixture_rows(width: u16, expanded: bool) -> Vec<Line<'static>> {
+    let inventory = fixture();
+    let issues: Vec<String> = ISSUES.iter().map(|issue| (*issue).to_owned()).collect();
+    listing(&inventory, &issues, &[]).rows(width, expanded)
+}
+
+#[test]
+fn collapsed_listing_matches_pi() {
+    assert_rows(&fixture_rows(60, false), COLLAPSED_60);
+}
+
+#[test]
+fn expanded_listing_matches_pi() {
+    assert_rows(&fixture_rows(60, true), EXPANDED_60);
+}
+
+#[test]
+fn narrow_listing_wraps_as_pi() {
+    assert_rows(&fixture_rows(30, true), EXPANDED_30);
+}
+
+#[test]
+fn wrapping_keeps_pi_empty_rows_and_breaks_around_cjk() {
+    let inventory = ResourceInventory {
+        instructions: vec![
+            "/w/資料/日本語のメモ.md".into(),
+            "/w/notes/日本語/AGENTS.md".into(),
+        ],
+        skills: vec![
+            skill("한국어스킬", "/w/s/SKILL.md", ResourceScope::User, None),
+            skill("café", "/w/c/SKILL.md", ResourceScope::User, None),
+        ],
+        ..Default::default()
+    };
+    let rows = |inventory| {
+        Listing {
+            inventory,
+            extension_issues: &[],
+            client: &[],
+            cwd: Some(Path::new("/w")),
+            home: Some(Path::new(HOME)),
+        }
+        .rows(20, false)
+    };
+    assert_rows(&rows(&inventory), CJK_20);
+
+    // A colored row broken at a space keeps Pi's escape codes, so the word
+    // wider than a row after it leaves an empty row; the default-colored
+    // path after a collision mark does not.
+    let inventory = ResourceInventory {
+        instructions: vec![
+            format!("/w/{}", "a".repeat(27)),
+            format!("/w/{}", "b".repeat(39)),
+        ],
+        skill_diagnostics: vec![collision(
+            "n",
+            "/w/c",
+            &format!("/w/{} {}", "d".repeat(21), "e".repeat(39)),
+        )],
+        ..Default::default()
+    };
+    let rows = Listing {
+        inventory: &inventory,
+        extension_issues: &[],
+        client: &[],
+        cwd: Some(Path::new("/w")),
+        home: Some(Path::new(HOME)),
+    }
+    .rows(30, false);
+    assert_rows(&rows, WRAPPED_30);
+}
+
+#[test]
+fn quip_sections_follow_pi_diagnostics_in_order() {
+    let inventory = ResourceInventory {
+        context_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/home/u/proj/AGENTS.md"),
+            "resource exceeds its byte limit",
+        )],
+        diagnostics: vec!["/home/u/proj/AGENTS.md: resource exceeds its byte limit".into()],
+        ..fixture()
+    };
+    let issues = vec!["Extension commands are unavailable: timed out".to_owned()];
+    let client = [
+        ClientDiagnostic {
+            section: ClientSection::KeybindingIssues,
+            diagnostic: diagnostic(
+                DiagnosticSeverity::Error,
+                Some("/home/u/.quip/keybindings.toml"),
+                "\"app.sesion.new\": unknown keybinding action",
+            ),
+        },
+        ClientDiagnostic {
+            section: ClientSection::ThemeConflicts,
+            diagnostic: collision(
+                "solarized",
+                "/home/u/.quip/themes/solarized.json",
+                "/home/u/.pi/agent/themes/solarized.json",
+            ),
+        },
+    ];
+    let rows = text(&listing(&inventory, &issues, &client).rows(60, false));
+    let tail = &rows[rows
+        .iter()
+        .position(|row| row == "[Extension issues]")
+        .unwrap()..];
+    assert_eq!(
+        tail,
+        [
+            "[Extension issues]",
+            "  Extension commands are unavailable: timed out",
+            "",
+            "[Theme conflicts]",
+            "  \"solarized\" collision:",
+            "    ✓ ~/.quip/themes/solarized.json",
+            "    ✗ ~/.pi/agent/themes/solarized.json (skipped)",
+            "",
+            "[Keybinding issues]",
+            "  ~/.quip/keybindings.toml",
+            "    \"app.sesion.new\": unknown keybinding action",
+            "",
+            "[Resource diagnostics]",
+            "  ~/proj/AGENTS.md",
+            "    resource exceeds its byte limit",
+            "",
+        ]
+    );
+    let lines = listing(&inventory, &issues, &client).rows(60, false);
+    let heading = rows
+        .iter()
+        .position(|row| row == "[Keybinding issues]")
+        .unwrap();
+    assert_eq!(lines[heading].spans[0].style, role("warning"));
+    assert_eq!(lines[heading + 1].spans[0].style, role("error"));
+    assert_eq!(lines[heading + 2].spans[0].style, role("error"));
+}
+
+#[test]
+fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
+    let legacy = ResourceInventory {
+        diagnostics: vec![
+            "/home/u/proj/.pi/prompts/fix.md: prompt /fix already loaded from /home/u/a.md".into(),
+        ],
+        ..Default::default()
+    };
+    let rows = listing(&legacy, &[], &[]).rows(100, false);
+    assert_eq!(
+        text(&rows),
+        [
+            "[Resource diagnostics]",
+            "  /home/u/proj/.pi/prompts/fix.md: prompt /fix already loaded from /home/u/a.md",
+            "",
+        ]
+    );
+    assert_eq!(rows[1].spans[0].style, role("warning"));
+
+    // A daemon that sends the structured lists also sends the strings for
+    // older clients; the listing draws only the structured lists.
+    let structured = ResourceInventory {
+        prompt_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/home/u/a.md"),
+            "could not read prompt path",
+        )],
+        diagnostics: vec!["/home/u/a.md: could not read prompt path".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&listing(&structured, &[], &[]).rows(100, false)),
+        [
+            "[Prompt conflicts]",
+            "  ~/a.md",
+            "    could not read prompt path",
+            "",
+        ]
+    );
+    assert!(
+        listing(&ResourceInventory::default(), &[], &[])
+            .rows(100, true)
+            .is_empty()
+    );
+}
+
+#[test]
+fn working_directory_templates_are_project_templates() {
+    let inventory = ResourceInventory::default();
+    let listing = listing(&inventory, &[], &[]);
+    for (path, scope) in [
+        ("/home/u/proj/.quip/prompts/a.md", ResourceScope::Project),
+        ("/home/u/proj/.pi/prompts/a.md", ResourceScope::Project),
+        ("/home/u/proj/.pi/prompts/nested/a.md", ResourceScope::User),
+        ("/home/u/proj/prompts/a.md", ResourceScope::User),
+        ("/home/u/.quip/prompts/a.md", ResourceScope::User),
+        ("/home/u/.pi/agent/prompts/a.md", ResourceScope::User),
+    ] {
+        assert_eq!(listing.template_scope(path), scope, "{path}");
+    }
+    let unknown = Listing {
+        cwd: None,
+        ..listing
+    };
+    assert_eq!(
+        unknown.template_scope("/home/u/proj/.pi/prompts/a.md"),
+        ResourceScope::User
+    );
+}
+
+#[test]
+fn paths_shorten_as_pi_shortens_them() {
+    let inventory = ResourceInventory::default();
+    let listing = listing(&inventory, &[], &[]);
+    assert_eq!(listing.display("/home/u"), "~");
+    assert_eq!(listing.display("/home/u/a/../b.md"), "~/b.md");
+    assert_eq!(listing.display("/home/user/b.md"), "/home/user/b.md");
+    assert_eq!(listing.display("relative/b.md"), "relative/b.md");
+    assert_eq!(listing.context_path("/home/u/proj"), ".");
+    assert_eq!(
+        listing.context_path("/home/u/proj/./sub/AGENTS.md"),
+        "sub/AGENTS.md"
+    );
+    assert_eq!(listing.context_path("AGENTS.md"), "AGENTS.md");
+    assert_eq!(
+        listing.context_path("/home/u/proj/../AGENTS.md"),
+        "~/AGENTS.md"
+    );
+    assert_eq!(listing.context_path("/etc/AGENTS.md"), "/etc/AGENTS.md");
+    let homeless = Listing {
+        home: None,
+        cwd: None,
+        ..listing
+    };
+    assert_eq!(homeless.display("/home/u/b.md"), "/home/u/b.md");
+    assert_eq!(
+        homeless.context_path("/home/u/proj/AGENTS.md"),
+        "/home/u/proj/AGENTS.md"
+    );
+}
+
+#[test]
+fn listing_text_is_terminal_safe() {
+    let inventory = ResourceInventory {
+        instructions: vec!["/home/u/proj/\u{1b}[31mAGENTS.md".into()],
+        skills: vec![skill(
+            "evil\u{1b}]0;title\u{7}",
+            "/opt/\u{1b}[2Jskill/SKILL.md",
+            ResourceScope::User,
+            Some("plugin:\u{7}x"),
+        )],
+        skill_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/opt/\u{1b}[2Jskill/SKILL.md"),
+            "bad\u{7} name",
+        )],
+        ..Default::default()
+    };
+    for expanded in [false, true] {
+        for row in text(&listing(&inventory, &[], &[]).rows(80, expanded)) {
+            assert!(
+                !row.chars().any(|character| character.is_control()),
+                "{row:?}"
+            );
+        }
+    }
+    let rows = text(&listing(&inventory, &[], &[]).rows(80, false));
+    assert!(rows.contains(&"  AGENTS.md".to_owned()), "{rows:?}");
+    assert!(rows.contains(&"  evil".to_owned()), "{rows:?}");
+    assert!(
+        rows.contains(&"  plugin:x (user) /opt/skill/SKILL.md".to_owned()),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn listing_follows_the_header_and_ctrl_o() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::Resources {
+        session_id,
+        inventory: ResourceInventory {
+            instructions: vec!["/project with spaces/AGENTS.md".into()],
+            templates: vec![template(
+                "review",
+                "/project with spaces/.pi/prompts/review.md",
+            )],
+            ..Default::default()
+        },
+        reloaded: false,
+    });
+    app.extension_issues = vec!["Extension broken: extension could not start".into()];
+    app.transcript.add_error("Error: after the listing".into());
+    let rows = |app: &mut App| text(&app.inline_document(100, 40));
+    let collapsed = rows(&mut app);
+    let intro = collapsed
+        .iter()
+        .position(|row| row.contains("Quip can explain its own features"))
+        .unwrap();
+    // The header ends with a blank row, and Pi adds one before `[Context]`.
+    assert_eq!(
+        collapsed[intro + 1..intro + 12],
+        [
+            "",
+            "",
+            "[Context]",
+            "  AGENTS.md",
+            "",
+            "[Prompts]",
+            "  /review",
+            "",
+            "[Extension issues]",
+            "  Extension broken: extension could not start",
+            "",
+        ]
+    );
+    let error = collapsed
+        .iter()
+        .position(|row| row.contains("Error: after the listing"))
+        .unwrap();
+    assert!(collapsed[intro + 12..error].iter().all(String::is_empty));
+
+    let (actions, _) = tokio::sync::mpsc::channel(1);
+    app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &actions);
+    let expanded = rows(&mut app);
+    let context = expanded.iter().position(|row| row == "[Context]").unwrap();
+    // The path is absolute unless the test's home directory contains it.
+    let path = Listing {
+        inventory: &app.resources,
+        extension_issues: &[],
+        client: &[],
+        cwd: None,
+        home: std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .as_deref()
+            .map(Path::new),
+    }
+    .display("/project with spaces/AGENTS.md");
+    assert_eq!(
+        expanded[context..context + 7],
+        [
+            "[Context]",
+            &format!("  {path}"),
+            "",
+            "[Prompts]",
+            "  project",
+            "    /review",
+            "",
+        ]
+    );
+    assert!(expanded.contains(&"[Extension issues]".to_owned()));
+    assert!(
+        !expanded[..context]
+            .iter()
+            .any(|row| row.contains("[Context]") || row.contains("Extension broken"))
+    );
+}
+
+const COLLAPSED_60: Expected = &[
+    &[],
+    &[("mdHeading", "[Context]")],
+    &[("dim", "  ~/.pi/agent/AGENTS.md, ~/AGENTS.md, AGENTS.md,")],
+    &[("dim", "sub/CLAUDE.md")],
+    &[],
+    &[("mdHeading", "[Skills]")],
+    &[("dim", "  alpha, Beta, cli, docs, zeta")],
+    &[],
+    &[("mdHeading", "[Prompts]")],
+    &[("dim", "  /draft, /extra, /fix, /review")],
+    &[],
+    &[("mdHeading", "[Extensions]")],
+    &[("dim", "  ext-one")],
+    &[],
+    &[("warning", "[Skill warnings]")],
+    &[("warning", "  \"zeta\" collision:")],
+    &[
+        ("dim", "    "),
+        ("success", "✓"),
+        ("default", " user ~/.quip/skills/zeta/SKILL.md"),
+    ],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/.pi/agent/skills/zeta/SKILL.md (skipped)"),
+    ],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/.claude/skills/zeta/SKILL.md (skipped)"),
+    ],
+    &[("warning", "  \"docs\" collision:")],
+    &[
+        ("dim", "    "),
+        ("success", "✓"),
+        ("default", " plugin:x (user)"),
+    ],
+    &[("default", "~/.claude/plugins/cache/x/skills/docs/SKILL.md")],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/.codex/skills/docs/SKILL.md (skipped)"),
+    ],
+    &[("warning", "  user /opt/skills/beta/SKILL.md")],
+    &[("warning", "    description exceeds 1024 characters")],
+    &[("error", "  skill index exceeds 2 MiB")],
+    &[],
+    &[("warning", "[Prompt conflicts]")],
+    &[("warning", "  \"fix\" collision:")],
+    &[
+        ("dim", "    "),
+        ("success", "✓"),
+        ("default", " user ~/.pi/agent/prompts/fix.md"),
+    ],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/more/fix.md (skipped)"),
+    ],
+    &[],
+    &[("warning", "[Extension issues]")],
+    &[(
+        "warning",
+        "  Extension broken: extension could not start: NotFound",
+    )],
+    &[],
+];
+
+const EXPANDED_60: Expected = &[
+    &[],
+    &[("mdHeading", "[Context]")],
+    &[("dim", "  ~/.pi/agent/AGENTS.md")],
+    &[("dim", "  ~/AGENTS.md")],
+    &[("dim", "  ~/proj/AGENTS.md")],
+    &[("dim", "  ~/proj/sub/CLAUDE.md")],
+    &[],
+    &[("mdHeading", "[Skills]")],
+    &[("default", "  "), ("accent", "project")],
+    &[("dim", "    ~/proj/.pi/skills/alpha/SKILL.md")],
+    &[("default", "  "), ("accent", "user")],
+    &[("dim", "    ~/.quip/skills/zeta/SKILL.md")],
+    &[("dim", "    /opt/skills/beta/SKILL.md")],
+    &[("default", "    "), ("mdLink", "plugin:x")],
+    &[(
+        "dim",
+        "      ~/.claude/plugins/cache/x/skills/docs/SKILL.md",
+    )],
+    &[("default", "  "), ("accent", "path")],
+    &[("dim", "    /tmp/cli-skill/SKILL.md")],
+    &[],
+    &[("mdHeading", "[Prompts]")],
+    &[("default", "  "), ("accent", "project")],
+    &[("dim", "    /review")],
+    &[("dim", "    /draft")],
+    &[("default", "  "), ("accent", "user")],
+    &[("dim", "    /fix")],
+    &[("dim", "    /extra")],
+    &[],
+    &[("mdHeading", "[Extensions]")],
+    &[("default", "  "), ("accent", "user")],
+    &[("dim", "    ~/bin/ext-one")],
+    &[],
+    &[("warning", "[Skill warnings]")],
+    &[("warning", "  \"zeta\" collision:")],
+    &[
+        ("dim", "    "),
+        ("success", "✓"),
+        ("default", " user ~/.quip/skills/zeta/SKILL.md"),
+    ],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/.pi/agent/skills/zeta/SKILL.md (skipped)"),
+    ],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/.claude/skills/zeta/SKILL.md (skipped)"),
+    ],
+    &[("warning", "  \"docs\" collision:")],
+    &[
+        ("dim", "    "),
+        ("success", "✓"),
+        ("default", " plugin:x (user)"),
+    ],
+    &[("default", "~/.claude/plugins/cache/x/skills/docs/SKILL.md")],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/.codex/skills/docs/SKILL.md (skipped)"),
+    ],
+    &[("warning", "  user /opt/skills/beta/SKILL.md")],
+    &[("warning", "    description exceeds 1024 characters")],
+    &[("error", "  skill index exceeds 2 MiB")],
+    &[],
+    &[("warning", "[Prompt conflicts]")],
+    &[("warning", "  \"fix\" collision:")],
+    &[
+        ("dim", "    "),
+        ("success", "✓"),
+        ("default", " user ~/.pi/agent/prompts/fix.md"),
+    ],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/more/fix.md (skipped)"),
+    ],
+    &[],
+    &[("warning", "[Extension issues]")],
+    &[(
+        "warning",
+        "  Extension broken: extension could not start: NotFound",
+    )],
+    &[],
+];
+
+const EXPANDED_30: Expected = &[
+    &[],
+    &[("mdHeading", "[Context]")],
+    &[("dim", "  ~/.pi/agent/AGENTS.md")],
+    &[("dim", "  ~/AGENTS.md")],
+    &[("dim", "  ~/proj/AGENTS.md")],
+    &[("dim", "  ~/proj/sub/CLAUDE.md")],
+    &[],
+    &[("mdHeading", "[Skills]")],
+    &[("default", "  "), ("accent", "project")],
+    &[],
+    &[("dim", "~/proj/.pi/skills/alpha/SKILL.")],
+    &[("dim", "md")],
+    &[("default", "  "), ("accent", "user")],
+    &[],
+    &[("dim", "~/.quip/skills/zeta/SKILL.md")],
+    &[("dim", "    /opt/skills/beta/SKILL.md")],
+    &[("default", "    "), ("mdLink", "plugin:x")],
+    &[],
+    &[("dim", "~/.claude/plugins/cache/x/skil")],
+    &[("dim", "ls/docs/SKILL.md")],
+    &[("default", "  "), ("accent", "path")],
+    &[("dim", "    /tmp/cli-skill/SKILL.md")],
+    &[],
+    &[("mdHeading", "[Prompts]")],
+    &[("default", "  "), ("accent", "project")],
+    &[("dim", "    /review")],
+    &[("dim", "    /draft")],
+    &[("default", "  "), ("accent", "user")],
+    &[("dim", "    /fix")],
+    &[("dim", "    /extra")],
+    &[],
+    &[("mdHeading", "[Extensions]")],
+    &[("default", "  "), ("accent", "user")],
+    &[("dim", "    ~/bin/ext-one")],
+    &[],
+    &[("warning", "[Skill warnings]")],
+    &[("warning", "  \"zeta\" collision:")],
+    &[("dim", "    "), ("success", "✓"), ("default", " user")],
+    &[("default", "~/.quip/skills/zeta/SKILL.md")],
+    &[("dim", "    "), ("warning", "✗")],
+    &[("default", "~/.pi/agent/skills/zeta/SKILL.")],
+    &[("default", "md (skipped)")],
+    &[("dim", "    "), ("warning", "✗")],
+    &[("default", "~/.claude/skills/zeta/SKILL.md")],
+    &[("default", "(skipped)")],
+    &[("warning", "  \"docs\" collision:")],
+    &[
+        ("dim", "    "),
+        ("success", "✓"),
+        ("default", " plugin:x (user)"),
+    ],
+    &[("default", "~/.claude/plugins/cache/x/skil")],
+    &[("default", "ls/docs/SKILL.md")],
+    &[("dim", "    "), ("warning", "✗")],
+    &[("default", "~/.codex/skills/docs/SKILL.md")],
+    &[("default", "(skipped)")],
+    &[("warning", "  user")],
+    &[("warning", "/opt/skills/beta/SKILL.md")],
+    &[("warning", "    description exceeds 1024")],
+    &[("warning", "characters")],
+    &[("error", "  skill index exceeds 2 MiB")],
+    &[],
+    &[("warning", "[Prompt conflicts]")],
+    &[("warning", "  \"fix\" collision:")],
+    &[("dim", "    "), ("success", "✓"), ("default", " user")],
+    &[("default", "~/.pi/agent/prompts/fix.md")],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " ~/more/fix.md (skipped)"),
+    ],
+    &[],
+    &[("warning", "[Extension issues]")],
+    &[("warning", "  Extension broken: extension")],
+    &[("warning", "could not start: NotFound")],
+    &[],
+];
+
+const CJK_20: Expected = &[
+    &[],
+    &[("mdHeading", "[Context]")],
+    &[("dim", "  資料/日本語のメモ")],
+    &[("dim", ".md, notes/日本語")],
+    &[("dim", "/AGENTS.md")],
+    &[],
+    &[("mdHeading", "[Skills]")],
+    &[("dim", "  café, 한국어스킬")],
+    &[],
+];
+
+const WRAPPED_30: Expected = &[
+    &[],
+    &[("mdHeading", "[Context]")],
+    &[("dim", "  aaaaaaaaaaaaaaaaaaaaaaaaaaa,")],
+    &[],
+    &[("dim", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")],
+    &[("dim", "bbbbbbbbb")],
+    &[],
+    &[("warning", "[Skill warnings]")],
+    &[("warning", "  \"n\" collision:")],
+    &[("dim", "    "), ("success", "✓"), ("default", " /w/c")],
+    &[
+        ("dim", "    "),
+        ("warning", "✗"),
+        ("default", " /w/ddddddddddddddddddddd"),
+    ],
+    &[("default", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeee")],
+    &[("default", "eeeeeeeee (skipped)")],
+    &[],
+];

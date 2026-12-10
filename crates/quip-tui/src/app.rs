@@ -6,6 +6,7 @@ mod delete;
 mod dialog;
 mod extensions;
 mod input;
+mod listing;
 mod mcp;
 mod models;
 mod picker;
@@ -416,6 +417,9 @@ struct App {
     extension_commands: Vec<ExtensionCommandInfo>,
     /// Sanitized extension diagnostics, shown under `[Extension issues]`.
     extension_issues: Vec<String>,
+    /// Diagnostics from the terminal's own theme and keybinding loads,
+    /// listed after the chat's resources.
+    client_diagnostics: Vec<listing::ClientDiagnostic>,
     /// The extension command waiting for its outcome. Escape cancels it.
     extension_running: Option<String>,
     git_branch: Option<String>,
@@ -488,6 +492,7 @@ impl Default for App {
             resources: ResourceInventory::default(),
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
+            client_diagnostics: Vec::new(),
             extension_running: None,
             git_branch: None,
             picker_all: false,

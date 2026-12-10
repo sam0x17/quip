@@ -46,7 +46,7 @@ impl App {
         if !quiet && let Some(issue) = self.extension_issues.first() {
             self.status = match self.extension_issues.len() {
                 1 => issue.clone(),
-                count => format!("{issue} ({} more under ctrl+o)", count - 1),
+                count => format!("{issue} ({} more under [Extension issues])", count - 1),
             };
         }
     }
@@ -338,7 +338,7 @@ mod tests {
         });
         assert_eq!(
             app.status,
-            "Extension broken: extension could not start: NotFound (1 more under ctrl+o)"
+            "Extension broken: extension could not start: NotFound (1 more under [Extension issues])"
         );
         assert_eq!(app.extension_issues.len(), 2);
     }
