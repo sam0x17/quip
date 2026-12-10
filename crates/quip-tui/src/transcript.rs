@@ -97,9 +97,12 @@ struct ToolPreview {
     range: String,
 }
 
+/// `Failed` holds a failed model attempt's sanitized diagnostic; the entry is
+/// drawn as Pi draws an assistant message whose `stopReason` is `"error"`.
 enum EntryKind {
     User,
     Assistant,
+    Failed(String),
     Diagnostic,
     Custom { collapsed: Option<&'static str> },
     Tool { id: Option<String>, failed: bool },
@@ -486,7 +489,10 @@ impl Entry {
         result: impl Fn(usize) -> Option<&'a Entry>,
     ) {
         if self.sections.is_empty()
-            && !matches!(self.kind, EntryKind::Tool { .. } | EntryKind::Shell(_))
+            && !matches!(
+                self.kind,
+                EntryKind::Tool { .. } | EntryKind::Shell(_) | EntryKind::Failed(_)
+            )
         {
             return;
         }
@@ -503,7 +509,7 @@ impl Entry {
                 }
                 rows.blank(style);
             }
-            EntryKind::Assistant | EntryKind::Diagnostic => {
+            EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed(_) => {
                 let first = rows.pushed;
                 let mut needs_spacer = true;
                 let mut sections = self.sections.iter().peekable();
@@ -591,24 +597,48 @@ impl Entry {
                         }
                     }
                 }
+                // Pi ends a failed reply without tool calls with its error, and
+                // shows the error as the result of each call otherwise.
+                let tool_calls = self
+                    .sections
+                    .iter()
+                    .any(|section| matches!(section.kind, Kind::Tool(_)));
+                let failure = match &self.kind {
+                    EntryKind::Failed(message) if tool_calls => Some(failed_result(message)),
+                    EntryKind::Failed(message) => {
+                        let message = if message.is_empty() {
+                            "Unknown error"
+                        } else {
+                            message
+                        };
+                        rows.blank(base);
+                        rows.padded(
+                            &format!("Error: {message}"),
+                            width,
+                            rows.theme.error,
+                            base,
+                            true,
+                        );
+                        None
+                    }
+                    _ => None,
+                };
                 // Pi renders the assistant's whole message before its tool cards,
                 // even when the provider interleaves calls and text in one response.
-                let mut tool_calls = false;
                 for (index, section) in self.sections.iter().enumerate() {
                     if let Kind::Tool(call) = &section.kind {
-                        tool_calls = true;
                         render_tool(
                             rows,
                             width,
                             &section.title,
                             call,
                             &section.body,
-                            result(index),
+                            failure.as_ref().or_else(|| result(index)),
                             tools,
                         );
                     }
                 }
-                if matches!(self.kind, EntryKind::Assistant) && !tool_calls {
+                if matches!(self.kind, EntryKind::Assistant | EntryKind::Failed(_)) && !tool_calls {
                     rows.mark(first);
                 }
             }
@@ -650,6 +680,24 @@ impl Entry {
             }
             EntryKind::Shell(card) => card.render(rows, width, tools, ' '),
         }
+    }
+}
+
+/// The error result Pi gives each tool call of a failed reply.
+fn failed_result(message: &str) -> Entry {
+    Entry {
+        id: NodeId::new(),
+        kind: EntryKind::Tool {
+            id: None,
+            failed: true,
+        },
+        sections: vec![Section {
+            title: String::new(),
+            body: if message.is_empty() { "Error" } else { message }.to_owned(),
+            kind: Kind::Plain,
+            color: Color::Reset,
+        }],
+        bytes: 0,
     }
 }
 
@@ -897,6 +945,18 @@ fn clip_columns(text: &str, width: usize) -> String {
     output
 }
 
+/// How the tool calls of a message's content render.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    /// Calls of an accepted response, paired with their results by ID.
+    Accepted,
+    /// Fragments of an interrupted response, which never run.
+    Unexecuted,
+    /// Fragments of a failed model attempt: Pi's tool boxes, each with the
+    /// attempt's error as its result.
+    Failed,
+}
+
 struct Builder {
     sections: Vec<Section>,
     bytes: usize,
@@ -978,13 +1038,7 @@ impl Builder {
             .saturating_sub(scan_before - self.scan_remaining);
     }
 
-    fn content(
-        &mut self,
-        blocks: &[ContentBlock],
-        markdown: bool,
-        color: Color,
-        interrupted: bool,
-    ) {
+    fn content(&mut self, blocks: &[ContentBlock], markdown: bool, color: Color, calls: Calls) {
         let mut pending_calls = blocks
             .iter()
             .take(MAX_BLOCKS)
@@ -1068,9 +1122,9 @@ impl Builder {
                             id.len() + detail.len() + range.len() + name.len() + 64
                                 <= self.remaining()
                         })
-                        .filter(|_| !interrupted);
+                        .filter(|_| calls == Calls::Accepted);
                     self.bytes += id.as_ref().map_or(0, String::len) + detail.len() + range.len();
-                    let (title, kind) = if interrupted {
+                    let (title, kind) = if calls == Calls::Unexecuted {
                         (format!("Unexecuted tool fragment: {name}"), Kind::Plain)
                     } else {
                         (name, Kind::Tool(ToolPreview { id, detail, range }))
@@ -1159,11 +1213,11 @@ fn preview(node: &ConversationNode) -> Entry {
         NodePayload::Message(message) => match message.role {
             Role::User => {
                 kind = EntryKind::User;
-                builder.content(&message.content, true, Color::Reset, false);
+                builder.content(&message.content, true, Color::Reset, Calls::Accepted);
             }
             Role::Assistant => {
                 kind = EntryKind::Assistant;
-                builder.content(&message.content, true, Color::Reset, false);
+                builder.content(&message.content, true, Color::Reset, Calls::Accepted);
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
@@ -1175,7 +1229,7 @@ fn preview(node: &ConversationNode) -> Entry {
                     &message.content[usize::from(failed)..],
                     false,
                     Color::Reset,
-                    false,
+                    Calls::Accepted,
                 );
             }
             Role::System => {}
@@ -1184,6 +1238,18 @@ fn preview(node: &ConversationNode) -> Entry {
             let card = shell::Card::saved(result);
             builder.bytes = card.bytes();
             kind = EntryKind::Shell(card);
+        }
+        NodePayload::InterruptedAssistant {
+            content,
+            failure: Some(failure),
+            ..
+        } => {
+            // Pi's failed assistant message: the partial content, then the
+            // error, with no interrupted-output header.
+            builder.content(content, true, Color::Reset, Calls::Failed);
+            let message = safe_text(&failure.message);
+            builder.bytes += message.len();
+            kind = EntryKind::Failed(message);
         }
         NodePayload::InterruptedAssistant {
             content,
@@ -1197,7 +1263,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 Kind::Plain,
                 Color::Red,
             );
-            builder.content(content, true, Color::Reset, true);
+            builder.content(content, true, Color::Reset, Calls::Unexecuted);
             if !partial_response.is_null() {
                 builder.section(
                     "",
@@ -1233,7 +1299,7 @@ fn preview(node: &ConversationNode) -> Entry {
                     Kind::Plain,
                     Color::Magenta,
                 );
-                builder.content(content, true, Color::Reset, false);
+                builder.content(content, true, Color::Reset, Calls::Accepted);
             }
         }
         NodePayload::AgentMail { items } => {
@@ -1898,6 +1964,139 @@ mod tests {
         assert!(!output.contains("retained summary"));
         transcript.set_visibility(true, true);
         assert!(lines(&mut transcript, 120).contains("retained summary"));
+    }
+
+    fn failed_attempt(content: Vec<ContentBlock>, message: &str) -> ConversationNode {
+        node(NodePayload::InterruptedAssistant {
+            run_id: RunId::new(),
+            content,
+            model: None,
+            usage: None,
+            reason: format!("Backend: {message}"),
+            partial_response: serde_json::json!({"raw_tool_argument":"secret fragment"}),
+            failure: Some(quip_types::AttemptFailure {
+                message: message.into(),
+                cause: Some(quip_types::TransientCause::ServerError),
+                retry_attempt: Some(1),
+            }),
+        })
+    }
+
+    fn trimmed(transcript: &mut Transcript, width: u16) -> Vec<String> {
+        transcript
+            .rows(width)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn failed_attempts_end_with_pi_error_line_after_their_partial_content() {
+        let mut transcript = Transcript::new();
+        transcript.set_theme(TranscriptTheme {
+            error: Style::new().fg(Color::Rgb(204, 102, 102)),
+            ..TranscriptTheme::default()
+        });
+        transcript.replace(&[failed_attempt(
+            vec![
+                ContentBlock::Thinking {
+                    text: "Planning the answer.".into(),
+                },
+                ContentBlock::text("Partial answer"),
+            ],
+            "Service Unavailable\x1b[31m",
+        )]);
+        let rows = trimmed(&mut transcript, 80);
+        assert_eq!(
+            rows,
+            [
+                "",
+                " Planning the answer.",
+                "",
+                " Partial answer",
+                "",
+                " Error: Service Unavailable",
+            ]
+        );
+        let lines = transcript.rows(80);
+        let error = lines.last().unwrap();
+        assert!(
+            error
+                .spans
+                .iter()
+                .any(|span| span.content == "Error: Service Unavailable"
+                    && span.style.fg == Some(Color::Rgb(204, 102, 102))),
+            "{error:?}"
+        );
+        // Like an accepted reply without tool calls, the failure is a prompt stop.
+        assert_eq!(transcript.prompt_rows(), [0]);
+
+        // A request that failed before any output shows only the error, and
+        // an empty diagnostic reads as Pi's fallback.
+        transcript.replace(&[failed_attempt(Vec::new(), "")]);
+        assert_eq!(trimmed(&mut transcript, 80), ["", " Error: Unknown error"]);
+    }
+
+    #[test]
+    fn failed_attempt_tool_fragments_are_error_boxes_with_the_failure() {
+        let mut transcript = Transcript::new();
+        let error_background = Color::Rgb(60, 30, 30);
+        transcript.set_theme(TranscriptTheme {
+            tool_error: Style::new().bg(error_background),
+            ..TranscriptTheme::default()
+        });
+        // The retried request reused the call ID of the failed fragment; its
+        // result belongs to the accepted call only.
+        let call = |path: &str| ContentBlock::ToolCall {
+            call_id: "call_0".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({ "path": path }),
+        };
+        let mut accepted = Message::text(Role::Assistant, "");
+        accepted.content = vec![call("accepted.txt")];
+        let mut result = Message::text(Role::Tool, "accepted output");
+        result.tool_call_id = Some("call_0".into());
+        transcript.replace(&[
+            failed_attempt(
+                vec![ContentBlock::text("Reading."), call("failed.txt")],
+                "Provider finish_reason: error",
+            ),
+            node(NodePayload::Message(accepted)),
+            node(NodePayload::Message(result)),
+        ]);
+        let rows = trimmed(&mut transcript, 80);
+        let failed = rows
+            .iter()
+            .position(|row| row == " read failed.txt")
+            .expect("failed call box");
+        assert_eq!(
+            rows[failed + 2],
+            " Provider finish_reason: error",
+            "{rows:#?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("Error:")), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("Unexecuted")));
+        assert!(!rows.iter().any(|row| row.contains("Interrupted")));
+        assert!(!rows.iter().any(|row| row.contains("secret fragment")));
+        assert_eq!(transcript.rows(80)[failed].style.bg, Some(error_background));
+        let accepted = rows
+            .iter()
+            .position(|row| row == " read accepted.txt")
+            .expect("accepted call box");
+        assert!(accepted > failed);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("accepted output"))
+                .count(),
+            0,
+            "a collapsed read shows no output"
+        );
+        assert_ne!(
+            transcript.rows(80)[accepted].style.bg,
+            Some(error_background)
+        );
+        // A reply with tool calls is not a prompt stop.
+        assert!(transcript.prompt_rows().is_empty());
     }
 
     #[test]
