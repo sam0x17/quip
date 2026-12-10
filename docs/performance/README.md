@@ -12,7 +12,8 @@ the `smoke` and `run` commands, which run the terminal scenarios (B1-B3), the
 `__alloc-probe` and `__pty-exec`. The harness has the fake backend, the
 recording proxy, process metrics, the qualification sampling, the
 microbenchmarks and the allocation gates B4 and B4a, which every test run
-checks. Tracing (B2f, B4i and the idle-frame gate) and the `live` mode come later.
+checks. CI's `perf-smoke` job runs `quip-perf smoke` on macOS and Linux.
+Tracing (B2f, B4i and the idle-frame gate) and the `live` mode come later.
 The first qualified baselines will fill in the calibration table and the
 hardware requirements below.
 

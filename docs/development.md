@@ -2356,6 +2356,10 @@ its `mod tests;` would otherwise stop those tests without an error.
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
+A second job, `perf-smoke`, runs on both platforms with Rust 1.100.0. It
+builds `quip` and `quip-perf` in debug and runs `quip-perf smoke --check`,
+then uploads the run directory even when the job fails (see
+[Performance](#performance)).
 
 Every crate under `crates/` is published to crates.io except the test
 harnesses `quip-test-support` and `quip-bench`; they and the example under
@@ -2527,8 +2531,9 @@ are measured and judged, the modes, the commands and the published reports.
 The harness is `crates/quip-bench`; its `quip-perf` binary runs the terminal
 scenarios, writes and checks reports and builds fixtures. It measures a `quip`
 built from `quip-cli` alone, so the measured binary carries none of the
-harness's features, and builds into its own target directory. The smoke
-scenarios use debug builds:
+harness's features, and builds into its own target directory. CI's
+`perf-smoke` job runs the smoke scenarios on macOS 15 ARM64 and Ubuntu 24.04
+x86_64 with debug builds; run them locally the same way:
 
 ```sh
 cargo build -p quip-cli --locked
@@ -2540,8 +2545,9 @@ A run goes under `.local/perf/` unless `--out` names another directory, and
 the first one builds its fixtures into `.local/perf/fixtures`. Smoke gates
 only deterministic results: every scenario's predicates, the terminal left as
 it was found, the client's exit and the turn's completion. Latency, footprint
-and CPU are recorded. A full run measures release builds on a qualified host
-and gates every budget (see [Modes](performance/README.md#modes)):
+and CPU are recorded, and CI keeps each run directory as a job artifact. A
+full run measures release builds on a qualified host and gates every budget
+(see [Modes](performance/README.md#modes)):
 
 ```sh
 cargo build --release --locked -p quip-cli

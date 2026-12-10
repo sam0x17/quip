@@ -403,3 +403,54 @@ jobs:
                       assert found == version, f"{document}: {match[1]} {found}, expected {version}"
           print(f"documentation dependency snippets name {version}")
           PY
+
+  perf-smoke:
+    name: ${{ matrix.platform.name }} / performance smoke
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: macOS ARM64
+            runner: macos-15
+            architecture: arm64
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+            architecture: x86_64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify runner architecture
+        env:
+          EXPECTED_ARCHITECTURE: ${{ matrix.platform.architecture }}
+        run: test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+      # The measured quip is built from quip-cli alone, so it carries none of
+      # the harness's features; the harness has its own target directory.
+      - name: Build quip
+        run: cargo build -p quip-cli --locked
+      - name: Build quip-perf
+        run: cargo build -p quip-bench --locked --target-dir target/perf
+      # Gates the deterministic checks only: predicates reached, terminals
+      # restored, clean exits and completed turns. Timings are recorded.
+      - name: Smoke scenarios
+        run: >-
+          target/perf/debug/quip-perf smoke --check --quip-bin target/debug/quip
+          --out "$RUNNER_TEMP/quip-perf"
+      - name: Upload the smoke report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-smoke-${{ matrix.platform.runner }}
+          path: ${{ runner.temp }}/quip-perf
+          if-no-files-found: ignore
+          retention-days: 14
