@@ -22,6 +22,12 @@ pub(crate) struct JournalHandle(
 );
 
 impl JournalHandle {
+    /// A durable journal's handle, with a commit bus of its own for the
+    /// journal's worker to drive through [`run_jobs`].
+    pub(crate) fn new(jobs: mpsc::Sender<Job>) -> Self {
+        Self(jobs, None, Default::default())
+    }
+
     pub(crate) async fn call<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Store) -> quip_store::Result<T> + Send + 'static,

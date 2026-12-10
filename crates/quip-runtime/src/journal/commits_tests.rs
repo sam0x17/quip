@@ -15,7 +15,8 @@ fn worker() -> (JournalHandle, Arc<CommitBus>, JoinHandle<()>) {
 
 fn worker_over(mut store: Store) -> (JournalHandle, Arc<CommitBus>, JoinHandle<()>) {
     let (sender, mut jobs) = mpsc::channel::<Job>(8);
-    let commits = Arc::new(CommitBus::default());
+    let journal = JournalHandle::new(sender);
+    let commits = journal.2.clone();
     let worker_commits = commits.clone();
     let (ready, started) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -24,11 +25,7 @@ fn worker_over(mut store: Store) -> (JournalHandle, Arc<CommitBus>, JoinHandle<(
         run_jobs(&mut store, &mut jobs, &worker_commits);
     });
     started.recv().unwrap();
-    (
-        JournalHandle(sender, None, commits.clone()),
-        commits,
-        thread,
-    )
+    (journal, commits, thread)
 }
 
 fn create_session(id: SessionId) -> CommandRequest {

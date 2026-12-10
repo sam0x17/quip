@@ -5,7 +5,7 @@ use crate::{
     },
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
-    journal::{CommitBus, Job, JournalHandle, run_jobs},
+    journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::LivePreviews,
     transfer::{Transfer, TransferServices},
@@ -171,8 +171,8 @@ async fn serve_inner(
     let database = guard.paths.database();
     let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
-    let commits = Arc::new(CommitBus::default());
-    let journal = JournalHandle(sender, None, commits.clone());
+    let journal = JournalHandle::new(sender);
+    let commits = journal.2.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("quip-journal".into())
@@ -196,7 +196,7 @@ async fn serve_inner(
                     return;
                 }
             };
-            run_jobs(&mut store, &mut receiver, &commits);
+            crate::journal::run_jobs(&mut store, &mut receiver, &commits);
         })?;
 
     // Join on orderly shutdown and errors. Cancellation may detach the thread,
