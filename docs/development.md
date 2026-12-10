@@ -2504,6 +2504,16 @@ outer build's lock. Set `QUIP_TEST_BIN_<NAME>` (the binary name in upper case,
 binary starts a program in a new session with its pseudo-terminal standard
 input as the controlling terminal, for terminal tests.
 
+The `pty` feature adds a harness for terminal programs: `pty::Terminal` runs
+a program on a new pseudo-terminal through that trampoline, keeps a `vt100`
+screen of its output, answers the queries a real terminal answers (cursor
+position, device attributes, the kitty keyboard protocol and OSC colors) and
+counts synchronized-output frames. A reader thread only stamps output with
+its arrival time; a parser thread evaluates the `Predicate`s a test waits
+for, and a predicate is satisfied when the first chunk after which it holds
+arrived. `finish` reports whether the program left line editing and echo as
+it found them. `pty::keys` encodes keys, including `CSI u` with modifiers.
+
 Run the package's self-tests with:
 
 ```sh

@@ -25,6 +25,9 @@ path = "src/bin/pty_exec.rs"
 # use them as a development dependency without crossing its dependency
 # boundary. tests/self_check/manifest.rs enforces this.
 default = []
+# The screen model and harness for terminal programs under a
+# pseudo-terminal (src/pty.rs).
+pty = ["dep:vt100"]
 
 [dependencies]
 # Without fault-injection: a consumer that injects faults enables it in its own
@@ -37,6 +40,9 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+# The PTY harness's screen model: MIT, Rust 1.85, depends on itoa,
+# unicode-width and vte without default features.
+vt100 = { version = "0.18.1", optional = true }
 
 [dev-dependencies]
 # The provider self-tests drive the fakes with Quip's own streaming client.

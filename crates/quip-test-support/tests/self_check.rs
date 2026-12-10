@@ -23,6 +23,9 @@ mod oracle;
 mod process;
 #[path = "self_check/provider.rs"]
 mod provider;
+#[cfg(feature = "pty")]
+#[path = "self_check/pty.rs"]
+mod pty;
 
 use quip_test_support::process::ChildGuard;
 use std::{

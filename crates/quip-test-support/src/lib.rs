@@ -13,5 +13,8 @@ pub mod mcp;
 pub mod oracle;
 pub mod process;
 pub mod provider;
+#[cfg(feature = "pty")]
+pub mod pty;
+pub mod pty_exec;
 pub mod script;
 pub mod sse;

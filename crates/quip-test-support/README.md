@@ -121,7 +121,30 @@ The `quip-pty-exec PROGRAM [ARGS...]` binary starts a new session, makes its
 standard input (a pseudo-terminal) the controlling terminal and replaces
 itself with `PROGRAM`. Without it, a terminal program under test would query
 the test runner's own `/dev/tty`. Other packages reach it with
-`fixture_bin("quip-test-support", "quip-pty-exec")`.
+`fixture_bin("quip-test-support", "quip-pty-exec")`, or embed the same
+trampoline with `pty_exec::run`, as `quip-perf __pty-exec` does.
+
+The `pty` feature adds `pty`, a harness for terminal programs that depends on
+`vt100`:
+
+- `Terminal::spawn(Spawn)` opens a pseudo-terminal (120x40 by default) with
+  rustix's safe calls and starts a program through a trampoline with an empty
+  environment plus the variables the test names. The harness keeps its own
+  descriptor of the secondary side until the program is reaped.
+- A reader thread stamps each chunk of output with its arrival time and does
+  nothing else; a parser thread feeds it to a `vt100` screen, answers cursor
+  position, device attribute, kitty keyboard and OSC 10/11/4 color queries
+  as a dark or light terminal would (`Replies`), and counts synchronized
+  output frame ends (`CSI ? 2026 l`).
+- `Predicate`s name conditions on the screen. `expect` starts watching
+  before the input that should satisfy one is written, and `wait` returns
+  the arrival time of the first chunk after which it held, so a latency is
+  `wait - write` with neither thread's scheduling in it. `quiet` waits for a
+  pause in the output, and a `Timeout` carries the screen.
+- `finish` waits for the program, kills its process group if it does not
+  exit, and reports whether it restored line editing and echo.
+- `pty::keys` holds key encodings: control bytes, `CSI u` sequences with
+  modifiers and bracketed paste.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)
