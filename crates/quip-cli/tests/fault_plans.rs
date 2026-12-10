@@ -3,8 +3,9 @@
 //! so CI checks both halves.
 
 use std::{
+    ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -13,6 +14,10 @@ const QUIP: &str = env!("CARGO_BIN_EXE_quip");
 const MISSPELLED: &str = "cli:tool.dispatch.after_strat=pause";
 
 fn quip(root: &Path, arguments: &[&str], plan: Option<&str>) -> Output {
+    quip_with(root, arguments, plan.map(OsStr::new))
+}
+
+fn quip_with(root: &Path, arguments: &[&str], plan: Option<&OsStr>) -> Output {
     let mut command = Command::new(QUIP);
     command
         .arg("--state-dir")
@@ -86,6 +91,25 @@ fn commands_check_the_plan_before_doing_anything() {
         // The process stopped before creating any state.
         assert!(!root.path().join("state").exists(), "{arguments:?}");
     }
+}
+
+#[test]
+fn a_plan_that_is_not_utf_8_is_named_once() {
+    if !quip_types::fault::ENABLED {
+        return;
+    }
+    let root = private_root();
+    let output = quip_with(
+        root.path(),
+        &["path"],
+        Some(OsStr::from_bytes(b"cli:tool.dispatch.after_start=\xff")),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "quip: QUIP_FAULTS: the plan is not valid UTF-8\n"
+    );
+    assert!(output.stdout.is_empty(), "{output:?}");
 }
 
 #[test]

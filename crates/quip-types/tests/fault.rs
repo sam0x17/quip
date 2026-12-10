@@ -38,7 +38,7 @@ const HELPER_OUTPUT: &str = "QUIP_TYPES_FAULT_HELPER_OUTPUT";
 
 /// Runs `environment_helper` in a new copy of this test binary with
 /// `QUIP_FAULTS` set to `plan`, returning its exit code and what it wrote.
-fn run_helper(plan: &str) -> (Option<i32>, Option<String>) {
+fn run_helper(plan: impl AsRef<OsStr>) -> (Option<i32>, Option<String>) {
     let scratch = Scratch::new();
     let output = scratch.path().join("result");
     let status = Command::new(std::env::current_exe().unwrap())
@@ -883,6 +883,21 @@ mod with_the_feature {
         assert_eq!((code, written.as_deref()), (Some(0), Some("Ok(())")));
         let (code, written) = run_helper("cli:tool.dispatch.after_start=exit:91@2");
         assert_eq!((code, written.as_deref()), (Some(0), Some("Ok(())")));
+    }
+
+    #[test]
+    fn an_environment_plan_that_is_not_utf_8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let (code, written) = run_helper(OsStr::from_bytes(b"cli:tool.dispatch.after_start=\xff"));
+        assert_eq!(
+            (code, written.as_deref()),
+            (Some(0), Some("Err(NotUnicode)"))
+        );
+        // The caller names the variable.
+        assert_eq!(
+            FaultError::NotUnicode.to_string(),
+            "the plan is not valid UTF-8"
+        );
     }
 
     #[test]

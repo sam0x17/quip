@@ -402,9 +402,9 @@ pub enum FaultError {
     /// The entry does not follow `role:point[/qualifier]=action[@hit][~scope]`.
     #[error("invalid fault entry {entry:?}: {reason}")]
     Invalid { entry: String, reason: &'static str },
-    /// A plan variable is not UTF-8.
-    #[error("{variable} is not valid UTF-8")]
-    NotUnicode { variable: &'static str },
+    /// `QUIP_FAULTS` is not UTF-8.
+    #[error("the plan is not valid UTF-8")]
+    NotUnicode,
 }
 
 /// One entry of a plan.
@@ -757,7 +757,8 @@ impl Drop for FaultGuard {
 /// `role`. Later calls do nothing. Without the feature it reads nothing.
 ///
 /// Every entry is checked, whatever its role, so a misspelled plan fails the
-/// process that reads it.
+/// process that reads it. The error describes the plan without naming the
+/// variable; `quip` reports it as `quip: QUIP_FAULTS: <error>`.
 pub fn init_from_env(role: Role) -> Result<(), FaultError> {
     #[cfg(feature = "fault-injection")]
     {
@@ -1070,9 +1071,7 @@ mod active {
         }
         let plan = match env::var_os(FAULTS_VARIABLE) {
             None => FaultPlan::new(),
-            Some(text) => FaultPlan::parse(text.to_str().ok_or(FaultError::NotUnicode {
-                variable: FAULTS_VARIABLE,
-            })?)?,
+            Some(text) => FaultPlan::parse(text.to_str().ok_or(FaultError::NotUnicode)?)?,
         };
         let markers = env::var_os(MARKERS_VARIABLE).map(PathBuf::from);
         let entries = plan
