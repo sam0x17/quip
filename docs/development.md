@@ -247,8 +247,12 @@ whether the host meets the managed backend's requirements, the capacity
 receipt with the reason it is missing or stale, the pins, and the predicted
 quantization tier, context and instance count with the reasons. It also prints
 the fallback for an automatic profile without a matching receipt and how long
-a probe would stop the model. `--json` prints the same plan as one
-`quip-probe-plan-v1` object. Without a saved managed backend, it plans the
+a probe would stop the model: on a Mac about 8 minutes, usually under 20 and
+at most 45, and on Linux about 2 minutes per quantization and at most 20.
+`--json` prints the same plan as one `quip-probe-plan-v1` object. Both forms
+show each host fact as people read it, with GPU UUIDs and the host fingerprint
+cut to their first 8 hexadecimal digits, so a pasted plan carries no whole
+hardware ID. The receipt lookup uses the facts the plan shows. Without a saved managed backend, it plans the
 profile `quip setup` would install: managed oMLX on a Mac, managed llama.cpp on
 Linux. An external endpoint keeps its configured context and is not probed.
 This release does not measure capacity, so plain `quip probe` exits with
@@ -266,11 +270,15 @@ limit:
   instance. On a 128 GiB Mac that is one instance at up to 1,048,576 tokens.
   The probe's budget also keeps 12% of memory free beside what other
   applications use when it starts, which the plan cannot know, so the
-  measured ceiling is lower on a busy desktop.
+  measured ceiling is lower on a busy desktop. At the model limit or a
+  measured cost per token the plan's context is therefore an upper bound: the
+  text says `at most`, and the JSON sets `prediction.upper_bound`.
 - On Linux, the plan predicts the worker's GPU memory with every layer on the
   GPU and picks the best quantization tier that has download pins and fits
-  ([capacity planning](linux-feasibility.md#capacity-planning)). It always
-  plans one instance with one inference slot and says why.
+  ([capacity planning](linux-feasibility.md#capacity-planning)). Memory held
+  by Quip's own loaded worker counts as free, because a probe stops it first;
+  other compute processes' memory does not. It always plans one instance with
+  one inference slot and says why.
 - The planned conservative fallback is 262,144 tokens on a Mac with 128 GiB
   or more, 131,072 on a smaller Mac, 32,768 on Linux and the configured value
   for an external endpoint. The plan shows it, but an automatic profile
@@ -300,15 +308,18 @@ application, name the wait; cancel that turn or pass `--force`.
 With managed llama.cpp, Quip loads the model before it sends a request, with
 every layer on the GPU. Before the load, it checks that no other compute
 process uses the GPU and that the GPU has the free memory the load needs: the
-GPU memory the worker held after the last full load of the same launch
-settings and context, plus a 1,024 MiB reserve, or without such a load the
-weights, the projector, 512 MiB of overhead and the reserve. Until both hold,
-the turn waits for the model and Quip reads the GPU every 5 seconds. The wait
-names each compute process by PID, name and memory, or reports non-compute GPU
-memory use, such as a display. A loaded model also waits while another compute
-process runs. A waiting turn does not hold the model: the idle unload still
-runs, so after the idle timeout the model is unloaded and loaded again once the
-GPU is free. Cancel the turn to stop waiting; the run pauses as for any cancel.
+GPU memory the worker held after the last full load of the same launch settings
+and context, plus a 1,024 MiB reserve. Without such a load it is the capacity
+planner's estimate of the worker at the configured context, plus the reserve
+and 32 MiB for growth after new request shapes: 20,081 MiB at 32,768 tokens for
+Q3_K_M. An estimate above the GPU's total memory blocks the run, since waiting
+cannot help. Until both hold, the turn waits for the model and Quip reads the
+GPU every 5 seconds. The wait names each compute process by PID, name and
+memory, or reports non-compute GPU memory use, such as a display. A loaded
+model also waits while another compute process runs. A waiting turn does not
+hold the model: the idle unload still runs, so after the idle timeout the model
+is unloaded and loaded again once the GPU is free. Cancel the turn to stop
+waiting; the run pauses as for any cancel.
 
 If a load puts part of the model on the CPU, or its worker exits, Quip unloads
 it. The turn waits when the same load fit before or another compute process was
