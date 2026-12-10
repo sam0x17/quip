@@ -1687,10 +1687,15 @@ fn preview(node: &ConversationNode) -> Entry {
                 let last_line = failed
                     .then(|| last_output_line(&message.content[1..]))
                     .flatten();
+                // A receipt takes at most half the node's bytes; one larger
+                // is cut, not dropped, so its box still says what it read.
                 let receipt = (!failed)
                     .then(|| agent::Receipt::parse(&message.content))
                     .flatten()
-                    .filter(|receipt| receipt.bytes() <= MAX_NODE_BYTES / 2);
+                    .map(|mut receipt| {
+                        receipt.fit(MAX_NODE_BYTES / 2);
+                        receipt
+                    });
                 builder.bytes += id.as_ref().map_or(0, String::len)
                     + last_line.as_ref().map_or(0, String::len)
                     + receipt.as_ref().map_or(0, agent::Receipt::bytes);

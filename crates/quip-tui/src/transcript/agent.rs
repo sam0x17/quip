@@ -43,6 +43,11 @@ const TREE_NAME_COLUMNS: usize = 16;
 const QUESTION_LINES: usize = 10;
 /// The largest result a receipt is read from.
 const RECEIPT_LIMIT: usize = 64 * 1024;
+/// The most children, checks, changed paths or unresolved items a receipt
+/// reads; it counts the rest.
+const LIST_LIMIT: usize = 32;
+/// The longest objective a listed child keeps.
+const LISTED_OBJECTIVE: usize = 200;
 /// Line 2 of a spawn and the launch tree name this until the agents panel
 /// gives `↓` a meaning (batch TA2).
 const MANAGE: &str = "/agents to manage";
@@ -244,13 +249,66 @@ pub(super) enum Receipt {
     /// A wait: whether the turn ended to wait.
     Wait(bool),
     /// The direct children `agent_list` returned.
-    List(Vec<Listed>),
+    List(Kept<Listed>),
     /// What `agent_result` read.
     Result {
         state: Option<AgentState>,
         reason: Option<String>,
         result: Option<Box<Outcome>>,
     },
+}
+
+/// The first items of a list a receipt keeps, and how many it left out.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Kept<T> {
+    items: Vec<T>,
+    more: usize,
+}
+
+impl<T> Kept<T> {
+    /// The first `LIST_LIMIT` of `values` that `item` reads, or `None` when
+    /// one of those cannot be read.
+    fn read(values: &[Value], item: impl Fn(&Value) -> Option<T>) -> Option<Self> {
+        let items = values
+            .iter()
+            .take(LIST_LIMIT)
+            .map(item)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            more: values.len() - items.len(),
+            items,
+        })
+    }
+
+    /// The first `LIST_LIMIT` of the `values` that `item` reads, skipping
+    /// the rest.
+    fn readable(values: &[Value], item: impl Fn(&Value) -> Option<T>) -> Self {
+        let mut read = values.iter().filter_map(item);
+        let items = read.by_ref().take(LIST_LIMIT).collect();
+        Self {
+            items,
+            more: read.count(),
+        }
+    }
+
+    /// Keep the first items whose `size` fits in `budget`, which they use
+    /// up, counting the rest.
+    fn fit(&mut self, budget: &mut usize, size: impl Fn(&T) -> usize) {
+        let mut kept = 0;
+        for item in &self.items {
+            let Some(left) = budget.checked_sub(size(item)) else {
+                break;
+            };
+            *budget = left;
+            kept += 1;
+        }
+        self.more += self.items.len() - kept;
+        self.items.truncate(kept);
+    }
+
+    fn bytes(&self, size: impl Fn(&T) -> usize) -> usize {
+        self.items.iter().map(size).sum()
+    }
 }
 
 /// One child in an `agent_list` result.
@@ -261,14 +319,55 @@ pub(super) struct Listed {
     objective: String,
 }
 
+impl Listed {
+    fn bytes(&self) -> usize {
+        self.objective.len() + 48
+    }
+}
+
 /// A finished agent's recorded result.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Outcome {
     summary: String,
     commit: Option<String>,
-    checks: Vec<(String, Option<i64>)>,
-    changed: Vec<String>,
-    unresolved: Vec<String>,
+    checks: Kept<(String, Option<i64>)>,
+    changed: Kept<String>,
+    unresolved: Kept<String>,
+}
+
+impl Outcome {
+    fn bytes(&self) -> usize {
+        self.summary.len()
+            + self.commit.as_ref().map_or(0, String::len)
+            + self.checks.bytes(check_bytes)
+            + self.changed.bytes(String::len)
+            + self.unresolved.bytes(String::len)
+    }
+
+    /// Cut to at most `budget` bytes. Checks, unresolved items and changed
+    /// paths come first, in that order, within half of it; the summary
+    /// keeps its start in what is left.
+    fn fit(&mut self, budget: usize) {
+        let commit = self.commit.as_ref().map_or(0, String::len);
+        let mut lists = budget.saturating_sub(commit) / 2;
+        let before = lists;
+        self.checks.fit(&mut lists, check_bytes);
+        self.unresolved.fit(&mut lists, String::len);
+        self.changed.fit(&mut lists, String::len);
+        let room = budget.saturating_sub(commit + before - lists);
+        if self.summary.len() > room {
+            let mut end = room.saturating_sub(TRUNCATED.len());
+            while !self.summary.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.summary.truncate(end);
+            self.summary.push_str(TRUNCATED);
+        }
+    }
+}
+
+fn check_bytes(check: &(String, Option<i64>)) -> usize {
+    check.0.len() + 8
 }
 
 impl Receipt {
@@ -319,18 +418,17 @@ impl Receipt {
                         result: result.as_object().map(|_| Box::new(outcome(result))),
                     })
                 }
-                children => children
-                    .iter()
-                    .take(64)
-                    .map(|child| {
-                        Some(Listed {
-                            id: id(child.get("id")?)?,
-                            state: child.get("state").and_then(state),
-                            objective: first_line(child.get("objective")?.as_str()?),
-                        })
+                children => Kept::read(children, |child| {
+                    Some(Listed {
+                        id: id(child.get("id")?)?,
+                        state: child.get("state").and_then(state),
+                        objective: clipped(
+                            &first_line(child.get("objective")?.as_str()?),
+                            LISTED_OBJECTIVE,
+                        ),
                     })
-                    .collect::<Option<Vec<_>>>()
-                    .map(Self::List),
+                })
+                .map(Self::List),
             },
             _ => None,
         }
@@ -343,26 +441,45 @@ impl Receipt {
                 model, workspace, ..
             } => model.as_ref().map_or(0, String::len) + workspace.as_ref().map_or(0, String::len),
             Self::Mail(_) | Self::Wait(_) => 16,
-            Self::List(children) => children
-                .iter()
-                .map(|child| child.objective.len() + 48)
-                .sum(),
+            Self::List(children) => children.bytes(Listed::bytes),
             Self::Result { reason, result, .. } => {
                 reason.as_ref().map_or(0, String::len)
-                    + result.as_ref().map_or(0, |result| {
-                        result.summary.len()
-                            + result.commit.as_ref().map_or(0, String::len)
-                            + result
-                                .checks
-                                .iter()
-                                .map(|(check, _)| check.len() + 8)
-                                .sum::<usize>()
-                            + result.changed.iter().map(String::len).sum::<usize>()
-                            + result.unresolved.iter().map(String::len).sum::<usize>()
-                    })
+                    + result.as_ref().map_or(0, |result| result.bytes())
             }
         }
     }
+
+    /// Cut the receipt to at most `budget` bytes of [`Receipt::bytes`]
+    /// instead of dropping it: a list keeps its first children, and a
+    /// result its checks, unresolved items and changed paths before the
+    /// start of its summary. What was left out is counted.
+    pub(super) fn fit(&mut self, budget: usize) {
+        match self {
+            Self::List(children) => {
+                let mut budget = budget;
+                children.fit(&mut budget, Listed::bytes);
+            }
+            Self::Result { reason, result, .. } => {
+                let reason = reason.as_ref().map_or(0, String::len);
+                if let Some(result) = result {
+                    result.fit(budget.saturating_sub(reason));
+                }
+            }
+            // A model, a workspace and IDs, each bounded when read.
+            Self::Agent { .. } | Self::Mail(_) | Self::Wait(_) => {}
+        }
+    }
+}
+
+/// Terminal-safe text on one row of at most `limit` bytes, ending with `…`
+/// when cut.
+fn clipped(text: &str, limit: usize) -> String {
+    let mut scan = limit.saturating_mul(4).max(1024);
+    let (mut text, cut) = sanitize(text, limit, &mut scan);
+    if cut {
+        text.push('…');
+    }
+    text.replace('\n', " ")
 }
 
 fn workspace(value: &Value) -> Option<String> {
@@ -376,18 +493,14 @@ fn workspace(value: &Value) -> Option<String> {
 }
 
 fn outcome(value: &Value) -> Outcome {
-    let list = |key: &str| -> Vec<String> {
+    let values = |key: &str| {
         value
             .get(key)
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default()
-            .iter()
-            .take(32)
-            .filter_map(Value::as_str)
-            .map(|text| fragment_of(text, 512))
-            .collect()
     };
+    let text = |value: &Value| value.as_str().map(|text| fragment_of(text, 512));
     Outcome {
         summary: bounded(
             value
@@ -399,22 +512,14 @@ fn outcome(value: &Value) -> Outcome {
             .get("commit")
             .and_then(Value::as_str)
             .map(|commit| fragment_of(commit, 64)),
-        checks: value
-            .get("checks")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .take(32)
-            .filter_map(|check| {
-                Some((
-                    fragment_of(check.get("command")?.as_str()?, 512),
-                    check.get("exit_code").and_then(Value::as_i64),
-                ))
-            })
-            .collect(),
-        changed: list("changed_paths"),
-        unresolved: list("unresolved"),
+        checks: Kept::readable(values("checks"), |check| {
+            Some((
+                fragment_of(check.get("command")?.as_str()?, 512),
+                check.get("exit_code").and_then(Value::as_i64),
+            ))
+        }),
+        changed: Kept::readable(values("changed_paths"), text),
+        unresolved: Kept::readable(values("unresolved"), text),
     }
 }
 
@@ -592,7 +697,7 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
                 } else if lists.contains(call_id)
                     && let Some(Receipt::List(children)) = Receipt::parse(&message.content)
                 {
-                    for child in children {
+                    for child in children.items {
                         refer(Some(child.id));
                     }
                 }
@@ -1139,20 +1244,23 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
             mail(&mut done, agent);
         }
         Some(AgentCall::List) => match receipt {
-            Some(Receipt::List(children)) if children.is_empty() => {
+            Some(Receipt::List(children)) if children.items.is_empty() && children.more == 0 => {
                 done.push("No child agents".into());
             }
-            Some(Receipt::List(children)) => done.extend(children.iter().map(|child| {
-                let mut line = format!(
-                    "{} · {}",
-                    name(names, Some(child.id)),
-                    state_words(child.state)
-                );
-                if !child.objective.is_empty() {
-                    line.push_str(&format!(" · {}", child.objective));
-                }
-                line
-            })),
+            Some(Receipt::List(children)) => {
+                done.extend(children.items.iter().map(|child| {
+                    let mut line = format!(
+                        "{} · {}",
+                        name(names, Some(child.id)),
+                        state_words(child.state)
+                    );
+                    if !child.objective.is_empty() {
+                        line.push_str(&format!(" · {}", child.objective));
+                    }
+                    line
+                }));
+                more(&mut done, children.more, "agent", "agents");
+            }
             _ => {}
         },
         Some(AgentCall::Result(id)) => {
@@ -1170,18 +1278,32 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
                 match result {
                     Some(result) => {
                         labeled(&mut done, "Summary", &result.summary);
-                        if !result.changed.is_empty() {
-                            done.push(format!("Changed: {}", result.changed.join(", ")));
+                        let changed = &result.changed;
+                        if !changed.items.is_empty() {
+                            let mut line = format!("Changed: {}", changed.items.join(", "));
+                            if changed.more > 0 {
+                                line.push_str(&format!(" and {} more", changed.more));
+                            }
+                            done.push(line);
+                        } else {
+                            more(&mut done, changed.more, "changed path", "changed paths");
                         }
-                        for (command, exit) in &result.checks {
+                        for (command, exit) in &result.checks.items {
                             done.push(match exit {
                                 Some(code) => format!("Check: {command} · exit {code}"),
                                 None => format!("Check: {command}"),
                             });
                         }
-                        for item in &result.unresolved {
+                        more(&mut done, result.checks.more, "check", "checks");
+                        for item in &result.unresolved.items {
                             done.push(format!("Unresolved: {item}"));
                         }
+                        more(
+                            &mut done,
+                            result.unresolved.more,
+                            "unresolved item",
+                            "unresolved items",
+                        );
                         if let Some(commit) = &result.commit {
                             done.push(format!("Commit: {commit}"));
                         }
@@ -1222,18 +1344,42 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
                 }));
             }
             if let Some(result) = call.result {
-                done.extend(
-                    result
-                        .sections
-                        .iter()
-                        .flat_map(|section| section.body.trim_end().lines())
-                        .map(str::to_owned),
-                );
+                done = stored(result);
             }
         }
         None => {}
     }
+    // A result that is not a receipt, such as one over 16 KiB that the
+    // executor saved as a blob, is shown as stored, as Pi shows the output
+    // of a tool without a renderer of its own.
+    if let Some(result) = call.result
+        && receipt.is_none()
+        && !matches!(call.agent(), Some(AgentCall::Plan { .. }) | None)
+    {
+        done = stored(result);
+    }
     (asked, done)
+}
+
+/// The lines of a result as the window holds it.
+fn stored(result: &Entry) -> Vec<String> {
+    result
+        .sections
+        .iter()
+        .map(|section| section.body.trim_end_matches('\n'))
+        .filter(|body| !body.is_empty())
+        .flat_map(str::lines)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `… 3 more checks`, when some were left out.
+fn more(lines: &mut Vec<String>, count: usize, one: &str, many: &str) {
+    match count {
+        0 => {}
+        1 => lines.push(format!("… 1 more {one}")),
+        count => lines.push(format!("… {count} more {many}")),
+    }
 }
 
 /// One message's row: `⏺ Tester: <first line>` and the like. A question,

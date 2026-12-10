@@ -922,7 +922,13 @@ manage`. Ctrl-O or a click opens an agent row into Pi's box, which says in
 words, never in JSON, what the call asked for and what its result recorded:
 a spawn's objective, workspace, model and permissions; a message's body and
 `Sent to Tester · mail 1ae917e2`; a result's summary, changed paths, checks
-and unresolved items; a plan's steps and the sub-agents it grants.
+and unresolved items; a plan's steps and the sub-agents it grants. A result
+keeps at most 8 KiB of what it recorded in the window: a list keeps its first
+32 children, each objective cut to 200 bytes, and a result its checks,
+unresolved items and changed paths before the start of its summary, and the
+box counts what was left out, such as `… 8 more agents`. A result that does
+not read as one, such as a result over 16 KiB that the executor saved as a
+blob, shows its stored text with Pi's ten-line fallback cap instead.
 
 Rows name agents as the chats do: the root chat is `main`, and a child goes by
 its spawn's `name`. Before it paints a history window, the terminal asks the

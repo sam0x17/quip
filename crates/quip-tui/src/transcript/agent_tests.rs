@@ -5,7 +5,7 @@
 //! readable boxes that Ctrl+O and a click open.
 
 use super::super::*;
-use super::{names_in, short};
+use super::{Receipt, names_in, short};
 use crate::transcript::group::Live;
 use quip_types::{
     AgentInboxItem, AgentMail, AgentMailContext, AgentMailOrigin, Appearance, BranchId, MailId,
@@ -680,6 +680,236 @@ fn opened_agent_rows_are_readable_boxes_without_raw_json() {
     );
     click(&mut transcript, 120, "agent_send");
     assert_eq!(text(&mut transcript, 120), compact);
+}
+
+/// The rows of a transcript of the Pi preset, Ctrl+O on or off.
+fn pi_rows(chat: &Chat, names: &AgentNames, expanded: bool) -> Vec<String> {
+    let mut transcript = chat.transcript(Appearance::pi(), names);
+    transcript.set_visibility(true, expanded);
+    text(&mut transcript, 120)
+}
+
+/// A receipt too large for the window's share is cut, not dropped: a list
+/// keeps its first children and counts the rest, and a result keeps its
+/// checks and unresolved items and the start of its summary. Every entry
+/// stays within the node limit.
+#[test]
+fn large_receipts_are_cut_and_keep_checks_and_unresolved_items() {
+    let family = Family::new();
+    let child = |id: SessionId, objective: String| {
+        json!({ "id": id, "state": "running", "objective": objective,
+            "workspace": { "kind": "shared" } })
+    };
+    // 24 children with long objectives, as much as a result under 16 KiB
+    // holds, and 40 with short ones.
+    let long: Vec<SessionId> = (0..24).map(|_| SessionId::new()).collect();
+    let listed: Vec<Value> = long
+        .iter()
+        .enumerate()
+        .map(|(index, id)| child(*id, format!("Survey part {index} {}", "x".repeat(480))))
+        .collect();
+    let many: Vec<Value> = (0..40)
+        .map(|index| child(SessionId::new(), format!("Short task {index}")))
+        .collect();
+    let words: Vec<String> = (0..1700).map(|index| format!("word{index}")).collect();
+    let mut chat = Chat::default();
+    chat.user("How did they do?")
+        .assistant(vec![
+            call("l1", "agent_list", json!({})),
+            call("l2", "agent_list", json!({})),
+            call("r1", "agent_result", json!({ "agent_id": family.tester })),
+        ])
+        .result("l1", &Value::Array(listed).to_string(), false)
+        .result("l2", &Value::Array(many).to_string(), false)
+        .result(
+            "r1",
+            &json!([family.tester, "failed", "boom", {
+                "summary": words.join(" "),
+                "commit": null,
+                "diff": null,
+                "checks": [{ "command": "cargo test", "exit_code": 1 }],
+                "changed_paths": ["src/lib.rs"],
+                "unresolved": ["The flaky test still fails."]
+            }])
+            .to_string(),
+            false,
+        );
+    assert!(chat.nodes.iter().all(|node| match &node.payload {
+        NodePayload::Message(message) => message.content.iter().all(|block| match block {
+            ContentBlock::Text { text } => text.len() <= quip_types::MAX_TEXT_BLOB_PREVIEW_BYTES,
+            _ => true,
+        }),
+        _ => true,
+    }));
+    let transcript = chat.transcript(Appearance::pi(), &family.names);
+    assert!(
+        transcript
+            .entries
+            .iter()
+            .all(|entry| entry.bytes <= MAX_NODE_BYTES)
+    );
+    for expanded in [false, true] {
+        let rows = pi_rows(&chat, &family.names, expanded);
+        let first = format!(" agent {} · running · Survey part 0", short(long[0]));
+        assert!(rows.contains(&first), "{expanded}: {rows:#?}");
+        // A listed objective keeps its first 200 bytes and ends with `…`.
+        let start = rows.iter().position(|row| *row == first).unwrap();
+        let objective: String = rows[start + 1..]
+            .iter()
+            .take_while(|row| !row.contains("Survey part 1"))
+            .map(|row| row.trim())
+            .collect();
+        assert_eq!(
+            objective,
+            format!("{}…", "x".repeat(200 - "Survey part 0 ".len()))
+        );
+        assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
+        assert!(
+            rows.contains(&" Tester is failed: boom".to_owned()),
+            "{rows:#?}"
+        );
+        if expanded {
+            let shown = |what: &str| rows.iter().filter(|row| row.contains(what)).count();
+            assert_eq!(shown("Survey part"), 24, "{rows:#?}");
+            assert_eq!(shown("Short task"), 32, "{rows:#?}");
+            assert!(rows.contains(&" … 8 more agents".to_owned()), "{rows:#?}");
+            for expected in [
+                " Changed: src/lib.rs",
+                " Check: cargo test · exit 1",
+                " Unresolved: The flaky test still fails.",
+            ] {
+                assert!(
+                    rows.contains(&expected.to_owned()),
+                    "{expected:?} in {rows:#?}"
+                );
+            }
+            assert!(
+                rows.iter().any(|row| row.contains("word0 word1 word2")),
+                "{rows:#?}"
+            );
+            assert!(rows.iter().any(|row| row.contains("[Preview truncated")));
+        }
+    }
+}
+
+/// Cutting a receipt to its share keeps what fits and counts the rest: a
+/// list's first children, and a result's checks, unresolved items and
+/// changed paths within half the share before its summary.
+#[test]
+fn receipts_fit_their_share_and_count_what_they_leave_out() {
+    let list = json!(
+        (0..32)
+            .map(|index| json!({ "id": SessionId::new(), "state": "running",
+            "objective": format!("{index:03} {}", "y".repeat(300)) }))
+            .collect::<Vec<_>>()
+    );
+    let mut receipt =
+        Receipt::parse(&[ContentBlock::text(list.to_string())]).expect("a list receipt");
+    receipt.fit(2048);
+    assert!(receipt.bytes() <= 2048);
+    let Receipt::List(children) = &receipt else {
+        panic!("{receipt:?}");
+    };
+    assert_eq!(children.items.len(), 8);
+    assert_eq!(children.more, 24);
+
+    let items = |prefix: &str| -> Vec<String> {
+        (0..40)
+            .map(|index| format!("{prefix} {index:02} {}", "z".repeat(200)))
+            .collect()
+    };
+    let checks: Vec<Value> = items("check")
+        .into_iter()
+        .map(|command| json!({ "command": command, "exit_code": 1 }))
+        .collect();
+    let result = json!([SessionId::new(), "complete", null, {
+        "summary": "s".repeat(6000),
+        "checks": checks,
+        "changed_paths": items("path"),
+        "unresolved": items("open"),
+    }]);
+    let mut receipt =
+        Receipt::parse(&[ContentBlock::text(result.to_string())]).expect("a result receipt");
+    receipt.fit(8192);
+    assert!(receipt.bytes() <= 8192, "{}", receipt.bytes());
+    let Receipt::Result {
+        result: Some(outcome),
+        ..
+    } = &receipt
+    else {
+        panic!("{receipt:?}");
+    };
+    // 32 of each were read; the checks fill half the share first.
+    assert_eq!(outcome.checks.items.len() + outcome.checks.more, 40);
+    assert!(!outcome.checks.items.is_empty());
+    assert_eq!(outcome.unresolved.items.len() + outcome.unresolved.more, 40);
+    assert_eq!(outcome.changed.items.len() + outcome.changed.more, 40);
+    assert!(outcome.summary.starts_with("sss"));
+    assert!(outcome.summary.ends_with(TRUNCATED));
+}
+
+/// An agent call's result that is not a receipt, such as a result over
+/// 16 KiB that the executor saved as a blob, shows its stored text with
+/// Pi's fallback caps, as a tool without a renderer does, so the box is
+/// never empty.
+#[test]
+fn agent_boxes_fall_back_to_the_stored_result() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("How did the tester do?").assistant(vec![
+        call("r1", "agent_result", json!({ "agent_id": family.tester })),
+        call("l1", "agent_list", json!({})),
+    ]);
+    let mut message = Message::text(Role::Tool, "");
+    message.content = vec![ContentBlock::TextBlob {
+        source: quip_types::BlobRef {
+            sha256: "c".repeat(64),
+            byte_length: 40_000,
+            media_type: "text/plain".into(),
+        },
+        preview: format!(
+            "[\"{}\",\"complete\",null,{{\"summary\":\"All",
+            family.tester
+        ),
+        kind: quip_types::TextBlobKind::Text,
+    }];
+    message.tool_call_id = Some("r1".into());
+    chat.push(NodePayload::Message(message));
+    let lines: Vec<String> = (1..=12).map(|line| format!("child {line}")).collect();
+    chat.result("l1", &lines.join("\n"), false);
+    let rows = pi_rows(&chat, &family.names, false);
+    let result = rows
+        .iter()
+        .position(|row| row == " agent_result Tester")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(
+        rows[result + 2],
+        format!(
+            " [\"{}\",\"complete\",null,{{\"summary\":\"All",
+            family.tester
+        )
+    );
+    assert_eq!(
+        rows[result + 3],
+        format!(" [Full saved text: 40000 bytes; blob {}]", "c".repeat(64))
+    );
+    let list = rows
+        .iter()
+        .position(|row| row == " agent_list")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(rows[list + 2], " child 1");
+    assert_eq!(rows[list + 11], " child 10");
+    assert_eq!(rows[list + 12], " ... (2 more lines, ctrl+o to expand)");
+    let rows = pi_rows(&chat, &family.names, true);
+    assert!(rows.contains(&" child 12".to_owned()), "{rows:#?}");
+    // With `reads` on, the same box opens from the row.
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    click(&mut transcript, 120, "checked agents");
+    let rows = shown(&mut transcript, 120, "agent_result Tester");
+    assert!(
+        rows.iter().any(|row| row.contains("[Full saved text")),
+        "{rows:#?}"
+    );
 }
 
 /// A refused or failed agent call is Pi's error box with the refusal text,
