@@ -83,15 +83,21 @@ pub(crate) fn truncate(text: &str, width: usize) -> String {
         .collect()
 }
 
-/// Terminal-safe text on one line: pi-tui's `normalizeToSingleLine`.
+/// Terminal-safe text on one line: pi-tui's `normalizeToSingleLine`, which
+/// joins lines with a space and trims the result.
 fn single_line(text: &str) -> String {
+    joined_lines(text).trim().to_owned()
+}
+
+/// Terminal-safe text with each run of line breaks replaced by a space.
+/// pi-tui shows a label as given, leading spaces included; Quip keeps it on
+/// its row.
+fn joined_lines(text: &str) -> String {
     safe_text(text)
         .split('\n')
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-        .trim()
-        .to_owned()
 }
 
 /// One row of a [`SelectList`], pi-tui's `SelectItem`. The list shows the
@@ -108,16 +114,18 @@ pub(crate) struct SelectItem {
 impl SelectItem {
     /// Value, label and description may be untrusted, such as names and tool
     /// descriptions from an MCP server: what the list shows of them becomes
-    /// terminal-safe single lines. The value itself is kept as given.
+    /// terminal-safe single lines. The value itself is kept as given. As in
+    /// pi-tui, a label keeps its leading and trailing spaces and only the
+    /// description is trimmed.
     pub(crate) fn new(
         value: impl Into<String>,
         label: impl AsRef<str>,
         description: impl AsRef<str>,
     ) -> Self {
         let value = value.into();
-        let label = single_line(label.as_ref());
+        let label = joined_lines(label.as_ref());
         let shown = if label.is_empty() {
-            single_line(&value)
+            joined_lines(&value)
         } else {
             label.clone()
         };

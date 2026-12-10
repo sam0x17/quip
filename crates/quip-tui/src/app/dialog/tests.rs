@@ -277,6 +277,19 @@ fn items_keep_untrusted_text_on_one_safe_line() {
 }
 
 #[test]
+fn labels_keep_their_spaces_and_only_descriptions_are_trimmed() {
+    // Pi's exposure menu indents its labels; pi-tui shows them as given.
+    let item = SelectItem::new("codemode", "  codemode", "  run tools from code \n");
+    assert_eq!(item.display(), "  codemode");
+    assert_eq!(item.description, "run tools from code");
+    assert_eq!(SelectItem::new(" a\nb ", "", "").display(), " a b ");
+    assert_eq!(
+        list_rows(&SelectList::new(vec![item], 5), 30),
+        ["<→   codemode>"]
+    );
+}
+
+#[test]
 fn a_frame_draws_pi_menus_loading_and_status_screens() {
     let mut list = SelectList::menu(items(&[
         (
