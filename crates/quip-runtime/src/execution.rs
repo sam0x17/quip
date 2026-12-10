@@ -7,6 +7,7 @@ mod extension_commands;
 pub(crate) mod goals;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;
+pub(crate) use chat_models::BackendModels;
 
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
@@ -59,6 +60,25 @@ pub struct ExecutionConfig {
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
 }
 
+/// The policy a capacity receipt in `state_dir` gives `policy`, with the
+/// capacity behind it. A measurement the policy cannot use is ignored, so the
+/// configured limit applies.
+pub(crate) fn receipt_policy(
+    policy: CompactionPolicy,
+    target: &crate::capacity::CapacityTarget,
+    state_dir: &std::path::Path,
+) -> (CompactionPolicy, crate::capacity::ContextCapacity) {
+    let capacity = target.resolve(state_dir);
+    match policy.with_ceiling(Some(capacity.limit)) {
+        Ok(limited) => (limited, capacity),
+        Err(_) => {
+            let capacity = capacity.without_measurement();
+            let limited = policy.with_ceiling(Some(capacity.limit)).unwrap_or(policy);
+            (limited, capacity)
+        }
+    }
+}
+
 impl ExecutionConfig {
     pub fn qwen(
         endpoint: &str,
@@ -89,17 +109,22 @@ impl ExecutionConfig {
     ) -> Result<Self> {
         Self::with_profile(
             endpoint,
-            ProviderProfile {
-                image_tokens: ImageTokenProfile::Qwen4Conservative,
-                ..ProviderProfile::qwen_omlx(model)
-            },
+            Self::external_profile(model),
             exec_helper,
             context_tokens,
             output_tokens,
         )
     }
 
+    pub(crate) fn external_profile(model: &str) -> ProviderProfile {
+        ProviderProfile {
+            image_tokens: ImageTokenProfile::Qwen4Conservative,
+            ..ProviderProfile::qwen_omlx(model)
+        }
+    }
+
     /// The managed oMLX server, whose image preprocessing Quip pins.
+    #[cfg(test)]
     pub(crate) fn omlx_with_endpoint(
         endpoint: EndpointConfig,
         model: &str,
@@ -116,6 +141,7 @@ impl ExecutionConfig {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn llama_with_endpoint(
         endpoint: EndpointConfig,
         model: &str,
@@ -130,6 +156,33 @@ impl ExecutionConfig {
             context_tokens,
             output_tokens,
         )
+    }
+
+    /// The configuration a daemon serves `backend`'s models with, through
+    /// `endpoint`.
+    pub(crate) fn for_backend(
+        endpoint: EndpointConfig,
+        backend: BackendModels,
+        exec_helper: PathBuf,
+    ) -> Result<Self> {
+        let BackendModels {
+            provider,
+            models,
+            profile,
+            context_tokens,
+            output_tokens,
+            capacity_target,
+        } = backend;
+        let mut config = Self::with_profile(
+            endpoint,
+            profile,
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )?;
+        config.configure_chat_models(provider, models.iter().map(String::as_str));
+        config.capacity_target = capacity_target;
+        Ok(config)
     }
 
     fn with_profile(
@@ -180,16 +233,7 @@ impl ExecutionConfig {
         let Some(target) = &self.capacity_target else {
             return;
         };
-        let mut capacity = target.resolve(state_dir);
-        let policy = match self.policy.with_ceiling(Some(capacity.limit)) {
-            Ok(policy) => policy,
-            Err(_) => {
-                capacity = capacity.without_measurement();
-                self.policy
-                    .with_ceiling(Some(capacity.limit))
-                    .unwrap_or(self.policy)
-            }
-        };
+        let (policy, capacity) = receipt_policy(self.policy, target, state_dir);
         self.policy = policy;
         self.request_options.max_output_tokens =
             Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));

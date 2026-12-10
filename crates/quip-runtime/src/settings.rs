@@ -15,8 +15,8 @@ pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
 
-use crate::{AgentSettings, ExecutionConfig};
-use quip_models::EndpointConfig;
+use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
+use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
     ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
 };
@@ -788,20 +788,44 @@ impl Settings {
                 "execution helper must be an existing absolute file",
             ));
         }
-        let mut config = ExecutionConfig::qwen_with_endpoint(
-            endpoint,
-            &external.model,
-            exec_helper,
-            external.context_tokens,
-            external.output_tokens,
-        )
-        .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
-        config.configure_chat_models("OpenAI-compatible", external.models());
-        config.capacity_target = Some(crate::capacity::CapacityTarget::external(external));
+        let mut config =
+            ExecutionConfig::for_backend(endpoint, BackendModels::external(external), exec_helper)
+                .map_err(|_| {
+                    SettingsError::Invalid("execution configuration could not be constructed")
+                })?;
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         self.apply_execution_preferences(&mut config, external.replay_thinking);
         Ok(Some(config))
+    }
+
+    /// The models a daemon started from these settings lists, for a client
+    /// that finds no daemon. Nothing starts and no credential is resolved. A
+    /// capacity receipt in `state_dir` lowers the ceilings as it does when
+    /// the daemon starts. A daemon started with endpoint options instead of
+    /// saved settings lists its own models.
+    pub fn chat_model_catalog(
+        &self,
+        state_dir: &Path,
+    ) -> SettingsResult<quip_types::ChatModelCatalog> {
+        self.validate()?;
+        let backend = match &self.execution {
+            ExecutionSettings::JournalOnly => return Ok(Default::default()),
+            ExecutionSettings::ExternalQwen(external) => BackendModels::external(external),
+            ExecutionSettings::ManagedOmlx(managed) => BackendModels::omlx(
+                managed,
+                catalog_entry(&managed.model)
+                    .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?,
+            ),
+            ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
+                managed,
+                catalog_entry(&managed.model)
+                    .ok_or(SettingsError::Invalid("unknown Linux model"))?,
+            ),
+        };
+        backend
+            .catalog(state_dir)
+            .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))
     }
 
     pub(crate) fn apply_execution_preferences(
@@ -828,7 +852,7 @@ impl Settings {
 }
 
 impl ExternalQwenSettings {
-    fn models(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn models(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.model.as_str())
             .chain(self.additional_models.iter().map(String::as_str))
     }

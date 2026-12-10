@@ -1,7 +1,7 @@
 use super::*;
 use quip_runtime::{
     capacity::{CapacityReceipt, CapacityTarget, write_receipt},
-    settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings},
+    settings::{AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings},
 };
 use std::collections::BTreeMap;
 
@@ -202,6 +202,67 @@ fn two_models(endpoint: String) -> quip_runtime::ExecutionConfig {
     .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
     .unwrap()
     .unwrap()
+}
+
+/// What `quip --list-models` shows when no daemon answers: the catalog a
+/// daemon started from the same settings lists, after the same capacity
+/// receipt, without resolving the endpoint's credential.
+#[tokio::test]
+async fn settings_give_the_catalog_their_daemon_lists_without_a_credential() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let settings = |auth| Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: endpoint.clone(),
+            model: "primary".into(),
+            additional_models: vec!["alternate".into()],
+            context_tokens: 200_000,
+            output_tokens: 32_768,
+            auth,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    let unresolved = settings(Some(AuthReference::Environment {
+        name: "QUIP_FIXTURE_UNSET_CREDENTIAL".into(),
+    }));
+    let configured = settings(None);
+    for receipt in [None, Some(50_000)] {
+        if let Some(tokens) = receipt {
+            let target = CapacityTarget::for_settings(&configured).unwrap();
+            write_receipt(
+                &fixture.paths.state,
+                &CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture probe"),
+            )
+            .unwrap();
+        }
+        let config = configured
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+            .unwrap()
+            .unwrap();
+        let (daemon, mut client) = fixture.start_config(Some(config)).await;
+        let listed = catalog(&mut client).await;
+        daemon.stop().await;
+        assert_eq!(listed.models[0].context_tokens, receipt.unwrap_or(200_000));
+        for settings in [&configured, &unresolved] {
+            assert_eq!(
+                settings.chat_model_catalog(&fixture.paths.state).unwrap(),
+                listed
+            );
+        }
+    }
+    // The daemon itself needs the credential.
+    assert!(
+        unresolved
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+            .is_err()
+    );
+    assert_eq!(
+        Settings::default()
+            .chat_model_catalog(&fixture.paths.state)
+            .unwrap(),
+        ChatModelCatalog::default()
+    );
 }
 
 #[tokio::test]

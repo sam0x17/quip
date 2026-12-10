@@ -1,12 +1,15 @@
 use super::*;
+use crate::capacity::CapacityTarget;
 use crate::engine::EngineRoutes;
+use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings};
 use quip_agent::{
     compaction::{self, FixedContextCosts},
     context::SystemState,
     executor::{InferenceFuture, InferenceRoute, InferenceRouter, coordinated_tool_definitions},
 };
-use quip_models::catalog::{QWEN_REASONING_LEVELS, catalog_entry};
+use quip_models::catalog::{CatalogEntry, QWEN_REASONING_LEVELS, catalog_entry};
 use std::collections::HashSet;
+use std::path::Path;
 
 /// Smaller ceilings cannot hold Quip's system prompt, tool schemas and output
 /// reserve with room left for a conversation.
@@ -30,6 +33,96 @@ pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel
     }
 }
 
+/// `model` with the effective ceiling, the request output limit and the image
+/// admission that a daemon's compaction policy and provider profile imply.
+fn with_limits(
+    model: ChatModel,
+    policy: &CompactionPolicy,
+    profile: &ProviderProfile,
+) -> ChatModel {
+    ChatModel {
+        context_tokens: policy.context_window,
+        output_tokens: u32::try_from(policy.output_tokens).unwrap_or(u32::MAX),
+        images: profile.supports_images,
+        ..model
+    }
+}
+
+/// The models one inference backend serves and the limits its settings give
+/// them, fixed before an engine starts or a credential is resolved. The
+/// daemon configures its execution from this, and a client that finds no
+/// daemon lists the same catalog from it.
+pub(crate) struct BackendModels {
+    pub(super) provider: &'static str,
+    pub(super) models: Vec<String>,
+    pub(super) profile: ProviderProfile,
+    pub(super) context_tokens: u64,
+    pub(super) output_tokens: u32,
+    pub(super) capacity_target: Option<CapacityTarget>,
+}
+
+impl BackendModels {
+    /// An endpoint Quip does not manage, with the settings' models.
+    pub(crate) fn external(external: &ExternalQwenSettings) -> Self {
+        Self {
+            provider: "OpenAI-compatible",
+            models: external.models().map(str::to_owned).collect(),
+            profile: ExecutionConfig::external_profile(&external.model),
+            context_tokens: external.context_tokens,
+            output_tokens: external.output_tokens,
+            capacity_target: Some(CapacityTarget::external(external)),
+        }
+    }
+
+    /// The managed oMLX server, with the Mac profile of `entry`.
+    pub(crate) fn omlx(managed: &ManagedOmlxSettings, entry: &CatalogEntry) -> Self {
+        let profile = entry.mac_profile;
+        Self {
+            provider: "oMLX",
+            models: vec![entry.id.to_owned()],
+            profile: ProviderProfile::qwen_omlx(profile.model_alias),
+            context_tokens: u64::from(profile.context_tokens),
+            output_tokens: profile.max_output_tokens,
+            capacity_target: CapacityTarget::omlx(managed),
+        }
+    }
+
+    /// The managed llama.cpp server, with the settings' limits.
+    pub(crate) fn llama(managed: &ManagedLlamaSettings, entry: &CatalogEntry) -> Self {
+        Self {
+            provider: "llama.cpp",
+            models: vec![entry.id.to_owned()],
+            profile: ProviderProfile::qwen_llama_cpp(entry.id),
+            context_tokens: u64::from(managed.context_tokens),
+            output_tokens: managed.output_tokens,
+            capacity_target: CapacityTarget::llama(managed),
+        }
+    }
+
+    /// The catalog a daemon serving these models lists, after it applies a
+    /// capacity receipt in `state_dir` as it does at startup.
+    pub(crate) fn catalog(&self, state_dir: &Path) -> Result<ChatModelCatalog> {
+        let mut policy =
+            CompactionPolicy::for_capacity(self.context_tokens, u64::from(self.output_tokens))
+                .map_err(|error| RuntimeError::State(error.to_string()))?;
+        if let Some(target) = &self.capacity_target {
+            policy = receipt_policy(policy, target, state_dir).0;
+        }
+        let models: Vec<ChatModel> = self
+            .models
+            .iter()
+            .map(|id| {
+                let model = chat_model(id, self.provider, self.profile.qwen_reasoning);
+                with_limits(model, &policy, &self.profile)
+            })
+            .collect();
+        Ok(ChatModelCatalog {
+            default_model: models.first().map(|model| model.id.clone()),
+            models,
+        })
+    }
+}
+
 impl ExecutionConfig {
     pub(crate) fn configure_chat_models<'a>(
         &mut self,
@@ -48,19 +141,12 @@ impl ExecutionConfig {
     /// and the image admission they imply. Called again when a capacity
     /// receipt lowers the ceiling.
     pub(crate) fn refresh_chat_model_limits(&mut self) {
-        let context_tokens = self.policy.context_window;
-        let output_tokens = u32::try_from(self.policy.output_tokens).unwrap_or(u32::MAX);
-        let images = self.provider.profile().supports_images;
-        self.chat_models = self
+        let models = self
             .chat_models
             .iter()
-            .map(|model| ChatModel {
-                context_tokens,
-                output_tokens,
-                images,
-                ..model.clone()
-            })
+            .map(|model| with_limits(model.clone(), &self.policy, self.provider.profile()))
             .collect();
+        self.chat_models = models;
     }
 
     /// The catalog `ListChatModels` returns. The first model is the one a

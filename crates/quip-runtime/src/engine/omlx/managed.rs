@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
+    execution::BackendModels,
     settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
 };
 use fs2::FileExt;
@@ -141,16 +142,11 @@ impl ManagedOmlxPlan {
     }
 
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
-        let profile = self.catalog.mac_profile;
-        let mut execution = ExecutionConfig::omlx_with_endpoint(
+        let mut execution = ExecutionConfig::for_backend(
             endpoint,
-            profile.model_alias,
+            BackendModels::omlx(&self.managed, self.catalog),
             self.exec_helper.clone(),
-            u64::from(profile.context_tokens),
-            profile.max_output_tokens,
         )?;
-        execution.configure_chat_models("oMLX", [self.catalog.id]);
-        execution.capacity_target = crate::capacity::CapacityTarget::omlx(&self.managed);
         execution.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut execution, self.managed.replay_thinking);
@@ -432,6 +428,49 @@ mod tests {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    /// A client without a daemon lists the managed model from the settings
+    /// with the limits the daemon would give it, receipt included.
+    #[test]
+    fn the_settings_catalog_matches_the_managed_execution() {
+        use crate::capacity::{CapacityReceipt, CapacityTarget, write_receipt};
+        let state = tempfile::tempdir().unwrap();
+        let managed = ManagedOmlxSettings::new("/opt/quip-fixture/bin/python3".into());
+        let settings = Settings {
+            execution: crate::settings::ExecutionSettings::ManagedOmlx(managed.clone()),
+            ..Settings::default()
+        };
+        let plan = ManagedOmlxPlan {
+            settings: settings.clone(),
+            managed: managed.clone(),
+            catalog: quip_models::catalog::catalog_entry(&managed.model).unwrap(),
+            config_dir: state.path().into(),
+            exec_helper: std::env::current_exe().unwrap(),
+            weights: state.path().into(),
+            host_memory_bytes: 128 << 30,
+        };
+        let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
+        for receipt in [None, Some(65_536)] {
+            if let Some(tokens) = receipt {
+                let target = CapacityTarget::omlx(&managed).unwrap();
+                let receipt =
+                    CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture");
+                write_receipt(state.path(), &receipt).unwrap();
+            }
+            let mut execution = plan.execution(endpoint.clone()).unwrap();
+            execution.apply_capacity_receipt(state.path());
+            let listed = settings.chat_model_catalog(state.path()).unwrap();
+            assert_eq!(listed, execution.chat_model_catalog());
+            let [model] = &listed.models[..] else {
+                panic!("one managed model");
+            };
+            assert_eq!(
+                (model.id.as_str(), model.provider.as_str()),
+                (quip_models::catalog::DEFAULT_MODEL_ID, "oMLX")
+            );
+            assert_eq!(model.context_tokens, receipt.unwrap_or(1_048_576));
+        }
+    }
+
     #[test]
     fn reads_native_unified_memory() {
         assert!(host_memory().unwrap() >= 1 << 30);
