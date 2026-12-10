@@ -1,4 +1,4 @@
-//! Deleting environment snapshots that no chat names.
+//! Listing environment snapshots, and deleting those that no chat names.
 //!
 //! Only a chat's `environment` names a snapshot. Runs, tools, goals and agent
 //! records hold no snapshot ID and resolve through their chat, so the chats a
@@ -13,11 +13,16 @@
 //! snapshot when it started and never reads the file again, so a file a
 //! refresh left behind can go while that turn runs.
 //!
-//! Snapshot files are never opened here, and the report holds snapshot IDs
-//! and counts only; other names in the directory are counted, never shown.
+//! A listing reads the same references and each snapshot file's metadata,
+//! and names the chats to refresh for a snapshot whose file is gone.
+//!
+//! Snapshot files are never opened here, and reports hold snapshot and chat
+//! IDs, sizes, times and counts only; other names in the directory are
+//! counted or left out, never shown.
 
 use crate::{
     RuntimeError, RuntimePaths, StateGuard,
+    binding::{self, BindingCheck},
     execution::{protocol, store_error},
     journal::JournalHandle,
     lifecycle::Activity,
@@ -25,13 +30,14 @@ use crate::{
 use quip_store::EnvironmentReferences;
 use quip_types::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File, Metadata},
     io,
+    ops::Bound,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Answer `ClientAction::Environments` for the persistent store. The
@@ -63,15 +69,197 @@ pub(crate) async fn serve(
             .await
             .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
         }
+        EnvironmentAction::List { after, limit } => {
+            if let Some(problem) = page_problem(limit) {
+                return Err(protocol(ErrorCode::InvalidRequest, problem));
+            }
+            let references = journal
+                .call(|store| store.environment_references())
+                .await
+                .map_err(store_error)?;
+            let state = state.to_owned();
+            let listing =
+                tokio::task::spawn_blocking(move || list(&state, &references, after, limit))
+                    .await
+                    .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
+                    .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?;
+            let missing = listing.missing.clone();
+            let holders = if missing.is_empty() {
+                Vec::new()
+            } else {
+                journal
+                    .call(move |store| store.environment_holders(&missing))
+                    .await
+                    .map_err(store_error)?
+            };
+            Ok(ServerResult::EnvironmentList(listing.finish(holders)))
+        }
     }
 }
 
-/// The refusal of an offline purge while the state lock is held.
+/// List the snapshots as the daemon does, without it, as `quip env list
+/// --offline` and `quip doctor` do when no daemon runs. The journal is read
+/// read-only, with no schema step and no lock, so this changes nothing and
+/// works while a daemon runs too. Refused for a state directory without a
+/// binding or bound to other directories, and when its journal is missing or
+/// empty, since which snapshots its chats name is then unknown.
+pub fn list_offline(
+    paths: &RuntimePaths,
+    after: Option<EnvironmentId>,
+    limit: u16,
+) -> crate::Result<EnvironmentPage> {
+    if let Some(problem) = page_problem(limit) {
+        return Err(RuntimeError::State(problem.into()));
+    }
+    match binding::check(paths) {
+        BindingCheck::Bound => {}
+        BindingCheck::Absent => return Err(RuntimeError::State(NO_BINDING.into())),
+        BindingCheck::Mismatch(mismatch) => return Err(RuntimeError::BindingMismatch(mismatch)),
+        BindingCheck::Unusable(problem) => return Err(RuntimeError::State(problem)),
+    }
+    let database = paths.database();
+    let references = quip_store::read_environment_references(&database)
+        .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?
+        .ok_or_else(|| RuntimeError::State(NO_JOURNAL_LIST.into()))?;
+    let listing = list(&paths.state, &references, after, limit)?;
+    let holders = quip_store::read_environment_holders(&database, &listing.missing)
+        .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?;
+    Ok(listing.finish(holders))
+}
+
+/// Why a listing cannot use `limit`.
+fn page_problem(limit: u16) -> Option<&'static str> {
+    (limit == 0 || limit > MAX_ENVIRONMENT_PAGE)
+        .then_some("a snapshot page lists between 1 and 500 snapshots")
+}
+
+/// The refusal of an offline listing of a state directory no daemon bound.
+const NO_BINDING: &str = "this state directory has no binding yet; start the daemon normally";
+
+/// The refusal of an offline listing of a bound state directory whose
+/// journal is missing or empty.
+const NO_JOURNAL_LIST: &str = "this state directory has a binding but no journal, so the \
+     snapshots its chats name are unknown; restore journal.sqlite3 before listing them";
+
+/// A page of [`EnvironmentAction::List`] before the chats that name its
+/// missing snapshots are read.
+#[derive(Debug, PartialEq, Eq)]
+struct Listing {
+    items: Vec<EnvironmentSummary>,
+    next: Option<EnvironmentId>,
+    /// The snapshots on the page that chats name but whose file is gone.
+    missing: Vec<EnvironmentId>,
+}
+
+impl Listing {
+    /// The page, with `holders` from `environment_holders` of `missing`.
+    fn finish(self, holders: Vec<(EnvironmentId, SessionId)>) -> EnvironmentPage {
+        EnvironmentPage {
+            items: self.items,
+            next: self.next,
+            missing: holders
+                .into_iter()
+                .map(|(environment, session_id)| MissingSnapshot {
+                    session_id,
+                    environment,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// List `<state>/environments` after `after`: the snapshot files, which are
+/// private regular files of this user named `<id>.json` as the store names
+/// them, with their size and time from their metadata and the counts of
+/// `references`, and the snapshots that chats that are not deleted name but
+/// whose file is gone. Up to `limit` snapshots, in ID order. A snapshot whose
+/// entry is something else, such as a link, is neither listed nor missing,
+/// and so are other names. A missing directory holds no file; one that is
+/// not private to this user is refused.
+fn list(
+    state: &Path,
+    references: &BTreeMap<EnvironmentId, EnvironmentReferences>,
+    after: Option<EnvironmentId>,
+    limit: u16,
+) -> crate::Result<Listing> {
+    let directory = state.join("environments");
+    // `None` marks an entry with a snapshot's name that is not a snapshot
+    // file: it is neither listed nor missing.
+    let mut present = BTreeMap::<EnvironmentId, Option<Metadata>>::new();
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() && private(&metadata) => {
+            for entry in fs::read_dir(&directory)? {
+                let name = entry?.file_name();
+                let Some(Stale::Snapshot(id)) = name.to_str().and_then(parse_name) else {
+                    continue;
+                };
+                let file = match fs::symlink_metadata(directory.join(&name)) {
+                    Ok(metadata) => (metadata.is_file() && private(&metadata)).then_some(metadata),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                present.insert(id, file);
+            }
+        }
+        Ok(_) => {
+            return Err(RuntimeError::State(
+                "environment storage must be private and owned by this user".into(),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let named = references
+        .iter()
+        .filter(|(id, counts)| counts.sessions > 0 && !present.contains_key(id))
+        .map(|(id, _)| *id);
+    let ids: BTreeSet<EnvironmentId> = present
+        .iter()
+        .filter(|(_, file)| file.is_some())
+        .map(|(id, _)| *id)
+        .chain(named)
+        .collect();
+    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let mut remaining = ids.range((start, Bound::Unbounded));
+    let mut listing = Listing {
+        items: Vec::new(),
+        next: None,
+        missing: Vec::new(),
+    };
+    for id in remaining.by_ref().take(usize::from(limit)) {
+        let counts = references.get(id).copied().unwrap_or_default();
+        match present.get(id) {
+            Some(Some(metadata)) => listing.items.push(EnvironmentSummary {
+                id: *id,
+                bytes: metadata.len(),
+                modified_at: metadata.modified().map_or(0, millis),
+                sessions: counts.sessions,
+                root_sessions: counts.roots,
+                archived_sessions: counts.archived_sessions,
+            }),
+            _ => listing.missing.push(*id),
+        }
+        listing.next = Some(*id);
+    }
+    if remaining.next().is_none() {
+        listing.next = None;
+    }
+    Ok(listing)
+}
+
+/// Milliseconds since the Unix epoch, 0 for a time before it.
+fn millis(time: SystemTime) -> TimestampMs {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
 /// The refusal of an offline purge of a bound state directory whose journal
 /// is missing or empty.
 const NO_JOURNAL: &str = "this state directory has a binding but no journal, so the snapshots \
      its chats name are unknown; restore journal.sqlite3 before purging";
 
+/// The refusal of an offline purge while the state lock is held.
 const OFFLINE_BUSY: &str = "another Quip process, such as its daemon, owns this state directory; \
      while the daemon runs, purge without --offline";
 

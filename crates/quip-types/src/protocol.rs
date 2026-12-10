@@ -654,6 +654,7 @@ pub enum ServerResult {
     Mailbox(MailboxCursor),
     // env-robustness
     EnvironmentPurge(PurgeReport),
+    EnvironmentList(EnvironmentPage),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

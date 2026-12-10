@@ -32,7 +32,7 @@ pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use compact::checkpoint_payload;
 pub use environment_binding::{
-    AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences,
+    AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences, read_environment_holders,
     read_environment_references, sessions_under, worktrees_under,
 };
 pub use error::{Result, StoreError};

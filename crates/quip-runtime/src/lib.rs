@@ -75,7 +75,7 @@ pub use browser::LightpandaConfig;
 pub use client::{Client, proxy_rpc, refused_unread};
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
-pub use environment_purge::purge_offline;
+pub use environment_purge::{list_offline, purge_offline};
 #[cfg(feature = "server")]
 pub use execution::ExecutionConfig;
 pub use lifecycle::read_shutdown_receipt;

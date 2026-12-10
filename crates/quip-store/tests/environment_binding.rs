@@ -1200,8 +1200,10 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
     let expected = BTreeMap::from([
         (
             fixture.environment,
+            // The root chat and its research agent.
             EnvironmentReferences {
                 sessions: 2,
+                roots: 1,
                 archived_sessions: 0,
             },
         ),
@@ -1209,6 +1211,7 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
             deleted_snapshot,
             EnvironmentReferences {
                 sessions: 0,
+                roots: 0,
                 archived_sessions: 2,
             },
         ),
@@ -1240,12 +1243,102 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
 }
 
 #[test]
+fn the_chats_to_refresh_for_a_snapshot_leave_out_agents_below_a_chat_that_names_it() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    let snapshot = fixture.environment;
+    let research = fixture.spawn(root, AgentWorkspace::Research);
+    let below = fixture.spawn(research.id, AgentWorkspace::Shared);
+    let CommandResult::Session(other) = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: PROJECT.into(),
+                name: "Same snapshot".into(),
+                environment: Some(snapshot),
+            }),
+            3,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected a session");
+    };
+    let unrelated = EnvironmentId::new();
+    let holders = |fixture: &Fixture, environments: &[EnvironmentId]| {
+        let holders = fixture.store.environment_holders(environments).unwrap();
+        // An offline listing reads the same from the journal file.
+        assert_eq!(
+            quip_store::read_environment_holders(&fixture.path, environments).unwrap(),
+            holders
+        );
+        holders
+    };
+    // Refreshing the root rebinds its agents, so only the two root chats
+    // are named.
+    assert_eq!(
+        holders(&fixture, &[snapshot, unrelated]),
+        sorted(vec![root, other.id])
+            .into_iter()
+            .map(|id| (snapshot, id))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(holders(&fixture, &[]), []);
+    assert_eq!(holders(&fixture, &[unrelated]), []);
+
+    // An agent refreshed on its own leads its snapshot. The agent below it
+    // still shares the root's snapshot, and a refresh of the root reaches
+    // it through its parent.
+    let diverged = EnvironmentId::new();
+    fixture
+        .refresh(research.id, diverged, None, false, 4)
+        .unwrap();
+    let mut expected = vec![
+        (snapshot, root),
+        (snapshot, other.id),
+        (diverged, research.id),
+    ];
+    expected.sort();
+    assert_eq!(holders(&fixture, &[diverged, snapshot]), expected);
+    assert_eq!(fixture.get(below.id).environment, Some(snapshot));
+
+    // A deleted chat is never one to refresh and covers nobody: with the
+    // root marked deleted, the agent below the research agent leads.
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET archived = 1 WHERE id = ?1",
+            [root.to_string()],
+        )
+        .unwrap();
+    let mut expected = vec![(snapshot, other.id), (snapshot, below.id)];
+    expected.sort();
+    assert_eq!(holders(&fixture, &[snapshot]), expected);
+    let references = fixture.store.environment_references().unwrap();
+    assert_eq!(
+        references[&snapshot],
+        EnvironmentReferences {
+            sessions: 2,
+            roots: 1,
+            archived_sessions: 1,
+        }
+    );
+}
+
+#[test]
 fn a_missing_or_empty_journal_is_absent_and_a_newer_one_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("journal.sqlite3");
     assert_eq!(
         quip_store::read_environment_references(&path).unwrap(),
         None
+    );
+    assert_eq!(
+        quip_store::read_environment_holders(&path, &[EnvironmentId::new()]).unwrap(),
+        []
     );
     assert!(!path.exists());
     std::fs::write(&path, b"").unwrap();

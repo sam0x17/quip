@@ -58,3 +58,70 @@ fn a_purge_request_and_its_report_carry_ids_and_counts_only() {
     assert_eq!(decoded, report);
     assert_eq!(MIN_PURGE_GRACE_MS, 300_000);
 }
+
+#[test]
+fn a_listing_request_and_its_page_carry_ids_sizes_times_and_counts_only() {
+    let after = EnvironmentId::new();
+    let action = ClientAction::Environments(EnvironmentAction::List {
+        after: Some(after),
+        limit: MAX_ENVIRONMENT_PAGE,
+    });
+    let value = serde_json::to_value(&action).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "type": "environments",
+            "data": {"type": "list", "data": {"after": after, "limit": 500}},
+        })
+    );
+    let ClientAction::Environments(decoded) = serde_json::from_value(value).unwrap() else {
+        panic!("expected an environments action");
+    };
+    assert_eq!(
+        decoded,
+        EnvironmentAction::List {
+            after: Some(after),
+            limit: 500
+        }
+    );
+
+    let (listed, gone, chat) = (EnvironmentId::new(), EnvironmentId::new(), SessionId::new());
+    let page = EnvironmentPage {
+        items: vec![EnvironmentSummary {
+            id: listed,
+            bytes: 1024,
+            modified_at: 1_700_000_000_000,
+            sessions: 3,
+            root_sessions: 1,
+            archived_sessions: 2,
+        }],
+        next: Some(listed),
+        missing: vec![MissingSnapshot {
+            session_id: chat,
+            environment: gone,
+        }],
+    };
+    let value = serde_json::to_value(ServerResult::EnvironmentList(page.clone())).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "type": "environment_list",
+            "data": {
+                "items": [{
+                    "id": listed,
+                    "bytes": 1024,
+                    "modified_at": 1_700_000_000_000_u64,
+                    "sessions": 3,
+                    "root_sessions": 1,
+                    "archived_sessions": 2,
+                }],
+                "next": listed,
+                "missing": [{"session_id": chat, "environment": gone}],
+            },
+        })
+    );
+    let ServerResult::EnvironmentList(decoded) = serde_json::from_value(value).unwrap() else {
+        panic!("expected a snapshot page");
+    };
+    assert_eq!(decoded, page);
+}

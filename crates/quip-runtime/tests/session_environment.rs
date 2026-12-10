@@ -1,8 +1,9 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
 //! Environment bindings over IPC: the requests that change a chat's snapshot
-//! or directory are checked by the daemon before they reach the journal, and
-//! a purge deletes only the snapshots no chat names.
+//! or directory are checked by the daemon before they reach the journal, a
+//! purge deletes only the snapshots no chat names, and a listing pages the
+//! snapshot files and names the chats whose snapshot is gone.
 
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, serve};
 use quip_types::*;
@@ -691,5 +692,145 @@ async fn a_purge_deletes_only_old_snapshots_that_no_chat_names() {
             deleted: Vec::new(),
             ..expected(false)
         }
+    );
+}
+
+async fn list(
+    client: &mut Client,
+    after: Option<EnvironmentId>,
+    limit: u16,
+) -> std::result::Result<EnvironmentPage, ProtocolError> {
+    match bounded(
+        client.request(ClientAction::Environments(EnvironmentAction::List {
+            after,
+            limit,
+        })),
+    )
+    .await
+    {
+        Ok(ServerResult::EnvironmentList(page)) => Ok(page),
+        Ok(other) => panic!("expected a snapshot page, got {other:?}"),
+        Err(RuntimeError::Remote(error)) => Err(error),
+        Err(error) => panic!("request failed: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn a_listing_pages_the_snapshots_by_id_and_names_the_chats_whose_snapshot_is_gone() {
+    let fixture = Fixture::new();
+    let (_daemon, mut client) = fixture.start().await;
+    let store = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let directory = fixture.paths.state.join("environments");
+    let snapshot = |id: EnvironmentId| directory.join(format!("{id}.json"));
+    let marker = format!("listing-marker-{}", SessionId::new());
+    let cwd = fixture.cwd();
+    let live = create(&fixture, &mut client, &cwd).await;
+    let gone = create(&fixture, &mut client, &cwd).await;
+    fs::remove_file(snapshot(gone.environment.unwrap())).unwrap();
+    let deleted = create(&fixture, &mut client, &cwd).await;
+    execute(
+        &mut client,
+        Command::ArchiveSession {
+            session_id: deleted.id,
+            expected_revision: deleted.metadata_revision,
+        },
+    )
+    .await
+    .unwrap();
+    // A refresh leaves the previous snapshot named by no chat; the new one
+    // holds a value that no reply may carry.
+    let refreshed = create(&fixture, &mut client, &cwd).await;
+    let previous = refreshed.environment.unwrap();
+    let current = store
+        .save([(OsString::from("LISTING_SECRET"), OsString::from(&marker))])
+        .unwrap();
+    change(&mut client, &refresh(&refreshed, current, None))
+        .await
+        .unwrap();
+    let before = last_event(&mut client).await;
+
+    for limit in [0, MAX_ENVIRONMENT_PAGE + 1] {
+        let error = list(&mut client, None, limit).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            error.message,
+            "a snapshot page lists between 1 and 500 snapshots"
+        );
+    }
+    let mut ids = [
+        live.environment.unwrap(),
+        gone.environment.unwrap(),
+        deleted.environment.unwrap(),
+        previous,
+        current,
+    ];
+    ids.sort();
+    let whole = list(&mut client, None, MAX_ENVIRONMENT_PAGE).await.unwrap();
+    assert_eq!(whole.next, None);
+    assert_eq!(
+        whole.missing,
+        [MissingSnapshot {
+            session_id: gone.id,
+            environment: gone.environment.unwrap(),
+        }]
+    );
+    let listed: Vec<_> = whole.items.iter().map(|item| item.id).collect();
+    let files: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| *id != gone.environment.unwrap())
+        .collect();
+    assert_eq!(listed, files);
+    let item = |id: EnvironmentId| whole.items.iter().find(|item| item.id == id).unwrap();
+    let counts = |id| {
+        let item = item(id);
+        (item.sessions, item.root_sessions, item.archived_sessions)
+    };
+    assert_eq!(counts(live.environment.unwrap()), (1, 1, 0));
+    assert_eq!(counts(deleted.environment.unwrap()), (0, 0, 1));
+    assert_eq!(counts(previous), (0, 0, 0));
+    assert_eq!(counts(current), (1, 1, 0));
+    let metadata = fs::metadata(snapshot(current)).unwrap();
+    assert_eq!(item(current).bytes, metadata.len());
+    let modified = metadata
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(item(current).modified_at, modified);
+
+    // Pages of two cover the same snapshots, each after the last.
+    let mut paged = Vec::new();
+    let mut missing = Vec::new();
+    let mut after = None;
+    loop {
+        let page = list(&mut client, after, 2).await.unwrap();
+        assert!(page.items.len() + page.missing.len() <= 2);
+        paged.extend(page.items.iter().map(|item| item.id));
+        missing.extend(page.missing);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(paged, files);
+    assert_eq!(missing, whole.missing);
+    // A listing writes nothing to the journal and opens no snapshot.
+    assert_eq!(last_event(&mut client).await, before);
+    let reply = serde_json::to_string(&whole).unwrap();
+    assert!(!reply.contains(&marker) && !reply.contains("LISTING_SECRET"));
+
+    // A connection bound to an ephemeral chat lists the same store.
+    let open =
+        EnvironmentStore::create_session(&fixture.paths.state, fixture.directory.path(), true)
+            .unwrap();
+    let mut ephemeral = Client::connect(&fixture.paths).await.unwrap();
+    bounded(ephemeral.request(open)).await.unwrap();
+    assert_eq!(
+        list(&mut ephemeral, None, MAX_ENVIRONMENT_PAGE)
+            .await
+            .unwrap(),
+        whole
     );
 }

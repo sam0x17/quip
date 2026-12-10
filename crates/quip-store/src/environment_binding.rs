@@ -20,7 +20,10 @@ use std::{collections::BTreeMap, path::Path};
 /// How many chats name one environment snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EnvironmentReferences {
+    /// Chats that are not deleted, agent chats included.
     pub sessions: u32,
+    /// Of `sessions`, the root chats: those that are not agent chats.
+    pub roots: u32,
     pub archived_sessions: u32,
 }
 
@@ -51,26 +54,111 @@ pub fn read_environment_references(
 
 fn references(c: &Connection) -> Result<BTreeMap<EnvironmentId, EnvironmentReferences>> {
     let mut statement = c.prepare(
-        "SELECT json_extract(record, '$.environment'), archived FROM sessions
+        "SELECT json_extract(record, '$.environment'), archived, parent_id IS NULL FROM sessions
          WHERE json_extract(record, '$.environment') IS NOT NULL",
     )?;
     let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
     })?;
     let mut references = BTreeMap::<_, EnvironmentReferences>::new();
     for row in rows {
-        let (id, archived) = row?;
-        let id = id
-            .parse()
-            .map_err(|_| StoreError::Corrupt("invalid environment ID".into()))?;
-        let counts = references.entry(id).or_default();
+        let (id, archived, root) = row?;
+        let counts = references.entry(environment_id(&id)?).or_default();
         if archived {
             counts.archived_sessions = counts.archived_sessions.saturating_add(1);
         } else {
             counts.sessions = counts.sessions.saturating_add(1);
+            if root {
+                counts.roots = counts.roots.saturating_add(1);
+            }
         }
     }
     Ok(references)
+}
+
+fn environment_id(text: &str) -> Result<EnvironmentId> {
+    text.parse()
+        .map_err(|_| StoreError::Corrupt("invalid environment ID".into()))
+}
+
+impl Store {
+    /// For each of `environments`, the chats to refresh so that every chat
+    /// naming it that is not deleted is bound again: those that name it and
+    /// have no ancestor that is not deleted and names it too. A refresh with
+    /// descendants rebinds the agent chats below such an ancestor that still
+    /// share its snapshot, so they are left out. The pairs are in snapshot,
+    /// then chat ID order. Read-only, like [`Self::environment_references`].
+    pub fn environment_holders(
+        &self,
+        environments: &[EnvironmentId],
+    ) -> Result<Vec<(EnvironmentId, SessionId)>> {
+        holders(&self.connection, environments)
+    }
+}
+
+/// [`Store::environment_holders`] of the journal at `database`, opened
+/// read-only without a schema step, as [`read_environment_references`] does.
+/// A missing or empty journal has none.
+pub fn read_environment_holders(
+    database: &Path,
+    environments: &[EnvironmentId],
+) -> Result<Vec<(EnvironmentId, SessionId)>> {
+    match read_only(database)? {
+        Some((c, _)) => holders(&c, environments),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn holders(
+    c: &Connection,
+    environments: &[EnvironmentId],
+) -> Result<Vec<(EnvironmentId, SessionId)>> {
+    if environments.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `up` pairs each named chat with each of its ancestors. `UNION` drops
+    // repeated rows, so a damaged parent chain that loops still ends.
+    let mut statement = c.prepare(
+        "WITH RECURSIVE
+             named(id, environment) AS (
+                 SELECT id, json_extract(record, '$.environment') FROM sessions
+                 WHERE archived = 0 AND json_extract(record, '$.environment')
+                     IN (SELECT value FROM json_each(?1))
+             ),
+             up(start, environment, ancestor) AS (
+                 SELECT n.id, n.environment, s.parent_id
+                 FROM named n JOIN sessions s ON s.id = n.id
+                 WHERE s.parent_id IS NOT NULL
+                 UNION
+                 SELECT up.start, up.environment, p.parent_id
+                 FROM up JOIN sessions p ON p.id = up.ancestor
+                 WHERE p.parent_id IS NOT NULL
+             )
+         SELECT environment, id FROM named n WHERE NOT EXISTS (
+             SELECT 1 FROM up JOIN named a
+                 ON a.id = up.ancestor AND a.environment = up.environment
+             WHERE up.start = n.id
+         )",
+    )?;
+    let wanted = serde_json::to_string(environments)
+        .map_err(|_| StoreError::Invalid("invalid environment ID".into()))?;
+    let rows = statement.query_map([wanted], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut holders = Vec::new();
+    for row in rows {
+        let (environment, session) = row?;
+        let session = session
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid session ID".into()))?;
+        holders.push((environment_id(&environment)?, session));
+    }
+    holders.sort_unstable();
+    Ok(holders)
 }
 
 /// A chat whose stored directory, directory override or agent worktree lies

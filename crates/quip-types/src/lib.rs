@@ -48,8 +48,8 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// `SessionDirectoryChanged` journal event, which an offline rebind writes
 /// when it moves chats (env-robustness ER11), the `SessionEnvironment`
 /// refresh and override action with typed error details (ER2), and the
-/// `Environments` snapshot purge (ER8). Its number is provisional until the
-/// branch merges.
+/// `Environments` snapshot purge (ER8) and listing (ER9). Its number is
+/// provisional until the branch merges.
 pub const PROTOCOL_VERSION: u32 = 5;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;

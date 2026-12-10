@@ -67,6 +67,7 @@ fn referenced(ids: &[EnvironmentId]) -> BTreeMap<EnvironmentId, EnvironmentRefer
                 *id,
                 EnvironmentReferences {
                     sessions: 1,
+                    roots: 1,
                     archived_sessions: 0,
                 },
             )
@@ -549,4 +550,256 @@ fn an_offline_purge_without_the_journal_deletes_nothing() {
         }
     );
     assert_eq!(fixture.names(), [format!("{named}.json")]);
+}
+
+/// `count` new snapshot IDs in ascending order.
+fn ordered(count: usize) -> Vec<EnvironmentId> {
+    let mut ids: Vec<_> = (0..count).map(|_| EnvironmentId::new()).collect();
+    ids.sort();
+    ids
+}
+
+fn counts(sessions: u32, roots: u32, archived_sessions: u32) -> EnvironmentReferences {
+    EnvironmentReferences {
+        sessions,
+        roots,
+        archived_sessions,
+    }
+}
+
+#[test]
+fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id() {
+    let fixture = Fixture::new();
+    let ids = ordered(6);
+    let at = |millis: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
+    // 0: a file two chats and a deleted one name; 1: named, file gone;
+    // 2: a file nothing names; 3: only a deleted chat names it, file gone;
+    // 4: named, but not a private file; 5: a file dated in the future.
+    let named = fixture.file(&format!("{}.json", ids[0]), at(1_700_000_000_123));
+    let contents = br#"{"version":1,"variables":[]}"#;
+    fs::write(&named, contents).unwrap();
+    touch(&named, at(1_700_000_000_123));
+    fixture.file(&format!("{}.json", ids[2]), at(1_700_000_100_000));
+    let shared = fixture.file(&format!("{}.json", ids[4]), at(1_700_000_000_000));
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+    let future = SystemTime::now() + 2 * HOUR;
+    fixture.file(&format!("{}.json", ids[5]), future);
+    // Never listed: temporary files, other names, links and directories.
+    fixture.file(&format!("{}.tmp", ids[1]), at(0));
+    fixture.file("notes.txt", at(0));
+    symlink(
+        &named,
+        fixture.path(&format!("{}.json", EnvironmentId::new())),
+    )
+    .unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.path(&format!("{}.json", EnvironmentId::new())))
+        .unwrap();
+    let references = BTreeMap::from([
+        (ids[0], counts(2, 1, 1)),
+        (ids[1], counts(1, 1, 0)),
+        (ids[3], counts(0, 0, 1)),
+        (ids[4], counts(1, 1, 0)),
+    ]);
+    let before = fixture.names();
+    let summary =
+        |id: EnvironmentId, bytes, modified_at, (sessions, roots, archived)| EnvironmentSummary {
+            id,
+            bytes,
+            modified_at,
+            sessions,
+            root_sessions: roots,
+            archived_sessions: archived,
+        };
+    let first = summary(ids[0], contents.len() as u64, 1_700_000_000_123, (2, 1, 1));
+    let unnamed = summary(ids[2], 2, 1_700_000_100_000, (0, 0, 0));
+    let last = summary(ids[5], 2, millis(future), (0, 0, 0));
+
+    assert_eq!(
+        list(&fixture.state, &references, None, 2).unwrap(),
+        Listing {
+            items: vec![first.clone()],
+            next: Some(ids[1]),
+            missing: vec![ids[1]],
+        }
+    );
+    assert_eq!(
+        list(&fixture.state, &references, Some(ids[1]), 2).unwrap(),
+        Listing {
+            items: vec![unnamed.clone(), last.clone()],
+            next: None,
+            missing: Vec::new(),
+        }
+    );
+    // A page that ends exactly at the last snapshot has no next one.
+    let whole = list(&fixture.state, &references, None, MAX_ENVIRONMENT_PAGE).unwrap();
+    assert_eq!(
+        whole,
+        Listing {
+            items: vec![first, unnamed, last.clone()],
+            next: None,
+            missing: vec![ids[1]],
+        }
+    );
+    assert_eq!(list(&fixture.state, &references, None, 4).unwrap(), whole);
+    assert_eq!(
+        list(&fixture.state, &references, Some(ids[4]), 1).unwrap(),
+        Listing {
+            items: vec![last],
+            next: None,
+            missing: Vec::new(),
+        }
+    );
+    // The cursor need not be a listed snapshot.
+    assert_eq!(
+        list(&fixture.state, &references, Some(ids[5]), 1).unwrap(),
+        Listing {
+            items: Vec::new(),
+            next: None,
+            missing: Vec::new(),
+        }
+    );
+    // Listing reads metadata only and changes nothing.
+    assert_eq!(fixture.names(), before);
+    let chat = SessionId::new();
+    assert_eq!(
+        Listing {
+            items: Vec::new(),
+            next: None,
+            missing: vec![ids[1]],
+        }
+        .finish(vec![(ids[1], chat)]),
+        EnvironmentPage {
+            items: Vec::new(),
+            next: None,
+            missing: vec![MissingSnapshot {
+                session_id: chat,
+                environment: ids[1],
+            }],
+        }
+    );
+}
+
+#[test]
+fn a_listing_of_a_missing_store_has_only_missing_snapshots_and_a_shared_one_is_refused() {
+    let fixture = Fixture::new();
+    let directory = fixture.state.join("environments");
+    fs::remove_dir(&directory).unwrap();
+    let named = EnvironmentId::new();
+    let references = BTreeMap::from([(named, counts(1, 1, 0))]);
+    assert_eq!(
+        list(&fixture.state, &references, None, 10).unwrap(),
+        Listing {
+            items: Vec::new(),
+            next: None,
+            missing: vec![named],
+        }
+    );
+    assert!(!directory.exists());
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&directory)
+        .unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        list(&fixture.state, &references, None, 10)
+            .unwrap_err()
+            .to_string(),
+        "environment storage must be private and owned by this user"
+    );
+}
+
+#[test]
+fn a_page_lists_between_one_and_five_hundred_snapshots() {
+    assert!(page_problem(0).is_some());
+    assert_eq!(page_problem(1), None);
+    assert_eq!(page_problem(MAX_ENVIRONMENT_PAGE), None);
+    assert!(page_problem(MAX_ENVIRONMENT_PAGE + 1).is_some());
+}
+
+#[test]
+fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
+    let fixture = Fixture::new();
+    let root = fixture.state.parent().unwrap().to_owned();
+    let paths = RuntimePaths::new(&fixture.state, root.join("config")).unwrap();
+    let error = list_offline(&paths, None, 10).unwrap_err();
+    assert_eq!(error.to_string(), NO_BINDING);
+    assert!(!fixture.state.join("daemon.lock").exists());
+    assert!(!root.join("config").exists());
+
+    fs::remove_dir(fixture.state.join("environments")).unwrap();
+    let daemon = StateGuard::acquire(&paths).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.state.join("environments"))
+        .unwrap();
+    let database = daemon.paths.database();
+    // Bound, but with no journal yet: which snapshots chats name is unknown.
+    assert_eq!(
+        list_offline(&paths, None, 10).unwrap_err().to_string(),
+        NO_JOURNAL_LIST
+    );
+    let ids = ordered(2);
+    let (kept, gone) = (ids[0], ids[1]);
+    fixture.file(&format!("{kept}.json"), SystemTime::now());
+    let mut store = quip_store::Store::open(&database).unwrap();
+    let mut chats = Vec::new();
+    for environment in [kept, gone, gone] {
+        let CommandResult::Session(chat) = store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/".into(),
+                    name: String::new(),
+                    environment: Some(environment),
+                }),
+                1,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected a chat");
+        };
+        chats.push(chat.id);
+    }
+    drop(store);
+    let journal = fs::read(&database).unwrap();
+    let before = fixture.names();
+    let mut missing: Vec<_> = chats[1..]
+        .iter()
+        .map(|session_id| MissingSnapshot {
+            session_id: *session_id,
+            environment: gone,
+        })
+        .collect();
+    missing.sort();
+    // The daemon still holds the state lock: a listing reads past it.
+    let page = list_offline(&paths, None, 10).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, kept);
+    assert_eq!(
+        (page.items[0].sessions, page.items[0].root_sessions),
+        (1, 1)
+    );
+    assert_eq!(page.missing, missing);
+    assert_eq!(page.next, None);
+    let first = list_offline(&paths, None, 1).unwrap();
+    assert_eq!((first.items.len(), first.next), (1, Some(kept)));
+    assert!(first.missing.is_empty());
+    assert_eq!(
+        list_offline(&paths, Some(kept), 1).unwrap().missing,
+        missing
+    );
+    assert!(list_offline(&paths, None, 0).is_err());
+    drop(daemon);
+    assert_eq!(fs::read(&database).unwrap(), journal);
+    assert_eq!(fixture.names(), before);
+    let elsewhere = RuntimePaths::new(&fixture.state, root.join("other-config")).unwrap();
+    assert!(matches!(
+        list_offline(&elsewhere, None, 10),
+        Err(RuntimeError::BindingMismatch(_))
+    ));
 }

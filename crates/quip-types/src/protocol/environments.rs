@@ -2,7 +2,7 @@
 //! opposed to one chat's binding. Every type here holds IDs and counts only,
 //! never a variable's name or value.
 
-use crate::EnvironmentId;
+use crate::{EnvironmentId, SessionId, TimestampMs};
 use serde::{Deserialize, Serialize};
 
 /// The shortest grace period a purge accepts: a snapshot a client wrote less
@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const MIN_PURGE_GRACE_MS: u64 = 5 * 60 * 1000;
 /// The grace period clients use when none is given.
 pub const DEFAULT_PURGE_GRACE_MS: u64 = 60 * 60 * 1000;
+/// The most snapshots one [`EnvironmentAction::List`] page covers.
+pub const MAX_ENVIRONMENT_PAGE: u16 = 500;
 
 /// `ClientAction::Environments`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +24,14 @@ pub enum EnvironmentAction {
     /// capture go too, after the same grace period. `dry_run` deletes
     /// nothing and reports what would go.
     Purge { grace_ms: u64, dry_run: bool },
+    /// List the snapshots in ID order after `after`, at most `limit` of
+    /// them, from 1 to [`MAX_ENVIRONMENT_PAGE`]: the snapshot files, and the
+    /// snapshots that chats name but whose file is gone. Files are never
+    /// opened.
+    List {
+        after: Option<EnvironmentId>,
+        limit: u16,
+    },
 }
 
 /// What a purge deleted, or with `dry_run` would delete, and what it kept.
@@ -45,4 +55,45 @@ pub struct PurgeReport {
     /// again or deleted, such as a file made immutable. They are kept, and
     /// the purge went on with the others; a later purge tries them again.
     pub failed: u32,
+}
+
+/// One page of [`EnvironmentAction::List`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentPage {
+    /// The snapshot files on this page, in ID order: private regular files
+    /// of this user named as the store names snapshots. Other entries are
+    /// not listed.
+    pub items: Vec<EnvironmentSummary>,
+    /// The last snapshot ID on this page when more follow; the next page
+    /// starts after it.
+    pub next: Option<EnvironmentId>,
+    /// For each snapshot on this page that chats name but whose file is
+    /// gone, the chats to refresh: each chat naming it that is not deleted
+    /// and has no ancestor that names it too, since refreshing that
+    /// ancestor rebinds the agent chats below it. In snapshot, then chat ID
+    /// order. A snapshot only deleted chats name is not listed.
+    pub missing: Vec<MissingSnapshot>,
+}
+
+/// One snapshot file, from its metadata alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentSummary {
+    pub id: EnvironmentId,
+    pub bytes: u64,
+    /// When the file was last modified.
+    pub modified_at: TimestampMs,
+    /// Chats that name the snapshot and are not deleted, agent chats
+    /// included.
+    pub sessions: u32,
+    /// Of `sessions`, the root chats, which are not agent chats.
+    pub root_sessions: u32,
+    /// Deleted chats that name the snapshot. They keep it from a purge.
+    pub archived_sessions: u32,
+}
+
+/// A chat whose environment snapshot file is gone.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MissingSnapshot {
+    pub session_id: SessionId,
+    pub environment: EnvironmentId,
 }
