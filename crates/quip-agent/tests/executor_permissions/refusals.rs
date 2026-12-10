@@ -130,6 +130,14 @@ async fn refusals_name_the_capability_and_its_source() {
              appears in your tool list.",
         ),
         settings(
+            READ_ONLY,
+            ("bash", json!({"command": "touch ran"})),
+            "shell",
+            "Shell commands and file writes are turned off in Quip's agent permissions. The \
+             user can turn them on at any time in /settings, under Agent permissions and \
+             coordination; bash then appears in your tool list.",
+        ),
+        settings(
             NO_SPAWN,
             ("agent_spawn", json!({"objective": "Inspect the fixture."})),
             "spawn",
@@ -214,8 +222,8 @@ async fn the_most_deliberate_restriction_names_a_refusal() {
             AgentPermissions::RESEARCH,
             true,
             "workspace",
-            "This agent works in a read-only research workspace, so shell commands are not \
-             available.",
+            "This agent works in a read-only research workspace, so shell commands and file \
+             writes are not available.",
         ),
         (
             NO_SHELL,

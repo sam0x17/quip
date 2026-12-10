@@ -45,8 +45,19 @@ impl Cause {
 /// The error result of a call to `tool`, which needs `capability`, refused
 /// for `cause` before it did anything.
 pub fn permission_refusal(tool: &str, capability: AgentCapability, cause: &Cause) -> ToolResult {
+    permission_refusal_with(refusal_text(tool, &[capability], cause), capability, cause)
+}
+
+/// A refusal with a `text` of its own, recorded like [`permission_refusal`]:
+/// for one decided outside the executor, such as the runtime's refusal of a
+/// spawn whose permissions exceed the spawner's.
+pub fn permission_refusal_with(
+    text: impl Into<String>,
+    capability: AgentCapability,
+    cause: &Cause,
+) -> ToolResult {
     not_started(
-        refusal_text(tool, capability, cause),
+        text.into(),
         json!({"capability": capability, "source": cause.key()}),
     )
 }
@@ -67,14 +78,33 @@ fn not_started(text: String, denied: Value) -> ToolResult {
 /// Where the user changes the agent permissions.
 const WHERE: &str = "in /settings, under Agent permissions and coordination";
 
-fn refusal_text(tool: &str, capability: AgentCapability, cause: &Cause) -> String {
-    let (subject, verb, pronoun) = match capability {
+/// The words for a call to `tool` refused for `cause`, which excludes the
+/// call's `excluded` needs, at least one. It names them all, so turning on
+/// what it names is enough for the tool to return.
+fn refusal_text(tool: &str, excluded: &[AgentCapability], cause: &Cause) -> String {
+    let phrase = |capability| match capability {
         AgentCapability::FileRead => ("Reading files", "is", "it"),
         AgentCapability::FileWrite => ("File writes", "are", "them"),
         AgentCapability::Shell => ("Shell commands", "are", "them"),
         AgentCapability::Browser => ("Browser tools", "are", "them"),
         AgentCapability::Spawn => ("Starting sub-agents", "is", "it"),
         AgentCapability::FullAccess => ("MCP and extension tools", "are", "them"),
+    };
+    let capability = excluded[0];
+    let (subject, verb, pronoun) = match excluded {
+        [one] => {
+            let (subject, verb, pronoun) = phrase(*one);
+            (subject.to_owned(), verb, pronoun)
+        }
+        [first, rest @ .., last] => {
+            let mut subject = phrase(*first).0.to_owned();
+            for need in rest {
+                subject = format!("{subject}, {}", lower_first(phrase(*need).0));
+            }
+            let subject = format!("{subject} and {}", lower_first(phrase(*last).0));
+            (subject, "are", "them")
+        }
+        [] => unreachable!("a refusal excludes at least one need"),
     };
     // A redirect can restart a finished child, so it needs sub-agents; the
     // tool itself stays in the list for other kinds of mail.
@@ -83,7 +113,7 @@ fn refusal_text(tool: &str, capability: AgentCapability, cause: &Cause) -> Strin
         Cause::SettingsUnreadable(keys) => settings_unreadable(keys),
         Cause::Workspace => format!(
             "This agent works in a read-only research workspace, so {} {verb} not available.",
-            lower_first(subject)
+            lower_first(&subject)
         ),
         Cause::Assignment if redirect => "Redirecting a child can restart it, and starting \
              sub-agents is outside the permissions your parent gave you. Use kind update to \
@@ -216,11 +246,17 @@ impl Executor {
             (Cause::Settings, settings),
         ];
         for (cause, limit) in limits {
-            if let Some(limit) = limit
-                && let Some(&capability) = needs.iter().find(|need| !need.allowed_by(limit))
-            {
-                return Dispatch::Refuse(permission_refusal(name, capability, &cause));
-            }
+            let Some(limit) = limit else { continue };
+            let excluded: Vec<_> = needs
+                .iter()
+                .copied()
+                .filter(|need| !need.allowed_by(limit))
+                .collect();
+            let Some(&capability) = excluded.first() else {
+                continue;
+            };
+            let text = refusal_text(name, &excluded, &cause);
+            return Dispatch::Refuse(permission_refusal_with(text, capability, &cause));
         }
         match (ceiling, needs.first()) {
             (Some(Ceiling::Held { keys }), Some(&capability)) => {
@@ -237,7 +273,7 @@ mod tests {
 
     #[test]
     fn texts_name_the_cause_and_who_can_change_it() {
-        let text = |tool, capability, cause| refusal_text(tool, capability, &cause);
+        let text = |tool, capability, cause| refusal_text(tool, &[capability], &cause);
         assert_eq!(
             text("bash", AgentCapability::Shell, Cause::Settings),
             "Shell commands are turned off in Quip's agent permissions. The user can turn them \
@@ -297,6 +333,43 @@ mod tests {
             "MCP and extension tools"
         );
         assert_eq!(lower_first("Starting sub-agents"), "starting sub-agents");
+    }
+
+    /// When one cause excludes several of a call's needs, the text names
+    /// them all, so the change it asks for is enough.
+    #[test]
+    fn texts_name_every_need_the_cause_excludes() {
+        let both = [AgentCapability::Shell, AgentCapability::FileWrite];
+        assert_eq!(
+            refusal_text("bash", &both, &Cause::Settings),
+            "Shell commands and file writes are turned off in Quip's agent permissions. The \
+             user can turn them on at any time in /settings, under Agent permissions and \
+             coordination; bash then appears in your tool list."
+        );
+        assert_eq!(
+            refusal_text("git_worktree", &both, &Cause::Assignment),
+            "Shell commands and file writes are outside the permissions your parent gave you. \
+             Ask your parent with agent_send if you need them."
+        );
+        assert_eq!(
+            refusal_text("bash", &both, &Cause::Workspace),
+            "This agent works in a read-only research workspace, so shell commands and file \
+             writes are not available."
+        );
+        assert_eq!(
+            refusal_text(
+                "bash",
+                &[
+                    AgentCapability::FileRead,
+                    AgentCapability::Shell,
+                    AgentCapability::Spawn
+                ],
+                &Cause::Settings
+            ),
+            "Reading files, shell commands and starting sub-agents are turned off in Quip's \
+             agent permissions. The user can turn them on at any time in /settings, under Agent \
+             permissions and coordination; bash then appears in your tool list."
+        );
     }
 
     #[test]
