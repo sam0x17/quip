@@ -1612,7 +1612,7 @@ impl Worker {
             return Ok(());
         }
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
-        let (session, ephemeral) = match response {
+        let (mut session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
                 (session, ephemeral)
             }
@@ -1638,7 +1638,7 @@ impl Worker {
             self.pending_attach = None;
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
         }
-        if !ephemeral && !leaving_private && !self.directory_ready(&session).await {
+        if !ephemeral && !leaving_private && !self.directory_ready(&mut session).await {
             self.pending_attach = None;
             return Ok(());
         }

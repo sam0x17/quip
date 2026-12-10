@@ -319,7 +319,10 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         app.fullscreen = true;
         app.key(
-            key(KeyCode::Char('f'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            key(
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
             &tx,
         );
         assert!(app.search.is_some());

@@ -3021,3 +3021,77 @@ fn the_fallback_is_the_shown_chats_directory_then_the_process_cwd() {
     assert_eq!(directory::fallback_directory(None, Some(file)), None);
     assert_eq!(directory::fallback_directory(None, None), None);
 }
+
+#[tokio::test]
+async fn a_chat_whose_directory_is_back_drops_its_override_before_it_is_shown() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let overridden = |case: &DirectoryCase| SessionBinding {
+            environment_revision: 1,
+            environment_bound_at: 1,
+            environment_source: EnvironmentSource::Created,
+            cwd_override: Some(case.here.clone()),
+        };
+        let clears = |seen: &[ClientAction], id: SessionId| {
+            seen.iter()
+                .filter_map(|action| match action {
+                    ClientAction::SessionEnvironment(command) => Some(command.command.clone()),
+                    _ => None,
+                })
+                .inspect(|command| {
+                    assert!(matches!(command, Command::SetSessionCwdOverride {
+                        session_id, cwd: None, descendants: true, ..
+                    } if *session_id == id));
+                })
+                .count()
+        };
+        for conflict in [false, true] {
+            let mut case = directory_case(false).await;
+            std::fs::create_dir(&case.gone.cwd).unwrap();
+            {
+                let mut daemon = case.daemon.lock().unwrap();
+                daemon.chats[0].0.binding = Some(overridden(&case));
+                if conflict {
+                    daemon.refusals.push_back(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        "conflict: expected revision 1, current revision is 2",
+                    ));
+                }
+            }
+            case.worker.attach(case.gone.id).await.unwrap();
+            let updates = drain(&mut case.updates);
+            let seen = drain_seen(&mut case.seen);
+            assert_eq!(clears(&seen, case.gone.id), 1 + usize::from(conflict));
+            assert!(question(&updates).is_none());
+            assert_eq!(shown(&updates).unwrap().effective_cwd(), case.gone.cwd);
+            assert!(
+                notices(&updates).is_empty(),
+                "the override is dropped silently"
+            );
+        }
+
+        // Without an override nothing is sent, and a refusal is not reported.
+        let mut case = directory_case(false).await;
+        std::fs::create_dir(&case.gone.cwd).unwrap();
+        case.worker.attach(case.gone.id).await.unwrap();
+        assert_eq!(clears(&drain_seen(&mut case.seen), case.gone.id), 0);
+        let mut case = directory_case(false).await;
+        std::fs::create_dir(&case.gone.cwd).unwrap();
+        {
+            let mut daemon = case.daemon.lock().unwrap();
+            daemon.chats[0].0.binding = Some(overridden(&case));
+            daemon
+                .refusals
+                .push_back(ProtocolError::new(ErrorCode::InvalidRequest, "no"));
+        }
+        case.worker.attach(case.gone.id).await.unwrap();
+        let updates = drain(&mut case.updates);
+        assert_eq!(shown(&updates).unwrap().effective_cwd(), case.here);
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Update::Error { .. }))
+        );
+    })
+    .await
+    .unwrap();
+}

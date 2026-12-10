@@ -135,8 +135,12 @@ impl Worker {
     /// gone (Pi's `existsSync` test, so a regular file counts as existing)
     /// the user is asked instead, and the attach stops here. A chat the user
     /// just chose to continue is shown without asking.
-    pub(super) async fn directory_ready(&mut self, session: &Session) -> bool {
-        if self.directory.checked == Some(session.id) || Path::new(&session.cwd).exists() {
+    pub(super) async fn directory_ready(&mut self, session: &mut Session) -> bool {
+        if Path::new(&session.cwd).exists() {
+            self.clear_stale_override(session).await;
+            return true;
+        }
+        if self.directory.checked == Some(session.id) {
             return true;
         }
         let startup = self.attached.is_none();
@@ -166,10 +170,56 @@ impl Worker {
             .durable(ClientAction::GetSession { session_id: id })
             .await
         {
-            Ok(ServerResult::Session(session)) if session.id == id && !session.archived => {
-                self.directory_ready(&session).await
+            Ok(ServerResult::Session(mut session)) if session.id == id && !session.archived => {
+                self.directory_ready(&mut session).await
             }
             _ => true,
+        }
+    }
+
+    /// Pi asks only while the stored directory is missing, so once it exists
+    /// again the override chosen meanwhile is cleared, also for the agent
+    /// chats that share it, and the chat runs in its own directory again. A
+    /// chat changed by another client is read again and cleared once more
+    /// if its override is still set. Nothing is reported: a failure leaves
+    /// the override, and the chat is shown either way.
+    async fn clear_stale_override(&mut self, session: &mut Session) {
+        for _ in 0..2 {
+            if session
+                .binding
+                .as_ref()
+                .is_none_or(|binding| binding.cwd_override.is_none())
+            {
+                return;
+            }
+            let command = CommandRequest::new(Command::SetSessionCwdOverride {
+                session_id: session.id,
+                expected_revision: session.metadata_revision,
+                cwd: None,
+                descendants: true,
+            });
+            match self
+                .durable(ClientAction::SessionEnvironment(Box::new(command)))
+                .await
+            {
+                Ok(ServerResult::Command(receipt)) => {
+                    if let CommandResult::EnvironmentBound {
+                        session: cleared, ..
+                    } = receipt.result
+                        && cleared.id == session.id
+                    {
+                        *session = cleared;
+                    }
+                    return;
+                }
+                Err(TuiError::Runtime(RuntimeError::Remote(error))) if stale_revision(&error) => {
+                    match self.durable_session(session.id).await {
+                        Ok(current) if Path::new(&current.cwd).exists() => *session = current,
+                        _ => return,
+                    }
+                }
+                _ => return,
+            }
         }
     }
 
