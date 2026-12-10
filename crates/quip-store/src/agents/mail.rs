@@ -322,7 +322,7 @@ fn open_questions(
 }
 
 /// The questions `asker`'s own turns sent and still wait for, oldest first.
-const AWAITED_QUESTIONS: &str = concat!(
+pub(super) const AWAITED_QUESTIONS: &str = concat!(
     "SELECT json_quote(q.id) FROM mail q JOIN agent_mail qa ON qa.id = q.id
      WHERE q.sender = ?1 AND ",
     awaited!(),

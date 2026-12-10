@@ -441,7 +441,8 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
     drop(store);
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP INDEX runs_session_id; DROP INDEX runs_executing_id; DROP INDEX tools_run_id;",
+        "DROP INDEX runs_session_id; DROP INDEX runs_executing_id; DROP INDEX tools_run_id;
+         DROP INDEX mail_reply_to; DROP INDEX mail_sender;",
     )
     .unwrap();
     drop(db);
@@ -454,6 +455,17 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
     assert_eq!(store.list_run_tools(run.id, None, 1).unwrap(), [tool]);
     assert_eq!(store.list_executing_runs(None, 1).unwrap(), [run]);
     let db = Connection::open(&path).unwrap();
+    for index in ["mail_reply_to", "mail_sender"] {
+        assert!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                [index],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap(),
+            "{index} was not restored"
+        );
+    }
     for sql in [
         "EXPLAIN QUERY PLAN SELECT record FROM runs WHERE id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM runs INDEXED BY runs_session_id WHERE session_id = '' AND id > '' ORDER BY id LIMIT 1000",

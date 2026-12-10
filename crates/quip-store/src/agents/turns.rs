@@ -382,3 +382,97 @@ pub(crate) fn take_agent_wake(c: &Connection, id: SessionId) -> Result<Option<Ag
     }
     Ok(waits::wake_mail(c, id)?.map(|sequence| AgentTurnTrigger::Mailbox { sequence }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wake and open-question lookups run on every scheduler pass and turn
+    /// end. None of them may scan the append-only mail table.
+    #[test]
+    fn mail_lookups_search_indexes_instead_of_scanning_mail() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let blobs = crate::BlobStore::open(directory.path().join("blobs")).unwrap();
+        let mut store = Store::in_memory().unwrap();
+        let root = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: root,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/tmp".into(),
+                    name: "Plan".into(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap();
+        // Registering an agent creates the agent schema.
+        store
+            .execute_agent(
+                &AgentRequest {
+                    id: CommandId::new(),
+                    command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        id: SessionId::new(),
+                        parent_id: root,
+                        branch_id: BranchId::new(),
+                        parent_goal: None,
+                        name: "Child".into(),
+                        objective: "Plan the queries.".into(),
+                        model: None,
+                        permissions: AgentPermissions {
+                            files: AgentFileAccess::Read,
+                            shell: false,
+                            browser: false,
+                            spawn: false,
+                        },
+                        workspace: AgentWorkspace::Research,
+                    })),
+                },
+                AgentActor::User,
+                &AgentPolicy::new("fixture".into()),
+                &blobs,
+                2,
+            )
+            .unwrap();
+        for (name, sql) in [
+            ("candidates", CANDIDATES),
+            ("ended questions", ENDED_QUESTIONS),
+            ("awaited questions", mail::AWAITED_QUESTIONS),
+            ("wake mail", waits::WAKE_MAIL),
+            ("child wait admission", waits::ADMIT_CHILD_WAIT),
+        ] {
+            let mut statement = store
+                .connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let count = statement.parameter_count();
+            let plan = statement
+                .query_map(
+                    rusqlite::params_from_iter(std::iter::repeat_n("", count)),
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            // The candidate CTE is the only table a plan may scan.
+            assert!(
+                plan.iter()
+                    .all(|step| !step.starts_with("SCAN ") || step == "SCAN candidates"),
+                "{name} scans a table:\n  {}",
+                plan.join("\n  ")
+            );
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING INDEX mail_reply_to")),
+                "{name} does not look up answers by reply:\n  {}",
+                plan.join("\n  ")
+            );
+        }
+    }
+}

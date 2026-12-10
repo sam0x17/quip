@@ -261,11 +261,16 @@ fn open_base(
     };
     // Additive indexes also apply to existing v1 databases. Their ordering lets
     // cursor queries stop at the page byte limit without sorting record payloads.
+    // The mail indexes keep reply and open-question lookups, which run on every
+    // scheduler pass and turn end, from scanning the append-only mail table.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS runs_session_id ON runs(session_id, id);
          CREATE INDEX IF NOT EXISTS runs_executing_id ON runs(id)
              WHERE state IN ('running','waiting');
-         CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);",
+         CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);
+         CREATE INDEX IF NOT EXISTS mail_reply_to ON mail(reply_to)
+             WHERE reply_to IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS mail_sender ON mail(sender, recipient);",
     )?;
     Ok((tx, version))
 }

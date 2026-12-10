@@ -204,7 +204,7 @@ fn admit_wait(
 
 /// A question from the child (?2) that the waiting parent (?1) has read and
 /// not answered, while the child waits for it explicitly or implicitly.
-const ADMIT_CHILD_WAIT: &str = concat!(
+pub(super) const ADMIT_CHILD_WAIT: &str = concat!(
     "SELECT q.id FROM mail q
          JOIN agent_mail qa ON qa.id = q.id
          JOIN mailbox_cursors b ON b.session_id = q.recipient
@@ -333,7 +333,7 @@ pub(super) fn wake_mail(c: &Connection, id: SessionId) -> Result<Option<MailSequ
     )
 }
 
-const WAKE_MAIL: &str = concat!(
+pub(super) const WAKE_MAIL: &str = concat!(
     "SELECT m.sequence FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
         JOIN agent_mail a ON a.id = m.id
      WHERE m.recipient = ?1 AND m.sequence > b.consumed
