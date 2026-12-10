@@ -477,7 +477,11 @@ impl Editor {
         if cache.width != width || cache.points.first().is_none_or(|point| point.byte > origin) {
             cache.reset(width, origin);
         }
-        let (row, column) = cache.locate(&self.text, self.cursor).cursor(width);
+        let cursor_column = cache.cursor_column;
+        let (row, column) =
+            cache
+                .locate(&self.text, self.cursor)
+                .place(&self.text, width, cursor_column);
         let target = row.saturating_add_signed(delta);
         if target == row {
             return false;
@@ -487,7 +491,7 @@ impl Editor {
         let mut position = cache.points[checkpoint.saturating_sub(1)];
         let mut selected = None;
         loop {
-            let (line, column) = position.cursor(width);
+            let (line, column) = position.place(&self.text, width, cursor_column);
             if line > target || (line == target && column > desired && selected.is_some()) {
                 break;
             }
@@ -580,6 +584,20 @@ impl Editor {
     /// Sparse checkpoints make repeated frames and edits near the cursor local;
     /// a cold view starts only a few logical lines before the cursor when possible.
     pub fn display(&self, width: u16, height: u16) -> EditorView {
+        self.view(width, height, false)
+    }
+
+    /// [`Editor::display`] for a caller that keeps one more column after
+    /// `width` for the cursor, as Pi's editor keeps its right padding or a
+    /// reserved last column. A cursor at the end of a line that exactly
+    /// fills `width` stands in that column, at `width`, instead of opening
+    /// a row, and the arrow keys treat it as on that row, as Pi's
+    /// `layoutText` and visual line map do.
+    pub fn display_with_cursor_column(&self, width: u16, height: u16) -> EditorView {
+        self.view(width, height, true)
+    }
+
+    fn view(&self, width: u16, height: u16, cursor_column: bool) -> EditorView {
         if width == 0 || height == 0 {
             return EditorView {
                 lines: Vec::new(),
@@ -589,6 +607,7 @@ impl Editor {
         let width = usize::from(width);
         let height = usize::from(height);
         let mut cache = self.layout.borrow_mut();
+        cache.cursor_column = cursor_column;
         let restart = cache.width != width
             || cache
                 .points
@@ -606,13 +625,19 @@ impl Editor {
                 cache.reset(width, local_start);
             }
         }
-        let mut cursor = cache.locate(&self.text, self.cursor).cursor(width);
+        let mut cursor =
+            cache
+                .locate(&self.text, self.cursor)
+                .place(&self.text, width, cursor_column);
         // Moving upward can expose lines before a previously local cache origin.
         if cursor.0 < height - 1 && cache.points[0].byte > 0 {
             let local_start = logical_window_start(&self.text, self.cursor, height);
             if local_start < cache.points[0].byte {
                 cache.reset(width, local_start);
-                cursor = cache.locate(&self.text, self.cursor).cursor(width);
+                cursor =
+                    cache
+                        .locate(&self.text, self.cursor)
+                        .place(&self.text, width, cursor_column);
             }
         }
         let start = cursor.0.saturating_sub(height - 1);
@@ -637,7 +662,7 @@ impl Editor {
                 }
             });
         }
-        let rows = position.cursor(width).0 + 1;
+        let rows = position.place(&self.text, width, cursor_column).0 + 1;
         while lines.len() < (rows.saturating_sub(start)).min(height) {
             lines.push(String::new());
         }
@@ -815,6 +840,18 @@ impl Position {
         }
     }
 
+    /// Where a cursor at this position is drawn in `text`. After a full row
+    /// it starts the next row, unless it ends its line and the caller keeps
+    /// a `cursor_column` after the row.
+    fn place(self, text: &str, width: usize, cursor_column: bool) -> (usize, usize) {
+        let line_end = matches!(text.as_bytes().get(self.byte), None | Some(b'\n'));
+        if cursor_column && line_end && self.column == width {
+            (self.row, self.column)
+        } else {
+            self.cursor(width)
+        }
+    }
+
     fn advance(&mut self, grapheme: &str, width: usize, mut write: impl FnMut(usize, &str)) {
         self.byte += grapheme.len();
         if grapheme == "\n" {
@@ -862,6 +899,9 @@ impl Position {
 #[derive(Clone, Debug, Default)]
 struct LayoutCache {
     width: usize,
+    /// Whether the last view kept a column after `width` for the cursor,
+    /// which the arrow keys follow.
+    cursor_column: bool,
     points: Vec<Position>,
     large_graphemes: Vec<std::ops::Range<usize>>,
 }
@@ -1222,6 +1262,72 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_column_keeps_an_end_of_line_cursor_on_its_full_row() {
+        let mut editor = Editor::new();
+        editor.set_text("abcd").unwrap();
+        let view = editor.display_with_cursor_column(4, 2);
+        assert_eq!(view.lines, ["abcd"]);
+        assert_eq!(view.cursor, (4, 0));
+        // The row stays single wherever the cursor is.
+        editor.home();
+        let view = editor.display_with_cursor_column(4, 2);
+        assert_eq!((view.lines, view.cursor), (vec!["abcd".to_owned()], (0, 0)));
+
+        // Before a newline the cursor stays after the row, not on the next
+        // line's first character.
+        editor.set_text("abcd\nx").unwrap();
+        editor.home();
+        editor.up();
+        editor.end();
+        assert_eq!(editor.cursor, 4);
+        assert_eq!(editor.display(4, 3).cursor, (0, 1));
+        let view = editor.display_with_cursor_column(4, 3);
+        assert_eq!(view.lines, ["abcd", "x"]);
+        assert_eq!(view.cursor, (4, 0));
+
+        // A wrapped line's last row keeps it too; inside the line the cursor
+        // still starts the next row.
+        editor.set_text("abcdefgh").unwrap();
+        let view = editor.display_with_cursor_column(4, 3);
+        assert_eq!(view.lines, ["abcd", "efgh"]);
+        assert_eq!(view.cursor, (4, 1));
+        editor.set_text("abcdefghijkl").unwrap();
+        let view = editor.display_with_cursor_column(4, 2);
+        assert_eq!(view.lines, ["efgh", "ijkl"]);
+        assert_eq!(view.cursor, (4, 1));
+        editor.home();
+        for _ in 0..4 {
+            editor.right();
+        }
+        assert_eq!(editor.display_with_cursor_column(4, 3).cursor, (0, 1));
+    }
+
+    #[test]
+    fn arrow_keys_follow_a_cursor_in_the_cursor_column() {
+        let mut editor = Editor::new();
+        editor.set_text("abcdefgh").unwrap();
+        editor.display_with_cursor_column(4, 3);
+        // As in Pi, a row that continues on the next one takes at most its
+        // last character's column.
+        editor.navigate_up(editor.layout_width());
+        assert_eq!(editor.cursor, 3);
+        editor.navigate_down(editor.layout_width());
+        assert_eq!(editor.cursor, 8);
+        assert_eq!(editor.display_with_cursor_column(4, 3).cursor, (4, 1));
+
+        editor.set_text("abcd\nxy").unwrap();
+        editor.home();
+        editor.up();
+        editor.end();
+        editor.display_with_cursor_column(4, 3);
+        editor.navigate_down(editor.layout_width());
+        assert_eq!(editor.cursor, 7);
+        editor.navigate_up(editor.layout_width());
+        assert_eq!(editor.cursor, 4);
+        assert_eq!(editor.display_with_cursor_column(4, 3).cursor, (4, 0));
+    }
+
+    #[test]
     fn tiny_viewports_and_large_graphemes_never_exceed_the_view() {
         let mut editor = Editor::new();
         editor.set_text("界👩‍💻").unwrap();
@@ -1374,6 +1480,22 @@ mod tests {
                 let view = editor.display(width, 3);
                 assert!(!view.lines.is_empty() && view.lines.len() <= 3);
                 assert!(view.cursor.0 < width && view.cursor.1 < 3);
+                assert!(
+                    view.lines
+                        .iter()
+                        .all(|line| line.width() <= usize::from(width))
+                );
+                // Only a cursor that ends its line takes the extra column.
+                let view = editor.display_with_cursor_column(width, 3);
+                assert!(!view.lines.is_empty() && view.lines.len() <= 3);
+                assert!(view.cursor.0 <= width && view.cursor.1 < 3);
+                assert!(
+                    view.cursor.0 < width
+                        || matches!(
+                            editor.text.as_bytes().get(editor.cursor),
+                            None | Some(b'\n')
+                        )
+                );
                 assert!(
                     view.lines
                         .iter()

@@ -2,7 +2,13 @@
 //! the terminal starts.
 
 use super::{App, render::pad_line};
-use crate::{TerminalMode, palette::role, settings::Snapshot, transcript::wrap_preview};
+use crate::{
+    TerminalMode,
+    editor::{Editor, EditorView},
+    palette::role,
+    settings::Snapshot,
+    transcript::wrap_preview,
+};
 use quip_types::{QuietStartup, UiPreferences};
 use ratatui::text::{Line, Span};
 
@@ -58,6 +64,17 @@ impl EditorColumns {
             padding,
             content,
             layout,
+        }
+    }
+
+    /// The draft's rows between the padding. As in Pi, a cursor at the end
+    /// of a full row stands in the right padding or the reserved column,
+    /// unless the terminal is too narrow for either.
+    pub(super) fn view(self, editor: &Editor, height: u16) -> EditorView {
+        if self.padding > 0 || self.layout < self.content {
+            editor.display_with_cursor_column(self.layout, height)
+        } else {
+            editor.display(self.layout, height)
         }
     }
 
@@ -281,6 +298,19 @@ mod tests {
         assert_eq!(columns(4, 3), (1, 2, 2));
         assert_eq!(columns(1, 3), (0, 1, 1));
         assert_eq!(columns(0, 0), (0, 1, 1));
+
+        // The cursor ends a full row in the padding or the reserved column,
+        // and wraps when the terminal has room for neither.
+        let mut editor = Editor::new();
+        editor.set_text("xy").unwrap();
+        assert_eq!(EditorColumns::new(3, 0).view(&editor, 3).cursor, (2, 0));
+        assert_eq!(EditorColumns::new(6, 2).view(&editor, 3).cursor, (2, 0));
+        editor.set_text("x").unwrap();
+        for width in [0, 1] {
+            let view = EditorColumns::new(width, 0).view(&editor, 3);
+            assert_eq!(view.lines, ["x", ""]);
+            assert_eq!(view.cursor, (0, 1));
+        }
     }
 
     #[test]

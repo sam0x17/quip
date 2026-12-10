@@ -282,7 +282,7 @@ impl App {
             .max(5)
             .min(height.saturating_sub(5).max(1));
         let columns = self.editor_columns(width);
-        let view = self.editor.display(columns.layout, max_visible_lines);
+        let view = columns.view(&self.editor, max_visible_lines);
         let working = self
             .run
             .as_ref()
@@ -1493,6 +1493,15 @@ mod editor_padding_tests {
         assert_eq!(surface.cursor, Some((3, 3)));
         assert!(rows[4].starts_with('─'));
 
+        // A draft that fills the row keeps one row, with the cursor in the
+        // right padding, as in Pi.
+        app.editor.set_text(&text[1..]).unwrap();
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], format!("  {}", "x".repeat(36)));
+        assert!(rows[3].starts_with('─'));
+        assert_eq!(surface.cursor, Some((38, 2)));
+
         app.editor.set_text("/").unwrap();
         app.refresh_completion();
         let surface = app.surface(40, 30);
@@ -1510,5 +1519,14 @@ mod editor_padding_tests {
         assert_eq!(rows[2], "/");
         assert!(rows[4].starts_with("→ settings"), "{rows:?}");
         assert_eq!(surface.cursor, Some((1, 2)));
+
+        // Without padding, the reserved last column holds the cursor.
+        app.editor.set_text(&"x".repeat(39)).unwrap();
+        app.refresh_completion();
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], "x".repeat(39));
+        assert!(rows[3].starts_with('─'));
+        assert_eq!(surface.cursor, Some((39, 2)));
     }
 }
