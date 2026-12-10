@@ -10,8 +10,9 @@ use quip_bench::{
 use quip_runtime::EnvironmentStore;
 use quip_store::{BlobStore, SCHEMA_VERSION, Store};
 use quip_test_support::process::ChildGuard;
-use quip_types::{ContentBlock, NodePayload};
+use quip_types::{Command, CommandId, CommandRequest, ContentBlock, NodePayload};
 use std::{
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Barrier},
@@ -25,6 +26,25 @@ struct Cache {
     home: PathBuf,
     base: PathBuf,
     cache: FixtureCache,
+}
+
+/// `PRAGMA user_version` from a journal's header.
+fn header_version(journal: &Path) -> u32 {
+    let mut header = [0; 64];
+    std::fs::File::open(journal)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    u32::from_be_bytes(header[60..].try_into().unwrap())
+}
+
+/// Files that a schema step saved before it changed a journal.
+fn migration_backups(state: &Path) -> Vec<String> {
+    std::fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".pre-v"))
+        .collect()
 }
 
 fn guard(home: &Path) -> Guard {
@@ -85,6 +105,10 @@ fn a_tail_fixture_opens_from_a_copy_with_its_tail_and_snapshot() {
     let manifest = fixture.manifest.clone();
     assert_eq!(manifest.format, MANIFEST_FORMAT);
     assert_eq!(manifest.journal_schema, SCHEMA_VERSION);
+    // The journal itself is at the current step, so no command a run sends
+    // migrates its copy.
+    assert_eq!(header_version(&fixture.journal()), SCHEMA_VERSION);
+    assert_eq!(manifest.journal_user_version, SCHEMA_VERSION);
     assert_eq!(manifest.target.nodes, TAIL_NODES + 1);
     let summary = synth::summarize(Profile::Tail, 1).unwrap();
     assert_eq!(
@@ -126,9 +150,17 @@ fn a_tail_fixture_opens_from_a_copy_with_its_tail_and_snapshot() {
     let state = cache.base.join("run 1/state");
     let copied = fixture.copy_state(&state).unwrap();
     assert!(copied.join(HARNESS_MARKER).is_file());
-    let store = Store::open(copied.join("journal.sqlite3")).unwrap();
+    let mut store = Store::open(copied.join("journal.sqlite3")).unwrap();
     let session = store.get_session(manifest.target.session_id).unwrap();
     assert_eq!(session.cwd, manifest.project.to_str().unwrap());
+    // The chat archived to activate the schema lists nowhere.
+    let listed: Vec<_> = store
+        .list_sessions(10)
+        .unwrap()
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    assert_eq!(listed, [manifest.target.session_id]);
     let page = store
         .read_branch(manifest.target.branch_id, None, 100)
         .unwrap();
@@ -168,7 +200,25 @@ fn a_tail_fixture_opens_from_a_copy_with_its_tail_and_snapshot() {
             ("HOME".into(), home)
         ]
     );
+    // Archiving needs the last schema step, which the copy already has.
+    store
+        .execute(
+            &CommandRequest {
+                id: CommandId::new(),
+                command: Command::ArchiveSession {
+                    session_id: session.id,
+                    expected_revision: session.metadata_revision,
+                },
+            },
+            synth::TAIL_EPOCH_MS * 2,
+        )
+        .unwrap();
     drop(store);
+    assert_eq!(migration_backups(&copied), Vec::<String>::new());
+    assert_eq!(
+        header_version(&copied.join("journal.sqlite3")),
+        SCHEMA_VERSION
+    );
 
     // A second copy needs an empty directory.
     assert!(fixture.copy_state(&state).is_err());
@@ -203,6 +253,7 @@ fn a_small_fixture_shares_the_tail() {
     let cache = cache();
     let small = cache.cache.fixture(Profile::Small, 1).unwrap();
     let state = small.copy_state(&cache.base.join("small state")).unwrap();
+    assert_eq!(header_version(&small.journal()), SCHEMA_VERSION);
     let store = Store::open(state.join("journal.sqlite3")).unwrap();
     let page = store
         .read_branch(small.manifest.target.branch_id, None, 100)
@@ -228,6 +279,18 @@ fn a_damaged_fixture_is_rebuilt() {
     let rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
     assert!(rebuilt.built);
     assert_eq!(rebuilt.manifest.digest, manifest.digest);
+    drop(rebuilt);
+    // A journal at an earlier schema step.
+    let mut journal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(directory.join("journal.sqlite3"))
+        .unwrap();
+    journal.seek(SeekFrom::Start(60)).unwrap();
+    journal.write_all(&1u32.to_be_bytes()).unwrap();
+    drop(journal);
+    let rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    assert!(rebuilt.built);
+    assert_eq!(header_version(&rebuilt.journal()), SCHEMA_VERSION);
     drop(rebuilt);
     std::fs::write(directory.join("journal.sqlite3"), "not a journal").unwrap();
     assert!(cache.cache.fixture(Profile::Tail, 1).unwrap().built);

@@ -138,9 +138,10 @@ it, and `cache.rebuild(profile, seed)` forces a build.
 
 A builder holds the key's lock exclusively, builds into
 `<key>.tmp-<random>` through `StoreSink`, checks that the stored history has
-the generated digest and that closing the journal left no write-ahead log,
-removes the copies that lazily activated schema steps save, writes the
-manifest and renames the directory into place. Concurrent builders in threads
+the generated digests, that closing the journal left no write-ahead log and
+that the journal reached `SCHEMA_VERSION`, removes the copy that activating
+the schema steps saved, writes the manifest and renames the directory into
+place. Concurrent builders in threads
 or processes produce one fixture. The returned `Fixture` holds the lock
 shared until it is dropped; `reset_cwd` takes it exclusively while it
 recreates the project directory from the template, so a run starts from the
@@ -149,11 +150,16 @@ and snapshots into an empty state directory for one run and marks it as the
 harness's. A fixture never contains `binding.json`; the run's daemon writes
 its own.
 
-Fixtures keep the journal at the schema step their commands needed (the base
-step for every profile but `host-heavy`, whose archives activate the last
-one); `manifest.journal_user_version` records it. In a release build on an
-M-series Mac, `long` builds in about a second (14 MB of journal), `xl` in
-about 3 s (130 MB) and `host-heavy` in about 45 s (490 MB).
+Quip activates journal schema steps when a command first needs them, and
+each activation backs up and checks the whole journal. So that this never
+happens to a run's copy inside a measurement, every fixture journal is at
+`SCHEMA_VERSION`: `host-heavy`'s first archive activates every step, and
+every other profile gets `StoreSink::activate_schema` first, which creates
+and archives one chat that lists nowhere. A later step that archiving does
+not activate fails the build until `activate_schema` covers it.
+`manifest.journal_user_version` records the step. In a release build on an
+M-series Mac, `long` builds in about half a second (15 MB of journal), `xl`
+in about 3 s (130 MB) and `host-heavy` in about 30-45 s (490 MB).
 
 ## Guard (`guard`)
 

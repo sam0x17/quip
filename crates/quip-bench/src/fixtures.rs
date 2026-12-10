@@ -119,8 +119,8 @@ pub struct Manifest {
     pub sink_version: u32,
     /// `SCHEMA_VERSION` of the store that built the fixture.
     pub journal_schema: u32,
-    /// The schema step the journal itself reached; later steps activate
-    /// when a command first needs them.
+    /// The schema step in the journal's header, always `journal_schema`: the
+    /// builder activates every step, so a run never migrates its copy.
     pub journal_user_version: u32,
     /// The generated content's digest.
     pub digest: String,
@@ -297,6 +297,11 @@ impl FixtureCache {
             let blobs = BlobStore::open(staging.join("blobs"))?;
             let environments = EnvironmentStore::open(staging)?;
             let mut sink = StoreSink::new(&mut store, &blobs, &environments, locations.clone());
+            // A profile that archives chats activates every step with its
+            // first archive.
+            if summary.stats.archived == 0 {
+                sink.activate_schema()?;
+            }
             let built = synth::generate(profile, summary.seed, &mut sink)?;
             (built, sink.commands())
         };
@@ -316,7 +321,14 @@ impl FixtureCache {
                 )));
             }
         }
-        // Lazily activated schema steps save a copy of the journal first.
+        let reached = user_version(&journal)?;
+        if reached != SCHEMA_VERSION {
+            return Err(Error::Fixture(format!(
+                "{key}: the journal reached schema step {reached} of {SCHEMA_VERSION}; \
+                 StoreSink::activate_schema must activate the later steps"
+            )));
+        }
+        // Activating the schema steps saved a copy of the journal first.
         for entry in fs::read_dir(staging)? {
             let entry = entry?;
             if entry
@@ -335,7 +347,7 @@ impl FixtureCache {
             synth_version: summary.synth_version,
             sink_version: SINK_VERSION,
             journal_schema: SCHEMA_VERSION,
-            journal_user_version: user_version(&journal)?,
+            journal_user_version: reached,
             digest: summary.digest.clone(),
             times: summary.times.clone(),
             target: built.target,
@@ -420,15 +432,17 @@ impl Fixture {
     }
 }
 
-/// A manifest that matches the key and the content, beside a journal.
+/// A manifest that matches the key and the content, beside a journal at
+/// the current schema step.
 fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
     let manifest: Manifest =
         serde_json::from_slice(&fs::read(directory.join(MANIFEST)).ok()?).ok()?;
-    let mut header = [0; 16];
+    let mut header = [0; 64];
     File::open(directory.join(JOURNAL))
         .ok()?
         .read_exact(&mut header)
         .ok()?;
+    let schema = header_version(&header);
     let complete = ["blobs", "environments", TEMPLATE]
         .iter()
         .all(|name| directory.join(name).is_dir());
@@ -439,7 +453,9 @@ fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
         && manifest.synth_version == summary.synth_version
         && manifest.sink_version == SINK_VERSION
         && manifest.journal_schema == SCHEMA_VERSION
-        && &header == SQLITE_HEADER
+        && manifest.journal_user_version == SCHEMA_VERSION
+        && header.starts_with(SQLITE_HEADER)
+        && schema == SCHEMA_VERSION
         && complete)
         .then_some(manifest)
 }
@@ -448,9 +464,12 @@ fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
 fn user_version(journal: &Path) -> Result<u32, Error> {
     let mut header = [0; 64];
     File::open(journal)?.read_exact(&mut header)?;
-    Ok(u32::from_be_bytes([
-        header[60], header[61], header[62], header[63],
-    ]))
+    Ok(header_version(&header))
+}
+
+/// `PRAGMA user_version` from the first 64 bytes of a SQLite file.
+fn header_version(header: &[u8; 64]) -> u32 {
+    u32::from_be_bytes([header[60], header[61], header[62], header[63]])
 }
 
 /// SHA-256 over the template's paths and contents.

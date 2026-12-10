@@ -1,6 +1,7 @@
 //! Writes generated history through the journal's real command path.
 
 use super::{
+    clock::{EPOCH_MS, IdClock},
     rng::SplitMix64,
     sink::{ArchiveSpec, BlobSpec, CwdRef, ForkSpec, MailSpec, NodeSpec, SessionSpec, Sink},
 };
@@ -16,9 +17,11 @@ use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 /// Changes whenever [`StoreSink`] writes the same history differently: the
 /// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
 /// the history. Fixture keys include it.
-pub const SINK_VERSION: u32 = 1;
+pub const SINK_VERSION: u32 = 2;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
+/// Seeds the IDs of the chat [`StoreSink::activate_schema`] archives.
+const SCHEMA_CHAT_SEED: u64 = 0x5c4e_3a11;
 /// The search path of the curated environment snapshot.
 pub const SNAPSHOT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -60,7 +63,8 @@ struct BranchState {
 /// A [`Sink`] over `Store::execute` that uses only `CreateSession`,
 /// `AppendNode` (with `expected_revision`), `ForkBranch`, `SendMail` and
 /// `ArchiveSession`, plus `BeginRun` and `SetRunState` around interrupted
-/// output, which the journal accepts only under its run's lease. Blobs go to
+/// output, which the journal accepts only under its run's lease, and
+/// [`StoreSink::activate_schema`]. Blobs go to
 /// the [`BlobStore`] and must hash to the references the generator computed;
 /// each appended node must get the parent the generator chose.
 pub struct StoreSink<'a> {
@@ -96,6 +100,41 @@ impl<'a> StoreSink<'a> {
     /// Commands executed so far.
     pub fn commands(&self) -> u64 {
         self.commands
+    }
+
+    /// Creates and archives a chat, before any history, so the journal
+    /// activates its lazily added schema steps while it is nearly empty and
+    /// a daemon never migrates a copy of it. Archiving activates every step
+    /// up to the archive step; the fixture builder checks that the journal
+    /// reached `SCHEMA_VERSION`. The chat is a minute older than every
+    /// generated one, lists nowhere and records a directory outside the
+    /// project.
+    pub fn activate_schema(&mut self) -> Result<(), Error> {
+        let mut clock = IdClock::new(EPOCH_MS - 60_000, SplitMix64::new(SCHEMA_CHAT_SEED));
+        let id = SessionId(clock.uuid());
+        let branch_id = BranchId(clock.uuid());
+        let cwd = self.locations.elsewhere.join("schema chat");
+        let cwd = cwd
+            .to_str()
+            .ok_or_else(|| Error::Generation("fixture paths must be UTF-8".into()))?
+            .to_owned();
+        let command = Command::CreateSession {
+            id,
+            branch_id,
+            parent_id: None,
+            cwd,
+            name: "Synthetic schema chat".into(),
+            environment: None,
+        };
+        let CommandResult::Session(created) = self.execute(command, clock.now())? else {
+            return Err(mismatch("CreateSession returned another result".into()));
+        };
+        let command = Command::ArchiveSession {
+            session_id: id,
+            expected_revision: created.metadata_revision,
+        };
+        self.execute(command, clock.tick())?;
+        Ok(())
     }
 
     fn execute(&mut self, command: Command, at: TimestampMs) -> Result<CommandResult, Error> {
