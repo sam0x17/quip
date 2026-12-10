@@ -94,7 +94,9 @@ Sinks:
 
 Child sessions are plain sessions with a parent and plain mailbox messages:
 coordinated agent records and `AgentMail` nodes need commands that the
-agent-communication work is still changing.
+agent-communication work is still changing. Once that work is on `main`, the
+`xl` and `host-heavy` children become coordinated agents with a
+`SYNTH_VERSION` bump.
 
 Content per user turn follows the performance design's defaults (`Mix`):
 prompts of 30-600 bytes with occasional CJK text, emoji ZWJ sequences,
@@ -106,6 +108,13 @@ of 100 bytes to 64 KiB, sometimes a text blob or an error. Interrupted output,
 user shell commands, custom messages and tree labels appear at per-mille
 rates of nodes; 5% of user turns leave an abandoned side branch. The tail and
 small sessions use a lighter mix.
+
+This mix makes turns large, so the 1M-token profiles have only about 650-900
+nodes on the target's branch (`long-active` has 646 at seed 1, `long` 818)
+and `xl` about 5,000. A single 1,000-node `ReadBranch` page holds all of
+`long-active`, so `load_context/long-active` does not exercise paging through
+the branch's ancestry. Whether to add a node-heavy variant is an open
+question for the owner.
 
 ## Fixture stores (`fixtures`)
 
