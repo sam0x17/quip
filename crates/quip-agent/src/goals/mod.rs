@@ -160,6 +160,13 @@ pub struct WorkRetry {
     consecutive_unchanged: u8,
     eligible_at: Option<TimestampMs>,
     last_reset: Option<WorkReset>,
+    /// Consecutive mail-started attempts without progress.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    mail_unchanged: u8,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
 }
 
 impl WorkRetry {
@@ -179,11 +186,30 @@ impl WorkRetry {
         self.last_reset.as_ref()
     }
 
+    /// Consecutive mail-started attempts without progress.
+    pub fn mail_unchanged(&self) -> u8 {
+        self.mail_unchanged
+    }
+
     fn reset(&mut self, reason: WorkReset) {
         *self = Self {
             last_reset: Some(reason),
             ..Self::default()
         };
+    }
+
+    /// An attempt without progress. A mail-started one is charged only from
+    /// the fourth such attempt in a row; any other attempt ends that run.
+    fn unchanged_attempt(&mut self, mail: bool, now: TimestampMs) {
+        if mail {
+            self.mail_unchanged = self.mail_unchanged.saturating_add(1);
+            if self.mail_unchanged < 4 {
+                return;
+            }
+        } else {
+            self.mail_unchanged = 0;
+        }
+        self.unchanged(now);
     }
 
     fn unchanged(&mut self, now: TimestampMs) {
@@ -224,6 +250,9 @@ pub struct AttemptStart {
     pub started_at: TimestampMs,
     pub progress: ProgressSnapshot,
     pub fingerprint: Digest,
+    /// Mail started the attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mail: bool,
 }
 
 /// An assessment made against freshly read controller records. Pending
@@ -313,6 +342,9 @@ pub enum GoalCommand {
     Claim {
         item: WorkItemId,
         lease: RunLease,
+        /// Mail started this attempt: it is not charged as a no-progress
+        /// attempt until the fourth such attempt in a row.
+        mail: bool,
     },
     Settle {
         lease: RunLease,

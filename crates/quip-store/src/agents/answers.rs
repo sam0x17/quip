@@ -301,7 +301,12 @@ pub(in crate::agents) fn framing(
             };
             format!("You are {why}.")
         }
-        None => "You are paused by the user.".to_owned(),
+        None => match goals::active(c, id)? {
+            Some(goal) if goal.checkpoint.status == GoalStatusKind::Blocked => {
+                "Your goal is blocked; it stays blocked until its blocker is resolved.".to_owned()
+            }
+            _ => "You are paused by the user.".to_owned(),
+        },
     };
     let tools = match tools {
         AnswerTools::ReadAndMail => {

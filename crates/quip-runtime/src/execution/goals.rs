@@ -262,14 +262,32 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Whether the goal controller owns mail wakes for `session`, after
+    /// readying a waiting item that its mail is for. A paused goal with
+    /// one-turn answers and a goal blocked other than by an unknown effect
+    /// leave the wake to the agent scheduler, which starts an answer run.
     pub(super) async fn wake_agent_goal(&mut self, session: SessionId) -> Result<bool> {
         let blobs = self.blobs.clone();
+        let paused_root = self.coordination.settings().mail.paused_root;
         let result = self
             .journal
             .call(move |store| {
                 let Some(record) = store.active_goal(session)? else {
                     return Ok((false, false));
                 };
+                if record.checkpoint.attempt.is_none() {
+                    match record.checkpoint.status {
+                        GoalStatusKind::Paused if paused_root == PausedRootMail::OneTurn => {
+                            return Ok((false, false));
+                        }
+                        GoalStatusKind::Blocked
+                            if !store.session_has_unknown_tool_effects(session)? =>
+                        {
+                            return Ok((false, false));
+                        }
+                        _ => {}
+                    }
+                }
                 if record.checkpoint.attempt.is_some()
                     || !matches!(
                         record.checkpoint.status,
@@ -294,7 +312,7 @@ impl Supervisor {
                                     .any(|&(id, state)| id == session && state.is_terminal())
                         }
                         WorkAvailability::Waiting {
-                            reason: WaitReason::AgentAnswer { .. },
+                            reason: WaitReason::AgentAnswer { .. } | WaitReason::UserAnswer { .. },
                         } => mail_ready,
                         _ => false,
                     })
@@ -490,6 +508,7 @@ fn claim(
                 GoalCommand::Claim {
                     item,
                     lease: run.lease(),
+                    mail: trigger.is_some(),
                 },
                 now,
             )?;

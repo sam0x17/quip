@@ -95,16 +95,22 @@ async fn quiet(listener: &TcpListener) {
     );
 }
 
-/// Acknowledges every root turn until no request arrives, then waits for the
-/// root to be idle.
+/// Acknowledges every root turn until the root is idle with its mail read.
 async fn settle_root(client: &mut Client, listener: &TcpListener, root: SessionId) {
-    while let Ok((mut call, body)) = timeout(Duration::from_millis(300), request(listener)).await {
-        assert!(!from_child(&body), "only the root may take a turn");
-        say(&mut call, "Noted.").await;
-    }
     bounded(async {
-        while !client_idle(client, root).await {
-            sleep(Duration::from_millis(5)).await;
+        loop {
+            match timeout(Duration::from_millis(100), request(listener)).await {
+                Ok((mut call, body)) => {
+                    assert!(!from_child(&body), "only the root may take a turn");
+                    say(&mut call, "Noted.").await;
+                }
+                Err(_) => {
+                    let cursor = mailbox(client, root).await;
+                    if cursor.consumed == cursor.accepted && client_idle(client, root).await {
+                        break;
+                    }
+                }
+            }
         }
     })
     .await;
@@ -223,10 +229,10 @@ async fn paused_root_one_turn_option_answers_once() {
     daemon.stop().await;
 }
 
-/// An interrupted root holds mail until the user resumes its turn, and the
-/// sender reads that action.
+/// A root whose turn the provider refused is blocked; mail to it waits for
+/// the user and tells the sender why, and the user's resume reads it.
 #[tokio::test]
-async fn interrupted_root_holds_mail_with_its_action() {
+async fn blocked_root_holds_mail_with_its_action() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture
@@ -235,35 +241,35 @@ async fn interrupted_root_holds_mail_with_its_action() {
     let root = fixture.session(&mut client).await;
     let child = finished_child(&mut client, &listener, root.id).await;
     let run = start_turn(&mut client, &root).await;
-    let pending = request(&listener).await;
-    // The daemon stops without pausing the turn, as a crash does.
-    drop(client);
-    drop(daemon);
-    sleep(Duration::from_millis(50)).await;
-    drop(pending);
-
-    let (daemon, mut client) = fixture
-        .start_config(Some(concurrent_config(&endpoint)))
-        .await;
-    let interrupted = get_run(&mut client, run.id).await;
-    assert_eq!(interrupted.state, RunState::Interrupted);
+    let (mut call, _) = request(&listener).await;
+    let body = r#"{"error":{"message":"the fixture refuses this request"}}"#;
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    call.write_all(response.as_bytes()).await.unwrap();
+    call.shutdown().await.unwrap();
+    let stopped = finished_run(&mut client, run.id).await;
+    assert_eq!(stopped.state, RunState::Blocked);
     let held = user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
     let delivery = held.delivery.unwrap();
     assert_eq!(
         delivery.decision,
         DeliveryDecision::Held {
-            reason: HoldReason::Interrupted
+            reason: HoldReason::Blocked {
+                reason: stopped.reason.clone().unwrap()
+            }
         }
     );
     assert!(
         delivery
             .text
-            .contains("was interrupted and waits for the user to resume it"),
+            .contains("is blocked (InvalidRequest: the fixture refuses this request)"),
         "{}",
         delivery.text
     );
     quiet(&listener).await;
-    resume_run(&mut client, &interrupted).await;
+    resume_run(&mut client, &stopped).await;
     let (mut call, body) = request(&listener).await;
     assert_model_mail(&body, NEWS, AgentMailOrigin::User);
     say(&mut call, "Noted.").await;
@@ -607,5 +613,191 @@ async fn esc_paused_child_answers_in_one_turn_and_stays_paused() {
         Some(PauseCause::User)
     );
     quiet(&listener).await;
+    daemon.stop().await;
+}
+
+async fn create_goal(client: &mut Client, session_id: SessionId) -> GoalId {
+    let request = GoalRequest {
+        id: CommandId::new(),
+        session_id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: "Review the fixture and write a concise summary.".into(),
+                criteria: vec!["Cover the fixture's result.".into()],
+            },
+        },
+    };
+    let ServerResult::GoalCommand(_) =
+        ask(client, ClientAction::GoalCommand(Box::new(request.clone()))).await
+    else {
+        panic!("expected goal receipt");
+    };
+    GoalId(request.id.0)
+}
+
+async fn goal_view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalView {
+    let ServerResult::Goal(Some(view)) = ask(
+        client,
+        ClientAction::GetGoal {
+            session_id,
+            goal_id: Some(id),
+        },
+    )
+    .await
+    else {
+        panic!("expected goal view");
+    };
+    *view
+}
+
+async fn goal_at(
+    client: &mut Client,
+    session: SessionId,
+    goal: GoalId,
+    status: GoalStatusKind,
+) -> GoalView {
+    bounded(async {
+        loop {
+            let current = goal_view(client, session, goal).await;
+            if current.record.checkpoint.status == status
+                && current.record.checkpoint.attempt.is_none()
+            {
+                break current;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+/// R15: mail to a root whose goal the user paused waits for the user.
+#[tokio::test]
+async fn user_paused_goal_holds_mail() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let goal = create_goal(&mut client, root.id).await;
+    let (_call, _) = request(&listener).await;
+    let lease = goal_view(&mut client, root.id, goal)
+        .await
+        .record
+        .checkpoint
+        .attempt
+        .unwrap()
+        .lease;
+    ask(
+        &mut client,
+        ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
+            lease,
+        }))),
+    )
+    .await;
+    let paused = goal_at(&mut client, root.id, goal, GoalStatusKind::Paused).await;
+
+    let held = user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let delivery = held.delivery.unwrap();
+    assert_eq!(
+        delivery.decision,
+        DeliveryDecision::Held {
+            reason: HoldReason::UserPaused
+        }
+    );
+    quiet(&listener).await;
+    assert_eq!(goal_view(&mut client, root.id, goal).await, paused);
+    daemon.stop().await;
+}
+
+/// R15: mail to a goal waiting out a backoff reaches the attempt that
+/// starts when the backoff ends, and that mail attempt is not charged.
+#[tokio::test]
+async fn goal_backoff_delivers_mail_when_it_ends() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let goal = create_goal(&mut client, root.id).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Still reviewing.").await;
+    let waiting = goal_at(&mut client, root.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_model_mail(&body, NEWS, AgentMailOrigin::User);
+    say(&mut call, "Still reviewing.").await;
+    // The mail attempt is not charged, so the next attempt starts at once and
+    // is the second one charged.
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    say(&mut call, "Still reviewing.").await;
+    let waiting = goal_at(&mut client, root.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 2);
+    daemon.stop().await;
+}
+
+/// R15: a goal blocked other than by an unknown effect gets one answer run
+/// for a question; the goal stays blocked and its no-progress count stays.
+#[tokio::test]
+async fn blocked_goal_gets_an_answer_run_and_reevaluates() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let goal = create_goal(&mut client, root.id).await;
+    for _ in 0..3 {
+        let (mut call, _) = request(&listener).await;
+        say(&mut call, "Still reviewing.").await;
+    }
+    let blocked = goal_at(&mut client, root.id, goal, GoalStatusKind::Blocked).await;
+    assert_eq!(blocked.work_items[0].consecutive_unchanged, 3);
+
+    let asked = user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let delivery = asked.delivery.unwrap();
+    assert_eq!(delivery.decision, DeliveryDecision::Wake);
+    assert!(
+        delivery
+            .text
+            .contains("Your parent will answer in one turn."),
+        "{}",
+        delivery.text
+    );
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+    assert!(
+        text(&body).contains("Your goal is blocked"),
+        "{}",
+        text(&body)
+    );
+    say(&mut call, "The value is 42.").await;
+    settle_root(&mut client, &listener, root.id).await;
+    let after = goal_at(&mut client, root.id, goal, GoalStatusKind::Blocked).await;
+    assert_eq!(after.work_items[0].consecutive_unchanged, 3);
+    assert_eq!(after.reason, blocked.reason);
+    let cursor = mailbox(&mut client, root.id).await;
+    assert_eq!(cursor.consumed, cursor.accepted);
     daemon.stop().await;
 }
