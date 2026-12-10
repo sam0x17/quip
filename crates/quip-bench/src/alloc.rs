@@ -150,7 +150,7 @@ pub enum Scenario {
     /// [`RESIZED_WIDTH`] columns (B4a).
     RenderResize,
     /// After the attach settles, [`PREVIEW_UPDATES`] previews of a streamed
-    /// answer, each drawn (B4a).
+    /// answer, each built as it arrives and drawn (B4a).
     RenderPreview,
     /// After the attach settles, `/tree` until its first page is drawn.
     TreeOpen,
@@ -503,19 +503,22 @@ async fn after_attach(
             };
             chat.set_run(Some(run.clone()));
             chat.draw();
-            let stream = preview_stream();
+            let stream = PreviewStream::new();
             let start = (Reading::take(counters), Instant::now());
-            for (revision, (text, thinking)) in stream.iter().enumerate() {
+            for update in 1..=PREVIEW_UPDATES {
+                // Built as it arrives, as a decoded response is: only the
+                // update the client is drawing is alive.
+                let (text, thinking) = stream.update(update);
                 chat.preview(TurnPreview {
                     lease: RunLease {
                         run_id: run.id,
                         epoch: run.epoch,
                     },
                     stream_id: "quip-perf".into(),
-                    revision: revision as u64 + 1,
+                    revision: update as u64,
                     phase: TurnPhase::Generating,
-                    text: text.to_string(),
-                    thinking: thinking.to_string(),
+                    text,
+                    thinking,
                     tools: Vec::new(),
                     usage: Default::default(),
                     truncated: false,
@@ -529,7 +532,7 @@ async fn after_attach(
             Ok(Measurement::new(
                 scenario,
                 window,
-                stream.len() as u64,
+                PREVIEW_UPDATES as u64,
                 start.1.elapsed(),
             ))
         }
@@ -547,36 +550,48 @@ async fn after_attach(
 /// The streamed answer of `render_preview`: for each update, the newest
 /// 16 KiB of its text and of its reasoning, as the executor publishes them.
 /// Reasoning streams through the first quarter of the updates, then text.
-fn preview_stream() -> Vec<(String, String)> {
+struct PreviewStream {
+    /// Everything the answer streams, 64 bytes an update.
+    source: String,
+}
+
+impl PreviewStream {
     const TAIL: usize = 16 * 1024;
     const STEP: usize = 64;
-    let source = corpus::prose(&mut SplitMix64::new(0x9e_71_ee), PREVIEW_UPDATES * STEP);
-    let thinking_updates = PREVIEW_UPDATES / 4;
-    let tail = |text: &str| -> String {
-        let mut from = text.len().saturating_sub(TAIL);
-        while !text.is_char_boundary(from) {
-            from += 1;
+
+    fn new() -> Self {
+        Self {
+            source: corpus::prose(
+                &mut SplitMix64::new(0x9e_71_ee),
+                PREVIEW_UPDATES * Self::STEP,
+            ),
         }
-        text[from..].to_owned()
-    };
-    let cut = |end: usize| {
-        let mut end = end.min(source.len());
-        while !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        end
-    };
-    (1..=PREVIEW_UPDATES)
-        .map(|update| {
-            let thinking_end = cut(update.min(thinking_updates) * STEP);
-            let text_start = thinking_end;
-            let text_end = cut(update * STEP).max(text_start);
-            (
-                tail(&source[text_start..text_end]),
-                tail(&source[..thinking_end]),
-            )
-        })
-        .collect()
+    }
+
+    /// Update `update` (from 1): its text and its reasoning.
+    fn update(&self, update: usize) -> (String, String) {
+        let source = self.source.as_str();
+        let cut = |end: usize| {
+            let mut end = end.min(source.len());
+            while !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        };
+        let tail = |text: &str| -> String {
+            let mut from = text.len().saturating_sub(Self::TAIL);
+            while !text.is_char_boundary(from) {
+                from += 1;
+            }
+            text[from..].to_owned()
+        };
+        let thinking_end = cut(update.min(PREVIEW_UPDATES / 4) * Self::STEP);
+        let text_end = cut(update * Self::STEP).max(thinking_end);
+        (
+            tail(&source[thinking_end..text_end]),
+            tail(&source[..thinking_end]),
+        )
+    }
 }
 
 async fn active_branch(paths: &RuntimePaths, session_id: SessionId) -> Result<BranchId, Error> {
@@ -918,12 +933,16 @@ mod tests {
 
     #[test]
     fn the_preview_stream_ends_with_16_kib_tails() {
-        let stream = preview_stream();
-        assert_eq!(stream.len(), PREVIEW_UPDATES);
-        let (text, thinking) = stream.last().unwrap();
+        let stream = PreviewStream::new();
+        let (text, thinking) = stream.update(PREVIEW_UPDATES);
         assert_eq!(text.len(), 16 * 1024);
         assert!(thinking.len() <= 16 * 1024 && !thinking.is_empty());
-        assert!(stream[0].1.len() <= 64 && stream[0].0.is_empty());
+        let (text, thinking) = stream.update(1);
+        assert!(thinking.len() <= 64 && text.is_empty());
+        // Reasoning stops growing after the first quarter; text then grows.
+        let quarter = PREVIEW_UPDATES / 4;
+        assert_eq!(stream.update(quarter).1, stream.update(quarter + 1).1);
+        assert!(stream.update(quarter + 1).0.len() > stream.update(quarter).0.len());
         assert!(appended_answer().ends_with(APPEND_MARKER));
         assert!(appended_answer().len() < 16 * 1024);
     }

@@ -140,7 +140,7 @@ allocator and is not counted.
 | `attach` | From just before the client's worker binds the chat until the first frame that shows the tail marker |
 | `render_append` | After the attach settles, a 12 KiB answer is committed through the daemon; until the frame that shows it |
 | `render_resize` | After the attach settles, the frame after the terminal narrows to 80 columns |
-| `render_preview` | After the attach settles, 2,000 previews of a streamed answer (16 KiB tails of reasoning, then text), each drawn |
+| `render_preview` | After the attach settles, 2,000 previews of a streamed answer (16 KiB tails of reasoning, then text), each built as it arrives, as a decoded response is, and drawn |
 | `tree_open` | After the attach settles, `/tree` until its first page is drawn |
 | `picker_open` | `quip resume` with no chat, until the picker lists the chats |
 | `export_html` | `render_session_file` (`quip --export`) on the chat's JSONL export, exported before the probe starts (peak only) |
