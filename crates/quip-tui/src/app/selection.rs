@@ -613,14 +613,25 @@ impl App {
             return;
         };
         let area = self.view.area;
+        let width = usize::from(area.width);
+        // Pi composites the search panel into its rows' screen lines, which pads them to the
+        // full width, so a blank row behind the panel is selected across.
+        let panel = self
+            .search
+            .as_ref()
+            .and_then(|_| super::search::overlay_rect(buffer.area));
         let rows = self.selection_rows();
         for y in 0..area.height {
             let row = top + usize::from(y);
             if row < bounds.0.row || row > bounds.1.row {
                 continue;
             }
-            let line = rows.screen_text(row, self.view.scrollbar);
-            let (from, to) = selected_columns(&line, row, bounds, 0, usize::from(area.width));
+            let mut line = rows.screen_text(row, self.view.scrollbar);
+            if panel.is_some_and(|panel| (panel.y..panel.bottom()).contains(&(area.y + y))) {
+                let padding = width.saturating_sub(columns(&line));
+                line.extend(std::iter::repeat_n(' ', padding));
+            }
+            let (from, to) = selected_columns(&line, row, bounds, 0, width);
             for x in from..to {
                 buffer[(area.x + x as u16, area.y + y)]
                     .modifier

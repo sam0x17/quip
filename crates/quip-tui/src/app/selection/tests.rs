@@ -352,6 +352,43 @@ fn a_fullscreen_drag_reverses_its_cells_and_stays_on_its_text_while_scrolling() 
 }
 
 #[test]
+fn a_selection_covers_a_blank_row_behind_the_search_panel_as_pi_pads_it() {
+    // Find a height at which the header's blank row sits behind the panel while the view
+    // follows output, so no scrollbar pads the row.
+    let (mut app, mut terminal, blank) = (8..30)
+        .find_map(|height| {
+            let (mut app, mut terminal) = fullscreen_chat(1, 100, height);
+            let (tx, _rx) = mpsc::channel(4);
+            app.key(
+                key(
+                    KeyCode::Char('f'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                &tx,
+            );
+            redraw(&mut app, &mut terminal);
+            let panel = crate::app::search::overlay_rect(terminal.backend().buffer().area)?;
+            let top = app.scroll.top();
+            // Inside the transcript rows, with one above and one below to drag across.
+            let blank = (panel.y..panel.bottom().min(app.view.area.bottom() - 1))
+                .find(|y| app.selection_rows().text(top + usize::from(*y)).is_empty())?;
+            Some((app, terminal, blank))
+        })
+        .unwrap();
+    assert!(!app.view.scrollbar);
+    let (tx, _rx) = mpsc::channel(4);
+    app.event(mouse(DOWN, 3, blank - 1), &tx);
+    app.event(mouse(DRAG, 3, blank + 1), &tx);
+    app.event(mouse(UP, 3, blank + 1), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(reversed(&terminal, blank).chars().count(), 100);
+    // Without the panel, Pi's blank row stays empty and nothing on it is reversed.
+    app.search = None;
+    redraw(&mut app, &mut terminal);
+    assert_eq!(reversed(&terminal, blank), "");
+}
+
+#[test]
 fn regular_mode_leaves_the_mouse_alone() {
     let (mut app, _terminal) = fullscreen_chat(3, 60, 20);
     let (tx, _rx) = mpsc::channel(4);
