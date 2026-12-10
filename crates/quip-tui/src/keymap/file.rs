@@ -65,8 +65,15 @@ pub(crate) struct Bindings {
 }
 
 /// Read a keybinding file: at most 256 KiB of UTF-8, with a leading byte order mark ignored.
-/// An error means the file could not be read or parsed at all.
+/// An error means the file could not be read or parsed at all. Anything but a regular file
+/// (after symlinks) is refused before it is opened, since opening a FIFO or a terminal can block.
 pub(crate) fn read(path: &Path, format: Format) -> Result<Bindings, String> {
+    if !fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("keybindings file is not a regular file".into());
+    }
     let mut bytes = Vec::new();
     fs::File::open(path)
         .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
@@ -495,6 +502,42 @@ editor = { undo = "alt+z" }
             "keybindings file is not UTF-8"
         );
         assert!(read(&dir.path().join("missing.json"), Format::Json).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_files_that_are_not_regular_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.json");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let device = dir.path().join("device.json");
+        std::os::unix::fs::symlink("/dev/null", &device).unwrap();
+        let directory = dir.path().join("directory.toml");
+        fs::create_dir(&directory).unwrap();
+        for (path, format) in [
+            (fifo, Format::Json),
+            (device, Format::Json),
+            (directory, Format::Toml),
+        ] {
+            // Opening a FIFO for reading waits for a writer, so read on another thread.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let label = path.display().to_string();
+            std::thread::spawn(move || sender.send(read(&path, format).map(|_| ())));
+            let result = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("reading {label} blocked"));
+            assert_eq!(
+                result,
+                Err("keybindings file is not a regular file".to_owned()),
+                "{label}"
+            );
+        }
     }
 
     #[test]

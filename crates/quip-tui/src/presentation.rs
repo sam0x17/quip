@@ -193,4 +193,24 @@ mod tests {
         assert!(error.ends_with(" at line 1 column 14"), "{error}");
         assert!(loaded.issues.is_empty());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_the_file_is_an_error() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("keybindings.json");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loaded = keybindings(config.path(), None, Platform::default());
+        assert_eq!(loaded.path, Some(path));
+        assert_eq!(
+            loaded.keymap.unwrap_err(),
+            "keybindings file is not a regular file"
+        );
+    }
 }
