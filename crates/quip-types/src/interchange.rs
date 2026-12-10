@@ -11,6 +11,11 @@ pub const FILL_DEFAULT: f64 = 0.5;
 /// A destination whose usable window is smaller than this is too small.
 pub const MIN_USABLE_TOKENS: u64 = 8_192;
 
+/// The largest budget a fit plans with. No real window comes near it; the
+/// clamp keeps budget arithmetic far from overflow when a configured or
+/// catalog limit is garbage.
+pub const MAX_BUDGET_TOKENS: u64 = 1 << 40;
+
 /// Room left for the next prompt and the first reply in a Quip chat.
 pub const QUIP_FIRST_TURN_TOKENS: u64 = 8_000;
 
@@ -113,7 +118,8 @@ pub enum BudgetError {
 }
 
 impl FitPolicy {
-    /// `min(usable, budget_tokens ?? floor(usable × fill))`.
+    /// `min(usable, budget_tokens ?? floor(usable × fill))`, at most
+    /// [`MAX_BUDGET_TOKENS`].
     pub fn budget(&self, capacity: &TargetCapacity) -> Result<u64, BudgetError> {
         if !(self.fill > 0.0 && self.fill <= 1.0) {
             return Err(BudgetError::InvalidFill);
@@ -130,7 +136,7 @@ impl FitPolicy {
             // Exact for any usable window below 2^53 tokens.
             None => (usable as f64 * self.fill).floor() as u64,
         };
-        Ok(filled.min(usable))
+        Ok(filled.min(usable).min(MAX_BUDGET_TOKENS))
     }
 }
 
@@ -198,6 +204,11 @@ mod tests {
             ..FitPolicy::default()
         };
         assert_eq!(explicit.budget(&capacity), Ok(121_240));
+        // A garbage limit cannot produce a budget that overflows later sums.
+        assert_eq!(
+            FitPolicy::default().budget(&quip(u64::MAX, 9_000)),
+            Ok(MAX_BUDGET_TOKENS)
+        );
     }
 
     #[test]

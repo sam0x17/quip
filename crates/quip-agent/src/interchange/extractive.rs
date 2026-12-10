@@ -13,7 +13,7 @@
 //! shortened to 120, 80 and 40 characters, then collapsed to one line per
 //! day, then the oldest days are dropped.
 
-use super::plan::PRIOR_SHARE_PERCENT;
+use super::plan::{PRIOR_SHARE_PERCENT, share};
 use crate::{context::counters::count_text, secrets::KnownSecrets};
 use quip_external_session::one_line;
 use quip_types::{TimestampMs, TokenCounter};
@@ -115,8 +115,11 @@ pub fn summary_block(input: &SummaryInput<'_>) -> String {
     let tail = "</quip-transfer-summary>";
     let mut parts: Vec<String> = Vec::new();
     if let Some(prior) = input.prior {
-        let share = budget * PRIOR_SHARE_PERCENT / 100;
-        let prior = clip_paragraphs(&redact(prior), share, input.counter);
+        let prior = clip_paragraphs(
+            &redact(prior),
+            share(budget, PRIOR_SHARE_PERCENT),
+            input.counter,
+        );
         if !prior.is_empty() {
             parts.push(prior);
         }

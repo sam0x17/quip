@@ -135,6 +135,16 @@ impl Plan {
     }
 }
 
+/// `floor(value × percent / 100)` without overflow for any `u64`.
+pub fn share(value: u64, percent: u64) -> u64 {
+    let scaled = u128::from(value) * u128::from(percent) / 100;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+fn saturating_sum(values: impl Iterator<Item = u64>) -> u64 {
+    values.fold(0_u64, u64::saturating_add)
+}
+
 fn summary_reserve(budget: u64) -> u64 {
     (budget / 5).clamp(SUMMARY_MIN, SUMMARY_CAP)
 }
@@ -143,15 +153,20 @@ fn summary_reserve(budget: u64) -> u64 {
 pub fn plan(input: &PlanInput<'_>) -> Plan {
     let turns = input.turns;
     let budget = input.budget;
-    let fits_items = |items: u64| input.item_cap.is_none_or(|cap| items <= cap);
+    // Untiered plans leave the same headroom under an item cap as tiered ones.
+    let fits_items = |items: u64| {
+        input
+            .item_cap
+            .is_none_or(|cap| items.saturating_add(ITEM_RESERVE) <= cap)
+    };
     if !input.unmaterialized && !turns.is_empty() {
-        let verbatim: u64 = turns.iter().map(|turn| turn.verbatim).sum();
-        let items: u64 = turns.iter().map(|turn| turn.items_verbatim).sum();
+        let verbatim = saturating_sum(turns.iter().map(|turn| turn.verbatim));
+        let items = saturating_sum(turns.iter().map(|turn| turn.items_verbatim));
         if verbatim.saturating_add(input.prior_tokens) <= budget && fits_items(items) {
             return Plan::Verbatim;
         }
-        let full: u64 = turns.iter().map(|turn| turn.full).sum();
-        let items: u64 = turns.iter().map(|turn| turn.items_full).sum();
+        let full = saturating_sum(turns.iter().map(|turn| turn.full));
+        let items = saturating_sum(turns.iter().map(|turn| turn.items_full));
         if full.saturating_add(input.prior_tokens) <= budget && fits_items(items) {
             return Plan::AllFull;
         }
@@ -203,7 +218,7 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
     };
     let (anchor_cost, anchor_items) = costs.anchor(anchor_tier);
     let room = budget.saturating_sub(summary.saturating_add(anchor_cost));
-    let full_pool = room * FULL_SHARE / 100;
+    let full_pool = share(room, FULL_SHARE);
     let conversation_pool = room - full_pool;
     let mut full_start = anchor;
     let mut spent = 0_u64;
@@ -228,15 +243,15 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
     let mut items_over_cap = false;
     if let Some(cap) = input.item_cap {
         let items = |full_start: usize, conversation_start: usize| -> u64 {
-            anchor_items
-                + turns[full_start..anchor]
-                    .iter()
-                    .map(|turn| turn.items_full)
-                    .sum::<u64>()
-                + turns[conversation_start..full_start]
-                    .iter()
-                    .map(|turn| turn.items_conversation)
-                    .sum::<u64>()
+            saturating_sum(
+                std::iter::once(anchor_items)
+                    .chain(turns[full_start..anchor].iter().map(|turn| turn.items_full))
+                    .chain(
+                        turns[conversation_start..full_start]
+                            .iter()
+                            .map(|turn| turn.items_conversation),
+                    ),
+            )
         };
         while items(full_start, conversation_start).saturating_add(ITEM_RESERVE) > cap {
             if full_start < anchor {
@@ -269,44 +284,51 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
 /// The tokens a plan uses at most: kept turns at their tiers plus the
 /// summary budget (or the prior summary for the untiered plans).
 pub fn plan_cost(plan: &Plan, input: &PlanInput<'_>) -> u64 {
+    let turns = input.turns;
     match plan {
-        Plan::Verbatim => input.prior_tokens + input.turns.iter().map(|t| t.verbatim).sum::<u64>(),
-        Plan::AllFull => input.prior_tokens + input.turns.iter().map(|t| t.full).sum::<u64>(),
+        Plan::Verbatim => input
+            .prior_tokens
+            .saturating_add(saturating_sum(turns.iter().map(|t| t.verbatim))),
+        Plan::AllFull => input
+            .prior_tokens
+            .saturating_add(saturating_sum(turns.iter().map(|t| t.full))),
         Plan::Tiered(tiered) => {
             let anchor = tiered
                 .anchor
-                .map_or(0, |index| input.turns[index].anchor(tiered.anchor_tier).0);
-            anchor
-                + input.turns[tiered.full.clone()]
-                    .iter()
-                    .map(|turn| turn.full)
-                    .sum::<u64>()
-                + input.turns[tiered.conversation.clone()]
-                    .iter()
-                    .map(|turn| turn.conversation)
-                    .sum::<u64>()
-                + tiered.summary_budget
+                .map_or(0, |index| turns[index].anchor(tiered.anchor_tier).0);
+            saturating_sum(
+                [anchor, tiered.summary_budget]
+                    .into_iter()
+                    .chain(turns[tiered.full.clone()].iter().map(|t| t.full))
+                    .chain(
+                        turns[tiered.conversation.clone()]
+                            .iter()
+                            .map(|t| t.conversation),
+                    ),
+            )
         }
     }
 }
 
 /// The items a plan sends.
 pub fn plan_items(plan: &Plan, input: &PlanInput<'_>) -> u64 {
+    let turns = input.turns;
     match plan {
-        Plan::Verbatim => input.turns.iter().map(|t| t.items_verbatim).sum(),
-        Plan::AllFull => input.turns.iter().map(|t| t.items_full).sum(),
+        Plan::Verbatim => saturating_sum(turns.iter().map(|t| t.items_verbatim)),
+        Plan::AllFull => saturating_sum(turns.iter().map(|t| t.items_full)),
         Plan::Tiered(tiered) => {
-            tiered
+            let anchor = tiered
                 .anchor
-                .map_or(0, |index| input.turns[index].anchor(tiered.anchor_tier).1)
-                + input.turns[tiered.full.clone()]
-                    .iter()
-                    .map(|turn| turn.items_full)
-                    .sum::<u64>()
-                + input.turns[tiered.conversation.clone()]
-                    .iter()
-                    .map(|turn| turn.items_conversation)
-                    .sum::<u64>()
+                .map_or(0, |index| turns[index].anchor(tiered.anchor_tier).1);
+            saturating_sum(
+                std::iter::once(anchor)
+                    .chain(turns[tiered.full.clone()].iter().map(|t| t.items_full))
+                    .chain(
+                        turns[tiered.conversation.clone()]
+                            .iter()
+                            .map(|t| t.items_conversation),
+                    ),
+            )
         }
     }
 }

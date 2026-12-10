@@ -69,6 +69,16 @@ fn random_conversation(rng: &mut Rng) -> (Vec<TurnCosts>, u64, bool) {
 fn check_properties(input: &PlanInput<'_>, chosen: &Plan) {
     let anchor = input.turns.len() - 1;
     let min_anchor = input.turns[anchor].prompt_only;
+    // 5. With an item cap, every plan leaves the reserve free unless the
+    //    anchor alone exceeds the cap (reported).
+    if let Some(cap) = input.item_cap {
+        let reported = matches!(chosen, Plan::Tiered(tiered) if tiered.items_over_cap);
+        assert!(
+            reported || plan_items(chosen, input) + ITEM_RESERVE <= cap,
+            "{} items under a cap of {cap}: {chosen:?}",
+            plan_items(chosen, input)
+        );
+    }
     match chosen {
         Plan::Verbatim | Plan::AllFull => {
             assert!(!input.unmaterialized);
@@ -99,13 +109,6 @@ fn check_properties(input: &PlanInput<'_>, chosen: &Plan) {
             assert_eq!(tiered.conversation.end, tiered.full.start);
             assert_eq!(tiered.elided, 0..tiered.conversation.start);
             // 4. Turns are whole: a turn's call and result share its tier.
-            // 5. The item cap holds unless the anchor alone exceeds it.
-            if let Some(cap) = input.item_cap {
-                assert!(
-                    tiered.items_over_cap || plan_items(chosen, input) + ITEM_RESERVE <= cap,
-                    "{tiered:?}"
-                );
-            }
         }
     }
 }
@@ -301,6 +304,70 @@ fn the_item_cap_demotes_full_turns_then_elides_conversation_turns() {
     };
     assert!(over.items_over_cap);
     assert!(over.full.is_empty() && over.conversation.is_empty());
+}
+
+#[test]
+fn untiered_plans_leave_the_item_reserve_free() {
+    // Ten turns of 399 items: 3,990 fit under 4,000 but not with the reserve.
+    let turns: Vec<TurnCosts> = (0..10)
+        .map(|_| {
+            TurnCosts {
+                verbatim: 100,
+                full: 100,
+                tight: 100,
+                minimal: 100,
+                prompt_only: 20,
+                prompt_only_rest: 5,
+                conversation: 30,
+                items_verbatim: 399,
+                items_full: 399,
+                items_tight: 24,
+                items_minimal: 4,
+                items_prompt_only: 1,
+                items_conversation: 2,
+            }
+            .normalized()
+        })
+        .collect();
+    let input = PlanInput {
+        turns: &turns,
+        prior_tokens: 0,
+        unmaterialized: false,
+        budget: 1_000_000,
+        item_cap: Some(4_000),
+    };
+    let chosen = plan(&input);
+    assert!(matches!(chosen, Plan::Tiered(_)), "{chosen:?}");
+    assert!(plan_items(&chosen, &input) + ITEM_RESERVE <= 4_000);
+    check_properties(&input, &chosen);
+    // With the reserve free the whole conversation is sent as stored.
+    let roomy = PlanInput {
+        item_cap: Some(3_990 + ITEM_RESERVE),
+        ..input
+    };
+    assert_eq!(plan(&roomy), Plan::Verbatim);
+}
+
+#[test]
+fn huge_budgets_neither_overflow_nor_panic() {
+    let turns: Vec<TurnCosts> = (0..5).map(|seed| random_turn(&mut Rng(seed + 7))).collect();
+    for budget in [u64::MAX, u64::MAX / 4, u64::MAX / 60, u64::MAX / 100 + 1] {
+        for unmaterialized in [false, true] {
+            let input = PlanInput {
+                turns: &turns,
+                prior_tokens: u64::MAX / 2,
+                unmaterialized,
+                budget,
+                item_cap: None,
+            };
+            let chosen = plan(&input);
+            assert!(plan_cost(&chosen, &input) <= u64::MAX);
+            if let Plan::Tiered(tiered) = &chosen {
+                assert_eq!(tiered.full.end, turns.len() - 1);
+                assert!(!tiered.over_budget);
+            }
+        }
+    }
 }
 
 #[test]
