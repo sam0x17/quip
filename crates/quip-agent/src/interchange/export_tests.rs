@@ -1187,3 +1187,98 @@ fn tool_output_images_stored_content_and_skills_get_placeholders() {
     let all = format!("{entries:?}");
     assert!(!all.contains(sentinel));
 }
+
+#[test]
+fn a_secret_cut_by_a_stored_preview_is_redacted() {
+    let value = "Zq81-pW3x-Lm56-Rt0y-Hv2k-Nb7c-Df4g-Ja";
+    let partial = &value[..28];
+    let secrets = KnownSecrets::from_vars([("DATABASE_PASSWORD", value)]);
+    let stored = |preview: String| ContentBlock::TextBlob {
+        source: BlobRef {
+            sha256: "ab".repeat(32),
+            byte_length: 40_000,
+            media_type: "text/plain".into(),
+        },
+        preview,
+        kind: TextBlobKind::Text,
+    };
+    let preview = format!("{}\nDATABASE_PASSWORD={partial}", "log line\n".repeat(20));
+    let mut chat = Chat::new();
+    chat.push(NodePayload::Message(Message {
+        role: Role::User,
+        content: vec![
+            ContentBlock::text("Here is the dump:"),
+            stored(preview.clone()),
+        ],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+    chat.push(NodePayload::Message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolCall {
+            call_id: "call_env".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "env"}),
+        }],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+    chat.push(NodePayload::Message(Message {
+        role: Role::Tool,
+        content: vec![stored(preview.clone()), ContentBlock::text("exit 0")],
+        tool_call_id: Some("call_env".into()),
+        model: None,
+        usage: None,
+    }));
+    chat.push(NodePayload::Message(Message {
+        role: Role::Assistant,
+        content: vec![stored(preview.clone()), ContentBlock::text("That is all.")],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+    let conversation = Conversation::from_nodes(&chat.nodes);
+    let Item::Assistant { cuts, text } = &conversation.turns[0].items[1] else {
+        panic!("{:?}", conversation.turns[0].items);
+    };
+    assert_eq!(cuts, &[preview.len()]);
+    assert!(text.ends_with("\nThat is all."));
+    let capacity = claude_capacity();
+    for policy in [
+        FitPolicy::default(),
+        FitPolicy::with_fill(0.5, Some(9_000)).unwrap(),
+    ] {
+        let rendered = render_export(&request(
+            ExternalAgent::ClaudeCode,
+            &chat.nodes,
+            &capacity,
+            policy,
+            &secrets,
+        ))
+        .unwrap();
+        let text = format!("{:?}", rendered.document);
+        assert!(!text.contains(partial), "{text}");
+        assert!(text.contains("DATABASE_PASSWORD=<redacted:DATABASE_PASSWORD>"));
+        assert!(rendered.stats.redactions >= 3);
+    }
+    let rendered = render_export(&request(
+        ExternalAgent::ClaudeCode,
+        &chat.nodes,
+        &capacity,
+        FitPolicy::default(),
+        &secrets,
+    ))
+    .unwrap();
+    let text = format!("{:?}", rendered.document);
+    // Without a blob store the request keeps its preview and says so; the
+    // output and the reply carry on after the cut.
+    assert!(text.contains(&format!(
+        "DATABASE_PASSWORD=<redacted:DATABASE_PASSWORD>\\n[… {} bytes of the request elided; \
+         full text in the Quip chat]",
+        40_000 - preview.len()
+    )));
+    assert!(text.contains("DATABASE_PASSWORD=<redacted:DATABASE_PASSWORD>\\nexit 0"));
+    assert!(text.contains("DATABASE_PASSWORD=<redacted:DATABASE_PASSWORD>\\nThat is all."));
+}

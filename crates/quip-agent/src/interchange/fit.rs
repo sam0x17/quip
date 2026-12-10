@@ -863,6 +863,7 @@ mod tests {
             }),
             items: vec![Item::Assistant {
                 text: "They match.".into(),
+                cuts: Vec::new(),
             }],
             ..Turn::default()
         };

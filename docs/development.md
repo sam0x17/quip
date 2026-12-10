@@ -961,8 +961,11 @@ result.
 Ephemeral chats, empty chats and targets with fewer than 8,192 usable tokens
 are refused (exit 3; the message names the window). The chat's snapshot
 supplies the known secret values, which are redacted with token shapes before
-anything is clipped. The plan is the importer's planner with the target's
-counter and item cap; nothing is journaled.
+anything is clipped. Where a stored text's preview, such as the first 16 KiB
+of a long tool output, stops short of the stored text, a tail that may be a
+secret cut in two (at least four characters of a known value's start, or a
+token shape's start) is redacted as well. The plan is the importer's planner
+with the target's counter and item cap; nothing is journaled.
 
 - **Shapes.** When the whole branch fits as recorded, or with long outputs and
   messages shortened, and it has no earlier checkpoint, the note opens the

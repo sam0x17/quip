@@ -20,9 +20,13 @@
 //!   note turn whose prompt is the note.
 //!
 //! Recorded text is redacted with the chat's known secrets before it is
-//! clipped, so a clip never leaves part of a secret behind. The plan depends
-//! only on the conversation, the capacity and the policy, never on ids or
-//! times, so a dry run reports the fit a real export writes.
+//! clipped, so a clip never leaves part of a secret behind. Where a stored
+//! text's preview (or a request loaded up to its limit) ends short of the
+//! stored text, a tail that may be a secret cut short is redacted too
+//! ([`KnownSecrets::redact_cut`]).
+//!
+//! The plan depends only on the conversation, the capacity and the policy,
+//! never on ids or times, so a dry run reports the fit a real export writes.
 
 use super::{
     extractive::{IndexEntry, SummaryInput, format_date, summary_block},
@@ -323,13 +327,30 @@ struct Redactor<'a> {
 
 impl Redactor<'_> {
     fn redact(&mut self, text: &str) -> String {
-        match self.secrets.redact(text) {
-            Cow::Borrowed(text) => text.to_owned(),
-            Cow::Owned(text) => {
-                self.count += 1;
-                text
+        self.redact_pieces(text, &[])
+    }
+
+    /// Redacts text whose pieces end at `cuts` where a stored text's preview
+    /// ends: each such piece also loses a tail that may be a secret cut
+    /// short ([`KnownSecrets::redact_cut`]). The text counts once.
+    fn redact_pieces(&mut self, text: &str, cuts: &[usize]) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut changed = false;
+        let mut start = 0;
+        for &cut in cuts {
+            if cut < start || !text.is_char_boundary(cut) {
+                continue;
             }
+            let piece = self.secrets.redact_cut(&text[start..cut]);
+            changed |= matches!(piece, Cow::Owned(_));
+            out.push_str(&piece);
+            start = cut;
         }
+        let rest = self.secrets.redact(&text[start..]);
+        changed |= matches!(rest, Cow::Owned(_));
+        out.push_str(&rest);
+        self.count += u32::from(changed);
+        out
     }
 }
 
@@ -354,7 +375,9 @@ fn prepare(request: &ExportRequest<'_>, turn: &Turn, load_limit: u64) -> Prepare
     let mut result_images = 0;
     for item in &turn.items {
         match item {
-            Item::Assistant { text } => items.push(PreparedItem::Text(redactor.redact(text))),
+            Item::Assistant { text, cuts } => {
+                items.push(PreparedItem::Text(redactor.redact_pieces(text, cuts)))
+            }
             Item::Thinking { .. } => thinking += 1,
             Item::Note { text } => items.push(PreparedItem::Note(redactor.redact(text))),
             Item::Tool { call, result } => {
@@ -367,7 +390,7 @@ fn prepare(request: &ExportRequest<'_>, turn: &Turn, load_limit: u64) -> Prepare
                         lines.insert(0, images);
                     }
                     PreparedResult {
-                        text: redactor.redact(&result.text),
+                        text: redactor.redact_pieces(&result.text, &result.cuts),
                         is_error: result.is_error,
                         stored_bytes: result.truncated.then_some(result.bytes),
                         attachments: lines,
@@ -418,17 +441,25 @@ fn request_parts(
             ContentBlock::Text { text } => redactor.redact(text),
             ContentBlock::TextBlob {
                 source, preview, ..
-            } => match request.blobs {
-                Some(blobs) if source.byte_length > preview.len() as u64 => {
-                    let (text, missing) = load_text(blobs, source, preview, room);
-                    let mut text = redactor.redact(&text);
-                    if missing > 0 {
-                        text.push_str(&request_elided(missing, PLACE));
+            } => {
+                let (text, missing) = match request.blobs {
+                    Some(blobs) if source.byte_length > preview.len() as u64 => {
+                        load_text(blobs, source, preview, room)
                     }
+                    _ => (
+                        preview.clone(),
+                        source.byte_length.saturating_sub(preview.len() as u64),
+                    ),
+                };
+                if missing > 0 {
+                    // The text stops short of the stored text.
+                    let mut text = redactor.redact_pieces(&text, &[text.len()]);
+                    text.push_str(&request_elided(missing, PLACE));
                     text
+                } else {
+                    redactor.redact(&text)
                 }
-                _ => redactor.redact(preview),
-            },
+            }
             _ => continue,
         };
         room = room.saturating_sub(part.len() as u64);

@@ -16,6 +16,11 @@
 //!    `<redacted>` in text Quip generates, such as summaries and indexes, but
 //!    not in recorded history, where they would hide too much.
 //!
+//! Text cut from a longer text, such as a stored output's preview, may end
+//! partway through a secret that no rule then matches. [`KnownSecrets::
+//! redact_cut`] also replaces such a tail: the start of a known value (at
+//! least [`MIN_CUT_CHARS`] characters) or the start of a token shape.
+//!
 //! Secrets that match none of these pass through unchanged.
 
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -50,6 +55,10 @@ pub const SECRET_NAMES: [&str; 8] = [
 /// Shorter values are too likely to occur by chance to replace.
 pub const MIN_SECRET_CHARS: usize = 8;
 
+/// A cut text's tail is replaced when it is at least this many characters
+/// of the start of a known value.
+pub const MIN_CUT_CHARS: usize = 4;
+
 const REDACTED: &str = "<redacted>";
 
 /// Whether an environment variable's name marks it as a credential.
@@ -70,6 +79,8 @@ pub fn is_secret_name(name: &str) -> bool {
 pub struct KnownSecrets {
     /// Variable names, indexed like the matcher's patterns.
     names: Vec<String>,
+    /// The values, indexed like `names`.
+    values: Vec<String>,
     matcher: Option<AhoCorasick>,
 }
 
@@ -109,8 +120,10 @@ impl KnownSecrets {
             .match_kind(MatchKind::LeftmostLongest)
             .build(pairs.iter().map(|(_, value)| value.as_str()))
             .ok();
+        let (names, values) = pairs.into_iter().unzip();
         Self {
-            names: pairs.into_iter().map(|(name, _)| name).collect(),
+            names,
+            values,
             matcher,
         }
     }
@@ -132,6 +145,41 @@ impl KnownSecrets {
             Cow::Borrowed(_) => known,
             Cow::Owned(owned) => Cow::Owned(owned),
         }
+    }
+
+    /// Redacts recorded text that was cut from a longer one at its end, such
+    /// as a stored output's preview: as [`Self::redact`], and a tail that may
+    /// be a secret cut short is replaced too. That is the longest tail that
+    /// is at least [`MIN_CUT_CHARS`] characters of the start of a known value
+    /// (`<redacted:NAME>`), or the start of a token shape (`<redacted>`).
+    pub fn redact_cut<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let redacted = self.redact(text);
+        let known = self.values.iter().enumerate().filter_map(|(index, value)| {
+            // Proper prefixes only: a whole value was replaced above.
+            value
+                .char_indices()
+                .map(|(end, _)| end)
+                .skip(MIN_CUT_CHARS)
+                .filter(|end| redacted.ends_with(&value[..*end]))
+                .last()
+                .map(|end| (redacted.len() - end, Some(index)))
+        });
+        let shapes = cut_shapes()
+            .iter()
+            .filter_map(|shape| shape.find(&redacted).map(|found| (found.start(), None)));
+        let Some((start, index)) = known.chain(shapes).min_by_key(|(start, _)| *start) else {
+            return redacted;
+        };
+        let mut out = redacted[..start].to_owned();
+        match index {
+            Some(index) => {
+                out.push_str("<redacted:");
+                out.push_str(&self.names[index]);
+                out.push('>');
+            }
+            None => out.push_str(REDACTED),
+        }
+        Cow::Owned(out)
     }
 
     /// Redacts known values, token shapes and generic patterns, for text
@@ -191,6 +239,25 @@ fn token_shapes() -> &'static [Regex] {
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("valid token shape"))
+        .collect()
+    })
+}
+
+/// The starts of the token shapes, at the end of a text.
+fn cut_shapes() -> &'static [Regex] {
+    static SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
+    SHAPES.get_or_init(|| {
+        [
+            r"\bsk-ant-[A-Za-z0-9_-]*\z",
+            r"\bsk-(?:proj-)?[A-Za-z0-9_-]{4,}\z",
+            r"\bgh[pousr]_[A-Za-z0-9]{4,}\z",
+            r"\bgithub_pat_[A-Za-z0-9_]*\z",
+            r"\bAKIA[0-9A-Z]{4,}\z",
+            r"\bxox[abpr]-[A-Za-z0-9-]*\z",
+            r"\beyJ[\w-]{4,}(?:\.[\w-]*){0,2}\z",
+        ]
+        .iter()
+        .map(|pattern| Regex::new(pattern).expect("valid cut token shape"))
         .collect()
     })
 }
@@ -292,6 +359,52 @@ mod tests {
         // Near misses stay.
         for text in ["sk-short", "ghp_short", "AKIA1234", "eyJabc.def.ghi"] {
             assert_eq!(secrets.redact(text), text);
+        }
+    }
+
+    #[test]
+    fn a_cut_text_loses_a_tail_that_may_be_a_secret_cut_short() {
+        let value = "Zq81-pW3x-Lm56-Rt0y-Hv2k-Nb7c-Df4g-Ja";
+        let secrets = KnownSecrets::from_vars([("DATABASE_PASSWORD", value)]);
+        let cut = format!("env\nDATABASE_PASSWORD={}", &value[..28]);
+        assert_eq!(secrets.redact(&cut), cut, "no whole value to match");
+        assert_eq!(
+            secrets.redact_cut(&cut),
+            "env\nDATABASE_PASSWORD=<redacted:DATABASE_PASSWORD>"
+        );
+        // Four characters are enough; three are not.
+        assert_eq!(
+            secrets.redact_cut("x=Zq81"),
+            "x=<redacted:DATABASE_PASSWORD>"
+        );
+        assert_eq!(secrets.redact_cut("x=Zq8"), "x=Zq8");
+        // Whole values are redacted as usual, before the tail is looked at.
+        assert_eq!(
+            secrets.redact_cut(&format!("{value} then Zq81-p")),
+            "<redacted:DATABASE_PASSWORD> then <redacted:DATABASE_PASSWORD>"
+        );
+        // Token shapes cut below their minimum length.
+        let none = KnownSecrets::default();
+        for (cut, kept) in [
+            ("key sk-ant-api03-abc", "key "),
+            ("key sk-proj-abcd", "key "),
+            ("token ghp_abcdEFGH", "token "),
+            ("id AKIAABCD", "id "),
+            ("jwt eyJhbGciOiJI", "jwt "),
+            ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIi", "jwt "),
+        ] {
+            assert_eq!(none.redact_cut(cut), format!("{kept}<redacted>"), "{cut}");
+        }
+        // Words that only contain a shape's start are left alone, and
+        // nothing changes away from the end.
+        for text in [
+            "the task-list",
+            "risk-free",
+            "sk-ant-x then more",
+            "ends in Zq",
+        ] {
+            assert_eq!(none.redact_cut(text), text);
+            assert_eq!(secrets.redact_cut(text), text);
         }
     }
 

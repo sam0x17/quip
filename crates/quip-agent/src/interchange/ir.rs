@@ -7,7 +7,9 @@
 //! branch summaries, synthetic results and mail are not.
 //!
 //! Long text stored as a `TextBlob` appears by its preview; [`Prompt`] keeps
-//! the full size so a copy can be costed and loaded in full. Thinking stays
+//! the full size so a copy can be costed and loaded in full. Assistant text
+//! and tool output note where a preview ends short of its stored text, since
+//! whatever the preview ends with may be cut short. Thinking stays
 //! thinking whether it is inline or a blob. Agent mail, user shell commands
 //! and interrupted replies become notes.
 
@@ -69,6 +71,8 @@ pub struct Prompt {
 pub enum Item {
     Assistant {
         text: String,
+        /// Byte offsets in `text` where a stored text's preview ends.
+        cuts: Vec<usize>,
     },
     /// Quip destinations only; never exported.
     Thinking {
@@ -99,6 +103,8 @@ pub struct ToolResultIr {
     pub bytes: u64,
     /// Part of the text is stored in a blob beyond its preview.
     pub truncated: bool,
+    /// Byte offsets in `text` where a stored text's preview ends.
+    pub cuts: Vec<usize>,
     /// What the output holds besides text, in order.
     pub attachments: Vec<Attachment>,
 }
@@ -232,15 +238,20 @@ impl Conversation {
                                 }),
                                 other => {
                                     let text = text_of(std::slice::from_ref(other));
+                                    let cut = matches!(
+                                        other,
+                                        ContentBlock::TextBlob { source, preview, .. }
+                                            if source.byte_length > preview.len() as u64
+                                    );
                                     if !text.is_empty() {
-                                        push_assistant(&mut turn.items, text);
+                                        push_assistant(&mut turn.items, text, cut);
                                     }
                                 }
                             }
                         }
                     }
                     Role::Tool => {
-                        let (text, bytes, truncated) = output_text(&message.content);
+                        let (text, bytes, truncated, cuts) = output_text(&message.content);
                         let is_error = text.starts_with("Tool reported an error:");
                         let id = message.tool_call_id.as_deref();
                         if let Some(Item::Tool { result, .. }) = turn.items.iter_mut().find(
@@ -251,6 +262,7 @@ impl Conversation {
                                 is_error,
                                 bytes,
                                 truncated,
+                                cuts,
                                 attachments: Attachment::of(&message.content),
                             });
                         }
@@ -299,7 +311,7 @@ impl Turn {
     /// The last assistant text in the turn.
     pub fn final_text(&self) -> Option<&str> {
         self.items.iter().rev().find_map(|item| match item {
-            Item::Assistant { text } => Some(text.as_str()),
+            Item::Assistant { text, .. } => Some(text.as_str()),
             _ => None,
         })
     }
@@ -312,12 +324,22 @@ impl Turn {
     }
 }
 
-fn push_assistant(items: &mut Vec<Item>, text: String) {
-    if let Some(Item::Assistant { text: previous }) = items.last_mut() {
+/// Adds assistant text, joining it to assistant text just before; `cut`
+/// says the text is a stored text's preview that ends short of it.
+fn push_assistant(items: &mut Vec<Item>, text: String, cut: bool) {
+    if let Some(Item::Assistant {
+        text: previous,
+        cuts,
+    }) = items.last_mut()
+    {
         previous.push('\n');
         previous.push_str(&text);
+        if cut {
+            cuts.push(previous.len());
+        }
     } else {
-        items.push(Item::Assistant { text });
+        let cuts = if cut { vec![text.len()] } else { Vec::new() };
+        items.push(Item::Assistant { text, cuts });
     }
 }
 
@@ -345,30 +367,38 @@ pub fn full_size(content: &[ContentBlock]) -> (u64, bool) {
     (bytes.saturating_add(parts.saturating_sub(1)), truncated)
 }
 
-/// A tool output's text, without the stored content it attaches, and its
-/// size as [`full_size`] measures it.
-fn output_text(content: &[ContentBlock]) -> (String, u64, bool) {
-    let mut parts: Vec<&str> = Vec::new();
+/// A tool output's text, without the stored content it attaches; its size
+/// as [`full_size`] measures it; whether a part is stored beyond its
+/// preview; and where each such preview ends in the text.
+fn output_text(content: &[ContentBlock]) -> (String, u64, bool, Vec<usize>) {
+    let mut text = String::new();
+    let mut parts = 0_u64;
     let mut bytes = 0_u64;
-    let mut truncated = false;
+    let mut cuts = Vec::new();
     for block in content {
-        match block {
-            ContentBlock::Text { text } => {
-                parts.push(text);
-                bytes = bytes.saturating_add(text.len() as u64);
-            }
+        let (part, length, cut) = match block {
+            ContentBlock::Text { text: body } => (body, body.len() as u64, false),
             ContentBlock::TextBlob {
                 source, preview, ..
-            } => {
-                parts.push(preview);
-                truncated |= source.byte_length > preview.len() as u64;
-                bytes = bytes.saturating_add(source.byte_length.max(preview.len() as u64));
-            }
-            _ => {}
+            } => (
+                preview,
+                source.byte_length.max(preview.len() as u64),
+                source.byte_length > preview.len() as u64,
+            ),
+            _ => continue,
+        };
+        if parts > 0 {
+            text.push('\n');
+        }
+        text.push_str(part);
+        parts += 1;
+        bytes = bytes.saturating_add(length);
+        if cut {
+            cuts.push(text.len());
         }
     }
-    let joins = (parts.len() as u64).saturating_sub(1);
-    (parts.join("\n"), bytes.saturating_add(joins), truncated)
+    let joins = parts.saturating_sub(1);
+    (text, bytes.saturating_add(joins), !cuts.is_empty(), cuts)
 }
 
 /// The text a model would read from content blocks; blobs show their
@@ -451,7 +481,8 @@ mod tests {
                     text: "Private reasoning".into()
                 },
                 Item::Assistant {
-                    text: "The reply.".into()
+                    text: "The reply.".into(),
+                    cuts: Vec::new(),
                 },
             ]
         );
