@@ -14,8 +14,8 @@
 
 use super::{
     CapacityProfile, CapacityReceipt, CapacityTarget, ContextCapacity, HostFact,
-    MAX_CAPACITY_RECEIPT_BYTES, ProfileChanges, RECEIPT_DIRECTORY, fingerprint, profile_file_stem,
-    settings_io,
+    MAX_CAPACITY_RECEIPT_BYTES, MeasuredCapacity, ProfileChanges, RECEIPT_DIRECTORY, ReceiptLookup,
+    fingerprint, profile_file_stem, settings_io,
 };
 use crate::settings::filesystem::Directory;
 use quip_types::TimestampMs;
@@ -508,10 +508,11 @@ pub struct AppliedCapacity {
     pub applied_at_ms: TimestampMs,
     pub backend: String,
     pub model: String,
-    /// [`CapacityReceipt::digest`] of the matched receipt, or `None` when
-    /// the generation used a pin or fallback without one.
+    /// [`CapacityReceipt::digest`] of the receipt whose measurement set the
+    /// generation's limits, or `None` when a pin or the fallback did.
     pub receipt_digest: Option<String>,
     pub context_tokens: u64,
+    /// The engine instances the generation launched.
     pub instances: u32,
     pub automatic: bool,
     /// The effective ceiling's reason, as [`ContextCapacity::reason`] says.
@@ -519,20 +520,38 @@ pub struct AppliedCapacity {
 }
 
 impl AppliedCapacity {
+    /// The record of a generation that launched `instances` engine
+    /// instances with the limits in `capacity`, which were resolved from
+    /// `lookup` for `profile`. The receipt is named only when it matched and
+    /// `capacity` used its measurement, so a stale, ignored or unused
+    /// receipt never reads as applied.
     pub fn new(
         profile: &CapacityProfile,
+        lookup: &ReceiptLookup,
         capacity: &ContextCapacity,
-        receipt: Option<&CapacityReceipt>,
+        instances: u32,
         applied_at_ms: TimestampMs,
     ) -> Self {
+        let receipt_digest = match lookup {
+            ReceiptLookup::Matched(receipt)
+                if capacity.measured
+                    == Some(MeasuredCapacity {
+                        tokens: receipt.context_tokens,
+                        at_ms: receipt.measured_at_ms,
+                    }) =>
+            {
+                Some(receipt.digest())
+            }
+            _ => None,
+        };
         Self {
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             applied_at_ms,
             backend: profile.backend.clone(),
             model: profile.model.clone(),
-            receipt_digest: receipt.map(CapacityReceipt::digest),
+            receipt_digest,
             context_tokens: capacity.limit,
-            instances: capacity.instances,
+            instances,
             automatic: capacity.automatic,
             reason: capacity.reason(),
         }
@@ -1081,8 +1100,9 @@ mod tests {
     fn applied() -> AppliedCapacity {
         let target = super::super::tests::omlx_target(None, None, 1);
         let receipt = CapacityReceipt::new(target.profile.clone(), 589_824, AT, "probe");
-        let capacity = target.resolve_lookup(super::super::ReceiptLookup::Matched(receipt.clone()));
-        AppliedCapacity::new(&target.profile, &capacity, Some(&receipt), AT + 5)
+        let lookup = ReceiptLookup::Matched(receipt);
+        let capacity = target.resolve_lookup(lookup.clone());
+        AppliedCapacity::new(&target.profile, &lookup, &capacity, 1, AT + 5)
     }
 
     #[test]
@@ -1110,8 +1130,14 @@ mod tests {
 
         // A generation without a matching receipt records none.
         let target = super::super::tests::omlx_target(None, None, 1);
-        let fallback = target.resolve_lookup(super::super::ReceiptLookup::Missing);
-        let unmeasured = AppliedCapacity::new(&target.profile, &fallback, None, AT + 6);
+        let fallback = target.resolve_lookup(ReceiptLookup::Missing);
+        let unmeasured = AppliedCapacity::new(
+            &target.profile,
+            &ReceiptLookup::Missing,
+            &fallback,
+            1,
+            AT + 6,
+        );
         write_applied(&state, &unmeasured).unwrap();
         let read = read_applied(&state).unwrap().unwrap();
         assert_eq!(read.receipt_digest, None);
@@ -1124,6 +1150,52 @@ mod tests {
         malformed.receipt_digest = None;
         malformed.instances = 0;
         assert!(write_applied(&state, &malformed).is_err());
+    }
+
+    #[test]
+    fn applied_capacity_names_only_a_receipt_the_limits_used_and_the_launched_count() {
+        // An automatic count adopts a receipt measured with two instances,
+        // while the engine launched one.
+        let target = super::super::tests::omlx_target(None, None, 2);
+        let receipt = CapacityReceipt::new(
+            CapacityProfile {
+                instances: 2,
+                ..target.profile.clone()
+            },
+            524_288,
+            AT,
+            "probe",
+        );
+        let matched = ReceiptLookup::Matched(receipt.clone());
+        let capacity = target.resolve_lookup(matched.clone());
+        assert_eq!(capacity.instances, 2);
+        let applied = AppliedCapacity::new(&target.profile, &matched, &capacity, 1, AT);
+        assert_eq!(applied.instances, 1);
+        assert_eq!(applied.receipt_digest, Some(receipt.digest()));
+
+        // A receipt the limits did not use is not named: a stale one, one
+        // below the minimum, one the request policy set aside, and one that
+        // differs from the measurement in the limits.
+        let stale = ReceiptLookup::Stale {
+            receipt: receipt.clone(),
+            changed: ProfileChanges::default(),
+        };
+        let below = ReceiptLookup::BelowMinimum(receipt.clone());
+        for (lookup, capacity) in [
+            (stale.clone(), target.resolve_lookup(stale)),
+            (below.clone(), target.resolve_lookup(below)),
+            (matched.clone(), capacity.clone().without_measurement()),
+            (
+                ReceiptLookup::Matched(CapacityReceipt {
+                    measured_at_ms: AT + 1,
+                    ..receipt.clone()
+                }),
+                capacity.clone(),
+            ),
+        ] {
+            let applied = AppliedCapacity::new(&target.profile, &lookup, &capacity, 1, AT);
+            assert_eq!(applied.receipt_digest, None, "{lookup:?}");
+        }
     }
 
     #[test]
