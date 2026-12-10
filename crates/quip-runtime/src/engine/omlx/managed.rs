@@ -381,7 +381,19 @@ mod tests {
             Err(OmlxError::PreviousEngineAlive)
         ));
         child.kill().await.unwrap();
-        assert!(engine_lease(&root).is_ok());
+        // A parallel test may fork while the lease descriptor is open. Such
+        // a child can retain the lease until it execs and closes inherited
+        // descriptors.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match engine_lease(&root) {
+                Ok(_) => break,
+                Err(OmlxError::PreviousEngineAlive) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("the lease stayed held after its child exited: {error}"),
+            }
+        }
     }
 
     #[test]
