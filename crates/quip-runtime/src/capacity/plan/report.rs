@@ -30,10 +30,12 @@ use std::{fmt::Write as _, path::Path};
 /// gets a new schema; new fields may appear within one.
 pub const PROBE_PLAN_SCHEMA: &str = "quip-probe-plan-v1";
 
-/// Mac probe time: typically about 8 minutes, at most the 20-minute soft
-/// budget.
+/// Mac probe time: typically about 8 minutes and usually within the
+/// 20-minute soft budget, at which the probe skips optional steps; the
+/// 45-minute hard budget stops it.
 const MAC_EXPECTED_SECONDS: u64 = 8 * 60;
-const MAC_WORST_SECONDS: u64 = 20 * 60;
+const MAC_SOFT_SECONDS: u64 = 20 * 60;
+const MAC_WORST_SECONDS: u64 = 45 * 60;
 /// Linux probe time per quantization with the weights in the page cache;
 /// a cold first load adds 70 to 80 seconds.
 const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
@@ -724,9 +726,13 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
         duration: PlanDuration {
             expected_seconds: MAC_EXPECTED_SECONDS,
             worst_seconds: MAC_WORST_SECONDS,
-            disruption: "a probe stops the model for about 8 minutes, at most 20 minutes; --plan \
-                         stops nothing"
-                .into(),
+            disruption: format!(
+                "a probe stops the model for about {} minutes, usually under {}, at most {} \
+                 minutes; --plan stops nothing",
+                MAC_EXPECTED_SECONDS / 60,
+                MAC_SOFT_SECONDS / 60,
+                MAC_WORST_SECONDS / 60
+            ),
         },
         notes: vec![
             "The Mac's ceiling is measured by the probe; this prediction only says where it \

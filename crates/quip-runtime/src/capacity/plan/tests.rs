@@ -991,7 +991,11 @@ fn mac_external_and_unsupported_plans() {
          ceiling until a probe measures it; a later release changes it to the conservative \
          262,144."
     ));
-    assert!(text.contains("at most 20 minutes; --plan stops nothing"));
+    assert_eq!(plan.duration.worst_seconds, 45 * 60);
+    assert!(text.contains(
+        "Duration: a probe stops the model for about 8 minutes, usually under 20, at most 45 \
+         minutes; --plan stops nothing\n"
+    ));
 
     // A pinned count is what runs.
     let mut managed = ManagedOmlxSettings::new("/opt/python".into());
