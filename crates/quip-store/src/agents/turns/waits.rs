@@ -31,20 +31,27 @@ impl Store {
     }
 
     /// Whether this `agent_wait` call committed a registration and, if so,
-    /// whether it still holds the turn. `None` means the call changed nothing.
+    /// whether it still holds the turn. A call whose dependency is already
+    /// settled has nothing to wait for, whether or not it committed, so it
+    /// reports `Some(false)`. `None` means the call changed nothing.
     pub fn registered_agent_wait(
         &self,
         lease: RunLease,
         invocation: ToolInvocationId,
     ) -> Result<Option<bool>> {
-        let session_id = run(&self.connection, lease.run_id)?.session_id;
-        let Some(wait) = last_registration(&self.connection, session_id)? else {
+        let c = &self.connection;
+        let session_id = run(c, lease.run_id)?.session_id;
+        if let Some(wait) = last_registration(c, session_id)?
+            && wait.lease == lease
+            && wait.invocation == invocation
+        {
+            return Ok(Some(!wait.retired && !resolved(c, &wait)?));
+        }
+        let tool = tool(c, invocation)?;
+        let Ok(condition) = serde_json::from_value::<AgentWait>(tool.arguments.clone()) else {
             return Ok(None);
         };
-        if wait.lease != lease || wait.invocation != invocation {
-            return Ok(None);
-        }
-        Ok(Some(!wait.retired && !resolved(&self.connection, &wait)?))
+        Ok(already_resolved(c, session_id, &condition)?.then_some(false))
     }
 
     pub fn agent_wait(&self, session_id: SessionId) -> Result<Option<AgentWait>> {
@@ -306,13 +313,39 @@ fn last_registration(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
         .transpose()
 }
 
+/// Whether `session`'s wait on `condition` would resolve at once, as
+/// registering it does without inserting a row. A condition that names no
+/// valid dependency is not resolved; registering it is refused.
+pub(in crate::agents) fn already_resolved(
+    c: &Connection,
+    session: SessionId,
+    condition: &AgentWait,
+) -> Result<bool> {
+    let dependency = match *condition {
+        AgentWait::Child { agent_id } => match find_agent(c, agent_id)? {
+            Some(agent) if agent.parent_id == session => agent.id,
+            _ => return Ok(false),
+        },
+        AgentWait::Answer { correlation_id } => match typed_question(c, correlation_id) {
+            Ok(question) if question.from == session => question.to,
+            Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        },
+    };
+    resolved_on(c, dependency, condition)
+}
+
 pub(super) fn resolved(c: &Connection, wait: &StoredWait) -> Result<bool> {
+    resolved_on(c, wait.dependency, &wait.condition)
+}
+
+fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> Result<bool> {
     // The answer's authenticated correlation and participants were checked when
     // accepting it. A terminated recipient can no longer answer the question.
-    if find_agent(c, wait.dependency)?.is_some_and(|agent| agent.state.is_terminal()) {
+    if find_agent(c, dependency)?.is_some_and(|agent| agent.state.is_terminal()) {
         return Ok(true);
     }
-    match wait.condition {
+    match *condition {
         AgentWait::Child { .. } => Ok(false),
         AgentWait::Answer { correlation_id } => Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_mail a JOIN mail m ON m.id = a.id

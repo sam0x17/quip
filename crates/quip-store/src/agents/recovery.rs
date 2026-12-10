@@ -1,6 +1,6 @@
-//! Settle coordinated calls that were in flight when the daemon stopped. A
-//! call's effect and its receipt commit in one transaction, so the receipt
-//! says whether it applied.
+//! Settle coordinated calls that were in flight when their run was fenced, by
+//! a restart or a state change. A call's effect and its receipt commit in one
+//! transaction, so the receipt says whether it applied.
 
 use super::*;
 use serde::Deserialize;
@@ -11,9 +11,11 @@ const RECOVERED_DETAILS_BYTES: usize = 32 * 1024;
 const NOT_APPLIED: &str =
     "Not applied: Quip stopped before this call committed. Repeat it if it is still needed.";
 
-pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> {
+/// Settle the run's started coordination calls whose outcome the journal
+/// knows. Returns whether it settled any.
+pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {
     if !schema_available(c)? {
-        return Ok(());
+        return Ok(false);
     }
     let started: Vec<ToolInvocationId> = records(
         c,
@@ -23,6 +25,7 @@ pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -
          ORDER BY id",
         [run.id.to_string()],
     )?;
+    let mut settled = false;
     for id in started {
         let mut invocation = tool(c, id)?;
         let Some(outcome) = known_outcome(c, run, &invocation)? else {
@@ -32,8 +35,9 @@ pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -
         invocation.outcome = Some(outcome);
         put_tool(c, &invocation)?;
         emit(c, run.session_id, Event::ToolChanged(invocation), now)?;
+        settled = true;
     }
-    Ok(())
+    Ok(settled)
 }
 
 fn known_outcome(
@@ -53,6 +57,18 @@ fn known_outcome(
     }
     if invocation.name == "agent_wait" {
         let Some(wait) = turns::recover_registered_wait(c, run, invocation)? else {
+            // A wait whose dependency was already settled registers nothing
+            // and returns at once; that is still its result now.
+            if let Some(wait) = arguments::<AgentWait>(invocation)
+                && turns::already_resolved(c, run.session_id, &wait)?
+            {
+                let details = json!({"waiting": false, "dependency": wait});
+                return Ok(Some(ToolOutcome {
+                    content: vec![ContentBlock::text(details.to_string())],
+                    is_error: false,
+                    structured_content: details,
+                }));
+            }
             return Ok(Some(not_applied()));
         };
         let mut details = json!({"waiting": true, "dependency": wait});

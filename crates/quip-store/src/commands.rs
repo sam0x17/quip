@@ -1130,16 +1130,19 @@ pub(super) fn session_has_unknown(c: &Connection, id: SessionId) -> Result<bool>
         |r| r.get(0),
     )?)
 }
-/// Fence the run's started tools. A read-only tool has no effect to reconcile,
-/// so it settles as interrupted; any other tool's outcome is unknown.
-/// Returns whether any tool was started.
+/// Fence the run's started tools, before its epoch advances. An agent
+/// coordination call settles from its receipt, or as not applied without one,
+/// because its effect commits atomically. A read-only tool has no effect to
+/// reconcile, so it settles as interrupted. Any other tool's outcome is
+/// unknown. Returns whether any tool was started.
 pub(super) fn mark_started_unknown(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {
+    let settled = agents::recovery::recover_known_tools(c, run, now)?;
     let mut stmt =
         c.prepare("SELECT id FROM tools WHERE run_id = ?1 AND state = 'started' ORDER BY id")?;
     let ids = stmt
         .query_map([run.id.to_string()], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let changed = !ids.is_empty();
+    let changed = settled || !ids.is_empty();
     for id in ids {
         let id = id
             .parse()

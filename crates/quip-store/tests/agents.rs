@@ -2651,3 +2651,134 @@ fn agents_waiting_for_each_others_answers_are_each_woken_once() {
         "{after:?}"
     );
 }
+
+#[test]
+fn fencing_a_run_settles_its_coordination_calls_from_their_receipts() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture.run(root, fixture.branch);
+    let sent = tool_call(
+        &mut fixture,
+        lease,
+        "agent_send",
+        serde_json::json!({"recipient": child.id, "kind": "update", "body": "Use fixture A."}),
+        EffectKind::Mutating,
+    );
+    fixture
+        .operation(
+            AgentActor::Session { id: root, lease },
+            &AgentRequest {
+                id: CommandId(sent.0),
+                command: AgentCommand::SendMail(Box::new(AgentMail {
+                    id: MailId(sent.0),
+                    from: root,
+                    to: child.id,
+                    reply_to: None,
+                    kind: MailKind::Update,
+                    body: "Use fixture A.".into(),
+                    attachments: Vec::new(),
+                })),
+            },
+        )
+        .unwrap();
+    let unsent = tool_call(
+        &mut fixture,
+        lease,
+        "agent_send",
+        serde_json::json!({"recipient": child.id, "kind": "update", "body": "Use fixture B."}),
+        EffectKind::Mutating,
+    );
+    // The executor failed, or the run was paused or archived, before these
+    // calls settled. The fence knows both outcomes, as a restart does.
+    run_state(&mut fixture, lease, RunState::Interrupted);
+    let tool = fixture.store.get_tool(sent).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    let outcome = tool.outcome.unwrap();
+    assert!(!outcome.is_error);
+    assert_eq!(
+        outcome.structured_content[0]["id"],
+        serde_json::to_value(MailId(sent.0)).unwrap()
+    );
+    assert_eq!(settled_error(&fixture, unsent), NOT_APPLIED);
+    assert!(
+        !fixture
+            .store
+            .session_has_unknown_tool_effects(root)
+            .unwrap()
+    );
+    assert_eq!(fixture.store.mailbox_cursor(child.id).unwrap().accepted, 1);
+}
+
+#[test]
+fn a_wait_that_resolved_at_once_recovers_as_not_waiting() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let lease = run.lease();
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease,
+                },
+                &send(child.id, root, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(
+                root,
+                child.id,
+                MailKind::Answer,
+                Some(question.context.id),
+                "fixture.txt",
+            ),
+        )
+        .unwrap();
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    // The answer is already there, so the wait returns at once and registers
+    // nothing. A lost reply still has a known result.
+    assert!(
+        !fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    assert_eq!(
+        fixture
+            .store
+            .registered_agent_wait(lease, invocation)
+            .unwrap(),
+        Some(false)
+    );
+
+    fixture.reopen();
+    fixture.store.recover_interrupted(13).unwrap();
+    let tool = fixture.store.get_tool(invocation).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    let outcome = tool.outcome.unwrap();
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert_eq!(
+        outcome.structured_content,
+        serde_json::json!({"waiting": false, "dependency": wait})
+    );
+}

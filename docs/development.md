@@ -845,7 +845,8 @@ for inference, runs a `!` shell command, or compacts or summarizes a branch.
 Paused, blocked, and interrupted runs are cancelled in the same transaction:
 the run epoch advances and started tools with side effects become
 `outcome_unknown`, so they are never replayed; started read-only tools settle
-as interrupted. Unfinished agents and goals are cancelled and journaled. An
+as interrupted, and started agent coordination calls settle from their
+receipts. Unfinished agents and goals are cancelled and journaled. An
 archived chat leaves the picker and `quip session list`, rejects new commands,
 and cannot be attached until it is restored. It also starts no extension
 processes; one that was already open exits after its idle timeout. Restoring
@@ -986,12 +987,16 @@ MCP servers control their own storage.
 After a daemon crash, use `quip run uncertain-effects` to list the run and
 invocation IDs of tools with an unknown outcome. Check the external effect,
 then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded` or use `failed`.
-Quip records the outcome without running the tool again. Restart recovery
-settles what it can know. A read-only tool that was running settles as
-`Interrupted before it finished. It has no side effects; run it again if
-needed.` An agent coordination call with a receipt gets its committed result.
-One without a receipt settles as `Not applied: Quip stopped before this call
-committed. Repeat it if it is still needed.` Neither blocks the chat.
+Quip records the outcome without running the tool again. Restart recovery,
+and any other stop of a run while tools are running (a pause, an executor
+failure, a goal closing its run, or deleting the chat), settles what it can
+know. A read-only tool that was running settles as `Interrupted before it
+finished. It has no side effects; run it again if needed.` An agent
+coordination call with a receipt gets its committed result. One without a
+receipt settles as `Not applied: Quip stopped before this call committed.
+Repeat it if it is still needed.`, except an `agent_wait` whose dependency had
+already settled, which reports that it is not waiting. None of these blocks the
+chat.
 
 A `bash` call that Quip stops at its timeout or output limit is a failed
 result, not an unknown effect, once its whole process group is verified
