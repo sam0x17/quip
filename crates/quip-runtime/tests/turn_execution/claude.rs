@@ -477,3 +477,84 @@ async fn settings_credentials_are_redacted_whatever_the_provider_decides() {
     }
     assert!(claude.requests().is_empty(), "every turn ran locally");
 }
+
+/// `[providers.claude] enabled = "off"` stops a running Claude turn at its
+/// next model request, without a restart and before the run ends (EP §12).
+#[tokio::test]
+async fn turning_claude_off_stops_a_running_turn_at_its_next_request() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let startup = store.initialize(saved.clone()).unwrap();
+    let (daemon, mut client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(local_config(&endpoint)),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    let home = home(&fixture, "running home");
+    let readme = home.join("notes.txt");
+    fs::write(&readme, "fixture notes").unwrap();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home,
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    // The first reply asks for a tool, late enough to turn Claude off
+    // while the request is open; the second must never be requested.
+    claude.push(
+        anthropic::tool_use(
+            "claude-opus-5-5",
+            "toolu_read",
+            "read",
+            json!({"path": readme.to_str().unwrap()}),
+        )
+        .after(Duration::from_secs(2)),
+    );
+    claude.push(anthropic::text("claude-opus-5-5", "Still here."));
+    let run = turn(&mut client, &session, "read the notes").await;
+    bounded(async {
+        while claude.requests().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::Off;
+    store.update(&startup.stamp, saved).unwrap();
+    let run = finished_run(&mut client, run.id).await;
+    assert_eq!(run.state, RunState::Blocked, "{:?}", run.reason);
+    let reason = run.reason.unwrap();
+    assert!(
+        reason.starts_with("provider_unavailable: claude.disabled"),
+        "{reason}"
+    );
+    assert_eq!(
+        claude.requests().len(),
+        1,
+        "no request after Claude was off"
+    );
+    // The tool the first reply asked for still ran and was journaled.
+    let journaled =
+        serde_json::to_string(&history(&mut client, session.active_branch).await).unwrap();
+    assert!(journaled.contains("fixture notes"), "{journaled}");
+    daemon.stop().await;
+}

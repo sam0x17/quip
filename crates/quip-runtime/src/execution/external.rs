@@ -224,13 +224,21 @@ pub(crate) struct ClaudeResolution {
     /// and whether or not a request sends it, for the chat's redactor (EP
     /// §10.3), in a set that gives none back.
     credentials: Arc<Credentials>,
+    /// The `[providers.claude]` settings it was made under, which its
+    /// routes also read.
+    settings: ClaudeProviderSettings,
 }
 
 impl ClaudeResolution {
-    fn new(state: ClaudeState, credentials: Credentials) -> Self {
+    fn new(
+        state: ClaudeState,
+        credentials: Credentials,
+        settings: &ClaudeProviderSettings,
+    ) -> Self {
         Self {
             state,
             credentials: Arc::new(credentials),
+            settings: settings.clone(),
         }
     }
 
@@ -279,7 +287,6 @@ struct Cached {
     /// The live settings generation it was made under: any saved change
     /// resolves again at the next request.
     generation: u64,
-    settings: ClaudeProviderSettings,
     at: Instant,
     resolution: Arc<ClaudeResolution>,
 }
@@ -319,7 +326,7 @@ impl ExternalProviders {
         let settings = &settings.claude;
         if let Some(cached) = lock(&self.cache).get(&environment.key)
             && cached.generation == generation
-            && cached.settings == *settings
+            && cached.resolution.settings == *settings
             && cached.at.elapsed() < RESOLUTION_TTL
         {
             return Arc::clone(&cached.resolution);
@@ -331,7 +338,6 @@ impl ExternalProviders {
             environment.key.clone(),
             Cached {
                 generation,
-                settings: settings.clone(),
                 at: Instant::now(),
                 resolution: Arc::clone(&resolution),
             },
@@ -356,6 +362,7 @@ impl ExternalProviders {
                     "Quip found no HOME or CLAUDE_CONFIG_DIR in the chat's environment.",
                 ),
                 Credentials::default(),
+                settings,
             );
         };
         let config = ClaudeConfig::load(&RealFs, &dir.path, Platform::current(), &view);
@@ -365,7 +372,7 @@ impl ExternalProviders {
         } else {
             self.endpoint(&config, &view, settings, &mut credentials)
         };
-        ClaudeResolution::new(state, credentials)
+        ClaudeResolution::new(state, credentials, settings)
     }
 
     /// The usable endpoint and models, or why there are none. The values a
@@ -457,14 +464,14 @@ impl ExternalProviders {
         }
     }
 
-    /// A chat's route to one of its Claude models.
+    /// A chat's route to one of its Claude models, with the settings its
+    /// resolution was made under.
     pub(crate) fn route(
         &self,
         session: SessionId,
         resolution: &ClaudeResolution,
         model: &ClaudeModel,
         preferences: &ChatModelPreferences,
-        settings: &ProvidersSettings,
     ) -> Routing {
         let ClaudeState::Ready(ready) = &resolution.state else {
             return Routing::Blocked(
@@ -479,7 +486,7 @@ impl ExternalProviders {
                 "the {ceiling}-token context ceiling cannot hold a Claude request"
             ));
         };
-        let settings = &settings.claude;
+        let settings = &resolution.settings;
         let state = self.chat_state(session);
         let external = model.external();
         let anthropic = AnthropicSettings {

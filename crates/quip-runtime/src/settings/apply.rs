@@ -51,9 +51,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
+    ("providers", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
-    ("providers", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
@@ -422,9 +422,9 @@ enabled = "auto"
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
         ("prompt_paths", ApplyClass::NextUse),
+        ("providers", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
-        ("providers", ApplyClass::NextTurn),
         ("execution", ApplyClass::DaemonStart),
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
@@ -491,9 +491,10 @@ enabled = "auto"
         );
         assert_eq!(class_of(&path("lightpanda")), ApplyClass::NextUse);
         assert_eq!(class_of(&path("unknown_table.x")), ApplyClass::DaemonStart);
+        // A chat reads `[providers]` again at every model request.
         assert_eq!(
             class_of(&path("providers.claude.enabled")),
-            ApplyClass::NextTurn
+            ApplyClass::NextUse
         );
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);

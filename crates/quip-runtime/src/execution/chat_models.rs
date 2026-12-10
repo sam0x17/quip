@@ -266,21 +266,37 @@ pub(super) struct ChatInference {
     external: Option<ExternalChat>,
 }
 
+/// Where a chat reads `[providers]`: the daemon's live settings, read again
+/// at every model request, or the fixed values of a daemon without them.
+#[derive(Clone)]
+pub(super) enum ProvidersSource {
+    Live(Arc<crate::settings::LiveSettings>),
+    Fixed(Arc<ProvidersSettings>),
+}
+
 /// A chat's view of the external providers: its snapshot and directory, and
-/// the `[providers]` settings its turn or request reads.
+/// where it reads `[providers]`. Every model request resolves with the
+/// settings saved by then, so turning a provider off stops a running turn
+/// at its next request (EP §12).
 #[derive(Clone)]
 pub(super) struct ExternalChat {
     pub(super) providers: Arc<ExternalProviders>,
     pub(super) environment: ChatEnvironment,
-    pub(super) settings: ProvidersSettings,
-    /// The live settings generation `settings` came from.
-    pub(super) generation: u64,
+    pub(super) settings: ProvidersSource,
 }
 
 impl ExternalChat {
     fn claude(&self) -> Arc<super::external::ClaudeResolution> {
-        self.providers
-            .claude(&self.environment, &self.settings, self.generation)
+        match &self.settings {
+            ProvidersSource::Live(live) => {
+                let hot = live.current();
+                self.providers
+                    .claude(&self.environment, &hot.providers, hot.generation)
+            }
+            ProvidersSource::Fixed(settings) => {
+                self.providers.claude(&self.environment, settings, 0)
+            }
+        }
     }
 }
 
@@ -643,13 +659,9 @@ impl InferenceRouter for ChatInference {
                 view.claude_model(&model.id),
                 view.claude.as_deref(),
             ) {
-                return Ok(external.providers.route(
-                    session,
-                    resolution,
-                    claude,
-                    &preferences,
-                    &external.settings,
-                ));
+                return Ok(external
+                    .providers
+                    .route(session, resolution, claude, &preferences));
             }
             let mut route = match &self.managed {
                 Some(managed) => {
@@ -730,13 +742,19 @@ impl Supervisor {
                 ChatEnvironment::stored(id, cwd, self.environments.load(id).ok()?)
             }
         };
-        let turn = self.turn_settings();
         Some(ExternalChat {
             providers: Arc::clone(&self.external),
             environment,
-            settings: turn.providers,
-            generation: turn.generation,
+            settings: self.providers_source(),
         })
+    }
+
+    /// Where chats read `[providers]` at each model request.
+    pub(super) fn providers_source(&self) -> ProvidersSource {
+        match &self.live_settings {
+            Some(live) => ProvidersSource::Live(Arc::clone(live)),
+            None => ProvidersSource::Fixed(Arc::new(self.config.providers.clone())),
+        }
     }
 
     fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {

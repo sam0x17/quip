@@ -293,13 +293,14 @@ struct PreparedExecution {
     secrets: Arc<quip_agent::redact::SecretRedactor>,
 }
 
-/// The settings one run reads when it starts. A running turn keeps them.
+/// The settings one run reads when it starts. A running turn keeps them;
+/// `[providers]` is read again at each model request instead
+/// (`chat_models::ProvidersSource`).
 struct TurnSettings {
     /// Changes whenever the values below change.
     generation: u64,
     custom_system_prompt: String,
     skill_settings: SkillSettings,
-    providers: crate::settings::ProvidersSettings,
 }
 
 pub(crate) struct Supervisor {
@@ -805,14 +806,12 @@ impl Supervisor {
                     generation: hot.generation,
                     custom_system_prompt: hot.custom_system_prompt.clone(),
                     skill_settings: hot.skills.skill_settings(),
-                    providers: hot.providers.clone(),
                 }
             }
             None => TurnSettings {
                 generation: 0,
                 custom_system_prompt: self.config.custom_system_prompt.clone(),
                 skill_settings: self.config.skill_settings.clone(),
-                providers: self.config.providers.clone(),
             },
         }
     }
@@ -889,8 +888,7 @@ impl Supervisor {
         let external = chat_environment.map(|environment| chat_models::ExternalChat {
             providers: Arc::clone(&self.external),
             environment,
-            settings: turn.providers.clone(),
-            generation: turn.generation,
+            settings: self.providers_source(),
         });
         let secrets = Arc::new(chat_models::secret_redactor(
             &environment,
