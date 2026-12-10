@@ -9,15 +9,17 @@ Quip may run (`claude --version`, `codex --version` and
 home). One more command, `claude auth status --json`, runs with the user's
 real configuration, so it is explicit-only: a spawner runs it only when built
 with `allow_explicit_queries`, which only explicit checks such as `quip
-provider check` and doctor do, and its stderr is scrubbed and cut to 512 bytes.
+provider check` and doctor do, and its stderr is scrubbed with the
+resolution's known secrets (`Scrubber`) and cut to 512 bytes.
 The crate has no Tokio, no HTTP, no clock and reads no environment of its own.
 
 - Claude Code: the config directory, the user and managed settings layers as
   Claude Code 2.1.340 reads them (a wrong-typed `model`, `availableModels`,
-  `apiKeyHelper` or `env` drops the whole file), the effective environment
-  (settings `env` beats the shell, an empty string removes a variable, and
-  `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` keeps settings from choosing the
-  provider), model aliases and `[1m]`, the working window and compaction
+  `apiKeyHelper` or `env` drops the whole file, and an `env` value that is not
+  a string becomes the string Node's `process.env` makes of it), the
+  effective environment (settings `env` beats the shell, an empty string
+  removes a variable, and `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` keeps
+  settings from choosing the provider), model aliases and `[1m]`, the working window and compaction
   threshold, each model's output limit, efforts and image tier,
   `availableModels`, the 200K/400K/1M context choices, the effort, output and
   caching knobs, the `auth status` parser and the transport rule (direct
@@ -38,8 +40,10 @@ providers. The credential, endpoint and transport `env` entries of the user and
 managed settings are read straight into `Secret` values, which zero their
 buffer on drop and have no `Display`, `Clone` or `Serialize`; their `Debug` is
 `Secret(<redacted>)`. The resolver fills `Authorization: Bearer` and
-`x-api-key` independently, refuses `sk-ant-oat` values from any source, and
-answers everything else with an EP §4.5 reason code. Only `quip-models`'
+`x-api-key` independently, refuses a slot or custom header value holding
+`sk-ant-oat` from any source, answers everything else with an EP §4.5 reason
+code, and names the credential, endpoint and transport variables that come
+from user settings, for which a Claude-session transport loads them. Only `quip-models`'
 external HTTP layer may call `Secret::expose`; the workspace `clippy.toml`
 refuses it elsewhere. Clients (the runtime's `client` module and the TUI) must
 not enable the feature; CI checks that, and the tests run with it on and off.

@@ -836,7 +836,11 @@ The external-provider tests never leave loopback. With
 `QUIP_TEST_DENY_EGRESS=1` (set for every CI job), or once a test starts a fake
 provider, `quip_models::external::egress` refuses non-loopback URLs before a
 request is sent, answers only `localhost` names without DNS, and refuses
-redirects that leave loopback. `FakeAnthropic` in
+redirects that leave loopback. It covers only HTTP clients built through
+`egress::guard` and requests passed to `egress::check_request`: the external
+provider layer and its test harness. The workspace's other HTTP clients (the
+OpenAI-compatible provider, the model downloader, the oMLX and llama.cpp
+engines, Linux provisioning and MCP) don't consult it. `FakeAnthropic` in
 `crates/quip-models/tests/support` serves scripted Messages streams on
 127.0.0.1 and captures each request. Credential tests use random sentinels
 (`crates/quip-external-config/tests/support/sentinel.rs`) and check every
