@@ -80,6 +80,72 @@ fn an_identity_records_the_canonical_path_size_and_digest() {
 }
 
 #[test]
+fn an_identity_is_equal_whether_or_not_it_was_racy() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("server.sh");
+    fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    let racy = digest_file(&path, 1024).unwrap();
+    assert!(racy.racy);
+    // The same file hashed again after the window, without waiting for it.
+    let settled = FileIdentity {
+        racy: false,
+        ..racy.clone()
+    };
+    let hashed = |identity: &FileIdentity| {
+        let mut hasher = std::hash::DefaultHasher::new();
+        identity.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(racy, settled);
+    assert_eq!(hashed(&racy), hashed(&settled));
+    assert_eq!(
+        LaunchFile {
+            path: path.clone(),
+            identity: racy.clone()
+        },
+        LaunchFile {
+            path: path.clone(),
+            identity: settled.clone()
+        }
+    );
+
+    // Every other field still counts.
+    let others = [
+        FileIdentity {
+            path: directory.path().join("other"),
+            ..settled.clone()
+        },
+        FileIdentity {
+            size: settled.size + 1,
+            ..settled.clone()
+        },
+        FileIdentity {
+            sha256: [0; 32],
+            ..settled.clone()
+        },
+        FileIdentity {
+            dev: settled.dev ^ 1,
+            ..settled.clone()
+        },
+        FileIdentity {
+            ino: settled.ino ^ 1,
+            ..settled.clone()
+        },
+        FileIdentity {
+            mtime_ns: settled.mtime_ns + 1,
+            ..settled.clone()
+        },
+        FileIdentity {
+            ctime_ns: settled.ctime_ns + 1,
+            ..settled.clone()
+        },
+    ];
+    for other in others {
+        assert_ne!(other, settled);
+    }
+}
+
+#[test]
 fn an_unchanged_file_passes_without_being_read_once_it_has_settled() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("server.sh");

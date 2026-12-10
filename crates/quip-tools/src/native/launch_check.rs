@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File, Metadata, OpenOptions},
+    hash::{Hash, Hasher},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -25,8 +26,9 @@ const RACY_WINDOW_NS: i128 = 2_000_000_000;
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 
 /// The content and status of one file when it was hashed. Equal identities
-/// name the same canonical path with the same bytes and status.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// name the same canonical path with the same bytes and status; equality and
+/// hashing leave out `racy`, which only tells [`verify`] how to check.
+#[derive(Clone, Debug)]
 pub struct FileIdentity {
     /// Canonical path. [`verify`] opens it without following a final symlink.
     pub path: PathBuf,
@@ -40,6 +42,36 @@ pub struct FileIdentity {
     /// so a later write could leave the same status behind. [`verify`] reads
     /// such a file again every time instead of trusting its status.
     pub racy: bool,
+}
+
+impl FileIdentity {
+    /// Every field but `racy`, so two hashes of an unchanged file are equal
+    /// whether or not the first one fell inside the racy window.
+    fn key(&self) -> (&Path, u64, &[u8; 32], u64, u64, i128, i128) {
+        (
+            &self.path,
+            self.size,
+            &self.sha256,
+            self.dev,
+            self.ino,
+            self.mtime_ns,
+            self.ctime_ns,
+        )
+    }
+}
+
+impl PartialEq for FileIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for FileIdentity {}
+
+impl Hash for FileIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
 }
 
 /// One file a launch opens: the path the launch gives the process, and the
