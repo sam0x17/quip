@@ -1099,6 +1099,93 @@ async fn stopping_the_engine_or_the_daemon_ends_a_probe_within_the_bound() {
     );
 }
 
+/// The capacity status once the last run's detail says `text`, asking
+/// again while an engine transition answers busy.
+async fn run_saying(client: &mut Client, text: &str) -> CapacityRun {
+    bounded(async {
+        loop {
+            let status = ask(
+                client,
+                ClientAction::Capacity(Box::new(CapacityCommand::Status)),
+            )
+            .await;
+            if let Ok(ServerResult::Capacity(status)) = status
+                && let Some(run) = status.run
+                && run
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(text))
+            {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+/// A probe that left production stopped for a daemon stop, which was then
+/// aborted, starts production once. A launch that fails is not tried
+/// again: engine and lifecycle commands are answered, the run says to run
+/// `quip engine start`, and that starts production.
+#[tokio::test]
+async fn production_left_stopped_for_an_aborted_daemon_stop_is_relaunched_once() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    let mut client = harness.start().await;
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let pid = harness.script.measuring().await;
+    let generations = harness.generations();
+    let status = crate::lifecycle::lifecycle_status(&mut client)
+        .await
+        .unwrap();
+    let ticket = ShutdownTicket::new(&status, false);
+    let prepared = crate::lifecycle::prepare_shutdown(&mut client, &ticket)
+        .await
+        .unwrap();
+    assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
+    assert!(!alive(pid));
+    assert_eq!(harness.generations(), generations);
+
+    // Every launch from here on fails.
+    let failures = harness.python.join("fail-launches");
+    fs::write(&failures, "1000").unwrap();
+    crate::lifecycle::abort_shutdown(&mut client, &ticket)
+        .await
+        .unwrap();
+    let run = run_saying(&mut client, "production did not relaunch").await;
+    assert_eq!(run.phase, CapacityPhase::Cancelled, "{run:?}");
+    assert!(
+        run.detail
+            .as_deref()
+            .unwrap()
+            .ends_with("Run `quip engine start` to retry"),
+        "{run:?}"
+    );
+    // A failing launch is quick, so a retry loop would have run by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fs::read_to_string(&failures).unwrap(), "999");
+    assert_eq!(harness.generations().len(), generations.len() + 1);
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!((status.process_id, status.inhibited), (None, false));
+    let status = crate::lifecycle::lifecycle_status(&mut client)
+        .await
+        .unwrap();
+    let ticket = ShutdownTicket::new(&status, false);
+    crate::lifecycle::prepare_shutdown(&mut client, &ticket)
+        .await
+        .unwrap();
+    crate::lifecycle::abort_shutdown(&mut client, &ticket)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fs::read_to_string(&failures).unwrap(), "999");
+
+    fs::write(&failures, "0").unwrap();
+    let started = engine(&mut client, EngineCommand::Start).await.unwrap();
+    assert!(started.process_id.is_some());
+    harness.stop().await;
+}
+
 /// A daemon that dies while measuring or applying leaves its probe engine
 /// and record; the next start stops the engine by identity, takes the
 /// lease back, restores the previous receipt and launches production.

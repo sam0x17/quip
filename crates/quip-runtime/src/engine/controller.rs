@@ -324,7 +324,8 @@ struct Managed {
     process: Option<ManagedEngine>,
     inhibited: bool,
     /// A probe ended without relaunching production because the daemon was
-    /// stopping. Production starts again if the daemon stays.
+    /// stopping. If the daemon stays, production is started once more,
+    /// whether or not that launch succeeds.
     relaunch_pending: bool,
 }
 

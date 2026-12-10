@@ -61,11 +61,11 @@ fn engine_command(
     })
 }
 
-/// Start production again as the engine's transition.
+/// Start production again, once, as the engine's transition.
 fn relaunch(mut controller: EngineController, paths: &RuntimePaths) -> EngineChange {
     let paths = paths.clone();
     Box::pin(async move {
-        let result = controller.command(&paths, EngineCommand::Start).await;
+        let result = controller.relaunch_after_probe(&paths).await;
         (controller, ChangeEnd::Relaunch(result))
     })
 }
@@ -97,7 +97,10 @@ fn settle_change(
         }
         ChangeEnd::Relaunch(result) => {
             if let Err(error) = result {
-                eprintln!("quip: could not start the engine again after a capacity probe: {error}");
+                eprintln!(
+                    "quip: could not start the engine again after a capacity probe: {error}. \
+                     Run `quip engine start` to retry."
+                );
             }
             None
         }

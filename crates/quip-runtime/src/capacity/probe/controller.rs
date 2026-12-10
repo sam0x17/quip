@@ -581,7 +581,7 @@ impl Ended {
 
 /// `detail` followed by `suffix`, with `detail` cut so that the suffix,
 /// which says what to do next, stays in the record.
-fn append(detail: &str, suffix: &str) -> String {
+pub(crate) fn append(detail: &str, suffix: &str) -> String {
     let mut text = record_text(detail, MAX_RUN_DETAIL_BYTES.saturating_sub(suffix.len()));
     text.push_str(suffix);
     record_text(&text, MAX_RUN_DETAIL_BYTES)

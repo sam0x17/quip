@@ -32,8 +32,10 @@ use crate::{
         host::HostFacts,
         probe::{
             DEFAULT_PROBE_WAIT, ProbeCancel, ProbeController, ProbeHost, ProbeMode, ProbeOutcome,
-            ProbeProgress, ProbeRequest, ProbeTrigger, ProductionError, recover as recover_run,
-            recovery_plan,
+            ProbeProgress, ProbeRequest, ProbeTrigger, ProductionError,
+            controller::append,
+            decision::{MAX_DETAIL_BYTES, record_text},
+            recover as recover_run, recovery_plan,
         },
         read_applied, read_probe_run,
     },
@@ -265,6 +267,33 @@ impl EngineController {
     /// Keep the run a probe transition ended with.
     pub(crate) fn ended_probe(&mut self, end: &ProbeEnd) {
         self.last_probe = Some(end.run.clone());
+    }
+
+    /// Start production once more after a probe left it stopped for a
+    /// daemon stop that did not happen. The attempt is not repeated: a
+    /// launch that fails leaves production stopped until `quip engine
+    /// start`, and the last run says so, as it does when a probe's own
+    /// relaunch fails.
+    pub(crate) async fn relaunch_after_probe(
+        &mut self,
+        paths: &RuntimePaths,
+    ) -> Result<EngineStatus, ProtocolError> {
+        if let Some(managed) = self.managed.as_mut() {
+            managed.relaunch_pending = false;
+        }
+        let result = self.command(paths, EngineCommand::Start).await;
+        if let Err(error) = &result
+            && let Some(run) = self.last_probe.as_mut()
+        {
+            let error = record_text(&error.message, MAX_DETAIL_BYTES);
+            run.detail = Some(append(
+                run.detail.as_deref().unwrap_or_default(),
+                &format!(
+                    "; production did not relaunch: {error}. Run `quip engine start` to retry"
+                ),
+            ));
+        }
+        result
     }
 
     /// Start `request` as the engine's transition. The returned future owns
