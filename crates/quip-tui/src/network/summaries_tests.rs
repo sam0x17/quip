@@ -440,3 +440,106 @@ async fn an_older_page_carries_its_own_calls_facts() {
     .await
     .unwrap();
 }
+
+/// The executor records a call only when it starts it, so a call that waits
+/// behind another has no invocation when its message is first painted. Its
+/// result can follow within the second before a refresh asks again, and the
+/// call is then asked about with the history that answers it, so its facts
+/// arrive with that history instead of never.
+#[tokio::test]
+async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let run = Run {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            epoch: 1,
+            state: RunState::Running,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+        };
+        let started_a = summary("a", ToolState::Started);
+        let settled_a = ToolSummary {
+            state: ToolState::Settled,
+            is_error: Some(false),
+            exit_code: Some(0),
+            ..started_a.clone()
+        };
+        let settled_b = summary("b", ToolState::Settled);
+        let started_c = summary("c", ToolState::Started);
+        let settled_c = ToolSummary {
+            state: ToolState::Settled,
+            is_error: Some(false),
+            exit_code: Some(0),
+            ..started_c.clone()
+        };
+        let running = || {
+            vec![
+                active_run(Some(run.clone())),
+                queued_inputs(),
+                turn_preview(),
+            ]
+        };
+        // `a` runs; `b` and `c` wait behind it, not yet recorded.
+        let mut steps = vec![
+            get_session(&session),
+            get_branch(&branch, 2),
+            read_branch(&nodes(&branch, &["a", "b", "c"], &[])),
+            summaries(&["c", "b", "a"], answer(vec![started_a.clone()], &[])),
+        ];
+        steps.extend(running());
+        // Within the second, `a` and `b` are answered and `c` has started.
+        // `b`, which had no invocation, is asked about again with the
+        // history that answers it, as are the calls that may still change.
+        steps.extend([
+            get_session(&session),
+            get_branch(&branch, 3),
+            read_branch(&nodes(&branch, &["a", "b", "c"], &["a", "b"])),
+            summaries(
+                &["c", "b", "a"],
+                answer(
+                    vec![started_c.clone(), settled_b.clone(), settled_a.clone()],
+                    &[],
+                ),
+            ),
+        ]);
+        steps.extend(running());
+        // Once the run has ended, `c`'s answer arrives and it is asked
+        // about once more; the settled calls are final.
+        steps.extend([
+            get_session(&session),
+            get_branch(&branch, 4),
+            read_branch(&nodes(&branch, &["a", "b", "c"], &["a", "b", "c"])),
+            summaries(&["c"], answer(vec![settled_c.clone()], &[])),
+            active_run(None),
+            queued_inputs(),
+        ]);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, steps).await;
+            finished(stream).await;
+        });
+
+        let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+        worker.refresh().await.unwrap();
+        assert_eq!(history_summaries(&drain(&mut rx)), [started_a]);
+        worker.refresh().await.unwrap();
+        assert_eq!(
+            history_summaries(&drain(&mut rx)),
+            [settled_a.clone(), settled_b.clone(), started_c]
+        );
+        worker.refresh().await.unwrap();
+        assert_eq!(
+            history_summaries(&drain(&mut rx)),
+            [settled_a, settled_b, settled_c]
+        );
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

@@ -55,14 +55,19 @@ impl Summaries {
         };
     }
 
-    /// Record the calls of the window about to be painted.
+    /// Record the calls of the window about to be painted. A call answered
+    /// since the last window may have changed in ways a refresh would not
+    /// ask about: the executor records a call only when it starts it, so
+    /// one asked about while it waited behind another had no invocation,
+    /// and the result can follow within the second between two asks. So
+    /// what is known about it is forgotten unless it is final.
     fn show(&mut self, session_id: SessionId, nodes: &[ConversationNode]) {
         if self.session != Some(session_id) {
             self.forget();
             self.session = Some(session_id);
         }
         self.window.clear();
-        self.answered.clear();
+        let before = std::mem::take(&mut self.answered);
         let mut seen = HashSet::new();
         for node in nodes {
             let NodePayload::Message(message) = &node.payload else {
@@ -86,8 +91,15 @@ impl Summaries {
                 }
             }
         }
-        self.known
-            .retain(|call_id, _| seen.contains(call_id.as_str()));
+        let answered = &self.answered;
+        self.known.retain(|call_id, known| {
+            seen.contains(call_id.as_str())
+                && (before.contains(call_id)
+                    || !answered.contains(call_id)
+                    || known
+                        .as_ref()
+                        .is_some_and(|summary| summary.state == ToolState::Settled))
+        });
     }
 
     /// The window's calls to ask about, newest first. Facts never asked
