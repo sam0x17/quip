@@ -1774,3 +1774,54 @@ async fn count_tokens_gives_up_after_five_seconds() {
         CountTokensSupport::Unknown
     );
 }
+
+/// What `future` returned and how long it took.
+async fn timed<T>(future: impl Future<Output = T>) -> (T, Duration) {
+    let started = std::time::Instant::now();
+    let value = future.await;
+    (value, started.elapsed())
+}
+
+/// A server that sends 200 headers and then stalls: the bound covers the
+/// whole exchange, not only the wait for headers.
+fn stalled_json() -> Scripted {
+    Scripted {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Body::Idle,
+        delay: Duration::ZERO,
+    }
+}
+
+#[tokio::test]
+async fn count_tokens_and_discovery_bound_a_stalled_body() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(stalled_json());
+    fake.push(stalled_json());
+    // Both at once, so the test waits ten seconds, not fifteen.
+    let ((counted, count_wait), (listed, list_wait)) = tokio::join!(
+        timed(async { provider.count_tokens(&simple()).await.unwrap_err() }),
+        timed(async { provider.discover().await.unwrap_err() }),
+    );
+    for (what, error, waited, bound) in [
+        ("count_tokens", &counted, count_wait, Duration::from_secs(5)),
+        ("discovery", &listed, list_wait, Duration::from_secs(10)),
+    ] {
+        assert_eq!(
+            (error.kind, error.transient),
+            (ErrorKind::Transport, Some(TransientCause::Timeout)),
+            "{what}"
+        );
+        assert!(
+            waited >= bound - Duration::from_millis(100) && waited < bound + Duration::from_secs(2),
+            "{what}: {waited:?}"
+        );
+    }
+    // Neither failure is remembered.
+    assert_eq!(
+        provider.memory().count_tokens(),
+        CountTokensSupport::Unknown
+    );
+    assert_eq!(provider.memory().models(), None);
+}
