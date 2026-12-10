@@ -1176,6 +1176,9 @@ mod ephemeral;
 #[path = "print/model_flags.rs"]
 mod model_flags;
 
+#[path = "support/pty.rs"]
+mod pty;
+
 #[path = "print/list_models.rs"]
 mod list_models;
 
