@@ -7,7 +7,7 @@
 use super::{is_injected, request_text};
 use crate::{
     one_line,
-    scan::{HEAD_BYTES, ScanLimits, ScanStats, TAIL_BYTES, scan_file},
+    scan::{ScanLimits, ScanStats, TAIL_BYTES, read_first_line, scan_file},
 };
 use serde::Deserialize;
 use std::{io, path::Path};
@@ -290,18 +290,10 @@ pub fn summarize(path: &Path) -> io::Result<CodexRolloutSummary> {
 }
 
 /// Reads only the first line, which says where the thread was recorded and
-/// whether it is a subagent. Listing uses it to skip threads cheaply.
+/// whether it is a subagent. Listing uses it to skip threads cheaply: the
+/// line is read in growing chunks until its newline, so a typical rollout
+/// costs one small read, and never more than [`MAX_FIRST_LINE_BYTES`].
 pub fn read_meta(path: &Path) -> io::Result<RolloutSummary> {
-    let scanned = scan_file(
-        path,
-        ScanLimits {
-            head: HEAD_BYTES,
-            tail: 0,
-            first_line: MAX_FIRST_LINE_BYTES,
-        },
-    )?;
-    Ok(summarize_lines(
-        scanned.head.first().map(Vec::as_slice),
-        std::iter::empty(),
-    ))
+    let line = read_first_line(path, MAX_FIRST_LINE_BYTES)?;
+    Ok(summarize_lines(line.as_deref(), std::iter::empty()))
 }

@@ -283,6 +283,7 @@ pub fn list(
     });
     let mut cwd_matches = HashMap::new();
     let mut scans = 0;
+    let mut first_lines = 0;
     for file in files {
         // Past the limit, files are read only to learn whether another
         // thread would have been listed.
@@ -309,6 +310,11 @@ pub fn list(
         }
         // Most rollouts on a busy install are subagent threads; the first
         // line alone rules them, and threads from other folders, out.
+        if first_lines >= limits.max_first_lines {
+            listing.bounded = true;
+            break;
+        }
+        first_lines += 1;
         let Ok(meta) = summary::read_meta(&file.path) else {
             listing.unreadable += 1;
             continue;

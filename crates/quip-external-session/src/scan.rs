@@ -17,6 +17,9 @@ use std::{
 pub const HEAD_BYTES: usize = 64 * 1024;
 pub const TAIL_BYTES: usize = 64 * 1024;
 
+/// The first read of [`read_first_line`]; each further read doubles.
+pub const FIRST_LINE_CHUNK: usize = 32 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanLimits {
     pub head: usize,
@@ -147,6 +150,42 @@ fn scan_open(file: &File, size: u64, modified_ms: u64, limits: ScanLimits) -> io
     Ok(scanned)
 }
 
+/// The first non-blank line of `path`, read in doubling chunks from
+/// [`FIRST_LINE_CHUNK`] until its newline, at most `max` bytes in all. `None`
+/// when no newline comes within `max` bytes or before the end, as when a
+/// writer is still appending the line.
+pub fn read_first_line(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
+    let (file, metadata) = open_regular(path)?;
+    first_line_of(&file, metadata.len(), max)
+}
+
+/// [`read_first_line`] over an open file of `size` bytes.
+fn first_line_of(file: &File, size: u64, max: usize) -> io::Result<Option<Vec<u8>>> {
+    let limit = usize::try_from(size).map_or(max, |size| size.min(max));
+    let mut buffer = Vec::new();
+    let mut line_start = 0;
+    let mut chunk = FIRST_LINE_CHUNK;
+    while buffer.len() < limit {
+        let mut searched = buffer.len();
+        let more = read_at(file, buffer.len() as u64, chunk.min(limit - buffer.len()))?;
+        if more.is_empty() {
+            break;
+        }
+        buffer.extend_from_slice(&more);
+        while let Some(at) = buffer[searched..].iter().position(|byte| *byte == b'\n') {
+            let end = searched + at;
+            let line = trim_cr(&buffer[line_start..end]);
+            if !line.is_empty() {
+                return Ok(Some(line.to_vec()));
+            }
+            line_start = end + 1;
+            searched = line_start;
+        }
+        chunk = chunk.saturating_mul(2);
+    }
+    Ok(None)
+}
+
 fn read_at(file: &File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
     let mut buffer = vec![0; length];
     let mut filled = 0;
@@ -263,6 +302,36 @@ mod tests {
         };
         let scanned = scan_open(&file, stale, 0, limits).unwrap();
         assert!(scanned.head.is_empty() && scanned.tail.is_empty());
+    }
+
+    #[test]
+    fn first_lines_are_read_in_chunks_up_to_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.jsonl");
+        let read = |bytes: &[u8], max: usize| {
+            std::fs::write(&path, bytes).unwrap();
+            read_first_line(&path, max).unwrap()
+        };
+        assert_eq!(
+            read(b"\n\r\n{\"a\":1}\r\nnext\n", 1024),
+            Some(b"{\"a\":1}".to_vec())
+        );
+        // A line several chunks long is returned whole.
+        let mut long = vec![b'x'; 5 * FIRST_LINE_CHUNK + 7];
+        long.extend_from_slice(b"\nnext\n");
+        assert_eq!(
+            read(&long, 1024 * 1024).map(|line| line.len()),
+            Some(5 * FIRST_LINE_CHUNK + 7)
+        );
+        // Longer than the limit, or not finished yet.
+        assert_eq!(read(&long, 4 * FIRST_LINE_CHUNK), None);
+        assert_eq!(read(b"{\"being\":\"written", 1024), None);
+        assert_eq!(read(b"", 1024), None);
+
+        // Bytes appended after the size was taken are not read.
+        std::fs::write(&path, b"abc\n").unwrap();
+        let file = File::open(&path).unwrap();
+        assert_eq!(first_line_of(&file, 2, 1024).unwrap(), None);
     }
 
     #[test]

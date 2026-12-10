@@ -467,3 +467,42 @@ fn truncated_means_another_thread_would_have_been_listed() {
     assert_eq!(listing.sessions.len(), 1);
     assert!(listing.truncated && !listing.bounded);
 }
+
+#[test]
+fn first_line_reads_are_bounded_separately_from_scans() {
+    let (_dir, root) = temp();
+    let home = root.join("codex");
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let older = rollout(&home, "2026/12/08", "2026-12-08T09-00-00", THREAD_A);
+    write_lines(&older, &[meta(THREAD_A, &work), user_item("older")]);
+    set_mtime(&older, 1_000);
+    for (index, thread) in [THREAD_B, THREAD_C, THREAD_D].into_iter().enumerate() {
+        let mut sub_meta = meta(thread, &work);
+        sub_meta["payload"]["source"] = json!({"subagent":"review"});
+        let path = rollout(
+            &home,
+            "2026/12/09",
+            &format!("2026-12-09T1{index}-00-00"),
+            thread,
+        );
+        write_lines(&path, &[sub_meta, user_item("subagent")]);
+        set_mtime(&path, 2_000 + index as u64);
+    }
+    let bounded = DiscoveryLimits {
+        max_first_lines: 3,
+        ..DiscoveryLimits::default()
+    };
+    let listing = discover::list(&home, &Scope::Cwd(work.clone()), false, 10, bounded).unwrap();
+    assert!(listing.sessions.is_empty());
+    assert!(listing.bounded && !listing.truncated);
+    assert_eq!(listing.hidden_subagents, 3);
+    let enough = DiscoveryLimits {
+        max_first_lines: 4,
+        max_scans: 1,
+        ..DiscoveryLimits::default()
+    };
+    let listing = discover::list(&home, &Scope::Cwd(work), false, 10, enough).unwrap();
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(!listing.bounded);
+}

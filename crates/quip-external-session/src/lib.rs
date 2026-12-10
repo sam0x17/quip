@@ -33,6 +33,9 @@ pub struct DiscoveryLimits {
     pub max_files: usize,
     /// Files whose head and tail are read for one listing.
     pub max_scans: usize,
+    /// Codex first lines read for one listing to rule out subagent and
+    /// other-folder threads, each at most 1 MiB.
+    pub max_first_lines: usize,
 }
 
 impl Default for DiscoveryLimits {
@@ -41,6 +44,7 @@ impl Default for DiscoveryLimits {
             max_directories: 50_000,
             max_files: 200_000,
             max_scans: 5_000,
+            max_first_lines: 50_000,
         }
     }
 }
