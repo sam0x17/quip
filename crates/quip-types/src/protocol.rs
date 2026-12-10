@@ -87,6 +87,9 @@ pub enum ContextClamp {
     /// The configured reserve leaves no room for the system prompt and tool
     /// schemas, so the request uses the automatic reserve.
     SystemPrompt,
+    /// A reason written by a newer Quip.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

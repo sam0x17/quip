@@ -70,3 +70,26 @@ fn a_context_policy_has_a_stable_wire_form() {
     .unwrap();
     assert_eq!(newer.trigger_tokens, 983_040);
 }
+
+/// A profile rides inside every chat's model state, so a clamp reason from a
+/// newer daemon must not make that state undecodable.
+#[test]
+fn a_clamp_reason_from_a_newer_quip_decodes_as_unknown() {
+    let profile: DisplayProfile = serde_json::from_value(json!({
+        "model": "local-qwen4",
+        "thinking": "high",
+        "context_tokens": 32_768,
+        "automatic_compaction": true,
+        "context_policy": {
+            "automatic": true,
+            "trigger_tokens": 24_576,
+            "reserve": {"tokens": 8_192, "configured": 65_536, "clamp": "measured"},
+            "keep_recent": {"tokens": 2_048},
+        },
+    }))
+    .unwrap();
+    let policy = profile.context_policy.unwrap();
+    assert_eq!(policy.reserve.clamp, Some(ContextClamp::Unknown));
+    assert_eq!(policy.reserve.tokens, 8_192);
+    assert_eq!(policy.keep_recent.clamp, None);
+}
