@@ -1213,25 +1213,9 @@ bare wrapper is reported. When the index does not fit, its lines shorten from
 180 to 120, 80 and 40 characters, then collapse to one line per day, then the
 oldest days are dropped.
 
-The transfer work is built to these adopted defaults, each reversible until
-the design's open decisions are made:
-
-- D-1: the CLI slice ships first (new-chat imports and new-file exports, no
-  TUI or re-import yet).
-- D-3: fits fill half the usable window unless `--fill` or `--budget-tokens`
-  say otherwise.
-- D-4: Codex exports are stamped with the provider Codex resolves now and
-  warn when recent threads use another; `--codex-provider` takes configured
-  ids only.
-- D-7: the built-in skill coexists with others by its description, and a user
-  skill of the same name shadows it.
-- D-9: no live resume check against the user's own Claude Code or Codex runs;
-  tests use the fake CLIs only.
-- D-10: an import uses the importing folder unless `--use-recorded-cwd` is
-  given.
-- D-11: the sanitized source is kept locally and left out of Quip exports.
-- D-12: an import over 64 MiB materializes the newest window and indexes the
-  rest.
+The transfer work is built to the adopted defaults D-1 to D-12 listed in the
+[user guide](interchange.md#defaults-adopted-for-this-slice), each reversible
+until the design's open decisions are made.
 
 The reader fixtures in `fixtures/interchange/{claude,codex}` are synthetic.
 Each `*.input.jsonl` has an `*.expected.json` digest; after a deliberate change,
@@ -1241,6 +1225,98 @@ and prints counts only. A seeded fuzzer builds structured Claude Code and
 Codex transcripts (random uuid links and flags, every block kind, small tool
 id pools, harness context, mail, compactions and rollbacks) and checks that
 each imports cleanly and fits within its estimate.
+
+The end-to-end tests run the real `quip` binary with temporary homes, a
+private daemon whose model endpoint is unreachable, and the fake CLIs first on
+`PATH`. In `quip-cli/tests`, `interchange.rs` covers listing and the long
+help, `foreign_import.rs` imports and `external_export.rs` exports.
+`skill_transfer.rs` takes the `quip` commands out of the `SKILL.md` the
+daemon wrote, runs them through `sh` as written, and checks the JSON fields
+the skill reports and exit codes 0, 3, 6 and 7. `chat_environment.rs` checks
+`QUIP_SESSION_ID` in a `bash` tool call and a user shell command.
+
+#### Exit codes
+
+`quip-cli/src/exit.rs` holds one table for every command:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 1 | An error, with a message on stderr (for an export, another file with the same name). |
+| 2 | Usage error; in print mode, the run paused. |
+| 3 | Blocked or unusable: the daemon refused, a limit was hit, or the target cannot be used. |
+| 4, 5 | Print mode only: interrupted, cancelled. |
+| 6 | A choice is needed and there is no terminal or `--yes`. |
+| 7 | Not found: an external store, a session id, a chat or a file. |
+| 8 | Reserved: a provider endpoint or the daemon is unreachable. |
+| 9 | Reserved: a provider rejected the credentials. |
+| 130 | This client received Ctrl-C. |
+
+The [user guide](interchange.md#exit-codes) maps them to the three transfer
+commands.
+
+#### Offline resume gates
+
+`quip-cli/tests/resume_gates.rs` checks that the real CLIs resume Quip's
+exports. Each gate runs only when its variable names the binary, and otherwise
+passes after printing that it skipped:
+
+```sh
+QUIP_TEST_CLAUDE_BIN=$(command -v claude) QUIP_TEST_CODEX_BIN=$(command -v codex) \
+  cargo test -p quip-cli --test resume_gates
+```
+
+Each gate works in one temporary root under `/tmp`. `HOME`, `TMPDIR`,
+`XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
+`XDG_RUNTIME_DIR`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` all point inside it,
+and nothing else from the caller's environment is passed on. Quip's daemon and
+CLI run first, with the fake CLIs, to import synthetic Claude Code sessions
+and export them. Then the test binary runs itself again inside a sandbox
+(`gate_inner`): `sandbox-exec` on macOS with a profile that allows network
+traffic only on loopback, Unix-socket connects and file writes only inside
+the root (and `/dev`), and no keychain services; on Linux, `bwrap` with new
+namespaces (loopback only), the system folders read-only, an empty `/tmp` and
+only the root and the binaries' folders bound in. A gate whose variable is set
+fails when neither sandbox works. Inside, the test serves a fake Anthropic
+Messages or OpenAI Responses endpoint on `127.0.0.1`, runs the CLI against it
+with a dummy key, and writes what it saw into the root. The real CLIs never
+run outside the sandbox and never see an auth file; the test checks that no
+`auth.json` or `.credentials.json` appears in the root.
+
+- **Claude Code** (V-7). Four sessions resume with `claude -p --resume <path>
+  "<question>" --tools "" --max-turns 1 --output-format json
+  --strict-mcp-config`, `ANTHROPIC_BASE_URL` at the fake endpoint and
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`: a verbatim export whose source
+  had a thinking block, a compacted export whose summary holds a codeword from
+  the first prompt, an export of parallel tool calls whose output holds a code
+  fence, and a session rendered through `claude::write` with structured
+  `tool_use` and `tool_result` blocks. The one Messages request of each run
+  must hold the file's texts in order and the question last, user and
+  assistant turns alternating (Claude Code's own `system` turns aside), no
+  thinking block, the codeword for the compacted export, the fenced output
+  intact, and the structured call followed by its result. Each file must
+  still start with the bytes Quip wrote.
+- **Codex** (V-8). `config.toml` defines a provider `quipgate` with
+  `wire_api = "responses"`, a dummy `env_key` and the fake endpoint as
+  `base_url`. A condensed export is listed by a private `codex app-server` on
+  stdio (`thread/list` filtered by that provider), read, resumed, and given a
+  turn; the one Responses request must hold the note turn, the exported
+  prompts and replies in order, and the new prompt last. A copy stamped with
+  an unconfigured provider must fail to resume with
+  `modelProviderNotConfigured`, and an export written without `codex` on
+  `PATH` (`cli_version` `0.0.0`) must resume.
+
+`the_gate_sandbox_keeps_to_loopback_and_the_temporary_root` runs on every
+machine with a working sandbox: from inside, loopback TCP and a Unix socket in
+the root work, while a connection to a non-loopback address, a Unix socket
+and a write outside the root are refused, and on macOS no keychain is found.
+`gates_skip_cleanly_without_their_binaries` runs both gates without their
+variables and checks that they pass and say they skipped. On Linux only the
+sandbox check has run so far, for an unprivileged user in a Debian container.
+
+Per D-9 nothing resumes a session in your own Claude Code or Codex setup. The
+[user guide](interchange.md#seeing-the-result-yourself) describes the check
+you can run yourself after a real export.
 
 ### Persistent goals
 
@@ -1540,7 +1616,7 @@ and `disabled_skills`. Changes apply at the next daemon start.
 
 Quip ships one skill, `conversation-transfer`, which drives `quip session
 external list`, `quip session import --from` and `quip session export --to`
-([Claude Code and Codex sessions](#claude-code-and-codex-sessions)). Its text
+([guide](interchange.md)). Its text
 is embedded in the binary (`crates/quip-tools/src/skills/builtin/`). When the
 daemon starts it writes the file to
 `<state>/skills/builtin/<version>/conversation-transfer/SKILL.md`: the folders
