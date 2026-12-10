@@ -678,7 +678,6 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
     let mut prediction = empty_prediction();
     prediction.instances = instances.instances;
     prediction.parallel = instances.parallel;
-    prediction.output_tokens = Some(entry.mac_profile.max_output_tokens);
     prediction.instance_options = instances.alternatives;
     prediction.reasons = instances.reasons;
     let budget = instances.budget_bytes.unwrap_or(0);
@@ -722,6 +721,13 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             "planning estimates of the 8-bit profile's resident memory and cost per token".into(),
         );
     }
+    // The output limit follows the context a launch would stage: the
+    // predicted ceiling, or the fallback without a prediction.
+    let staged = prediction.context_tokens.unwrap_or(target.fallback);
+    prediction.output_tokens = Some(crate::engine::omlx::output_tokens(
+        entry.mac_profile.max_output_tokens,
+        u32::try_from(staged).unwrap_or(u32::MAX),
+    ));
     let eligibility = Eligibility::omlx(context.facts);
     Some(ProbePlan {
         schema: PROBE_PLAN_SCHEMA,

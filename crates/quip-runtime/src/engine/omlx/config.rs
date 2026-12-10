@@ -256,7 +256,7 @@ impl OmlxConfig {
 /// The output limit staged with a context ceiling: the model's output limit,
 /// at most an eighth of the context, which is what a request at that
 /// ceiling reserves for output.
-fn output_tokens(max_output_tokens: u32, context_tokens: u32) -> u32 {
+pub(crate) fn output_tokens(max_output_tokens: u32, context_tokens: u32) -> u32 {
     max_output_tokens.min(context_tokens / 8).max(1)
 }
 

@@ -1062,6 +1062,8 @@ fn mac_external_and_unsupported_plans() {
     let plan = build(&settings, &mac_facts, &gpus, directory.path());
     assert_eq!(plan.pins.instances, Some(1));
     assert_eq!(plan.prediction.context_tokens, Some(65_536));
+    // A launch at that context stages an eighth of it for output.
+    assert_eq!(plan.prediction.output_tokens, Some(8_192));
     assert_eq!(
         plan.prediction.limited_by.as_deref(),
         Some("the context pin")
