@@ -571,6 +571,8 @@ impl EventMapper {
     ///   `ToolCalls`.
     /// - `refusal` finishes `ContentFilter` with
     ///   [`AssistantResponse::refusal`] set: a terminal turn, not an error.
+    ///   Its tool calls are never executable: a refusal can cut a call off
+    ///   mid-input, so they stay only in [`Self::partial`], for display.
     /// - `max_tokens` fails `Truncated`, with the partial's finish `Length`,
     ///   as Chat Completions does; `model_context_window_exceeded` fails
     ///   `ContextOverflow`.
@@ -607,9 +609,14 @@ impl EventMapper {
             }
             _ => {}
         }
+        let executable: &[PartialToolCall] = if refusal.is_some() {
+            &[]
+        } else {
+            &self.partial.tool_calls
+        };
         let mut ids = HashSet::new();
-        let mut calls = Vec::with_capacity(self.partial.tool_calls.len());
-        for call in &self.partial.tool_calls {
+        let mut calls = Vec::with_capacity(executable.len());
+        for call in executable {
             if !valid_tool_call_id(&call.id) || !valid_tool_name(&call.name) {
                 return Err(protocol("a tool call has an invalid id or name"));
             }
@@ -646,7 +653,9 @@ impl EventMapper {
                     seal: Some(seal.clone()),
                 }),
                 Block::ToolUse { call } => {
-                    parts.push(AssistantPart::ToolCall(calls[*call].clone()))
+                    if let Some(call) = calls.get(*call) {
+                        parts.push(AssistantPart::ToolCall(call.clone()));
+                    }
                 }
             }
         }

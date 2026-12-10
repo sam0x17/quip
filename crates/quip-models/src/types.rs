@@ -299,8 +299,9 @@ pub struct AssistantResponse {
     /// Set when the provider declined to continue and ended the turn
     /// normally (Anthropic's `stop_reason: refusal`, finish
     /// `ContentFilter`): the notice to show, such as "Claude declined to
-    /// continue (cyber)". A terminal turn, not an error (EP §9.1). Chat
-    /// Completions never sets it.
+    /// continue (cyber)". A terminal turn, not an error (EP §9.1), whose
+    /// `tool_calls` and parts hold no tool call. Chat Completions never
+    /// sets it.
     pub refusal: Option<String>,
 }
 

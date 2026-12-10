@@ -276,6 +276,65 @@ fn stop_reasons_map_to_finishes_errors_and_a_terminal_refusal() {
 }
 
 #[test]
+fn a_refusal_after_a_complete_tool_call_executes_nothing() {
+    let mut mapper = mapper();
+    feed(
+        &mut mapper,
+        &[
+            start("claude-opus-5-5"),
+            block_start(0, json!({"type": "text", "text": "Reading it."})),
+            stop(0),
+            block_start(
+                1,
+                json!({"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}),
+            ),
+            delta(
+                1,
+                json!({"type": "input_json_delta", "partial_json": "{\"path\": \"a\"}"}),
+            ),
+            stop(1),
+            finish("refusal", 3),
+            json!({"type": "message_stop"}),
+        ],
+    );
+    let refused = mapper.finish().unwrap();
+    assert_eq!(refused.finish_reason, FinishReason::ContentFilter);
+    assert!(refused.refusal.is_some());
+    assert!(refused.tool_calls.is_empty());
+    assert_eq!(refused.parts, [AssistantPart::Text("Reading it.".into())]);
+    // The call stays readable in the partial, for display only.
+    assert_eq!(mapper.partial().tool_calls.len(), 1);
+    assert_eq!(
+        mapper.partial().tool_calls[0].arguments,
+        "{\"path\": \"a\"}"
+    );
+
+    // A refusal that cut a call off mid-input is still a refusal, not a
+    // protocol error about the call's JSON.
+    let mut cut = self::mapper();
+    feed(
+        &mut cut,
+        &[
+            start("claude-opus-5-5"),
+            block_start(
+                0,
+                json!({"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}),
+            ),
+            delta(
+                0,
+                json!({"type": "input_json_delta", "partial_json": "{\"pa"}),
+            ),
+            stop(0),
+            finish("refusal", 3),
+            json!({"type": "message_stop"}),
+        ],
+    );
+    let refused = cut.finish().unwrap();
+    assert!(refused.refusal.is_some());
+    assert!(refused.tool_calls.is_empty() && refused.parts.is_empty());
+}
+
+#[test]
 fn a_mid_stream_error_event_fails_with_the_partial_kept() {
     let mut mapper = mapper();
     feed(
