@@ -2,7 +2,7 @@
 //! steps measured.
 //!
 //! Both searches are pure: they take measurements and say what to try
-//! next, and the probe's measurements run the steps.
+//! next, and the [measurement drivers](super::measure) run the steps.
 //!
 //! - [`MacSearch`]: from the resident footprint `R` and the per-token cost
 //!   `s` of two calibrations, predict the context the budget `B` holds and

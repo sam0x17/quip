@@ -1,0 +1,368 @@
+//! The Mac search through the probe controller against the fake oMLX
+//! server: the oMLX oracle sizes and sends every prompt, the fake's memory
+//! guard refuses what it estimates too large, and a sampler reads the
+//! footprint the admitted requests imply.
+
+use crate::{
+    fake_omlx::{FakeOmlx, GIB, Script},
+    recall::{oracle, spec},
+};
+use quip_runtime::{
+    capacity::{
+        CapacityProfile, CapacityReceipt, CapacityTarget, HostFact, InstancePolicy, ProbePhase,
+        ProbeStepKind, ProbeStepOutcome, ReceiptLookup, fingerprint,
+        host::mac::ProcessFootprint,
+        plan::QWEN4_MAC_INSTANCE_ESTIMATE,
+        probe::{
+            Clock, EngineSpec, MacMeasurement, MacProbeInputs, MacSample, ManualClock, OracleError,
+            ProbeController, ProbeEngines, ProbeHost, ProbeMode, ProbeOutcome, ProbeRequest,
+            ProbeSampler, ProbeTrigger, ProductionError, RecallSession, Sampler, StartedEngine,
+            Watched, mac_probe_budget,
+            sample::Neighbor,
+            search::{step_down, step_up},
+        },
+        read_receipt, read_report,
+    },
+    engine::omlx::OmlxOracle,
+};
+use std::{path::Path, sync::Arc, time::Duration};
+
+const MIB: u64 = 1 << 20;
+const MEMORY: u64 = 128 * GIB;
+const UNLOADED: u64 = 256 * MIB;
+/// The engine's real cost per prompt token, which the calibrations
+/// measure.
+const BYTES_PER_TOKEN: u64 = 64 * 1024;
+const MODEL_LIMIT: u64 = 1_048_576;
+
+/// Probe oMLX engines that are the fake server: a stop unloads its model.
+struct Engines {
+    server: FakeOmlx,
+}
+
+impl ProbeEngines for Engines {
+    type Session = RecallSession<OmlxOracle>;
+
+    async fn start(
+        &mut self,
+        _: EngineSpec,
+    ) -> Result<StartedEngine<RecallSession<OmlxOracle>>, OracleError> {
+        Ok(StartedEngine {
+            session: RecallSession::new(oracle(&self.server), spec(false)),
+            identity: None,
+            processes: Watched {
+                engine: Some(std::process::id()),
+                worker: None,
+            },
+        })
+    }
+
+    async fn stop(&mut self) {
+        self.server.with(|script| script.loaded = false);
+    }
+}
+
+/// The host at 85% free with a footprint of the fake's resident memory
+/// plus 64 KiB for each token of an admitted request, which the first
+/// sample after it catches.
+struct Footprints {
+    server: FakeOmlx,
+    clock: Arc<ManualClock>,
+    seen: usize,
+    lifetime: u64,
+    /// Requests above this many tokens use more than any budget.
+    runaway_above: Option<u64>,
+    per_token_above_calibration: u64,
+}
+
+impl Sampler for Footprints {
+    type Sample = MacSample;
+
+    fn interval(&self) -> Duration {
+        Duration::from_millis(1)
+    }
+
+    fn sample(&mut self) -> MacSample {
+        self.clock.advance(Duration::from_millis(250));
+        let (loaded, resident, admitted) = self.server.with(|script| {
+            (
+                script.loaded,
+                script.resident_bytes,
+                script.admitted[self.seen.min(script.admitted.len())..].to_vec(),
+            )
+        });
+        self.seen += admitted.len();
+        let base = if loaded { resident } else { UNLOADED };
+        let peak = admitted
+            .iter()
+            .map(|prompt| match self.runaway_above {
+                Some(above) if *prompt > above => 400 * GIB,
+                _ if *prompt > 131_072 => resident + self.per_token_above_calibration * prompt,
+                _ => resident + BYTES_PER_TOKEN * prompt,
+            })
+            .max()
+            .unwrap_or(base);
+        self.lifetime = self.lifetime.max(peak);
+        MacSample {
+            at: self.clock.now(),
+            free_percent: Some(85),
+            swap_used_bytes: Some(0),
+            engine: Some(std::process::id()),
+            footprint: Some(ProcessFootprint {
+                current_bytes: peak,
+                lifetime_max_bytes: Some(self.lifetime),
+            }),
+            neighbor: Neighbor::Absent,
+        }
+    }
+}
+
+impl ProbeSampler for Footprints {
+    fn watch(&mut self, _: Watched) {}
+}
+
+#[derive(Default)]
+struct Production {
+    launches: u32,
+}
+
+impl ProbeHost for Production {
+    async fn drained(&mut self) {}
+
+    async fn stop_production(&mut self) -> Result<(), ProductionError> {
+        Ok(())
+    }
+
+    async fn launch_production(&mut self) -> Result<(), String> {
+        self.launches += 1;
+        Ok(())
+    }
+}
+
+fn target() -> CapacityTarget {
+    let facts = [HostFact::new("os", "macos")];
+    CapacityTarget {
+        profile: CapacityProfile {
+            host: fingerprint(&facts),
+            backend: "omlx".into(),
+            backend_revision: "0.8.5 0123456789abcdef preset:01234567".into(),
+            model: "qwen4-abliterated".into(),
+            weights: "fixture/qwen4@0123".into(),
+            instances: 1,
+            ple_ssd_offload: false,
+        },
+        configured: MODEL_LIMIT,
+        model_limit: Some(MODEL_LIMIT),
+        automatic: true,
+        fallback: MODEL_LIMIT,
+        instances: InstancePolicy::Automatic { max: 1 },
+    }
+}
+
+struct Probed {
+    outcome: ProbeOutcome,
+    admitted: Vec<u64>,
+    receipt: Option<CapacityReceipt>,
+    validations: Vec<(Option<u64>, ProbeStepOutcome)>,
+}
+
+/// Probe the fake server with 58 GiB resident and the guard's `limit`.
+async fn probe(
+    state: &Path,
+    guard_bytes_per_token: u64,
+    ceiling_bytes: u64,
+    runaway_above: Option<u64>,
+    per_token_above_calibration: u64,
+) -> Probed {
+    let server = FakeOmlx::start(Script {
+        resident_bytes: 58 * GIB,
+        guard_bytes_per_token,
+        ceiling_bytes,
+        margin_bytes: 3 * GIB,
+        ..Script::default()
+    })
+    .await;
+    let clock = Arc::new(ManualClock::at(Duration::from_secs(1)));
+    let mut measurement = MacMeasurement::new(
+        Engines {
+            server: server.clone(),
+        },
+        Footprints {
+            server: server.clone(),
+            clock: Arc::clone(&clock),
+            seen: 0,
+            lifetime: UNLOADED,
+            runaway_above,
+            per_token_above_calibration,
+        },
+        clock,
+        MacProbeInputs {
+            memory_bytes: MEMORY,
+            model_limit: MODEL_LIMIT,
+            instances: InstancePolicy::Automatic { max: 1 },
+            estimate: QWEN4_MAC_INSTANCE_ESTIMATE,
+            include_offload: false,
+        },
+    );
+    let mut controller = ProbeController::new(state, Production::default());
+    let outcome = controller
+        .run(
+            ProbeRequest {
+                run_id: "fake-omlx".into(),
+                trigger: ProbeTrigger::Explicit,
+                mode: ProbeMode::Apply,
+                wait: Duration::from_secs(5),
+                target: target(),
+                host_facts: vec![HostFact::new("os", "macos")],
+            },
+            &mut measurement,
+        )
+        .await
+        .unwrap();
+    assert_eq!(controller.host().launches, 1);
+    let receipt = match read_receipt(state, &target().profile) {
+        ReceiptLookup::Matched(receipt) => Some(receipt),
+        _ => None,
+    };
+    let validations = read_report(state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .map(|report| {
+            report
+                .steps
+                .iter()
+                .filter(|step| step.kind == ProbeStepKind::Validate)
+                .map(|step| (step.context_tokens, step.outcome))
+                .collect()
+        })
+        .unwrap_or_default();
+    Probed {
+        outcome,
+        admitted: server.with(|script| script.admitted.clone()),
+        receipt,
+        validations,
+    }
+}
+
+fn state() -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = root.path().join("state with spaces");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (root, state)
+}
+
+/// `(B - R) / s` rounded down to 4,096 tokens, with `R` 58 GiB.
+fn predicted() -> u64 {
+    let budget = mac_probe_budget(MEMORY, 85, UNLOADED).bytes;
+    (budget - 58 * GIB) / BYTES_PER_TOKEN / 4_096 * 4_096
+}
+
+/// Every admitted request large enough to be a validation, as the context
+/// it validated: a prompt 1,024 to 1,088 tokens under it.
+fn validated(admitted: &[u64]) -> Vec<u64> {
+    admitted
+        .iter()
+        .filter(|prompt| **prompt > 131_072)
+        .map(|prompt| prompt.div_ceil(4_096) * 4_096)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_guard_refusal_moves_the_validation_to_the_guards_own_ceiling() {
+    let (_root, state) = state();
+    // The guard estimates 80 KiB per token below a 96 GiB limit.
+    let probed = probe(&state, 80 * 1024, 99 * GIB, None, BYTES_PER_TOKEN).await;
+    assert_eq!(
+        probed.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        probed.outcome
+    );
+    let first = predicted();
+    assert_eq!(first, 581_632);
+    // The guard's numbers, rounded to hundredths of a GiB in its message,
+    // allow 0.97 x 38 GiB / 80 KiB, about 483,000 tokens.
+    let derived = probed.validations[1].0.unwrap();
+    assert!((475_136..=483_328).contains(&derived), "{derived}");
+    assert_eq!(
+        probed.validations,
+        [
+            (Some(first), ProbeStepOutcome::GuardRejected),
+            (Some(derived), ProbeStepOutcome::Passed)
+        ]
+    );
+    // Only the retry reached the model: the refused prompt never did.
+    assert_eq!(validated(&probed.admitted), [derived]);
+    let receipt = probed.receipt.unwrap();
+    assert_eq!(receipt.context_tokens, derived);
+    assert!(receipt.method.starts_with(&format!(
+        "quip-probe v1 omlx resident k=1: validated {derived}"
+    )));
+}
+
+#[tokio::test]
+async fn a_contract_abort_steps_down_and_three_failures_keep_the_calibration() {
+    let (_root, state) = state();
+    // A guard that admits everything and a validation that runs away past
+    // 550,000 tokens.
+    let probed = probe(&state, 1, 1_000 * GIB, Some(550_000), BYTES_PER_TOKEN).await;
+    assert_eq!(
+        probed.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        probed.outcome
+    );
+    let lower = step_down(predicted());
+    assert_eq!(
+        probed.validations,
+        [
+            (Some(predicted()), ProbeStepOutcome::ReserveShort),
+            (Some(lower), ProbeStepOutcome::Passed)
+        ]
+    );
+    assert_eq!(probed.receipt.unwrap().context_tokens, lower);
+
+    // Everything above the calibrations runs away: three validations fail
+    // and the 131,072-token calibration stands.
+    let (_root, state) = self::state();
+    let probed = probe(&state, 1, 1_000 * GIB, Some(131_072), BYTES_PER_TOKEN).await;
+    assert_eq!(
+        probed.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        probed.outcome
+    );
+    assert_eq!(probed.validations.len(), 3);
+    assert!(
+        probed
+            .validations
+            .iter()
+            .all(|(_, outcome)| *outcome == ProbeStepOutcome::ReserveShort)
+    );
+    assert_eq!(probed.receipt.unwrap().context_tokens, 131_072);
+}
+
+#[tokio::test]
+async fn a_pass_well_inside_the_budget_steps_up_once() {
+    let (_root, state) = state();
+    // Deep requests cost half what the calibrations measured.
+    let probed = probe(&state, 1, 1_000 * GIB, None, BYTES_PER_TOKEN / 2).await;
+    assert_eq!(
+        probed.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        probed.outcome
+    );
+    let up = step_up(predicted());
+    assert_eq!(
+        probed.validations,
+        [
+            (Some(predicted()), ProbeStepOutcome::Passed),
+            (Some(up), ProbeStepOutcome::Passed)
+        ]
+    );
+    assert_eq!(probed.receipt.unwrap().context_tokens, up);
+    assert_eq!(validated(&probed.admitted), [predicted(), up]);
+}

@@ -18,12 +18,25 @@
 //! engine ([`sample`]), and the resource [`contract`] decides whether a probe
 //! may start and when a step must stop. [`cost`] accounts for what loads cost
 //! and how long a probe may take, on a [`Clock`] that tests control.
+//!
+//! A [`ProbeController`] runs one probe from the drain barrier to the
+//! applied receipt, recording each phase in `probe-run.json`. Between
+//! stopping production and relaunching it, a [`Measurement`]
+//! ([`MacMeasurement`] or [`LinuxMeasurement`]) drives the pure
+//! [`search`]es through [`ProbeEngines`] and a [`ProbeSampler`];
+//! [`decision`] turns its result into the receipt and the report, and
+//! [`recovery`] decides what daemon start does with a run that did not
+//! finish.
 
 mod clock;
 pub mod contract;
+pub mod controller;
 pub mod cost;
+pub mod decision;
 mod image;
+pub mod measure;
 mod recall;
+pub mod recovery;
 pub mod sample;
 pub mod search;
 #[cfg(test)]
@@ -35,12 +48,24 @@ pub use contract::{
     MacContract, MacWatch, ProbeTrigger, linux_abort, linux_start_gate, mac_abort,
     mac_probe_budget, mac_start_gate,
 };
+pub use controller::{
+    DEFAULT_PROBE_WAIT, ProbeController, ProbeHost, ProbeMode, ProbeOutcome, ProbeProgress,
+    ProbeRequest, ProbeStartError, ProductionError,
+};
 pub use cost::{LoadCost, LoadCosts, LoadKind, LoadMeter, LoadPrediction, TimeBudget};
+pub use decision::{Decision, MAX_METHOD_BYTES, decide, receipt_method};
 pub use image::ProbeImage;
+pub use measure::{
+    DeferReason, EngineSpec, LinuxMeasurement, LinuxProbeInputs, Loaded, MacMeasurement,
+    MacProbeInputs, MeasureContext, MeasureRecorder, Measured, Measurement, ProbeCancel,
+    ProbeEngines, ProbeResult, ProbeSampler, ProbeSession, RecallSession, StartedEngine,
+    StepProgress, Watched,
+};
 pub use recall::{
     CALIBRATION_SAMPLE_TOKENS, Calibration, MAX_SIZING_COUNTS, Markers, RECALL_OUTPUT_TOKENS,
     RecallPrompt, RecallSpec, SIZING_WINDOW_TOKENS,
 };
+pub use recovery::{RecoveryPlan, recover, recovery_plan};
 pub use sample::{LinuxSample, LinuxSampler, MacSample, MacSampler, Sampler};
 
 use quip_models::{ErrorKind, FinishReason, ModelError, ModelEvent, OpenAiProvider};

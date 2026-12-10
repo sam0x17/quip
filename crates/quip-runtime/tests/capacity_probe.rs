@@ -9,3 +9,5 @@ mod fake_omlx;
 mod omlx;
 #[path = "capacity_probe/recall.rs"]
 mod recall;
+#[path = "capacity_probe/search.rs"]
+mod search;

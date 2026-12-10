@@ -52,6 +52,8 @@ pub struct Script {
     pub loaded: bool,
     pub token_counts: usize,
     pub chats: usize,
+    /// The prompt tokens of each request the guard admitted.
+    pub admitted: Vec<u64>,
 }
 
 impl Default for Script {
@@ -71,6 +73,7 @@ impl Default for Script {
             loaded: false,
             token_counts: 0,
             chats: 0,
+            admitted: Vec::new(),
         }
     }
 }
@@ -203,6 +206,7 @@ impl FakeOmlx {
                 return Reply::Refuse(guard_refusal(script, prompt, estimated, limit));
             }
             script.loaded = true;
+            script.admitted.push(prompt);
             let reorder = script.recall_limit.is_some_and(|limit| prompt > limit);
             let answer = recall_stream(request, prompt, reorder);
             if std::mem::take(&mut script.evict) {
