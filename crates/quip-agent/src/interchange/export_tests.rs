@@ -647,6 +647,57 @@ fn notes_become_user_messages_and_a_model_is_written_only_when_named() {
 }
 
 #[test]
+fn requests_in_a_row_are_one_codex_turn_as_they_are_one_claude_message() {
+    let mut chat = small_chat();
+    chat.push(NodePayload::CustomMessage {
+        kind: "pi.note".into(),
+        content: vec![ContentBlock::text("Remember the staging server.")],
+        display: true,
+    });
+    chat.user("Deploy it there.").reply("Deployed.");
+    let secrets = KnownSecrets::default();
+    let capacity = codex_capacity();
+    let ExportDocument::Codex(turns) = render_export(&request(
+        ExternalAgent::Codex,
+        &chat.nodes,
+        &capacity,
+        FitPolicy::default(),
+        &secrets,
+    ))
+    .unwrap()
+    .document
+    else {
+        panic!("codex document");
+    };
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].turn_id, "quip-2");
+    assert_eq!(
+        turns[1].prompt,
+        "[note] Remember the staging server.\n\nDeploy it there."
+    );
+    assert_eq!(
+        turns[1].items,
+        vec![xw::TurnItem::Assistant("Deployed.".into())]
+    );
+
+    let capacity = claude_capacity();
+    let ExportDocument::Claude(entries) = render_export(&request(
+        ExternalAgent::ClaudeCode,
+        &chat.nodes,
+        &capacity,
+        FitPolicy::default(),
+        &secrets,
+    ))
+    .unwrap()
+    .document
+    else {
+        panic!("claude document");
+    };
+    assert!(entries.iter().any(|entry| matches!(entry,
+        cw::Entry::User(blocks) if blocks == &[cw::UserBlock::Text(turns[1].prompt.clone())])));
+}
+
+#[test]
 fn an_unanswered_trailing_step_is_dropped_as_in_flight() {
     let mut chat = small_chat();
     chat.user("Export this chat.");

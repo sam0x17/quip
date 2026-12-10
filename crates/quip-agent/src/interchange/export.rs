@@ -1108,7 +1108,9 @@ fn codex_turns(opening: String, segments: Vec<Segment>, condensed: bool) -> Vec<
         });
         opened_by_note = true;
     }
-    for segment in segments {
+    // Requests in a row, such as a notice before a prompt, are one prompt,
+    // as they are one message in Claude Code.
+    for segment in merge(segments) {
         if segment.user {
             turns.push(codex::Turn {
                 turn_id: String::new(),
