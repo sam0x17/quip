@@ -171,6 +171,43 @@ async fn restricted_agent_permissions_explain_why_commands_are_missing() {
     assert!(scope.chat.get().unwrap().slots.lock().unwrap().is_empty());
 }
 
+/// T26: once `/permissions` or `quip settings permissions` widens the
+/// permissions, the next list has the commands, without a reload; a
+/// narrowing takes them away again.
+#[tokio::test]
+async fn the_next_list_follows_a_permission_change_without_a_reload() {
+    let mut fixture = Fixture::new(AgentPermissions::RESEARCH);
+    let scope = fixture.scope(SessionId::new());
+    let cancellation = Cancellation::new();
+    assert!(
+        scope
+            .list_commands(false, &cancellation)
+            .await
+            .commands
+            .is_empty()
+    );
+    let store = SettingsStore::open(fixture.directory.path().join("config")).unwrap();
+    store.set_agent_permissions(AgentPermissions::FULL).unwrap();
+    let list = scope.list_commands(false, &cancellation).await;
+    let names: Vec<_> = list
+        .commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(names, ["show"]);
+    assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
+    store
+        .set_agent_permissions(AgentPermissions::NO_SHELL)
+        .unwrap();
+    let list = scope.list_commands(false, &cancellation).await;
+    assert!(list.commands.is_empty());
+    assert_eq!(
+        list.diagnostics,
+        ["Extension fake: extensions require full agent permissions in settings"]
+    );
+    fixture.extensions.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_tool_is_dispatched_only_for_the_run_it_was_advertised_to() {
     let mut fixture = Fixture::new(AgentPermissions::FULL);

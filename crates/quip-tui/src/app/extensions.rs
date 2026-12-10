@@ -51,6 +51,20 @@ impl App {
         }
     }
 
+    /// Takes the commands listed again after the agent permissions changed.
+    /// The status line keeps naming that change, with any issues under
+    /// ctrl+o, and a list the client could not fetch keeps the commands.
+    pub(super) fn refresh_extension_commands(
+        &mut self,
+        result: Result<ExtensionCommandList, String>,
+    ) {
+        if let Ok(list) = result {
+            let status = std::mem::take(&mut self.status);
+            self.set_extension_commands(Ok(list));
+            self.status = status;
+        }
+    }
+
     /// Returns the extension, command name, and raw arguments for an input
     /// that names one of this chat's extension commands.
     pub(super) fn extension_command<'a>(

@@ -36,6 +36,9 @@ pub(crate) enum Action {
     Picker,
     CheckEphemeral,
     ReloadResources(SessionId),
+    /// Lists the chat's extension commands again after the agent permissions
+    /// changed, without reloading them.
+    RefreshExtensionCommands(SessionId),
     /// Runs on a separate connection; the outcome arrives as an update.
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
@@ -188,6 +191,11 @@ pub(crate) enum Update {
     ExtensionCommands {
         session_id: SessionId,
         /// `Err` means the client could not ask the daemon.
+        result: Result<ExtensionCommandList, String>,
+    },
+    /// The chat's commands, listed again after the agent permissions changed.
+    ExtensionCommandsRefreshed {
+        session_id: SessionId,
         result: Result<ExtensionCommandList, String>,
     },
     ExtensionCommand {
@@ -791,6 +799,10 @@ impl Worker {
             self.cancel_extension_command(session_id).await;
             return Ok(());
         }
+        if let Action::RefreshExtensionCommands(session_id) = action {
+            self.refresh_extension_commands(session_id);
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -946,7 +958,8 @@ impl Worker {
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
             | Action::RunExtensionCommand(_)
-            | Action::CancelExtensionCommand(_) => {
+            | Action::CancelExtensionCommand(_)
+            | Action::RefreshExtensionCommands(_) => {
                 unreachable!("handled before action admission")
             }
             Action::ReloadResources(id) => {

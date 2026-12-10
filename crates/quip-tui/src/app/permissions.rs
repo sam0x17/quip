@@ -12,7 +12,7 @@ use crate::{
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use quip_types::{AgentFileAccess, AgentPermissions};
+use quip_types::{AgentFileAccess, AgentPermissions, Run, RunState};
 use ratatui::text::{Line, Span};
 use tokio::sync::{mpsc, oneshot};
 
@@ -26,6 +26,13 @@ pub(super) struct Permissions {
     pub(super) selector: Option<Selector>,
     /// The write in flight: the preset's name and what it reports.
     pending: Option<(String, oneshot::Receiver<Result<PermissionsSaved, String>>)>,
+    /// The saved permissions the chat's extension commands were listed
+    /// under. Extensions need full permissions, so a change lists them again.
+    listed_under: Option<AgentPermissions>,
+    /// Whether to compare the saved permissions with `listed_under` at the
+    /// next poll, after a run stops or `/settings` saves: another terminal
+    /// or `quip settings permissions` may have changed them.
+    check: bool,
 }
 
 pub(super) struct Selector {
@@ -341,15 +348,61 @@ impl App {
     }
 
     pub(super) fn permissions_pending(&self) -> bool {
-        self.permissions.pending.is_some()
+        self.permissions.pending.is_some() || self.permissions.check
+    }
+
+    /// Notes the permissions the worker lists a chat's extension commands
+    /// under as it opens the chat.
+    pub(super) fn permissions_attached(&mut self) {
+        self.permissions.listed_under = self.agent_permissions();
+        self.permissions.check = false;
+    }
+
+    /// Checks the saved permissions at the next poll when `next` replaces a
+    /// run that was running.
+    pub(super) fn permissions_after_run(&mut self, next: Option<&Run>) {
+        let running = |run: &Run| matches!(run.state, RunState::Running | RunState::Waiting);
+        if let Some(previous) = self.run.as_ref().filter(|run| running(run))
+            && next.is_none_or(|next| next.id != previous.id || !running(next))
+        {
+            self.permissions.check = true;
+        }
+    }
+
+    pub(super) fn check_permissions(&mut self) {
+        self.permissions.check = true;
+    }
+
+    /// Lists the chat's extension commands again when the saved permissions
+    /// are no longer those they were listed under, so commands appear or go
+    /// without `/reload`.
+    fn relist_extension_commands(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        now: Option<AgentPermissions>,
+    ) {
+        self.permissions.check = false;
+        if now != self.permissions.listed_under
+            && let Some(session) = &self.session
+            && actions
+                .try_send(Action::RefreshExtensionCommands(session.id))
+                .is_ok()
+        {
+            self.permissions.listed_under = now;
+        }
     }
 
     /// Reports a finished write in the status line, as Pi reports a
     /// thinking level: `Agent permissions: full`, followed by what a
     /// narrowing or file writes without the shell mean. Returns whether
-    /// anything changed on screen.
-    pub(super) fn poll_permissions(&mut self, _actions: &mpsc::Sender<Action>) -> bool {
+    /// anything changed on screen. A check or a write that changes the
+    /// permissions lists the extension commands again.
+    pub(super) fn poll_permissions(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         use oneshot::error::TryRecvError;
+        if self.permissions.check {
+            let now = self.agent_permissions();
+            self.relist_extension_commands(actions, now);
+        }
         let Some((name, receiver)) = &mut self.permissions.pending else {
             return false;
         };
@@ -364,6 +417,7 @@ impl App {
         self.permissions.pending = None;
         self.status = match result {
             Ok(saved) => {
+                self.relist_extension_commands(actions, AgentPermissions::preset(&name));
                 let notes = AgentPermissions::preset(&name)
                     .filter(|_| saved.changed)
                     .map(|permissions| permissions.change_notes(saved.previous))

@@ -1703,6 +1703,103 @@ async fn cancelling_an_extension_command_closes_its_connection() {
     .unwrap();
 }
 
+/// T26: after the agent permissions change, the chat's extension commands
+/// are listed again without a reload and reported as a refresh. A listing
+/// still in flight for opening the chat starts again as it was, so the chat
+/// gets its report, now under the new permissions.
+#[tokio::test]
+async fn a_permission_change_lists_extension_commands_again_without_a_reload() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let list = ExtensionCommandList {
+            commands: vec![ExtensionCommandInfo {
+                extension: "hello".into(),
+                name: "hello".into(),
+                description: "Greet someone".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        };
+        let (held, held_ready) = oneshot::channel();
+        let server = {
+            let list = list.clone();
+            tokio::spawn(async move {
+                async fn next(
+                    listener: &UnixListener,
+                    id: SessionId,
+                ) -> (BufReader<tokio::net::UnixStream>, ClientRequest, bool) {
+                    let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::ListExtensionCommands { session_id, reload } = request.action
+                    else {
+                        panic!("expected an extension command list");
+                    };
+                    assert_eq!(session_id, id);
+                    (stream, request, reload)
+                }
+                // A refresh on its own lists without a reload.
+                let (mut stream, request, reload) = next(&listener, id).await;
+                assert!(!reload);
+                reply(
+                    &mut stream,
+                    &request,
+                    ServerResult::ExtensionCommands(list.clone()),
+                )
+                .await;
+                // A reload listing is held, then replaced by the refresh.
+                let (mut first, _, reload) = next(&listener, id).await;
+                assert!(reload);
+                held.send(()).unwrap();
+                let (mut stream, request, reload) = next(&listener, id).await;
+                assert!(reload);
+                let mut rest = Vec::new();
+                first.read_to_end(&mut rest).await.unwrap();
+                reply(&mut stream, &request, ServerResult::ExtensionCommands(list)).await;
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        // Another chat's refresh is ignored.
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        worker.attached = Some(session.clone());
+        // The chat worker is not blocked by an unrelated pending receipt.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommandsRefreshed { session_id, result: Ok(received) })
+                if session_id == id && received == list
+        ));
+        worker.list_extension_commands(id, true);
+        held_ready.await.unwrap();
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommands { session_id, result: Ok(received) })
+                if session_id == id && received == list
+        ));
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
 /// Serves the requests a worker makes while attaching any of `chats`. Each
 /// extension command reports its chat when it starts and again when its
 /// connection closes, which is how the daemon learns to cancel it.

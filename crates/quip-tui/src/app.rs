@@ -567,6 +567,8 @@ impl App {
         if outcome.close {
             self.settings = None;
         }
+        // The save may have changed the agent permissions.
+        self.check_permissions();
         if let Some(appearance) = appearance {
             self.apply_appearance(appearance);
         }
@@ -878,6 +880,7 @@ impl App {
                 self.scroll.scroll_to_end();
                 self.older = false;
                 self.pending = false;
+                self.permissions_attached();
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
                 self.switching = false;
             }
@@ -971,6 +974,7 @@ impl App {
             }
             Update::Branch(branch) => self.branch = Some(branch),
             Update::Run(run) => {
+                self.permissions_after_run(run.as_ref());
                 if run
                     .as_ref()
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
@@ -1045,6 +1049,15 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.set_extension_commands(result);
+                }
+            }
+            Update::ExtensionCommandsRefreshed { session_id, result } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.refresh_extension_commands(result);
                 }
             }
             Update::ExtensionCommandCancelled {

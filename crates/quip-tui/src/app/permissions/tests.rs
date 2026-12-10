@@ -1,8 +1,10 @@
-use super::super::tests::{attached, key, model_state};
+use super::super::tests::{attached, key, model_state, running};
 use super::*;
 use crate::{network::Update, settings::Source};
 use quip_runtime::RuntimePaths;
-use quip_types::{ChatModelState, ReasoningLevel};
+use quip_types::{
+    ChatModelState, ExtensionCommandInfo, ExtensionCommandList, ReasoningLevel, SessionId,
+};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -51,12 +53,24 @@ impl Source for Host {
     }
 }
 
-/// An attached chat whose settings `host` holds.
+/// A chat attached while `host` holds its settings.
 pub(in crate::app) fn with_host(host: &Arc<Host>) -> App {
     let mut app = attached();
     app.paths = Some(RuntimePaths::new("/sessions", "/config").unwrap());
     app.settings_source = Some(host.clone());
+    reattach(&mut app);
     app
+}
+
+/// Opens the chat again, as the worker does after a reconnect.
+pub(in crate::app) fn reattach(app: &mut App) {
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(app.session.clone().unwrap()),
+        branch: app.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: None,
+    });
 }
 
 /// Waits for the write in flight to report, as the draw tick polls it.
@@ -293,4 +307,129 @@ async fn a_custom_row_describes_saved_permissions_no_preset_has() {
         app.status,
         "Agent permissions: read-only. Commands already running are not stopped."
     );
+}
+
+fn hello() -> ExtensionCommandList {
+    ExtensionCommandList {
+        commands: vec![ExtensionCommandInfo {
+            extension: "hello".into(),
+            name: "hello".into(),
+            description: "Greet someone".into(),
+            argument_hint: None,
+        }],
+        diagnostics: Vec::new(),
+    }
+}
+
+fn restricted() -> ExtensionCommandList {
+    ExtensionCommandList {
+        commands: Vec::new(),
+        diagnostics: vec![
+            "Extension hello: extensions require full agent permissions in settings".into(),
+        ],
+    }
+}
+
+fn refreshed(messages: &mut mpsc::Receiver<Action>) -> Option<SessionId> {
+    std::iter::from_fn(|| messages.try_recv().ok()).find_map(|action| match action {
+        Action::RefreshExtensionCommands(session_id) => Some(session_id),
+        _ => None,
+    })
+}
+
+/// T26: a widening from `/permissions` lists the extension commands again,
+/// and they run without `/reload`. The status keeps naming the change, and a
+/// write that changes nothing lists nothing.
+#[tokio::test]
+async fn extension_commands_appear_after_a_widening_without_a_reload() {
+    let host = Host::new(AgentPermissions::RESEARCH);
+    let mut app = with_host(&host);
+    let id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    app.update(Update::ExtensionCommands {
+        session_id: id,
+        result: Ok(restricted()),
+    });
+    assert!(app.extension_command("/hello Ada").is_none());
+
+    app.command("/permissions full", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), Some(id));
+    app.update(Update::ExtensionCommandsRefreshed {
+        session_id: id,
+        result: Ok(hello()),
+    });
+    assert_eq!(app.status, "Agent permissions: full");
+    assert!(app.extension_issues.is_empty());
+    assert_eq!(
+        app.extension_command("/hello Ada"),
+        Some(("hello".into(), "hello", "Ada"))
+    );
+    // Another chat's list and a list that could not be fetched change
+    // nothing.
+    for (session_id, result) in [
+        (SessionId::new(), Ok(restricted())),
+        (id, Err("connection refused".into())),
+    ] {
+        app.update(Update::ExtensionCommandsRefreshed { session_id, result });
+        assert!(app.extension_command("/hello").is_some());
+    }
+    app.command("/permissions full", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), None);
+}
+
+/// T26: the saved permissions are checked when a run stops and after
+/// `/settings` saves, since another terminal may have changed them; they are
+/// listed again only when they differ from those the commands were listed
+/// under.
+#[tokio::test]
+async fn a_change_from_another_terminal_is_listed_when_a_run_stops() {
+    let host = Host::new(AgentPermissions::FULL);
+    let mut app = with_host(&host);
+    let id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    app.update(Update::ExtensionCommands {
+        session_id: id,
+        result: Ok(hello()),
+    });
+    let run = running(&app);
+    app.update(Update::Run(Some(run.clone())));
+    *host.saved.lock().unwrap() = Some(AgentPermissions::NO_SHELL);
+    // Nothing is checked while the run goes on.
+    app.update(Update::Run(Some(run.clone())));
+    assert!(!app.permissions_pending());
+    let status = app.status.clone();
+    app.update(Update::Run(Some(Run {
+        state: RunState::Completed,
+        ..run.clone()
+    })));
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), Some(id));
+    app.update(Update::ExtensionCommandsRefreshed {
+        session_id: id,
+        result: Ok(restricted()),
+    });
+    assert!(app.extension_command("/hello").is_none());
+    assert_eq!(app.extension_issues, restricted().diagnostics);
+    assert_eq!(app.status, status);
+
+    // A run that stops without a change lists nothing.
+    app.update(Update::Run(Some(run)));
+    app.update(Update::Run(None));
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), None);
+
+    // A /settings save is checked the same way.
+    *host.saved.lock().unwrap() = Some(AgentPermissions::FULL);
+    app.check_permissions();
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), Some(id));
+
+    // Reopening the chat lists its commands under the saved permissions.
+    *host.saved.lock().unwrap() = Some(AgentPermissions::RESEARCH);
+    reattach(&mut app);
+    app.check_permissions();
+    settle(&mut app, &actions).await;
+    assert_eq!(refreshed(&mut messages), None);
 }
