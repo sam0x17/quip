@@ -131,7 +131,9 @@ impl Worker {
                     return Ok(());
                 }
                 if !discovering {
-                    self.shell_problem(error.to_string()).await;
+                    let message = super::environment::unavailable(&error)
+                        .unwrap_or_else(|| error.to_string());
+                    self.shell_problem(message).await;
                 }
                 return Ok(());
             }

@@ -1411,7 +1411,10 @@ impl Worker {
                     return Ok(());
                 }
                 let draft = pending.rejected_draft();
-                self.error(error.into(), draft).await;
+                match environment::unavailable(&error) {
+                    Some(message) => self.emit(Update::Error { message, draft }).await,
+                    None => self.error(error.into(), draft).await,
+                }
                 return Ok(());
             }
             Err(error) => {

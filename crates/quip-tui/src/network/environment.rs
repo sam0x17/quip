@@ -2,7 +2,7 @@
 //! the snapshot file's metadata is read here, never its values.
 
 use quip_runtime::EnvironmentStore;
-use quip_types::Session;
+use quip_types::{ErrorDetail, ProtocolError, Session};
 use std::path::Path;
 
 /// The status for a persistent chat with no environment, such as an
@@ -24,10 +24,21 @@ pub(super) fn attach_warning(state: &Path, session: &Session) -> Option<&'static
     }
 }
 
+/// The daemon's message for a command refused because the chat's snapshot
+/// cannot be used. It names the recovery, so it is shown as it is, without
+/// the error code. `None` for any other refusal.
+pub(super) fn unavailable(error: &ProtocolError) -> Option<String> {
+    matches!(
+        error.detail,
+        Some(ErrorDetail::EnvironmentUnavailable { .. })
+    )
+    .then(|| error.message.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_types::{BranchId, EnvironmentId, SessionId};
+    use quip_types::{BranchId, EnvironmentId, EnvironmentProblem, ErrorCode, SessionId};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -60,5 +71,18 @@ mod tests {
         assert_eq!(attach_warning(state, &session), None);
         store.discard(id).unwrap();
         assert_eq!(attach_warning(state, &session), Some(SNAPSHOT_MISSING));
+    }
+
+    #[test]
+    fn only_an_environment_refusal_is_shown_without_its_code() {
+        let message = "This chat has no captured environment. Run /env refresh in the TUI or `quip session refresh-env ID`.";
+        let error = ProtocolError::new(ErrorCode::InvalidRequest, message);
+        assert_eq!(unavailable(&error), None);
+        let error = error.with_detail(ErrorDetail::EnvironmentUnavailable {
+            session_id: SessionId::new(),
+            environment: None,
+            problem: EnvironmentProblem::NotBound,
+        });
+        assert_eq!(unavailable(&error).as_deref(), Some(message));
     }
 }

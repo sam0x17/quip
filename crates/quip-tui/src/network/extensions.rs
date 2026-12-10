@@ -99,7 +99,8 @@ impl Worker {
                                         .await;
                                     return;
                                 }
-                                None => Err(error.to_string()),
+                                None => Err(super::environment::unavailable(&error)
+                                    .unwrap_or_else(|| error.to_string())),
                             }
                         }
                         Err(error) => Err(error.to_string()),

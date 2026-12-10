@@ -3409,3 +3409,80 @@ async fn continuing_an_unbound_chat_whose_directory_is_gone_then_asks_for_a_bind
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn an_environment_refusal_shows_the_daemons_message_and_keeps_the_command() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        let shown_chat = case.worker.attached.clone().unwrap();
+        let branch = case.daemon.lock().unwrap().chats[1].1.clone();
+        case.worker.branch = Some(branch.clone());
+        let message = "This chat's environment snapshot is missing, unreadable or invalid. Run /env refresh in the TUI or `quip session refresh-env ID`.";
+        let refusal = || {
+            ProtocolError::new(ErrorCode::InvalidRequest, message).with_detail(
+                ErrorDetail::EnvironmentUnavailable {
+                    session_id: shown_chat.id,
+                    environment: Some(EnvironmentId::new()),
+                    problem: EnvironmentProblem::Missing,
+                },
+            )
+        };
+
+        // A prompt returns to the editor with the message as the status.
+        case.daemon.lock().unwrap().refusals.push_back(refusal());
+        case.worker
+            .handle(Action::Submit {
+                session: shown_chat.clone(),
+                branch: branch.clone(),
+                text: "draft text".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(question(&updates).is_none());
+        assert!(
+            updates.iter().any(|update| matches!(update,
+                Update::Error { message: shown, draft: Some(draft) }
+                    if shown == message && draft == "draft text"))
+        );
+
+        // So does `!`.
+        let request = UserShellRequest {
+            id: CommandId::new(),
+            session_id: shown_chat.id,
+            branch_id: branch.id,
+            command: "ls".into(),
+            exclude_from_context: false,
+        };
+        case.daemon.lock().unwrap().refusals.push_back(refusal());
+        case.worker
+            .handle(Action::RunShell(request.clone()))
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(
+            updates.iter().any(|update| matches!(update,
+                Update::ShellProblem { request: refused, message: shown }
+                    if *refused == request && shown == message))
+        );
+
+        // An extension command reports it as its result.
+        case.daemon.lock().unwrap().refusals.push_back(refusal());
+        case.worker
+            .handle(Action::RunExtensionCommand(ExtensionCommandRequest {
+                session_id: shown_chat.id,
+                extension: "hello".into(),
+                command: "hello".into(),
+                arguments: String::new(),
+            }))
+            .await
+            .unwrap();
+        let Some(Update::ExtensionCommand { result, .. }) = case.updates.recv().await else {
+            panic!("expected the extension command's result");
+        };
+        assert_eq!(result.unwrap_err(), message);
+    })
+    .await
+    .unwrap();
+}
