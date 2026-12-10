@@ -1,5 +1,6 @@
 use crate::{
     ExecutionConfig,
+    context_page::read_context,
     engine::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
@@ -7,7 +8,7 @@ use crate::{
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
-    live::LivePreviews,
+    live::{LivePreviews, WaitEvents, wait_events},
     settings::{LiveSettings, SettingsBaseline},
     transfer::{Transfer, TransferServices},
 };
@@ -181,7 +182,8 @@ async fn serve_inner(
     let database = guard.paths.database();
     let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
-    let journal = JournalHandle(sender, None);
+    let journal = JournalHandle::new(sender);
+    let commits = journal.2.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("quip-journal".into())
@@ -196,6 +198,7 @@ async fn serve_inner(
             });
             let mut store = match store {
                 Ok(store) => {
+                    commits.publish(&store);
                     let _ = ready_tx.send(Ok(()));
                     store
                 }
@@ -204,9 +207,7 @@ async fn serve_inner(
                     return;
                 }
             };
-            while let Some(work) = receiver.blocking_recv() {
-                work(&mut store);
-            }
+            crate::journal::run_jobs(&mut store, &mut receiver, &commits);
         })?;
 
     // Join on orderly shutdown and errors. Cancellation may detach the thread,
@@ -677,6 +678,43 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
                 |previews| previews.get(*run_id, after.as_ref()),
             )))
+        } else if let ClientAction::WaitEvents {
+            session_id,
+            after,
+            limit,
+            preview,
+            wait_ms,
+        } = request.action
+        {
+            // The long-poll waits here, off the journal worker, and a client
+            // that hangs up ends it.
+            let request = WaitEvents {
+                session_id,
+                after,
+                limit,
+                preview,
+                wait_ms,
+            };
+            tokio::select! {
+                result = wait_events(journal, previews, request) => {
+                    result.map(|wait| ServerResult::EventWait(Box::new(wait)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
+        } else if let ClientAction::ReadContext {
+            session_id,
+            offset,
+            limit,
+        } = request.action
+        {
+            // A projection reads the journal in several jobs, so it runs here,
+            // between other clients' jobs, and a client that hangs up ends it.
+            tokio::select! {
+                result = read_context(journal, session_id, offset, limit) => {
+                    result.map(|page| ServerResult::Context(Box::new(page)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
         } else if let ClientAction::ReadBlob {
             reference,
             offset,
@@ -1244,6 +1282,8 @@ fn dispatch(
             ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
         ClientAction::GetTurnPreview { .. }
+        | ClientAction::WaitEvents { .. }
+        | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
@@ -1282,5 +1322,10 @@ fn dispatch(
         ClientAction::GetMailbox { session_id } => {
             ServerResult::Mailbox(store.mailbox_cursor(session_id)?)
         }
+        ClientAction::ReadSessionNodes {
+            session_id,
+            after,
+            limit,
+        } => ServerResult::SessionNodes(store.read_session_nodes(session_id, after, limit)?),
     })
 }

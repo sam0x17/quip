@@ -270,6 +270,7 @@ fn delete_refuses_arguments_missing_chats_and_owned_work() {
         output: String::new(),
         truncated: false,
         artifact: None,
+        output_offset: 0,
     });
     app.command("/delete", &tx);
     assert_eq!(app.status, SHELL_RUNNING);

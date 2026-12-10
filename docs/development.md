@@ -2203,6 +2203,33 @@ and input editor. Live previews are temporary snapshots; saved messages replace
 them when committed. Oversized saved text shows a bounded preview and its blob
 reference. Full text remains stored for model replay and print output.
 
+An image in a tool result shows Pi's fallback line, such as
+`[Image: [image/png] 800x600]`, wherever Pi shows the tool's output. As in Pi,
+a result's image lines come right after the last of its text, in the order the
+images appear. Lines Pi does not show, such as resource references, keep their
+place. The client reads the dimensions from the first 64 KiB of the stored
+image, up to eight images per request, and remembers them by content hash while
+it runs. Until the read returns, the line is `[Image: [image/png]]`, and it
+stays that way when the header names no size: an unreadable or missing image,
+a JPEG whose frame header lies beyond the first 64 KiB, or bytes of another
+format than the image's media type. A read that loses its connection is made
+again once the client next reaches the daemon; an image whose read loses it
+three times in a row, with no image read in between, also keeps the line
+without a size. Images in user messages keep Quip's
+`[Image: <type>, <bytes> bytes, blob <hash>]` line, where Pi shows only the
+message text. The terminal does not draw images inline yet.
+
+Colors follow Pi's generated `system` theme. At startup the client asks the
+terminal for its foreground, background and 16 palette colors. It draws with
+Pi's ANSI fallbacks until they arrive, then repaints everything, including
+saved Markdown, with colors solved from them. Transcript notices and labels
+use the theme tokens of their Pi counterparts: status and history notices,
+truncation notes and imported-entry notes use `dim`, interrupted output `error`,
+unexecuted tool fragments `warning`, and the labels of custom messages, skills,
+panels and agent activity a bold `customMessageLabel`. As in Pi, the text of
+those cards uses `customMessageText`, but their labels and the headings, quotes
+and code in their Markdown do not. The Q logo keeps its own colors.
+
 | Control | Behavior |
 | --- | --- |
 | Enter | Submit the draft or select a picker row |
@@ -2210,7 +2237,8 @@ reference. Full text remains stored for model replay and print output.
 | Alt-Enter | Queue a follow-up during a turn |
 | Ctrl-G | Edit the draft in your external editor |
 | Ctrl-Z | Suspend the terminal client. Use `fg` to return to the same draft while the daemon continues working |
-| Ctrl-X | Copy the last assistant reply on the active branch |
+| Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice |
+| Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
@@ -2219,6 +2247,8 @@ reference. Full text remains stored for model replay and print output.
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
+| Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
+| Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
@@ -2248,6 +2278,27 @@ until the view follows output again. Click the button, press Ctrl-End, or
 scroll down to the end to return to the newest output. Prompt jumps stop at
 each user prompt and at each reply without tool calls, including one that is
 still streaming.
+
+Fullscreen mode captures the mouse, so Quip selects text itself, as Pi 1.8
+does. Drag over the transcript to select it cell by cell; wide characters are
+selected whole. A double click selects a word and a triple click a line, and a
+fourth click starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and
+`.`, iTerm2's word characters, so a path or a hyphenated name is one word.
+Words follow Unicode's default word bounds, so in Japanese or Chinese text a
+double click selects one ideograph where Pi's dictionary picks a whole word.
+Dragging onto the first or last transcript row scrolls one row every 50 ms.
+The selection stays on its text while the view scrolls or output arrives, and
+the wheel still scrolls. When the button comes up, Quip copies the selected
+text with the clipboard tools `/copy` uses: one line per screen row, so wrapped
+lines stay separate, without trailing spaces. ` Copied! ` then shows for a second at the
+top right of the screen; a failed copy shows the clipboard's error, or `Copy
+failed`, for five seconds. A plain click, a press below the transcript,
+switching chats or branches, and suspending the client clear the selection. A
+resize keeps it on the same rows and columns, as Pi does, even when the
+transcript wraps again under it. Fullscreen also asks the terminal to report
+focus changes: losing focus ends a drag in progress and drops what it
+selected, while a finished selection stays. Regular mode leaves the mouse to
+the terminal, whose own selection works as usual.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
@@ -2319,6 +2370,41 @@ chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
+
+`/debug` writes Pi's diagnostic log to `logs/quip-debug.log` in the state
+directory, replacing the previous one, and adds a notice with its path. Pi
+names the same log `pi-debug.log`. As in Pi, the log records the terminal
+size, then every row of the chat at the current width with its visible width
+and its styled text as a JSON string, then the messages of the loaded history
+page, one JSON object per line. Each row is recorded as drawn, cut at the
+terminal width, so no `w=` exceeds the width, as no Pi row can. Quip adds the
+client version, protocol,
+layout, `TERM`, `TERM_PROGRAM`, whether colors are 24-bit, and the attached
+chat, branch and run. Nothing is fetched for the log, so stored images and
+large text stay blob references. A message whose line passes 1 MiB keeps only
+its ID and size, and the messages end with `<truncated>` at 64 MiB. The log is
+not redacted: it holds the transcript as shown, though no environment values
+other than `TERM` and `TERM_PROGRAM`, settings or credentials. The directory
+is created private and the file is readable only by you. For an ephemeral
+chat, every row and the messages read `<omitted: ephemeral chat>`, and only
+the row widths remain. The rows are left out the same way while the resume
+picker names an ephemeral chat, in a row, a row's rename or delete prompt, or
+the note that it was deleted; a persistent chat's messages are still written.
+As in Pi, `/debug` works while a turn runs, is not in the slash menu or the
+input history, and only the exact text counts: `/debug` with arguments is
+ordinary input, so a prompt template named `debug` still runs. Alt+Enter
+during a turn queues `/debug` as a follow-up message instead, as Pi does. A
+write that fails shows `Debug log failed:` and the error in the
+status line. Pi always has a session open; Quip writes the log only while a
+chat is attached, and without one `/debug` asks you to open a chat.
+
+Shift-Ctrl-D writes the same log, like Pi's global debug key, even over the
+tree, settings, dialogs and transcript search, which stay open. It is not a
+key binding, and `/hotkeys` does not list it, as in Pi. Only terminals that
+report Shift with Ctrl can send it, such as kitty, Ghostty, WezTerm, or iTerm2
+with CSI u reporting. Elsewhere the press arrives as Ctrl-D, as in Pi. Without
+an attached chat, as in the picker `quip resume` opens, the key does nothing,
+as in Pi's `--resume` selector.
 
 `/model` opens one panel for the chat's model, reasoning effort and context
 ceiling. Type to search the model list. When the chat has a saved model scope,
@@ -2414,9 +2500,49 @@ output retrieves the full final text from stored blobs when needed.
 `--json` emits versioned JSONL records for session start, durable journal events,
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
 each preview replaces the previous display snapshot for its lease. Partial tool
-arguments in a preview are display data only.
+arguments in a preview are display data only. Once a preview's text, reasoning or
+tool-argument tail has dropped bytes from its front, `text_offset`,
+`thinking_offset` or that tool's `arguments_offset` says how many, counted from
+the start of its stream. Once a call starts, the stream's tools are that call
+alone, a prefix of its parsed arguments at offset 0 that continues no streamed
+tail.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
+A session-level RPC modeled on Pi's `--mode rpc` is in development. Its records,
+error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
+separately from the daemon's local protocol. Unlike Pi, which repeats any `id`
+and runs the command, it refuses an `id` that is not a string of at most 256
+bytes with an `invalid_request` failure that names the command but has no `id`.
+The daemon already serves that RPC's long-poll as the local action
+`WaitEvents`: one chat's journal events after a cursor, with the newest preview
+of a watched run, answered as soon as either has something new and otherwise
+after at most 25 s. It wakes on the chat's own commits, which the journal worker
+publishes after every job (each ephemeral chat's journal publishes its own), and
+on newer preview snapshots. Growth of the stream a client already follows, while
+that stream is generating, is answered without reading the journal. Any other
+preview, of a new stream or of a later phase such as a running tool, is taken
+before the journal read, and any preview is withheld while the page stops short
+of the chat's newest event, so a client that applies events before previews
+never sees a preview before what the executor committed ahead of it.
+`limit: 0` reads only the heads. `ReadContext` pages a chat's model context as
+the next turn's executor projects it, without the system prompt: the messages
+from an offset, oldest first, each with the node it comes from and that node's
+time, plus the branch and context revision projected and the total count, which
+`limit: 0` reads alone. Each read projects the whole context within the
+executor's limits, so a client caches the total by branch and context revision;
+a context past those limits answers a conflict with the executor's reason.
+`ReadSessionNodes` pages all of a chat's nodes, on every branch, in the order
+they were appended, which puts each after its parent; a cursor that is not one
+of the chat's nodes is not found, as Pi's `get_entries` reports. While a `!`
+command runs, the daemon decodes its output as UTF-8 read by read, replacing
+invalid bytes with U+FFFD as a lossy decode of the whole output would and
+holding back a character until its last byte arrives, and keeps the newest
+16 KiB on character boundaries. Its record's `output_offset` counts the decoded bytes
+dropped before `output`, so successive polls give exact deltas; a finished
+command's record has its final output and no offset.
+These actions are additive, so the local protocol version is unchanged; a daemon
+from before them answers with a `quip restart` hint. The TUI, print mode and
+`quip rpc` still poll.
 
 Every command exits with a code from one table. Print mode keeps its own
 meanings for 2 to 5.
@@ -2723,6 +2849,106 @@ test at a live installation's state directory. The
 [Pi baseline](baseline-parity.md) records the fixture source and expected
 projection behavior. Its committed fixtures can be consumed without installing
 Pi; recapturing them requires the pinned Pi and Node versions recorded there.
+
+The terminal's theme reader follows Pi 1.8.0's theme code, recorded in
+`crates/quip-tui/tests/fixtures/pi-theme.json`. The `pi-theme.mjs` script next to
+it produced that file by running the installed Pi on synthetic input. The file
+holds:
+
+- Pi's 56 theme tokens;
+- 90 colors in hex, 256-color and truecolor form;
+- the text of Pi's built-in `dark` and `light` themes, with their colors per token
+  and their HTML export colors;
+- the result or exact error for 101 theme documents loaded through Pi's own file
+  loader, with the HTML export colors of each one that loads;
+- 21 theme settings and 28 `COLORFGBG` values;
+- 32 reported terminal backgrounds and foregrounds, with and without
+  `COLORFGBG`, classified as light or dark;
+- the SHA-256 of every Pi module that ran.
+
+Unit tests compare the Rust reader with it and check these counts, so a
+truncated recapture fails. The committed file was captured with Node v26.14.0,
+which its `node` field records; recapture with that version to reproduce it byte
+for byte. The script needs `module.registerHooks`, which arrived in Node 22.15
+and 23.5, and stops with an error on older releases. Recapture it with the pinned
+Pi:
+
+```bash
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-theme.mjs \
+  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
+  > crates/quip-tui/tests/fixtures/pi-theme.json
+```
+
+The script fails unless Pi is 1.8.0. Copy `dark.json` and `light.json` from the
+same release into `crates/quip-tui/src/theme/builtin/` and record their hashes in
+the README there.
+
+The theme reader differs from Pi's in three ways:
+
+- JSON syntax errors keep Pi's `Failed to parse theme <path>: ` prefix, and the
+  rest of the message is serde_json's.
+- serde_json refuses three things that `JSON.parse` reads: a lone UTF-16
+  surrogate escape such as `\ud800`, a number outside the f64 range such as
+  `1e400`, and nesting deeper than 128 levels. Quip reports a parse error for
+  them, so it rejects some files that Pi loads. Pi accepts a lone surrogate in
+  any string. It accepts the other two where its schema leaves the value
+  unchecked, under a `vars` key that contains a line break, and reports a schema
+  error elsewhere. The oracle's `quip-parse-*` documents record Pi's result for
+  each case.
+- Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
+  Pi does not.
+
+The terminal's key bindings follow Pi 1.8.0's keybinding code, recorded in
+`crates/quip-tui/tests/fixtures/pi-keys.json` by the `pi-keys.mjs` script next
+to it. Pi picks its default keys when its keybindings module loads, so the
+script loads that module once each for Linux, macOS and WSL. The file holds:
+
+- Pi's 90 actions on each platform, in Pi's order, with their default keys,
+  descriptions and hint text;
+- Pi's 59 legacy action names;
+- Pi's verdict on 121 values under its keybinding schema;
+- 40 key lists in Pi's hint text, as shown on Linux and on macOS;
+- 28 keybinding documents loaded through Pi's file loader on each platform, with
+  the keys each action ends up with;
+- 36 terminal inputs, each as legacy bytes and as a CSI-u sequence, with the
+  keys Pi matches for each, with and without a Windows Terminal session;
+- Pi's `/hotkeys` text for its default keys and for a fixture keybinding file,
+  on Linux and on macOS;
+- the SHA-256 of every Pi module that ran.
+
+Unit tests check the same counts. Recapture it as the theme file is captured:
+
+```bash
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-keys.mjs \
+  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
+  > crates/quip-tui/tests/fixtures/pi-keys.json
+```
+
+crossterm reads some legacy bytes and the CSI-u report of another key as the
+same key event, so Quip matches every key that Pi matches for either. Tab is
+also Ctrl+I, Enter Ctrl+M and Esc Ctrl+[. Ctrl+J is also Enter. Ctrl+4, Ctrl+5
+and Ctrl+7 are also Ctrl+\, Ctrl+] and Ctrl+_ or Ctrl+-. Ctrl+H is also
+Backspace, or Ctrl+Backspace in Windows Terminal. With Alt, Alt+Tab is also
+Ctrl+Alt+I, Alt+Enter Ctrl+Alt+M, Ctrl+Alt+4, Ctrl+Alt+5 and Ctrl+Alt+7 are
+also Ctrl+Alt+\, Ctrl+Alt+] and Ctrl+Alt+_ or Ctrl+Alt+-, and Ctrl+Alt+H is
+also Alt+Backspace. Ctrl+Alt+J is not Alt+Enter, because Pi reads only ESC CR
+as Alt+Enter. A legacy terminal sends ESC ESC for Ctrl+Alt+[, which Pi matches
+as `ctrl+alt+[`, but crossterm reads those bytes as a plain Esc, so there the
+press acts as Esc and a `ctrl+alt+[` binding never runs. Alt+B and Alt+F, with
+or without Shift, are also Alt+Left and Alt+Right, and Alt+P and Alt+N are also
+Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
+Shift also matches when the terminal reports the Shift, which Pi's CSI-u
+reading does not.
+
+At startup the terminal reads `keybindings.toml` or `keybindings.json` from the
+config directory, or else Pi's `keybindings.json` from its agent directory
+(`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). It notes each entry Pi would
+ignore, and each key that two actions on the same screen both claim when the
+file set one of them. A file that cannot be read or parsed leaves Pi's
+defaults in place, and a parse error gives the parser's line and column. The
+notes leave out the file's path, which is kept beside them to head the list, as
+Pi lists a theme file's diagnostics under its path. Key handling does not read
+this keymap yet, so the file has no effect.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

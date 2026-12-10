@@ -41,11 +41,19 @@ pub(super) struct TranscriptView {
     pub prompts: Vec<usize>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
+    /// The screen cells of the transcript rows, the scrollbar column included. Mouse cells map
+    /// to document rows through it.
+    pub area: Rect,
+    /// Whether the last column showed the scrollbar.
+    pub scrollbar: bool,
+    /// Every document row of the frame, which mouse selections read.
+    pub document: Vec<Line<'static>>,
 }
 
 impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.note_size(area.width, area.height);
         self.logo_visible = false;
         if area.width == 0 || area.height == 0 {
             return;
@@ -74,11 +82,14 @@ impl App {
         let document = if document_height == 0 {
             Vec::new()
         } else {
-            self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
+            self.visible_document(&surface.document, area.width, height, top, scrollbar)
         };
         self.view = TranscriptView {
             prompts: std::mem::take(&mut surface.prompts),
             jump_button: None,
+            area: Rect::new(area.x, area.y, area.width, document_height),
+            scrollbar,
+            document: std::mem::take(&mut surface.document),
         };
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
@@ -111,13 +122,15 @@ impl App {
         if let Some(search) = &mut self.search {
             search.draw(frame);
         }
+        self.draw_selection(frame.buffer_mut(), top);
+        self.draw_flashes(frame.buffer_mut(), area);
     }
 
     /// The `height` document rows from `top`, with a scrollbar in the last
     /// column when `scrollbar` is set.
     fn visible_document(
         &self,
-        document: &mut Vec<Line<'static>>,
+        document: &[Line<'static>],
         width: u16,
         height: usize,
         top: usize,
@@ -125,19 +138,19 @@ impl App {
     ) -> Vec<Line<'static>> {
         let end = (top + height).min(document.len());
         if !scrollbar {
-            return document.drain(top.min(end)..end).collect();
+            return document[top.min(end)..end].to_vec();
         }
         let thumb_height = (height * height)
             .div_ceil(document.len())
             .clamp(height.min(2), height);
         let thumb_top = top * (height - thumb_height) / (document.len() - height);
-        document
-            .drain(top..end)
+        document[top..end]
+            .iter()
             .enumerate()
             .map(|(index, line)| {
                 let width = usize::from(width);
                 let style = line.style;
-                let mut spans = clip_line(line, width.saturating_sub(1)).spans;
+                let mut spans = clip_line(line.clone(), width.saturating_sub(1)).spans;
                 let occupied: usize = spans.iter().map(Span::width).sum();
                 spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
                 let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
@@ -433,10 +446,20 @@ impl App {
     }
 
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
-        let mut surface = self.surface(width, height);
-        let first_visible = (surface.document.len() + surface.dock.len())
+        self.note_size(width, height);
+        let lines = self.composed_lines(width, height);
+        let first_visible = lines
+            .len()
             .saturating_sub(usize::from(height.saturating_sub(1)));
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
+        lines
+    }
+
+    /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
+    /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
+    /// mode writes these rows, and `/debug` records them.
+    pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let mut surface = self.surface(width, height);
         if let Some((column, row)) = surface.cursor
             && let Some(line) = surface.dock.get_mut(usize::from(row))
         {
@@ -447,6 +470,14 @@ impl App {
         }
         surface.document.extend(surface.dock);
         surface.document
+    }
+
+    /// Remember the terminal's size for `/debug`. A zero width, seen during a resize, keeps the
+    /// last known size.
+    pub(super) fn note_size(&mut self, width: u16, height: u16) {
+        if width > 0 {
+            self.screen_size = Some((width, height));
+        }
     }
 
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {

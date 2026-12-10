@@ -20,6 +20,9 @@ mod protocol;
 mod retry;
 mod transfer;
 
+pub mod image;
+pub mod rpc;
+
 pub use agent::*;
 pub use appearance::Appearance;
 pub use chat_models::*;

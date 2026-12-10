@@ -44,9 +44,18 @@ a restart. A child may request narrower permissions.
 
 Live previews carry bounded text, reasoning, and partial tool arguments for one
 execution lease. They are temporary display data; durable journal events remain
-authoritative. Full text and tool artifacts use content-addressed blob storage.
-The client protocol supports UTF-8 text uploads up to 4 MiB and verified blob
-reads in chunks up to 64 KiB.
+authoritative. After every journal job, the daemon tells in-process watchers
+which chats the job committed events for; each ephemeral chat's journal does
+the same for its own events. `WaitEvents` long-polls one chat's events and a
+run's preview on those watches and on stored snapshots, for up to 25 s, without
+holding a journal job while it waits. `ReadContext` pages a chat's model
+context as the executor projects it, reading the journal between other
+clients' jobs, and `ReadSessionNodes` pages its nodes in the order they were
+appended. A running `!` command's output is decoded as UTF-8 as it arrives,
+and its newest 16 KiB carry the number of decoded bytes dropped before them.
+Full text and tool artifacts use content-addressed blob storage. The client
+protocol supports UTF-8 text uploads up to 4 MiB and verified blob reads in
+chunks up to 64 KiB.
 
 Each chat's model, thinking level, context ceiling and model scope are
 preferences with a revision. A batch applies up to eight changes as one

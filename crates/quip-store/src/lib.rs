@@ -472,6 +472,159 @@ impl Store {
         last_sequence(&self.connection)
     }
 
+    /// One chat's events after `after`, oldest first, read through the
+    /// `events_session` index. Pages are bounded as [`Store::read_events`]
+    /// pages are; continue from the last returned sequence.
+    pub fn read_session_events(
+        &self,
+        session_id: SessionId,
+        after: EventSequence,
+        limit: u32,
+    ) -> Result<Vec<JournalEvent>> {
+        query_limit(limit)?;
+        session(&self.connection, session_id)?;
+        let mut stmt = self.connection.prepare(
+            "SELECT sequence, version, recorded_at, event FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id.to_string(), sql_integer(after)?, limit],
+            |r| {
+                Ok((
+                    read_u64(r, 0)?,
+                    r.get::<_, u32>(1)?,
+                    read_u64(r, 2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        let mut result = Vec::new();
+        let mut bytes = 0;
+        for r in rows {
+            let (sequence, version, recorded_at, payload) = r?;
+            check_record(&payload)?;
+            let size = payload.len() + 256;
+            if !result.is_empty() && bytes + size > MAX_PAGE_BYTES {
+                break;
+            }
+            bytes += size;
+            result.push(JournalEvent {
+                sequence,
+                version,
+                recorded_at,
+                session_id,
+                event: serde_json::from_str(&payload)?,
+            });
+        }
+        Ok(result)
+    }
+
+    /// The sequence of one chat's newest event, or 0 if it has none.
+    pub fn session_head(&self, session_id: SessionId) -> Result<EventSequence> {
+        session(&self.connection, session_id)?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT sequence FROM events WHERE session_id = ?1 ORDER BY sequence DESC LIMIT 1",
+                [session_id.to_string()],
+                |r| read_u64(r, 0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Every chat with events after `after`, each with the sequence of its
+    /// newest event, in no particular order. A caller that remembers the
+    /// [`Store::last_event_sequence`] it last read learns which chats later
+    /// commits touched; numbers a rolled-back transaction used are never
+    /// reported, though a later commit may use them again.
+    pub fn session_heads_since(
+        &self,
+        after: EventSequence,
+    ) -> Result<Vec<(SessionId, EventSequence)>> {
+        // Without NOT INDEXED, SQLite groups by walking all of `events_session`
+        // instead of reading only the rows after the cursor.
+        let mut stmt = self.connection.prepare(
+            "SELECT session_id, max(sequence) FROM events NOT INDEXED WHERE sequence > ?1 GROUP BY session_id",
+        )?;
+        let rows = stmt.query_map([sql_integer(after)?], |r| {
+            Ok((r.get::<_, String>(0)?, read_u64(r, 1)?))
+        })?;
+        rows.map(|r| {
+            let (session_id, head) = r?;
+            let session_id = session_id
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid journal session ID".into()))?;
+            Ok((session_id, head))
+        })
+        .collect()
+    }
+
+    /// One chat's nodes after `after`, in the order they were appended, read
+    /// through the `nodes_session` index. Every node comes after its parent.
+    /// `after` is an exclusive cursor; one that is not this chat's node, as
+    /// another chat's is not, is not found. Pages are bounded as
+    /// [`Store::read_events`] pages are; continue from the last returned node.
+    pub fn read_session_nodes(
+        &self,
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        let c = &self.connection;
+        session(c, session_id)?;
+        let ordinal = match after {
+            None => 0,
+            Some(node_id) => c
+                .query_row(
+                    "SELECT ordinal FROM nodes WHERE id = ?1 AND session_id = ?2",
+                    params![node_id.to_string(), session_id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    kind: "node",
+                    id: node_id.to_string(),
+                })?,
+        };
+        page_records(
+            c,
+            "SELECT record FROM nodes INDEXED BY nodes_session WHERE session_id = ?1 AND ordinal > ?2 ORDER BY ordinal LIMIT ?3",
+            params![session_id.to_string(), ordinal, limit],
+        )
+    }
+
+    /// When each of `ids`, all nodes of one chat, was appended, in the order
+    /// given, read without decoding the nodes. At most [`MAX_QUERY_ITEMS`]
+    /// IDs are read at once.
+    pub fn session_node_times(
+        &self,
+        session_id: SessionId,
+        ids: &[NodeId],
+    ) -> Result<Vec<TimestampMs>> {
+        query_limit(u32::try_from(ids.len()).unwrap_or(u32::MAX))?;
+        let c = &self.connection;
+        session(c, session_id)?;
+        let mut query = c.prepare(
+            "SELECT json_extract(record, '$.created_at') FROM nodes WHERE id = ?1 AND session_id = ?2",
+        )?;
+        ids.iter()
+            .map(|id| {
+                let time: Option<i64> = query
+                    .query_row(params![id.to_string(), session_id.to_string()], |row| {
+                        row.get(0)
+                    })
+                    .optional()?
+                    .ok_or_else(|| StoreError::NotFound {
+                        kind: "node",
+                        id: id.to_string(),
+                    })?;
+                time.and_then(|time| TimestampMs::try_from(time).ok())
+                    .ok_or_else(|| StoreError::Corrupt(format!("node {id} has no creation time")))
+            })
+            .collect()
+    }
+
     /// Only the current daemon directory-lock owner may invoke recovery.
     /// Prepared invocations never crossed the dispatch boundary and stay prepared.
     pub fn recover_interrupted(&mut self, now: TimestampMs) -> Result<Vec<Run>> {

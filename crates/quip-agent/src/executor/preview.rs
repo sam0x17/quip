@@ -48,6 +48,8 @@ impl Progress {
                     tools: Vec::new(),
                     usage: TokenUsage::default(),
                     truncated: false,
+                    text_offset: 0,
+                    thinking_offset: 0,
                     settings_keys: None,
                 },
                 published: None,
@@ -75,6 +77,9 @@ impl Progress {
         state.preview.tools.clear();
         state.preview.usage = TokenUsage::default();
         state.preview.truncated = false;
+        // Offsets count from the start of each stream.
+        state.preview.text_offset = 0;
+        state.preview.thinking_offset = 0;
     }
 
     pub(super) fn phase(&mut self, phase: TurnPhase) {
@@ -128,11 +133,14 @@ impl Progress {
         let preview = &mut state.preview;
         match event {
             ModelEvent::Text(text) => {
-                preview.truncated |= append_tail(&mut preview.text, text, PREVIEW_TEXT_BYTES)
+                let dropped = append_tail(&mut preview.text, text, PREVIEW_TEXT_BYTES);
+                preview.text_offset = preview.text_offset.saturating_add(dropped);
+                preview.truncated |= dropped != 0;
             }
             ModelEvent::Thinking(text) => {
-                preview.truncated |=
-                    append_tail(&mut preview.thinking, text, PREVIEW_THINKING_BYTES)
+                let dropped = append_tail(&mut preview.thinking, text, PREVIEW_THINKING_BYTES);
+                preview.thinking_offset = preview.thinking_offset.saturating_add(dropped);
+                preview.truncated |= dropped != 0;
             }
             ModelEvent::ToolCallFragment {
                 index,
@@ -151,6 +159,7 @@ impl Progress {
                         call_id: String::new(),
                         name: String::new(),
                         arguments: String::new(),
+                        arguments_offset: 0,
                     });
                 }
                 let tool = preview
@@ -159,13 +168,14 @@ impl Progress {
                     .find(|tool| tool.index == *index)
                     .expect("tool preview inserted above");
                 if let Some(id) = id {
-                    preview.truncated |= append_tail(&mut tool.call_id, id, 256);
+                    preview.truncated |= append_tail(&mut tool.call_id, id, 256) != 0;
                 }
                 if let Some(name) = name {
-                    preview.truncated |= append_tail(&mut tool.name, name, 64);
+                    preview.truncated |= append_tail(&mut tool.name, name, 64) != 0;
                 }
-                preview.truncated |=
-                    append_tail(&mut tool.arguments, arguments, PREVIEW_ARGUMENT_BYTES);
+                let dropped = append_tail(&mut tool.arguments, arguments, PREVIEW_ARGUMENT_BYTES);
+                tool.arguments_offset = tool.arguments_offset.saturating_add(dropped);
+                preview.truncated |= dropped != 0;
             }
             ModelEvent::Usage(usage) => preview.usage = usage.clone(),
             // A finish delta alone grants neither execution nor completion.
@@ -189,15 +199,18 @@ impl Progress {
         };
         let arguments =
             String::from_utf8(buffer.bytes[..valid].to_vec()).expect("verified UTF-8 prefix");
+        // A prefix of the parsed arguments, re-encoded: it continues no
+        // streamed tail, so it starts at offset 0.
         let mut tool = PreviewToolCall {
             index: 0,
             call_id: String::new(),
             name: String::new(),
             arguments,
+            arguments_offset: 0,
         };
         state.preview.truncated |= truncated
-            | append_tail(&mut tool.call_id, id, 256)
-            | append_tail(&mut tool.name, name, 64);
+            | (append_tail(&mut tool.call_id, id, 256) != 0)
+            | (append_tail(&mut tool.name, name, 64) != 0);
         state.preview.tools = vec![tool];
         self.phase(TurnPhase::ExecutingTool);
     }
@@ -259,18 +272,22 @@ impl Progress {
     }
 }
 
-fn append_tail(target: &mut String, text: &str, limit: usize) -> bool {
+/// Appends `text`, keeping at most `limit` bytes from the end and cutting on
+/// a character boundary. Returns how many bytes it dropped from the front.
+fn append_tail(target: &mut String, text: &str, limit: usize) -> u64 {
     if target.len().saturating_add(text.len()) <= limit {
         target.push_str(text);
-        return false;
+        return 0;
     }
-    if text.len() >= limit {
+    let dropped = if text.len() >= limit {
         let mut start = text.len() - limit;
         while !text.is_char_boundary(start) {
             start += 1;
         }
+        let dropped = target.len() + start;
         target.clear();
         target.push_str(&text[start..]);
+        dropped
     } else {
         let mut remove = target.len() + text.len() - limit;
         while !target.is_char_boundary(remove) {
@@ -278,8 +295,9 @@ fn append_tail(target: &mut String, text: &str, limit: usize) -> bool {
         }
         target.drain(..remove);
         target.push_str(text);
-    }
-    true
+        remove
+    };
+    dropped as u64
 }
 
 struct PrefixWriter {
@@ -298,5 +316,144 @@ impl Write for PrefixWriter {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Snapshots(Mutex<Vec<TurnPreview>>);
+
+    impl TurnObserver for Snapshots {
+        fn observe(&self, preview: &TurnPreview) {
+            self.0.lock().unwrap().push(preview.clone());
+        }
+    }
+
+    impl Snapshots {
+        fn last(&self) -> TurnPreview {
+            self.0.lock().unwrap().last().cloned().unwrap()
+        }
+    }
+
+    /// Appends each piece to a tail of `limit` bytes and checks after every
+    /// append that the offset and the tail together give the whole text.
+    fn tail_of(pieces: &[&str], limit: usize) -> (String, u64) {
+        let (mut tail, mut offset, mut whole) = (String::new(), 0, String::new());
+        for piece in pieces {
+            whole.push_str(piece);
+            offset += append_tail(&mut tail, piece, limit);
+            assert!(tail.len() <= limit);
+            assert_eq!(offset as usize + tail.len(), whole.len());
+            assert_eq!(&whole[offset as usize..], tail);
+        }
+        (tail, offset)
+    }
+
+    #[test]
+    fn a_tail_counts_the_bytes_it_drops_and_cuts_on_character_boundaries() {
+        assert_eq!(tail_of(&["abc", "def"], 6), ("abcdef".into(), 0));
+        // Dropping from the kept tail, never splitting "λ".
+        assert_eq!(tail_of(&["abλ", "cd"], 5), ("bλcd".into(), 1));
+        assert_eq!(tail_of(&["abλ", "cd"], 4), ("λcd".into(), 2));
+        assert_eq!(tail_of(&["aλ", "bc"], 3), ("bc".into(), 3));
+        // One piece at least as long as the limit replaces the tail.
+        assert_eq!(tail_of(&["xyz", "🦊🦊"], 4), ("🦊".into(), 7));
+        assert_eq!(tail_of(&["xyz", "🦊🦊"], 6), ("🦊".into(), 7));
+        assert_eq!(tail_of(&["", "abcd"], 4), ("abcd".into(), 0));
+        let pieces = ["思🙂", "λx", "🦊", "yz", "思思思", "a"];
+        for limit in 1..16 {
+            tail_of(&pieces.repeat(5), limit);
+        }
+    }
+
+    #[test]
+    fn preview_offsets_follow_each_tail_and_restart_with_each_stream() {
+        let snapshots = Arc::new(Snapshots::default());
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let mut progress = Progress::new(lease, Some(snapshots.clone()));
+        progress.generation();
+        let text = "🦊λ".repeat(PREVIEW_TEXT_BYTES / 4);
+        let thinking = "思".repeat(PREVIEW_THINKING_BYTES / 2);
+        let arguments = "\"λ\"".repeat(PREVIEW_ARGUMENT_BYTES);
+        for _ in 0..2 {
+            progress.event(&ModelEvent::Text(text.clone()));
+            progress.event(&ModelEvent::Thinking(thinking.clone()));
+            progress.event(&ModelEvent::ToolCallFragment {
+                index: 3,
+                id: Some("call".into()),
+                name: Some("write".into()),
+                arguments: arguments.clone(),
+            });
+        }
+        progress.flush();
+        let first = snapshots.last();
+        assert!(first.truncated);
+        let (whole_text, whole_thinking, whole_arguments) =
+            (text.repeat(2), thinking.repeat(2), arguments.repeat(2));
+        assert_eq!(&whole_text[first.text_offset as usize..], first.text);
+        assert_eq!(
+            &whole_thinking[first.thinking_offset as usize..],
+            first.thinking
+        );
+        let tool = &first.tools[0];
+        assert_eq!(
+            &whole_arguments[tool.arguments_offset as usize..],
+            tool.arguments
+        );
+        assert!(first.text_offset > 0 && first.thinking_offset > 0 && tool.arguments_offset > 0);
+
+        // A running tool replaces the streamed tails with a prefix of its
+        // parsed arguments, re-encoded, in the same stream. It continues
+        // none of them, so its offset is 0.
+        let parsed = serde_json::json!({"content": whole_arguments});
+        progress.tool("call", "write", &parsed);
+        let executing = snapshots.last();
+        assert_eq!(executing.phase, TurnPhase::ExecutingTool);
+        assert_eq!(executing.stream_id, first.stream_id);
+        let [running] = executing.tools.as_slice() else {
+            panic!("only the running call: {:?}", executing.tools);
+        };
+        assert_eq!((running.index, running.arguments_offset), (0, 0));
+        assert!(parsed.to_string().starts_with(&running.arguments));
+        assert_eq!(executing.text_offset, first.text_offset);
+
+        progress.generation();
+        progress.event(&ModelEvent::Text("next".into()));
+        progress.flush();
+        let second = snapshots.last();
+        assert_ne!(second.stream_id, first.stream_id);
+        assert_eq!((second.text.as_str(), second.text_offset), ("next", 0));
+        assert_eq!(second.thinking_offset, 0);
+        assert!(second.tools.is_empty());
+
+        // Clearing a stream starts every offset again under a new id. It
+        // publishes nothing and keeps the phase.
+        progress.event(&ModelEvent::Text(text.clone()));
+        progress.event(&ModelEvent::Thinking(thinking.clone()));
+        progress.phase(TurnPhase::WaitingForModel);
+        let waiting = snapshots.last();
+        assert!(waiting.text_offset > 0 && waiting.thinking_offset > 0);
+        let published = snapshots.0.lock().unwrap().len();
+        progress.clear_stream();
+        assert_eq!(snapshots.0.lock().unwrap().len(), published);
+        progress.flush();
+        let cleared = snapshots.last();
+        assert_ne!(cleared.stream_id, waiting.stream_id);
+        assert_eq!(cleared.phase, TurnPhase::WaitingForModel);
+        assert_eq!(
+            (
+                cleared.text.as_str(),
+                cleared.text_offset,
+                cleared.thinking_offset
+            ),
+            ("", 0, 0)
+        );
     }
 }

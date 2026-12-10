@@ -101,7 +101,9 @@ impl Fixture {
             endpoint,
             "fixture-qwen",
             // These fixtures use file tools only. The helper must exist, but
-            // must never be invoked by the fake model's supplied calls.
+            // must never be invoked by the fake model's supplied calls. This
+            // binary has a harness, so it cannot serve as a shell's gate or
+            // guard; tests that run a shell are in real_shell.rs.
             std::env::current_exe().unwrap(),
             65_536,
             4096,
@@ -943,7 +945,7 @@ fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
 }
 
 #[tokio::test]
-async fn deleting_a_chat_is_refused_while_it_compacts_or_runs_a_shell() {
+async fn deleting_a_chat_is_refused_while_it_compacts() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start(&endpoint).await;
@@ -1044,40 +1046,9 @@ async fn deleting_a_chat_is_refused_while_it_compacts_or_runs_a_shell() {
     })
     .await;
 
-    // A `!` command holds the chat until it ends.
-    let shell = UserShellRequest {
-        id: CommandId::new(),
-        session_id: session.id,
-        branch_id: session.active_branch,
-        command: "sleep 30".into(),
-        exclude_from_context: true,
-    };
-    let scope = shell.scope();
-    let id = shell.id;
-    ask(
-        &mut client,
-        ClientAction::UserShell(Box::new(UserShellAction::Start(shell))),
-    )
-    .await;
-    busy(archive(&mut client, &session).await, "shell command");
-    ask(
-        &mut client,
-        ClientAction::UserShell(Box::new(UserShellAction::Cancel { scope, id })),
-    )
-    .await;
-    let deleted = bounded(async {
-        loop {
-            match archive(&mut client, &session).await {
-                Ok(result) => break command(result),
-                Err(RuntimeError::Remote(ProtocolError {
-                    code: ErrorCode::Busy,
-                    ..
-                })) => sleep(Duration::from_millis(10)).await,
-                Err(error) => panic!("unexpected delete failure: {error:?}"),
-            }
-        }
-    })
-    .await;
+    // With the summary committed, the chat can be deleted. real_shell.rs
+    // tests that a `!` command holds the chat too.
+    let deleted = command(archive(&mut client, &session).await.unwrap());
     let CommandResult::Session(deleted) = deleted.result else {
         panic!("expected the deleted chat");
     };

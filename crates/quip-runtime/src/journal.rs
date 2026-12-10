@@ -4,17 +4,30 @@ use quip_agent::executor::{Journal, JournalFuture};
 use quip_store::{CommandExecution, InputAdvance, InputBoundary, Store, StoreError};
 use quip_types::*;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+
+mod commits;
+
+pub(crate) use commits::{CommitBus, run_jobs};
 
 pub(crate) type Job = Box<dyn FnOnce(&mut Store) + Send>;
 
 #[derive(Clone)]
 pub(crate) struct JournalHandle(
     pub(crate) mpsc::Sender<Job>,
-    pub(crate) Option<mpsc::Sender<Job>>,
+    /// An ephemeral chat's durable journal, which records its tool effects.
+    pub(crate) Option<Box<JournalHandle>>,
+    /// The commits this journal's worker publishes after every job.
+    pub(crate) Arc<CommitBus>,
 );
 
 impl JournalHandle {
+    /// A durable journal's handle, with a commit bus of its own for the
+    /// journal's worker to drive through [`run_jobs`].
+    pub(crate) fn new(jobs: mpsc::Sender<Job>) -> Self {
+        Self(jobs, None, Default::default())
+    }
+
     pub(crate) async fn call<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Store) -> quip_store::Result<T> + Send + 'static,
@@ -31,6 +44,11 @@ impl JournalHandle {
 
     pub(crate) fn shared(&self) -> Arc<dyn Journal> {
         Arc::new(self.clone())
+    }
+
+    /// See [`CommitBus::watch`].
+    pub(crate) fn watch_commits(&self, session: SessionId) -> watch::Receiver<EventSequence> {
+        self.2.watch(session)
     }
 }
 
@@ -57,7 +75,7 @@ impl Journal for JournalHandle {
         request: CommandRequest,
     ) -> JournalFuture<'_, CommandExecution> {
         Box::pin(async move {
-            let mirror = self.1.as_ref().and_then(|sender| {
+            let mirror = self.1.as_deref().and_then(|durable| {
                 let (run, id, update) = match &request.command {
                     Command::StartTool { lease, id } => (lease.run_id, *id, EffectUpdate::Start),
                     Command::SettleTool { lease, id, outcome }
@@ -76,7 +94,7 @@ impl Journal for JournalHandle {
                     }
                     _ => return None,
                 };
-                Some((JournalHandle(sender.clone(), None), run, id, update))
+                Some((durable.clone(), run, id, update))
             });
             let result = self
                 .call(move |store| store.execute_with_disposition(&request, crate::now_ms()))

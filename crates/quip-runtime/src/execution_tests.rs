@@ -42,7 +42,7 @@ impl Fixture {
         .unwrap();
         drop(StateGuard::acquire(&paths).unwrap());
         let (sender, mut receiver) = mpsc::channel::<Job>(64);
-        let journal = JournalHandle(sender, None);
+        let journal = JournalHandle::new(sender);
         let drop_job_after = Arc::new(AtomicUsize::new(0));
         let discard = drop_job_after.clone();
         let completed_jobs = Arc::new(AtomicUsize::new(0));
