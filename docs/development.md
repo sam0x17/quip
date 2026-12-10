@@ -322,7 +322,8 @@ quip --state-dir NEW_STATE --config-dir CONFIG daemon rebind --offline
 ```
 
 `quip doctor`, print mode, a terminal chat that finds no daemon, and the
-service commands print the same command. Rebind runs only while no daemon owns
+service commands print the same command. A command that needs the daemon and
+finds none there still exits 8. Rebind runs only while no daemon owns
 the state directory. When one does, the refusal names the command that stops
 it: `quip stop` with the directories the service runs on, the `launchctl` or
 `systemctl` command for a service whose state directory moved (Quip's service

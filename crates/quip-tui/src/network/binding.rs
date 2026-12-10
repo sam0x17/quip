@@ -2,33 +2,45 @@
 
 use crate::TuiError;
 use quip_runtime::{RuntimeError, RuntimePaths, binding};
+use std::io;
 
-/// Why a chat could not reach its daemon. A daemon would refuse a state
-/// directory bound to other paths, so a missing daemon there names the
-/// rebind command instead of suggesting a start.
+/// Why a chat could not reach its daemon. No daemon listening is
+/// `Unreachable` (exit 8). A daemon would refuse a state directory bound to
+/// other paths, so a missing daemon there names the rebind command instead
+/// of suggesting a start.
 pub(crate) fn daemon_unavailable(paths: &RuntimePaths, error: RuntimeError) -> TuiError {
-    TuiError::Message(match binding::unreachable_mismatch(paths, &error) {
-        Some(mismatch) => mismatch.to_string(),
-        None => format!("{error}; start quip daemon run --endpoint URL in another terminal"),
-    })
+    if let Some(mismatch) = binding::unreachable_mismatch(paths, &error) {
+        return TuiError::Unreachable(mismatch.to_string());
+    }
+    let missing = matches!(&error, RuntimeError::Io(io)
+        if matches!(io.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused));
+    let message = format!("{error}; start quip daemon run --endpoint URL in another terminal");
+    if missing {
+        TuiError::Unreachable(message)
+    } else {
+        TuiError::Message(message)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
 
     #[test]
-    fn a_missing_daemon_on_a_state_directory_bound_elsewhere_names_the_rebind_command() {
+    fn a_missing_daemon_on_a_state_directory_bound_elsewhere_exits_8_with_the_rebind_command() {
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let state = root.join("state");
         std::fs::create_dir(&state).unwrap();
         let paths = RuntimePaths::new(&state, root.join("config")).unwrap();
+        // No daemon listening exits 8 (`Unreachable`); any other error 1.
         let message =
             |kind: io::ErrorKind| match daemon_unavailable(&paths, RuntimeError::Io(kind.into())) {
-                TuiError::Message(message) => message,
-                other => panic!("unexpected error {other}"),
+                TuiError::Unreachable(message) if kind != io::ErrorKind::PermissionDenied => {
+                    message
+                }
+                TuiError::Message(message) if kind == io::ErrorKind::PermissionDenied => message,
+                other => panic!("unexpected error {other:?} for {kind:?}"),
             };
         let start = |problem: &str| {
             format!("{problem}; start quip daemon run --endpoint URL in another terminal")

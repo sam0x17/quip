@@ -161,8 +161,9 @@ fn a_daemon_print_mode_and_the_doctor_name_the_rebind_command() {
     assert_eq!(stderr(&output), format!("quip: {expected}\n"));
     assert!(!moved.state.join("daemon.sock").exists());
 
+    // A missing daemon exits 8, here with the rebind command.
     let output = moved.quip(&["-p", "hello"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
     assert_eq!(stderr(&output), format!("quip: {expected}\n"));
 
     let output = moved.quip(&["doctor", "--json"]);
@@ -189,7 +190,7 @@ fn a_daemon_print_mode_and_the_doctor_name_the_rebind_command() {
     let output = moved.quip(&["daemon", "rebind", "--offline", "--yes"]);
     assert!(output.status.success(), "{output:?}");
     let output = moved.quip(&["-p", "hello"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
     assert!(
         stderr(&output).contains("quip daemon is unavailable"),
         "{output:?}"

@@ -357,7 +357,7 @@ async fn query(paths: &RuntimePaths, action: ClientAction) -> quip_runtime::Resu
 async fn read(paths: &RuntimePaths, action: ClientAction) -> Result<ServerResult> {
     query(paths, action)
         .await
-        .map_err(crate::exit::connect_error)
+        .map_err(|error| crate::exit::connect_error(paths, error))
 }
 
 async fn mutate(paths: &RuntimePaths, request: AgentControlRequest) -> Result<()> {
@@ -368,7 +368,7 @@ async fn mutate(paths: &RuntimePaths, request: AgentControlRequest) -> Result<()
         Err(error @ RuntimeError::Remote(_)) => return Err(error.into()),
         // Nothing was sent, so there is no receipt to look for.
         Err(error) if crate::exit::is_no_daemon(&error) => {
-            return Err(crate::exit::connect_error(error));
+            return Err(crate::exit::connect_error(paths, error));
         }
         Err(_) => query(paths, action).await.map_err(|error| {
             format!(
