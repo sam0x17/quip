@@ -12,6 +12,9 @@ pub const MAX_RETRY_ERROR_BYTES: usize = 1024;
 pub const MAX_MODEL_RETRIES: u32 = 10;
 /// Longest backoff one retry may schedule.
 pub const MAX_RETRY_DELAY_MS: u64 = 600_000;
+/// Shortest backoff after an [`TransientCause::Overloaded`] failure, still
+/// capped by the policy's longest delay.
+pub const OVERLOADED_RETRY_FLOOR_MS: u64 = 5_000;
 
 /// Why a failed model request may be retried. Set where the failure is observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,6 +37,10 @@ pub enum TransientCause {
     RateLimited,
     /// The provider finished the stream with an error reason.
     ProviderFinishError,
+    /// The provider is overloaded (Anthropic 529 `overloaded_error`). The
+    /// executor waits at least [`OVERLOADED_RETRY_FLOOR_MS`] before retrying.
+    /// A client older than this cause reads it as [`Self::Unknown`].
+    Overloaded,
     /// A cause written by a newer Quip.
     #[serde(other)]
     Unknown,

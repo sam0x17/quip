@@ -823,11 +823,10 @@ fn backend_error(
     // URLs, which would move capacity wording late in a body to a retry.
     let (kind, transient) = classify::backend(status, &body, protocol);
     ModelError {
-        kind,
-        message,
         status,
         transient,
         retry_after_ms,
+        ..ModelError::new(kind, message)
     }
 }
 

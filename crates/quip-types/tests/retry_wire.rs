@@ -81,8 +81,16 @@ fn a_retry_record_round_trips_with_tagged_statuses() {
 #[test]
 fn causes_and_statuses_from_a_newer_quip_decode_as_unknown() {
     assert_eq!(
-        serde_json::from_value::<TransientCause>(json!("overloaded")).unwrap(),
+        serde_json::from_value::<TransientCause>(json!("provider_melted")).unwrap(),
         TransientCause::Unknown
+    );
+    assert_eq!(
+        serde_json::to_value(TransientCause::Overloaded).unwrap(),
+        json!("overloaded")
+    );
+    assert_eq!(
+        serde_json::from_value::<TransientCause>(json!("overloaded")).unwrap(),
+        TransientCause::Overloaded
     );
     let retry: ModelRetry = serde_json::from_value(json!({
         "attempt": 1,

@@ -1,6 +1,6 @@
 use crate::vision::ImageTokenProfile;
 pub use quip_types::TransientCause;
-use quip_types::{ReasoningSeal, TokenUsage};
+use quip_types::{ReasoningSeal, TimestampMs, TokenUsage};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,12 @@ pub enum ErrorKind {
     Protocol,
     LimitExceeded,
     Backend,
+    /// The account's quota, spend limit or plan usage is used up. Never retried
+    /// automatically; `resets_at` says when a plan limit ends, if known.
+    QuotaExhausted,
+    /// The provider or Quip declined the request on policy grounds, such as a
+    /// destination guard that refused to send a credential. Never retried.
+    Refused,
 }
 
 /// Transport and backend diagnostics are sanitized before entering this type.
@@ -32,6 +38,12 @@ pub struct ModelError {
     /// The server's requested minimum delay from a delta-seconds `Retry-After`,
     /// at most ten minutes.
     pub retry_after_ms: Option<u64>,
+    /// When a [`ErrorKind::QuotaExhausted`] plan limit ends, in Unix
+    /// milliseconds, if the provider said.
+    pub resets_at: Option<TimestampMs>,
+    /// The provider's error type or code, scrubbed and at most 64 characters,
+    /// shown in parentheses after the message.
+    pub provider_code: Option<String>,
 }
 
 impl ModelError {
@@ -42,6 +54,8 @@ impl ModelError {
             status: None,
             transient: None,
             retry_after_ms: None,
+            resets_at: None,
+            provider_code: None,
         }
     }
 
