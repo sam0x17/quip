@@ -431,6 +431,8 @@ fn responses_endpoint_keys_hash_their_own_family() {
     assert_eq!(plan.key().as_str(), "a2025cf37224f9ea");
     assert_eq!(plan.family(), Family::OpenAiResponses);
     assert!(plan.is_first_party());
+    // Codex's FedRAMP endpoint is OpenAI's own too.
+    assert!(responses_plan("https://gov.api.openai.com/v1", None, &[], &[], None).is_first_party());
     let plan = responses_plan(
         "http://127.0.0.1:8080/v1/",
         None,

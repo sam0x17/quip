@@ -554,6 +554,40 @@ fn a_file_or_key_codex_refuses_to_start_with_blocks_every_codex_target() {
 }
 
 #[test]
+fn a_fedramp_key_carries_codexs_header_over_a_configured_one() {
+    let key = format!("sk-proj-fedramp-{}", Sentinel::new().as_str());
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        "model_provider = \"gw\"\n[model_providers.gw]\nname = \"OpenAI\"\nenv_key = \"GW_KEY\"\nhttp_headers = { \"X-OpenAI-Fedramp\" = \"false\" }\n",
+    );
+    let view = view_with(&[("GW_KEY", &key)]);
+    let config = load(&tree, &view, None);
+    let resolved = resolve(&config, &view, CodexOverrides::default());
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        panic!("{:?}", resolved.verdict.code());
+    };
+    assert_eq!(
+        endpoint.base_url.as_string(),
+        codex::credentials::FEDRAMP_API_BASE_URL
+    );
+    let [header] = endpoint.headers.as_slice() else {
+        panic!("{:?}", endpoint.headers);
+    };
+    assert_eq!(header.name, "x-openai-fedramp");
+    assert!(header.value.matches("true"));
+    assert_eq!(endpoint.billing, quip_types::Billing::Metered);
+    // An ordinary key gets neither.
+    let view = view_with(&[("GW_KEY", Sentinel::new().as_str())]);
+    let resolved = resolve(&config, &view, CodexOverrides::default());
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        panic!("{:?}", resolved.verdict.code());
+    };
+    assert_eq!(endpoint.base_url.as_string(), "https://api.openai.com/v1");
+    assert!(endpoint.headers[0].value.matches("false"));
+}
+
+#[test]
 fn config_errors_from_a_malformed_table_never_carry_its_bearer() {
     let secret = Sentinel::new();
     let s = secret.as_str();

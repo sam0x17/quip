@@ -14,14 +14,15 @@ sentinel.
   `env_http_headers`, `requires_openai_auth`, `stream_idle_timeout_ms`,
   Quip's `credential_env`, `CODEX_API_KEY`, the built-in `openai`, `ollama`,
   `lmstudio`, `amazon-bedrock` and `gcp` providers, `CODEX_OSS_PORT` and
-  `CODEX_OSS_BASE_URL`), the destination guards, provider tables in
-  `requirements.toml`, and the files and keys Codex refuses to start with (a
-  syntax error in any layer, a key of the wrong type, and an invalid table
-  that is not the selected one). The expectations follow the 0.175.0 source:
-  `model-provider-info/src/lib.rs` (built-in providers, the table merge,
-  `validate`), `model-provider/src/auth.rs` (credential order),
-  `config/src/config_toml.rs` (reserved ids, empty names, `aws`),
-  `config/src/loader/mod.rs` (fatal parse errors),
+  `CODEX_OSS_BASE_URL`), the destination guards, FedRAMP keys, provider
+  tables in `requirements.toml`, and the files and keys Codex refuses to
+  start with (a syntax error in any layer, a key of the wrong type, and an
+  invalid table that is not the selected one). The expectations follow the
+  0.175.0 source: `model-provider-info/src/lib.rs` (built-in providers, the
+  table merge, `validate`), `model-provider/src/auth.rs` (credential order,
+  `uses_fedramp_api_key`), `model-provider/src/provider.rs`
+  (`resolve_api_provider`), `config/src/config_toml.rs` (reserved ids, empty
+  names, `aws`), `config/src/loader/mod.rs` (fatal parse errors),
   `config/src/model_provider_requirements.rs` (required tables replace the
   layers'), `http-client/src/chatgpt_hosts.rs` (the ChatGPT hosts) and
   `core/src/config/mod.rs` (`openai_base_url`, `chatgpt_base_url`). They

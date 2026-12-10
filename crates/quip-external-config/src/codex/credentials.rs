@@ -33,9 +33,12 @@
 //!    as Codex sends it), an `auth` command
 //!    (`Unsupported(codex.auth_command_not_yet)`), none when
 //!    `requires_openai_auth` is false, Quip's `credential_env`,
-//!    `CODEX_API_KEY`, else `NotConfigured(codex.needs_codex_login)`;
+//!    `CODEX_API_KEY`, else `NotConfigured(codex.needs_codex_login)`. A
+//!    FedRAMP key moves a provider named `OpenAI` without its own base URL
+//!    to [`FEDRAMP_API_BASE_URL`], as Codex's `resolve_api_provider` does;
 //! 7. the headers and query parameters, and the token guard on every value:
-//!    `Refused(codex.chatgpt_token)` for a ChatGPT access token;
+//!    `Refused(codex.chatgpt_token)` for a ChatGPT access token. A FedRAMP
+//!    key adds `X-OpenAI-Fedramp: true`, as Codex's bearer auth does;
 //! 8. the transport variables and billing.
 //!
 //! An explicit `codex login status` can then refine
@@ -68,6 +71,28 @@ pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// The OpenAI API's host, whose requests are metered.
 pub const OPENAI_API_HOST: &str = "api.openai.com";
+
+/// Where Codex sends a FedRAMP key for a provider named `OpenAI` without a
+/// base URL of its own (`model-provider/src/provider.rs`).
+pub const FEDRAMP_API_BASE_URL: &str = "https://gov.api.openai.com/v1";
+
+/// [`FEDRAMP_API_BASE_URL`]'s host, metered like [`OPENAI_API_HOST`].
+pub const FEDRAMP_API_HOST: &str = "gov.api.openai.com";
+
+/// The header Codex adds to every request with a FedRAMP key.
+pub const FEDRAMP_HEADER: &str = "x-openai-fedramp";
+
+/// Whether `key` is an OpenAI FedRAMP API key, by Codex 0.175's prefixes
+/// (`login/src/auth/api_key.rs`).
+pub fn is_fedramp_api_key(key: &str) -> bool {
+    key.starts_with("sk-proj-fedramp-") || key.starts_with("sk-svcacct-fedramp-")
+}
+
+/// Whether `host` is the OpenAI API: [`OPENAI_API_HOST`] or
+/// [`FEDRAMP_API_HOST`].
+pub fn is_openai_api_host(host: &str) -> bool {
+    host == OPENAI_API_HOST || host == FEDRAMP_API_HOST
+}
 
 /// Codex's own default `chatgpt_base_url`.
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/";
@@ -910,11 +935,16 @@ fn verdict(
     }
     let custom = table.filter(|_| kind.is_none());
 
-    // The base URL.
+    // The base URL. `explicit` is false for the OpenAI API default, which a
+    // FedRAMP key moves (step 6).
+    let mut explicit = true;
     let (url, url_source) = match (kind, custom) {
         (Some(Builtin::OpenAi), _) => match &config.openai_base_url {
             Some((url, file)) => (url.value().to_owned(), format!("openai_base_url in {file}")),
-            None => (OPENAI_BASE_URL.to_owned(), "Codex's default".to_owned()),
+            None => {
+                explicit = false;
+                (OPENAI_BASE_URL.to_owned(), "Codex's default".to_owned())
+            }
         },
         (Some(Builtin::Oss(port)), _) => {
             match snapshot
@@ -951,12 +981,18 @@ fn verdict(
                         .map_or("Codex configuration", PathLabel::as_str)
                 ),
             ),
-            None => (OPENAI_BASE_URL.to_owned(), "Codex's default".to_owned()),
+            None => {
+                explicit = false;
+                (OPENAI_BASE_URL.to_owned(), "Codex's default".to_owned())
+            }
         },
-        _ => (OPENAI_BASE_URL.to_owned(), "Codex's default".to_owned()),
+        _ => {
+            explicit = false;
+            (OPENAI_BASE_URL.to_owned(), "Codex's default".to_owned())
+        }
     };
     let url = zeroize::Zeroizing::new(url);
-    let Some(base_url) = guards::ascii_url(&url).as_deref().and_then(BaseUrl::parse) else {
+    let Some(mut base_url) = guards::ascii_url(&url).as_deref().and_then(BaseUrl::parse) else {
         return Verdict::Unsupported(reason(
             guidance::CODEX_BASE_URL_INVALID,
             &[("id", shown), ("source", &url_source)],
@@ -995,6 +1031,28 @@ fn verdict(
             guidance::CODEX_CHATGPT_TOKEN,
             &[("source", &credential.label(id))],
         ));
+    }
+    let name = match kind {
+        Some(Builtin::OpenAi) => OPENAI_PROVIDER_NAME.to_owned(),
+        Some(Builtin::Oss(_)) => "gpt-oss".to_owned(),
+        _ => custom
+            .and_then(|table| table.name.clone())
+            .unwrap_or_default(),
+    };
+    // Codex's `uses_fedramp_api_key` and `resolve_api_provider`: a FedRAMP
+    // key goes to the FedRAMP API when the provider is OpenAI's by name and
+    // sets no base URL. An `auth` command never gets here.
+    let fedramp = bearer
+        .as_ref()
+        .is_some_and(|credential| is_fedramp_api_key(credential.secret.value()));
+    let mut url_source = url_source;
+    if fedramp
+        && !explicit
+        && name == OPENAI_PROVIDER_NAME
+        && let Some(url) = BaseUrl::parse(FEDRAMP_API_BASE_URL)
+    {
+        base_url = url;
+        url_source = "Codex's FedRAMP endpoint for a FedRAMP key".to_owned();
     }
 
     // Headers and query parameters.
@@ -1058,6 +1116,17 @@ fn verdict(
         // The credential's own header wins, as in Codex.
         headers.remove("authorization");
     }
+    if fedramp {
+        // Codex's bearer auth adds it after the configured headers.
+        headers.insert(
+            FEDRAMP_HEADER.to_owned(),
+            CodexHeader {
+                name: FEDRAMP_HEADER.to_owned(),
+                value: Secret::new("true"),
+                source: "Codex, for a FedRAMP key".to_owned(),
+            },
+        );
+    }
     let headers: Vec<CodexHeader> = headers.into_values().collect();
     let query: Vec<(String, Secret)> = custom
         .map(|table| {
@@ -1115,7 +1184,7 @@ fn verdict(
         }
     }
     let billing = if base_url.scheme == "https"
-        && base_url.host == OPENAI_API_HOST
+        && is_openai_api_host(&base_url.host)
         && base_url.port.is_none_or(|port| port == 443)
     {
         Billing::Metered
@@ -1123,13 +1192,6 @@ fn verdict(
         Billing::Free
     } else {
         Billing::Unknown
-    };
-    let name = match kind {
-        Some(Builtin::OpenAi) => OPENAI_PROVIDER_NAME.to_owned(),
-        Some(Builtin::Oss(_)) => "gpt-oss".to_owned(),
-        _ => custom
-            .and_then(|table| table.name.clone())
-            .unwrap_or_default(),
     };
     Verdict::Ready(Box::new(CodexEndpoint {
         provider_id: id.to_owned(),

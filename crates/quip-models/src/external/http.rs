@@ -49,7 +49,10 @@ use quip_external_config::{
         credentials::{AuthPlan, BaseUrl, CustomHeader, OAUTH_TOKEN_PREFIX, Origin, TransportEnv},
         env::EnvSource,
     },
-    codex::{credentials::CodexEndpoint, guards::normalize_host},
+    codex::{
+        credentials::{CodexEndpoint, is_openai_api_host},
+        guards::normalize_host,
+    },
     guidance,
     scrub::Scrubber,
 };
@@ -501,13 +504,14 @@ impl HttpPlan {
     }
 
     /// Whether the base URL is the family's own API host over https:
-    /// `api.anthropic.com` for Claude, `api.openai.com` for Responses.
+    /// `api.anthropic.com` for Claude, `api.openai.com` or its FedRAMP host
+    /// `gov.api.openai.com` for Responses.
     pub fn is_first_party(&self) -> bool {
         match self.family {
             Family::Anthropic => self.base.is_first_party(),
             Family::OpenAiResponses => {
                 self.base.scheme == "https"
-                    && self.base.host == OPENAI_API_HOST
+                    && is_openai_api_host(&self.base.host)
                     && self.base.port.is_none_or(|port| port == 443)
             }
         }
