@@ -121,6 +121,10 @@ pub(crate) struct ProbeArgs {
         "at_turn_boundary", "at_request_boundary", "wait", "resume",
     ])]
     unpin: bool,
+    /// Write the follower's lines to standard error, so that `quip doctor
+    /// --probe --json` keeps standard output for its JSON report.
+    #[arg(skip)]
+    lines_on_stderr: bool,
 }
 
 /// `90`, `90s`, `10m` or `1h`, in seconds, at most an hour.
@@ -191,8 +195,15 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         check_resumable(paths)?;
     }
     let mut client = DaemonCapacity(connect(paths).await?);
-    let terminal = !args.json && io::stdout().is_terminal() && io::stderr().is_terminal();
-    let mut output = Output::new(args.json, terminal);
+    let terminal = !args.json
+        && !args.lines_on_stderr
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal();
+    let mut output = if args.lines_on_stderr {
+        Output::to(Mode::Lines, Box::new(io::stderr()))
+    } else {
+        Output::new(args.json, terminal)
+    };
     if args.status {
         let status = client.request(CapacityCommand::Status).await?;
         output.status(&status)?;
@@ -245,9 +256,15 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
     finish(code)
 }
 
-/// `quip doctor --probe`: a probe with the defaults, then the doctor.
-pub(crate) async fn before_doctor(paths: &RuntimePaths) -> i32 {
-    match run(paths, &ProbeArgs::default()).await {
+/// `quip doctor --probe`: a probe with the defaults, then the doctor. With
+/// `--json`, the probe's `probe:` lines go to standard error and the report
+/// alone to standard output.
+pub(crate) async fn before_doctor(paths: &RuntimePaths, json: bool) -> i32 {
+    let args = ProbeArgs {
+        lines_on_stderr: json,
+        ..ProbeArgs::default()
+    };
+    match run(paths, &args).await {
         Ok(()) => 0,
         Err(error) => match error.downcast_ref::<ProbeExit>() {
             Some(exit) => exit.0,

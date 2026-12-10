@@ -163,6 +163,35 @@ fn instances_only_reports_the_linux_bound_and_exits_0() {
     assert!(!root.path().join("state").exists());
 }
 
+/// `quip doctor --probe` runs the probe first, prints the whole report
+/// whatever the probe did, and exits with the probe's status. With `--json`,
+/// standard output holds the report alone.
+#[test]
+fn doctor_probe_runs_the_probe_first_and_keeps_the_json_report_on_stdout() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let output = quip(root.path(), &["doctor", "--probe", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("quip: probe: the daemon is not running; start it with `quip start`"),
+        "{output:?}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<&str> = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| check["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.first(), Some(&"version"), "{names:?}");
+    assert!(names.contains(&"daemon"), "{names:?}");
+
+    let output = quip(root.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("daemon"), "{stdout}");
+}
+
 #[test]
 fn probe_plan_reports_a_saved_external_endpoint_as_configured() {
     let root = tempfile::tempdir_in("/tmp").unwrap();

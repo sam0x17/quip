@@ -555,7 +555,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Engine { command } => engine_cli::run(paths, command).await?,
         Action::Doctor { json, probe } => {
             let probed = if probe {
-                probe_cli::before_doctor(&paths).await
+                probe_cli::before_doctor(&paths, json).await
             } else {
                 0
             };
