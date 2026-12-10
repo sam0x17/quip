@@ -210,7 +210,9 @@ boot. When one is missing, Quip opens that GPU's device file once, as
 digest the same facts. A process's cgroup memory limits are not host facts:
 the doctor runs in the terminal's cgroup and the daemon in its service's, so
 the limits would make every receipt look stale from one of them. They are read
-per process, as inputs to a memory budget.
+per process, as inputs to a memory budget. Inside a container with its own
+cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
+at the root of the visible cgroup tree, and it counts as well.
 
 The daemon ignores a receipt for a different host or profile, or one below
 the 16,384-token minimum, and the doctor reports a notice that names the
@@ -477,7 +479,9 @@ To use another inference server instead, set mode = "external_qwen" with `quip s
 
 An x86_64 build of Quip running under Rosetta is refused with a request to
 install the arm64 build. `quip doctor` prints the same requirements on one
-line.
+line, on a Mac and on x86_64 Linux. On Linux, facts that do not refuse the
+host, such as a GPU that drives a display, appear as notices in setup, in the
+doctor's `managed_backend_host` line and in the daemon's log.
 
 To reduce unified memory use, run `quip settings edit` and set
 `qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
