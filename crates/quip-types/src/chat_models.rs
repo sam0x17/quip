@@ -39,6 +39,22 @@ impl ReasoningLevel {
     }
 }
 
+/// How an external model counts image prompt tokens (EP §5.5, interchange
+/// S9). It says only how an image is charged; whether a model takes images at
+/// all is [`ChatModel::images`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageTier {
+    /// Claude 4.7 and later: fit 2576 px and 4,784 tokens. Also the bound for a
+    /// Claude model Quip does not know.
+    AnthropicHighRes,
+    /// Other Claude models: fit 1568 px and 1,568 tokens.
+    AnthropicStandard,
+    /// OpenAI Responses models.
+    #[serde(rename = "openai")]
+    OpenAi,
+}
+
 /// Pi's seven thinking levels, from least to most effort. Quip offers a
 /// subset as [`ReasoningLevel`], and external models offer efforts;
 /// [`PiThinkingLevel::clamp`] and [`PiThinkingLevel::clamp_by`] map onto

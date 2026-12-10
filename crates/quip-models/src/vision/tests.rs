@@ -403,3 +403,97 @@ fn unreadable_images_use_each_backends_per_image_maximum() {
         }
     }
 }
+
+/// The claude-api skill's `resized_size`, run in Python 3 with its own
+/// examples and a few more, gives these sizes.
+#[test]
+fn claude_resizes_to_the_largest_fit_of_both_limits() {
+    let standard = |w, h| resized_size(w, h, ANTHROPIC_STANDARD_EDGE, ANTHROPIC_STANDARD_TOKENS);
+    let high = |w, h| resized_size(w, h, ANTHROPIC_HIGH_RES_EDGE, ANTHROPIC_HIGH_RES_TOKENS);
+    // The skill's two examples: the token limit decides, not the edge.
+    assert_eq!(standard(1920, 1080), (1456, 819));
+    assert_eq!(standard(1075, 1520), (924, 1307));
+    // Within both limits: unchanged.
+    assert_eq!(standard(800, 600), (800, 600));
+    assert_eq!(high(1920, 1080), (1920, 1080));
+    assert_eq!(standard(1, 1), (1, 1));
+    // An extreme aspect keeps at least one pixel on the short side.
+    assert_eq!(standard(100_000, 1), (1568, 1));
+    assert_eq!(standard(1, 100_000), (1, 1568));
+    assert_eq!(high(100_000, 1), (2576, 1));
+    // Large photos.
+    assert_eq!(standard(4_000, 3_000), (1270, 952));
+    assert_eq!(high(4_000, 3_000), (2212, 1659));
+    assert_eq!(standard(10_000, 10_000), (1092, 1092));
+    assert_eq!(high(10_000, 10_000), (1932, 1932));
+    assert_eq!(standard(7_000, 2_100), (1568, 470));
+    assert_eq!(high(7_000, 2_100), (2576, 773));
+}
+
+#[test]
+fn claude_tokens_tile_the_resized_image_without_delimiters() {
+    use ImageTokenProfile::*;
+    // 1920 x 1080 on the standard tier fits as 1456 x 819: 52 x 30 tiles.
+    assert_eq!(tokens(AnthropicStandard, 1920, 1080), 52 * 30);
+    // The high-res tier takes it whole: ceil(1920 / 28) = 69, ceil(1080 / 28)
+    // = 39.
+    assert_eq!(tokens(AnthropicHighRes, 1920, 1080), 69 * 39);
+    // 1075 x 1520 becomes 924 x 1307: 33 x 47 tiles.
+    assert_eq!(tokens(AnthropicStandard, 1075, 1520), 33 * 47);
+    // Small images cost one token per started tile.
+    assert_eq!(tokens(AnthropicHighRes, 1, 1), 1);
+    assert_eq!(tokens(AnthropicStandard, 29, 28), 2);
+    // Unknown dimensions charge the tier's limit.
+    assert_eq!(AnthropicHighRes.unknown_image_tokens(), 4_784);
+    assert_eq!(AnthropicStandard.unknown_image_tokens(), 1_568);
+    // The Python port's counts for large images, each within its tier.
+    for (width, height, standard, high) in [
+        (4_000, 3_000, 1_564, 4_740),
+        (10_000, 10_000, 1_521, 4_761),
+        (3_000, 50, 56, 184),
+        (7_000, 2_100, 952, 2_576),
+    ] {
+        assert_eq!(
+            tokens(AnthropicStandard, width, height),
+            standard,
+            "{width}x{height}"
+        );
+        assert_eq!(
+            tokens(AnthropicHighRes, width, height),
+            high,
+            "{width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn external_tiers_choose_the_claude_profiles() {
+    use quip_types::ImageTier;
+    assert_eq!(
+        ImageTokenProfile::for_image_tier(ImageTier::AnthropicHighRes),
+        Some(ImageTokenProfile::AnthropicHighRes)
+    );
+    assert_eq!(
+        ImageTokenProfile::for_image_tier(ImageTier::AnthropicStandard),
+        Some(ImageTokenProfile::AnthropicStandard)
+    );
+    assert_eq!(ImageTokenProfile::for_image_tier(ImageTier::OpenAi), None);
+    use quip_external_config::claude::models::ImageTier as Claude;
+    assert_eq!(
+        claude_image_tier(Claude::HighRes),
+        ImageTier::AnthropicHighRes
+    );
+    assert_eq!(
+        claude_image_tier(Claude::Standard),
+        ImageTier::AnthropicStandard
+    );
+    assert_eq!(
+        serde_json::to_value([
+            ImageTier::AnthropicHighRes,
+            ImageTier::AnthropicStandard,
+            ImageTier::OpenAi
+        ])
+        .unwrap(),
+        serde_json::json!(["anthropic_high_res", "anthropic_standard", "openai"])
+    );
+}

@@ -302,7 +302,7 @@ pub struct ModelLimits {
 /// | Fable 5.x, Mythos 5.x, Opus 5.x, Opus 4.7-4.8, Sonnet 5.x, Haiku 5.5 | 1M | 128K | low to max, with xhigh | high-res |
 /// | Opus 4.6, Sonnet 4.6 | 200K, or 1M with `[1m]` | 128K | low, medium, high, max | standard |
 /// | Haiku 4.5 | 200K | 64K | off, low, medium, high (budget) | standard |
-/// | unknown | `None` | 32K | none | standard |
+/// | unknown | `None` | 32K | none | high-res |
 ///
 /// The default effort is Claude Code's: `medium` for Fable 5.2, Opus 5.5,
 /// Sonnet 5.5 and Haiku 5.5, `xhigh` for Opus 4.7, `high` otherwise.
@@ -313,7 +313,9 @@ pub fn limits(model: &ResolvedClaudeModel) -> ModelLimits {
         efforts: &[],
         default_effort: None,
         thinking: ThinkingStyle::Adaptive,
-        image_tier: ImageTier::Standard,
+        // The larger count is the safe bound for a model the table does not
+        // know (interchange S9).
+        image_tier: ImageTier::HighRes,
     };
     let ApiWindow::Known(window) = api_window(model) else {
         return unknown;
@@ -357,6 +359,13 @@ pub fn limits(model: &ResolvedClaudeModel) -> ModelLimits {
             ImageTier::Standard
         },
     }
+}
+
+/// The one tier table for counting a Claude model's images (EP §5.5,
+/// interchange S9): high-res from Claude 4.7 on and for unknown models,
+/// standard for Opus 4.6, Sonnet 4.6 and Haiku 4.5.
+pub fn image_tier(model: &ResolvedClaudeModel) -> ImageTier {
+    limits(model).image_tier
 }
 
 /// `availableModels` as Claude Code's model picker applies it: an entry

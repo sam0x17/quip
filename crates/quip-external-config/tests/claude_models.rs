@@ -80,6 +80,10 @@ fn the_fallback_table_has_every_row() {
     assert_eq!(haiku.efforts, BUDGET_EFFORTS);
     assert_eq!(haiku.thinking, ThinkingStyle::Budget);
     assert_eq!(haiku.image_tier, ImageTier::Standard);
+    let tier = |id: &str| claude::models::image_tier(&resolve_model(Some(id), &merged, &settings));
+    assert_eq!(tier("claude-opus-4-7"), ImageTier::HighRes);
+    assert_eq!(tier("claude-sonnet-4-6"), ImageTier::Standard);
+    assert_eq!(tier("gateway-model"), ImageTier::HighRes);
     for id in [
         "gateway-model",
         "claude-3-5-sonnet-20241022",
@@ -90,7 +94,7 @@ fn the_fallback_table_has_every_row() {
         assert_eq!(row.max_output, 32_000);
         assert!(row.efforts.is_empty());
         assert_eq!(row.default_effort, None);
-        assert_eq!(row.image_tier, ImageTier::Standard);
+        assert_eq!(row.image_tier, ImageTier::HighRes, "unknown counts high");
     }
 }
 
