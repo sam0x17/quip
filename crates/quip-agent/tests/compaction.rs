@@ -1510,6 +1510,76 @@ fn the_local_estimator_reproduces_the_previous_estimates() {
     );
 }
 
+#[test]
+fn sealed_thinking_stays_out_of_local_estimates_and_summary_transcripts() {
+    let blobs = quip_store::BlobStore::in_memory();
+    let long = "SEALED-BLOB-REASONING ".repeat(1_000);
+    let source = blobs
+        .put(long.as_bytes(), "text/plain", long.len() as u64)
+        .unwrap();
+    let seal = || {
+        Some(Box::new(ReasoningSeal {
+            family: SealFamily::Anthropic,
+            model: "claude-opus-5-5".into(),
+            endpoint: "3f9c0a61d2b84e07".into(),
+            kind: SealKind::Signature,
+            payload: "SEAL-PAYLOAD".into(),
+            item_id: None,
+            summary: Vec::new(),
+        }))
+    };
+    let mut unsealed = Message::text(Role::Assistant, "answer");
+    unsealed
+        .content
+        .insert(0, ContentBlock::thinking("unsealed reasoning"));
+    let mut sealed = unsealed.clone();
+    sealed.content.splice(
+        0..0,
+        [
+            ContentBlock::Thinking {
+                text: "SEALED-REASONING ".repeat(50),
+                seal: seal(),
+            },
+            ContentBlock::TextBlob {
+                source,
+                preview: "SEALED-BLOB-REASONING".into(),
+                kind: TextBlobKind::Thinking,
+                seal: seal(),
+            },
+        ],
+    );
+    sealed.content.push(ContentBlock::Thinking {
+        text: "SEALED-FOREIGN".into(),
+        seal: Some(Box::new(ReasoningSeal::unreadable())),
+    });
+    for replay in [true, false] {
+        let estimator = LocalEstimator::new(replay);
+        assert_eq!(
+            estimator.message_tokens(&sealed),
+            estimator.message_tokens(&unsealed),
+            "replay: {replay}"
+        );
+    }
+    assert!(
+        LocalEstimator::REPLAY.message_tokens(&unsealed)
+            > LocalEstimator::WITHOUT_THINKING.message_tokens(&unsealed),
+        "unsealed thinking still counts when it is replayed"
+    );
+    let transcript = |message: &Message| {
+        let mut cursor = TranscriptCursor::with_blobs(std::slice::from_ref(message), &blobs);
+        let mut result = String::new();
+        while let Some((chunk, next)) = cursor.preview(509).unwrap() {
+            result.push_str(&chunk);
+            cursor = next;
+        }
+        result
+    };
+    let summarized = transcript(&sealed);
+    assert!(!summarized.contains("SEALED"), "{summarized}");
+    assert!(summarized.contains("unsealed reasoning") && summarized.contains("answer"));
+    assert_eq!(summarized, transcript(&unsealed));
+}
+
 /// Charges every message `per_message` tokens, and a summary containing
 /// `large` far more than any window, so a test can see where each number
 /// came from.

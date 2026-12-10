@@ -537,6 +537,9 @@ pub fn estimate_messages(messages: &[Message]) -> TokenEstimate {
     estimate_messages_for_context(messages, true)
 }
 
+/// The local estimate of `messages`: serialized UTF-8 bytes plus one eighth.
+/// Thinking counts only when `replay_thinking`, and sealed thinking never
+/// does, because a local request leaves it out.
 pub fn estimate_messages_for_context(messages: &[Message], replay_thinking: bool) -> TokenEstimate {
     TokenEstimate::new(
         messages
@@ -1096,6 +1099,10 @@ pub async fn summarize_abandoned_branch<P: SummaryProvider>(
 
 /// A cloneable cursor lets rejected chunks be retried at the same source offset.
 /// Only a bounded chunk and a depth-sized serializer stack are materialized.
+///
+/// The transcript leaves out sealed thinking. A seal's reasoning belongs to
+/// the hosted provider that issued it, and every summary model is local, so
+/// the summarizer sees what its own requests would.
 #[derive(Clone)]
 pub struct TranscriptCursor<'a> {
     fragments: Fragments<'a>,
@@ -1340,6 +1347,9 @@ enum FragmentAction<'a> {
     Object(serde_json::map::Iter<'a>, bool),
 }
 
+/// The serialized form of messages, for local estimates and summary
+/// transcripts. Sealed thinking is left out, as Chat Completions requests
+/// leave it out.
 #[derive(Clone)]
 struct Fragments<'a> {
     stack: Vec<FragmentAction<'a>>,
@@ -1404,15 +1414,14 @@ impl<'a> Iterator for Fragments<'a> {
                 A::Blocks(blocks) => {
                     if let Some((block, rest)) = blocks.split_first() {
                         self.stack.push(A::Blocks(rest));
-                        if !self.replay_thinking
-                            && matches!(
-                                block,
-                                ContentBlock::Thinking { .. }
-                                    | ContentBlock::TextBlob {
-                                        kind: TextBlobKind::Thinking,
-                                        ..
-                                    }
-                            )
+                        if matches!(
+                            block,
+                            ContentBlock::Thinking { .. }
+                                | ContentBlock::TextBlob {
+                                    kind: TextBlobKind::Thinking,
+                                    ..
+                                }
+                        ) && (!self.replay_thinking || block.seal().is_some())
                         {
                             continue;
                         }

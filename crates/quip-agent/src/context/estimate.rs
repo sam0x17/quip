@@ -38,7 +38,8 @@ pub trait ContextEstimator: Send + Sync {
 }
 
 /// The local models' estimate: serialized UTF-8 bytes plus one eighth, with
-/// thinking counted only when the request replays it.
+/// thinking counted only when the request replays it. Sealed thinking is
+/// never counted, because a local request leaves it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalEstimator {
     pub replay_thinking: bool,
