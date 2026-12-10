@@ -867,6 +867,113 @@ fn trust_parent_folder_from_another_chat_replaces_a_grant_and_resolves_its_promp
 }
 
 #[test]
+fn a_wider_trusted_decision_never_drops_what_a_trusted_grant_approved() {
+    let fixture = Fixture::with_project();
+    let chat = SessionId::new();
+    let grant = |fixture: &Fixture| fixture.store.snapshot().grant(chat).cloned();
+    fixture.choose(chat, ProjectTrustChoice::TrustSession);
+    let top = fixture.top.to_str().unwrap();
+
+    // A chat in a sibling folder chooses Trust parent folder, then `quip
+    // trust allow` saves the parent again: both are newer and trusted.
+    let sibling = fixture.top.join("sibling");
+    fs::create_dir_all(&sibling).unwrap();
+    let scan = fixture.scan_at(&sibling);
+    fixture
+        .choose_with(
+            SessionId::new(),
+            &scan,
+            ProjectTrustChoice::TrustParent,
+            sibling.to_str().unwrap(),
+            &scan.manifest_digest,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let evaluation = fixture.evaluate(grant(&fixture).as_ref(), DefaultProjectTrust::Ask);
+        assert_eq!(state(&evaluation, NOTES), APPROVED);
+        assert_eq!(state(&evaluation, LINT), APPROVED);
+        assert_eq!(evaluation.prompt, None);
+        assert_eq!(evaluation.folder.source, DecisionSource::Grant);
+        assert_eq!(evaluation.saved, saved(&fixture.top, true, true));
+        fixture.record(&fixture.top, true, None);
+    }
+
+    // A newer untrusted decision above still replaces it.
+    fixture.record(&fixture.top, false, None);
+    let evaluation = fixture.evaluate(grant(&fixture).as_ref(), DefaultProjectTrust::Ask);
+    assert_eq!(state(&evaluation, NOTES), DISABLED);
+    assert_eq!(
+        evaluation.folder.source,
+        DecisionSource::Inherited { path: top.into() }
+    );
+
+    // And a newer trusted decision above replaces an untrusted grant: the
+    // folder is trusted, with its resources up for review.
+    fixture.choose(chat, ProjectTrustChoice::UntrustSession);
+    fixture.record(&fixture.top, true, None);
+    let evaluation = fixture.evaluate(grant(&fixture).as_ref(), DefaultProjectTrust::Ask);
+    assert_eq!(state(&evaluation, NOTES), NEW);
+    assert_eq!(evaluation.prompt, Some(TrustPromptReason::Changed));
+    assert_eq!(
+        evaluation.folder.source,
+        DecisionSource::Inherited { path: top.into() }
+    );
+}
+
+#[test]
+fn a_baseline_replaces_a_grant_only_where_the_decision_it_follows_does() {
+    for trusted in [true, false] {
+        let fixture = Fixture::with_project();
+        let chat = SessionId::new();
+        let choice = if trusted {
+            ProjectTrustChoice::TrustSession
+        } else {
+            ProjectTrustChoice::UntrustSession
+        };
+        fixture.choose(chat, choice);
+        let grant = fixture.store.snapshot().grant(chat).cloned().unwrap();
+        // The parent is trusted after the grant, then another chat opens in
+        // the folder.
+        fixture.record(&fixture.top, true, None);
+        let before = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
+        let other = SessionId::new();
+        let scan = fixture.scan();
+        let outcome = baseline_new_chat(
+            &fixture.store,
+            &BaselineChat {
+                session_id: other,
+                root_id: other,
+                scan: &scan,
+                ephemeral_grant: None,
+            },
+            &|| false,
+            &unknown,
+        )
+        .unwrap();
+        assert!(matches!(outcome, BaselineOutcome::Written { .. }));
+        let after = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
+        if trusted {
+            // The trusted parent left the grant governing, and so does the
+            // baseline that follows it.
+            assert_eq!(before.folder.source, DecisionSource::Grant);
+            assert_eq!(after.folder.source, DecisionSource::Grant);
+            assert_eq!(state(&after, NOTES), APPROVED);
+        } else {
+            // The trusted parent replaced the untrusted grant, and the
+            // baseline, which carries its decision, governs in its place.
+            assert_eq!(state(&before, NOTES), NEW);
+            assert_eq!(state(&after, NOTES), APPROVED);
+            assert_eq!(
+                after.folder.source,
+                DecisionSource::Inherited {
+                    path: fixture.top.to_str().unwrap().into()
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn an_ephemeral_chats_grant_stays_in_memory() {
     let fixture = Fixture::with_project();
     let session = SessionId::new();

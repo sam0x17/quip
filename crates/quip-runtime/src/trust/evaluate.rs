@@ -141,14 +141,26 @@ impl<'a> Saved<'a> {
         }
     }
 
-    /// Whether the record replaces the chat's grant: a choice saved after
-    /// the grant was made wins, whichever chat or `quip trust` saved it,
-    /// Trust parent folder included. A baseline never does, so one written
-    /// when another chat opened in the folder cannot override this chat's
-    /// `--no-approve`.
-    fn supersedes(self, grant: &Grant) -> bool {
+    /// Whether the record replaces the chat's grant for `root`, made before
+    /// it: the latest decision wins. A choice saved for the folder itself,
+    /// by any chat or `quip trust`, Trust parent folder included, replaces
+    /// any older grant. A decision for a folder above replaces an older
+    /// grant only when one of the two is untrusted: a trusted folder above
+    /// approves none of this folder's resources, so it must not drop what a
+    /// trusted grant approved. A baseline carries the decision of the folder
+    /// it follows, so one written when another chat opened in the folder
+    /// replaces a grant only where that decision does, and never a
+    /// `--no-approve` made after it.
+    fn supersedes(self, root: &str, grant: &Grant, file: &StoreFile) -> bool {
         let record = self.record();
-        !record.is_baseline() && record.revision > grant.revision
+        let (decided, for_folder) = match self {
+            Self::Root(record) if record.is_baseline() => {
+                (file.decision_revision(root, record), false)
+            }
+            Self::Root(record) => (record.revision, true),
+            Self::Ancestor(_, record) => (record.revision, false),
+        };
+        decided > grant.revision && (for_folder || !record.trusted || !grant.trusted)
     }
 }
 
@@ -184,13 +196,15 @@ struct Resolution<'a> {
 }
 
 /// Step 1 of the resolution: the chat's grant for `root`, unless a newer
-/// explicit record replaced it; the record at `root`; the nearest explicit
-/// record above it; or nothing.
+/// decision replaced it (`Saved::supersedes`); the record at `root`; the
+/// nearest explicit record above it; or nothing.
 fn resolve<'a>(root: &str, grant: Option<&'a Grant>, file: &'a StoreFile) -> Resolution<'a> {
     let grant = grant.filter(|grant| grant.root == root);
     let saved = saved_record(root, file);
     let governing = match (grant, saved) {
-        (Some(grant), Some(saved)) if !saved.supersedes(grant) => Some(Governing::Grant(grant)),
+        (Some(grant), Some(saved)) if !saved.supersedes(root, grant, file) => {
+            Some(Governing::Grant(grant))
+        }
         (Some(grant), None) => Some(Governing::Grant(grant)),
         (_, Some(saved)) => Some(Governing::Saved(saved)),
         (None, None) => None,

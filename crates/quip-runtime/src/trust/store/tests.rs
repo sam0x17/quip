@@ -1038,6 +1038,31 @@ fn a_derived_record_applies_while_its_parents_derived_record_does() {
 }
 
 #[test]
+fn a_baseline_carries_the_revision_of_the_decision_it_follows() {
+    let mut file = file_with(9);
+    let derived = |decided_by, revision| {
+        let mut derived = record(true, revision, decided_by);
+        derived.approved = Some(manifest(0, 0));
+        derived
+    };
+    file.records
+        .insert("/p".into(), record(true, 2, DecidedBy::Tui));
+    let parent = derived(DecidedBy::Parent("/p".into()), 4);
+    file.records.insert("/p/q".into(), parent.clone());
+    let upper = derived(DecidedBy::Baseline("/p".into()), 6);
+    file.records.insert("/p/r".into(), upper.clone());
+    let lower = derived(DecidedBy::Baseline("/p/r".into()), 8);
+    let under_choice = derived(DecidedBy::Baseline("/p/q".into()), 9);
+    assert_eq!(file.decision_revision("/p", &file.records["/p"]), 2);
+    assert_eq!(file.decision_revision("/p/q", &parent), 4, "a choice");
+    assert_eq!(file.decision_revision("/p/r", &upper), 2);
+    assert_eq!(file.decision_revision("/p/r/s", &lower), 2);
+    assert_eq!(file.decision_revision("/p/q/s", &under_choice), 4);
+    let orphan = derived(DecidedBy::Baseline("/x".into()), 7);
+    assert_eq!(file.decision_revision("/x/y", &orphan), 0);
+}
+
+#[test]
 fn errors_map_to_protocol_codes() {
     use quip_types::{ErrorCode, ProtocolError};
     let code = |error: TrustError| ProtocolError::from(error).code;

@@ -120,7 +120,8 @@ pub enum DecidedBy {
     Parent(String),
     /// A baseline, recorded when a new chat opened under the trusted folder
     /// it names. It applies as `Parent` does, but no user chose it for this
-    /// folder, so it never replaces a chat's grant.
+    /// folder: it replaces a chat's grant only as that folder's decision
+    /// would.
     Baseline(String),
 }
 
@@ -704,6 +705,23 @@ impl StoreFile {
             }
         }
         true
+    }
+
+    /// The revision of the decision that `record`, saved for the folder
+    /// `path`, carries: its own, except that a baseline carries the decision
+    /// of the folder it follows, which no later baseline makes newer.
+    pub fn decision_revision(&self, path: &str, record: &Record) -> u64 {
+        let (mut path, mut record) = (path, record);
+        while let DecidedBy::Baseline(parent) = &record.decided_by {
+            match self.records.get_key_value(parent.as_str()) {
+                Some((key, next)) if key != path && Path::new(path).starts_with(key) => {
+                    (path, record) = (key, next)
+                }
+                // A baseline whose folder has no record applies to nothing.
+                _ => return 0,
+            }
+        }
+        record.revision
     }
 
     /// Whether a folder strictly between `upper` and `lower`, below it, has
