@@ -1,0 +1,295 @@
+//! A change to the agent permissions in settings reaches the next model
+//! request of a running turn or goal, including one queued for the only
+//! inference slot while another chat uses it.
+use super::*;
+use quip_runtime::{
+    CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+};
+
+fn saved(fixture: &Fixture, endpoint: String, permissions: AgentPermissions) -> SettingsStore {
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    store
+        .initialize(Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                model: "fixture-qwen".into(),
+                endpoint,
+                context_tokens: 65_536,
+                output_tokens: 4096,
+                ..ExternalQwenSettings::default()
+            }),
+            agents: AgentSettings {
+                permissions,
+                ..AgentSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+    store
+}
+
+async fn start(fixture: &Fixture, store: &SettingsStore) -> (Daemon, Client) {
+    let settings = store.load().unwrap().settings;
+    let config = settings
+        // The fake model calls only file tools, so the helper never runs.
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.inference_slots, 1);
+    fixture.start_config(Some(config)).await
+}
+
+/// The write `/settings` makes for an agents-only save.
+fn set_permissions(store: &SettingsStore, permissions: AgentPermissions) {
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.agents.permissions = permissions;
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+fn advertised(request: &Value, name: &str) -> bool {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == name)
+}
+
+async fn say(stream: &mut TcpStream, text: &str) {
+    reply(
+        stream,
+        &(delta(json!({"content": text}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+}
+
+async fn begin(client: &mut Client, session: &Session) -> Run {
+    receipt_run(&command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(session, 0))),
+        )
+        .await,
+    ))
+}
+
+/// Wait until a run's request is queued for inference, after the turn last
+/// sampled its permissions at its loop top.
+async fn queued_for_model(client: &mut Client, run_id: RunId) {
+    bounded(async {
+        loop {
+            if let ServerResult::TurnPreview(Some(preview)) = ask(
+                client,
+                ClientAction::GetTurnPreview {
+                    run_id,
+                    after: None,
+                },
+            )
+            .await
+                && preview.phase == TurnPhase::WaitingForModel
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+fn system_patches(nodes: &[ConversationNode]) -> Vec<&SystemPatch> {
+    nodes
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::SystemPatch(patch) => Some(patch),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The last patch widened the tools from research to full access, and
+/// nothing else changed.
+fn assert_widened(patches: &[&SystemPatch]) {
+    let [_, widening] = patches else {
+        panic!("expected the first patch and one widening: {patches:?}");
+    };
+    let added: Vec<_> = widening
+        .tools_added
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    for name in ["write", "edit", "bash"] {
+        assert!(added.contains(&name), "{added:?}");
+    }
+    assert!(widening.tools_removed.is_empty());
+    assert!(widening.sections.is_empty() && widening.text.is_none());
+}
+
+#[tokio::test]
+async fn a_widening_between_requests_runs_a_prepared_write_and_offers_write_next() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(!advertised(&first, "write"));
+    set_permissions(&store, AgentPermissions::FULL);
+    // The model prepared this call before the change.
+    reply(
+        &mut call,
+        &tool(
+            "prepared-write",
+            "write",
+            json!({"path":"output.txt","content":"written after the grant\n"}),
+        ),
+    )
+    .await;
+    let (mut call, second) = request(&listener).await;
+    assert!(advertised(&second, "write") && advertised(&second, "bash"));
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("output.txt")).unwrap(),
+        "written after the grant\n"
+    );
+    let tools = invocations(&mut client, run.id).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert!(!tools[0].outcome.as_ref().unwrap().is_error);
+    say(&mut call, "Saved.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_widening_while_queued_behind_another_chat_reaches_its_first_request() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let busy = fixture.session(&mut client).await;
+    let queued = fixture.session(&mut client).await;
+    let busy_run = begin(&mut client, &busy).await;
+    // The other chat's request holds the only inference slot.
+    let (mut busy_call, _) = request(&listener).await;
+    let run = begin(&mut client, &queued).await;
+    queued_for_model(&mut client, run.id).await;
+    set_permissions(&store, AgentPermissions::FULL);
+    say(&mut busy_call, "Done.").await;
+
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, "write") && advertised(&first, "bash"));
+    assert_widened(&system_patches(
+        &history(&mut client, queued.active_branch).await,
+    ));
+    reply(
+        &mut call,
+        &tool(
+            "granted-write",
+            "write",
+            json!({"path":"output.txt","content":"written in the same turn\n"}),
+        ),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Saved.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(
+        finished_run(&mut client, busy_run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("output.txt")).unwrap(),
+        "written in the same turn\n"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_widening_while_a_goal_attempt_is_queued_reaches_its_first_request() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let busy = fixture.session(&mut client).await;
+    let session = fixture.session(&mut client).await;
+    let busy_run = begin(&mut client, &busy).await;
+    let (mut busy_call, _) = request(&listener).await;
+
+    let objective = "Write summary.txt with a one-line summary.";
+    let create = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: objective.into(),
+                criteria: vec!["summary.txt exists".into()],
+            },
+        },
+    };
+    let goal = GoalId(create.id.0);
+    let ServerResult::GoalCommand(_) =
+        ask(&mut client, ClientAction::GoalCommand(Box::new(create))).await
+    else {
+        panic!("expected goal receipt");
+    };
+    let attempt = bounded(async {
+        loop {
+            let ServerResult::Goal(Some(view)) = ask(
+                &mut client,
+                ClientAction::GetGoal {
+                    session_id: session.id,
+                    goal_id: Some(goal),
+                },
+            )
+            .await
+            else {
+                panic!("expected goal view");
+            };
+            if let Some(attempt) = view.record.checkpoint.attempt {
+                break attempt.lease.run_id;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    queued_for_model(&mut client, attempt).await;
+    set_permissions(&store, AgentPermissions::FULL);
+    say(&mut busy_call, "Done.").await;
+
+    let (mut call, first) = request(&listener).await;
+    assert!(first.to_string().contains(objective));
+    assert!(advertised(&first, "write"));
+    assert_widened(&system_patches(
+        &history(&mut client, session.active_branch).await,
+    ));
+    reply(
+        &mut call,
+        &tool(
+            "goal-write",
+            "write",
+            json!({"path":"summary.txt","content":"One line.\n"}),
+        ),
+    )
+    .await;
+    let (mut call, second) = request(&listener).await;
+    assert!(advertised(&second, "write"));
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
+        "One line.\n"
+    );
+    let tools = invocations(&mut client, attempt).await;
+    assert_eq!(tools.len(), 1);
+    assert!(!tools[0].outcome.as_ref().unwrap().is_error);
+    say(&mut call, "Wrote summary.txt.").await;
+    finished_run(&mut client, attempt).await;
+    assert_eq!(
+        finished_run(&mut client, busy_run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
