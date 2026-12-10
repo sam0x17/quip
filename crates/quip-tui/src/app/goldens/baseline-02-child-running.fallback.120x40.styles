@@ -1,23 +1,23 @@
 cursor hidden
-0 1..38 dim
-1 1..38 dim
-2 1..38 dim
-3 1..38 dim
-4 1..40 dim
-5 1..30 dim
-5 31..48 dim
-8 0..120 dim italic
-11 1..2 bold
-11 3..65 bold
-13 1..23 dim
-13 24..41 dim
-14 1..14 dim
-15 1..14 dim
-16 1..14 dim
-17 1..14 dim
-18 1..14 dim
-21 0..120 dim italic
-26 1..12 bold
+0 0..120 dim italic
+3 1..2 bold
+3 3..65 bold
+5 1..23 dim
+5 24..41 dim
+6 1..14 dim
+7 1..14 dim
+8 1..14 dim
+9 1..14 dim
+10 1..14 dim
+13 0..120 dim italic
+18 1..12 bold
+20 1..119 dim
+21 1..119 dim
+22 1..119 dim
+23 1..42 dim
+24 1..119 dim
+25 1..119 dim
+26 1..15 dim
 29 0..120 dim italic
 32 1..11 bold
 35 0..120 fg=i5

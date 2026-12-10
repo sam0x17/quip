@@ -1,15 +1,15 @@
 cursor hidden
-1 1..23 dim
-1 24..41 dim
-2 1..14 dim
-3 1..14 dim
-4 1..14 dim
-5 1..14 dim
-6 1..14 dim
-9 0..120 dim italic
-14 1..12 bold
-17 0..120 dim italic
-20 1..11 bold
+4 1..12 bold
+6 1..119 dim
+7 1..119 dim
+8 1..119 dim
+9 1..42 dim
+10 1..119 dim
+11 1..119 dim
+12 1..15 dim
+15 0..120 dim italic
+18 1..11 bold
+20 1..97 dim
 24 1..15 fg=magenta bold
 26 1..55 fg=magenta bold
 31 0..120 dim italic

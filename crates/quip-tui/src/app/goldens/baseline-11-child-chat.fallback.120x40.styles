@@ -13,9 +13,11 @@ cursor hidden
 4 7..11 fg=i33 bold
 5 1..90 dim
 11 1..11 bold
-14 0..120 dim italic
-17 1..5 bold
-17 6..15 fg=magenta
+13 1..119 dim
+14 1..5 dim
+17 0..120 dim italic
+20 1..5 bold
+20 6..15 fg=magenta
 35 0..120 fg=i5
 36 0..1 reversed
 37 0..120 fg=i5

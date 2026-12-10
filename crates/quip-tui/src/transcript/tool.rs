@@ -110,7 +110,10 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             (_, _, "bash" | "shell") => 5,
             (_, _, "grep") => 15,
             (_, _, "find" | "ls") => 20,
-            (_, _, _) => 0,
+            (_, _, "read" | "write") => 0,
+            // Pi's fallback for a tool without a renderer of its own, such
+            // as web_fetch or an MCP tool (`FALLBACK_PREVIEW_LINES`).
+            (_, _, _) => 10,
         };
         if limit > 0 {
             let output = result

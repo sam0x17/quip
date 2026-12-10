@@ -1044,6 +1044,71 @@ fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
     assert!(!rows.iter().any(|row| row.starts_with(" Ran ")));
 }
 
+/// Tools without a Pi renderer of their own, web_fetch and MCP tools among
+/// them, show Pi's fallback at Pi's collapsed level: the first ten lines of
+/// their output and the more-lines hint. So does a web_fetch under Ctrl+O,
+/// which keeps it at that level while `reads` is on (D9), a group a click
+/// opens, and the `Pi 1.8` preset.
+#[test]
+fn tools_without_a_pi_renderer_show_pis_ten_line_fallback_when_collapsed() {
+    let lines = |name: &str| -> String {
+        (1..=30)
+            .map(|line| format!("{name} line {line}\n"))
+            .collect()
+    };
+    let mut chat = Chat::default();
+    chat.user("Look it up.")
+        .assistant(vec![
+            call(
+                "f1",
+                "web_fetch",
+                serde_json::json!({ "url": "https://example.com/a" }),
+            ),
+            call(
+                "m1",
+                "mcp__github__get_issue",
+                serde_json::json!({ "number": 42 }),
+            ),
+        ])
+        .result("f1", &lines("page"), false)
+        .result("m1", &lines("mcp"), false)
+        .assistant(vec![said("Found it.")]);
+    chat.fact(summary("f1", "web_fetch"))
+        .fact(summary("m1", "mcp__github__get_issue"));
+    let fallback = |rows: &[String], first: &str, name: &str| {
+        let at = rows
+            .iter()
+            .position(|row| row.starts_with(first))
+            .unwrap_or_else(|| panic!("no {first:?} box:\n{}", rows.join("\n")));
+        let expected: Vec<String> = (1..=10)
+            .map(|line| format!(" {name} line {line}"))
+            .chain([" ... (20 more lines, ctrl+o to expand)".to_owned()])
+            .collect();
+        assert_eq!(rows[at + 1..at + 12], expected[..], "{rows:#?}");
+    };
+
+    // Ctrl+O: the fetch stays at Pi's collapsed level, the MCP call expands.
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_visibility(false, true);
+    let rows = shown(&mut transcript, 120, "Look it up.");
+    fallback(&rows, " web_fetch https://example.com/a", "page");
+    assert!(rows.contains(&" mcp line 30".to_owned()), "{rows:#?}");
+
+    // A click opens the group into both boxes at Pi's collapsed level.
+    let mut transcript = chat.transcript(Appearance::default());
+    click(&mut transcript, 120, "Fetched 1 page, called 1 tool");
+    let rows = shown(&mut transcript, 120, "Look it up.");
+    fallback(&rows, " web_fetch https://example.com/a", "page");
+    fallback(&rows, " mcp__github__get_issue", "mcp");
+
+    // The Pi 1.8 preset draws both as Pi does.
+    let mut transcript = chat.transcript(Appearance::pi());
+    let rows = shown(&mut transcript, 120, "Look it up.");
+    fallback(&rows, " web_fetch https://example.com/a", "page");
+    fallback(&rows, " mcp__github__get_issue", "mcp");
+    assert!(!rows.contains(&" mcp line 11".to_owned()), "{rows:#?}");
+}
+
 /// TX-03 (D10): a click shows one more level. A group row opens into Pi's
 /// collapsed boxes under it, and a click on its row closes it again; a box
 /// in it toggles as Pi's does. A single call's row goes to its collapsed

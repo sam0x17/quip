@@ -870,27 +870,30 @@ row that rows after it have pushed into scrollback keeps the spinner frame and
 time it was last drawn with, since a change there would take a full reprint on
 every frame.
 
-Ctrl-O shows everything a row folds, as Claude Code's show-all view does,
-but in place, as Pi's Ctrl-O does. A row of one call becomes the call's box at
+Ctrl-O shows everything a row folds, as Claude Code's show-all view does, but
+in place, as Pi's Ctrl-O does. A row of one call becomes the call's box at
 Pi's expanded level. A row of several calls stays as a header, and each call's
 box follows it, with the `Thinking...` rows the row absorbed between them, as
 Pi draws each message. A read or a fetched page stays at Pi's collapsed level,
-its `read <path>` header without the file, while the `reads` switch is on, so
-Ctrl-O never prints a whole file; with `reads` off it shows the file, as Pi
-does. An edit's box shows its diff. A second Ctrl-O folds every row again, and
-each Ctrl-O clears what clicks opened, as Pi's does. With every switch off, as
-in the `Pi 1.8` preset, there are no rows, and Ctrl-O is Pi's.
+its `read <path>` header without the file or the page's first ten lines, while
+the `reads` switch is on, so Ctrl-O never prints a whole file; with `reads`
+off it shows the file, as Pi does. An edit's box shows its diff. A second
+Ctrl-O folds every row again, and each Ctrl-O clears what clicks opened, as
+Pi's does. With every switch off, as in the `Pi 1.8` preset, there are no
+rows, and Ctrl-O is Pi's.
 
 A click shows one more level of one item, as a click on a folded row does in
 Claude Code, and then Pi's click takes over. A row of several calls opens into
 each call's box at Pi's collapsed level: a command's last five lines, a
-search's first fifteen, a read's header without the file. A click on one of
-those boxes toggles it as Pi's click does, so a second click on a read shows
-the file. A click on the row closes the group. A row of one call becomes its
-box at Pi's collapsed level, a second click shows Pi's expanded level, and a
-third returns the row. An edit's diff is the same at both levels, so its row
-and its diff box simply toggle. Under Ctrl-O a click on an open group's row
-closes it, and a click on a single call's expanded box returns its row.
+search's first fifteen, a read's header without the file, and for a tool
+without a Pi renderer of its own, such as `web_fetch` or an MCP tool, Pi's
+fallback of its first ten lines. A click on one of those boxes toggles it as
+Pi's click does, so a second click on a read shows the file. A click on the
+row closes the group. A row of one call becomes its box at Pi's collapsed
+level, a second click shows Pi's expanded level, and a third returns the row.
+An edit's diff is the same at both levels, so its row and its diff box simply
+toggle. Under Ctrl-O a click on an open group's row closes it, and a click on
+a single call's expanded box returns its row.
 
 The rows are drawn from pieces. A grouping pass, which reads no Markdown and
 wraps nothing, turns the window's entries into pieces: an entry's text, a

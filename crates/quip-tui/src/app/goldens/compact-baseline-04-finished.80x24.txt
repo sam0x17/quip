@@ -1,8 +1,8 @@
 
- Thinking...
-
-
  agent_wait
+
+ {"waiting":true,"dependency":{"kind":"child","agent_id":"01a25f01-02d1-75ee-93
+ 07-63c8e4d97d61"}}
 
 
 
