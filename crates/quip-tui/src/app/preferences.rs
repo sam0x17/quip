@@ -4,6 +4,7 @@
 use super::App;
 use crate::{TerminalMode, settings::Snapshot};
 use quip_types::{QuietStartup, UiPreferences};
+use ratatui::text::{Line, Span};
 
 /// The `[ui]` preferences this terminal follows.
 #[derive(Default)]
@@ -29,6 +30,52 @@ pub(super) fn startup_layout(
         Some(Ok(snapshot)) => snapshot.preferences.ui.tui_mode.into(),
         Some(Err(_)) | None => TerminalMode::Fullscreen,
     })
+}
+
+/// The editor's columns at a terminal width, as Pi's `Editor.render` lays
+/// them out: `[ui].editor_padding_x` blank columns on each side, at most
+/// half the width less one. Without padding, the last column is kept for
+/// the cursor; with padding, the cursor may stand in the right padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EditorColumns {
+    pub(super) padding: u16,
+    /// The text and completion menu between the padding.
+    pub(super) content: u16,
+    /// Where the text wraps.
+    pub(super) layout: u16,
+}
+
+impl EditorColumns {
+    fn new(width: u16, padding: u8) -> Self {
+        let padding = u16::from(padding).min(width.saturating_sub(1) / 2);
+        let content = width.saturating_sub(padding * 2).max(1);
+        let layout = if padding == 0 {
+            content.saturating_sub(1).max(1)
+        } else {
+            content
+        };
+        Self {
+            padding,
+            content,
+            layout,
+        }
+    }
+
+    /// `line` after the left padding, which keeps the line's own style off
+    /// the padding.
+    pub(super) fn indent(self, line: Line<'static>) -> Line<'static> {
+        if self.padding == 0 {
+            return line;
+        }
+        let style = line.style;
+        let mut spans = vec![Span::raw(" ".repeat(usize::from(self.padding)))];
+        spans.extend(
+            line.spans
+                .into_iter()
+                .map(|span| Span::styled(span.content, style.patch(span.style))),
+        );
+        Line::from(spans)
+    }
 }
 
 /// How many completion rows show at once, `[ui].autocomplete_max_visible`,
@@ -57,6 +104,11 @@ impl Default for MaxVisible {
 }
 
 impl App {
+    /// The editor's columns at `width` with the saved padding.
+    pub(super) fn editor_columns(&self, width: u16) -> EditorColumns {
+        EditorColumns::new(width, self.preferences.ui.editor_padding_x)
+    }
+
     /// Applies the settings a terminal read when it started. Without them,
     /// every preference keeps its default and the status line says why.
     pub(super) fn apply_startup_settings(&mut self, snapshot: Result<Snapshot, String>) {
@@ -179,6 +231,26 @@ mod tests {
             app.status,
             "Attached. /quit detaches; Esc pauses active work."
         );
+    }
+
+    #[test]
+    fn editor_columns_follow_pi_padding_rules() {
+        let columns = |width, padding| {
+            let EditorColumns {
+                padding,
+                content,
+                layout,
+            } = EditorColumns::new(width, padding);
+            (padding, content, layout)
+        };
+        // Without padding the last column holds the cursor, as before.
+        assert_eq!(columns(80, 0), (0, 80, 79));
+        assert_eq!(columns(80, 3), (3, 74, 74));
+        // Padding takes at most half the width less one column.
+        assert_eq!(columns(5, 3), (2, 1, 1));
+        assert_eq!(columns(4, 3), (1, 2, 2));
+        assert_eq!(columns(1, 3), (0, 1, 1));
+        assert_eq!(columns(0, 0), (0, 1, 1));
     }
 
     #[test]

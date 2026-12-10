@@ -283,7 +283,7 @@ impl App {
         let max_visible_lines = (height.saturating_mul(3) / 10)
             .max(5)
             .min(height.saturating_sub(5).max(1));
-        let columns = EditorColumns::new(width, self.preferences.ui.editor_padding_x);
+        let columns = self.editor_columns(width);
         let view = self.editor.display(columns.layout, max_visible_lines);
         let working = self
             .run
@@ -320,17 +320,16 @@ impl App {
         }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
-        let indent = " ".repeat(usize::from(columns.padding));
         dock.extend(
             view.lines
                 .into_iter()
-                .map(|line| Line::raw(format!("{indent}{line}"))),
+                .map(|line| columns.indent(Line::raw(line))),
         );
         dock.push(rule(width, self.border_style()));
         dock.extend(
             self.completion_rows(columns.content, role("accent"), role("muted"))
                 .into_iter()
-                .map(|line| indent_line(line, &indent)),
+                .map(|line| columns.indent(line)),
         );
 
         let cursor = Some((
@@ -1014,51 +1013,6 @@ fn jump_button(
     buffer.set_stringn(column, row, &text, usize::from(end - column), style);
     Some((row, column..end))
 }
-/// The editor's columns at a terminal width, as Pi's `Editor.render` lays
-/// them out: `[ui].editor_padding_x` blank columns on each side, at most
-/// half the width less one. Without padding, the last column is kept for
-/// the cursor; with padding, the cursor may stand in the right padding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EditorColumns {
-    padding: u16,
-    /// The text and completion menu between the padding.
-    content: u16,
-    /// Where the text wraps.
-    layout: u16,
-}
-
-impl EditorColumns {
-    fn new(width: u16, padding: u8) -> Self {
-        let padding = u16::from(padding).min(width.saturating_sub(1) / 2);
-        let content = width.saturating_sub(padding * 2).max(1);
-        let layout = if padding == 0 {
-            content.saturating_sub(1).max(1)
-        } else {
-            content
-        };
-        Self {
-            padding,
-            content,
-            layout,
-        }
-    }
-}
-
-/// `line` after `indent`, which keeps the line's own style off the indent.
-fn indent_line(line: Line<'static>, indent: &str) -> Line<'static> {
-    if indent.is_empty() {
-        return line;
-    }
-    let style = line.style;
-    let mut spans = vec![Span::raw(indent.to_owned())];
-    spans.extend(
-        line.spans
-            .into_iter()
-            .map(|span| Span::styled(span.content, style.patch(span.style))),
-    );
-    Line::from(spans)
-}
-
 fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'static>>) {
     for (row, line) in lines.into_iter().enumerate() {
         frame.render_widget(
@@ -1543,26 +1497,6 @@ mod header_tests {
 #[cfg(test)]
 mod editor_padding_tests {
     use super::*;
-
-    #[test]
-    fn editor_columns_follow_pi_padding_rules() {
-        let columns = |width, padding| {
-            let EditorColumns {
-                padding,
-                content,
-                layout,
-            } = EditorColumns::new(width, padding);
-            (padding, content, layout)
-        };
-        // Without padding the last column holds the cursor, as before.
-        assert_eq!(columns(80, 0), (0, 80, 79));
-        assert_eq!(columns(80, 3), (3, 74, 74));
-        // Padding takes at most half the width less one column.
-        assert_eq!(columns(5, 3), (2, 1, 1));
-        assert_eq!(columns(4, 3), (1, 2, 2));
-        assert_eq!(columns(1, 3), (0, 1, 1));
-        assert_eq!(columns(0, 0), (0, 1, 1));
-    }
 
     #[test]
     fn editor_padding_indents_the_draft_its_cursor_and_the_menu() {
