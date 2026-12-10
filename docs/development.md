@@ -168,16 +168,22 @@ unchanged keeps it automatic. With one, the row reads `Automatic (2)` or `2
 to the RAM limit with what the measurement's report says of it: `2: 1,048,576
 measured`, `1: 1,048,576 predicted`, or `3: unavailable, …` with the reason,
 which the picker refuses. The RAM limit stays the upper bound even when the
-report predicts more. **Automatic** removes a saved count. Choosing a count
-other than the measured one asks first: `Changing instances invalidates the
-capacity measurement. Quip uses 262,144 until it is measured again (about 10
-minutes).` **Apply and probe** saves and applies the draft through the
-settings transaction and then asks the daemon that runs it for a
-context-only probe that lets running turns finish (`quip probe --status`
-follows it); a foreground daemon, which applies settings only when
-restarted, is not probed, and the message says to run `quip probe
---context-only` after the restart. **Apply** saves and applies without a
-probe, and **Cancel** returns to the counts. Use `0` to
+report predicts more. **Automatic** removes a saved count and runs the count
+the measurement ran with until a full probe measures the recommended one, so
+after a probe under the `instances = 1` that earlier releases saved, it reads
+`Automatic (1 until a probe; recommended 2)`. Choosing a count other than
+the measured one asks first: `Changing instances invalidates the capacity
+measurement. Quip uses 262,144 until it is measured again (about 10
+minutes).` Choosing **Automatic** while it would run another count than the
+recommended one asks too: `Automatic runs 1 instance, the measured count,
+until a probe measures the recommended 2 (about 10 minutes).` **Apply and
+probe** saves and applies the draft through the settings transaction and
+then asks the daemon that runs it for a probe that lets running turns finish
+(`quip probe --status` follows it): a context-only probe at a saved count,
+and a full probe, which chooses the count, for **Automatic**. A foreground
+daemon, which applies settings only when restarted, is not probed, and the
+message names the probe to run after the restart. **Apply** saves and
+applies without a probe, and **Cancel** returns to the counts. Use `0` to
 keep models loaded while the daemon runs. When you select a model whose weights are missing,
 choose **Save and apply changes** to download and verify it. The panel shows
 bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
@@ -404,13 +410,18 @@ run until it ends and prints the context and instances before and after:
   releases always saved. It names each line first and asks at a terminal.
   Elsewhere it needs `--yes`; without it, it names the lines and the command
   and changes nothing. A daemon that refuses to stop for running work leaves
-  everything as it was, and `--unpin` retries it after 2 seconds, then twice
-  as long each time up to 30, for `--wait` (10 minutes by default). Still
-  busy then, it says nothing changed and exits 3. Without a service daemon
-  only the file changes, and the settings apply when the daemon starts. A
-  run whose result conflicts with a pin prints the proposal. When an earlier
-  setup wrote that pin, it offers the removal at a terminal or applies it
-  with `--yes`; a pin you chose stays for `quip settings edit`.
+  everything as it was, and so does a running capacity probe, which the
+  transaction's stop would cancel: `--unpin` asks the daemon for its probe
+  run first and sends no stop while one runs. It retries after 2 seconds,
+  then twice as long each time up to 30, for `--wait` (10 minutes by
+  default). Still busy then, it says nothing changed and exits 3; Ctrl-C
+  while it waits to retry stops it with nothing changed and exits 130.
+  Without a service daemon only the file changes, and the settings apply
+  when the daemon starts. A run whose result conflicts with a pin prints the
+  proposal. When an earlier setup wrote that pin, it offers the removal at a
+  terminal, where Ctrl-C answers no, or applies it with `--yes`; without a
+  terminal it names `quip probe --unpin --yes`. A pin you chose stays for
+  `quip settings edit`.
 - Output. At a terminal a spinner shows the step and ETA and keeps each step
   the run moved on from as a line. The progress does not say how a step
   ended, so the line has no outcome: a size the backend rejected is followed
@@ -1046,15 +1057,20 @@ that starts once no turn runs and no inference is active, and shows its
 progress on standard error as `quip probe` does. Ctrl-C cancels the probe
 alone: setup still ends normally, with the conservative limit and `quip probe`
 to measure later; a second Ctrl-C stops waiting while the daemon finishes
-the cancel. A probe the daemon refuses or that fails leaves setup successful
+the cancel. A press while setup still connects starts no probe, and one
+while it asks the daemon to start cancels the probe as soon as it runs.
+A probe the daemon refuses or that fails leaves setup successful
 with the same advice. `--skip-probe` starts no probe and says which limit
 applies until one runs, and `--reprobe` measures even when a measurement
 applies. When a measurement applies and the saved settings keep a pin an
 earlier setup wrote (a managed llama.cpp `context_tokens` of 8,192 or 32,768
 or one equal to the measurement, or a Mac's `instances = 1` when the
 measurement recommends more), setup names it and asks at a terminal whether
-to remove it through the settings transaction; elsewhere it prints `quip
-probe --unpin`.
+to remove it through the settings transaction, retrying a busy daemon as
+`quip probe --unpin --yes` does. Ctrl-C at the question answers no, and
+Ctrl-C during the retry stops it with nothing changed; setup still ends
+normally. Elsewhere it prints `quip probe --unpin` at a terminal, or `quip
+probe --unpin --yes`.
 `quip setup --model qwen4-standard` chooses that model for activation. A rerun
 uses the saved model and verifies existing files. If the default model
 directory is absent, setup looks for the same pinned model in qwen-pi and can
@@ -1094,7 +1110,10 @@ eligible but too busy to hold the model now is a notice, not a refusal: setup
 continues and the probe waits for the memory. Only Q3_K_M has download pins,
 so it is the tier the plan chooses. `--allow-unqualified-gpu` (with
 `--linux-candidate`) accepts an NVIDIA GPU that meets every requirement but is
-not a qualified model, and saves that choice (see the settings above).
+not a qualified model, and saves that choice (see the settings above). When
+setup refuses such a GPU, the refusal ends with `To use the NVIDIA RTX 6000
+Ada Generation anyway, pass --allow-unqualified-gpu; its measurements will
+say the GPU is unqualified.`
 
 On Linux, setup also reads the header of each verified GGUF weights file, after
 hashing it and again when a rerun reuses it. It refuses weights whose
