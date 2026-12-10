@@ -157,8 +157,75 @@ fn the_vram_records_key_ignores_only_the_context_and_output_sizes() {
         preset_digest(|_, gpu| gpu.uuid = "GPU-other".into()),
         preset_digest(|_, gpu| gpu.driver = "590.1".into()),
         preset_digest(|config, _| config.model_id = "other-model".into()),
+        // Another quantization tier under the same file names.
+        preset_digest(|config, _| config.placement.gpu_bytes -= 1),
+        preset_digest(|config, _| config.placement.host_bytes += 1),
+        preset_digest(|config, _| config.placement.projector_bytes -= 1),
+        // A weights or projector file replaced under the same name.
+        preset_digest(|config, _| {
+            fs::write(&config.weights, b"GGUF\x03 a different file").unwrap();
+        }),
+        preset_digest(|config, _| {
+            fs::write(&config.projector, b"GGUF\x03 a smaller projector").unwrap();
+        }),
+        preset_digest(|config, _| {
+            let renamed = config.projector.with_file_name("projector-q8.gguf");
+            fs::rename(&config.projector, &renamed).unwrap();
+            config.projector = renamed;
+        }),
     ] {
         assert_ne!(base, changed);
+    }
+}
+
+#[test]
+fn the_vram_records_key_covers_the_runtime_keys_router_arguments_and_placement() {
+    let base = PresetKey {
+        backend: "fixture-backend",
+        device: Some(("GPU-00000001-2345-6789-abcd-ef0123456789", "580.95.05")),
+        model: "version = 1\n[local-qwen4]\nmodel = weights/model.gguf\nmmproj = projector.gguf\n",
+        runtime: "sleep-idle-seconds = -1\ndevice = CUDA0\nn-gpu-layers = all\nfit = off\n",
+        router_arguments: &ROUTER_ARGUMENTS,
+        placement: WeightPlacement {
+            gpu_bytes: 17_157_345_792,
+            host_bytes: 12_071_609_728,
+            projector_bytes: 899_263_424,
+        },
+        files: [("model.gguf", 29_715_747_712), ("mmproj.gguf", 899_283_680)],
+    };
+    let digest = base.digest();
+    assert_eq!(digest.len(), 64);
+    let fewer_arguments = &ROUTER_ARGUMENTS[..ROUTER_ARGUMENTS.len() - 2];
+    let runtime =
+        "sleep-idle-seconds = -1\ndevice = CUDA0\nn-gpu-layers = all\nfit-target = 1024\n";
+    let changed = [
+        PresetKey { runtime, ..base },
+        PresetKey {
+            router_arguments: fewer_arguments,
+            ..base
+        },
+        PresetKey {
+            device: None,
+            ..base
+        },
+        PresetKey {
+            placement: WeightPlacement {
+                projector_bytes: 1,
+                ..base.placement
+            },
+            ..base
+        },
+        PresetKey {
+            files: [("model.gguf", 29_715_747_712), ("mmproj.gguf", 1)],
+            ..base
+        },
+        PresetKey {
+            files: [("model.gguf", 29_715_747_712), ("other.gguf", 899_283_680)],
+            ..base
+        },
+    ];
+    for key in changed {
+        assert_ne!(key.digest(), digest);
     }
 }
 

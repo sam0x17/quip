@@ -565,7 +565,7 @@ impl LlamaConfig {
         let lease = engine_lease(&lease_directory)?;
 
         symlink(parent, root.join("weights"))?;
-        symlink(projector, root.join("projector.gguf"))?;
+        symlink(&projector, root.join("projector.gguf"))?;
         // Every layer goes to the GPU and llama.cpp's fit logic stays off, so
         // a model and context that do not fit fail to load instead of moving
         // tensors to the CPU without a report. Placement is still checked
@@ -589,15 +589,23 @@ impl LlamaConfig {
             format!("sleep-idle-seconds = -1\nlazy-mode = auto\nspec-type = none\n{compute}");
         let preset = format!("{model}{limits}{runtime}");
         private_file(&root.join("models.ini"))?.write_all(preset.as_bytes())?;
-        let preset_digest = vram::digest(&[
-            "quip-llama-preset-v1",
-            &self.backend,
-            device.map_or("cpu", |device| &device.uuid),
-            device.map_or("", |device| &device.driver),
-            &model,
-            &runtime,
-            &ROUTER_ARGUMENTS.join(" "),
-        ]);
+        let projector_name = projector
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(LlamaError::Invalid("invalid llama.cpp projector filename"))?;
+        let preset_digest = PresetKey {
+            backend: &self.backend,
+            device: device.map(|device| (device.uuid.as_str(), device.driver.as_str())),
+            model: &model,
+            runtime: &runtime,
+            router_arguments: &ROUTER_ARGUMENTS,
+            placement: self.placement,
+            files: [
+                (weight_name, weights.metadata()?.len()),
+                (projector_name, projector.metadata()?.len()),
+            ],
+        }
+        .digest();
         let mut entropy = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
         let key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -633,6 +641,50 @@ impl LlamaConfig {
             lease_directory,
             preset_digest,
         })
+    }
+}
+
+/// Everything apart from the context and output sizes that changes what the
+/// worker allocates, which keys the VRAM records.
+struct PresetKey<'a> {
+    backend: &'a str,
+    /// The GPU's UUID and driver version, or `None` for the CPU profile.
+    device: Option<(&'a str, &'a str)>,
+    /// The preset's model section, which names the weights file.
+    model: &'a str,
+    /// The preset's placement and runtime keys.
+    runtime: &'a str,
+    router_arguments: &'a [&'a str],
+    /// Where full offload puts the pinned weights and projector.
+    placement: WeightPlacement,
+    /// The weights and projector files by name and length, so a record never
+    /// outlives a file replaced under the same name.
+    files: [(&'a str, u64); 2],
+}
+
+impl PresetKey<'_> {
+    fn digest(&self) -> String {
+        let placement = format!(
+            "{} {} {}",
+            self.placement.gpu_bytes, self.placement.host_bytes, self.placement.projector_bytes
+        );
+        let files = self
+            .files
+            .iter()
+            .map(|(name, length)| format!("{name} {length}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        vram::digest(&[
+            "quip-llama-preset-v2",
+            self.backend,
+            self.device.map_or("cpu", |(uuid, _)| uuid),
+            self.device.map_or("", |(_, driver)| driver),
+            self.model,
+            self.runtime,
+            &self.router_arguments.join(" "),
+            &placement,
+            &files,
+        ])
     }
 }
 
