@@ -505,6 +505,37 @@ where
         Ok(points)
     }
 
+    /// Ask the calibration sizes of an earlier run again, largest first,
+    /// and return the first that passes in this run.
+    async fn calibrate_again(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+        points: &[CalibrationPoint],
+    ) -> Result<u64, End> {
+        let mut sizes: Vec<u64> = points.iter().map(|point| point.prompt_tokens).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        sizes.dedup();
+        for tokens in sizes {
+            self.progress(
+                cx,
+                format!("Calibrating at {} tokens again", grouped(tokens)),
+                None,
+            );
+            if let Asked::Passed { .. } = self
+                .ask(stepper, cx, ProbeStepKind::Calibrate, tokens, tokens)
+                .await?
+            {
+                return Ok(tokens);
+            }
+        }
+        Err(End::Failed(
+            "no validation passed, and no calibration size of an earlier run passed again, so \
+             the probe has nothing to stand on"
+                .into(),
+        ))
+    }
+
     async fn run(
         &mut self,
         stepper: &Stepper<S>,
@@ -555,6 +586,7 @@ where
             .as_ref()
             .filter(|measurements| measurements.calibrations.len() >= 2)
             .map(|measurements| measurements.calibrations.clone());
+        let reused_calibrations = reused.is_some();
         let points = match reused {
             Some(points) => {
                 self.progress += MAC_CALIBRATION_TOKENS.len() as u32;
@@ -636,13 +668,20 @@ where
             let this = &*self;
             search.record(validation, |up| budget.allows(this.validation_time(up)));
         }
-        let result = if out_of_time {
+        let mut result = if out_of_time {
             let mut result = search.validated().ok_or(End::OutOfTime)?;
             result.limited_by = format!("the probe's hard time budget ({})", result.limited_by);
             result
         } else {
             search.result()
         };
+        // A validation is never reused across runs (design section 5.8),
+        // and neither is a calibration standing in for one: with nothing
+        // validated, the earlier run's calibrations are asked again.
+        if reused_calibrations && !result.validated {
+            let calibrated = self.calibrate_again(stepper, cx, &points).await?;
+            result = search.fallback(calibrated);
+        }
 
         let mut alternatives =
             planned(measured(resident_bytes / u64::from(instances))).alternatives;

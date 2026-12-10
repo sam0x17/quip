@@ -303,31 +303,39 @@ impl MacSearch {
     /// The result once the search is done: the largest validated context,
     /// or else the largest calibration that passed.
     pub fn result(&self) -> MacResult {
-        match self.passed {
-            Some(context) => MacResult {
-                context_tokens: context,
-                validated: true,
-                limited_by: self.reason(context),
-            },
-            None => MacResult {
-                context_tokens: self.inputs.calibrated,
-                validated: false,
-                limited_by: if self.validations == 0 {
-                    format!(
-                        "the memory budget: the prediction of {} tokens is not above the {}-token \
-                         calibration",
-                        grouped(self.predicted),
-                        grouped(self.inputs.calibrated)
-                    )
-                } else {
-                    format!(
-                        "validation failures: {} validations failed, so the {}-token calibration \
-                         stands",
-                        self.validations,
-                        grouped(self.inputs.calibrated)
-                    )
-                },
-            },
+        self.validated()
+            .unwrap_or_else(|| self.fallback(self.inputs.calibrated))
+    }
+
+    /// The result with nothing validated, standing on the calibration of
+    /// `calibrated` tokens, such as a smaller one than the search started
+    /// from when a run asked an earlier run's calibrations again.
+    pub fn fallback(&self, calibrated: u64) -> MacResult {
+        let limited_by = if self.validations == 0 {
+            let mut limited_by = format!(
+                "the memory budget: the prediction of {} tokens is not above the {}-token \
+                 calibration",
+                grouped(self.predicted),
+                grouped(self.inputs.calibrated)
+            );
+            if calibrated != self.inputs.calibrated {
+                limited_by.push_str(&format!(
+                    ", and the {}-token calibration stands",
+                    grouped(calibrated)
+                ));
+            }
+            limited_by
+        } else {
+            format!(
+                "validation failures: {} validations failed, so the {}-token calibration stands",
+                self.validations,
+                grouped(calibrated)
+            )
+        };
+        MacResult {
+            context_tokens: calibrated,
+            validated: false,
+            limited_by,
         }
     }
 

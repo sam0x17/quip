@@ -2288,6 +2288,111 @@ async fn a_rerun_continues_from_the_calibrations_in_the_run_record() {
     assert_eq!(lock(&probe.world).asks.len(), 3);
 }
 
+/// A validation is never reused across runs: with calibrations from an
+/// earlier run and every validation failing, the fallback stands only on a
+/// calibration size this run asked again.
+#[tokio::test]
+async fn reused_calibrations_stand_after_failed_validations_only_once_asked_again() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    for (abort_above, expected) in [(Some(32_768), Some(32_768)), (Some(16_384), None)] {
+        let (_root, state) = state();
+        let previous = previous_receipt(&state, &target);
+        let cancel = ProbeCancel::new();
+        let mut probe = mac_probe(
+            MacScript {
+                ask_twists: vec![(
+                    2,
+                    Twist {
+                        cancel: true,
+                        slow: None,
+                    },
+                )],
+                ..MacScript::default()
+            },
+            InstancePolicy::Automatic { max: 1 },
+            false,
+        );
+        lock(&probe.world).cancel = cancel.clone();
+        let first = probe_run(
+            &state,
+            Production::default(),
+            request("first", target.clone()),
+            &mut probe.measurement,
+            Some(cancel),
+        )
+        .await;
+        assert_eq!(first.outcome.phase, ProbePhase::Cancelled);
+
+        // The host is busier now: every request above `abort_above` breaks
+        // the memory contract.
+        let mut probe = mac_probe(
+            MacScript {
+                abort_above,
+                ..MacScript::default()
+            },
+            InstancePolicy::Automatic { max: 1 },
+            false,
+        );
+        let second = probe_run(
+            &state,
+            Production::default(),
+            request("second", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let asks = lock(&probe.world).asks.clone();
+        let failed = [581_632, step_down(581_632), step_down(step_down(581_632))]
+            .map(|context| context - VALIDATION_MARGIN_TOKENS);
+        assert_eq!(asks[..3], failed, "{asks:?}");
+        // The calibration sizes again, largest first, until one passes.
+        match expected {
+            Some(context) => {
+                assert_eq!(asks[3..], [131_072, 32_768]);
+                assert_eq!(
+                    second.outcome.phase,
+                    ProbePhase::Applied,
+                    "{:?}",
+                    second.outcome
+                );
+                let receipt = applied_receipt(&state, &target, 1);
+                assert_eq!(receipt.context_tokens, context);
+                assert!(
+                    receipt
+                        .method
+                        .contains("calibrated 32768 after failed validations"),
+                    "{}",
+                    receipt.method
+                );
+                let report = read_report(&state, "omlx", "qwen4-abliterated")
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    report
+                        .decision
+                        .limited_by
+                        .contains("the 32,768-token calibration stands"),
+                    "{}",
+                    report.decision.limited_by
+                );
+                assert_eq!(
+                    steps(&second.outcome, &state, ProbeStepKind::Calibrate)
+                        .last()
+                        .map(|(_, outcome)| *outcome),
+                    Some(ProbeStepOutcome::Passed)
+                );
+            }
+            None => {
+                assert_eq!(asks[3..], [131_072, 32_768]);
+                assert_eq!(second.outcome.phase, ProbePhase::Failed);
+                let detail = second.outcome.detail.unwrap();
+                assert!(detail.contains("no validation passed"), "{detail}");
+                assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+            }
+        }
+    }
+}
+
 fn recorded_run(
     phase: ProbePhase,
     previous: Option<CapacityReceipt>,
