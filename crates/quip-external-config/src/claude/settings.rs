@@ -11,8 +11,8 @@
 //! `availableModels`, `apiKeyHelper` or `env` drops the whole file. Other
 //! keys are lenient: Quip drops a wrong-typed value and reports it. An `env`
 //! value that is not a string becomes the string Node's `process.env` makes
-//! of it ([`JsString`]), as in Claude Code; one that is null, an object or an
-//! array is also reported. When a key appears twice, the last one wins, as
+//! of it (JavaScript's `String(value)`), as in Claude Code; one that is null,
+//! an object or an array is also reported. When a key appears twice, the last one wins, as
 //! in JavaScript.
 
 use crate::{
