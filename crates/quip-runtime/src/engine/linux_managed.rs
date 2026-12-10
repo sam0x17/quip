@@ -693,8 +693,20 @@ mod tests {
             "{arguments}"
         );
         assert!(arguments.contains("--no-models-autoload\n"));
+        // The router started at the test runner's priority. Under
+        // `nice -n 19` it inherits 19 and the check below cannot fail.
+        let runner = rustix::process::getpriority_process(None).unwrap();
+        if runner >= super::llama::PROBE_NICE {
+            eprintln!(
+                "the tests run at nice {runner}, so the probe router's nice 19 is inherited and \
+                 this check cannot see the change"
+            );
+        }
         let group = rustix::process::Pid::from_raw(router.pid() as i32).unwrap();
-        assert_eq!(rustix::process::getpriority_pgrp(Some(group)).unwrap(), 19);
+        assert_eq!(
+            rustix::process::getpriority_pgrp(Some(group)).unwrap(),
+            super::llama::PROBE_NICE
+        );
 
         // Neither a second probe router nor production can start beside the
         // probe router.

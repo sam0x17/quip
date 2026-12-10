@@ -156,10 +156,13 @@ fn the_probe_preset_digest_is_not_production_s() {
 }
 
 /// The router's priority reaches every process of its group, including a
-/// child it started before the change.
+/// child it started before the change. Children start at the test runner's
+/// own priority; under `nice -n 19` the change cannot be seen, and the test
+/// says so instead of failing.
 #[test]
 fn the_probe_router_s_process_group_runs_at_nice_19() {
     use std::{io::BufRead, os::unix::process::CommandExt, process::Stdio};
+    let runner = rustix::process::getpriority_process(None).unwrap();
     let mut router = std::process::Command::new("/bin/sh")
         .args(["-c", "sleep 30 & echo $!; wait"])
         .process_group(0)
@@ -172,7 +175,16 @@ fn the_probe_router_s_process_group_runs_at_nice_19() {
         .unwrap();
     let worker = Pid::from_raw(line.trim().parse().unwrap()).unwrap();
     let group = Pid::from_raw(router.id() as i32).unwrap();
-    assert!(rustix::process::getpriority_process(Some(worker)).unwrap() < PROBE_NICE);
+    assert_eq!(
+        rustix::process::getpriority_process(Some(worker)).unwrap(),
+        runner
+    );
+    if runner >= PROBE_NICE {
+        eprintln!(
+            "the tests run at nice {runner}, so lowering the group to {PROBE_NICE} changes nothing \
+             this test can see"
+        );
+    }
 
     lower_priority(router.id()).unwrap();
 
