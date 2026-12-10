@@ -3,6 +3,12 @@
 //! The crate's build script reads the commit from the checkout's Git files,
 //! or from `QUIP_BUILD_COMMIT` when a packager sets it. Capacity reports and
 //! receipt methods record this identity so a measurement names its build.
+//!
+//! The identity names the checked-out commit only. It has no marker for
+//! uncommitted changes, which the build script cannot see without running
+//! `git`, so a binary built from a modified tree names the commit its
+//! changes started from. Commit before building a binary whose measurements
+//! should name their source.
 
 #[cfg(test)]
 mod git_head;
@@ -221,5 +227,35 @@ mod tests {
                 .starts_with(&format!("quip {} (", env!("CARGO_PKG_VERSION")))
         );
         assert!(identity.commit().is_none_or(|commit| !commit.is_empty()));
+    }
+
+    /// The real build script found this checkout's commit. Packaged sources
+    /// have no `.git`, and a packager's `QUIP_BUILD_COMMIT` replaces the
+    /// checkout, so neither is checked here.
+    #[test]
+    fn this_checkout_names_the_commit_the_build_script_read() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dot_git = manifest.join("../../.git");
+        if option_env!("QUIP_BUILD_COMMIT").is_some_and(|value| !value.trim().is_empty())
+            || !dot_git.exists()
+        {
+            return;
+        }
+        let found = detect(manifest, None).unwrap().commit;
+        assert_eq!(build_identity().commit(), found.as_deref());
+        // A checkout whose Git directory is readable names a commit. A linked
+        // worktree mounted without its main checkout, as in a container,
+        // cannot.
+        let git_dir = if dot_git.is_dir() {
+            Some(dot_git)
+        } else {
+            fs::read_to_string(&dot_git).ok().and_then(|text| {
+                let target = text.trim().strip_prefix("gitdir:")?.trim().to_owned();
+                Some(manifest.join("../..").join(target))
+            })
+        };
+        if git_dir.is_some_and(|directory| directory.join("HEAD").is_file()) {
+            assert!(found.is_some(), "the checkout's commit was not found");
+        }
     }
 }
