@@ -5,11 +5,13 @@ mod extensions;
 pub(crate) mod filesystem;
 mod mcp;
 mod store;
+mod tables;
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use mcp::{McpServerSettings, McpSettings};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
+pub use tables::{AgentTables, AgentsRead};
 
 use crate::{AgentSettings, ExecutionConfig};
 use quip_models::EndpointConfig;

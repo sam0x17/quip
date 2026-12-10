@@ -1,4 +1,5 @@
 use super::*;
+use crate::Settings;
 use quip_types::{AgentPermissions, RunId};
 
 /// A shell extension that speaks just enough of the wire format.

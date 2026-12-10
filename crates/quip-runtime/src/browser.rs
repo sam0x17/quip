@@ -1,4 +1,6 @@
-use crate::{Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore};
+use crate::{
+    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, settings::AgentsRead,
+};
 use quip_agent::executor::{BrowserFuture, BrowserTools};
 use quip_tools::{
     ToolError, ToolResult,
@@ -31,7 +33,6 @@ pub(crate) struct Browsers {
 struct Shared {
     config: LightpandaConfig,
     settings: SettingsStore,
-    settings_optional: bool,
     agents_from_settings: bool,
     catalog: OnceCell<Vec<ToolDefinition>>,
 }
@@ -48,11 +49,10 @@ impl Browsers {
             ));
         }
         let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
-        let settings_optional = match settings.load() {
-            Ok(_) => false,
-            Err(SettingsError::Missing) => true,
+        match settings.load() {
+            Ok(_) | Err(SettingsError::Missing) => {}
             Err(error) => return Err(settings_error(error)),
-        };
+        }
         if let Ok(executable) = config.executable.canonicalize() {
             config.executable = executable;
         }
@@ -60,7 +60,6 @@ impl Browsers {
             shared: Arc::new(Shared {
                 config,
                 settings,
-                settings_optional,
                 agents_from_settings,
                 catalog: OnceCell::new(),
             }),
@@ -125,14 +124,17 @@ impl Browsers {
 }
 
 impl Shared {
+    /// Reads only the Lightpanda switch and the agent permissions, so a
+    /// problem elsewhere in the file leaves the browser as it was. No file
+    /// means the defaults, which enable it.
     fn enabled(&self) -> bool {
-        match self.settings.load() {
-            Ok(snapshot) => {
-                snapshot.settings.lightpanda
-                    && (!self.agents_from_settings || snapshot.settings.agents.permissions.browser)
+        match self.settings.load_agents() {
+            AgentsRead::Ready { tables, .. } => {
+                tables.lightpanda == Some(true)
+                    && (!self.agents_from_settings || tables.agents.permissions.browser)
             }
-            Err(SettingsError::Missing) => self.settings_optional,
-            Err(_) => false,
+            AgentsRead::Missing => true,
+            AgentsRead::Held(_) => false,
         }
     }
 }

@@ -1,5 +1,6 @@
 use crate::{
-    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, settings::McpServerSettings,
+    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
+    settings::{AgentsRead, McpServerSettings},
 };
 use quip_agent::executor::{ExternalToolFuture, ExternalTools};
 use quip_tools::{
@@ -241,21 +242,31 @@ impl TurnTools {
         Some(self.chat.get_or_init(|| chat))
     }
 
+    /// Whether the agent permissions allow MCP tools, which need full access.
+    fn allowed(&self) -> bool {
+        !self.agents_from_settings
+            || match self.settings.load_agents() {
+                AgentsRead::Ready { tables, .. } => {
+                    tables.agents.permissions == quip_types::AgentPermissions::FULL
+                }
+                AgentsRead::Missing => true,
+                AgentsRead::Held(_) => false,
+            }
+    }
+
     fn permission_matches(
         &self,
         name: &str,
         settings: &McpServerSettings,
         endpoint: &McpEndpoint,
     ) -> bool {
-        let Ok(snapshot) = self.settings.load() else {
-            return false;
-        };
-        if self.agents_from_settings
-            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
-        {
+        if !self.allowed() {
             return false;
         }
-        snapshot.settings.mcp.servers.get(name).is_some_and(|live| {
+        let Ok(servers) = load_servers(&self.settings) else {
+            return false;
+        };
+        servers.get(name).is_some_and(|live| {
             live.enabled()
                 && live == settings
                 && live
@@ -452,16 +463,11 @@ impl ExternalTools for TurnTools {
 
     /// The enabled servers' settings, while this chat may use them.
     fn revision(&self) -> Option<u64> {
-        let snapshot = self.settings.load().ok()?;
-        if self.agents_from_settings
-            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
-        {
+        if !self.allowed() {
             return None;
         }
-        let enabled: Vec<_> = snapshot
-            .settings
-            .mcp
-            .servers
+        let servers = load_servers(&self.settings).ok()?;
+        let enabled: Vec<_> = servers
             .iter()
             .filter(|(_, server)| server.enabled())
             .collect();
@@ -474,12 +480,10 @@ impl ExternalTools for TurnTools {
     }
 }
 
+/// Reads only `[mcp]`, so a problem elsewhere in the file leaves the
+/// servers as they are.
 fn load_servers(settings: &SettingsStore) -> std::result::Result<ServerSettings, SettingsError> {
-    match settings.load() {
-        Ok(snapshot) => Ok(snapshot.settings.mcp.servers),
-        Err(SettingsError::Missing) => Ok(BTreeMap::new()),
-        Err(error) => Err(error),
-    }
+    settings.load_mcp().map(|mcp| mcp.servers)
 }
 
 fn refusal(message: impl Into<String>) -> std::result::Result<ToolResult, ToolError> {

@@ -12,8 +12,8 @@
 //! response is lost after dispatch becomes `outcome_unknown`.
 
 use crate::{
-    Result, RuntimeError, RuntimePaths, Settings, SettingsError, SettingsStore,
-    settings::ExtensionSettings,
+    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
+    settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
 };
 use quip_agent::executor::{ExternalToolFuture, ExternalTools};
 use quip_tools::{
@@ -68,9 +68,8 @@ pub(crate) struct DiscoveredExtension {
 
 /// Every extension definition visible to chats, in name order. Only global
 /// settings are read; project-scoped definitions are not discovered yet.
-pub(crate) fn discover(settings: &Settings) -> Vec<DiscoveredExtension> {
-    settings
-        .extensions
+pub(crate) fn discover(extensions: &ExtensionsSettings) -> Vec<DiscoveredExtension> {
+    extensions
         .iter()
         .map(|(name, settings)| DiscoveredExtension {
             name: name.clone(),
@@ -89,11 +88,23 @@ pub(crate) fn may_launch(extension: &DiscoveredExtension) -> bool {
     }
 }
 
+/// Reads only `[extensions]`, so a problem elsewhere in the file leaves
+/// them as they are.
 fn load(settings: &SettingsStore) -> std::result::Result<Vec<DiscoveredExtension>, SettingsError> {
-    match settings.load() {
-        Ok(snapshot) => Ok(discover(&snapshot.settings)),
-        Err(SettingsError::Missing) => Ok(Vec::new()),
-        Err(error) => Err(error),
+    settings
+        .load_extensions()
+        .map(|extensions| discover(&extensions))
+}
+
+/// Whether the agent permissions allow extension tools and commands, which
+/// need full access.
+fn allowed(settings: &SettingsStore) -> bool {
+    match settings.load_agents() {
+        AgentsRead::Ready { tables, .. } => {
+            tables.agents.permissions == quip_types::AgentPermissions::FULL
+        }
+        AgentsRead::Missing => true,
+        AgentsRead::Held(_) => false,
     }
 }
 
@@ -611,13 +622,11 @@ impl ChatScope {
     /// The tools' revision for [`ExternalTools::revision`]: the extensions
     /// that may launch, while this chat may use them.
     fn revision(&self) -> Option<u64> {
-        let snapshot = self.settings.load().ok()?;
-        if self.agents_from_settings
-            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
-        {
+        if self.agents_from_settings && !allowed(&self.settings) {
             return None;
         }
-        let launchable: Vec<_> = discover(&snapshot.settings)
+        let launchable: Vec<_> = load(&self.settings)
+            .ok()?
             .into_iter()
             .filter(may_launch)
             .collect();
@@ -630,19 +639,17 @@ impl ChatScope {
     }
 
     fn access(&self, name: &str) -> Access {
-        let Ok(snapshot) = self.settings.load() else {
+        let Ok(extensions) = load(&self.settings) else {
             return Access::Unavailable;
         };
-        let Some(extension) = discover(&snapshot.settings)
+        let Some(extension) = extensions
             .into_iter()
             .find(|extension| extension.name == name)
             .filter(may_launch)
         else {
             return Access::Unavailable;
         };
-        if self.agents_from_settings
-            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
-        {
+        if self.agents_from_settings && !allowed(&self.settings) {
             return Access::Restricted;
         }
         Access::Allowed(extension)

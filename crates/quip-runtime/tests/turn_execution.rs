@@ -40,6 +40,8 @@ mod mcp;
 mod permissions_live;
 #[path = "turn_execution/resources.rs"]
 mod resources;
+#[path = "turn_execution/settings_reads.rs"]
+mod settings_reads;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)

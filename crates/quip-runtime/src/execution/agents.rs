@@ -10,7 +10,7 @@ use quip_agent::executor::{
 use quip_store::{AgentActor, AgentPolicy, Store, StoreError};
 use quip_tools::ToolResult;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::PoisonError;
 use tokio::sync::{Mutex, Notify};
 
 const PAGE: u32 = 32;
@@ -20,7 +20,8 @@ pub(super) struct Coordination {
     model: String,
     initial_settings: AgentSettings,
     saved_settings: Option<crate::SettingsStore>,
-    settings_seen: AtomicBool,
+    /// The agent settings last read, the startup settings before the first.
+    last_read: std::sync::Mutex<AgentSettings>,
     blobs: Arc<BlobStore>,
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
@@ -40,16 +41,13 @@ impl Coordination {
             .then(|| crate::SettingsStore::open(&paths.config))
             .transpose()
             .map_err(|error| RuntimeError::State(error.to_string()))?;
-        let settings_seen = saved_settings
-            .as_ref()
-            .is_some_and(|store| !matches!(store.load(), Err(crate::SettingsError::Missing)));
         Ok(Self {
             workspaces: workspace::Workspaces::new(&paths.state, journal.clone(), tools),
             journal,
             model: config.provider.profile().model.clone(),
             initial_settings: config.agents,
             saved_settings,
-            settings_seen: AtomicBool::new(settings_seen),
+            last_read: std::sync::Mutex::new(config.agents),
             blobs,
             signal: Arc::new(Notify::new()),
             spawn_lock: Mutex::new(()),
@@ -57,28 +55,38 @@ impl Coordination {
     }
 
     pub(super) fn settings(&self) -> AgentSettings {
-        let Some(store) = &self.saved_settings else {
-            return self.initial_settings;
-        };
-        match store.load() {
-            Ok(snapshot) => {
-                self.settings_seen.store(true, Ordering::Relaxed);
-                snapshot.settings.agents
-            }
-            Err(crate::SettingsError::Missing) if !self.settings_seen.load(Ordering::Relaxed) => {
-                self.initial_settings
-            }
-            // Once configured, a deleted or unreadable policy cannot grant tools.
-            Err(_) => AgentSettings {
-                permissions: AgentPermissions {
-                    files: AgentFileAccess::None,
-                    shell: false,
-                    browser: false,
-                    spawn: false,
-                },
-                ..self.initial_settings
+        // An unreadable policy cannot grant tools.
+        self.read_settings().unwrap_or_else(|_| AgentSettings {
+            permissions: AgentPermissions {
+                files: AgentFileAccess::None,
+                shell: false,
+                browser: false,
+                spawn: false,
             },
-        }
+            ..*self.last_read()
+        })
+    }
+
+    /// The agent settings in force, read from their own tables, or what in
+    /// the file cannot be read: keys or a line, never a value.
+    fn read_settings(&self) -> std::result::Result<AgentSettings, String> {
+        let Some(store) = &self.saved_settings else {
+            return Ok(self.initial_settings);
+        };
+        let settings = match store.load_agents() {
+            crate::settings::AgentsRead::Ready { tables, .. } => tables.agents,
+            // No file means the defaults, as `quip settings init` writes them.
+            crate::settings::AgentsRead::Missing => AgentSettings::default(),
+            crate::settings::AgentsRead::Held(keys) => return Err(keys),
+        };
+        *self.last_read() = settings;
+        Ok(settings)
+    }
+
+    fn last_read(&self) -> std::sync::MutexGuard<'_, AgentSettings> {
+        self.last_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn policy(&self, settings: AgentSettings) -> AgentPolicy {

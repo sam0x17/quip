@@ -32,6 +32,8 @@ pub struct SettingsStore {
 }
 
 struct StoreInner {
+    /// What the readers that run before each use last found.
+    recent: Mutex<super::tables::Recent>,
     requested: PathBuf,
     directory: Mutex<Option<Arc<Directory>>>,
 }
@@ -42,6 +44,7 @@ impl SettingsStore {
         let directory = Directory::open(&requested)?.map(Arc::new);
         Ok(Self {
             inner: Arc::new(StoreInner {
+                recent: Mutex::default(),
                 requested,
                 directory: Mutex::new(directory),
             }),
@@ -232,6 +235,22 @@ impl SettingsStore {
         let directory = Arc::new(directory);
         *pinned = Some(Arc::clone(&directory));
         Ok(directory)
+    }
+
+    pub(super) fn recent_state(&self) -> &Mutex<super::tables::Recent> {
+        &self.inner.recent
+    }
+
+    /// The bytes of `settings.toml`, or `None` when it is absent.
+    pub(super) fn read_settings(&self) -> SettingsResult<Option<Vec<u8>>> {
+        self.directory(false)?
+            .read(SETTINGS_FILE, MAX_SETTINGS_BYTES)
+    }
+
+    /// When a file in the settings directory was last created, removed or
+    /// renamed.
+    pub(super) fn directory_modified(&self) -> SettingsResult<std::time::SystemTime> {
+        self.directory(false)?.modified()
     }
 }
 

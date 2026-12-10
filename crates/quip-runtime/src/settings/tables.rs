@@ -1,0 +1,687 @@
+//! The tables a running daemon reads before each use, each on its own.
+//!
+//! The agent permissions, the Lightpanda switch, the MCP servers and the
+//! extensions are read again before every model request and tool call. A
+//! strict parse of the whole file would let an unrelated mistake, or a
+//! table that a newer Quip added, take all of them away in the middle of a
+//! turn. These readers parse only their own tables, and the agent reader
+//! also skips unknown keys inside `[agents]`, such as a newer Quip's
+//! `[agents.child_models]`.
+//!
+//! Each [`SettingsStore`] remembers what its readers last found. A file that
+//! disappears keeps its last contents in force until it has been gone for a
+//! second, the gap an editor leaves when it renames the original away before
+//! it writes the new file; after that, no file means the defaults. The
+//! directory's modification time tells how long it has been gone, so a
+//! reader that looks after a long pause sees the defaults at once. A file
+//! that a newer Quip saved keeps the last agent tables this build read in
+//! force.
+
+use super::{
+    ExtensionsSettings, McpSettings, SETTINGS_SCHEMA_VERSION, SettingsError, SettingsResult,
+    SettingsStore, unknown_setting,
+};
+use quip_types::AgentSettings;
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{
+    ops::Range,
+    sync::{Arc, PoisonError},
+    time::{Duration, Instant, SystemTime},
+};
+use toml_edit::{Document, DocumentMut, Item, Key, TableLike};
+
+/// How long a settings file that disappeared keeps its last contents in force.
+const VANISHED_GRACE: Duration = Duration::from_secs(1);
+/// The unknown keys one read of `[agents]` skips before it gives up.
+const MAX_SKIPPED_KEYS: usize = 64;
+
+/// The agent settings and the Lightpanda switch, as one read found them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentTables {
+    pub agents: AgentSettings,
+    /// The top-level `lightpanda` switch, or `None` when it is not a boolean.
+    pub lightpanda: Option<bool>,
+}
+
+impl Default for AgentTables {
+    fn default() -> Self {
+        Self {
+            agents: AgentSettings::default(),
+            lightpanda: Some(true),
+        }
+    }
+}
+
+/// What [`SettingsStore::load_agents`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentsRead {
+    /// These tables are in force. `newer` is the schema version of a file a
+    /// newer Quip saved; the tables are then the last ones this build read,
+    /// until the daemon restarts with that Quip.
+    Ready {
+        tables: AgentTables,
+        newer: Option<u32>,
+    },
+    /// There is no settings file, so the defaults are in force.
+    Missing,
+    /// The tables cannot be read, so nothing is in force until they can.
+    /// Names keys or a line number, never a value.
+    Held(String),
+}
+
+/// What [`SettingsStore`]'s readers last found.
+#[derive(Default)]
+pub(super) struct Recent {
+    /// The contents last read.
+    contents: Option<Arc<[u8]>>,
+    /// When a read first found the file missing since it was last read.
+    missing_since: Option<Instant>,
+    /// The agent tables last read from a file in this build's schema.
+    agents: Option<AgentTables>,
+}
+
+impl Recent {
+    /// The contents in force after a read of the file found `read`. A
+    /// missing file has been gone for at least `absent_for`, and for at
+    /// least as long as reads have found it missing.
+    fn contents(
+        &mut self,
+        read: SettingsResult<Option<Vec<u8>>>,
+        now: Instant,
+        absent_for: Duration,
+    ) -> SettingsResult<Option<Arc<[u8]>>> {
+        match read {
+            Ok(Some(bytes)) => {
+                self.missing_since = None;
+                let bytes: Arc<[u8]> = bytes.into();
+                self.contents = Some(bytes.clone());
+                Ok(Some(bytes))
+            }
+            Ok(None) | Err(SettingsError::Missing) => {
+                let since = *self.missing_since.get_or_insert(now);
+                if now.duration_since(since).max(absent_for) >= VANISHED_GRACE {
+                    self.contents = None;
+                }
+                Ok(self.contents.clone())
+            }
+            // Every retry raced a save: the file is changing, not unreadable.
+            Err(SettingsError::Conflict) if self.contents.is_some() => Ok(self.contents.clone()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn agents(
+        &mut self,
+        read: SettingsResult<Option<Vec<u8>>>,
+        now: Instant,
+        absent_for: Duration,
+    ) -> AgentsRead {
+        let contents = match self.contents(read, now, absent_for) {
+            Ok(Some(contents)) => contents,
+            Ok(None) => return AgentsRead::Missing,
+            Err(error) => return AgentsRead::Held(unreadable(&error)),
+        };
+        match parse_agents(&contents) {
+            Parsed::Tables(tables) => {
+                self.agents = Some(tables);
+                AgentsRead::Ready {
+                    tables,
+                    newer: None,
+                }
+            }
+            Parsed::Newer(version) => match self.agents {
+                Some(tables) => AgentsRead::Ready {
+                    tables,
+                    newer: Some(version),
+                },
+                None => AgentsRead::Held("saved by a newer Quip".into()),
+            },
+            Parsed::Unreadable(keys) => AgentsRead::Held(keys),
+        }
+    }
+}
+
+impl SettingsStore {
+    /// Reads `[agents]` and the top-level `lightpanda` switch on their own,
+    /// for checks that run before every model request and tool call. Unknown
+    /// keys and tables elsewhere in the file, or inside `[agents]`, are
+    /// skipped. A file that disappeared less than a second ago, or that a
+    /// newer Quip saved, leaves the last tables read in force.
+    pub fn load_agents(&self) -> AgentsRead {
+        let mut recent = self.recent();
+        let read = self.read_settings();
+        let absent_for = self.absent_for(&read);
+        recent.agents(read, Instant::now(), absent_for)
+    }
+
+    /// Reads and validates `[mcp]` on its own. No file means no servers.
+    pub fn load_mcp(&self) -> SettingsResult<McpSettings> {
+        let settings: McpSettings = self.read_table("mcp")?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Reads and validates `[extensions]` on its own. No file means none.
+    pub fn load_extensions(&self) -> SettingsResult<ExtensionsSettings> {
+        let settings: ExtensionsSettings = self.read_table("extensions")?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    fn read_table<T: DeserializeOwned + Default>(&self, name: &str) -> SettingsResult<T> {
+        let mut recent = self.recent();
+        let read = self.read_settings();
+        let absent_for = self.absent_for(&read);
+        match recent.contents(read, Instant::now(), absent_for)? {
+            Some(contents) => parse_table(&contents, name),
+            None => Ok(T::default()),
+        }
+    }
+
+    /// How long a file that `read` found missing has been gone at least:
+    /// since a file in the directory was last created, removed or renamed.
+    fn absent_for(&self, read: &SettingsResult<Option<Vec<u8>>>) -> Duration {
+        if !matches!(read, Ok(None) | Err(SettingsError::Missing)) {
+            return Duration::ZERO;
+        }
+        self.directory_modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .unwrap_or_default()
+    }
+
+    fn recent(&self) -> std::sync::MutexGuard<'_, Recent> {
+        self.recent_state()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What one parse of the agent tables found.
+enum Parsed {
+    Tables(AgentTables),
+    Newer(u32),
+    Unreadable(String),
+}
+
+#[derive(Deserialize)]
+struct AgentsOnly {
+    #[serde(default)]
+    agents: AgentSettings,
+}
+
+fn parse_agents(bytes: &[u8]) -> Parsed {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Parsed::Unreadable("not UTF-8".into());
+    };
+    let document = match Document::parse(text) {
+        Ok(document) => document,
+        Err(error) => return Parsed::Unreadable(syntax(text, error.span())),
+    };
+    match document
+        .get("schema_version")
+        .and_then(Item::as_integer)
+        .and_then(|version| u32::try_from(version).ok())
+    {
+        Some(SETTINGS_SCHEMA_VERSION) => {}
+        Some(newer) if newer > SETTINGS_SCHEMA_VERSION => return Parsed::Newer(newer),
+        Some(other) => {
+            return Parsed::Unreadable(format!("schema_version {other} is unsupported"));
+        }
+        None => return Parsed::Unreadable("schema_version is missing".into()),
+    }
+    let lightpanda = document.get("lightpanda").map_or(Some(true), Item::as_bool);
+    let agents = match read_agents(text.to_owned()) {
+        Ok(agents) => agents,
+        Err(keys) => return Parsed::Unreadable(keys),
+    };
+    if !agents.valid() {
+        let permissions = agents.permissions;
+        return Parsed::Unreadable(
+            if permissions.shell && permissions.files != quip_types::AgentFileAccess::ReadWrite {
+                "agents.permissions allow shell without file writes".into()
+            } else {
+                "agents limits are out of range".into()
+            },
+        );
+    }
+    Parsed::Tables(AgentTables { agents, lightpanda })
+}
+
+/// Deserializes `[agents]` from the whole document, which ignores other
+/// top-level keys, and removes each unknown key inside it that the
+/// deserializer names, until it reads.
+fn read_agents(mut text: String) -> Result<AgentSettings, String> {
+    for _ in 0..=MAX_SKIPPED_KEYS {
+        let error = match toml_edit::de::from_str::<AgentsOnly>(&text) {
+            Ok(only) => return Ok(only.agents),
+            Err(error) => error,
+        };
+        let path = error.span().and_then(|span| {
+            let document = Document::parse(text.as_str()).ok()?;
+            let mut path = Vec::new();
+            path_at(document.as_table(), &span, &mut path).then_some(path)
+        });
+        let unknown = unknown_setting(error.message());
+        match (&unknown, &path) {
+            (Some(name), Some(path))
+                if path.len() > 1 && path[0] == "agents" && path.last() == Some(name) =>
+            {
+                let mut editable: DocumentMut = text
+                    .parse()
+                    .map_err(|_| "agents could not be read".to_owned())?;
+                if !remove(editable.as_table_mut(), path) {
+                    return Err(format!("{} could not be skipped", path.join(".")));
+                }
+                text = editable.to_string();
+            }
+            _ => return Err(describe(error.message(), path)),
+        }
+    }
+    Err("agents has too many unknown keys".into())
+}
+
+/// Names what a deserializer error found wrong, by key, never by value.
+fn describe(message: &str, path: Option<Vec<String>>) -> String {
+    let path = path
+        .filter(|path| path.first().is_some_and(|first| first == "agents"))
+        .map_or_else(|| "agents".to_owned(), |path| path.join("."));
+    match message
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.split('`').next())
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }) {
+        Some(field) => format!("{path}.{field} is missing"),
+        None => format!("{path} is invalid"),
+    }
+}
+
+/// The path of the deepest key whose name is at `span`, or whose value
+/// covers it.
+fn path_at(table: &dyn TableLike, span: &Range<usize>, path: &mut Vec<String>) -> bool {
+    for (name, item) in table.iter() {
+        path.push(name.to_owned());
+        if table.key(name).and_then(Key::span).as_ref() == Some(span) {
+            return true;
+        }
+        if let Some(child) = item.as_table_like()
+            && path_at(child, span, path)
+        {
+            return true;
+        }
+        if item
+            .span()
+            .is_some_and(|value| value.start <= span.start && span.end <= value.end)
+        {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+fn remove(table: &mut dyn TableLike, path: &[String]) -> bool {
+    match path {
+        [leaf] => table.remove(leaf).is_some(),
+        [first, rest @ ..] => table
+            .get_mut(first)
+            .and_then(Item::as_table_like_mut)
+            .is_some_and(|child| remove(child, rest)),
+        [] => false,
+    }
+}
+
+/// Reads the top-level table `name` alone, as `T`.
+fn parse_table<T: DeserializeOwned + Default>(bytes: &[u8], name: &str) -> SettingsResult<T> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| SettingsError::Invalid("settings document must be UTF-8"))?;
+    let document: DocumentMut = text
+        .parse()
+        .map_err(|_| SettingsError::Invalid("malformed TOML document"))?;
+    let Some(item) = document.get(name) else {
+        return Ok(T::default());
+    };
+    let table = match item {
+        Item::Table(table) => table.clone(),
+        Item::Value(toml_edit::Value::InlineTable(table)) => table.clone().into_table(),
+        _ => {
+            return Err(SettingsError::Invalid(
+                "unknown fields or invalid field types",
+            ));
+        }
+    };
+    let mut root = DocumentMut::new();
+    *root.as_table_mut() = table;
+    toml_edit::de::from_document(root).map_err(|error| {
+        unknown_setting(error.message())
+            .map(SettingsError::UnknownSetting)
+            .unwrap_or(SettingsError::Invalid(
+                "unknown fields or invalid field types",
+            ))
+    })
+}
+
+fn syntax(text: &str, span: Option<Range<usize>>) -> String {
+    match span.and_then(|span| text.get(..span.start)) {
+        Some(before) => format!(
+            "invalid TOML at line {}",
+            before.bytes().filter(|byte| *byte == b'\n').count() + 1
+        ),
+        None => "invalid TOML".into(),
+    }
+}
+
+/// Why the file could not be read, without a path or a value.
+fn unreadable(error: &SettingsError) -> String {
+    match error {
+        SettingsError::Invalid(reason) => (*reason).to_owned(),
+        SettingsError::Conflict => "it changed during every read".into(),
+        SettingsError::Io(error) => format!("it cannot be read: {}", error.kind()),
+        _ => "it cannot be read".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::{AgentFileAccess, AgentPermissions};
+
+    const RESTRICTED: &str = "schema_version = 1\nrevision = 3\n\n[execution]\nmode = \"journal_only\"\n\n[agents.permissions]\nfiles = \"read\"\nshell = false\nbrowser = false\nspawn = true\n";
+
+    fn research() -> AgentPermissions {
+        AgentPermissions {
+            files: AgentFileAccess::Read,
+            shell: false,
+            browser: false,
+            spawn: true,
+        }
+    }
+
+    impl Recent {
+        /// A read in a directory that changed just now.
+        fn observe(&mut self, read: SettingsResult<Option<Vec<u8>>>, now: Instant) -> AgentsRead {
+            self.agents(read, now, Duration::ZERO)
+        }
+    }
+
+    fn agents(text: &str) -> AgentsRead {
+        Recent::default().observe(Ok(Some(text.as_bytes().to_vec())), Instant::now())
+    }
+
+    fn permissions(read: &AgentsRead) -> AgentPermissions {
+        match read {
+            AgentsRead::Ready { tables, .. } => tables.agents.permissions,
+            other => panic!("expected tables: {other:?}"),
+        }
+    }
+
+    fn held(read: AgentsRead) -> String {
+        match read {
+            AgentsRead::Held(keys) => keys,
+            other => panic!("expected a hold: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_keys_and_tables_elsewhere_leave_the_agent_tables_readable() {
+        let text = format!(
+            "future_switch = true\n{RESTRICTED}\n[future_table]\nanything = [1, 2]\n\n[mcp]\nnot_a_field = 3\n"
+        );
+        assert!(crate::Settings::from_toml(&text).is_err());
+        assert_eq!(permissions(&agents(&text)), research());
+    }
+
+    #[test]
+    fn unknown_keys_inside_agents_are_skipped_at_any_depth() {
+        // `network` lands in `[agents.permissions]`.
+        let text = format!(
+            "{RESTRICTED}network = true\n\n[agents]\nmax_depth = 3\nretry = 2\n\n[agents.child_models]\ndefault = \"other\"\nallowed = [\"a\"]\n"
+        );
+        let read = agents(&text);
+        assert_eq!(permissions(&read), research());
+        let AgentsRead::Ready { tables, newer } = read else {
+            unreachable!()
+        };
+        assert_eq!(tables.agents.max_depth.get(), 3);
+        assert_eq!(tables.lightpanda, Some(true));
+        assert_eq!(newer, None);
+        // The same through an inline table and dotted keys.
+        let inline = "schema_version = 1\nagents.permissions = { files = \"none\", shell = false, browser = true, spawn = false, extra = 1 }\nagents.child_models.default = \"x\"\n";
+        assert_eq!(
+            permissions(&agents(inline)),
+            AgentPermissions {
+                files: AgentFileAccess::None,
+                shell: false,
+                browser: true,
+                spawn: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_agents_table_means_the_defaults() {
+        let read = agents("schema_version = 1\nrevision = 0\nlightpanda = false\n");
+        assert_eq!(permissions(&read), AgentPermissions::FULL);
+        let AgentsRead::Ready { tables, .. } = read else {
+            unreachable!()
+        };
+        assert_eq!(tables.lightpanda, Some(false));
+        let wrong = agents("schema_version = 1\nlightpanda = \"yes\"\n");
+        let AgentsRead::Ready { tables, .. } = wrong else {
+            panic!("a wrong Lightpanda switch leaves the agents readable");
+        };
+        assert_eq!(tables.lightpanda, None);
+    }
+
+    #[test]
+    fn unreadable_agent_tables_hold_and_name_keys_or_lines_never_values() {
+        let secret = "sk-not-for-display";
+        assert_eq!(
+            held(agents(&format!(
+                "schema_version = 1\n[agents]\nmax_depth = \"{secret}\"\n"
+            ))),
+            "agents.max_depth is invalid"
+        );
+        assert_eq!(
+            held(agents(
+                "schema_version = 1\n[agents.permissions]\nfiles = \"read\"\nbrowser = true\nspawn = true\n"
+            )),
+            "agents.permissions.shell is missing"
+        );
+        assert_eq!(
+            held(agents(&format!(
+                "schema_version = 1\nrevision = 2\n\n[agents]\nmax_depth = 3\nkey = \"{secret}\n"
+            ))),
+            "invalid TOML at line 6"
+        );
+        assert_eq!(
+            held(agents(
+                "schema_version = 1\n[agents.permissions]\nfiles = \"read\"\nshell = true\nbrowser = true\nspawn = true\n"
+            )),
+            "agents.permissions allow shell without file writes"
+        );
+        assert_eq!(held(agents("revision = 1\n")), "schema_version is missing");
+        assert_eq!(
+            held(Recent::default().observe(Ok(Some(vec![0xff, 0xfe])), Instant::now())),
+            "not UTF-8"
+        );
+        assert_eq!(
+            held(agents("schema_version = 2\n")),
+            "saved by a newer Quip"
+        );
+    }
+
+    #[test]
+    fn a_newer_schema_keeps_the_last_tables_read() {
+        let mut recent = Recent::default();
+        let now = Instant::now();
+        let first = recent.observe(Ok(Some(RESTRICTED.as_bytes().to_vec())), now);
+        assert_eq!(permissions(&first), research());
+        let newer = recent.observe(
+            Ok(Some(
+                b"schema_version = 2\n[agents.permissions]\nmode = \"full\"\n".to_vec(),
+            )),
+            now,
+        );
+        assert_eq!(permissions(&newer), research());
+        assert!(matches!(newer, AgentsRead::Ready { newer: Some(2), .. }));
+    }
+
+    #[test]
+    fn a_vanished_file_keeps_its_contents_for_a_second_then_means_the_defaults() {
+        let mut recent = Recent::default();
+        let start = Instant::now();
+        recent.observe(Ok(Some(RESTRICTED.as_bytes().to_vec())), start);
+        let gone = start + Duration::from_millis(100);
+        assert_eq!(permissions(&recent.observe(Ok(None), gone)), research());
+        assert_eq!(
+            permissions(&recent.observe(
+                Ok(None),
+                gone + Duration::from_millis(900) - Duration::from_nanos(1)
+            )),
+            research()
+        );
+        // A rewrite within the second: its contents, and a fresh grace.
+        let back = gone + Duration::from_millis(500);
+        recent.observe(Ok(Some(RESTRICTED.as_bytes().to_vec())), back);
+        assert_eq!(
+            permissions(&recent.observe(Ok(None), back + Duration::from_millis(999))),
+            research()
+        );
+        assert_eq!(
+            recent.observe(Ok(None), back + Duration::from_millis(2_000)),
+            AgentsRead::Missing
+        );
+        assert_eq!(
+            recent.observe(
+                Err(SettingsError::Missing),
+                back + Duration::from_millis(2_100)
+            ),
+            AgentsRead::Missing
+        );
+        // A file never seen is missing at once.
+        assert_eq!(
+            Recent::default().observe(Ok(None), start),
+            AgentsRead::Missing
+        );
+        // So is one the directory says went away over a second ago, however
+        // recently it was last read.
+        let mut recent = Recent::default();
+        recent.observe(Ok(Some(RESTRICTED.as_bytes().to_vec())), start);
+        assert_eq!(
+            recent.agents(Ok(None), start, Duration::from_secs(5)),
+            AgentsRead::Missing
+        );
+    }
+
+    #[test]
+    fn a_store_reads_how_long_its_file_has_been_gone_from_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let store = SettingsStore::open(&config).unwrap();
+        let mut settings = crate::Settings::default();
+        settings.agents.permissions = research();
+        store.initialize(settings).unwrap();
+        assert_eq!(permissions(&store.load_agents()), research());
+        std::fs::remove_file(config.join("settings.toml")).unwrap();
+        assert_eq!(permissions(&store.load_agents()), research());
+        // The directory last changed five seconds ago.
+        let past = SystemTime::now() - Duration::from_secs(5);
+        let since = past.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let time = rustix::fs::Timespec {
+            tv_sec: since.as_secs().try_into().unwrap(),
+            tv_nsec: since.subsec_nanos().into(),
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            &config,
+            &rustix::fs::Timestamps {
+                last_access: time,
+                last_modification: time,
+            },
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(store.load_agents(), AgentsRead::Missing);
+    }
+
+    #[test]
+    fn a_read_that_raced_every_save_keeps_the_last_contents() {
+        let mut recent = Recent::default();
+        let now = Instant::now();
+        assert_eq!(
+            held(recent.observe(Err(SettingsError::Conflict), now)),
+            "it changed during every read"
+        );
+        recent.observe(Ok(Some(RESTRICTED.as_bytes().to_vec())), now);
+        assert_eq!(
+            permissions(&recent.observe(Err(SettingsError::Conflict), now)),
+            research()
+        );
+        assert_eq!(
+            held(recent.observe(
+                Err(SettingsError::Invalid(
+                    "storage must be private and owned by the current user"
+                )),
+                now
+            )),
+            "storage must be private and owned by the current user"
+        );
+    }
+
+    /// Every read during a stream of atomic saves finds one of the saved
+    /// tables: a save that replaces the file between the open and the read
+    /// is retried, never a hold and never the defaults.
+    #[test]
+    fn reads_during_atomic_saves_find_a_saved_ceiling() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let mut settings = crate::Settings::default();
+        settings.agents.permissions = research();
+        store.initialize(settings).unwrap();
+        let no_spawn = AgentPermissions {
+            spawn: false,
+            ..research()
+        };
+        let writer = store.clone();
+        let saving = std::thread::spawn(move || {
+            for save in 0..200 {
+                let snapshot = writer.load().unwrap();
+                let mut settings = snapshot.settings;
+                settings.agents.permissions = if save % 2 == 0 { no_spawn } else { research() };
+                writer.update(&snapshot.stamp, settings).unwrap();
+            }
+        });
+        // A store of its own, as each part of the daemon opens.
+        let reader = SettingsStore::open(root.path().join("config")).unwrap();
+        let mut reads = 0;
+        while !saving.is_finished() || reads == 0 {
+            let read = reader.load_agents();
+            let found = permissions(&read);
+            assert!(found == research() || found == no_spawn, "{read:?}");
+            reads += 1;
+        }
+        saving.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_and_extensions_read_only_their_own_tables() {
+        let text = "schema_version = 1\nunknown = 1\n\n[agents.permissions]\nfiles = 3\n\n[mcp.servers.notes]\ntransport = \"stdio\"\nenabled = true\nexecutable = \"/bin/sh\"\ncwd = \"/tmp\"\n\n[extensions.fake]\nenabled = true\ncommand = \"/bin/sh\"\n";
+        let mcp: McpSettings = parse_table(text.as_bytes(), "mcp").unwrap();
+        assert!(mcp.servers["notes"].enabled());
+        let extensions: ExtensionsSettings = parse_table(text.as_bytes(), "extensions").unwrap();
+        assert!(extensions.0["fake"].enabled);
+        let none: McpSettings = parse_table(b"schema_version = 1\n", "mcp").unwrap();
+        assert!(none.servers.is_empty());
+        assert!(matches!(
+            parse_table::<McpSettings>(b"[mcp]\nother = 2\n", "mcp"),
+            Err(SettingsError::UnknownSetting(name)) if name == "other"
+        ));
+        assert!(parse_table::<McpSettings>(b"[mcp\n", "mcp").is_err());
+    }
+}

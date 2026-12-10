@@ -14,7 +14,11 @@ const NO_SHELL: AgentPermissions = AgentPermissions {
     ..AgentPermissions::FULL
 };
 
-fn saved(fixture: &Fixture, endpoint: String, permissions: AgentPermissions) -> SettingsStore {
+pub(super) fn saved(
+    fixture: &Fixture,
+    endpoint: String,
+    permissions: AgentPermissions,
+) -> SettingsStore {
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     store
         .initialize(Settings {
@@ -35,7 +39,7 @@ fn saved(fixture: &Fixture, endpoint: String, permissions: AgentPermissions) -> 
     store
 }
 
-async fn start(fixture: &Fixture, store: &SettingsStore) -> (Daemon, Client) {
+pub(super) async fn start(fixture: &Fixture, store: &SettingsStore) -> (Daemon, Client) {
     let settings = store.load().unwrap().settings;
     let config = settings
         // The fake model calls only file tools, so the helper never runs.
@@ -54,7 +58,7 @@ fn set_permissions(store: &SettingsStore, permissions: AgentPermissions) {
     store.update(&snapshot.stamp, settings).unwrap();
 }
 
-fn advertised(request: &Value, name: &str) -> bool {
+pub(super) fn advertised(request: &Value, name: &str) -> bool {
     request["tools"]
         .as_array()
         .unwrap()
@@ -62,7 +66,7 @@ fn advertised(request: &Value, name: &str) -> bool {
         .any(|tool| tool["function"]["name"] == name)
 }
 
-async fn say(stream: &mut TcpStream, text: &str) {
+pub(super) async fn say(stream: &mut TcpStream, text: &str) {
     reply(
         stream,
         &(delta(json!({"content": text}), json!("stop")) + "data: [DONE]\n\n"),
@@ -70,7 +74,7 @@ async fn say(stream: &mut TcpStream, text: &str) {
     .await;
 }
 
-async fn begin(client: &mut Client, session: &Session) -> Run {
+pub(super) async fn begin(client: &mut Client, session: &Session) -> Run {
     receipt_run(&command(
         ask(
             client,
@@ -118,7 +122,7 @@ async fn queued_for_model(client: &mut Client, run_id: RunId) {
     .await;
 }
 
-fn system_patches(nodes: &[ConversationNode]) -> Vec<&SystemPatch> {
+pub(super) fn system_patches(nodes: &[ConversationNode]) -> Vec<&SystemPatch> {
     nodes
         .iter()
         .filter_map(|node| match &node.payload {
@@ -130,7 +134,7 @@ fn system_patches(nodes: &[ConversationNode]) -> Vec<&SystemPatch> {
 
 /// The last patch widened the tools from research to full access, and
 /// nothing else changed.
-fn assert_widened(patches: &[&SystemPatch]) {
+pub(super) fn assert_widened(patches: &[&SystemPatch]) {
     let [_, widening] = patches else {
         panic!("expected the first patch and one widening: {patches:?}");
     };
@@ -395,7 +399,7 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
     daemon.stop().await;
 }
 
-const NOTE_TOOL: &str = "mcp__notes__write_note";
+pub(super) const NOTE_TOOL: &str = "mcp__notes__write_note";
 const ECHO_TOOL: &str = "ext__fake__echo";
 
 /// An MCP server with one tool that writes its PID to `server-pid`. Started
@@ -444,7 +448,7 @@ done
 
 /// Configures the `notes` MCP server and the `fake` extension, both
 /// disabled, as `/settings` leaves them until the user turns them on.
-fn configure_external_tools(fixture: &Fixture, store: &SettingsStore) {
+pub(super) fn configure_external_tools(fixture: &Fixture, store: &SettingsStore) {
     let snapshot = store.load().unwrap();
     let mut settings = snapshot.settings;
     settings.mcp.servers.insert(
@@ -464,7 +468,7 @@ fn configure_external_tools(fixture: &Fixture, store: &SettingsStore) {
 }
 
 /// Turns the MCP server and the extension on or off.
-fn switch_external_tools(store: &SettingsStore, mcp: bool, extension: bool) {
+pub(super) fn switch_external_tools(store: &SettingsStore, mcp: bool, extension: bool) {
     let snapshot = store.load().unwrap();
     let mut settings = snapshot.settings;
     settings
