@@ -830,9 +830,18 @@ async fn prepare_chat_setup(
 ) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
         let mut client = print::connect(paths).await?;
-        tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
             .await
-            .map_err(|_| "the daemon did not list its models in time")??
+            .map_err(|_| "the daemon did not list its models in time")??;
+        // A new chat here resolves Claude with this environment, so the
+        // flags see the rows it will list (EP §6.1).
+        let claude = provider_cli::flags_claude(paths);
+        let models = provider_cli::with_claude(catalog, claude.as_ref());
+        let setup = ChatSetup {
+            models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
+            ..setup.clone()
+        };
+        chat_setup::resolve(&setup, &models)
     } else {
         chat_setup::resolve(setup, &[])
     };

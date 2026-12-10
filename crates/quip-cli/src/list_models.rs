@@ -2,7 +2,7 @@
 //! daemon, or from the saved settings when no daemon answers. The model
 //! flags' diagnostics print first and the command exits 0, as in Pi.
 
-use crate::diagnostics;
+use crate::{diagnostics, provider_cli};
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
     chat_setup::{self, ChatSetup, Diagnostic},
@@ -39,7 +39,14 @@ pub async fn run(paths: &RuntimePaths, setup: &ChatSetup, search: Option<&str>, 
             models
         }
     };
-    let (_, resolved) = chat_setup::resolve(setup, &models);
+    // Claude's rows are what a chat started here would list (EP §6.1).
+    let claude = provider_cli::flags_claude(paths);
+    let models = provider_cli::with_claude(models, claude.as_ref());
+    let setup = ChatSetup {
+        models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
+        ..setup.clone()
+    };
+    let (_, resolved) = chat_setup::resolve(&setup, &models);
     warnings.extend(resolved);
     diagnostics::print(&warnings);
     let table = render(models, search);
@@ -105,7 +112,7 @@ pub fn render(models: Vec<ChatModel>, search: Option<&str>) -> String {
     let search = search.filter(|search| !search.is_empty());
     let mut models = match search {
         Some(search) => fuzzy_filter(models, search, |model| {
-            format!("{} {}", model.provider, model.id)
+            format!("{} {}", model.provider, model.label())
         }),
         None => models,
     };
@@ -114,7 +121,7 @@ pub fn render(models: Vec<ChatModel>, search: Option<&str>) -> String {
         return format!("No models matching \"{search}\"\n");
     }
     models.sort_by(|a, b| {
-        locale_compare(&a.provider, &b.provider).then_with(|| locale_compare(&a.id, &b.id))
+        locale_compare(&a.provider, &b.provider).then_with(|| locale_compare(a.label(), b.label()))
     });
     let header = [
         "provider", "model", "context", "max-out", "thinking", "images",
@@ -126,13 +133,18 @@ pub fn render(models: Vec<ChatModel>, search: Option<&str>) -> String {
             let yes = |offered: bool| if offered { "yes" } else { "no" }.to_owned();
             [
                 crate::terminal_safe(&model.provider),
-                crate::terminal_safe(&model.id),
+                crate::terminal_safe(model.label()),
                 format_token_count(model.context_tokens),
                 format_token_count(u64::from(model.output_tokens)),
+                // An external model's efforts are its levels (EP §6.3).
                 yes(model
                     .thinking_levels
                     .iter()
-                    .any(|level| *level != ReasoningLevel::Off)),
+                    .any(|level| *level != ReasoningLevel::Off)
+                    || model
+                        .external
+                        .as_ref()
+                        .is_some_and(|external| !external.efforts.is_empty())),
                 yes(model.images),
             ]
         })

@@ -11,14 +11,15 @@ use crate::exit::{CliExit, ExitCode};
 use clap::{Subcommand, ValueEnum};
 use quip_runtime::{
     RuntimeError, RuntimePaths,
+    chat_setup::ModelRequest,
     providers::{
         ClaudeReport, ClaudeVerdict, EnvView, LoginCheck, ProcessSpawner, Reachability, Spawner,
     },
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
 use quip_types::{
-    Billing, ChatModel, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId, ProviderState,
-    ProviderStatus, ServerResult, SessionId,
+    Billing, ChatModel, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId,
+    PiThinkingLevel, ProviderState, ProviderStatus, ServerResult, SessionId,
 };
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +29,9 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// The reserved id prefix of Claude models.
+const CLAUDE_PREFIX: &str = "claude/";
 
 #[derive(Subcommand)]
 pub enum ProviderAction {
@@ -125,6 +129,61 @@ pub fn resolve(
         &cwd,
         settings,
     ))
+}
+
+/// Claude as the model flags and `--list-models` see it: what a chat
+/// started here would list. `None` when Claude is off or the settings can't
+/// be read, which the caller reports on its own.
+pub fn flags_claude(paths: &RuntimePaths) -> Option<ClaudeReport> {
+    let settings = saved_providers(paths).ok()?;
+    if settings.claude.enabled == ProviderEnabled::Off {
+        return None;
+    }
+    resolve(&settings, None).ok()
+}
+
+/// `models` with the Claude rows a chat started here lists. While Claude is
+/// enabled, local ids under the reserved `claude/` prefix are hidden, as the
+/// daemon hides them in a chat (EP §6.1).
+pub fn with_claude(mut models: Vec<ChatModel>, claude: Option<&ClaudeReport>) -> Vec<ChatModel> {
+    let Some(claude) = claude.filter(|claude| claude.state() != ProviderState::Disabled) else {
+        return models;
+    };
+    models.retain(|model| !model.id.starts_with(CLAUDE_PREFIX));
+    models.extend(claude.listed_rows());
+    models
+}
+
+/// `--provider claude --model opus` and `--model claude/opus` name the model
+/// Claude Code's alias resolves to (EP §6.1): `default`, `opus`,
+/// `opusplan`, `sonnet`, `haiku` and `fable`, with an optional `:<level>`.
+pub fn resolve_aliases(request: &ModelRequest, claude: Option<&ClaudeReport>) -> ModelRequest {
+    let mut request = request.clone();
+    let (Some(claude), Some(text)) = (claude, request.model.as_deref()) else {
+        return request;
+    };
+    let (name, level) = match text.rsplit_once(':') {
+        Some((name, level)) if PiThinkingLevel::parse(level).is_some() => (name, Some(level)),
+        _ => (text, None),
+    };
+    let for_claude = request
+        .provider
+        .as_deref()
+        .is_some_and(|provider| provider.eq_ignore_ascii_case("claude"));
+    let alias = match name.get(..CLAUDE_PREFIX.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(CLAUDE_PREFIX) => {
+            claude.alias(&name[CLAUDE_PREFIX.len()..])
+        }
+        _ if for_claude => claude.alias(name),
+        _ => None,
+    };
+    if let Some(id) = alias {
+        request.model = Some(match level {
+            Some(level) => format!("{id}:{level}"),
+            None => id.to_owned(),
+        });
+    }
+    request
 }
 
 /// A spawner for `claude --version` and the explicit `claude auth status`
@@ -295,7 +354,7 @@ fn short(tokens: u64) -> String {
 }
 
 fn wire_label(id: &str) -> &str {
-    id.strip_prefix("claude/").unwrap_or(id)
+    id.strip_prefix(CLAUDE_PREFIX).unwrap_or(id)
 }
 
 /// One model in `quip provider show` and its `--json`.

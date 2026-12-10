@@ -201,16 +201,21 @@ pub async fn prepare(
     setup: &ChatSetup,
 ) -> Result<(PreparedSetup, Vec<Diagnostic>)> {
     let catalog = if setup.needs_catalog() {
-        let ServerResult::ChatModelCatalog(catalog) =
-            client.request(ClientAction::ListChatModels).await?
-        else {
-            return Err(unexpected("catalog"));
-        };
-        catalog.models
+        catalog(client).await?
     } else {
         Vec::new()
     };
     Ok(resolve(setup, &catalog))
+}
+
+/// The daemon-wide catalog `--model` resolves against.
+pub async fn catalog(client: &mut Client) -> Result<Vec<ChatModel>> {
+    let ServerResult::ChatModelCatalog(catalog) =
+        client.request(ClientAction::ListChatModels).await?
+    else {
+        return Err(unexpected("catalog"));
+    };
+    Ok(catalog.models)
 }
 
 /// [`prepare`] against a catalog the caller already has, such as the one

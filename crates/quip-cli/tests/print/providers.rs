@@ -95,8 +95,19 @@ impl Providers {
         .unwrap();
     }
 
-    /// The CLI with only this fixture's environment and `env`, in HOME.
+    /// The CLI with only this fixture's environment and `env`, in the
+    /// project directory.
     pub(super) fn command(&self, env: &[(&str, &str)]) -> ProcessCommand {
+        self.command_in(&self.paths.state, env)
+    }
+
+    /// [`Self::command`] with another state directory, such as a scripted
+    /// daemon's.
+    pub(super) fn command_in(
+        &self,
+        state: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> ProcessCommand {
         let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"));
         command
             .env_clear()
@@ -111,7 +122,7 @@ impl Providers {
             .current_dir(&self.project)
             .stdin(Stdio::null())
             .arg("--state-dir")
-            .arg(&self.paths.state)
+            .arg(state)
             .arg("--config-dir")
             .arg(&self.paths.config);
         command.envs(env.iter().copied());
@@ -561,4 +572,185 @@ fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat(
     let fixture = server.join().unwrap();
     drop(fixture);
     assert_eq!(missing.status.code(), Some(7), "{missing:?}");
+}
+
+/// A ready Claude gateway in `~/.claude/settings.json` and the environment.
+fn gateway(fixture: &Providers) -> [(&'static str, &'static str); 1] {
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    [("ANTHROPIC_BASE_URL", "https://llm-gateway.example.com")]
+}
+
+#[test]
+fn list_models_includes_the_claude_rows_a_chat_here_would_list() {
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    let env = gateway(&fixture);
+    let output = fixture.run(&["--list-models"], &env);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_no_secret(&output);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = stdout(&output);
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some("provider  model              context  max-out  thinking  images")
+    );
+    let rows: Vec<&str> = lines.collect();
+    assert!(
+        rows.contains(&"Claude    claude-opus-5-5    1M       128K     yes       yes   "),
+        "{text}"
+    );
+    assert!(rows.iter().all(|row| row.starts_with("Claude ")), "{text}");
+    let labels: Vec<&str> = rows
+        .iter()
+        .map(|row| row.split_whitespace().nth(1).unwrap())
+        .collect();
+    let mut sorted = labels.clone();
+    sorted.sort_unstable();
+    assert_eq!(labels, sorted);
+
+    let search = fixture.run(&["--list-models", "sonnet"], &env);
+    let text = stdout(&search);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.contains("Claude    claude-sonnet-5-5"), "{text}");
+
+    // Off lists none of them.
+    fixture.enable(ProviderEnabled::Off);
+    let off = fixture.run(&["--list-models"], &env);
+    assert!(!stdout(&off).contains("Claude"), "{}", stdout(&off));
+}
+
+#[test]
+fn model_flags_name_claude_models_by_id_label_and_alias_with_pi_errors() {
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    let env = gateway(&fixture);
+    let diagnostics = |flags: &[&str]| {
+        let mut args = vec!["--list-models", "nothing-matches"];
+        args.extend_from_slice(flags);
+        let output = fixture.run(&args, &env);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for flags in [
+        &["--model", "claude/claude-opus-5-5"][..],
+        &["--model", "claude-opus-5-5:high"],
+        &["--model", "Claude/claude-sonnet-5-5"],
+        &["--provider", "claude", "--model", "claude-haiku-5-5"],
+        &["--provider", "claude", "--model", "opus"],
+        &["--provider", "Claude", "--model", "default:low"],
+        &["--model", "claude/opusplan"],
+    ] {
+        assert_eq!(diagnostics(flags), "", "{flags:?}");
+    }
+    assert_eq!(
+        diagnostics(&["--model", "claude/nope"]),
+        "Error: Model \"claude/nope\" not found. Use --list-models to see available models.\n"
+    );
+    assert_eq!(
+        diagnostics(&["--provider", "claude", "--model", "nope"]),
+        "Error: Model \"nope\" not found. Use --list-models to see available models.\n"
+    );
+    // Off, Claude names no provider, and this fixture has no local model.
+    fixture.enable(ProviderEnabled::Off);
+    assert_eq!(
+        diagnostics(&["--provider", "claude", "--model", "opus"]),
+        "Error: No models available. Run quip setup to configure a model.\n"
+    );
+}
+
+/// The chat gets the Claude model and the effort `--thinking` clamps to,
+/// in one revision, before its turn (EP §6.3).
+#[test]
+fn a_claude_model_and_effort_apply_to_the_chat_as_one_revision() {
+    let providers = Providers::new(ProviderEnabled::Auto);
+    let env = gateway(&providers);
+    let fixture = Fixture::new();
+    let mut command = providers.command_in(fixture.directory.path(), &env);
+    command.args([
+        "--print",
+        "--provider",
+        "claude",
+        "--model",
+        "opus",
+        "--thinking",
+        "minimal",
+        "--session",
+        &fixture.session.id.to_string(),
+        "test input",
+    ]);
+    // What the daemon lists for this chat: the local catalog and Claude.
+    let claude_rows = {
+        let output = providers.run(&["provider", "show", "claude", "--json"], &env);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["models"][0]["id"], "claude/claude-opus-5-5");
+        value["models"][0]["efforts"].clone()
+    };
+    assert_eq!(
+        claude_rows,
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    let server = std::thread::spawn(move || {
+        super::model_flags::serve_catalog(&fixture.listener);
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        let id = fixture.session.id;
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetChatModels { .. }));
+        let mut state = super::model_flags::chat_models(
+            id,
+            ChatModelPreferences {
+                revision: 3,
+                ..ChatModelPreferences::default()
+            },
+        );
+        state.models.push(ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            provider: "Claude".into(),
+            display_id: Some("claude-opus-5-5".into()),
+            external: Some(ExternalModelInfo {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "claude-opus-5-5".into(),
+                efforts: ["low", "medium", "high", "xhigh", "max"]
+                    .map(|id| EffortOption {
+                        id: id.into(),
+                        label: id.into(),
+                        description: String::new(),
+                    })
+                    .to_vec(),
+                api_window: 1_000_000,
+                default_effort: Some("medium".into()),
+                image_tier: None,
+                billing: Billing::Unknown,
+                endpoint_label: "llm-gateway.example.com".into(),
+                via: None,
+                untested: false,
+            }),
+            ..ChatModel::default()
+        });
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::ChatModels(state.clone()),
+        );
+        let request = read(&mut stream);
+        let ClientAction::SetChatModels(update) = &request.action else {
+            panic!("expected one chat model write, got {:?}", request.action);
+        };
+        // Pi clamps `minimal` up to the lowest effort Claude offers.
+        assert_eq!(
+            update.change,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Model("claude/claude-opus-5-5".into()),
+                ChatModelChange::Effort(Some("low".into())),
+            ])
+        );
+        state.preferences.revision = 4;
+        state.preferences.model = Some("claude/claude-opus-5-5".into());
+        reply(&mut stream, &request, ServerResult::ChatModels(state));
+        super::model_flags::complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_no_secret(&output);
+    assert_eq!(output.stdout, b"done\n");
 }
