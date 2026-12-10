@@ -198,6 +198,12 @@ answer stays right after an update changes the installed version, after a
   then rechecks that a check is due and records `attempted_at_ms` before the
   request, so several launches at once fetch once, and a launch that exits
   mid-request does not make the next one retry immediately.
+- **Releasing locks.** All three locks are `flock`s, and Quip unlocks each
+  before closing its file. A process another thread is starting (with
+  `posix_spawn`, or `fork` until `exec`) holds a copy of every open file
+  description, close-on-exec ones included, so closing alone would leave the
+  lock held until that process's `exec`: tens of milliseconds on a loaded
+  machine, long enough for another Quip to find it busy.
 - **Reads.** The launch reads without the lock. Rename makes each read see a
   whole file. A missing, oversized (over 256 KiB), unparseable or
   other-`version` file reads as empty: no prompt, and a check is due.
@@ -550,8 +556,9 @@ state, config and Cargo roots, fixture trackers and index bodies, and derive
   read as empty; `due` at 23 and 24 hours, in the future, and within an hour
   of an attempt; recording each answer; a merge keeps a skip written in
   between; skips suppress the skipped release and older ones; one refresh
-  and one install lock at a time; a new build directory removes those a
-  killed install left and keeps other files.
+  and one install lock at a time, each free once dropped even while another
+  descriptor shares its file; a new build directory removes those a killed
+  install left and keeps other files.
 - **Gate and refresh** (`release_update::tests`): every gate row against the
   real `gate` with a fake environment, including unreadable settings, a
   development build of another version, a missing or malformed tracker, a
