@@ -2640,8 +2640,10 @@ marker and the `binding.json` that a `__daemon` wrote beside it;
 `load_context` needs the marker and no daemon. `alloc::run_probe` checks the
 same before it starts the probe. `tests/alloc_scaling.rs` runs each probe against a `__daemon` of its own:
 `attach`, `render_append` and `render_resize` on `small` may peak at most
-1 MiB above `tail` (budgets B4 and B4a), with the totals printed, and the
-other scenarios must each raise the peak on `tail`:
+1 MiB above `tail` (budgets B4 and B4a), and their client may receive no more
+history nodes than `tail`'s and at most 1 KiB more of them as JSON
+(`Marks::nodes` and `node_bytes` of the headless client), with the totals
+printed, and the other scenarios must each raise the peak on `tail`:
 
 ```sh
 cargo test -p quip-bench --test alloc_scaling --locked -- --nocapture

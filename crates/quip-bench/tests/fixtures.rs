@@ -720,5 +720,8 @@ fn a_headless_client_attaches_through_the_daemon_and_draws_the_tail() {
     // The footer names the fixture's project and the synthetic model.
     assert!(screen.contains("project di"), "{screen}");
     assert!(marks.frames >= 1 && marks.updates >= 1);
+    // The attach delivered the newest page and nothing older.
+    assert_eq!(marks.nodes, 100);
+    assert!(marks.node_bytes > 0);
     assert!(marks.first_frame.is_some_and(|first| first <= marks.done));
 }

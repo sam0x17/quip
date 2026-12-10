@@ -25,7 +25,7 @@ use crate::{
 };
 use quip_agent::{bridge::RequestOptions, executor::load_context};
 use quip_runtime::{Client, RuntimePaths};
-use quip_tui::bench::{HeadlessChat, Hooks, attach_headless, open_headless};
+use quip_tui::bench::{HeadlessChat, Hooks, Marks, attach_headless, open_headless};
 use quip_types::{
     BranchId, ClientAction, Command, CommandRequest, Message, NodeId, NodePayload, Role, Run,
     RunId, RunLease, RunState, ServerResult, SessionExportFormat, SessionId, TurnPhase,
@@ -42,6 +42,10 @@ use std::{
 /// How much more a long history's client may hold than a short one's
 /// (B4, B4a): 1 MiB.
 pub const SCALING_ALLOWANCE: u64 = 1024 * 1024;
+
+/// How many more bytes of history nodes a long history's client may
+/// receive in a window than a short one's: 1 KiB, as B4i allows a response.
+pub const HISTORY_ALLOWANCE: u64 = 1024;
 
 /// The terminal a probe draws on.
 pub const SIZE: (u16, u16) = (120, 40);
@@ -226,6 +230,12 @@ pub struct Measurement {
     pub masked: bool,
     /// Frames drawn in the window.
     pub frames: u64,
+    /// History nodes the client's worker delivered in the window.
+    #[serde(default)]
+    pub nodes: u64,
+    /// Those nodes' size as JSON.
+    #[serde(default)]
+    pub node_bytes: u64,
     /// How long the window lasted.
     pub elapsed_us: u64,
 }
@@ -239,19 +249,42 @@ impl Measurement {
             total: window.total(),
             masked: window.peak().is_none(),
             frames,
+            nodes: 0,
+            node_bytes: 0,
             elapsed_us: elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+
+    /// A window whose frames `marks` describes, with what it delivered.
+    fn waited(scenario: Scenario, window: Window, marks: &Marks, elapsed: Duration) -> Self {
+        Self {
+            nodes: marks.nodes,
+            node_bytes: marks.node_bytes,
+            ..Self::new(scenario, window, marks.frames, elapsed)
         }
     }
 }
 
 /// Checks that `long`, the same scenario on a longer history that ends with
-/// the same tail, held at most [`SCALING_ALLOWANCE`] more than `short`.
+/// the same tail, held at most [`SCALING_ALLOWANCE`] more than `short`, and
+/// that its client received no more history: no more nodes, and at most
+/// [`HISTORY_ALLOWANCE`] more bytes of them. The shared tail is longer than
+/// any page the client reads, so a client that reads only what it shows
+/// receives the same nodes from both; one that reads the whole history
+/// receives more from the longer one, however little memory that costs.
 pub fn check_scaling(short: &Measurement, long: &Measurement) -> Result<(), String> {
     let scenario = short.scenario;
     if long.scenario != scenario {
         return Err(format!(
             "compared {scenario} with {}, another scenario",
             long.scenario
+        ));
+    }
+    if long.nodes > short.nodes || long.node_bytes > short.node_bytes + HISTORY_ALLOWANCE {
+        return Err(format!(
+            "{scenario}: the longer history's client received {} nodes ({} bytes), \
+             the shorter one's {} ({} bytes)",
+            long.nodes, long.node_bytes, short.nodes, short.node_bytes
         ));
     }
     let (Some(short_peak), Some(long_peak)) = (short.peak, long.peak) else {
@@ -411,10 +444,10 @@ async fn attach(counters: &dyn Counters, options: &ProbeOptions) -> Result<Measu
     .await
     .map_err(tui_error)?;
     let (window, elapsed) = hooks.window()?;
-    Ok(Measurement::new(
+    Ok(Measurement::waited(
         Scenario::Attach,
         window,
-        marks.frames,
+        &marks,
         elapsed,
     ))
 }
@@ -436,10 +469,10 @@ async fn picker_open(
     .await
     .map_err(tui_error)?;
     let (window, elapsed) = hooks.window()?;
-    Ok(Measurement::new(
+    Ok(Measurement::waited(
         Scenario::PickerOpen,
         window,
-        marks.frames,
+        &marks,
         elapsed,
     ))
 }
@@ -476,7 +509,7 @@ async fn after_attach(
             let mut hooks = Bracket::now(counters, |chat| chat.screen_contains(APPEND_MARKER));
             let marks = chat.wait(&mut hooks, LIMIT).await.map_err(tui_error)?;
             let (window, elapsed) = hooks.window()?;
-            Ok(Measurement::new(scenario, window, marks.frames, elapsed))
+            Ok(Measurement::waited(scenario, window, &marks, elapsed))
         }
         Scenario::RenderResize => {
             let start = (Reading::take(counters), Instant::now());
@@ -541,7 +574,7 @@ async fn after_attach(
             chat.request_tree();
             let marks = chat.wait(&mut hooks, LIMIT).await.map_err(tui_error)?;
             let (window, elapsed) = hooks.window()?;
-            Ok(Measurement::new(scenario, window, marks.frames, elapsed))
+            Ok(Measurement::waited(scenario, window, &marks, elapsed))
         }
         _ => unreachable!("{scenario} does not follow an attach"),
     }
@@ -900,6 +933,8 @@ mod tests {
             total: 0,
             masked: peak.is_none(),
             frames: 1,
+            nodes: 100,
+            node_bytes: 75_000,
             elapsed_us: 0,
         };
         let short = measured(Some(5_000_000));
@@ -915,6 +950,44 @@ mod tests {
             ..short.clone()
         };
         assert!(check_scaling(&short, &other).is_err());
+    }
+
+    #[test]
+    fn scaling_refuses_a_client_that_received_more_history() {
+        let short = Measurement {
+            scenario: Scenario::Attach,
+            window: Window::default(),
+            peak: Some(5_000_000),
+            total: 0,
+            masked: false,
+            frames: 1,
+            nodes: 100,
+            node_bytes: 75_000,
+            elapsed_us: 0,
+        };
+        let long = |nodes: u64, node_bytes: u64| Measurement {
+            nodes,
+            node_bytes,
+            ..short.clone()
+        };
+        assert!(check_scaling(&short, &long(100, 75_000 + HISTORY_ALLOWANCE)).is_ok());
+        assert!(check_scaling(&short, &long(90, 60_000)).is_ok());
+        // The same peak, but the whole history was read.
+        let error = check_scaling(&short, &long(353, 669_222)).unwrap_err();
+        assert!(error.contains("received 353 nodes"), "{error}");
+        assert!(check_scaling(&short, &long(100, 75_001 + HISTORY_ALLOWANCE)).is_err());
+        // An older record without the counts compares as zero.
+        let old: Measurement = serde_json::from_value(serde_json::json!({
+            "scenario": "attach",
+            "window": Window::default(),
+            "peak": 1,
+            "total": 0,
+            "masked": false,
+            "frames": 1,
+            "elapsed_us": 0,
+        }))
+        .unwrap();
+        assert_eq!((old.nodes, old.node_bytes), (0, 0));
     }
 
     #[test]

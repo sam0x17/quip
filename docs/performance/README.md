@@ -148,9 +148,19 @@ allocator and is not counted.
 
 `tests/alloc_scaling.rs` runs `attach`, `render_append` and `render_resize`
 on `tail` and `small`, which end with the same tail, and fails when `small`
-peaks more than 1 MiB above `tail` (B4, B4a) or when a window is masked. It
-prints each window's peak, total and retained bytes, and runs the other
-scenarios once on `tail` to check that each raises the peak it measures.
+peaks more than 1 MiB above `tail` (B4, B4a) or when a window is masked. The
+peak alone is too coarse at this scale: `small` has only 32 more nodes and
+about 0.4 MB more of records than `tail`, so a client that read the whole
+branch would still peak within the allowance. The test therefore also counts
+the history nodes the client's worker delivered in each window, and their
+size as JSON, and fails when `small`'s client received more nodes than
+`tail`'s, or more than 1 KiB more of them. Both tails are longer than the
+100-node page the client reads, so a client that reads only what it shows
+receives the same nodes from both: 100, 74,122 bytes, on an attach. This
+stands in for B4i, whose response sizes and daemon record bytes come with
+tracing (PF7). The test prints each window's peak, total and retained bytes
+and the nodes received, and runs the other scenarios once on `tail` to check
+that each raises the peak it measures.
 Full mode, with the scenario runner, adds `medium`, `long` and `xl`, the
 other scenarios and the B4t ratio.
 

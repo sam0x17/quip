@@ -1,7 +1,8 @@
 //! B4 and B4a (performance design 4.8): what a client allocates to attach
 //! to a chat and render it does not grow with the chat's history. `tail`
 //! and `small` end with the same byte-identical tail, so a client of
-//! `small` may hold at most 1 MiB more than one of `tail`. Each scenario
+//! `small` may hold at most 1 MiB more than one of `tail`, and may receive
+//! no more of the history than one of `tail` does. Each scenario
 //! runs in a `quip-perf __alloc-probe` process against a `quip-perf
 //! __daemon` of its own, so only the client is counted.
 
@@ -70,7 +71,8 @@ fn measure(fixture: &Fixture, scenario: Scenario) -> Measurement {
 
 fn describe(profile: &str, measured: &Measurement) -> String {
     format!(
-        "{:<14} {profile:<5} peak {:>10} total {:>11} retained {:>10} frames {:>4} {:>8} µs",
+        "{:<14} {profile:<5} peak {:>10} total {:>11} retained {:>10} frames {:>4} \
+         nodes {:>4} ({:>7} B) {:>8} µs",
         measured.scenario.name(),
         measured
             .peak
@@ -78,6 +80,8 @@ fn describe(profile: &str, measured: &Measurement) -> String {
         measured.total,
         measured.window.retained(),
         measured.frames,
+        measured.nodes,
+        measured.node_bytes,
         measured.elapsed_us,
     )
 }
@@ -98,13 +102,18 @@ fn a_longer_history_costs_the_client_at_most_a_mebibyte_more() {
         println!("{}", describe("small", &long));
         assert_eq!((short.scenario, long.scenario), (scenario, scenario));
         assert!(short.frames >= 1 && long.frames >= 1, "{short:?} {long:?}");
+        // An attach and a commit each deliver one page of the shared tail.
+        if scenario != Scenario::RenderResize {
+            assert_eq!(short.nodes, 100, "{short:?}");
+        }
         if let Err(failure) = alloc::check_scaling(&short, &long) {
             failures.push(failure);
         }
     }
     assert!(
         failures.is_empty(),
-        "B4/B4a (L <= S + {SCALING_ALLOWANCE} bytes): {failures:#?}"
+        "B4/B4a (peak L <= S + {SCALING_ALLOWANCE} bytes, history received L <= S): \
+         {failures:#?}"
     );
 }
 

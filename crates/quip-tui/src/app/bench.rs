@@ -34,17 +34,53 @@ pub trait Hooks {
     fn after_frame(&mut self, chat: &HeadlessChat) -> bool;
 }
 
-/// When the frames of one wait happened, from the start of the wait.
+/// When the frames of one wait happened, from the start of the wait, and
+/// what the worker delivered during it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Marks {
     /// Frames drawn, the last of which ended the wait.
     pub frames: u64,
     /// Updates the worker delivered.
     pub updates: u64,
+    /// History nodes the worker delivered, in attach and history windows.
+    pub nodes: u64,
+    /// Those nodes' size as JSON, as the daemon sends them.
+    pub node_bytes: u64,
     /// The first frame after the wait began.
     pub first_frame: Option<Duration>,
     /// The frame for which [`Hooks::after_frame`] returned `true`.
     pub done: Duration,
+}
+
+impl Marks {
+    /// Counts the history nodes `update` delivers. Encoding into a counter
+    /// allocates nothing, so a measured window is unchanged by it.
+    fn count(&mut self, update: &Update) {
+        let (Update::Attached { nodes, .. } | Update::History { nodes, .. }) = update else {
+            return;
+        };
+        self.nodes += nodes.len() as u64;
+        for node in nodes {
+            let mut counter = ByteCounter(0);
+            if serde_json::to_writer(&mut counter, node).is_ok() {
+                self.node_bytes += counter.0;
+            }
+        }
+    }
+}
+
+/// A writer that only counts what it is given.
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A chat for the picker: what a picker row shows of it.
@@ -390,6 +426,7 @@ impl HeadlessChat {
         let mut marks = Marks::default();
         loop {
             let update = self.next_update(deadline).await?;
+            marks.count(&update);
             self.apply(update);
             marks.updates += 1;
             self.draw();
@@ -643,6 +680,33 @@ mod tests {
         assert!(!chat.backspace());
         chat.draw();
         assert!(chat.screen_contains("hello the") && !chat.screen_contains("hello ther"));
+    }
+
+    #[test]
+    fn marks_count_the_history_nodes_an_update_delivers() {
+        let (session, branch) = session("Counted");
+        let attached = nodes(&branch, 5, "END");
+        let bytes: u64 = attached
+            .iter()
+            .map(|node| serde_json::to_vec(node).unwrap().len() as u64)
+            .sum();
+        let mut marks = Marks::default();
+        marks.count(&Update::Attached {
+            ephemeral: false,
+            session: Box::new(session),
+            branch: branch.clone(),
+            nodes: attached.clone(),
+            run: None,
+        });
+        assert_eq!((marks.nodes, marks.node_bytes), (10, bytes));
+        marks.count(&Update::History {
+            branch,
+            nodes: attached[..4].to_vec(),
+            older: true,
+        });
+        marks.count(&Update::Run(None));
+        assert_eq!(marks.nodes, 14);
+        assert!(marks.node_bytes > bytes);
     }
 
     #[test]
