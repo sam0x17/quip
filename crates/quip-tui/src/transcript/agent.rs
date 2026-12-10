@@ -620,6 +620,15 @@ fn state_words(state: Option<AgentState>) -> &'static str {
     state.map_or("in an unknown state", crate::agents::state_label)
 }
 
+/// `Tester is running`, `Tester failed` or `Tester was cancelled`.
+fn state_sentence(who: &str, state: Option<AgentState>) -> String {
+    match state {
+        Some(AgentState::Failed) => format!("{who} failed"),
+        Some(AgentState::Cancelled) => format!("{who} was cancelled"),
+        state => format!("{who} is {}", state_words(state)),
+    }
+}
+
 fn permission_words(permissions: AgentPermissions) -> String {
     let mut words = vec![match permissions.files {
         AgentFileAccess::None => "no files",
@@ -1123,11 +1132,12 @@ pub(super) fn live_words(call: &CallView<'_>) -> (String, Option<String>) {
     }
 }
 
-/// `Read Tester's result`, the row of one `agent_result` call.
-pub(super) fn result_row(call: &CallView<'_>) -> String {
+/// `Tester's result`, what one `agent_result` call read, for its row and
+/// a group row with no other.
+pub(super) fn result_words(call: &CallView<'_>) -> String {
     match call.agent() {
-        Some(AgentCall::Result(id)) => format!("Read {}'s result", name(call.names, *id)),
-        _ => "Read an agent's result".into(),
+        Some(AgentCall::Result(id)) => format!("{}'s result", name(call.names, *id)),
+        _ => "an agent's result".into(),
     }
 }
 
@@ -1274,7 +1284,7 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
             let who = name(names, *id);
             asked.push(format!("Pauses {who} and stops its active turn"));
             if let Some(Receipt::Agent { state, .. }) = receipt {
-                done.push(format!("{who} is {}", state_words(*state)));
+                done.push(state_sentence(&who, *state));
             }
         }
         Some(AgentCall::FollowUp { agent, objective }) => {
@@ -1308,7 +1318,7 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
                 result,
             }) = receipt
             {
-                let mut line = format!("{} is {}", name(names, *id), state_words(*state));
+                let mut line = state_sentence(&name(names, *id), *state);
                 if let Some(reason) = reason.as_deref().filter(|reason| !reason.is_empty()) {
                     line.push_str(&format!(": {reason}"));
                 }
@@ -1458,8 +1468,12 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
     let Some(limit) = body else {
         return;
     };
-    let text = mail.body.trim_end();
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = mail
+        .body
+        .trim_end()
+        .lines()
+        .skip_while(|line| line.trim().is_empty())
+        .collect();
     let shown = lines.len().min(limit);
     let style = crate::palette::role("text");
     let mut wrapped = Rows::new(rows.theme);

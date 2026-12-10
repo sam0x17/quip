@@ -186,7 +186,10 @@ fn single(call: &CallView<'_>) -> Row {
         ToolKind::WebFetch => Row::target("Fetched", target),
         ToolKind::Skill => Row::target("Loaded skill", target),
         ToolKind::AgentList => Row::new(vec![Phrase::text("Checked agents")]),
-        ToolKind::AgentResult => Row::new(vec![Phrase::text(&agent::result_row(call))]),
+        ToolKind::AgentResult => Row::new(vec![Phrase::text(&format!(
+            "Read {}",
+            agent::result_words(call)
+        ))]),
         ToolKind::Shell => {
             let mut row = Row::target("Ran", target);
             row.lines = shell_lines(call);
@@ -233,6 +236,8 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
     }
     let mut order: Vec<(Verb, u64)> = Vec::new();
     let mut paths = HashSet::new();
+    // One result read names whose it was.
+    let mut result = None;
     for call in calls {
         let verb = match call.kind() {
             ToolKind::Read if call.image() => Verb::Image,
@@ -244,7 +249,10 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             ToolKind::WebSearch => Verb::WebSearch,
             ToolKind::Skill => Verb::Skill,
             ToolKind::AgentList => Verb::AgentList,
-            ToolKind::AgentResult => Verb::AgentResult,
+            ToolKind::AgentResult => {
+                result.get_or_insert(call);
+                Verb::AgentResult
+            }
             ToolKind::Edit
             | ToolKind::Write
             | ToolKind::Spawn
@@ -284,6 +292,13 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
         }
         if one.is_empty() {
             phrase.push(Phrase::text(&word));
+            continue;
+        }
+        if let (Verb::AgentResult, 1, Some(call)) = (verb, count, result) {
+            phrase.push(Phrase::text(&format!(
+                "{word} {}",
+                agent::result_words(call)
+            )));
             continue;
         }
         phrase.push(Phrase::text(&format!("{word} ")));

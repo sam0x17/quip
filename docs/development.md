@@ -919,7 +919,9 @@ Answered Tester: …`, `⏺ Redirected Tester: …`, `⏺ Reported the result to
 main: …`, `⏺ Wait for Tester`, `⏺ Wait for an answer (question 7f3a91c2)`, `⏺
 Paused Tester`, and `⏺ Reopened Tester: <objective>` or `⏺ Resumed Tester`.
 `agent_list` and `agent_result` fold into activity rows with the `reads`
-switch, as `Checked agents` and `Read Tester's result`. A plan from
+switch, as `Checked agents` and `Read Tester's result`; a row of several calls
+names the agent of its one result, `checked agents, read Tester's result`, and
+counts several, `read 2 agent results`. A plan from
 `propose_plan` is one row that names its outcome: `⏺ Plan approved 14:03: 3
 steps · 2 sub-agents on other models (plan 7f3a91c2)`, `⏺ Plan not approved:
 keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`; a result
@@ -951,7 +953,8 @@ With the `mail` switch on, delivered agent mail is one row per message: `⏺
 Tester: <first line>` for an update, `⏺ Tester reported its result: …` and `⏺
 Reviewer answered: …`. A question shows its body under its row, up to ten
 lines and Pi's hint. A parent's redirect, `⏺ main redirected you:`, and your
-own message to a child, `⏺ You, from main:`, show their whole body. With
+own message to a child, `⏺ You, from main:`, show their whole body, from its
+first line that is not blank. With
 `mail` off, as in the `Pi 1.8` preset, each message is Pi's custom card titled
 `Agent activity`, over its origin (`Agent`, `User`, or `Legacy` for mail
 older than coordinated agents), kind, sender and short ID, and the Markdown

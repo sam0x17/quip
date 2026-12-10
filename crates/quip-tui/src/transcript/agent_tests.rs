@@ -667,6 +667,47 @@ fn agent_list_and_result_fold_into_activity_rows() {
         assert!(rows.contains(&expected), "{expected:?} in {rows:#?}");
     }
     assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
+
+    // In a group, one result read names whose it was, and more are counted.
+    let result = |call_id: &str, agent: SessionId, state: &str, reason: Value| {
+        (
+            call(call_id, "agent_result", json!({ "agent_id": agent })),
+            json!([agent, state, reason, null]).to_string(),
+        )
+    };
+    let (r1, r1_result) = result("r1", family.tester, "failed", json!("boom"));
+    let (r2, r2_result) = result("r2", family.reviewer, "cancelled", Value::Null);
+    let mut chat = Chat::default();
+    chat.user("How are they doing?")
+        .assistant(vec![call("l1", "agent_list", json!({})), r1.clone()])
+        .result("l1", "[]", false)
+        .result("r1", &r1_result, false)
+        .assistant(vec![ContentBlock::text("And the reviewer?")])
+        .assistant(vec![r1, r2, call("l2", "agent_list", json!({}))])
+        .result("r1", &r1_result, false)
+        .result("r2", &r2_result, false)
+        .result("l2", "[]", false);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = text(&mut transcript, 120);
+    for expected in [
+        " Checked agents, read Tester's result",
+        " Read 2 agent results, checked agents",
+    ] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
+    // States read as sentences.
+    let mut pi = chat.transcript(Appearance::pi(), &family.names);
+    pi.set_visibility(true, true);
+    let rows = text(&mut pi, 120);
+    for expected in [" Tester failed: boom", " Reviewer was cancelled"] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
 }
 
 /// AR-03 and 3.10: Ctrl+O, or a click, opens an agent row into a Pi box
@@ -814,7 +855,7 @@ fn large_receipts_are_cut_and_keep_checks_and_unresolved_items() {
         );
         assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
         assert!(
-            rows.contains(&" Tester is failed: boom".to_owned()),
+            rows.contains(&" Tester failed: boom".to_owned()),
             "{rows:#?}"
         );
         if expanded {
@@ -1258,7 +1299,7 @@ fn mail_rows_name_the_sender_and_show_questions_and_instructions() {
     chat.mail(
         family.main,
         MailKind::Update,
-        "Also check the rollback.\nThanks.",
+        "\n\n   \nAlso check the rollback.\nThanks.",
         Some(AgentMailOrigin::User),
     );
     let stranger = SessionId::new();
