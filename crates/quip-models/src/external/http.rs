@@ -606,12 +606,12 @@ impl fmt::Debug for HttpClient {
 
 impl HttpClient {
     /// Builds the plan's client: proxies, roots and the client certificate
-    /// from its transport variables, then the test egress guard.
+    /// from its transport variables, no redirects, then the test egress
+    /// guard.
     pub fn new(plan: HttpPlan) -> Result<Self, ModelError> {
         let mut builder = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(USER_AGENT)
-            .redirect(Policy::none())
             .no_proxy();
         for proxy in proxies(&plan.transport)? {
             builder = builder.proxy(proxy);
@@ -622,12 +622,16 @@ impl HttpClient {
         if let Some(identity) = client_identity(&plan.transport)? {
             builder = builder.identity(identity);
         }
-        let client = egress::guard(builder).build().map_err(|_| {
-            ModelError::new(
-                ErrorKind::Transport,
-                "Quip couldn't set up the HTTP client for this provider",
-            )
-        })?;
+        // Never follow a redirect: it would carry the credential and custom
+        // headers to whatever host the response names.
+        let client = egress::guard(builder, Policy::none())
+            .build()
+            .map_err(|_| {
+                ModelError::new(
+                    ErrorKind::Transport,
+                    "Quip couldn't set up the HTTP client for this provider",
+                )
+            })?;
         Ok(Self {
             inner: Arc::new(Inner { plan, client }),
         })

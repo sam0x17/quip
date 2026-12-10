@@ -10,10 +10,12 @@
 //!   never reach a resolver.
 //! - [`guard`] gives a client builder a resolver that answers only
 //!   `localhost` names, with loopback addresses and without a DNS query,
-//!   turns off proxies from the environment, and refuses redirects to
-//!   non-loopback URLs.
+//!   turns off proxies, and refuses redirects to non-loopback URLs. Other
+//!   redirects follow the client's own policy, so a client that follows
+//!   none follows none under the guard either.
 //!
-//! With the guard off, all of these leave requests and builders unchanged.
+//! With the guard off, all of these leave requests unchanged, and [`guard`]
+//! only sets the client's redirect policy.
 
 use reqwest::{
     ClientBuilder, Request, Url,
@@ -30,10 +32,6 @@ use std::{
 
 /// Setting this variable to `1` turns the guard on for the process.
 pub const DENY_EGRESS_VARIABLE: &str = "QUIP_TEST_DENY_EGRESS";
-
-/// The most redirects the guard follows between loopback URLs, as reqwest's
-/// default policy does.
-const MAX_REDIRECTS: usize = 10;
 
 static DENIED: AtomicBool = AtomicBool::new(false);
 
@@ -69,23 +67,22 @@ pub fn check_request(request: &Request) -> Result<(), EgressDenied> {
     check_url(request.url())
 }
 
-/// Adds the guard to a client builder when it is on. Call it after the
-/// builder's own proxy and redirect settings, which it replaces: proxies are
-/// turned off, and redirects are followed only between loopback URLs.
-pub fn guard(builder: ClientBuilder) -> ClientBuilder {
+/// Sets the client's redirect policy, `redirects`, and adds the guard when
+/// it is on. Call it after the builder's own proxy settings, which the guard
+/// replaces: proxies are turned off, and a redirect to a non-loopback URL
+/// fails before `redirects` is asked about it.
+pub fn guard(builder: ClientBuilder, redirects: Policy) -> ClientBuilder {
     if !non_loopback_denied() {
-        return builder;
+        return builder.redirect(redirects);
     }
     builder
         .no_proxy()
         .dns_resolver(Arc::new(LoopbackResolver))
-        .redirect(Policy::custom(|attempt| {
+        .redirect(Policy::custom(move |attempt| {
             if check_url(attempt.url()).is_err() {
                 attempt.error(EgressDenied)
-            } else if attempt.previous().len() > MAX_REDIRECTS {
-                attempt.stop()
             } else {
-                attempt.follow()
+                redirects.redirect(attempt)
             }
         }))
 }

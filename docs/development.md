@@ -836,7 +836,9 @@ The external-provider tests never leave loopback. With
 `QUIP_TEST_DENY_EGRESS=1` (set for every CI job), or once a test starts a fake
 provider, `quip_models::external::egress` refuses non-loopback URLs before a
 request is sent, answers only `localhost` names without DNS, and refuses
-redirects that leave loopback. It covers only HTTP clients built through
+redirects that leave loopback; other redirects follow the client's own policy,
+so the external provider layer, which follows none, follows none in tests
+either. It covers only HTTP clients built through
 `egress::guard` and requests passed to `egress::check_request`: the external
 provider layer and its test harness. The workspace's other HTTP clients (the
 OpenAI-compatible provider, the model downloader, the oMLX and llama.cpp

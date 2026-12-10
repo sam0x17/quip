@@ -218,6 +218,33 @@ async fn an_error_response_never_debug_prints_its_body() {
     echoed.assert_absent("the Debug of ErrorResponse", format!("{failure:?}"));
 }
 
+/// A redirect is never followed, even between loopback URLs under the test
+/// guard: it would carry the credential and custom headers to the host it
+/// names. The 302 is the answer.
+#[tokio::test]
+async fn a_redirect_is_returned_and_never_followed() {
+    let fake = FakeAnthropic::start().await;
+    let key = Sentinel::new();
+    fake.push(Scripted::raw(302, "").header("location", &format!("{}/elsewhere", fake.base_url())));
+    fake.push(Scripted::json(200, json!({"followed": true})));
+    let client = client(
+        &fake.base_url(),
+        AuthPlan {
+            bearer: None,
+            api_key: Some(credential("ANTHROPIC_API_KEY", key.as_str())),
+        },
+        Vec::new(),
+    );
+    let Sent::Failure(failure) = client.send(request()).await.unwrap() else {
+        panic!("the redirect is the answer");
+    };
+    assert_eq!(failure.status, 302);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path(), "/v1/messages");
+    assert_eq!(fake.remaining(), 1);
+}
+
 /// A SOCKS `ALL_PROXY`, common for SSH tunnels, refuses the client with a
 /// message naming the variable, as Claude Code refuses to send through it,
 /// instead of a connect failure that model-retry would keep retrying.

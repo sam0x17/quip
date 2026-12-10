@@ -4,7 +4,7 @@
 mod support;
 
 use quip_models::external::egress::{self, EgressDenied};
-use reqwest::{Client, Url};
+use reqwest::{Client, Url, redirect::Policy};
 use serde_json::{Value, json};
 use std::{error::Error, time::Duration};
 use support::{
@@ -13,9 +13,12 @@ use support::{
 };
 
 fn client() -> Client {
-    egress::guard(Client::builder().timeout(Duration::from_secs(5)))
-        .build()
-        .unwrap()
+    egress::guard(
+        Client::builder().timeout(Duration::from_secs(5)),
+        Policy::default(),
+    )
+    .build()
+    .unwrap()
 }
 
 /// Sends through the guard, as the external HTTP layer's `send()` does.
@@ -284,6 +287,23 @@ async fn non_loopback_destinations_fail() {
         started.elapsed() < Duration::from_secs(2),
         "a refusal waited on the network"
     );
+    // A loopback redirect follows the client's own policy: followed by
+    // reqwest's default, not by a client that follows none.
+    fake.push(Scripted::raw(302, "").header("location", "/next"));
+    fake.push(Scripted::raw(204, ""));
+    let response = send(&client, client.get(format!("{}/start", fake.base_url())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    let strict = egress::guard(Client::builder(), Policy::none())
+        .build()
+        .unwrap();
+    fake.push(Scripted::raw(302, "").header("location", "/next"));
+    let response = send(&strict, strict.get(format!("{}/start", fake.base_url())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 302);
+    assert_eq!(fake.remaining(), 0);
     // localhost names resolve to loopback without a lookup.
     fake.push(anthropic::error(404, "not_found_error", "x"));
     let port = fake.base_url().rsplit(':').next().unwrap().to_owned();
