@@ -45,7 +45,14 @@ fn llama_target(context: Option<u32>) -> CapacityTarget {
         context_tokens: context,
         ..ManagedLlamaSettings::default()
     };
-    CapacityTarget::llama(&managed, "Q3_K_M").unwrap()
+    CapacityTarget::llama(&managed, setup_tier()).unwrap()
+}
+
+/// The tier setup installs for the default Linux model.
+fn setup_tier() -> GgufTier {
+    GgufTier::setup(
+        quip_models::catalog::catalog_entry(&ManagedLlamaSettings::default().model).unwrap(),
+    )
 }
 
 fn matched(target: &CapacityTarget, tokens: u64) -> ReceiptLookup {
@@ -552,11 +559,32 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
     }
     assert!(llama.profile.weights.ends_with(":Q3_K_M"));
     assert_eq!(llama.instances, InstancePolicy::Automatic { max: 1 });
-    let other_tier = CapacityTarget::llama(&ManagedLlamaSettings::default(), "Q4_K_M").unwrap();
-    assert_eq!(
-        ProfileChanges::between(&other_tier.profile, &llama.profile, llama.instances).to_string(),
-        "weights tier"
-    );
+    // Another tier names its id, and its own file and placement bytes go
+    // into the preset digest.
+    let setup = setup_tier();
+    let other_tier = GgufTier {
+        id: "Q4_K_M",
+        files: quip_models::catalog::LinuxModelFiles {
+            weights: "model-Q4_K_M.gguf",
+            weights_bytes: quip_models::catalog::LinuxFileBytes {
+                size: 22_905_000_000,
+                gpu_resident: 21_684_000_000,
+                mtp: 0,
+            },
+            ..setup.files
+        },
+    };
+    let changed = |tier| {
+        let target = CapacityTarget::llama(&ManagedLlamaSettings::default(), tier).unwrap();
+        ProfileChanges::between(&target.profile, &llama.profile, llama.instances).to_string()
+    };
+    assert_eq!(changed(other_tier), "backend revision and weights tier");
+    // A mixed-type recipe that keeps the file name but places other tensors
+    // on the host changes only the preset digest.
+    let mut mixed = setup;
+    mixed.files.weights_bytes.gpu_resident -= 512 << 20;
+    assert_eq!(changed(mixed), "backend revision");
+    assert_eq!(changed(setup), "");
     // Saved settings name the tier setup installs.
     let settings = Settings {
         execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),

@@ -269,12 +269,13 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
     // The catalog's preset digest is stable and leaves out the placeholders.
     let entry =
         quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
-    let digest = capacity_preset_digest(entry);
+    let files = quip_models::catalog::linux_model_files(entry);
+    let digest = capacity_preset_digest(entry.id, files);
     assert!(
         digest.starts_with("sha256:") && digest.len() == 71,
         "{digest}"
     );
-    assert_eq!(digest, capacity_preset_digest(entry));
+    assert_eq!(digest, capacity_preset_digest(entry.id, files));
 }
 
 #[test]

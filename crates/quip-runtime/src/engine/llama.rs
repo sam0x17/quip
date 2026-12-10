@@ -670,11 +670,13 @@ impl PresetText {
 /// for the capacity profile's backend revision: the preset without
 /// `ctx-size` and `predict`, which the capacity receipt decides, the router's
 /// arguments, the per-image token limit, and where full offload puts the
-/// pinned weights and projector.
-pub(crate) fn capacity_preset_digest(entry: &quip_models::catalog::CatalogEntry) -> String {
-    let files = quip_models::catalog::linux_model_files(entry);
+/// installed tier's weights and projector. `files` are that tier's files.
+pub(crate) fn capacity_preset_digest(
+    model_id: &str,
+    files: quip_models::catalog::LinuxModelFiles,
+) -> String {
     // The limits are placeholders; the digest leaves them out.
-    let preset = PresetText::new(entry.id, files.weights, 32_768, 1_024, true);
+    let preset = PresetText::new(model_id, files.weights, 32_768, 1_024, true);
     capacity_digest(
         &preset.text(),
         WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),

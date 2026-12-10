@@ -30,9 +30,12 @@ pub use records::{
 };
 pub use stale::{StaleChange, StaleField, staleness};
 
-use crate::settings::{
-    ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings, Settings,
-    filesystem::Directory,
+use crate::{
+    engine::llama_weights::GgufTier,
+    settings::{
+        ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
+        Settings, filesystem::Directory,
+    },
 };
 use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize};
@@ -223,7 +226,8 @@ impl CapacityTarget {
             ExecutionSettings::ExternalQwen(external) => Some(Self::external(external)),
             ExecutionSettings::ManagedOmlx(managed) => Self::omlx(managed),
             ExecutionSettings::ManagedLlamaCpp(managed) => {
-                Self::llama(managed, quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION)
+                let entry = quip_models::catalog::catalog_entry(&managed.model)?;
+                Self::llama(managed, GgufTier::setup(entry))
             }
         }
     }
@@ -236,6 +240,7 @@ impl CapacityTarget {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return Self::for_settings(settings);
         };
+        let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let tier = settings
             .model_storage
             .destination(config_dir, &managed.model)
@@ -244,10 +249,7 @@ impl CapacityTarget {
                 crate::engine::llama_weights::verified_weights(config_dir, &managed.model, &weights)
                     .ok()
             })
-            .map_or(
-                quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION,
-                |verified| verified.tier,
-            );
+            .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
         Self::llama(managed, tier)
     }
 
@@ -310,8 +312,9 @@ impl CapacityTarget {
         })
     }
 
-    /// `tier` names the installed quantization, such as `Q3_K_M`.
-    pub(crate) fn llama(managed: &ManagedLlamaSettings, tier: &str) -> Option<Self> {
+    /// `tier` is the installed quantization tier of `managed.model`. Its id
+    /// names the weights, and its files feed the preset digest.
+    pub(crate) fn llama(managed: &ManagedLlamaSettings, tier: GgufTier) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let candidate = entry.linux_candidate;
         let configured = u64::from(managed.configured_context_tokens());
@@ -324,12 +327,14 @@ impl CapacityTarget {
                     candidate.backend_source_revision,
                     short_digest(&crate::engine::linux_provision::binary_identity()),
                     short_digest(&crate::engine::linux_provision::runtime_identity()),
-                    short_digest(&crate::engine::llama::capacity_preset_digest(entry)),
+                    short_digest(&crate::engine::llama::capacity_preset_digest(
+                        entry.id, tier.files
+                    )),
                 ),
                 model: entry.id.into(),
                 weights: format!(
-                    "{}@{}:{tier}",
-                    candidate.model_artifact.repository, candidate.model_artifact.revision,
+                    "{}@{}:{}",
+                    candidate.model_artifact.repository, candidate.model_artifact.revision, tier.id,
                 ),
                 instances: 1,
                 ple_ssd_offload: false,

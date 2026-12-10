@@ -174,6 +174,22 @@ pub(super) fn verify_model_for_setup(
     Ok(directory.canonical)
 }
 
+/// Record a receipt from the files' identities without hashing their
+/// contents, for tests whose sparse files stand in for pinned weights.
+#[cfg(test)]
+pub(super) fn record_identities_for_test(
+    config: &Path,
+    weights: &Path,
+    pin: ModelPin,
+    manifest: &ArtifactManifest,
+) -> Result<(), ModelVerificationError> {
+    let source = ModelDirectory::open(weights, pin, manifest)?;
+    let bytes = serde_json::to_vec(&source.snapshot(false)?)?;
+    config_directory(config)?
+        .write(&source.receipt_name(), &bytes, || Ok(()))
+        .map_err(receipt_error)
+}
+
 pub(super) fn verified_model_path(
     config: &Path,
     weights: &Path,

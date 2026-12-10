@@ -2,7 +2,7 @@
 use super::{
     generations, linux_provision,
     llama::{LlamaConfig, LlamaEngine, WeightPlacement},
-    llama_weights,
+    llama_weights::{self, GgufTier, VerifiedWeights},
     omlx::ManagedInference,
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use quip_models::{
     EndpointConfig,
-    catalog::{CatalogEntry, catalog_entry, linux_model_files},
+    catalog::{CatalogEntry, catalog_entry},
 };
 use std::path::PathBuf;
 
@@ -26,7 +26,7 @@ pub struct ManagedLlamaPlan {
     state_dir: PathBuf,
     exec_helper: PathBuf,
     /// The quantization tier of the weights verified at preflight.
-    tier: &'static str,
+    tier: GgufTier,
 }
 
 impl ManagedLlamaPlan {
@@ -57,29 +57,32 @@ impl ManagedLlamaPlan {
             config_dir,
             state_dir,
             exec_helper,
-            tier: quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION,
+            tier: GgufTier::setup(catalog),
         };
-        plan.tier = plan.verified_inputs()?.2;
+        plan.tier = plan.verified_inputs()?.1.tier;
         Ok(Some(plan))
     }
 
-    /// The verified CUDA environment, the verified weights directory and the
-    /// weights' quantization tier.
+    /// The verified CUDA environment and the verified weights with their
+    /// quantization tier.
     fn verified_inputs(
         &self,
-    ) -> SettingsResult<(linux_provision::LinuxEnvironment, PathBuf, &'static str)> {
+    ) -> SettingsResult<(linux_provision::LinuxEnvironment, VerifiedWeights)> {
         let environment = linux_provision::installed(&self.state_dir.join("llama-environments"))
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?
             .ok_or(SettingsError::Invalid(
                 "the pinned CUDA environment is missing; run quip setup --linux-candidate",
             ))?;
+        Ok((environment, self.verified_weights()?))
+    }
+
+    fn verified_weights(&self) -> SettingsResult<VerifiedWeights> {
         let location = self
             .settings
             .model_storage
             .destination(&self.config_dir, self.catalog.id)?;
-        let weights = llama_weights::verified_weights(&self.config_dir, self.catalog.id, &location)
-            .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
-        Ok((environment, weights.directory, weights.tier))
+        llama_weights::verified_weights(&self.config_dir, self.catalog.id, &location)
+            .map_err(|error| SettingsError::ManagedLlama(error.to_string()))
     }
 
     pub(crate) async fn start(
@@ -91,16 +94,19 @@ impl ManagedLlamaPlan {
                 "managed llama.cpp preflight belongs to a different state or config directory",
             ));
         }
-        let (environment, weights, tier) = self.verified_inputs().map_err(super::state_error)?;
+        let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
         let lease_dir = paths.state.join("managed-llama");
         let work = lease_dir.join(format!("generation-{}", quip_types::CommandId::new()));
         Directory::create(&work).map_err(super::state_error)?;
-        let files = linux_model_files(self.catalog);
+        // The launched files and the capacity profile both follow the
+        // verified tier.
+        let tier = weights.tier;
+        let files = tier.files;
         let engine = LlamaEngine::start(LlamaConfig {
             executable: environment.executable().to_owned(),
             library_directory: environment.library_directory().to_owned(),
-            weights: weights.join(files.weights),
-            projector: weights.join(files.projector),
+            weights: weights.directory.join(files.weights),
+            projector: weights.directory.join(files.projector),
             model_id: self.catalog.id.to_owned(),
             context_tokens: self.managed.configured_context_tokens(),
             output_tokens: self.managed.configured_output_tokens(),
@@ -131,7 +137,7 @@ impl ManagedLlamaPlan {
     fn execution_with(
         &self,
         endpoint: EndpointConfig,
-        tier: &str,
+        tier: GgufTier,
     ) -> RuntimeResult<ExecutionConfig> {
         let mut config = ExecutionConfig::llama_with_endpoint(
             endpoint,
@@ -173,4 +179,65 @@ pub fn check_candidate_host() -> std::io::Result<()> {
         ));
     }
     super::llama::probe_llama_host().map_err(Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::CapacityTarget;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn the_engine_plan_and_the_installation_name_the_verified_tier() {
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            path.canonicalize().unwrap()
+        };
+        let (config_dir, state_dir) = (private("config"), private("state with spaces"));
+        let managed = ManagedLlamaSettings::default();
+        let settings = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(managed.clone()),
+            ..Settings::default()
+        };
+        let catalog = catalog_entry(&managed.model).unwrap();
+        let weights = settings
+            .model_storage
+            .destination(&config_dir, catalog.id)
+            .unwrap();
+        llama_weights::sparse_verified_fixture(&config_dir, catalog.id, &weights);
+        let plan = ManagedLlamaPlan {
+            settings: settings.clone(),
+            managed: managed.clone(),
+            catalog,
+            config_dir: config_dir.clone(),
+            state_dir,
+            exec_helper: "/fixture/quip-exec".into(),
+            tier: GgufTier::setup(catalog),
+        };
+        let verified = plan.verified_weights().unwrap();
+        assert_eq!(verified.directory, weights.canonicalize().unwrap());
+        assert_eq!(verified.tier, GgufTier::setup(catalog));
+        let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1/chat/completions").unwrap();
+        let execution = plan.execution_with(endpoint, verified.tier).unwrap();
+        let installed = CapacityTarget::for_installation(&settings, &config_dir).unwrap();
+        assert_eq!(execution.capacity_target.as_ref(), Some(&installed));
+        assert_eq!(
+            installed,
+            CapacityTarget::llama(&managed, verified.tier).unwrap()
+        );
+
+        // Changed weights fail verification, and the plan refuses them.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(weights.join(verified.tier.files.projector))
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        assert!(plan.verified_weights().is_err());
+    }
 }
