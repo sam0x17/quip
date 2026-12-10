@@ -1,4 +1,7 @@
-use super::external::{CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ExternalProviders};
+use super::external::{
+    CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ClaudeResolution, ExternalProviders,
+    codex::{CODEX_PREFIX, CodexModel, CodexResolution},
+};
 use super::*;
 use crate::capacity::CapacityTarget;
 use crate::engine::EngineRoutes;
@@ -286,25 +289,43 @@ pub(super) struct ExternalChat {
 }
 
 impl ExternalChat {
-    fn claude(&self) -> Arc<super::external::ClaudeResolution> {
+    /// The `[providers]` settings in force now and their generation.
+    fn settings(&self) -> (Arc<ProvidersSettings>, u64) {
         match &self.settings {
             ProvidersSource::Live(live) => {
                 let hot = live.current();
-                self.providers
-                    .claude(&self.environment, &hot.providers, hot.generation)
+                (Arc::new(hot.providers.clone()), hot.generation)
             }
-            ProvidersSource::Fixed(settings) => {
-                self.providers.claude(&self.environment, settings, 0)
-            }
+            ProvidersSource::Fixed(settings) => (Arc::clone(settings), 0),
         }
+    }
+
+    fn claude(&self) -> Arc<ClaudeResolution> {
+        let (settings, generation) = self.settings();
+        self.providers
+            .claude(&self.environment, &settings, generation)
+    }
+
+    fn codex(&self) -> Arc<CodexResolution> {
+        let (settings, generation) = self.settings();
+        self.providers
+            .codex(&self.environment, &settings, generation)
+    }
+
+    /// Every credential value the chat's Claude Code and Codex
+    /// configurations hold.
+    fn credentials(&self) -> Arc<quip_agent::secrets::Credentials> {
+        let mut credentials = (**self.claude().credentials()).clone();
+        credentials.extend(self.codex().credentials());
+        Arc::new(credentials)
     }
 }
 
 /// The redactor for a chat's tool and `!` results: its snapshot's secrets
-/// and every credential its Claude Code configuration holds, whether or not
-/// Claude is enabled or the credential is sent (EP §10.3). It asks the
-/// chat's resolution again at each redaction, so a credential the
-/// configuration gains during a run is redacted too.
+/// and every credential its Claude Code and Codex configurations hold,
+/// whether or not the provider is enabled or the credential is sent (EP
+/// §10.3). It asks the chat's resolutions again at each redaction, so a
+/// credential a configuration gains during a run is redacted too.
 pub(super) fn secret_redactor(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
     external: Option<&ExternalChat>,
@@ -315,18 +336,50 @@ pub(super) fn secret_redactor(
     let Some(external) = external else {
         return SecretRedactor::new(pairs, &quip_agent::secrets::Credentials::default());
     };
-    let redactor = SecretRedactor::new(pairs, external.claude().credentials());
+    let redactor = SecretRedactor::new(pairs, &external.credentials());
     let external = external.clone();
-    redactor.with_source(Arc::new(move || {
-        Some(Arc::clone(external.claude().credentials()))
-    }))
+    redactor.with_source(Arc::new(move || Some(external.credentials())))
 }
 
-/// The models one chat can select now: the daemon's, then the Claude models
-/// its configuration lists.
+/// One external model a chat can select.
+#[derive(Clone, Copy)]
+enum ExternalModel<'a> {
+    Claude(&'a ClaudeModel),
+    Codex(&'a CodexModel),
+}
+
+impl ExternalModel<'_> {
+    fn row(&self) -> &ChatModel {
+        match self {
+            Self::Claude(model) => &model.row,
+            Self::Codex(model) => &model.row,
+        }
+    }
+
+    /// The chat's ceiling on this model (EP §6.4).
+    fn ceiling(&self, preferences: &ChatModelPreferences) -> u64 {
+        match self {
+            Self::Claude(model) => model.ceiling(preferences),
+            Self::Codex(model) => model.ceiling(preferences),
+        }
+    }
+
+    /// The effort the chat shows for this model.
+    fn effort(&self, preferences: &ChatModelPreferences) -> Option<String> {
+        match self {
+            Self::Claude(model) => model.effort(preferences),
+            Self::Codex(model) => model.effort(preferences),
+        }
+        .or_else(|| self.row().external.as_ref()?.default_effort.clone())
+    }
+}
+
+/// The models one chat can select now: the daemon's, then the Claude and
+/// Codex models its configurations list.
 struct ChatView {
     models: Vec<ChatModel>,
-    claude: Option<Arc<super::external::ClaudeResolution>>,
+    claude: Option<Arc<ClaudeResolution>>,
+    codex: Option<Arc<CodexResolution>>,
 }
 
 impl ChatView {
@@ -334,25 +387,47 @@ impl ChatView {
         self.claude.as_deref()?.model(id)
     }
 
+    fn codex_model(&self, id: &str) -> Option<&CodexModel> {
+        self.codex.as_deref()?.model(id)
+    }
+
+    fn external(&self, id: &str) -> Option<ExternalModel<'_>> {
+        self.claude_model(id)
+            .map(ExternalModel::Claude)
+            .or_else(|| self.codex_model(id).map(ExternalModel::Codex))
+    }
+
     fn contains(&self, id: &str) -> bool {
         self.models.iter().any(|model| model.id == id)
     }
 
-    /// Why the chat's saved model cannot route: a Claude model this chat's
-    /// configuration does not serve. Never a fallback to another model.
+    /// Why the chat's saved model cannot route: a Claude or Codex model
+    /// this chat's configuration does not serve. Never a fallback to
+    /// another model.
     fn unavailable(&self, preferences: &ChatModelPreferences) -> Option<String> {
         let id = preferences.model.as_deref()?;
         if self.contains(id) {
             return None;
         }
-        match &self.claude {
-            Some(claude) => claude.unavailable(id),
-            None => id.starts_with(CLAUDE_PREFIX).then(|| {
-                "provider_unavailable: claude.no_environment. The chat has no captured \
-                 environment to resolve Claude Code's configuration from."
-                    .to_owned()
-            }),
+        let no_environment = |provider: &str, tool: &str| {
+            format!(
+                "provider_unavailable: {provider}.no_environment. The chat has no captured \
+                 environment to resolve {tool}'s configuration from."
+            )
+        };
+        if id.starts_with(CLAUDE_PREFIX) {
+            return match &self.claude {
+                Some(claude) => claude.unavailable(id),
+                None => Some(no_environment("claude", "Claude Code")),
+            };
         }
+        if id.starts_with(CODEX_PREFIX) {
+            return match &self.codex {
+                Some(codex) => codex.unavailable(id),
+                None => Some(no_environment("codex", "Codex")),
+            };
+        }
+        None
     }
 }
 
@@ -364,12 +439,15 @@ impl ChatInference {
 
     fn view(&self) -> ChatView {
         let claude = self.external.as_ref().map(ExternalChat::claude);
+        let codex = self.external.as_ref().map(ExternalChat::codex);
         let claude_enabled = claude
             .as_deref()
             .is_some_and(|claude| !claude.is_disabled());
-        // `claude/` is reserved while Claude is enabled (EP §6.1). Local
-        // rows carry the daemon's choices as their own context, so a panel
-        // that highlights one while a Claude model is current shows them.
+        let codex_enabled = codex.as_deref().is_some_and(|codex| !codex.is_disabled());
+        // `claude/` and `codex/` are reserved while their provider is
+        // enabled (EP §6.1). Local rows carry the daemon's choices as their
+        // own context, so a panel that highlights one while an external
+        // model is current shows them.
         let local = (!self.context.choices.is_empty()).then(|| ModelContext {
             choices: self.context.choices.to_vec(),
             default: self.context.limit,
@@ -378,7 +456,10 @@ impl ChatInference {
         let mut models: Vec<ChatModel> = self
             .models
             .iter()
-            .filter(|model| !(claude_enabled && model.id.starts_with(CLAUDE_PREFIX)))
+            .filter(|model| {
+                !(claude_enabled && model.id.starts_with(CLAUDE_PREFIX)
+                    || codex_enabled && model.id.starts_with(CODEX_PREFIX))
+            })
             .map(|model| ChatModel {
                 context: model.context.clone().or_else(|| local.clone()),
                 ..model.clone()
@@ -387,7 +468,14 @@ impl ChatInference {
         if let Some(claude) = &claude {
             models.extend(claude.models().iter().map(|model| model.row.clone()));
         }
-        ChatView { models, claude }
+        if let Some(codex) = &codex {
+            models.extend(codex.models().iter().map(|model| model.row.clone()));
+        }
+        ChatView {
+            models,
+            claude,
+            codex,
+        }
     }
 
     fn selection<'a>(
@@ -425,13 +513,12 @@ impl ChatInference {
         let mut context_reason = self.context.reason.to_string();
         let mut context_hint = self.context.hint.to_owned();
         // The chat-level fields describe the current model (EP §6.4).
-        if let Some(claude) = view.claude_model(&model.id) {
+        if let Some(external) = view.external(&model.id) {
             let context = model.context.clone().unwrap_or_default();
-            display.thinking = claude
+            display.thinking = external
                 .effort(&preferences)
-                .or_else(|| model.external.as_ref()?.default_effort.clone())
                 .unwrap_or_else(|| "off".into());
-            display.context_tokens = claude.ceiling(&preferences);
+            display.context_tokens = external.ceiling(&preferences);
             context_limit = model.context_tokens;
             context_choices = context.choices;
             context_reason = context.reason;
@@ -457,8 +544,9 @@ impl ChatInference {
             providers: view
                 .claude
                 .as_deref()
-                .map(|claude| claude.status())
+                .map(ClaudeResolution::status)
                 .into_iter()
+                .chain(view.codex.as_deref().map(CodexResolution::status))
                 .collect(),
         }
     }
@@ -535,9 +623,9 @@ impl ChatInference {
                 }
                 // An effort the new model does not offer is cleared.
                 if preferences.effort.as_ref().is_some_and(|effort| {
-                    view.claude_model(&id).is_none_or(|model| {
+                    view.external(&id).is_none_or(|model| {
                         model
-                            .row
+                            .row()
                             .external
                             .as_ref()
                             .is_none_or(|external| !external.offers_effort(effort))
@@ -577,7 +665,7 @@ impl ChatInference {
                 if let Some(context) = selected
                     .context
                     .as_ref()
-                    .filter(|_| view.claude_model(&selected.id).is_some())
+                    .filter(|_| view.external(&selected.id).is_some())
                 {
                     let id = selected.id.clone();
                     return match tokens {
@@ -680,6 +768,19 @@ impl InferenceRouter for ChatInference {
                     session,
                     resolution,
                     claude,
+                    &preferences,
+                ));
+            }
+            if let (Some(external), Some(codex), Some(resolution)) = (
+                &self.external,
+                view.codex_model(&model.id),
+                view.codex.as_deref(),
+            ) {
+                return Ok(external.providers.route_codex(
+                    &external.environment,
+                    session,
+                    resolution,
+                    codex,
                     &preferences,
                 ));
             }

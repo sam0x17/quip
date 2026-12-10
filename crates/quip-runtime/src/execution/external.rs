@@ -10,6 +10,8 @@
 //! resolution and one [`EndpointMemory`] per endpoint key, and takes a
 //! permit from the provider's own semaphore, separate from local admission.
 
+pub(crate) mod codex;
+pub(crate) mod codex_report;
 pub(crate) mod report;
 
 use super::*;
@@ -36,10 +38,13 @@ use quip_external_config::{
 };
 use quip_models::{
     ModelProvider,
-    wire::anthropic::{
-        AnthropicProvider, AnthropicSettings, UNKNOWN_API_WINDOW,
-        memory::EndpointMemory,
-        model::{ModelTraits, ThinkingDisplay},
+    wire::{
+        anthropic::{
+            AnthropicProvider, AnthropicSettings, UNKNOWN_API_WINDOW,
+            memory::EndpointMemory,
+            model::{ModelTraits, ThinkingDisplay},
+        },
+        responses::ResponsesMemory,
     },
 };
 use quip_types::{
@@ -334,12 +339,12 @@ impl ClaudeResolution {
     }
 }
 
-struct Cached {
+struct Cached<R> {
     /// The live settings generation it was made under: any saved change
     /// resolves again at the next request.
     generation: u64,
     at: Instant,
-    resolution: Arc<ClaudeResolution>,
+    resolution: Arc<R>,
 }
 
 #[derive(Default)]
@@ -370,10 +375,14 @@ impl ChatEntry {
 /// design (EP §5.6.1): one per endpoint, holding no credential.
 #[derive(Default)]
 pub(crate) struct ExternalProviders {
-    cache: Mutex<HashMap<ChatEnvironmentKey, Cached>>,
+    cache: Mutex<HashMap<ChatEnvironmentKey, Cached<ClaudeResolution>>>,
+    codex_cache: Mutex<HashMap<ChatEnvironmentKey, Cached<codex::CodexResolution>>>,
     memories: Mutex<HashMap<String, Arc<EndpointMemory>>>,
+    responses_memories: Mutex<HashMap<String, Arc<ResponsesMemory>>>,
     chats: Mutex<HashMap<SessionId, ChatEntry>>,
     permits: Mutex<Permits>,
+    codex_permits: Mutex<Permits>,
+    codex_statics: codex::CodexStatics,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -536,15 +545,18 @@ impl ExternalProviders {
     /// resolutions cached for an ephemeral chat's snapshot.
     pub(crate) fn forget(&self, sessions: &[SessionId]) {
         lock(&self.chats).retain(|session, _| !sessions.contains(session));
-        lock(&self.cache).retain(|key, _| match key.snapshot {
+        let kept = |key: &ChatEnvironmentKey| match key.snapshot {
             SnapshotKey::Ephemeral(session) => !sessions.contains(&session),
             SnapshotKey::Stored(_) => true,
-        });
+        };
+        lock(&self.cache).retain(|key, _| kept(key));
+        lock(&self.codex_cache).retain(|key, _| kept(key));
     }
 
     /// Whether the periodic reap has anything to drop later.
     pub(crate) fn has_expiring(&self) -> bool {
         !lock(&self.cache).is_empty()
+            || !lock(&self.codex_cache).is_empty()
             || lock(&self.chats)
                 .values()
                 .any(|entry| entry.owner.is_some())
@@ -553,25 +565,14 @@ impl ExternalProviders {
     /// Drops expired resolutions and the state of closed ephemeral chats.
     pub(crate) fn prune(&self) {
         retain_fresh(&mut lock(&self.cache));
+        retain_fresh(&mut lock(&self.codex_cache));
         lock(&self.chats).retain(|_, entry| !entry.closed());
     }
 
-    /// The provider's concurrency permit, sized by the current settings. A
-    /// new size takes effect for later routes; requests already admitted
-    /// keep the old semaphore.
+    /// Claude's concurrency permit, separate from Codex's and from local
+    /// admission.
     fn permit(&self, size: u32) -> Arc<Semaphore> {
-        let mut permits = lock(&self.permits);
-        match &permits.semaphore {
-            Some(semaphore) if permits.size == size => Arc::clone(semaphore),
-            _ => {
-                let semaphore = Arc::new(Semaphore::new(size as usize));
-                *permits = Permits {
-                    size,
-                    semaphore: Some(Arc::clone(&semaphore)),
-                };
-                semaphore
-            }
-        }
+        permit(&self.permits, size)
     }
 
     /// A chat's route to one of its Claude models, with the settings its
@@ -638,9 +639,27 @@ impl ExternalProviders {
     }
 }
 
+/// A provider's concurrency permit, sized by the current settings. A new
+/// size takes effect for later routes; requests already admitted keep the
+/// old semaphore.
+fn permit(permits: &Mutex<Permits>, size: u32) -> Arc<Semaphore> {
+    let mut permits = lock(permits);
+    match &permits.semaphore {
+        Some(semaphore) if permits.size == size => Arc::clone(semaphore),
+        _ => {
+            let semaphore = Arc::new(Semaphore::new(size as usize));
+            *permits = Permits {
+                size,
+                semaphore: Some(Arc::clone(&semaphore)),
+            };
+            semaphore
+        }
+    }
+}
+
 /// Drops resolutions past [`RESOLUTION_TTL`], with the credential values
 /// they hold.
-fn retain_fresh(cache: &mut HashMap<ChatEnvironmentKey, Cached>) {
+fn retain_fresh<R>(cache: &mut HashMap<ChatEnvironmentKey, Cached<R>>) {
     cache.retain(|_, cached| cached.at.elapsed() < RESOLUTION_TTL);
 }
 

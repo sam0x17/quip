@@ -32,6 +32,8 @@ mod chat_models;
 mod chat_setup;
 #[path = "turn_execution/claude.rs"]
 mod claude;
+#[path = "turn_execution/codex.rs"]
+mod codex;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
 #[path = "turn_execution/goals.rs"]

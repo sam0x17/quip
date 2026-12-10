@@ -80,6 +80,11 @@ process from Claude Code's files, the environment and the saved
 for `quip provider` and `quip doctor`: the verdict and code, the endpoint
 host, credential slots, models and notices, plus the explicit `claude
 --version` and `claude auth status --json` checks and an endpoint probe.
+`providers::CodexReport` does the same for Codex from `CODEX_HOME`: the
+provider and its source, the endpoint, credential slot, header and query
+names, billing, the catalog source, models and the ones not yet drivable,
+plus `codex --version`, the explicit `codex login status` cross-check, which
+can narrow `codex.needs_codex_login`, and a `GET <base_url>/models` probe.
 
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,

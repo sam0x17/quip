@@ -58,7 +58,9 @@ mod server;
 /// §8.2).
 #[cfg(feature = "server")]
 pub mod providers {
+    pub use crate::execution::external::codex_report::*;
     pub use crate::execution::external::report::*;
+    pub use quip_external_config::codex::catalog::CatalogSource;
     pub use quip_external_config::{EnvView, Notice, ProcessSpawner, Spawner};
     pub use quip_models::wire::anthropic::Reachability;
 }

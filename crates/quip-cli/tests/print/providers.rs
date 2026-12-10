@@ -64,6 +64,7 @@ impl Providers {
                     enabled,
                     ..ClaudeProviderSettings::default()
                 },
+                ..ProvidersSettings::default()
             },
             ..Settings::default()
         };

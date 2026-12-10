@@ -22,6 +22,8 @@ pub const MINIMUM_CLAUDE_CONTEXT: u64 = MINIMUM_CONTEXT_CEILING + AUTOCOMPACT_BU
 pub struct ProvidersSettings {
     #[serde(skip_serializing_if = "ClaudeProviderSettings::is_default")]
     pub claude: ClaudeProviderSettings,
+    #[serde(skip_serializing_if = "CodexProviderSettings::is_default")]
+    pub codex: CodexProviderSettings,
 }
 
 impl ProvidersSettings {
@@ -30,7 +32,8 @@ impl ProvidersSettings {
     }
 
     pub(super) fn validate(&self) -> SettingsResult<()> {
-        self.claude.validate()
+        self.claude.validate()?;
+        self.codex.validate()
     }
 }
 
@@ -136,15 +139,123 @@ impl ClaudeProviderSettings {
                  49384 tokens",
             ));
         }
-        if self.models.len() > MAX_EXTRA_MODELS
-            || self.models.iter().any(|model| {
-                model.trim().is_empty()
-                    || model.len() > 256
-                    || model.chars().any(|c| c.is_control() || c.is_whitespace())
-            })
-        {
+        if !bounded_models(&self.models) {
             return Err(SettingsError::Invalid(
                 "providers.claude.models must be at most 64 bounded model ids",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a `models` list is at most 64 ids of at most 256 bytes, without
+/// spaces or control characters.
+fn bounded_models(models: &[String]) -> bool {
+    models.len() <= MAX_EXTRA_MODELS
+        && models.iter().all(|model| {
+            !model.trim().is_empty()
+                && model.len() <= 256
+                && !model.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+}
+
+/// The `reasoning.summary` Quip asks Codex models for when Codex's own
+/// `model_reasoning_summary` is not set (EP §4.3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningSummarySetting {
+    #[default]
+    Auto,
+    Concise,
+    Detailed,
+    None,
+}
+
+impl ReasoningSummarySetting {
+    /// The value Codex's catalog and the Responses API use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Concise => "concise",
+            Self::Detailed => "detailed",
+            Self::None => "none",
+        }
+    }
+}
+
+/// `[providers.codex]` (EP §6.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexProviderSettings {
+    #[serde(skip_serializing_if = "is_default")]
+    pub enabled: ProviderEnabled,
+    /// Codex's `--profile <name>`: `$CODEX_HOME/<name>.config.toml` joins
+    /// the layers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Codex's `model_reasoning_summary` wins when set.
+    #[serde(skip_serializing_if = "is_default")]
+    pub reasoning_summary: ReasoningSummarySetting,
+    /// List Responses Lite and code-mode-only models, marked untested
+    /// (EP §5.3.4).
+    #[serde(skip_serializing_if = "is_default")]
+    pub untested_models: bool,
+    /// Extra model slugs to list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Requests in flight to Codex providers at once, across chats.
+    #[serde(skip_serializing_if = "is_default_concurrency")]
+    pub max_concurrent_requests: u32,
+    /// The variable whose value is the bearer for a provider that needs the
+    /// Codex login, which Quip can't use. TOML and command line only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_env: Option<String>,
+}
+
+impl Default for CodexProviderSettings {
+    fn default() -> Self {
+        Self {
+            enabled: ProviderEnabled::Off,
+            profile: None,
+            reasoning_summary: ReasoningSummarySetting::Auto,
+            untested_models: false,
+            models: Vec::new(),
+            max_concurrent_requests: DEFAULT_CONCURRENCY,
+            credential_env: None,
+        }
+    }
+}
+
+impl CodexProviderSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> SettingsResult<()> {
+        if !(1..=MAX_CONCURRENT_REQUESTS).contains(&self.max_concurrent_requests) {
+            return Err(SettingsError::Invalid(
+                "providers.codex.max_concurrent_requests must be between 1 and 64",
+            ));
+        }
+        if self.profile.as_deref().is_some_and(|name| {
+            name.len() > 64 || !quip_external_config::codex::layers::is_profile_name(name)
+        }) {
+            return Err(SettingsError::Invalid(
+                "providers.codex.profile must be a Codex profile name: letters, digits, _ and -",
+            ));
+        }
+        if self.credential_env.as_deref().is_some_and(|name| {
+            name.is_empty()
+                || name.len() > 128
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }) {
+            return Err(SettingsError::Invalid(
+                "providers.codex.credential_env must be an environment variable name",
+            ));
+        }
+        if !bounded_models(&self.models) {
+            return Err(SettingsError::Invalid(
+                "providers.codex.models must be at most 64 bounded model ids",
             ));
         }
         Ok(())
@@ -193,9 +304,7 @@ mod tests {
         );
         parsed.validate().unwrap();
         assert!(toml_edit::de::from_str::<ProvidersSettings>("[claude]\nmodel = \"x\"\n").is_err());
-        assert!(
-            toml_edit::de::from_str::<ProvidersSettings>("[codex]\nenabled = \"on\"\n").is_err()
-        );
+        assert!(toml_edit::de::from_str::<ProvidersSettings>("[codex]\nmodel = \"x\"\n").is_err());
         for invalid in [
             ClaudeProviderSettings {
                 max_concurrent_requests: 0,
@@ -212,6 +321,72 @@ mod tests {
             ClaudeProviderSettings {
                 models: vec!["two words".into()],
                 ..ClaudeProviderSettings::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn codex_keys_parse_and_ship_off() {
+        let defaults = CodexProviderSettings::default();
+        assert_eq!(defaults.enabled, ProviderEnabled::Off);
+        assert_eq!(defaults.reasoning_summary.as_str(), "auto");
+        let parsed: ProvidersSettings = toml_edit::de::from_str(
+            "[codex]\nenabled = \"on\"\nprofile = \"work\"\nreasoning_summary = \"none\"\n\
+             untested_models = true\nmodels = [\"gpt-oss:20b\"]\nmax_concurrent_requests = 2\n\
+             credential_env = \"MY_GATEWAY_KEY\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.codex,
+            CodexProviderSettings {
+                enabled: ProviderEnabled::On,
+                profile: Some("work".into()),
+                reasoning_summary: ReasoningSummarySetting::None,
+                untested_models: true,
+                models: vec!["gpt-oss:20b".into()],
+                max_concurrent_requests: 2,
+                credential_env: Some("MY_GATEWAY_KEY".into()),
+            }
+        );
+        parsed.validate().unwrap();
+        // Only what differs from the defaults is written.
+        assert_eq!(
+            toml_edit::ser::to_string(&ProvidersSettings {
+                codex: CodexProviderSettings {
+                    enabled: ProviderEnabled::Auto,
+                    ..CodexProviderSettings::default()
+                },
+                ..ProvidersSettings::default()
+            })
+            .unwrap(),
+            "codex = { enabled = \"auto\" }\n"
+        );
+        assert_eq!(
+            toml_edit::ser::to_string(&ProvidersSettings::default()).unwrap(),
+            ""
+        );
+        for invalid in [
+            CodexProviderSettings {
+                profile: Some("../work".into()),
+                ..CodexProviderSettings::default()
+            },
+            CodexProviderSettings {
+                profile: Some(String::new()),
+                ..CodexProviderSettings::default()
+            },
+            CodexProviderSettings {
+                credential_env: Some("MY-KEY".into()),
+                ..CodexProviderSettings::default()
+            },
+            CodexProviderSettings {
+                max_concurrent_requests: 65,
+                ..CodexProviderSettings::default()
+            },
+            CodexProviderSettings {
+                models: vec![String::new()],
+                ..CodexProviderSettings::default()
             },
         ] {
             assert!(invalid.validate().is_err(), "{invalid:?}");

@@ -348,7 +348,9 @@ pub struct ExternalModelInfo {
     pub endpoint_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
-    /// The installed CLI is newer than the one Quip was tested with.
+    /// A Codex model Quip may not drive yet (Responses Lite or
+    /// code-mode-only), listed because `[providers.codex] untested_models`
+    /// asks for it (EP §5.3.4).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untested: bool,
 }

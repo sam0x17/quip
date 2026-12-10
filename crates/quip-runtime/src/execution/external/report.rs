@@ -108,7 +108,7 @@ impl ClaudeCli {
 }
 
 /// Dotted numeric comparison; a part that is not a number compares as 0.
-fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+pub(super) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let parts = |text: &str| -> Vec<u64> {
         text.split(['.', '-', '+'])
             .take(3)
@@ -476,6 +476,7 @@ mod tests {
                 enabled,
                 ..ClaudeProviderSettings::default()
             },
+            ..ProvidersSettings::default()
         }
     }
 

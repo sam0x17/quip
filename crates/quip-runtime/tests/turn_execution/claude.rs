@@ -6,13 +6,13 @@ use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore};
 
 #[path = "../../../quip-models/tests/support/fake_providers.rs"]
 #[allow(dead_code)]
-mod fake_providers;
+pub(super) mod fake_providers;
 
 const OPUS: &str = "claude/claude-opus-5-5";
 const SNAPSHOT_TOKEN: &str = "quip-sentinel-snapshot-token-0001";
 const SETTINGS_TOKEN: &str = "quip-sentinel-settings-token-0002";
 
-async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
+pub(super) async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
     let ServerResult::ChatModels(state) =
         ask(client, ClientAction::GetChatModels { session_id }).await
     else {
@@ -21,7 +21,7 @@ async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
     state
 }
 
-async fn change(
+pub(super) async fn change(
     client: &mut Client,
     before: &ChatModelState,
     change: ChatModelChange,
@@ -39,7 +39,7 @@ async fn change(
     Ok(state)
 }
 
-async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
+pub(super) async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
     let ServerResult::Branch(branch) = ask(
         client,
         ClientAction::GetBranch {
@@ -60,7 +60,10 @@ async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
     ))
 }
 
-fn environment(home: &std::path::Path, extra: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+pub(super) fn environment(
+    home: &std::path::Path,
+    extra: &[(&str, &str)],
+) -> Vec<(OsString, OsString)> {
     let mut variables = vec![
         (OsString::from("SHELL"), OsString::from("/bin/sh")),
         (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
@@ -80,7 +83,7 @@ fn home(fixture: &Fixture, name: &str) -> PathBuf {
     home
 }
 
-fn local_config(endpoint: &str) -> ExecutionConfig {
+pub(super) fn local_config(endpoint: &str) -> ExecutionConfig {
     let mut config = ExecutionConfig::qwen(
         endpoint,
         "fixture-qwen",
@@ -146,8 +149,12 @@ async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
     );
     // Each chat's state says, in labels, why Claude is or isn't there
     // (EP §6.2, §6.5), and local rows carry the daemon's own choices.
+    // Codex is off by default and says so; Claude's status comes first.
+    assert_eq!(initial.providers.len(), 2);
+    assert_eq!(initial.providers[1].provider_id, ExternalProviderId::Codex);
+    assert_eq!(initial.providers[1].state, ProviderState::Disabled);
     assert_eq!(
-        initial.providers,
+        initial.providers[..1],
         [ProviderStatus {
             provider_id: ExternalProviderId::Claude,
             state: ProviderState::Ready,
@@ -161,8 +168,8 @@ async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
             endpoint: "127.0.0.1".into(),
         }]
     );
-    let [status] = &unconfigured.providers[..] else {
-        panic!("one provider status: {:?}", unconfigured.providers);
+    let [status, _] = &unconfigured.providers[..] else {
+        panic!("a status per provider: {:?}", unconfigured.providers);
     };
     assert_eq!(status.state, ProviderState::Unavailable);
     assert_eq!(status.code, "claude.no_usable_credential");
@@ -355,7 +362,7 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
     let hidden = state(&mut client, session.id).await;
     assert!(hidden.models.iter().all(|model| model.external.is_none()));
     assert_eq!(hidden.display.model, OPUS);
-    assert_eq!(hidden.providers.len(), 1);
+    assert_eq!(hidden.providers.len(), 2);
     assert_eq!(hidden.providers[0].state, ProviderState::Disabled);
     assert!(hidden.providers[0].credentials.is_empty());
     let refused = turn(&mut client, &session, "still there?").await;
@@ -413,7 +420,7 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
 
 /// Runs one local turn in which the model reads `path` and then answers,
 /// and returns the journaled history and the second request's body.
-async fn read_on_the_local_model(
+pub(super) async fn read_on_the_local_model(
     client: &mut Client,
     listener: &TcpListener,
     session: &Session,

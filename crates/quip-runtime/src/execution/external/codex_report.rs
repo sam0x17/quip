@@ -1,0 +1,616 @@
+//! Codex as the user's Codex configuration gives it to Quip, resolved in
+//! this process with its own environment and working directory (EP §6.8,
+//! §8.1, §8.2): `quip provider`, `quip doctor` and the CLI's model flags.
+//!
+//! Only labels leave a report. The credential values stay inside the
+//! provider it keeps for the reachability check and in the loaded
+//! configuration the explicit `codex login status` check scrubs with.
+
+use super::codex::{
+    CODEX_PREFIX, CachingSpawner, CodexStatics, codex_model, codex_slots, listing, load_catalog,
+};
+use super::report::{ReportedModel, compare_versions};
+use crate::settings::{CodexProviderSettings, ProviderEnabled, ProvidersSettings};
+use quip_external_config::{
+    EnvView, ExplicitQuery, Notice, Platform, RealFs, Spawner,
+    claude::credentials::Reason,
+    codex::{
+        self as codex_config, MIN_CODEX_VERSION, TESTED_CODEX_VERSION,
+        catalog::CatalogSource,
+        credentials::{self as resolver, CodexConfig, CodexCredentials, CodexOverrides, Verdict},
+        layers::CodexInput,
+        login::{leading_phrase, login_state},
+        provider::{ProviderChoice, ProviderSource, printable},
+    },
+    guidance::{CODEX_NEEDS_CODEX_LOGIN, CODEX_SUBSCRIPTION_GATEWAY},
+    spawn::{codex_version, find_program},
+};
+use quip_models::external::http::ResponsesEndpoint;
+use quip_models::wire::{
+    anthropic::Reachability,
+    responses::{ResponsesProvider, ResponsesSettings},
+};
+use quip_types::{Billing, ChatModel, CredentialSlot, ProviderState};
+use std::path::{Path, PathBuf};
+
+/// What the resolver decided, before `[providers.codex] enabled` applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexVerdict {
+    Ready,
+    NotConfigured,
+    Unsupported,
+    Refused,
+}
+
+/// The installed `codex`, when one is on `PATH`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexCli {
+    pub path: PathBuf,
+    /// `None` when `codex --version` failed.
+    pub version: Option<String>,
+}
+
+impl CodexCli {
+    /// A notice when the version is newer than the tested one or older than
+    /// the oldest one Quip expects (EP §4.7).
+    pub fn drift(&self) -> Option<String> {
+        let version = self.version.as_deref()?;
+        if compare_versions(version, TESTED_CODEX_VERSION).is_gt() {
+            Some(format!(
+                "{version} is newer than the tested {TESTED_CODEX_VERSION}"
+            ))
+        } else if compare_versions(version, MIN_CODEX_VERSION).is_lt() {
+            Some(format!(
+                "{version} is older than {MIN_CODEX_VERSION}, the oldest version Quip expects"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// What `codex login status` said (EP §4.3.4 step 5.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodexLoginCheck {
+    /// It narrowed Quip's `codex.needs_codex_login` into this code.
+    Refined(&'static str),
+    /// Its leading phrase, which changes nothing Quip decided; empty when
+    /// it printed no known phrase.
+    Reported(&'static str),
+    /// `codex` is not on `PATH`.
+    NoCli,
+    /// The command failed to run.
+    Failed(String),
+}
+
+/// The provider a report resolved, as labels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderLabel {
+    pub id: String,
+    /// Where the id was chosen, such as `model_provider in ~/.codex/config.toml`.
+    pub source: String,
+}
+
+/// Where the endpoint is and where its base URL came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexEndpointLabel {
+    /// `scheme://host[:port]/path`, without userinfo, query or fragment.
+    pub url: String,
+    pub host: String,
+    pub source: String,
+}
+
+/// Codex for this process's environment and a working directory.
+pub struct CodexReport {
+    pub enabled: ProviderEnabled,
+    pub verdict: CodexVerdict,
+    /// The reason code when not ready.
+    pub code: Option<&'static str>,
+    /// The guidance for `code` (EP §4.5).
+    pub guidance: Option<String>,
+    /// `CODEX_HOME`, as a label, when there is one.
+    pub codex_home: Option<String>,
+    /// `[providers.codex] profile`.
+    pub profile: Option<String>,
+    pub provider: Option<ProviderLabel>,
+    pub endpoint: Option<CodexEndpointLabel>,
+    pub credentials: Vec<CredentialSlot>,
+    /// Where the bearer comes from, such as `GATEWAY_KEY from the
+    /// environment (env_key of model_providers.gateway)`.
+    pub credential: Option<String>,
+    /// Header names, never values.
+    pub headers: Vec<String>,
+    /// Query parameter names, never values.
+    pub query: Vec<String>,
+    pub billing: Option<Billing>,
+    pub catalog: Option<CatalogSource>,
+    /// The default model's internal id and where it was chosen.
+    pub default_model: Option<(String, String)>,
+    pub models: Vec<ReportedModel>,
+    /// Catalog models hidden because Quip can't drive them yet.
+    pub not_drivable: Vec<String>,
+    pub notices: Vec<Notice>,
+    settings: CodexProviderSettings,
+    choice: Option<ProviderChoice>,
+    client: Option<ResponsesProvider>,
+    config: Option<CodexConfig>,
+    statics: CodexStatics,
+    env: EnvView,
+}
+
+impl CodexReport {
+    /// Resolves Codex for `env` and `cwd` under `settings`. It reads files,
+    /// and for a usable provider the catalog, which may run `codex
+    /// --version` and `codex debug models --bundled` through `spawner`, each
+    /// with a fresh, empty temporary home (EP §4.1.4). Nothing is sent.
+    pub fn resolve(
+        env: EnvView,
+        cwd: &Path,
+        settings: &ProvidersSettings,
+        spawner: &dyn Spawner,
+    ) -> Self {
+        let settings = &settings.codex;
+        let mut report = Self {
+            enabled: settings.enabled,
+            verdict: CodexVerdict::NotConfigured,
+            code: None,
+            guidance: None,
+            codex_home: None,
+            profile: settings.profile.clone(),
+            provider: None,
+            endpoint: None,
+            credentials: Vec::new(),
+            credential: None,
+            headers: Vec::new(),
+            query: Vec::new(),
+            billing: None,
+            catalog: None,
+            default_model: None,
+            models: Vec::new(),
+            not_drivable: Vec::new(),
+            notices: Vec::new(),
+            settings: settings.clone(),
+            choice: None,
+            client: None,
+            config: None,
+            statics: CodexStatics::default(),
+            env,
+        };
+        let home = match codex_config::home(&report.env, &RealFs) {
+            Ok(home) => home,
+            Err(error) => {
+                report.code = Some(error.reason());
+                report.guidance = Some(error.to_string());
+                return report;
+            }
+        };
+        report.codex_home = Some(
+            quip_external_config::label(&home.path, &report.env)
+                .as_str()
+                .to_owned(),
+        );
+        let config = CodexConfig::load(&CodexInput {
+            env: &report.env,
+            fs: &RealFs,
+            home: &home,
+            cwd,
+            platform: Platform::current(),
+            profile: settings.profile.as_deref(),
+        });
+        report.notices.extend(config.view.notices.iter().cloned());
+        report.notices.extend(
+            config
+                .view
+                .errors
+                .iter()
+                .chain(&config.errors)
+                .map(|error| Notice {
+                    code: "codex.config_error",
+                    text: error.to_string(),
+                }),
+        );
+        let resolved = resolver::resolve(
+            &config,
+            &report.env,
+            CodexOverrides {
+                credential_env: settings.credential_env.as_deref(),
+            },
+        );
+        report.notices.extend(resolved.notices);
+        report.provider = Some(ProviderLabel {
+            id: printable(&resolved.provider.id).to_owned(),
+            source: provider_source(&resolved.provider),
+        });
+        report.choice = Some(resolved.provider);
+        let endpoint = match resolved.verdict {
+            Verdict::Ready(endpoint) => endpoint,
+            Verdict::NotConfigured(reason) => {
+                report.reason(CodexVerdict::NotConfigured, reason);
+                report.config = Some(config);
+                return report;
+            }
+            Verdict::Unsupported(reason) => {
+                report.reason(CodexVerdict::Unsupported, reason);
+                report.config = Some(config);
+                return report;
+            }
+            Verdict::Refused(reason) => {
+                report.reason(CodexVerdict::Refused, reason);
+                report.config = Some(config);
+                return report;
+            }
+        };
+        report.verdict = CodexVerdict::Ready;
+        report.credentials = codex_slots(&endpoint);
+        report.credential = endpoint
+            .bearer
+            .as_ref()
+            .map(|credential| credential.label(&endpoint.provider_id));
+        report.headers = endpoint
+            .headers
+            .iter()
+            .map(|header| header.name.clone())
+            .collect();
+        report.query = endpoint
+            .query
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        report.endpoint = Some(CodexEndpointLabel {
+            url: endpoint.base_url.as_string(),
+            host: endpoint.base_url.host.clone(),
+            source: endpoint.base_url_source.clone(),
+        });
+        report.billing = Some(endpoint.billing);
+        let caching = CachingSpawner::new(spawner, &report.statics);
+        let (catalog, _) = load_catalog(&config, &report.env, &caching);
+        report.catalog = Some(catalog.source);
+        report
+            .notices
+            .extend(catalog.errors.iter().map(|error| Notice {
+                code: "codex.catalog_error",
+                text: error.to_string(),
+            }));
+        let listed = listing(&config, &catalog.entries, &endpoint, settings);
+        let models: Vec<_> = listed
+            .models
+            .iter()
+            .map(|model| codex_model(&config, model, settings, &endpoint))
+            .collect();
+        report.default_model = listed.default.as_ref().map(|slug| {
+            (
+                format!("{CODEX_PREFIX}{slug}"),
+                listed.default_source.clone(),
+            )
+        });
+        if let Some(note) = listed.default_note.clone() {
+            report.notices.push(Notice {
+                code: "codex.default_replaced",
+                text: note,
+            });
+        }
+        report.not_drivable = listed.not_drivable.clone();
+        report.models = models
+            .iter()
+            .map(|model| ReportedModel {
+                row: model.row.clone(),
+                max_output_tokens: codex_config::models::PROVIDER_MAX_OUTPUT,
+                compaction_trigger: model
+                    .row
+                    .context
+                    .as_ref()
+                    .and_then(|context| model.policy(context.default))
+                    .map(|policy| policy.trigger_tokens()),
+            })
+            .collect();
+        let Some(first) = models.first() else {
+            report.verdict = CodexVerdict::Unsupported;
+            report.code = Some("codex.no_models");
+            report.guidance = Some(
+                "Quip found no Codex model it can drive: set model in Codex's config.toml, or \
+                 list one in [providers.codex] models."
+                    .into(),
+            );
+            report.config = Some(config);
+            return report;
+        };
+        let wire = first.row.display_id.clone().unwrap_or_default();
+        match ResponsesProvider::new(
+            ResponsesEndpoint::from_codex(*endpoint),
+            ResponsesSettings::new(wire),
+        ) {
+            Ok(client) => report.client = Some(client),
+            Err(error) => {
+                report.verdict = CodexVerdict::Unsupported;
+                report.code = Some("codex.client");
+                report.guidance = Some(format!(
+                    "Quip could not prepare the Codex client ({:?}).",
+                    error.kind
+                ));
+            }
+        }
+        report.config = Some(config);
+        report
+    }
+
+    fn reason(&mut self, verdict: CodexVerdict, reason: Reason) {
+        self.verdict = verdict;
+        self.code = Some(reason.code);
+        self.guidance = Some(reason.text);
+    }
+
+    /// What a chat started here sees, as the daemon decides it: `off`, and
+    /// `auto` with nothing configured, hide Codex.
+    pub fn state(&self) -> ProviderState {
+        match (self.enabled, self.verdict) {
+            (ProviderEnabled::Off, _) => ProviderState::Disabled,
+            (_, CodexVerdict::Ready) => ProviderState::Ready,
+            (ProviderEnabled::Auto, CodexVerdict::NotConfigured) => ProviderState::Disabled,
+            _ => ProviderState::Unavailable,
+        }
+    }
+
+    /// The rows a chat started here lists: none unless Codex is ready.
+    pub fn listed_rows(&self) -> Vec<ChatModel> {
+        if self.state() != ProviderState::Ready {
+            return Vec::new();
+        }
+        self.models.iter().map(|model| model.row.clone()).collect()
+    }
+
+    /// The `codex` binary on this environment's `PATH`, and its version
+    /// from `codex --version`, which runs with a fresh, empty home.
+    pub fn cli(&self, spawner: &dyn Spawner) -> Option<CodexCli> {
+        let path = find_program("codex", &self.env)?;
+        let caching = CachingSpawner::new(spawner, &self.statics);
+        Some(CodexCli {
+            path,
+            version: codex_version(&caching, &self.env),
+        })
+    }
+
+    /// Runs the explicit `codex login status` cross-check (EP §4.3.4)
+    /// through `spawner`, which must allow explicit queries. Only its
+    /// leading phrase is kept. A `codex.needs_codex_login` verdict is
+    /// refined by the answer.
+    pub fn check_login(&mut self, spawner: &dyn Spawner) -> CodexLoginCheck {
+        let Some(config) = &self.config else {
+            return CodexLoginCheck::Failed("Codex's configuration could not be read".into());
+        };
+        if find_program("codex", &self.env).is_none() {
+            return CodexLoginCheck::NoCli;
+        }
+        let scrubber = config.scrubber(&self.env, self.settings.credential_env.as_deref());
+        let output =
+            match spawner.run_explicit(ExplicitQuery::CodexLoginStatus, &self.env, &scrubber) {
+                Ok(output) => output,
+                Err(error) => return CodexLoginCheck::Failed(error.to_string()),
+            };
+        let phrase = leading_phrase(&output.stderr);
+        if self.code != Some(CODEX_NEEDS_CODEX_LOGIN.code) {
+            return CodexLoginCheck::Reported(phrase);
+        }
+        let Some(choice) = self.choice.clone() else {
+            return CodexLoginCheck::Reported(phrase);
+        };
+        let refined = CodexCredentials {
+            provider: choice,
+            verdict: Verdict::NotConfigured(Reason {
+                code: CODEX_NEEDS_CODEX_LOGIN.code,
+                text: self.guidance.clone().unwrap_or_default(),
+            }),
+            notices: Vec::new(),
+        }
+        .refine(
+            login_state(output.status, phrase),
+            self.codex_home.as_deref().unwrap_or("CODEX_HOME"),
+        );
+        match refined.verdict {
+            Verdict::Unsupported(reason) => {
+                let code = reason.code;
+                self.reason(CodexVerdict::Unsupported, reason);
+                CodexLoginCheck::Refined(code)
+            }
+            Verdict::NotConfigured(reason) if reason.code != CODEX_NEEDS_CODEX_LOGIN.code => {
+                let code = reason.code;
+                self.reason(CodexVerdict::NotConfigured, reason);
+                CodexLoginCheck::Refined(code)
+            }
+            _ => CodexLoginCheck::Reported(phrase),
+        }
+    }
+
+    /// Whether a ready endpoint answers and accepts the credential, with
+    /// one free `GET <base>/models` (EP §8.1). `None` when there is no
+    /// endpoint to ask. A non-first-party answer with subscription
+    /// rate-limit headers adds the `codex.subscription_gateway` notice.
+    pub async fn probe(&mut self) -> Option<Result<Reachability, String>> {
+        let client = self.client.as_ref()?;
+        let result = client.probe().await.map_err(|error| error.message);
+        if client.memory().take_subscription_notice() {
+            let host = self
+                .endpoint
+                .as_ref()
+                .map_or("the endpoint", |endpoint| endpoint.host.as_str());
+            self.notices.push(Notice {
+                code: CODEX_SUBSCRIPTION_GATEWAY.code,
+                text: CODEX_SUBSCRIPTION_GATEWAY.render(&[("host", host)]),
+            });
+        }
+        Some(result)
+    }
+}
+
+/// `model_provider in ~/.codex/config.toml`, or `Codex's default`.
+fn provider_source(choice: &ProviderChoice) -> String {
+    let file = choice
+        .file
+        .as_ref()
+        .map_or_else(String::new, |file| file.as_str().to_owned());
+    match choice.source {
+        ProviderSource::Default => "Codex's default".into(),
+        ProviderSource::Requirements => format!("pinned by {file}"),
+        ProviderSource::Override => "--codex-provider".into(),
+        ProviderSource::ManagedConfig
+        | ProviderSource::ProfileConfig
+        | ProviderSource::UserConfig
+        | ProviderSource::SystemConfig => format!("model_provider in {file}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_external_config::{CliQuery, SpawnError, SpawnOutput};
+
+    const KEY: &str = "quip-sentinel-codex-report-key-0001";
+    const PASSWORD: &str = "quip-sentinel-codex-report-password";
+
+    /// No `codex` runs.
+    struct NoCodex;
+    impl Spawner for NoCodex {
+        fn run(&self, _: CliQuery, _: &EnvView) -> Result<SpawnOutput, SpawnError> {
+            Err(SpawnError::NotFound)
+        }
+    }
+
+    fn providers(enabled: ProviderEnabled) -> ProvidersSettings {
+        let mut settings = ProvidersSettings::default();
+        settings.codex.enabled = enabled;
+        settings
+    }
+
+    fn resolve(home: &Path, config: &str, vars: &[(&str, &str)]) -> CodexReport {
+        let codex = home.join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(codex.join("config.toml"), config).unwrap();
+        let env = EnvView::from_vars(
+            [("HOME", home.to_str().unwrap()), ("PATH", "/nonexistent")]
+                .into_iter()
+                .chain(vars.iter().copied()),
+        );
+        CodexReport::resolve(env, home, &providers(ProviderEnabled::Auto), &NoCodex)
+    }
+
+    fn labels(report: &CodexReport) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            report.verdict,
+            report.code,
+            report.guidance,
+            report.codex_home,
+            report.provider,
+            report.endpoint,
+            report.credentials,
+            report.credential,
+            report.headers,
+            report.query,
+            report.default_model,
+            report.models,
+            report.notices,
+        )
+    }
+
+    #[test]
+    fn a_gateway_report_names_everything_by_label() {
+        let home = tempfile::tempdir().unwrap();
+        let report = resolve(
+            home.path(),
+            &format!(
+                "model = \"gpt-5.5\"\nmodel_provider = \"gateway\"\n\
+                 [model_providers.gateway]\nname = \"Gateway\"\n\
+                 base_url = \"https://user:{PASSWORD}@llm-gateway.example.com/v1\"\n\
+                 env_key = \"GATEWAY_KEY\"\nquery_params = {{ \"api-key\" = \"{PASSWORD}\" }}\n\
+                 http_headers = {{ \"X-Team\" = \"{PASSWORD}\" }}\n"
+            ),
+            &[("GATEWAY_KEY", KEY)],
+        );
+        assert_eq!(report.verdict, CodexVerdict::Ready, "{:?}", report.guidance);
+        assert_eq!(report.state(), ProviderState::Ready);
+        assert_eq!(report.codex_home.as_deref(), Some("~/.codex"));
+        assert_eq!(
+            report.provider,
+            Some(ProviderLabel {
+                id: "gateway".into(),
+                source: "model_provider in ~/.codex/config.toml".into(),
+            })
+        );
+        let endpoint = report.endpoint.as_ref().unwrap();
+        assert_eq!(endpoint.url, "https://llm-gateway.example.com/v1");
+        assert_eq!(endpoint.host, "llm-gateway.example.com");
+        assert_eq!(
+            report.credential.as_deref(),
+            Some("GATEWAY_KEY from the environment (env_key of model_providers.gateway)")
+        );
+        assert_eq!(report.headers, ["x-team"]);
+        assert_eq!(report.query, ["api-key"]);
+        assert_eq!(report.billing, Some(Billing::Unknown));
+        assert_eq!(report.catalog, Some(CatalogSource::Unavailable));
+        // Without a catalog the configured model lists with Codex's
+        // fallback window and minimal efforts.
+        assert_eq!(
+            report.default_model,
+            Some((
+                "codex/gpt-5.5".into(),
+                "model in ~/.codex/config.toml".into()
+            ))
+        );
+        let model = &report.models[0];
+        assert_eq!(model.row.id, "codex/gpt-5.5");
+        assert_eq!(model.row.context_tokens, 121_600);
+        assert_eq!(model.max_output_tokens, 128_000);
+        // Quip's output reserve, an eighth of the window, sets the trigger
+        // below Codex's 115,200.
+        assert_eq!(model.compaction_trigger, Some(106_400));
+        assert_eq!(report.listed_rows().len(), 1);
+        let text = labels(&report);
+        assert!(!text.contains(KEY), "{text}");
+        assert!(!text.contains(PASSWORD), "{text}");
+    }
+
+    #[test]
+    fn a_chatgpt_backend_and_a_legacy_profile_are_unavailable_even_under_auto() {
+        let home = tempfile::tempdir().unwrap();
+        let backend = resolve(
+            home.path(),
+            "model_provider = \"gateway\"\n[model_providers.gateway]\nname = \"Gateway\"\n\
+             base_url = \"https://ChatGPT.com./backend-api/codex\"\nenv_key = \"GATEWAY_KEY\"\n",
+            &[("GATEWAY_KEY", KEY)],
+        );
+        assert_eq!(backend.verdict, CodexVerdict::Refused);
+        assert_eq!(backend.code, Some("codex.chatgpt_backend"));
+        assert_eq!(backend.state(), ProviderState::Unavailable);
+        assert!(backend.endpoint.is_none() && backend.listed_rows().is_empty());
+
+        let legacy = resolve(
+            home.path(),
+            "profile = \"work\"\n[profiles.work]\nmodel = \"gpt-5.5\"\n",
+            &[("CODEX_API_KEY", KEY)],
+        );
+        assert_eq!(legacy.code, Some("codex.legacy_profile"));
+        assert_eq!(legacy.state(), ProviderState::Unavailable);
+        assert!(!labels(&legacy).contains(KEY));
+
+        let unconfigured = resolve(home.path(), "", &[]);
+        assert_eq!(unconfigured.code, Some("codex.needs_codex_login"));
+        assert_eq!(unconfigured.state(), ProviderState::Disabled);
+    }
+
+    #[test]
+    fn codex_versions_compare_with_the_tested_one() {
+        let cli = |version: &str| CodexCli {
+            path: PathBuf::from("/bin/codex"),
+            version: Some(version.into()),
+        };
+        assert_eq!(cli(TESTED_CODEX_VERSION).drift(), None);
+        assert_eq!(
+            cli("0.176.2").drift().as_deref(),
+            Some("0.176.2 is newer than the tested 0.175.0")
+        );
+        assert_eq!(
+            cli("0.169.0").drift().as_deref(),
+            Some("0.169.0 is older than 0.170.0, the oldest version Quip expects")
+        );
+    }
+}
