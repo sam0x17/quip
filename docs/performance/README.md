@@ -266,9 +266,11 @@ Fixtures that turn scenarios run on (`tail`, `small`, `long`, `long-active`,
 journal worker loads the target branch, its costs are charged with the
 conservative Qwen image profile and the request is prepared, and the nominal
 context plus fixed costs must stay 2% or more below the compaction trigger of
-the window the scenario passes: 1,048,576 tokens, or N / 0.9 for `active@N`
-when that is larger.
-The fixture's manifest records the result.
+the window the scenario passes: 1,048,576 tokens for the fixed profiles, and
+for `active@N` the live chat's ceiling, which the caller names
+(`FixtureCache::fixture_at`, or `quip-perf fixtures --context-tokens`). The
+window is part of the fixture's key, and the fixture's manifest records the
+result.
 
 ## Hardware profiles
 

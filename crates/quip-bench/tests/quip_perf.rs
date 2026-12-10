@@ -155,6 +155,7 @@ fn help_version_and_usage_errors() {
         &["baseline", "run"],
         &["baseline", "--accept"],
         &["fixtures", "--seed", "x"],
+        &["fixtures", "--context-tokens", "x"],
         &["fixtures", "no-such-profile"],
     ] {
         let output = sandbox.quip_perf(args);
@@ -486,6 +487,28 @@ fn fixtures_build_once_then_come_from_the_cache() {
         "{}",
         text(&rebuilt)
     );
+    assert!(
+        printed.contains(", admitted at 1048576 tokens, "),
+        "{printed}"
+    );
+    // Another window is another fixture; profiles no turn scenario runs on
+    // are not admitted, so the window leaves them alone.
+    let mut args = vec!["fixtures", "--fixture-cache", cache.to_str().unwrap()];
+    args.extend(["--context-tokens", "65536", "tail", "tiny"]);
+    let windowed = sandbox.quip_perf(&args);
+    assert!(windowed.status.success(), "{}", text(&windowed));
+    let printed = stdout(&windowed);
+    let tail = printed.lines().next().unwrap();
+    assert!(tail.contains(" built in "), "{printed}");
+    assert!(tail.contains(", admitted at 65536 tokens, "), "{printed}");
+    assert!(printed.contains("tiny: tiny-s1-d"), "{printed}");
+    assert!(!printed.contains("tiny tokens, admitted"), "{printed}");
+    // active@N needs the window its live chat runs at.
+    let mut args = vec!["fixtures", "--fixture-cache", cache.to_str().unwrap()];
+    args.push("active@32000");
+    let unnamed = sandbox.quip_perf(&args);
+    assert_eq!(unnamed.status.code(), Some(1), "{}", text(&unnamed));
+    assert!(String::from_utf8_lossy(&unnamed.stderr).contains("--context-tokens"));
 
     // The guard keeps the cache out of the sandbox's live directories.
     let live = sandbox.home.join(".local/share/quip/fixtures");

@@ -8,7 +8,7 @@
 //! `bridge::prepare_request`. Each must succeed, and the target's nominal
 //! active tokens plus the fixed costs must stay at least
 //! [`MARGIN_PERCENT`]% below the automatic compaction trigger of the window
-//! the scenario passes with `--context-tokens`.
+//! the scenario passes with `--context-tokens` (see [`window`]).
 
 use crate::{
     Error,
@@ -89,14 +89,23 @@ pub fn runs_turns(profile: Profile) -> bool {
     )
 }
 
-/// The window the turn scenarios of `profile` pass. Fixed profiles run on
-/// the synthetic model's window. Live mode sizes `active@N` to 0.9 of the
-/// chat's ceiling, so its window is the ceiling that sizing implies, and
-/// never smaller than the synthetic model's.
-pub fn window(profile: Profile) -> u64 {
-    match profile {
-        Profile::Active(tokens) => MODEL_CONTEXT_TOKENS.max((tokens * 10).div_ceil(9)),
-        _ => MODEL_CONTEXT_TOKENS,
+/// The window a fixture of `profile` is admitted against: `requested`, the
+/// `--context-tokens` its turn scenarios pass, or by default the synthetic
+/// model's window for the fixed profiles. `active@N` has no default, since
+/// live mode runs it at the chat's own ceiling, which only the caller knows.
+/// A profile no turn scenario runs on is never admitted and takes no window.
+pub fn window(profile: Profile, requested: Option<u64>) -> Result<Option<u64>, Error> {
+    match (runs_turns(profile), requested, profile) {
+        (false, None, _) => Ok(None),
+        (false, Some(_), _) => Err(Error::Fixture(format!(
+            "no turn scenario runs on {profile}, so it is admitted against no window"
+        ))),
+        (true, Some(window), _) => Ok(Some(window)),
+        (true, None, Profile::Active(_)) => Err(Error::Fixture(format!(
+            "{profile} is admitted against the window its scenario passes with \
+             --context-tokens; name it"
+        ))),
+        (true, None, _) => Ok(Some(MODEL_CONTEXT_TOKENS)),
     }
 }
 
@@ -188,7 +197,8 @@ mod tests {
             Profile::LongActive,
         ] {
             assert!(runs_turns(profile));
-            assert_eq!(window(profile), MODEL_CONTEXT_TOKENS);
+            assert_eq!(window(profile, None).unwrap(), Some(MODEL_CONTEXT_TOKENS));
+            assert_eq!(window(profile, Some(65_536)).unwrap(), Some(65_536));
         }
         for profile in [
             Profile::Tiny,
@@ -197,10 +207,23 @@ mod tests {
             Profile::HostHeavy,
         ] {
             assert!(!runs_turns(profile));
+            assert_eq!(window(profile, None).unwrap(), None);
+            let error = window(profile, Some(MODEL_CONTEXT_TOKENS)).unwrap_err();
+            assert!(error.to_string().contains("admitted against no window"));
         }
+        // active@N runs at a live chat's ceiling, never at an implied one.
         assert!(runs_turns(Profile::Active(64_000)));
-        assert_eq!(window(Profile::Active(64_000)), MODEL_CONTEXT_TOKENS);
-        assert_eq!(window(Profile::Active(1_800_000)), 2_000_000);
+        let error = window(Profile::Active(64_000), None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("active@64000 is admitted against"),
+            "{error}"
+        );
+        assert_eq!(
+            window(Profile::Active(64_000), Some(32_768)).unwrap(),
+            Some(32_768)
+        );
         // long-active is sized to pass at the synthetic model's window.
         let policy = CompactionPolicy::for_capacity(MODEL_CONTEXT_TOKENS, OUTPUT_TOKENS).unwrap();
         let trigger = policy.trigger_tokens();

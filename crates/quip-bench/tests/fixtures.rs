@@ -91,13 +91,20 @@ fn keys_follow_content_location_and_schema() {
     let elsewhere =
         FixtureCache::open(cache.base.join("other fixtures"), guard(&cache.home)).unwrap();
     assert_ne!(elsewhere.key(Profile::Tail, 1).unwrap(), tail);
-    assert!(
+    // So does the window a fixture is admitted against.
+    let window = cache.cache.key_at(Profile::Tail, 1, 65_536).unwrap();
+    assert_ne!(digest(&window), digest(&tail));
+    assert_eq!(
         cache
             .cache
-            .key(Profile::Active(64_000), 1)
-            .unwrap()
-            .starts_with("active@64000-s1-d")
+            .key_at(Profile::Tail, 1, synth::MODEL_CONTEXT_TOKENS)
+            .unwrap(),
+        tail
     );
+    let active = cache.cache.key_at(Profile::Active(64_000), 1, 65_536);
+    assert!(active.unwrap().starts_with("active@64000-s1-d"));
+    // active@N has no default window.
+    assert!(cache.cache.key(Profile::Active(64_000), 1).is_err());
 }
 
 #[test]
@@ -342,6 +349,41 @@ fn admission_names_the_profile_seed_check_and_margin() {
 }
 
 #[test]
+fn active_fixtures_are_admitted_against_the_window_they_name() {
+    let cache = cache();
+    let profile = Profile::Active(Profile::MIN_ACTIVE);
+    // A live chat's ceiling, which only the caller knows, has no default.
+    let error = cache.cache.fixture(profile, 1).unwrap_err().to_string();
+    assert!(error.contains("--context-tokens"), "{error}");
+    // A 65,536-token window compacts at 49,152 tokens, above the context.
+    let fixture = cache.cache.fixture_at(profile, 1, 65_536).unwrap();
+    assert!(fixture.built);
+    let admission = fixture.manifest.admission.as_ref().unwrap();
+    assert_eq!((admission.window, admission.trigger), (65_536, 49_152));
+    assert!(admission.nominal_tokens + admission.fixed_tokens <= admission.limit);
+    assert!(!cache.cache.fixture_at(profile, 1, 65_536).unwrap().built);
+    // Linux's default 32,768-token ceiling compacts at 24,576 tokens, below
+    // the smallest active@N, so that fixture is refused, not admitted at a
+    // larger window.
+    let error = cache
+        .cache
+        .fixture_at(profile, 1, 32_768)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("active@32000 seed 1 fails admission at compaction trigger"),
+        "{error}"
+    );
+    assert!(error.contains("of a 32768-token window"), "{error}");
+    // A profile that no turn scenario runs on takes no window.
+    let error = cache
+        .cache
+        .fixture_at(Profile::Tiny, 1, 65_536)
+        .unwrap_err();
+    assert!(error.to_string().contains("admitted against no window"));
+}
+
+#[test]
 fn a_fixture_from_before_admission_is_built_again() {
     let cache = cache();
     let first = cache.cache.fixture(Profile::Tail, 1).unwrap();
@@ -353,6 +395,17 @@ fn a_fixture_from_before_admission_is_built_again() {
     std::fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
     let rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
     assert!(rebuilt.built && rebuilt.manifest.admission.is_some());
+    drop(rebuilt);
+    // A manifest admitted against another window is not admitted against
+    // this one.
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    value["admission"]["window"] = 2_000_000.into();
+    std::fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+    let rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    assert!(rebuilt.built);
+    let admission = rebuilt.manifest.admission.as_ref().unwrap();
+    assert_eq!(admission.window, synth::MODEL_CONTEXT_TOKENS);
 }
 
 #[test]

@@ -2542,7 +2542,10 @@ holds `binding.json`. A fixture that turn scenarios run on (`tail`, `small`,
 the daemon's own journal worker (`quip_runtime::bench::journal`, behind
 `quip-runtime`'s `bench` feature) loads the target branch, the request is
 prepared, and the context plus fixed costs must stay 2% below the compaction
-trigger, or the build fails naming the profile, seed, check and shortfall. The
+trigger of the window the scenario passes, or the build fails naming the
+profile, seed, check and shortfall. The fixed profiles default to the synthetic
+model's 1,048,576 tokens; `active@N` runs at a live chat's ceiling, so it needs
+`FixtureCache::fixture_at` with that window, which is part of the key. The
 default cache is `.local/perf/fixtures` in the
 checkout, which Git ignores; tests build fixtures in temporary directories
 instead. `guard::Guard` refuses every live and legacy state and config

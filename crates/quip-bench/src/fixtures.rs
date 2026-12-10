@@ -17,8 +17,8 @@
 //! The key is `<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`, where the
 //! digest covers the generated content and its timestamps, `SYNTH_VERSION`,
 //! [`SINK_VERSION`], the cache root (which fixes the cwd and home paths), the
-//! project template and the snapshot's search path, so any change to them
-//! builds a new fixture. A change to how [`StoreSink`] writes a history bumps
+//! project template, the snapshot's search path and the admission window,
+//! so any change to them builds a new fixture. A change to how [`StoreSink`] writes a history bumps
 //! [`SINK_VERSION`]. A builder holds the key's lock
 //! exclusively, builds into `<key>.tmp-<random>` and renames it into place; a
 //! run holds it shared, and exclusively while it resets the cwd. A fixture
@@ -186,13 +186,25 @@ impl FixtureCache {
         &self.root
     }
 
-    /// The key of `profile` at `seed` in this cache, from a generation pass
+    /// The key of `profile` at `seed` in this cache, admitted against the
+    /// default window (see [`admission::window`]), from a generation pass
     /// that writes nothing.
     pub fn key(&self, profile: Profile, seed: u64) -> Result<String, Error> {
-        Ok(self.key_for(&synth::summarize(profile, seed)?))
+        self.key_in(profile, seed, None)
     }
 
-    fn key_for(&self, summary: &Summary) -> String {
+    /// The key of `profile` at `seed` admitted against a `window`-token
+    /// context.
+    pub fn key_at(&self, profile: Profile, seed: u64, window: u64) -> Result<String, Error> {
+        self.key_in(profile, seed, Some(window))
+    }
+
+    fn key_in(&self, profile: Profile, seed: u64, window: Option<u64>) -> Result<String, Error> {
+        let window = admission::window(profile, window)?;
+        Ok(self.key_for(&synth::summarize(profile, seed)?, window))
+    }
+
+    fn key_for(&self, summary: &Summary, window: Option<u64>) -> String {
         let mut hasher = Sha256::new();
         for part in [
             summary.digest.as_bytes(),
@@ -202,6 +214,7 @@ impl FixtureCache {
             self.root.as_os_str().as_encoded_bytes(),
             template_digest().as_bytes(),
             SNAPSHOT_PATH.as_bytes(),
+            &window.unwrap_or(0).to_le_bytes(),
         ] {
             hasher.update((part.len() as u64).to_le_bytes());
             hasher.update(part);
@@ -215,19 +228,41 @@ impl FixtureCache {
         )
     }
 
-    /// The fixture of `profile` at `seed`, built if no valid one exists.
+    /// The fixture of `profile` at `seed`, built if no valid one exists. A
+    /// profile that turn scenarios run on is admitted against its default
+    /// window; `active@N` has none, so it needs [`Self::fixture_at`].
     pub fn fixture(&self, profile: Profile, seed: u64) -> Result<Fixture, Error> {
-        self.get(profile, seed, false)
+        self.get(profile, seed, None, false)
+    }
+
+    /// The fixture of `profile` at `seed`, admitted against the
+    /// `window`-token context its scenario passes with `--context-tokens`,
+    /// such as a live chat's ceiling. A fixture admitted against another
+    /// window is a different fixture.
+    pub fn fixture_at(&self, profile: Profile, seed: u64, window: u64) -> Result<Fixture, Error> {
+        self.get(profile, seed, Some(window), false)
     }
 
     /// Builds the fixture again even if a valid one exists.
     pub fn rebuild(&self, profile: Profile, seed: u64) -> Result<Fixture, Error> {
-        self.get(profile, seed, true)
+        self.get(profile, seed, None, true)
     }
 
-    fn get(&self, profile: Profile, seed: u64, rebuild: bool) -> Result<Fixture, Error> {
+    /// [`Self::fixture_at`], built again even if a valid one exists.
+    pub fn rebuild_at(&self, profile: Profile, seed: u64, window: u64) -> Result<Fixture, Error> {
+        self.get(profile, seed, Some(window), true)
+    }
+
+    fn get(
+        &self,
+        profile: Profile,
+        seed: u64,
+        window: Option<u64>,
+        rebuild: bool,
+    ) -> Result<Fixture, Error> {
+        let window = admission::window(profile, window)?;
         let summary = synth::summarize(profile, seed)?;
-        let key = self.key_for(&summary);
+        let key = self.key_for(&summary, window);
         let directory = self.root.join(&key);
         let lock = OpenOptions::new()
             .create(true)
@@ -238,7 +273,7 @@ impl FixtureCache {
             .open(self.root.join(format!("{key}.lock")))?;
         if !rebuild {
             fs2::FileExt::lock_shared(&lock)?;
-            if let Some(manifest) = valid(&self.root, &key, &summary) {
+            if let Some(manifest) = valid(&self.root, &key, &summary, window) {
                 return Ok(self.held(manifest, directory, false, lock));
             }
             fs2::FileExt::unlock(&lock)?;
@@ -248,11 +283,11 @@ impl FixtureCache {
             None
         } else {
             // Another builder may have finished while this one waited.
-            valid(&self.root, &key, &summary)
+            valid(&self.root, &key, &summary, window)
         };
         let (manifest, built) = match found {
             Some(manifest) => (manifest, false),
-            None => (self.build(&key, &summary)?, true),
+            None => (self.build(&key, &summary, window)?, true),
         };
         fs2::FileExt::unlock(&lock)?;
         fs2::FileExt::lock_shared(&lock)?;
@@ -270,8 +305,9 @@ impl FixtureCache {
         }
     }
 
-    /// Builds under the exclusive lock.
-    fn build(&self, key: &str, summary: &Summary) -> Result<Manifest, Error> {
+    /// Builds under the exclusive lock, admitting the fixture against
+    /// `window` when it has one.
+    fn build(&self, key: &str, summary: &Summary, window: Option<u64>) -> Result<Manifest, Error> {
         let directory = self.root.join(key);
         remove_if_present(&directory)?;
         for entry in fs::read_dir(&self.root)? {
@@ -314,16 +350,8 @@ impl FixtureCache {
         }
         // The daemon's own path must load and send the target's context
         // before a scenario relies on it.
-        let admission = admission::runs_turns(profile)
-            .then(|| {
-                admission::admit(
-                    staging,
-                    profile,
-                    summary.seed,
-                    &built.target,
-                    admission::window(profile),
-                )
-            })
+        let admission = window
+            .map(|window| admission::admit(staging, profile, summary.seed, &built.target, window))
             .transpose()?;
         let journal = staging.join(JOURNAL);
         for suffix in ["-wal", "-shm"] {
@@ -461,10 +489,10 @@ fn locations(root: &Path, key: &str) -> Locations {
     }
 }
 
-/// A manifest under `root` that matches the key, the content and the
-/// fixture's locations, beside a journal at the current schema step and of
-/// the length the builder left.
-fn valid(root: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
+/// A manifest under `root` that matches the key, the content, the fixture's
+/// locations and the admission window, beside a journal at the current
+/// schema step and of the length the builder left.
+fn valid(root: &Path, key: &str, summary: &Summary, window: Option<u64>) -> Option<Manifest> {
     let directory = root.join(key);
     let expected = locations(root, key);
     let manifest: Manifest =
@@ -477,11 +505,13 @@ fn valid(root: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
     let complete = ["blobs", "environments", TEMPLATE]
         .iter()
         .all(|name| directory.join(name).is_dir());
-    // A fixture from before the admission check is built again.
-    let admitted = summary
-        .profile
-        .parse()
-        .is_ok_and(|profile| admission::runs_turns(profile) == manifest.admission.is_some());
+    // A fixture from before the admission check, or admitted against
+    // another window, is built again.
+    let admitted = manifest
+        .admission
+        .as_ref()
+        .map(|admission| admission.window)
+        == window;
     (manifest.format == MANIFEST_FORMAT
         && manifest.key == key
         && manifest.digest == summary.digest
@@ -654,7 +684,7 @@ mod tests {
         let guard = Guard::with_home(&home, []).unwrap();
         let cache = FixtureCache::open(root.path().join("fixtures"), guard).unwrap();
         let summary = synth::summarize(Profile::Tiny, 1).unwrap();
-        let key = cache.key_for(&summary);
+        let key = cache.key_for(&summary, None);
         // Timestamps are not in the content digest, but a fixture stores them.
         let moved = Summary {
             times: "0".repeat(64),
@@ -666,9 +696,10 @@ mod tests {
         };
         for changed in [moved, bumped] {
             assert_eq!(changed.digest, summary.digest);
-            assert_ne!(cache.key_for(&changed), key);
+            assert_ne!(cache.key_for(&changed, None), key);
         }
-        assert_eq!(cache.key_for(&summary), key);
+        assert_eq!(cache.key_for(&summary, None), key);
+        assert_ne!(cache.key_for(&summary, Some(32_768)), key);
     }
 
     #[test]

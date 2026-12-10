@@ -140,9 +140,10 @@ Git) for a harness built from a checkout and `~/.cache/quip-perf` otherwise.
 The key is `<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`. Its digest
 covers the generated content and, separately, its timestamps, which become
 creation and command times in the journal; `SYNTH_VERSION`; `SINK_VERSION`;
-the cache root (which fixes the cwd and home paths); the project template and
-the snapshot's search path. A generator, serialization, timing, sink,
-template, location or schema change therefore builds a new fixture. A change
+the cache root (which fixes the cwd and home paths); the project template;
+the snapshot's search path and the window the fixture is admitted against
+(below). A generator, serialization, timing, sink, template, location,
+window or schema change therefore builds a new fixture. A change
 to how `StoreSink` writes a history (the commands it issues, their IDs or
 what it adds beside the history) bumps `SINK_VERSION`. A manifest that does
 not match (including project and home paths other than the ones the cache
@@ -189,12 +190,21 @@ daemon's journal worker), `load_context` on the target branch,
 must succeed, and the target's nominal active tokens plus the system prompt
 and tool schema costs must stay 2% or more below
 `CompactionPolicy::for_capacity(window, 32_768).trigger_tokens()`. The window
-is the 1,048,576 tokens the scenarios pass with `--context-tokens`; for
-`active@N` it is the ceiling live mode sizes N from (N / 0.9), never less.
+is the one the scenario passes with `--context-tokens`. For the fixed
+profiles `cache.fixture(profile, seed)` uses the synthetic model's 1,048,576
+tokens. `active@N` runs in live mode at the chat's own ceiling, which only
+the caller knows, so it has no default: `cache.fixture_at(profile, seed,
+window)` names the window (it works for the fixed profiles too), and
+`cache.fixture` refuses `active@N`. A 32,768-token ceiling, Linux's default,
+compacts at 24,576 tokens, below the smallest `active@N`, so no `active@N`
+fixture is admitted at it. A profile that runs no turn takes no window.
 A failure aborts the build with the profile, seed, failing check and, for the
 trigger, the shortfall in tokens. `manifest.admission` records the window,
-trigger, limit, nominal and fixed tokens and the message counts; a manifest
-without it, on a profile that needs it, rebuilds the fixture.
+trigger, limit, nominal and fixed tokens and the message counts. Each window
+has its own key, and a manifest without an admission, on a profile that
+needs one, or admitted against another window rebuilds the fixture.
+`quip-perf fixtures --context-tokens N` builds the turn profiles it names at
+that window.
 `fixtures::admission::admit(state, profile, seed, target, window)` runs the
 same check on a copied state directory for another window.
 

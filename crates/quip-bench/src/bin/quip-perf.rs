@@ -5,7 +5,7 @@
 
 use quip_bench::{
     Error,
-    fixtures::FixtureCache,
+    fixtures::{FixtureCache, admission},
     guard::Guard,
     report::{
         self, BASELINE_DIRECTORY, Report, Status,
@@ -98,6 +98,10 @@ Options:
       --fixture-cache <DIR>  The cache root [default: .local/perf/fixtures in
                              the checkout, otherwise ~/.cache/quip-perf]
       --seed <N>             The generator seed [default: 1]
+      --context-tokens <N>   The context window that turn scenarios pass, which
+                             the fixtures of tail, small, long, long-active
+                             and active@N are admitted against [default:
+                             1048576; active@N needs it]
       --rebuild              Build again even when a valid fixture exists
   -h, --help                 Show this help";
 
@@ -500,7 +504,7 @@ fn fixtures_command(args: &[OsString]) -> Result<ExitCode, Failure> {
     let options = Options::parse(
         args,
         &["--rebuild"],
-        &["--fixture-cache", "--seed"],
+        &["--fixture-cache", "--seed", "--context-tokens"],
         FIXTURES_USAGE,
     )?;
     if options.help {
@@ -513,6 +517,17 @@ fn fixtures_command(args: &[OsString]) -> Result<ExitCode, Failure> {
             .and_then(|seed| seed.parse::<u64>().ok())
             .ok_or_else(|| Failure::Usage("--seed takes a number".into(), FIXTURES_USAGE))?,
         None => DEFAULT_SEED,
+    };
+    let window = match options.values.get("--context-tokens") {
+        Some(tokens) => Some(
+            tokens
+                .to_str()
+                .and_then(|tokens| tokens.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    Failure::Usage("--context-tokens takes a number".into(), FIXTURES_USAGE)
+                })?,
+        ),
+        None => None,
     };
     let names: Vec<String> = if options.positionals.is_empty() {
         vec!["tiny".into(), "tail".into(), "small".into()]
@@ -537,14 +552,22 @@ fn fixtures_command(args: &[OsString]) -> Result<ExitCode, Failure> {
     let cache = FixtureCache::open(&root, Guard::from_environment()?)?;
     for profile in profiles {
         let started = Instant::now();
-        let fixture = if options.flag("--rebuild") {
-            cache.rebuild(profile, seed)?
-        } else {
-            cache.fixture(profile, seed)?
+        // Only the fixtures that turn scenarios run on are admitted.
+        let window = window.filter(|_| admission::runs_turns(profile));
+        let fixture = match (options.flag("--rebuild"), window) {
+            (true, None) => cache.rebuild(profile, seed)?,
+            (true, Some(window)) => cache.rebuild_at(profile, seed, window)?,
+            (false, None) => cache.fixture(profile, seed)?,
+            (false, Some(window)) => cache.fixture_at(profile, seed, window)?,
         };
         let manifest = &fixture.manifest;
+        let admitted = manifest
+            .admission
+            .as_ref()
+            .map(|admission| format!(", admitted at {} tokens", admission.window))
+            .unwrap_or_default();
         println!(
-            "{profile}: {} {} in {:.1} s, {} nodes, {} nominal tokens, {:.1} MB journal\n  {}",
+            "{profile}: {} {} in {:.1} s, {} nodes, {} nominal tokens{admitted}, {:.1} MB journal\n  {}",
             manifest.key,
             if fixture.built { "built" } else { "cached" },
             started.elapsed().as_secs_f64(),
