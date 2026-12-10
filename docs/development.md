@@ -292,20 +292,53 @@ as it does any other save. The command never restarts the daemon itself.
 In chat, `/settings` edits the system prompt and global skill discovery.
 Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
 mode also accepts clicks. Choose **Save and apply changes** to save the draft.
-A draft that changes only the prompt, skills, agents, Lightpanda, appearance or
-update checks is saved without restarting the daemon; new turns use a saved
-prompt and skills. A daemon from before live settings still restarts to apply a
-prompt or skill change. When a daemon is listening but cannot be inspected,
-for example because it does not answer within two seconds, a prompt or skill
-change is saved and the panel reports that its application is pending.
+A draft that changes only the prompt, skills, context policy, default thinking
+level, goal recovery, agents, Lightpanda, appearance or update checks is saved
+without restarting the daemon; new turns use a saved prompt, skills, context
+policy and default level. A daemon from before live settings still restarts to
+apply a prompt or skill change. When a daemon is listening but cannot be
+inspected, for example because it does not answer within two seconds, a prompt
+or skill change is saved and the panel reports that its application is pending.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.
 
-With
-managed oMLX, it also selects the model, sets the RAM-limited instance count,
-and sets the idle unload interval in seconds. Use `0` to keep models loaded
-while the daemon runs. When you select a model whose weights are missing,
+The panel also lists the settings that new turns and goal recovery read.
+**Context policy** shows `automatic compaction` or `compaction off` and opens a
+page with the **Automatic compaction** checkbox and the **Reserve tokens** and
+**Recent tail tokens** budgets. A budget reads `auto (N)` when the daemon sizes
+it, the saved number otherwise, and `(clamped to N for this backend)` or
+`(clamped to N to fit the system prompt)` when the daemon uses less. Type a
+whole number from 1 to 16,777,216 or leave the field empty to restore
+automatic sizing. The page's first lines give the daemon's effective limit,
+where compaction starts and the counted or estimated tokens of the system
+prompt and tools, read from the running daemon when the panel opens; they
+describe the saved values, so a budget changed in the draft shows only its
+number until it is saved. **Default thinking** opens the list titled
+`Default thinking level for new chats`: Quip's levels with their descriptions,
+a level only Pi has when one is saved, such as an imported `medium`, and
+**Use backend default**, which removes `[thinking].default`. The draft's
+choice is marked `(current)`. **Resume goals after restart** is
+`[goals].resume_after_restart`. A save of context or thinking settings reports
+`Settings saved. New turns use them.` and reads the daemon's display profile
+again, so the footer's ` (auto)` follows at once; a save of only the goals
+setting reports `Settings saved. Goal recovery uses it at the next daemon
+start.`
+
+**Inference backend**, **MCP servers: N of M enabled** and **Extensions: N of
+M enabled** open read-only pages. The backend page gives the mode, the model,
+an external endpoint, the configured context and output tokens, the ceiling
+the daemon uses and why, and the system prompt's and tools' tokens; change the
+backend with `quip setup`. The MCP and extension pages list each entry as
+enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
+`quip settings edit`. **Pi appearance and session preferences**, after the
+save row, closes the panel and opens `/pi-settings`. Unsaved changes are
+discarded, and the transcript says `Unsaved Quip changes were discarded.`
+Until Pi's settings list lands, `/pi-settings` opens the Appearance page.
+
+With managed oMLX, `/settings` also selects the model, sets the RAM-limited
+instance count, and sets the idle unload interval in seconds. Use `0` to keep
+models loaded while the daemon runs. When you select a model whose weights are missing,
 choose **Save and apply changes** to download and verify it. The panel shows
 bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
 again resumes a partial download when the source still matches.
