@@ -259,6 +259,9 @@ refuses a file with a table it does not know. Before rolling back to a build
 without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
 name the unknown table in the error. A settings document may be up to 8 MiB.
+Builds before the preference tables refuse a document over 256 KiB, and their
+daemon will not start, so shrink the file below that before rolling back to
+one.
 
 Settings also accept the preference tables `[context]` (`auto_compaction`,
 `reserve_tokens`, `keep_recent_tokens`), `[thinking]` (`default` and a
