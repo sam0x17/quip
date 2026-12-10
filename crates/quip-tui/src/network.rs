@@ -39,11 +39,12 @@ pub(crate) enum Action {
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
     CancelExtensionCommand(SessionId),
-    /// The `/mcp` manager opened or closed. Opening connects the chat's
-    /// enabled servers; while it is open, the chat's view arrives as updates.
+    /// The `/mcp` manager opened, which connects the chat's enabled servers.
+    /// The chat's view arrives as updates until the manager drops the sender
+    /// of `closed`, however it closes.
     McpPanel {
         session_id: SessionId,
-        open: bool,
+        closed: tokio::sync::oneshot::Receiver<()>,
     },
     /// One `/mcp` control, sent on the manager's connection.
     McpControl(McpSessionRequest),
@@ -798,8 +799,8 @@ impl Worker {
             return Ok(());
         }
         // So does the `/mcp` manager.
-        if let Action::McpPanel { session_id, open } = action {
-            self.mcp_panel(session_id, open);
+        if let Action::McpPanel { session_id, closed } = action {
+            self.mcp_panel(session_id, closed);
             return Ok(());
         }
         if let Action::McpControl(request) = action {

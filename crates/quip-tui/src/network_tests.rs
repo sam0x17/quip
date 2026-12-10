@@ -2064,7 +2064,8 @@ async fn the_mcp_manager_polls_on_its_own_bound_connection_while_it_is_open() {
             action: ClientAction::GetDisplayProfile,
             after: After::RunControl,
         });
-        worker.handle(Action::McpPanel { session_id: id, open: true }).await.unwrap();
+        let (open, closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed }).await.unwrap();
         let (opened, opened_at) = seen.recv().await.unwrap().unwrap();
         assert_eq!(opened, McpSessionAction::View { connect: true, keepalive: true });
         assert_eq!(
@@ -2096,9 +2097,20 @@ async fn the_mcp_manager_polls_on_its_own_bound_connection_while_it_is_open() {
             .unwrap();
         assert_eq!(seen.recv().await.unwrap().unwrap().0, reconnect);
         mcp_update(&mut rx, id).await.unwrap();
-        // Closing the manager stops the polling but keeps the connection.
-        worker.handle(Action::McpPanel { session_id: id, open: false }).await.unwrap();
+        // Closing the manager drops its sender, which stops the polling with
+        // no action, but keeps the connection.
+        drop(open);
         assert!(tokio::time::timeout(Duration::from_millis(2500), seen.recv()).await.is_err());
+        // Opening it again connects and polls again.
+        let (_open, closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed }).await.unwrap();
+        let (reopened, reopened_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(reopened, McpSessionAction::View { connect: true, keepalive: true });
+        mcp_update(&mut rx, id).await.unwrap();
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, McpSessionAction::View { connect: false, keepalive: true });
+        assert!(polled_at - reopened_at >= Duration::from_millis(1900));
+        mcp_update(&mut rx, id).await.unwrap();
         // Leaving the chat closes it.
         worker.forget_attached();
         assert_eq!(seen.recv().await, Some(None));
@@ -2137,10 +2149,12 @@ async fn the_mcp_manager_reports_a_lost_daemon_and_reconnects_at_its_next_poll()
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         // A chat that is not attached gets no watch.
-        worker.handle(Action::McpPanel { session_id: id, open: true }).await.unwrap();
+        let (_open, panel_closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed: panel_closed }).await.unwrap();
         assert!(worker.mcp.is_idle());
         worker.attached = Some(session.clone());
-        worker.handle(Action::McpPanel { session_id: id, open: true }).await.unwrap();
+        let (_open, panel_closed) = oneshot::channel::<()>();
+        worker.handle(Action::McpPanel { session_id: id, closed: panel_closed }).await.unwrap();
         mcp_update(&mut rx, id).await.unwrap();
         assert_eq!(mcp_update(&mut rx, id).await, Err(MCP_LOST.to_owned()));
         assert_eq!(

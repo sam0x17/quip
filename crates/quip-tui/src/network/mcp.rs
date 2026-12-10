@@ -4,9 +4,12 @@
 //! drops the connection that keeps an ephemeral chat bound. One task serves
 //! the attached chat. It sends the manager's controls and, while the manager
 //! is open, polls the chat's view: every 250 ms while a server connects, and
-//! every 2 seconds otherwise. Leaving the chat ends the task and closes its
-//! connection.
+//! every 2 seconds otherwise. The manager holds the sender of a channel while
+//! it is open, so it stops the polling by dropping it, without a message that
+//! a full action queue could lose. Leaving the chat ends the task and closes
+//! its connection.
 use super::*;
+use tokio::sync::oneshot;
 
 /// Poll cadence while a server of the chat is connecting.
 const CONNECTING_POLL: Duration = Duration::from_millis(250);
@@ -44,8 +47,8 @@ impl Drop for Task {
 }
 
 enum Command {
-    /// The manager opened or closed.
-    Panel(bool),
+    /// The manager opened; it is open until `closed` ends.
+    Open(oneshot::Receiver<()>),
     Control(McpSessionAction),
 }
 
@@ -80,23 +83,11 @@ impl Worker {
         self.mcp.task.as_ref()
     }
 
-    /// Opening the manager connects the chat's enabled servers and starts
-    /// polling; closing it stops the polling. A chat that is no longer
-    /// attached is ignored.
-    pub(super) fn mcp_panel(&mut self, session_id: SessionId, open: bool) {
-        if !open {
-            if let Some(task) = self
-                .mcp
-                .task
-                .as_ref()
-                .filter(|task| task.session_id == session_id)
-            {
-                let _ = task.commands.send(Command::Panel(false));
-            }
-            return;
-        }
+    /// Opening the manager connects the chat's enabled servers and polls
+    /// until `closed` ends. A chat that is no longer attached is ignored.
+    pub(super) fn mcp_panel(&mut self, session_id: SessionId, closed: oneshot::Receiver<()>) {
         if let Some(task) = self.mcp_task(session_id) {
-            let _ = task.commands.send(Command::Panel(true));
+            let _ = task.commands.send(Command::Open(closed));
         }
     }
 
@@ -129,23 +120,24 @@ async fn watch(
     updates: mpsc::Sender<Update>,
 ) {
     let mut client = None;
-    let mut open = false;
+    // Ends when the open manager closes.
+    let mut open: Option<oneshot::Receiver<()>> = None;
     let mut next_poll = None;
     loop {
         let action = tokio::select! {
             command = commands.recv() => match command {
                 None => return,
-                Some(Command::Panel(false)) => {
-                    open = false;
-                    next_poll = None;
-                    continue;
-                }
-                Some(Command::Panel(true)) => {
-                    open = true;
+                Some(Command::Open(closed)) => {
+                    open = Some(closed);
                     McpSessionAction::View { connect: true, keepalive: true }
                 }
                 Some(Command::Control(action)) => action,
             },
+            () = closing(&mut open) => {
+                open = None;
+                next_poll = None;
+                continue;
+            }
             () = until(next_poll) => McpSessionAction::View { connect: false, keepalive: true },
         };
         let view = view(&paths, &mut client, session_id, private, action).await;
@@ -154,7 +146,7 @@ async fn watch(
                 .iter()
                 .any(|row| row.state == McpConnectionState::Connecting)
         });
-        next_poll = open.then(|| {
+        next_poll = open.is_some().then(|| {
             tokio::time::Instant::now()
                 + if connecting {
                     CONNECTING_POLL
@@ -169,6 +161,16 @@ async fn watch(
         {
             return;
         }
+    }
+}
+
+/// Ends when the manager drops its sender; never while it is closed.
+async fn closing(open: &mut Option<oneshot::Receiver<()>>) {
+    match open {
+        Some(closed) => {
+            let _ = closed.await;
+        }
+        None => std::future::pending().await,
     }
 }
 

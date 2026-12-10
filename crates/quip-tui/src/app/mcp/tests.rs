@@ -559,7 +559,7 @@ fn opened(app: &mut App, messages: &mut mpsc::Receiver<Action>, actions: &mpsc::
     let session_id = app.session.as_ref().unwrap().id;
     assert!(matches!(
         messages.try_recv(),
-        Ok(Action::McpPanel { session_id: id, open: true }) if id == session_id
+        Ok(Action::McpPanel { session_id: id, .. }) if id == session_id
     ));
     app.update(Update::McpSession {
         session_id,
@@ -604,10 +604,6 @@ async fn enable_saves_the_flag_off_the_ui_thread_then_applies_it() {
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     assert!(app.mcp.panel.is_none());
-    assert!(matches!(
-        messages.try_recv(),
-        Ok(Action::McpPanel { open: false, .. })
-    ));
     finish_write(&mut app, &actions).await;
     assert_eq!(
         host.calls.lock().unwrap()[1],
@@ -686,14 +682,19 @@ fn mcp_opens_during_a_turn_in_place_of_the_editor_and_keeps_the_draft() {
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     assert_eq!(app.editor.text(), "draft kept");
     assert!(app.mcp.panel.is_none());
-    assert!(matches!(
-        messages.try_recv(),
-        Ok(Action::McpPanel { open: true, .. })
-    ));
-    assert!(matches!(
-        messages.try_recv(),
-        Ok(Action::McpPanel { session_id: id, open: false }) if id == session_id
-    ));
+    let Ok(Action::McpPanel {
+        session_id: id,
+        mut closed,
+    }) = messages.try_recv()
+    else {
+        panic!("the manager did not open");
+    };
+    assert_eq!(id, session_id);
+    assert_eq!(
+        closed.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+        "closing the manager stops its polling"
+    );
     assert!(
         messages.try_recv().is_err(),
         "Escape did not pause the turn"
@@ -822,6 +823,38 @@ fn views_for_another_chat_are_dropped_and_attaching_another_chat_closes_the_mana
         run: None,
     });
     assert!(app.mcp.panel.is_none());
+}
+
+#[test]
+fn closing_the_manager_stops_its_polling_even_with_a_full_action_queue() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let mut app = attached();
+    // The open message still fills the queue when the manager closes.
+    let (actions, mut messages) = mpsc::channel(1);
+    assert!(!app.command("/mcp", &actions));
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    assert!(app.mcp.panel.is_none());
+    let Ok(Action::McpPanel { mut closed, .. }) = messages.try_recv() else {
+        panic!("the manager did not open");
+    };
+    assert_eq!(closed.try_recv(), Err(TryRecvError::Closed));
+    // Attaching another chat closes the manager the same way.
+    assert!(!app.command("/mcp", &actions));
+    let Ok(Action::McpPanel { mut closed, .. }) = messages.try_recv() else {
+        panic!("the manager did not open");
+    };
+    assert_eq!(closed.try_recv(), Err(TryRecvError::Empty));
+    let mut another = app.session.clone().unwrap();
+    another.id = SessionId::new();
+    another.root_id = another.id;
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(another),
+        branch: app.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: None,
+    });
+    assert_eq!(closed.try_recv(), Err(TryRecvError::Closed));
 }
 
 #[test]

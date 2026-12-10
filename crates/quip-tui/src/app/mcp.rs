@@ -162,6 +162,9 @@ pub(super) struct Panel {
     messages: BTreeMap<String, String>,
     /// Whether Enable and Disable can save settings.
     writable: bool,
+    /// Held while the manager is open: the worker polls the chat until it is
+    /// dropped with the manager.
+    _open: Option<oneshot::Sender<()>>,
 }
 
 impl Panel {
@@ -174,6 +177,7 @@ impl Panel {
             list: SelectList::menu(Vec::new()),
             messages: BTreeMap::new(),
             writable,
+            _open: None,
         }
     }
 
@@ -553,17 +557,14 @@ impl App {
             self.status = "Open a chat before using /mcp.".into();
             return false;
         };
-        if !self.send(
-            actions,
-            Action::McpPanel {
-                session_id,
-                open: true,
-            },
-        ) {
+        let (open, closed) = oneshot::channel();
+        if !self.send(actions, Action::McpPanel { session_id, closed }) {
             return false;
         }
         let writable = self.settings_source.is_some() && self.paths.is_some();
-        self.mcp.panel = Some(Panel::new(session_id, writable));
+        let mut panel = Panel::new(session_id, writable);
+        panel._open = Some(open);
+        self.mcp.panel = Some(panel);
         self.input.menu.close();
         self.status.clear();
         true
@@ -590,14 +591,9 @@ impl App {
         self.mcp.panel.is_some() && self.screen != super::Screen::Picker
     }
 
-    /// Closes the manager and stops its polling.
-    pub(super) fn close_mcp(&mut self, actions: &mpsc::Sender<Action>) {
-        if let Some(panel) = self.mcp.panel.take() {
-            let _ = actions.try_send(Action::McpPanel {
-                session_id: panel.session_id,
-                open: false,
-            });
-        }
+    /// Closes the manager, which stops its polling.
+    pub(super) fn close_mcp(&mut self) {
+        self.mcp.panel = None;
     }
 
     pub(super) fn mcp_view(&mut self, session_id: SessionId, view: Result<McpSessionView, String>) {
@@ -618,7 +614,7 @@ impl App {
         let session_id = panel.session_id;
         match panel.key(key) {
             Effect::Stay => {}
-            Effect::Close => self.close_mcp(actions),
+            Effect::Close => self.close_mcp(),
             Effect::Send(action) => {
                 self.send(
                     actions,
