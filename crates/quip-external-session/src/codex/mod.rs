@@ -3,6 +3,7 @@
 pub mod discover;
 pub mod filename;
 pub mod index;
+pub mod read;
 pub mod summary;
 
 use std::path::{Path, PathBuf};

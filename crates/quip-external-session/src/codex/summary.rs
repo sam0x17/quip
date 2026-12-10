@@ -104,9 +104,9 @@ struct Payload {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Git {
+pub(super) struct Git {
     #[serde(deserialize_with = "lenient")]
-    branch: Option<String>,
+    pub(super) branch: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -136,13 +136,13 @@ struct Part {
 /// `SessionSource`: a string, or an object keyed by the variant.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Source {
+pub(super) enum Source {
     Name(String),
     Tagged(std::collections::BTreeMap<String, serde::de::IgnoredAny>),
 }
 
 impl Source {
-    fn name(self) -> Option<String> {
+    pub(super) fn name(self) -> Option<String> {
         match self {
             Self::Name(name) => Some(name),
             Self::Tagged(map) => map.into_keys().next(),
