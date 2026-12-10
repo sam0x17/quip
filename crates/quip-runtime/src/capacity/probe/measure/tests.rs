@@ -2311,6 +2311,89 @@ async fn a_dry_run_writes_a_candidate_and_relaunches_production_unchanged() {
     assert_eq!(Some(candidate.receipt), run.outcome.receipt);
 }
 
+/// `quip probe --apply`: a dry run's candidate is applied by a run that
+/// drains, stops production, writes the receipt and relaunches with it,
+/// without measuring; a failed launch restores the previous receipt.
+#[tokio::test]
+async fn an_installed_candidate_applies_without_measuring_and_rolls_back_a_failed_launch() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        524_288,
+        previous.measured_at_ms + 1,
+        "quip-probe v1 omlx k=1: candidate",
+    );
+    let install = |run_id: &str| {
+        let mut install = request(run_id, target.clone());
+        install.mode = ProbeMode::Install(Box::new(candidate.clone()));
+        install
+    };
+    // The measurement fails if it is asked for anything.
+    let mut unused = Scripted(Measured::Failed("measured".into()));
+
+    let run = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            ..Production::default()
+        },
+        install("install-fails"),
+        &mut unused,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert!(
+        run.outcome
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("the previous limits are restored"),
+        "{:?}",
+        run.outcome.detail
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "launch", "reopen"]
+    );
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(previous.clone())
+    );
+
+    let run = probe_run(
+        &state,
+        Production::default(),
+        install("install"),
+        &mut unused,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(
+        run.outcome.detail.as_deref(),
+        Some("applied the candidate 524,288 tokens with 1 instance")
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert_eq!(run.outcome.receipt.as_ref(), Some(&candidate));
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(candidate.clone())
+    );
+    let phases: Vec<_> = run.progress.iter().filter_map(|p| p.phase).collect();
+    assert!(!phases.contains(&ProbePhase::Measuring), "{phases:?}");
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(
+        (record.phase, record.candidate, record.previous_receipt),
+        (ProbePhase::Applied, Some(candidate), Some(previous))
+    );
+}
+
 #[tokio::test]
 async fn a_second_run_is_refused_while_one_is_unfinished() {
     let (_root, state) = state();

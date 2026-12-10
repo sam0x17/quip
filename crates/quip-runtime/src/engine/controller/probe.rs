@@ -39,7 +39,7 @@ use crate::{
             decision::{MAX_DETAIL_BYTES, record_text},
             recover as recover_run, recovery_plan,
         },
-        read_applied, read_probe_run,
+        read_applied, read_candidate, read_probe_run,
     },
     execution::protocol,
 };
@@ -337,10 +337,34 @@ impl EngineController {
     /// deliberately left stopped. A request the engine cannot run is
     /// refused with the controller handed back.
     pub(crate) async fn begin_probe(
-        mut self,
+        self,
         paths: &RuntimePaths,
         request: CapacityProbeRequest,
     ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        self.begin_run(paths, RunKind::Measure(request)).await
+    }
+
+    /// Apply the candidate receipt of the dry run `request` names as the
+    /// engine's transition: a run that drains, stops production, writes the
+    /// receipt and relaunches with it, measuring nothing. A candidate that
+    /// is missing, expired or for another host or profile is refused.
+    pub(crate) async fn begin_apply(
+        self,
+        paths: &RuntimePaths,
+        request: CapacityApplyRequest,
+    ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        self.begin_run(paths, RunKind::Install(request)).await
+    }
+
+    async fn begin_run(
+        mut self,
+        paths: &RuntimePaths,
+        kind: RunKind,
+    ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        let trigger = match &kind {
+            RunKind::Measure(request) => request.trigger,
+            RunKind::Install(_) => CapacityTrigger::Explicit,
+        };
         let Some(managed) = self.managed.as_mut() else {
             return Err(Box::new((
                 self,
@@ -350,7 +374,7 @@ impl EngineController {
                 ),
             )));
         };
-        if managed.inhibited && request.trigger != CapacityTrigger::Explicit {
+        if managed.inhibited && trigger != CapacityTrigger::Explicit {
             return Err(Box::new((
                 self,
                 protocol(
@@ -385,40 +409,57 @@ impl EngineController {
         let routes = managed.routes.clone();
         let run_id = CommandId::new().to_string();
         let plan = managed.plan.clone();
-        #[cfg(test)]
-        let measurement = match self.probe_script.clone() {
-            Some(script) => Ok(engines::DaemonMeasurement::Scripted(
-                script::ScriptedMeasurement::new(plan, paths, script),
-            )),
-            None => engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request).await,
+        let (measurement, mode, start, wait_seconds) = match kind {
+            RunKind::Measure(request) => {
+                #[cfg(test)]
+                let measurement = match self.probe_script.clone() {
+                    Some(script) => Ok(engines::DaemonMeasurement::Scripted(
+                        script::ScriptedMeasurement::new(plan, paths, script),
+                    )),
+                    None => {
+                        engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request)
+                            .await
+                    }
+                };
+                #[cfg(not(test))]
+                let measurement =
+                    engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request).await;
+                let mode = if request.dry_run {
+                    ProbeMode::DryRun
+                } else {
+                    ProbeMode::Apply
+                };
+                (measurement, mode, request.start, request.wait_seconds)
+            }
+            RunKind::Install(request) => match installable(paths, &request.run_id, &target) {
+                Ok(receipt) => (
+                    Ok(engines::DaemonMeasurement::Installed),
+                    ProbeMode::Install(Box::new(receipt)),
+                    request.start,
+                    request.wait_seconds,
+                ),
+                Err(error) => return Err(Box::new((self, error))),
+            },
         };
-        #[cfg(not(test))]
-        let measurement =
-            engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request).await;
         let mut measurement = match measurement {
             Ok(measurement) => measurement,
             Err(error) => {
                 return Err(Box::new((self, protocol(ErrorCode::InvalidRequest, error))));
             }
         };
-        let wait = request
-            .wait_seconds
+        let wait = wait_seconds
             .map_or(DEFAULT_PROBE_WAIT, Duration::from_secs)
             .min(MAX_PROBE_WAIT);
         let cancel = ProbeCancel::new();
         let flags = Arc::new(Flags::default());
         let probe_request = ProbeRequest {
             run_id: run_id.clone(),
-            trigger: match request.trigger {
+            trigger: match trigger {
                 CapacityTrigger::Explicit => ProbeTrigger::Explicit,
                 CapacityTrigger::Setup => ProbeTrigger::Setup,
                 CapacityTrigger::Automatic => ProbeTrigger::Automatic,
             },
-            mode: if request.dry_run {
-                ProbeMode::DryRun
-            } else {
-                ProbeMode::Apply
-            },
+            mode,
             wait,
             target,
             host_facts: facts.fingerprint_facts(),
@@ -427,7 +468,7 @@ impl EngineController {
         let host = DaemonHost {
             controller: self,
             paths: paths.clone(),
-            policy: request.start,
+            policy: start,
             wait,
             cancel: cancel.clone(),
             flags: flags.clone(),
@@ -437,7 +478,7 @@ impl EngineController {
         let mut controller = ProbeController::new(&paths.state, host);
         routes.follow_probe(Some(controller.progress()));
         let handle = ProbeHandle {
-            run_id,
+            run_id: run_id.clone(),
             started_at: crate::now_ms(),
             cancel,
             progress: controller.progress(),
@@ -447,10 +488,49 @@ impl EngineController {
         };
         let transition = Box::pin(async move {
             let outcome = controller.run(probe_request, &mut measurement).await;
-            controller.into_host().finish(outcome, before)
+            controller.into_host().finish(&run_id, outcome, before)
         });
         Ok((handle, transition))
     }
+}
+
+/// What a run does once production has stopped.
+enum RunKind {
+    Measure(CapacityProbeRequest),
+    /// Apply a dry run's candidate.
+    Install(CapacityApplyRequest),
+}
+
+/// The receipt of `run_id`'s candidate, while it still applies to
+/// `target`, or why it cannot be applied.
+fn installable(
+    paths: &RuntimePaths,
+    run_id: &str,
+    target: &crate::capacity::CapacityTarget,
+) -> Result<crate::capacity::CapacityReceipt, ProtocolError> {
+    let candidate = read_candidate(&paths.state, run_id)
+        .map_err(|error| {
+            protocol(
+                ErrorCode::InvalidRequest,
+                format!("the candidate of run {run_id} cannot be read: {error}"),
+            )
+        })?
+        .ok_or_else(|| {
+            protocol(
+                ErrorCode::NotFound,
+                format!("no candidate receipt for run {run_id}; `quip probe --dry-run` writes one"),
+            )
+        })?;
+    if !candidate.is_applicable(target, crate::now_ms()) {
+        return Err(protocol(
+            ErrorCode::Conflict,
+            format!(
+                "the candidate of run {run_id} has expired or was measured for another host or \
+                 profile; run `quip probe` to measure again"
+            ),
+        ));
+    }
+    Ok(candidate.receipt)
 }
 
 /// The daemon side of one run: it owns the engine controller for the run.
@@ -485,6 +565,7 @@ impl DaemonHost {
     /// capacity history when it applied a receipt.
     fn finish(
         mut self,
+        run_id: &str,
         outcome: Result<ProbeOutcome, crate::capacity::probe::ProbeStartError>,
         before: Option<CapacitySummary>,
     ) -> (EngineController, ProbeEnd) {
@@ -492,8 +573,9 @@ impl DaemonHost {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
+                // The run the client was given ends here, under its ID.
                 let run = CapacityRun {
-                    run_id: String::new(),
+                    run_id: run_id.into(),
                     phase: CapacityPhase::Failed,
                     started_at: now,
                     updated_at: now,

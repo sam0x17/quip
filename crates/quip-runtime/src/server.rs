@@ -424,7 +424,7 @@ async fn serve_inner(
                         // stop` ends it first and then inhibits the engine.
                         let reply = match &control.request {
                             EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
-                            EngineRequest::Capacity(CapacityCommand::Status | CapacityCommand::Start(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Status | CapacityCommand::Start(_) | CapacityCommand::Apply(_)) => {
                                 Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
                             }
                             EngineRequest::Capacity(CapacityCommand::Cancel) => {
@@ -458,13 +458,18 @@ async fn serve_inner(
                             let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
                             continue;
                         }
-                        EngineRequest::Capacity(CapacityCommand::Start(request)) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                                 continue;
                             }
                             let controller = engine.take().expect("engine controller");
-                            match controller.begin_probe(&paths, request).await {
+                            let begun = match command {
+                                CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
+                                CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
+                                CapacityCommand::Status | CapacityCommand::Cancel => unreachable!("matched above"),
+                            };
+                            match begun {
                                 Ok((handle, transition)) => {
                                     let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(handle.capacity_status()))));
                                     probe = Some(handle);

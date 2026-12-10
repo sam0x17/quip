@@ -64,11 +64,15 @@ pub trait ProbeHost: Send {
 }
 
 /// Whether a run applies what it measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeMode {
     Apply,
     /// Write the receipt as a candidate only.
     DryRun,
+    /// Measure nothing and apply this receipt, a dry run's candidate that
+    /// still matches the profile (`quip probe --apply`), with the same
+    /// drain, stop, relaunch and rollback as a measured one.
+    Install(Box<CapacityReceipt>),
 }
 
 /// One requested run.
@@ -308,6 +312,11 @@ impl<H: ProbeHost> ProbeController<H> {
                 .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
                 .await;
         }
+        if let ProbeMode::Install(receipt) = &request.mode {
+            let receipt = (**receipt).clone();
+            run.candidate = Some(receipt.clone());
+            return self.apply(run, request, receipt, outcome).await;
+        }
 
         // Measuring.
         if let Err(error) = self.advance(run, ProbePhase::Measuring) {
@@ -418,8 +427,20 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await;
         }
 
-        // Applying: the previous receipt is in the run record before the
-        // new one replaces it.
+        self.apply(run, request, receipt, outcome).await
+    }
+
+    /// Apply `receipt` with production stopped: the previous receipt is in
+    /// the run record before the new one replaces it, and a failed launch
+    /// puts it back.
+    async fn apply(
+        &mut self,
+        run: &mut ProbeRun,
+        request: &ProbeRequest,
+        receipt: CapacityReceipt,
+        mut outcome: Ended,
+    ) -> ProbeOutcome {
+        let cancel = &request.cancel;
         if let Err(error) = self.advance(run, ProbePhase::Applying) {
             return self
                 .finish(run, ProbePhase::Failed, outcome.record(error))
@@ -444,7 +465,12 @@ impl<H: ProbeHost> ProbeController<H> {
         match self.host.launch_production().await {
             Ok(()) => {
                 outcome.receipt = Some(receipt);
-                let detail = format!("applied {}", receipt_summary(run));
+                let detail = match &request.mode {
+                    ProbeMode::Install(_) => {
+                        format!("applied the candidate {}", receipt_summary(run))
+                    }
+                    _ => format!("applied {}", receipt_summary(run)),
+                };
                 self.record_end(run, ProbePhase::Applied, outcome.detail(detail))
             }
             Err(error) => {

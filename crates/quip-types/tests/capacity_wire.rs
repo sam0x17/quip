@@ -31,6 +31,23 @@ fn capacity_commands_have_stable_wire_forms() {
             "trigger": "setup",
         }}),
     );
+    round_trip(
+        &CapacityCommand::Apply(CapacityApplyRequest {
+            run_id: "0123-abcd".into(),
+            start: CapacityStart::Idle,
+            wait_seconds: Some(60),
+        }),
+        json!({"type": "apply", "data": {
+            "run_id": "0123-abcd",
+            "start": "idle",
+            "wait_seconds": 60,
+        }}),
+    );
+    let apply: CapacityApplyRequest = serde_json::from_value(json!({"run_id": "r1"})).unwrap();
+    assert_eq!(
+        (apply.start, apply.wait_seconds),
+        (CapacityStart::TurnBoundary, None)
+    );
     // Every field has a default: a full probe at a turn boundary, applied,
     // after the daemon's default wait, as an explicit request.
     let start: CapacityProbeRequest = serde_json::from_value(json!({})).unwrap();

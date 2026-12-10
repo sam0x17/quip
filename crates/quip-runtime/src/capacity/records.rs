@@ -445,8 +445,9 @@ impl ProbePhase {
             (Requested, Pending | Cancelled | Deferred | Failed) => true,
             // Production is still running: nothing to restore.
             (Pending, Stopping | Cancelled | Deferred | Failed) => true,
-            // A failed stop leaves production as it was.
-            (Stopping, Measuring | Restoring | Deferred | Failed) => true,
+            // A failed stop leaves production as it was. Installing a
+            // candidate measures nothing.
+            (Stopping, Measuring | Applying | Restoring | Deferred | Failed) => true,
             (Measuring, Deciding | Restoring) => true,
             (Deciding, Applying | Restoring) => true,
             (Applying, Applied | Restoring) => true,
@@ -1581,6 +1582,8 @@ mod tests {
             (Pending, Deferred),
             (Pending, Failed),
             (Stopping, Measuring),
+            // Installing a dry run's candidate.
+            (Stopping, Applying),
             (Stopping, Restoring),
             (Stopping, Deferred),
             (Stopping, Failed),

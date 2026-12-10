@@ -45,6 +45,8 @@ pub(in crate::engine) enum DaemonMeasurement {
     Linux(Box<LinuxMeasurement<LlamaProbeEngines, LinuxSampler>>),
     #[cfg(test)]
     Scripted(super::script::ScriptedMeasurement),
+    /// A run that applies a candidate receipt, which measures nothing.
+    Installed,
 }
 
 impl Measurement for DaemonMeasurement {
@@ -52,6 +54,7 @@ impl Measurement for DaemonMeasurement {
         match self {
             Self::Mac(measurement) => measurement.measure(context).await,
             Self::Linux(measurement) => measurement.measure(context).await,
+            Self::Installed => Measured::Failed("installing a candidate measures nothing".into()),
             #[cfg(test)]
             Self::Scripted(measurement) => measurement.measure(context).await,
         }

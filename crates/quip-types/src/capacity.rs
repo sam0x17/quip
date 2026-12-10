@@ -33,6 +33,23 @@ pub enum CapacityCommand {
     /// Cancel the running probe. Production comes back with the limits it
     /// had.
     Cancel,
+    /// Apply a dry run's candidate receipt without measuring again, while
+    /// it still matches the host and profile. It stops and relaunches
+    /// production as a probe does and is reported as a run. A daemon from
+    /// before this command cannot decode the request and refuses it.
+    Apply(CapacityApplyRequest),
+}
+
+/// Apply the candidate a dry run wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityApplyRequest {
+    /// The dry run whose candidate to apply.
+    pub run_id: String,
+    #[serde(default)]
+    pub start: CapacityStart,
+    /// As in [`CapacityProbeRequest::wait_seconds`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u64>,
 }
 
 /// One requested probe run.

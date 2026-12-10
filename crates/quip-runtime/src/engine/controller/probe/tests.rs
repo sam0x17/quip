@@ -618,6 +618,71 @@ async fn an_idle_probe_applies_its_receipt_without_a_daemon_restart() {
     harness.stop().await;
 }
 
+/// `quip probe --dry-run`, then `quip probe --apply RUN`: the dry run
+/// leaves production's limits and writes a candidate, an unknown run is
+/// refused, and applying the candidate relaunches production with it
+/// without measuring again and records it in `applied.json` and the
+/// history.
+#[tokio::test]
+async fn a_dry_run_candidate_applies_later_without_measuring() {
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 524_288,
+        instances: 1,
+    }));
+    harness.script.release();
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    capacity(
+        &mut client,
+        CapacityCommand::Start(CapacityProbeRequest {
+            start: CapacityStart::Idle,
+            dry_run: true,
+            ..CapacityProbeRequest::default()
+        }),
+    )
+    .await;
+    let dry = finished(&mut client).await;
+    assert_eq!(dry.phase, CapacityPhase::Proposed, "{dry:?}");
+    assert!(harness.receipt().is_none());
+    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+
+    let apply = |run_id: &str| {
+        ClientAction::Capacity(Box::new(CapacityCommand::Apply(CapacityApplyRequest {
+            run_id: run_id.into(),
+            start: CapacityStart::Idle,
+            wait_seconds: None,
+        })))
+    };
+    let missing = ask(&mut client, apply("no-such-run")).await.unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound, "{missing:?}");
+
+    // A measurement now would fail, so the run must not measure.
+    harness.script.set_result(None);
+    let first = harness.newest_generation();
+    let Ok(ServerResult::Capacity(started)) = ask(&mut client, apply(&dry.run_id)).await else {
+        panic!("expected the apply run to start");
+    };
+    let run_id = started.run.unwrap().run_id;
+    assert_ne!(run_id, dry.run_id);
+    let run = finished(&mut client).await;
+    assert_eq!(run.run_id, run_id);
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    assert_eq!(run.before.as_ref().unwrap().context_tokens, FALLBACK);
+    assert_eq!(run.after.as_ref().unwrap().context_tokens, 524_288);
+    assert_eq!(harness.receipt().unwrap().context_tokens, 524_288);
+    let generation = harness.newest_generation();
+    assert_ne!(generation, first);
+    assert_eq!(staged(&generation).1, [524_288].into());
+    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    let applied = read_applied(&harness.paths.state).unwrap().unwrap();
+    assert_eq!(applied.context_tokens, 524_288);
+    let history = read_capacity_history(&harness.paths.state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.events.last().unwrap().run_id, run_id);
+    harness.stop().await;
+}
+
 /// `TurnBoundary` lets a running turn finish, tool call and later request
 /// included, while new turns wait behind the barrier; the probe then runs
 /// and the waiting turn is accepted afterward.
