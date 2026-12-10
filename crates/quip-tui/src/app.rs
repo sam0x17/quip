@@ -7,6 +7,7 @@ mod input;
 mod models;
 mod picker;
 pub(crate) mod render;
+mod retry;
 mod scroll;
 mod search;
 mod service;
@@ -436,6 +437,8 @@ struct App {
     /// A picker delete's outcome, shown for a moment in the picker header.
     picker_flash: Option<delete::Flash>,
     started: Instant,
+    /// The wall clock for the retry countdown.
+    clock: retry::Clock,
     logo_frame: usize,
     logo_visible: bool,
     /// The live layout: the standalone picker stays on the main screen
@@ -505,6 +508,7 @@ impl Default for App {
             picker_notice: None,
             picker_flash: None,
             started: Instant::now(),
+            clock: retry::Clock::default(),
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,

@@ -18,7 +18,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -289,21 +289,30 @@ impl App {
             .as_ref()
             .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
         let mut dock = vec![Line::raw("")];
+        // Pi's status indicator: manual compaction, a retry's backoff, then
+        // automatic compaction or plain work.
         let progress = self
             .compaction
             .as_ref()
-            .map(super::compaction::State::progress)
+            .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            .or_else(|| {
+                self.retry_progress()
+                    .map(|message| ("warning", Cow::Owned(message)))
+            })
             .or_else(|| {
                 working.then(
                     || match self.preview.as_ref().map(|preview| preview.phase) {
-                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
-                        _ => "Working",
+                        Some(TurnPhase::Compacting) => (
+                            "accent",
+                            Cow::Borrowed("Auto-compacting... (esc to cancel)"),
+                        ),
+                        _ => ("accent", Cow::Borrowed("Working")),
                     },
                 )
             });
-        if let Some(message) = progress {
+        if let Some((spinner, message)) = progress {
             dock.push(clip_line(
-                super::tree::summary::progress_row(self.spinner(), message),
+                super::tree::summary::progress_row(self.spinner(), spinner, message),
                 usize::from(width),
             ));
             dock.push(Line::raw(""));
@@ -367,7 +376,11 @@ impl App {
             .and_then(super::tree::Picker::summary_progress)
         {
             lines.push(Line::raw(""));
-            lines.push(super::tree::summary::progress_row(self.spinner(), message));
+            lines.push(super::tree::summary::progress_row(
+                self.spinner(),
+                "accent",
+                message,
+            ));
         }
         if let Some((branch_id, items)) = &self.input_queue
             && !items.is_empty()
@@ -786,6 +799,11 @@ impl App {
                 .join(" ");
             let state = match row.run.as_ref().map(|run| run.state) {
                 Some(RunState::Running) => " running",
+                Some(RunState::Waiting)
+                    if row.run.as_ref().is_some_and(super::retry::backing_off) =>
+                {
+                    " retrying"
+                }
                 Some(RunState::Waiting) => " waiting",
                 Some(RunState::Paused) => " paused",
                 Some(RunState::Blocked) => " blocked",
