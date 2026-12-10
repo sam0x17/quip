@@ -1019,15 +1019,8 @@ fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Resu
             failure,
             ..
         } => {
-            if failure.as_ref().is_some_and(|failure| {
-                failure.message.len() > MAX_RETRY_ERROR_BYTES
-                    || failure
-                        .retry_attempt
-                        .is_some_and(|attempt| attempt == 0 || attempt > MAX_MODEL_RETRIES)
-            }) {
-                return Err(StoreError::Invalid(
-                    "a failed attempt needs a bounded diagnostic and retry number".into(),
-                ));
+            if let Some(failure) = failure {
+                model_retry::validate_failure(failure)?;
             }
             let run = run(c, *run_id)?;
             if run.session_id != branch.session_id || run.branch_id != branch.id {

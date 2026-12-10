@@ -882,6 +882,18 @@ fn damaged_files_are_rejected_without_a_partial_chat() {
         }
     });
     check(&mut target, &executable_interruption, "tool calls");
+    // A failed attempt keeps the bounds that native appends enforce.
+    for failure in [
+        json!({"message": "x".repeat(MAX_RETRY_ERROR_BYTES + 1), "retry_attempt": 1}),
+        json!({"message": "Service Unavailable", "retry_attempt": 0}),
+        json!({"message": "Service Unavailable", "retry_attempt": MAX_MODEL_RETRIES + 1}),
+    ] {
+        check(
+            &mut target,
+            &failed_attempt(&bytes, failure),
+            "failed attempt",
+        );
+    }
 
     // The importer repeats every check, so bytes other than the inspected
     // ones never import, whether or not they are valid.
@@ -914,6 +926,66 @@ fn damaged_files_are_rejected_without_a_partial_chat() {
     );
     assert!(matches!(imported, Err(StoreError::Invalid(_))));
     assert_eq!(state(&target), before);
+}
+
+/// The export with its text-only "Alternate answer" turned into a failed attempt.
+fn failed_attempt(bytes: &[u8], failure: Value) -> Vec<u8> {
+    rewrite(bytes, |_, record| {
+        if record["type"] == "node"
+            && record["payload"]["type"] == "message"
+            && record["payload"]["data"]["content"]
+                .to_string()
+                .contains("Alternate answer")
+        {
+            let content = record["payload"]["data"]["content"].clone();
+            record["payload"] = json!({
+                "type": "interrupted_assistant",
+                "data": {
+                    "run_id": RunId::new().to_string(),
+                    "content": content,
+                    "model": null,
+                    "usage": null,
+                    "reason": "Backend: Service Unavailable",
+                    "failure": failure.clone(),
+                }
+            });
+        }
+    })
+}
+
+#[test]
+fn bounded_failed_attempts_import_with_their_classification() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = failed_attempt(
+        &export(&source, chat.id),
+        json!({
+            "message": "Service Unavailable",
+            "cause": "server_error",
+            "retry_attempt": MAX_MODEL_RETRIES,
+        }),
+    );
+    let mut target = journal();
+    let (imported, _) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    let nodes = target
+        .store
+        .read_branch(imported.active_branch, None, 100)
+        .unwrap();
+    let failures: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::InterruptedAssistant { failure, .. } => failure.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        [AttemptFailure {
+            message: "Service Unavailable".into(),
+            cause: Some(TransientCause::ServerError),
+            retry_attempt: Some(MAX_MODEL_RETRIES),
+        }]
+    );
 }
 
 #[test]

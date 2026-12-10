@@ -174,6 +174,21 @@ fn bounds(attempt: u32, max_attempts: u32, error: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bounds for a failed attempt kept as history, for native appends and
+/// imported records alike.
+pub(super) fn validate_failure(failure: &AttemptFailure) -> Result<()> {
+    if failure.message.len() > MAX_RETRY_ERROR_BYTES
+        || failure
+            .retry_attempt
+            .is_some_and(|attempt| attempt == 0 || attempt > MAX_MODEL_RETRIES)
+    {
+        return Err(StoreError::Invalid(
+            "a failed attempt needs a bounded diagnostic and retry number".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn changed(c: &Connection, run: Run, now: TimestampMs) -> Result<CommandResult> {
     put_run(c, &run)?;
     emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
