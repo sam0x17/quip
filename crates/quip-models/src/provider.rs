@@ -818,7 +818,10 @@ fn backend_error(
     } else {
         redactor.clean(&body.message)
     };
-    let (kind, transient) = classify::backend(status, &body, &message, protocol);
+    // Classification reads the unredacted body, at most 64 KiB, which is
+    // matched but never shown. The redacted message stops at 4 KiB and hides
+    // URLs, which would move capacity wording late in a body to a retry.
+    let (kind, transient) = classify::backend(status, &body, protocol);
     ModelError {
         kind,
         message,
@@ -853,6 +856,42 @@ mod tests {
             assert!(!format!("{config:?} {error:?} {error}").contains(secret));
         }
         assert!(error.message.contains("redacted"));
+    }
+
+    #[test]
+    fn classification_reads_the_whole_diagnostic_but_shows_only_the_redacted_prefix() {
+        let config = EndpointConfig::new("http://localhost/v1/chat/completions")
+            .unwrap()
+            .with_api_key("api-secret");
+        let redactor = Redactor::new(&config);
+        let echoed = "echoed prompt text ".repeat(400);
+        for (body, kind) in [
+            (
+                format!("{echoed} api-secret: CUDA out of memory"),
+                ErrorKind::MemoryAdmission,
+            ),
+            (
+                format!("{echoed} prompt too long for this model"),
+                ErrorKind::ContextOverflow,
+            ),
+            (
+                "see https://help.example/errors?code=context_length_exceeded".to_owned(),
+                ErrorKind::ContextOverflow,
+            ),
+        ] {
+            let bytes = serde_json::json!({"error": {"message": body}}).to_string();
+            let error = backend_error(
+                Some(500),
+                bytes.as_bytes(),
+                &redactor,
+                ProviderProtocol::OpenAi,
+                None,
+            );
+            assert_eq!((error.kind, error.transient), (kind, None), "{body:.40}");
+            assert!(error.message.len() <= 4096);
+            assert!(!error.message.contains("api-secret"));
+            assert!(!error.message.contains("help.example"));
+        }
     }
 
     #[test]

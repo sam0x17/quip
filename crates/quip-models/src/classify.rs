@@ -6,7 +6,7 @@
 //! violations, cancellation, and length truncation are never transient. The
 //! retry wording follows Pi 1.8's `RETRYABLE_PROVIDER_ERROR_PATTERN` and
 //! `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`, matched as lowercase substrings
-//! of the redacted, bounded diagnostic.
+//! of the unredacted diagnostic body, which is bounded at 64 KiB and never shown.
 
 use crate::{ErrorKind, ProviderProtocol};
 use quip_types::TransientCause;
@@ -191,16 +191,15 @@ impl ErrorBody {
 }
 
 /// Classify a backend error. `status` is the HTTP status when a response
-/// carried one; otherwise the body's integer code stands in for it.
-/// `message` is the redacted, bounded message that the error will show.
+/// carried one; otherwise the body's integer code stands in for it. The body
+/// is the unredacted diagnostic, at most 64 KiB: it is matched, never shown.
 pub(crate) fn backend(
     status: Option<u16>,
     body: &ErrorBody,
-    message: &str,
     protocol: ProviderProtocol,
 ) -> (ErrorKind, Option<TransientCause>) {
     let status = status.or(body.status);
-    let text = format!("{} {} {message}", body.code, body.error_type).to_ascii_lowercase();
+    let text = format!("{} {} {}", body.code, body.error_type, body.message).to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     if matches!(status, Some(401 | 403)) {
         return (ErrorKind::Authentication, None);
@@ -266,8 +265,7 @@ mod tests {
         body: &str,
         protocol: ProviderProtocol,
     ) -> (ErrorKind, Option<TransientCause>) {
-        let parsed = ErrorBody::parse(body.as_bytes());
-        backend(status, &parsed, &parsed.message, protocol)
+        backend(status, &ErrorBody::parse(body.as_bytes()), protocol)
     }
 
     fn omlx(status: Option<u16>, body: &str) -> (ErrorKind, Option<TransientCause>) {
