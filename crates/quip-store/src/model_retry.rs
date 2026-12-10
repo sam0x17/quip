@@ -23,6 +23,7 @@ pub(super) fn record(
             error,
         } => {
             let mut run = executing_run(c, lease, false)?;
+            refuse_pending_pause(&run)?;
             let previous = scheduled_retries(&run)?;
             if Some(*attempt) != previous.checked_add(1) {
                 return Err(StoreError::Conflict(
@@ -57,6 +58,7 @@ pub(super) fn record(
         }
         ModelRetryUpdate::Begin => {
             let mut run = executing_run(c, lease, true)?;
+            refuse_pending_pause(&run)?;
             let Some(retry) = run
                 .model_retry
                 .as_mut()
@@ -145,6 +147,18 @@ pub(super) fn stamp(run: &mut Run) {
         }
         RunState::Running | RunState::Waiting => return,
     };
+}
+
+/// A pause or stop request already holds the user's intent, so no backoff
+/// starts and no retried request begins after it. The executor pauses instead,
+/// as it does when `PrepareTool` or `StartTool` meets the same refusal.
+fn refuse_pending_pause(run: &Run) -> Result<()> {
+    if run.pause_requested {
+        return Err(StoreError::Conflict(
+            "run has a pending user pause request".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Retries already scheduled for the request in progress. A running run's

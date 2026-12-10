@@ -42,7 +42,8 @@ model request, kept on the run as `model_retry`. `Schedule` moves a running run
 to `Waiting` in the same epoch with reason `model_retry`, numbers retries in
 order (at most 10, each delay at most ten minutes, diagnostics at most 1 KiB),
 and stamps `eligible_at` from the journal clock. `Begin` returns it to `Running`
-without comparing clocks. `Succeeded` clears the record. `Fail` records the final
+without comparing clocks. Neither is accepted while a pause or stop request is
+pending, so the executor pauses instead. `Succeeded` clears the record. `Fail` records the final
 failure and blocks the run in the same transaction, with the usual pause and
 stop overrides. Any other move out of `Running` or `Waiting` stamps a live record
 by its target: paused or cancelled becomes `cancelled`, interrupted becomes

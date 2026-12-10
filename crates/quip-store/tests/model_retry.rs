@@ -594,6 +594,77 @@ fn pause_and_stop_overrides_keep_their_reasons_and_cancel_the_retry() {
 }
 
 #[test]
+fn a_pending_pause_or_stop_refuses_a_new_backoff_and_the_retried_request() {
+    for stop in [false, true] {
+        let pause = |lease| {
+            if stop {
+                Command::RequestRunStopPause { lease }
+            } else {
+                Command::RequestRunPause { lease }
+            }
+        };
+        // A pause that commits as the backoff elapses: the retried request
+        // never begins, and the stop's reason survives.
+        let (_directory, mut store, run) = fixture();
+        retrying(&mut store, &run, false);
+        let pausing = at(&mut store, pause(run.lease()), 200);
+        assert_eq!(pausing.state, RunState::Waiting);
+        let expected = if stop {
+            Some("user_requested_stop")
+        } else {
+            Some("model_retry")
+        };
+        assert_eq!(pausing.reason.as_deref(), expected);
+        assert!(matches!(
+            refused(&mut store, update(run.lease(), ModelRetryUpdate::Begin)),
+            StoreError::Conflict(_)
+        ));
+        assert_eq!(store.get_run(run.id).unwrap(), pausing);
+        let paused = at(
+            &mut store,
+            state(run.lease(), RunState::Paused, "user requested pause"),
+            300,
+        );
+        assert_eq!(paused.state, RunState::Paused);
+        assert_eq!(status(&paused), &ModelRetryStatus::Cancelled);
+
+        // A pause that commits before the failure is recorded: no backoff
+        // starts, whether or not a retried request was in flight.
+        for begin in [false, true] {
+            let (_directory, mut store, run) = fixture();
+            let attempt = if begin {
+                retrying(&mut store, &run, true);
+                2
+            } else {
+                1
+            };
+            let pausing = at(&mut store, pause(run.lease()), 3_000);
+            assert!(matches!(
+                refused(&mut store, schedule(run.lease(), attempt, 4_000)),
+                StoreError::Conflict(_)
+            ));
+            let unchanged = store.get_run(run.id).unwrap();
+            assert_eq!(unchanged, pausing);
+            assert_eq!(unchanged.state, RunState::Running);
+            if stop {
+                assert_eq!(unchanged.reason.as_deref(), Some("user_requested_stop"));
+            }
+            let paused = at(
+                &mut store,
+                state(run.lease(), RunState::Paused, "user requested pause"),
+                3_100,
+            );
+            assert_eq!(paused.state, RunState::Paused);
+            assert_eq!(
+                paused.model_retry.as_ref().map(|retry| &retry.status),
+                begin.then_some(&ModelRetryStatus::Cancelled),
+                "stop={stop} begin={begin}"
+            );
+        }
+    }
+}
+
+#[test]
 fn restart_recovery_interrupts_a_scheduled_retry_and_resume_clears_it() {
     let (directory, mut store, run) = fixture();
     let scheduled = retrying(&mut store, &run, false);
