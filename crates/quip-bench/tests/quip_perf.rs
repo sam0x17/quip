@@ -3,11 +3,14 @@
 //! home with no inherited Quip variables.
 
 use quip_bench::report::{INDEX_END, INDEX_START, Report, Status, baseline::Baseline};
+use quip_test_support::pty::{Predicate, Spawn, Terminal};
+use rustix::process::{Pid, getsid};
 use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    time::Duration,
 };
 
 struct Sandbox {
@@ -126,7 +129,7 @@ fn help_version_and_usage_errors() {
     let sandbox = Sandbox::new();
     let help = sandbox.quip_perf(&["--help"]);
     assert!(help.status.success(), "{}", text(&help));
-    for command in ["report", "baseline", "fixtures"] {
+    for command in ["smoke", "run", "report", "baseline", "fixtures"] {
         assert!(stdout(&help).contains(command), "{}", text(&help));
         let help = sandbox.quip_perf(&["help", command]);
         assert!(help.status.success(), "{}", text(&help));
@@ -143,8 +146,42 @@ fn help_version_and_usage_errors() {
         stdout(&version),
         format!("quip-perf {}\n", env!("CARGO_PKG_VERSION"))
     );
+    let help = sandbox.quip_perf(&["help", "__pty-exec"]);
+    assert!(stdout(&help).starts_with("Usage: quip-perf __pty-exec"));
     for args in [
         &["smoke"][..],
+        &["smoke", "--quip-bin", "/no/such/quip"],
+        &["smoke", "--quip-bin", "/bin/sh", "--only", "attach.nothing"],
+        &[
+            "smoke",
+            "--quip-bin",
+            "/bin/sh",
+            "--terminal-replies",
+            "purple",
+        ],
+        &["smoke", "--quip-bin", "/bin/sh", "--mode", "full"],
+        &["smoke", "--quip-bin", "/bin/sh", "extra"],
+        &["run", "--quip-bin", "/bin/sh"],
+        &["run", "--mode", "fast", "--quip-bin", "/bin/sh"],
+        &["run", "--mode", "live", "--quip-bin", "/bin/sh"],
+        &[
+            "run",
+            "--mode",
+            "full",
+            "--quip-bin",
+            "/bin/sh",
+            "--samples",
+            "0",
+        ],
+        &[
+            "run",
+            "--mode",
+            "full",
+            "--quip-bin",
+            "/bin/sh",
+            "--profile-id",
+            "Bad ID",
+        ],
         &["report", "--bogus"],
         &["report"],
         &["report", "--publish", "only-one"],
@@ -654,4 +691,52 @@ fn directories_a_parent_harness_protects_are_refused() {
     assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("overlaps"));
     assert!(!config.exists());
+}
+
+#[test]
+fn the_pty_trampoline_leads_a_session_on_a_120x40_terminal() {
+    const WAIT: Duration = Duration::from_secs(10);
+    let quip_perf = env!("CARGO_BIN_EXE_quip-perf");
+    // /dev/tty opens only on a controlling terminal, which must be the new
+    // one; `stty size` prints rows, then columns.
+    let mut terminal = Terminal::spawn(
+        Spawn::new(quip_perf, "/bin/sh")
+            .exec_args(["__pty-exec"])
+            .args([
+                "-c",
+                "printf 'size=%s\\n' \"$(stty size </dev/tty)\"; read reply; echo \"got=$reply\"",
+            ])
+            .env("PATH", "/usr/bin:/bin"),
+    )
+    .unwrap();
+    terminal
+        .wait_for(Predicate::row("size=40 120"), WAIT)
+        .unwrap();
+    let pid = Pid::from_raw(terminal.pid() as i32).unwrap();
+    assert_eq!(
+        getsid(Some(pid)).unwrap(),
+        pid,
+        "the program leads its session"
+    );
+    terminal.write(b"done\r").unwrap();
+    terminal.wait_for(Predicate::row("got=done"), WAIT).unwrap();
+    let finish = terminal.finish(WAIT).unwrap();
+    assert!(finish.status.unwrap().success(), "{finish:?}");
+    assert!(finish.terminal_restored(), "{finish:?}");
+
+    let sandbox = Sandbox::new();
+    let output = sandbox.quip_perf(&["__pty-exec"]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "usage: quip-perf __pty-exec PROGRAM [ARGS...]\n"
+    );
+    // Standard input that is not a terminal cannot become one.
+    let output = sandbox.quip_perf(&["__pty-exec", "/usr/bin/true"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("controlling terminal"),
+        "{}",
+        text(&output)
+    );
 }

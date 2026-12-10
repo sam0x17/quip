@@ -2520,6 +2520,39 @@ Run the package's self-tests with:
 cargo test -p quip-test-support --all-targets --locked
 ```
 
+### Performance
+
+[Performance](performance/README.md) is the reference: the budgets, how they
+are measured and judged, the modes, the commands and the published reports.
+The harness is `crates/quip-bench`; its `quip-perf` binary runs the terminal
+scenarios, writes and checks reports and builds fixtures. It measures a `quip`
+built from `quip-cli` alone, so the measured binary carries none of the
+harness's features, and builds into its own target directory. The smoke
+scenarios use debug builds:
+
+```sh
+cargo build -p quip-cli --locked
+cargo build -p quip-bench --locked --target-dir target/perf
+target/perf/debug/quip-perf smoke --check --quip-bin target/debug/quip
+```
+
+A run goes under `.local/perf/` unless `--out` names another directory, and
+the first one builds its fixtures into `.local/perf/fixtures`. Smoke gates
+only deterministic results: every scenario's predicates, the terminal left as
+it was found, the client's exit and the turn's completion. Latency, footprint
+and CPU are recorded. A full run measures release builds on a qualified host
+and gates every budget (see [Modes](performance/README.md#modes)):
+
+```sh
+cargo build --release --locked -p quip-cli
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf run --mode full --quip-bin target/release/quip \
+  --profile-id <profile-id>
+```
+
+The sections below cover the fixtures, reports, terminal scenarios and
+microbenchmarks.
+
 ### Synthetic performance fixtures
 
 `crates/quip-bench` is the performance harness. Like `quip-test-support` it is
@@ -2595,9 +2628,10 @@ writes the dated Markdown page and JSON sidecar and refreshes the index.
 `baseline --accept` takes only a full run, and an unqualified one only with
 `--force`; commit the new baseline in a reviewed change. `report --check` fails on a publication
 that is renamed, edited, unredacted or missing from the index. `fixtures`
-builds or verifies cached fixture stores. The measuring commands (`smoke`,
-`run` and `live`) come with the terminal scenarios; `quip-perf help __daemon`
-and `quip-perf help __alloc-probe` describe the internal commands below.
+builds or verifies cached fixture stores. `smoke` and `run` measure (see
+[Terminal scenarios](#terminal-scenarios)); `live`, against a real engine,
+comes later. `quip-perf help __daemon` and `quip-perf help __alloc-probe`
+describe the internal commands below.
 
 Their parts are in `quip-bench`. `fake_backend::FakeBackend` streams scripted
 chat completions at a set time to first token and token rate, answers
@@ -2657,6 +2691,70 @@ printed, and the other scenarios must each raise the peak on `tail`:
 
 ```sh
 cargo test -p quip-bench --test alloc_scaling --locked -- --nocapture
+```
+
+### Terminal scenarios
+
+`quip-perf smoke` and `quip-perf run` (`scenarios::run`) start the real
+`quip` as a user would and read its screen. A plan lists the cases for each
+fixture: smoke uses `tail`, a 20-session host and a 200-session host
+(`host@20`, `host@200`). Full mode uses `long`, `host@20` and `host-heavy`,
+with 40x12 variants named `narrow.*` that are only reported. For each
+fixture, `scenarios::Bench` copies the cached state into a private directory
+under `/tmp` whose path holds a space, binds the copy with `daemon::adopt`,
+starts the fake backend and runs `quip daemon run` against it in its own
+process group. The daemon gets a private config and home directory, and an
+environment of only `PATH`, `SHELL` and `HOME`. One smoke daemon runs without
+`HOME`.
+
+Each case runs `quip` on a new 120x40 pseudo-terminal with
+`TERM=xterm-256color`, through `quip-perf __pty-exec`, the same trampoline as
+`quip-pty-exec`. It waits for predicates on the screen (`screen`):
+
+- the target's tail marker above the editor's border;
+- the editor line reading the expected draft, with the cursor after it;
+- the picker's title and its selected first chat;
+- the progress row.
+
+A latency runs from just before the harness spawns or writes to the arrival
+of the chunk after which the predicate held. A predicate that takes more
+than 10 s counts as a timeout (+inf). Setup that is not measured, such as
+loading a large picker before typing into it, may take 60 s. After each
+attach the harness detaches with Ctrl-D, or Esc in the picker. It then checks
+that `quip` exited successfully and left line editing and echo as it found
+them. Streaming cases send a turn whose scripted answer lasts as long as the
+keys need, and wait after detaching until the daemon completes it.
+
+Every case also reports `check.<case>`, the count of:
+
+- predicates that timed out;
+- terminals not restored;
+- clients that exited badly;
+- turns that did not complete;
+- backend problems.
+
+`check.*` results are deterministic, so they gate in smoke as well as in full
+mode. `check.quip_binary` fails a run whose `quip` changed while it ran.
+
+A run's directory, `<out>/<report id>/`, holds:
+
+- `report.json` and `report.md`;
+- `samples/<case>.jsonl`, with every sample;
+- the screen of each failed sample, in `samples/<case>-<sample>.screen.txt`
+  (`--keep-screens` keeps every sample's screen);
+- a redacted tail of each daemon's log, under `logs/`.
+
+`--only <ID>,...` runs only the named cases, or every case under an ID
+prefix (`attach`, `keystroke.idle_burst`). `run --samples <N>` caps each
+case's samples. Either option makes a full run unqualified.
+`quip-perf help smoke` and `quip-perf help run` list the options. The unit
+tests check the predicates against recorded escape sequences. The `quip-perf`
+tests check the commands and the `__pty-exec` self-test: a program started
+through it sees a 120x40 terminal and leads its own session. The scenarios
+themselves need a built `quip`, so only `quip-perf smoke` runs them:
+
+```sh
+cargo test -p quip-bench --lib --test quip_perf --locked
 ```
 
 ### Microbenchmarks

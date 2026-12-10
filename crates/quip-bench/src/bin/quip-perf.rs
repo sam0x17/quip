@@ -1,9 +1,9 @@
 //! `quip-perf`, Quip's performance harness (performance design 4.2, 4.13).
 //!
-//! This build has the `report`, `baseline` and `fixtures` commands, and the
-//! internal `__daemon` and `__alloc-probe` that scenarios start as processes
-//! of their own; the measuring commands (`smoke`, `run`, `live`) come with
-//! the scenarios.
+//! `smoke` and `run` measure the terminal scenarios; `report`, `baseline`
+//! and `fixtures` render, accept and prepare. The internal `__daemon`,
+//! `__alloc-probe` and `__pty-exec` are processes the scenarios and tests
+//! start; `live` comes with the live-mode work.
 
 use quip_bench::{
     Error,
@@ -11,15 +11,18 @@ use quip_bench::{
     daemon,
     fixtures::{FixtureCache, admission},
     guard::Guard,
+    hostinfo,
     report::{
-        self, BASELINE_DIRECTORY, Report, Status,
+        self, BASELINE_DIRECTORY, Mode, Report, Status,
         baseline::{self, BASELINE_SCHEMA, Baseline},
         criterion,
         redact::Redactor,
     },
+    scenarios::{self, Plan, RunOptions},
     stats::RegressionStatus,
     synth::{DEFAULT_SEED, Profile},
 };
+use quip_test_support::pty::Replies;
 use std::{
     alloc::System,
     collections::{BTreeMap, BTreeSet},
@@ -40,17 +43,89 @@ const USAGE: &str = "\
 Usage: quip-perf <COMMAND> [OPTIONS]
 
 Commands:
+  smoke     Run CI's smoke scenarios against a quip binary (debug builds;
+            only deterministic checks gate)
+  run       Run the terminal scenarios of a mode (full: release builds on a
+            qualified host, budgets and baselines gate)
   report    Render a run's report, ingest criterion output, compare it with
             its baseline and publish it; or check published reports
   baseline  Accept a qualified full run as its hardware profile's baseline
   fixtures  Build or verify cached fixture stores
-  help      Show this help, or a command's (`quip-perf help report`)
+  help      Show this help, or a command's (`quip-perf help run`)
 
 Options:
   -h, --help     Show help
   -V, --version  Show the version
 
 See docs/performance/README.md for the budgets, methods and threshold policy.";
+
+const SMOKE_USAGE: &str = "\
+Usage: quip-perf smoke --quip-bin <PATH> [OPTIONS]
+
+Runs CI's smoke scenarios (performance design 4.13) against <PATH>, a quip
+binary built on its own (cargo build -p quip-cli --locked): attach on tail
+(direct and regular mode), 50 idle and 20 streaming keystrokes, a 5 s idle
+footprint sample, quip continue on a 20-session host whose daemon has no
+HOME, and 3 picker opens on a 200-session host. Every scenario runs the real
+daemon on a copy of a synthetic fixture, against a fake model backend, under
+a 120x40 pseudo-terminal. Timings and footprints are recorded, not gated;
+predicate timeouts, terminals left changed, failed exits and turns that do
+not complete fail their check. Writes <OUT>/<report id>/ with report.json,
+report.md, per-sample files, failing screens and the daemon's log.
+
+Options:
+      --quip-bin <PATH>          The quip binary to measure
+      --out <DIR>                Where the run directory goes [default:
+                                 .local/perf in the checkout]
+      --check                    Exit 1 when a check, budget or baseline fails
+      --keep-screens             Save every sample's screen, not only failures
+      --only <ID>[,<ID>...]      Run only these cases (an ID or its prefix,
+                                 such as attach)
+      --profile-id <ID>          The hardware profile [default: suggested
+                                 from the host]
+      --terminal-replies <KIND>  How the terminal answers color queries:
+                                 dark, light or none [default: dark]
+      --fixture-cache <DIR>      The fixture cache root [default:
+                                 .local/perf/fixtures in the checkout,
+                                 otherwise ~/.cache/quip-perf]
+      --seed <N>                 The generator seed [default: 1]
+  -h, --help                     Show this help";
+
+const RUN_USAGE: &str = "\
+Usage: quip-perf run --mode <MODE> --quip-bin <PATH> [OPTIONS]
+
+Runs the terminal scenarios of <MODE> against <PATH>. full measures every
+attach (B1), keystroke (B2) and idle (B3) scenario on long, a 20-session host
+and host-heavy, with 40x12 variants that are only reported; build quip with
+cargo build --release --locked -p quip-cli. A full run checks the host's
+qualification before and during each scenario, compares the results with the
+profile's baseline, and refuses a quip binary that changes during the run.
+smoke is `quip-perf smoke`. Expect 25-45 minutes the first time, while the
+fixtures are built.
+
+Options:
+      --mode <MODE>              full or smoke
+      --quip-bin <PATH>          The quip binary to measure
+      --out <DIR>                Where the run directory goes [default:
+                                 .local/perf in the checkout]
+      --check                    Exit 1 when a check, budget or baseline fails
+      --keep-screens             Save every sample's screen, not only failures
+      --only <ID>[,<ID>...]      Run only these cases (an ID or its prefix)
+      --samples <N>              At most N samples and one warm-up per case;
+                                 a full run with fewer samples is unqualified
+      --profile-id <ID>          The hardware profile [default: suggested
+                                 from the host]
+      --terminal-replies <KIND>  dark, light or none [default: dark]
+      --fixture-cache <DIR>      The fixture cache root
+      --seed <N>                 The generator seed [default: 1]
+  -h, --help                     Show this help";
+
+const PTY_EXEC_USAGE: &str = "\
+Usage: quip-perf __pty-exec <PROGRAM> [ARGS...]
+
+Internal: the scenarios start every quip under a pseudo-terminal through it.
+Starts a new session, makes standard input (the terminal) the controlling
+terminal, and replaces itself with PROGRAM.";
 
 const REPORT_USAGE: &str = "\
 Usage: quip-perf report [OPTIONS] <RUN>
@@ -190,6 +265,12 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
         return Ok(ExitCode::SUCCESS);
     };
     match command.to_str() {
+        Some("smoke") => scenarios_command(rest, Some(Mode::Smoke), SMOKE_USAGE),
+        Some("run") => scenarios_command(rest, None, RUN_USAGE),
+        Some("__pty-exec") => Ok(quip_test_support::pty_exec::run(
+            "quip-perf __pty-exec",
+            rest.iter().cloned(),
+        )),
         Some("report") => report_command(rest),
         Some("baseline") => baseline_command(rest),
         Some("fixtures") => fixtures_command(rest),
@@ -197,6 +278,9 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
         Some("__alloc-probe") => alloc_probe_command(rest),
         Some("help" | "-h" | "--help") => {
             let usage = match rest.first().and_then(|topic| topic.to_str()) {
+                Some("smoke") => SMOKE_USAGE,
+                Some("run") => RUN_USAGE,
+                Some("__pty-exec") => PTY_EXEC_USAGE,
                 Some("report") => REPORT_USAGE,
                 Some("baseline") => BASELINE_USAGE,
                 Some("fixtures") => FIXTURES_USAGE,
@@ -404,6 +488,156 @@ fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn scenarios_command(
+    args: &[OsString],
+    mode: Option<Mode>,
+    usage: &'static str,
+) -> Result<ExitCode, Failure> {
+    let mut valued = vec![
+        "--quip-bin",
+        "--out",
+        "--only",
+        "--profile-id",
+        "--terminal-replies",
+        "--fixture-cache",
+        "--seed",
+    ];
+    if mode.is_none() {
+        valued.extend(["--mode", "--samples"]);
+    }
+    let options = Options::parse(args, &["--check", "--keep-screens"], &valued, usage)?;
+    if options.help {
+        println!("{usage}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let fail = |message: &str| Failure::Usage(message.into(), usage);
+    if !options.positionals.is_empty() {
+        return Err(fail("unexpected argument"));
+    }
+    let mode = match (
+        mode,
+        options.values.get("--mode").and_then(|mode| mode.to_str()),
+    ) {
+        (Some(mode), _) => mode,
+        (None, Some("full")) => Mode::Full,
+        (None, Some("smoke")) => Mode::Smoke,
+        (None, Some("live")) => {
+            return Err(fail("live mode is not available in this build"));
+        }
+        (None, Some(other)) => return Err(fail(&format!("no mode {other:?}"))),
+        (None, None) => return Err(fail("--mode is required")),
+    };
+    let quip_bin = options
+        .path("--quip-bin")
+        .ok_or_else(|| fail("--quip-bin is required"))?;
+    let quip_bin = fs::canonicalize(&quip_bin)
+        .map_err(|error| fail(&format!("{}: {error}", quip_bin.display())))?;
+    let checkout = checkout();
+    let out = match options.path("--out") {
+        Some(out) => out,
+        None => checkout
+            .as_ref()
+            .map(|checkout| checkout.join(".local/perf"))
+            .ok_or_else(|| fail("not in a checkout; pass --out"))?,
+    };
+    let seed = match options.values.get("--seed") {
+        Some(seed) => seed
+            .to_str()
+            .and_then(|seed| seed.parse::<u64>().ok())
+            .ok_or_else(|| fail("--seed takes a number"))?,
+        None => DEFAULT_SEED,
+    };
+    let replies = match options.values.get("--terminal-replies") {
+        Some(replies) => replies
+            .to_str()
+            .ok_or_else(|| fail("--terminal-replies must be UTF-8"))?
+            .parse::<Replies>()
+            .map_err(|error| fail(&error))?,
+        None => Replies::Dark,
+    };
+    let only: Vec<String> = options
+        .values
+        .get("--only")
+        .map(|only| {
+            only.to_string_lossy()
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut plan = Plan::of(mode).only(&only).map_err(|error| fail(&error))?;
+    let mut unqualified = Vec::new();
+    if let Some(samples) = options.values.get("--samples") {
+        let samples = samples
+            .to_str()
+            .and_then(|samples| samples.parse::<usize>().ok())
+            .filter(|samples| *samples > 0)
+            .ok_or_else(|| fail("--samples takes a positive number"))?;
+        plan = plan.at_most(samples);
+        unqualified.push(format!("sample counts capped at {samples} with --samples"));
+    }
+    if !only.is_empty() && mode == Mode::Full {
+        unqualified.push(format!("only {} ran (--only)", only.join(", ")));
+    }
+    let profile_id = match options.values.get("--profile-id") {
+        Some(id) => {
+            let id = id.to_string_lossy().into_owned();
+            if !report::valid_profile_id(&id) {
+                return Err(fail(&format!("invalid profile ID {id:?}")));
+            }
+            id
+        }
+        None => {
+            fs::create_dir_all(&out)?;
+            let hardware = hostinfo::collect("host", &out);
+            hostinfo::suggested_profile_id(hostinfo::Platform::current(), &hardware)
+        }
+    };
+    let fixture_cache = match options.path("--fixture-cache") {
+        Some(root) => root,
+        None => FixtureCache::default_root()?,
+    };
+    let quip_perf = env::current_exe()?;
+    let command = std::iter::once("quip-perf".to_owned())
+        .chain(env::args().skip(1))
+        .collect();
+    let outcome = scenarios::run(&RunOptions {
+        mode,
+        plan,
+        quip_bin,
+        quip_perf,
+        out,
+        fixture_cache,
+        profile_id,
+        seed,
+        replies,
+        command,
+        checkout,
+        unqualified,
+        keep_screens: options.flag("--keep-screens"),
+    })?;
+    let report = &outcome.report;
+    println!("{}", summary(report));
+    let failures = report.failures();
+    for failure in &failures {
+        println!("  {failure}");
+    }
+    if !report.notes.is_empty() {
+        println!("notes:\n{}", report.notes);
+    }
+    println!(
+        "wrote {}",
+        scenarios::report_path(&outcome.directory).display()
+    );
+    Ok(if options.flag("--check") && !failures.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn summary(report: &Report) -> String {

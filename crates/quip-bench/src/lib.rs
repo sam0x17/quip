@@ -11,8 +11,10 @@
 //! daemon and a real engine. [`metrics`] measures the memory and CPU time of
 //! the processes a scenario runs, and [`micro`] holds the microbenchmark
 //! groups the `micro` criterion target runs. [`daemon`] serves fixture
-//! copies, and [`alloc`] counts what a client allocates against one. The
-//! scenario runner builds on them. This crate is a workspace
+//! copies, and [`alloc`] counts what a client allocates against one.
+//! [`scenarios`] runs the real `quip` daemon and terminal client under a
+//! pseudo-terminal and waits for what [`screen`] reads on Quip's screen, for
+//! `quip-perf smoke` and `run`. This crate is a workspace
 //! harness: it is never published, and product crates may use it only as a
 //! path-only development dependency.
 
@@ -26,6 +28,8 @@ pub mod metrics;
 pub mod micro;
 pub mod proxy;
 pub mod report;
+pub mod scenarios;
+pub mod screen;
 pub mod stats;
 pub mod synth;
 

@@ -2,9 +2,9 @@
 
 Quip's performance harness: deterministic synthetic histories, cached
 fixture stores, sample statistics, reports and baselines, a fake model
-backend, a recording proxy, process metrics, qualification sampling and the
-criterion microbenchmarks now, and the terminal harness and scenarios of the
-performance design as they land. Budgets, methods and the threshold policy are in
+backend, a recording proxy, process metrics, qualification sampling, the
+criterion microbenchmarks and the terminal scenarios that `quip-perf smoke`
+and `quip-perf run` measure. Budgets, methods and the threshold policy are in
 [docs/performance](../../docs/performance/README.md).
 
 This package is a workspace harness like `quip-test-support`. It is never
@@ -431,9 +431,53 @@ cargo test -p quip-bench --bench micro --locked
 cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
 ```
 
+## Terminal scenarios (`screen`, `scenarios`)
+
+The scenarios run the real `quip` under a pseudo-terminal from
+`quip-test-support`'s `pty` feature (`pty::Terminal`), which this crate turns
+on. `screen` reads Quip's screen: `editor_rows` finds the editor between the
+last two full-width rules, and `editor_cursor` finds the inverse cell that is
+its cursor. Its predicates include `attached(marker)` (the tail marker above
+the editor), `editor_text(text)` (the cursor line reads `text` with the
+cursor right after it), `input_text(anchor, text)` for the picker's query and
+the search box, `picker_open()` (the title and a selected `Synthetic` row),
+`tree_open()`, `working()` and `editor_empty()`. Unit tests feed them
+recorded escape sequences.
+
+`scenarios::Plan::smoke()` and `Plan::full()` list the cases by fixture, and
+`scenarios::run(options)` measures a plan and writes its report. For each
+group, `Bench::start` copies the fixture's state into a private directory
+under `/tmp` and binds it with `daemon::adopt`. It then starts a
+`FakeBackend` and runs `quip daemon run` against it, in its own process
+group, with only `PATH`, `SHELL` and `HOME` in its environment. `Bench`
+spawns each terminal through `quip-perf __pty-exec`, which is
+`quip_test_support::pty_exec::run`.
+
+There are three kinds of case:
+
+- `attach` spawns `quip resume <ID>`, `quip continue` or `quip resume`, or
+  switches with `/resume <ID>` inside the terminal, and detaches after every
+  sample.
+- `keys` types into the editor, the picker's query or the transcript search,
+  key by key in a closed loop with 20-80 ms of think time, or in bursts. Its
+  streaming cases script a fake-backend turn that lasts about as long as the
+  keys need.
+- `idle` samples the daemon's and terminal's footprint and CPU once a second
+  after 2 s with no output. `idle_after_activity` first runs three tool-call
+  turns and opens and closes the picker, `/tree` and `/session`.
+
+Problems such as timeouts, unrestored terminals, failed exits and unfinished
+turns are counted in `check.<case>`. With `--keep-screens`, the screens of
+passing samples are saved as well as those of failures.
+
+`tests/quip_perf.rs` runs the `__pty-exec` self-test: `stty size` reads
+`40 120`, and the child leads its own session.
+
 ## `quip-perf`
 
 ```text
+quip-perf smoke --quip-bin PATH [--out DIR] [--check] [--only ID,...] [--keep-screens]
+quip-perf run --mode full|smoke --quip-bin PATH [--samples N] [OPTIONS]
 quip-perf report [--ingest-criterion DIR] [--baselines DIR] RUN
 quip-perf report ... --publish [--replace] RUN DESTINATION
 quip-perf report --check PATH...

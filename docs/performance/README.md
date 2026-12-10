@@ -7,13 +7,14 @@ compares, checks and publishes reports. Raw runs stay in `.local/perf/`, which
 Git ignores.
 
 Status: nothing has been measured on a qualified host yet. `quip-perf` has
-the `report`, `baseline` and `fixtures` commands and the internal `__daemon`
-and `__alloc-probe`, and the harness has the fake backend, the recording
-proxy, process metrics, the qualification sampling, the microbenchmarks and
-the allocation gates B4 and B4a, which every test run checks. The measuring
-commands (`smoke`, `run` and `live`) come with the terminal scenarios, and the
-first qualified baselines fill the calibration table and the hardware
-requirements below.
+the `smoke` and `run` commands, which run the terminal scenarios (B1-B3), the
+`report`, `baseline` and `fixtures` commands and the internal `__daemon`,
+`__alloc-probe` and `__pty-exec`. The harness has the fake backend, the
+recording proxy, process metrics, the qualification sampling, the
+microbenchmarks and the allocation gates B4 and B4a, which every test run
+checks. Tracing (B2f, B4i and the idle-frame gate) and the `live` mode come later.
+The first qualified baselines will fill in the calibration table and the
+hardware requirements below.
 
 ## Budgets
 
@@ -27,8 +28,8 @@ records that binary's hash and its feature digest.
 | B1a | `attach.resume_regular` p95 | < 500 ms | The same with `--tui-mode=regular` |
 | B1b | `attach.continue` p95 | < 500 ms | `quip continue` in the fixture's project directory on a 20-session host. The predicate is the target's own marker, so attaching any other chat, or a new one, times out and fails |
 | B1b-deep | `attach.continue_deep` p95 | < 500 ms | The same on `host-heavy`, where 4,000 newer sessions in other directories precede the target |
-| B1c | `attach.picker_open` p95 | < 500 ms | `quip resume`: t1 is the frame listing the newest session's name |
-| B1d | `attach.picker_select` p95 | < 500 ms | In the open picker, type part of a name and press Enter: t0 = Enter written, t1 = tail marker visible |
+| B1c | `attach.picker_open` p95 | < 500 ms | `quip resume` with no chat: t1 = arrival of the chunk after which the picker shows its title and its first row, selected, is a fixture chat (the newest in the picker's order) |
+| B1d | `attach.picker_select` p95 | < 500 ms | In the open picker, type the target's name until its row is selected, then press Enter: t0 = Enter written, t1 = tail marker visible |
 | B1e | `attach.in_tui_switch` p95 | < 500 ms | `/resume <ID>` Enter inside an attached TUI, until the new tail marker is visible |
 | B2 | `keystroke.<scenario>` p95 | < 50 ms | t0 = just before the key is written to the PTY; t1 = arrival of the chunk after which the editor row shows the expected draft. Closed loop with 20-80 ms of random think time, so the draw tick's phase is sampled uniformly. 500 samples per scenario. Timeouts count as +inf. Tracing off |
 | B2f | `frame.build` p95 | < 50 ms in full mode; informational in smoke; the Pi-parity target of 16 ms is reported | Event receipt to the return of the frame's draw, for every frame cause: `key`, `mouse`, `paste`, `resize`, `update`, `tick`, `palette`, `logo`. From the traced pass, per scenario and per cause |
@@ -164,6 +165,39 @@ that each raises the peak it measures.
 Full mode, with the scenario runner, adds `medium`, `long` and `xl`, the
 other scenarios and the B4t ratio.
 
+**Terminal scenarios.** `quip-perf smoke` and `run` start the real `quip`
+against the real daemon, both from the measured binary. The daemon serves a
+copy of the fixture and talks to the fake backend; it runs in its own process
+group with a private home and configuration and an environment of only
+`PATH`, `SHELL` and `HOME`. Each case runs `quip` on a new 120x40
+pseudo-terminal (`TERM=xterm-256color`, `COLORTERM=truecolor`, a UTF-8
+locale) that answers cursor-position, device-attribute, kitty-keyboard and
+color queries as a dark terminal does (`--terminal-replies`). A reader thread
+stamps each output chunk with its arrival time, and a parser thread feeds a
+`vt100` screen and evaluates the case's predicates. A predicate's time is the
+arrival of the first chunk after which it holds:
+
+- tail marker: the target's tail marker above the editor's top border (the
+  last two full-width rules);
+- draft: the editor line under the cursor reads the expected text, with the
+  cursor (an inverse cell) right after it;
+- picker: the picker's title and its selected first row;
+- progress: the progress row.
+
+A predicate that takes more than 10 s is a timeout. Setup that is not
+measured, such as loading a 4,000-session picker before typing into it, may
+take 60 s. Keystroke loops type printable keys and Backspace with 20-80 ms of
+think time (bursts: 20 keys 33 ms apart), resynchronizing with Ctrl-U after a
+timeout and stopping after five. The picker and transcript-search loops type
+a matching query and erase it again. Streaming loops start a fake-backend turn
+that lasts as long as the keys need: text, or text with a `bash` call about
+every 2 s. After each case the harness detaches (Ctrl-D, or Esc in the
+picker) and requires a successful exit with line editing and echo as it found
+them; a streaming turn must then complete without the client. Each case
+reports these checks as `check.<case>`, the number of predicates that timed
+out, terminals not restored, bad exits, unfinished turns and backend
+problems.
+
 **Tracing.** Gated passes run with tracing off. Frame causes, IPC and the
 timing breakdown come from a separate traced pass.
 
@@ -197,7 +231,7 @@ as a missed precondition, not a pass.
 
 | Mode | Builds | Gates |
 | --- | --- | --- |
-| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: allocation, IPC, terminal restored, zero idle frames, a complete trace. Latency, footprint and CPU are recorded as `info` |
+| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: the scenarios' checks (predicates reached, terminal restored, clean exits, turns completed), allocation and IPC; with tracing, zero idle frames and a complete trace. Latency, footprint and CPU are recorded as `info` |
 | `full` | Release, on a qualified local host | Every budget, and the comparison with the profile's baseline |
 | `live` | Release, against a real local engine through a recording proxy | Reported only; it records engine versions and the effective context ceiling |
 
@@ -207,6 +241,35 @@ as a missed precondition, not a pass.
 cargo build --release --locked -p quip-bench --target-dir target/perf
 target/perf/release/quip-perf help
 ```
+
+`quip-perf smoke --quip-bin <PATH>` runs CI's smoke plan against a `quip`
+built with `cargo build -p quip-cli --locked`:
+
+| Fixture | Cases |
+| --- | --- |
+| `tail` | `rss.idle_fresh` (5 s), `attach.resume_direct` (5), `attach.resume_regular` (2), `keystroke.idle_full_window` (50), `keystroke.streaming_text` (20) |
+| `host@20`, daemon without `HOME` | `attach.continue` (3) |
+| `host@200` | `attach.picker_open` (3) |
+
+`quip-perf run --mode full --quip-bin <PATH>` runs every scenario:
+
+| Fixture | Cases |
+| --- | --- |
+| `long` | `rss.idle_fresh` (30 s); `attach.resume_direct`, `attach.resume_regular` (30 each); `keystroke.idle_full_window`, `keystroke.idle_burst` (500 each); `keystroke.large_draft` (200, after a 1 MiB paste); `keystroke.transcript_search` (100); `keystroke.regular_mode_idle_full_window` (300); `narrow.attach.resume_direct` (30) and `narrow.keystroke.idle_full_window` (100) at 40x12, informational; `keystroke.streaming_text`, `keystroke.streaming_tools`, `keystroke.regular_mode_streaming_tools` (300 each); `rss.idle_after_activity` (30 s) |
+| `host@20` | `attach.continue`, `attach.in_tui_switch` (30 each) |
+| `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
+
+Full-mode attach cases start with three untimed warm-ups; the narrow case and
+smoke's attach cases start with one. Each `rss.*` case also reports
+`cpu.idle`. Both commands write `<OUT>/<report id>/` (default
+`.local/perf/` in the checkout) with `report.json`, `report.md`,
+`samples/<case>.jsonl`, the screen of every failed sample (all of them with
+`--keep-screens`) and a redacted tail of each daemon's log under `logs/`. They
+print the summary and every failure. With `--check` they exit 1 when a gated
+result fails. `--only <ID>[,<ID>...]` runs only those cases, or every case
+under an ID prefix. `run --samples <N>` takes at most N samples and one
+warm-up per case. Either option makes a full run unqualified, as does a
+`quip` binary that changes during the run (`check.quip_binary`).
 
 `quip-perf report <RUN>` reads `<RUN>/report.json`, sets each result's status
 from the mode and qualification, compares the run with its profile's baseline,
@@ -256,7 +319,7 @@ host).
 `--fixture-cache <DIR>`, `--seed <N>` and `--rebuild` change where, what and
 whether.
 
-A full local run will be:
+A full local run, with the microbenchmarks and publication:
 
 ```sh
 cargo build --release --locked -p quip-cli

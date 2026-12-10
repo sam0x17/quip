@@ -1,0 +1,747 @@
+//! The terminal scenarios of `quip-perf smoke` and `quip-perf run`
+//! (performance design 4.6.3, 4.6.4 and 4.13): attach (B1), keystrokes (B2)
+//! and the idle footprint and CPU (B3, B3a, B3c).
+//!
+//! A [`Plan`] lists [`Case`]s by fixture. Each fixture gets one [`Bench`]: a
+//! copy of its state, the fake backend and the real `quip` daemon. Every
+//! case starts `quip` on a new pseudo-terminal and waits for screen
+//! predicates ([`crate::screen`]). Latencies run from just before the harness
+//! acts (a spawn or a write) to the arrival of the output after which the
+//! predicate held.
+//!
+//! Besides its measurements each case reports a `check.<case>` count: the
+//! predicates that timed out, terminals that were not restored, clients that
+//! exited badly and turns that did not finish. Checks are deterministic, so
+//! they gate in smoke runs too, where timings are only recorded.
+
+mod attach;
+mod bench;
+mod idle;
+mod keys;
+
+pub use bench::{Bench, BenchOptions, TuiMode, file_label, log_tail};
+
+use crate::{
+    Error,
+    fixtures::FixtureCache,
+    guard::Guard,
+    hostinfo,
+    report::{
+        self, Backend, Measurement, Mode, Pty, Report, build_info::file_sha256, redact::Redactor,
+    },
+    synth::Profile,
+};
+use quip_test_support::pty::{Replies, Size};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// How long a predicate may take before its sample counts as a timeout.
+pub const PREDICATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long setup that is not measured may take, such as loading the
+/// picker before keys are typed into it.
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The terminal size of every gated scenario.
+pub const SIZE: Size = Size::new(120, 40);
+/// The small terminal of the informational variants.
+pub const NARROW: Size = Size::new(40, 12);
+/// The plan's budgets (section 3 of the design).
+pub const ATTACH_BUDGET_MS: f64 = 500.0;
+pub const KEYSTROKE_BUDGET_MS: f64 = 50.0;
+pub const IDLE_BUDGET_MIB: f64 = 150.0;
+
+/// What a case does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `quip resume <target>` until the tail marker and the editor show.
+    ResumeDirect,
+    /// `quip continue` in the project directory, until the target's marker
+    /// shows.
+    Continue,
+    /// `quip resume` until the picker shows its title and its first chat,
+    /// selected (the newest in the picker's order).
+    PickerOpen,
+    /// In the open picker, the target's name typed, then Enter until the
+    /// target's marker shows.
+    PickerSelect,
+    /// `/resume <ID>` and Enter inside an attached terminal, until the
+    /// other chat's marker shows; alternates between two chats.
+    InTuiSwitch,
+    /// Keys typed into an input, each until it is drawn.
+    Keys(Keys),
+    /// The idle footprint and CPU of the daemon and terminal (B3, B3c).
+    IdleFresh,
+    /// The same after turns, the picker, the tree and `/session` (B3a).
+    IdleAfterActivity,
+}
+
+/// Keystroke scenarios (design 4.6.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys {
+    /// The editor of an idle chat, closed loop.
+    Idle,
+    /// 30 Hz bursts of 20 keys.
+    Burst,
+    /// While a turn streams text.
+    StreamingText,
+    /// While a turn calls a tool about every 2 s.
+    StreamingTools,
+    /// After a 1 MiB paste, at the end of the draft.
+    LargeDraft,
+    /// The open picker's query.
+    PickerSearch,
+    /// The transcript search box (Ctrl-Shift-F).
+    TranscriptSearch,
+}
+
+/// One scenario.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Case {
+    /// The result ID, such as `attach.resume_direct`.
+    pub id: String,
+    pub kind: Kind,
+    pub mode: TuiMode,
+    pub size: Size,
+    /// Untimed cycles before the samples (attach scenarios).
+    pub warmups: usize,
+    /// Samples: attaches, keys, or seconds of idle sampling.
+    pub samples: usize,
+}
+
+impl Case {
+    fn new(id: &str, kind: Kind, warmups: usize, samples: usize) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            mode: TuiMode::Fullscreen,
+            size: SIZE,
+            warmups,
+            samples,
+        }
+    }
+
+    fn regular(mut self) -> Self {
+        self.mode = TuiMode::Regular;
+        self
+    }
+
+    fn sized(mut self, size: Size) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// The budget its measurement is judged against.
+    pub fn budget(&self) -> Option<f64> {
+        match self.id.split('.').next() {
+            Some("attach") => Some(ATTACH_BUDGET_MS),
+            Some("keystroke") => Some(KEYSTROKE_BUDGET_MS),
+            Some("rss") => Some(IDLE_BUDGET_MIB),
+            _ => None,
+        }
+    }
+}
+
+/// The cases that share one fixture and daemon, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub profile: Profile,
+    /// Whether the daemon gets a `HOME`; one smoke group runs without.
+    pub home: bool,
+    pub cases: Vec<Case>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub groups: Vec<Group>,
+}
+
+impl Plan {
+    /// CI's smoke run (design 4.13): `tail` with 5 attaches, 50 idle and 20
+    /// streaming keystrokes and a 5 s idle sample; `quip continue` on a
+    /// 20-session host whose daemon has no `HOME`; 3 picker opens on a
+    /// 200-session host.
+    pub fn smoke() -> Self {
+        Self {
+            groups: vec![
+                Group {
+                    profile: Profile::Tail,
+                    home: true,
+                    cases: vec![
+                        Case::new("rss.idle_fresh", Kind::IdleFresh, 0, 5),
+                        Case::new("attach.resume_direct", Kind::ResumeDirect, 1, 5),
+                        Case::new("attach.resume_regular", Kind::ResumeDirect, 1, 2).regular(),
+                        Case::new("keystroke.idle_full_window", Kind::Keys(Keys::Idle), 0, 50),
+                        Case::new(
+                            "keystroke.streaming_text",
+                            Kind::Keys(Keys::StreamingText),
+                            0,
+                            20,
+                        ),
+                    ],
+                },
+                Group {
+                    profile: Profile::Host(20),
+                    home: false,
+                    cases: vec![Case::new("attach.continue", Kind::Continue, 1, 3)],
+                },
+                Group {
+                    profile: Profile::Host(200),
+                    home: true,
+                    cases: vec![Case::new("attach.picker_open", Kind::PickerOpen, 1, 3)],
+                },
+            ],
+        }
+    }
+
+    /// The full local run (design 3 and 4.6): every budget scenario on
+    /// `long`, a 20-session host and `host-heavy`, plus 40x12 variants that
+    /// are only reported.
+    pub fn full() -> Self {
+        let keys = |id: &str, keys: Keys, samples| Case::new(id, Kind::Keys(keys), 0, samples);
+        Self {
+            groups: vec![
+                Group {
+                    profile: Profile::Long,
+                    home: true,
+                    cases: vec![
+                        Case::new("rss.idle_fresh", Kind::IdleFresh, 0, 30),
+                        Case::new("attach.resume_direct", Kind::ResumeDirect, 3, 30),
+                        Case::new("attach.resume_regular", Kind::ResumeDirect, 3, 30).regular(),
+                        keys("keystroke.idle_full_window", Keys::Idle, 500),
+                        keys("keystroke.idle_burst", Keys::Burst, 500),
+                        keys("keystroke.large_draft", Keys::LargeDraft, 200),
+                        keys("keystroke.transcript_search", Keys::TranscriptSearch, 100),
+                        keys("keystroke.regular_mode_idle_full_window", Keys::Idle, 300).regular(),
+                        Case::new("narrow.attach.resume_direct", Kind::ResumeDirect, 1, 30)
+                            .sized(NARROW),
+                        keys("narrow.keystroke.idle_full_window", Keys::Idle, 100).sized(NARROW),
+                        keys("keystroke.streaming_text", Keys::StreamingText, 300),
+                        keys("keystroke.streaming_tools", Keys::StreamingTools, 300),
+                        keys(
+                            "keystroke.regular_mode_streaming_tools",
+                            Keys::StreamingTools,
+                            300,
+                        )
+                        .regular(),
+                        Case::new("rss.idle_after_activity", Kind::IdleAfterActivity, 0, 30),
+                    ],
+                },
+                Group {
+                    profile: Profile::Host(20),
+                    home: true,
+                    cases: vec![
+                        Case::new("attach.continue", Kind::Continue, 3, 30),
+                        Case::new("attach.in_tui_switch", Kind::InTuiSwitch, 3, 30),
+                    ],
+                },
+                Group {
+                    profile: Profile::HostHeavy,
+                    home: true,
+                    cases: vec![
+                        Case::new("attach.continue_deep", Kind::Continue, 3, 30),
+                        Case::new("attach.picker_open", Kind::PickerOpen, 3, 30),
+                        Case::new("attach.picker_select", Kind::PickerSelect, 3, 30),
+                        keys("keystroke.picker_search", Keys::PickerSearch, 100),
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// The plan of `mode`.
+    pub fn of(mode: Mode) -> Self {
+        match mode {
+            Mode::Smoke => Self::smoke(),
+            _ => Self::full(),
+        }
+    }
+
+    /// Only the cases whose ID equals or starts with one of `only` (followed
+    /// by a `.`), and no empty groups. Every entry must match a case.
+    pub fn only(mut self, only: &[String]) -> Result<Self, String> {
+        if only.is_empty() {
+            return Ok(self);
+        }
+        let selected = |id: &str| {
+            only.iter()
+                .any(|wanted| id == wanted || id.starts_with(&format!("{wanted}.")))
+        };
+        for wanted in only {
+            let found = self.groups.iter().any(|group| {
+                group
+                    .cases
+                    .iter()
+                    .any(|case| case.id == *wanted || case.id.starts_with(&format!("{wanted}.")))
+            });
+            if !found {
+                return Err(format!("no case {wanted:?} in this plan"));
+            }
+        }
+        for group in &mut self.groups {
+            group.cases.retain(|case| selected(&case.id));
+        }
+        self.groups.retain(|group| !group.cases.is_empty());
+        Ok(self)
+    }
+
+    /// At most `samples` samples and one warm-up per case.
+    pub fn at_most(mut self, samples: usize) -> Self {
+        for case in self.groups.iter_mut().flat_map(|group| &mut group.cases) {
+            case.samples = case.samples.min(samples.max(1));
+            case.warmups = case.warmups.min(1);
+        }
+        self
+    }
+
+    pub fn cases(&self) -> impl Iterator<Item = &Case> {
+        self.groups.iter().flat_map(|group| &group.cases)
+    }
+}
+
+/// Everything a run needs.
+#[derive(Clone, Debug)]
+pub struct RunOptions {
+    pub mode: Mode,
+    pub plan: Plan,
+    pub quip_bin: PathBuf,
+    /// This harness binary, for `__pty-exec`.
+    pub quip_perf: PathBuf,
+    /// The directory the run's own directory is created in.
+    pub out: PathBuf,
+    pub fixture_cache: PathBuf,
+    pub profile_id: String,
+    pub seed: u64,
+    pub replies: Replies,
+    /// The command line, for the report.
+    pub command: Vec<String>,
+    /// The checkout the binaries were built from, if any.
+    pub checkout: Option<PathBuf>,
+    /// Why the run cannot be qualified whatever the host does, such as
+    /// reduced sample counts.
+    pub unqualified: Vec<String>,
+    /// Save every sample's screen, not only those of failures.
+    pub keep_screens: bool,
+}
+
+/// A finished run.
+#[derive(Debug)]
+pub struct Outcome {
+    pub report: Report,
+    /// `<out>/<report id>`.
+    pub directory: PathBuf,
+}
+
+/// What one case measured.
+#[derive(Debug, Default)]
+pub(crate) struct Collected {
+    pub unit: &'static str,
+    /// Samples in `unit`; `+inf` for a timeout.
+    pub samples: Vec<f64>,
+    /// Per-sample values reported beside the result, by name.
+    pub breakdown: BTreeMap<&'static str, Vec<f64>>,
+    /// Further measurements, such as `cpu.idle` beside `rss.idle_fresh`.
+    pub extra: Vec<Measurement>,
+    /// What went wrong, one line each; each counts against the case's check.
+    pub problems: Vec<String>,
+    /// Per-sample JSON lines for `samples/<case>.jsonl`.
+    pub rows: Vec<serde_json::Value>,
+}
+
+impl Collected {
+    fn new(unit: &'static str) -> Self {
+        Self {
+            unit,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn problem(&mut self, message: impl Into<String>) {
+        self.problems.push(message.into());
+    }
+}
+
+/// Where a run keeps its files.
+pub(crate) struct Recorder {
+    directory: PathBuf,
+    redactor: Redactor,
+    /// Save the screens of samples that passed too.
+    keep_screens: bool,
+}
+
+impl Recorder {
+    /// Saves a passing sample's screen when the run keeps them.
+    pub(crate) fn keep(&self, case: &str, sample: &str, screen: impl FnOnce() -> String) {
+        if self.keep_screens {
+            self.screen(case, sample, &screen());
+        }
+    }
+
+    /// Saves a screen under `samples/`, named for the case and sample.
+    pub(crate) fn screen(&self, case: &str, sample: &str, screen: &str) -> Option<PathBuf> {
+        let path = self
+            .directory
+            .join("samples")
+            .join(format!("{case}-{sample}.screen.txt"));
+        fs::create_dir_all(path.parent()?).ok()?;
+        fs::write(&path, self.redactor.text(screen)).ok()?;
+        Some(path)
+    }
+
+    fn rows(&self, case: &str, rows: &[serde_json::Value]) -> Result<(), Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let directory = self.directory.join("samples");
+        fs::create_dir_all(&directory)?;
+        let mut text = String::new();
+        for row in rows {
+            text.push_str(&serde_json::to_string(row)?);
+            text.push('\n');
+        }
+        report::write_file(&directory.join(format!("{case}.jsonl")), &text)
+    }
+}
+
+/// Milliseconds between two instants.
+pub(crate) fn millis(from: std::time::Instant, to: std::time::Instant) -> f64 {
+    to.saturating_duration_since(from).as_secs_f64() * 1e3
+}
+
+/// The median of the finite values, if any.
+fn finite_median(values: &[f64]) -> Option<f64> {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    finite.sort_by(f64::total_cmp);
+    (!finite.is_empty()).then(|| crate::stats::median(&finite))
+}
+
+/// Runs `options.plan` and writes the report into `<out>/<report id>/`.
+pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
+    let guard = Guard::from_environment()?;
+    let cache = FixtureCache::open(&options.fixture_cache, guard)?;
+    let profile = match options.mode {
+        Mode::Smoke => "dev",
+        _ => "release",
+    };
+    let checkout = options
+        .checkout
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    let build = report::Build::collect(&checkout, profile, Some(&options.quip_bin));
+    fs::create_dir_all(&options.out)?;
+    let hardware = hostinfo::collect(&options.profile_id, &options.out);
+    let mut report = Report::new(
+        options.mode,
+        time::OffsetDateTime::now_utc(),
+        options.command.clone(),
+        build,
+        hardware,
+    );
+    let directory = options.out.join(&report.id);
+    fs::create_dir_all(directory.join("samples"))?;
+    let recorder = Recorder {
+        directory: directory.clone(),
+        redactor: Redactor::from_environment(),
+        keep_screens: options.keep_screens,
+    };
+    describe(&mut report, options);
+    if options.mode == Mode::Full {
+        qualify(&mut report, options);
+    }
+    let started_hash = report.build.quip_binary_sha256.clone();
+    if started_hash.is_none() {
+        return Err(Error::Fixture(format!(
+            "cannot read {}",
+            options.quip_bin.display()
+        )));
+    }
+    let bench_options = BenchOptions {
+        quip_bin: options.quip_bin.clone(),
+        quip_perf: options.quip_perf.clone(),
+        replies: options.replies,
+        seed: options.seed,
+    };
+    let mut notes = Vec::new();
+    for group in &options.plan.groups {
+        eprintln!("quip-perf: {} ({} cases)", group.profile, group.cases.len());
+        let bench = Bench::start(&cache, group.profile, &bench_options, group.home);
+        let mut bench = match bench {
+            Ok(bench) => bench,
+            Err(error) => {
+                let message = format!("{}: the daemon did not start: {error}", group.profile);
+                eprintln!("quip-perf: {message}");
+                notes.push(message.clone());
+                for case in &group.cases {
+                    let mut collected = Collected::new("count");
+                    collected.problem(message.clone());
+                    record(&mut report, &recorder, case, collected)?;
+                }
+                continue;
+            }
+        };
+        report
+            .environment
+            .fixtures
+            .push((&bench.fixture.manifest).into());
+        for case in &group.cases {
+            eprintln!("quip-perf:   {}", case.id);
+            let collected = run_case(&bench, case, &recorder, &mut report);
+            for problem in &collected.problems {
+                eprintln!("quip-perf:     {problem}");
+            }
+            record(&mut report, &recorder, case, collected)?;
+        }
+        bench.stop();
+        let tail = bench.daemon_log_tail();
+        if !tail.trim().is_empty() {
+            let logs = directory.join("logs");
+            fs::create_dir_all(&logs)?;
+            report::write_file(
+                &logs.join(format!("{}-daemon.txt", file_label(group.profile))),
+                &recorder.redactor.text(&tail),
+            )?;
+        }
+    }
+    // The measured binary must be the one hashed at the start (design 4.13).
+    let ended_hash = file_sha256(&options.quip_bin).ok();
+    if ended_hash != started_hash {
+        let message = format!(
+            "{} changed during the run ({} at the start, {} at the end)",
+            options.quip_bin.display(),
+            started_hash.as_deref().unwrap_or("unreadable"),
+            ended_hash.as_deref().unwrap_or("unreadable")
+        );
+        notes.push(message.clone());
+        report
+            .results
+            .push(check_measurement("check.quip_binary", 1));
+    }
+    report.notes = notes.join("\n");
+    report.settle();
+    if options.mode == Mode::Full
+        && let Some(checkout) = &options.checkout
+        && let Some(reason) =
+            report::baseline::apply(&mut report, &checkout.join(report::BASELINE_DIRECTORY))?
+    {
+        eprintln!("quip-perf: not compared: {reason}");
+    }
+    let report = recorder.redactor.report(&report);
+    report.write_run(&directory)?;
+    Ok(Outcome { report, directory })
+}
+
+/// The report's environment section.
+fn describe(report: &mut Report, options: &RunOptions) {
+    let mut keys = BTreeMap::new();
+    keys.insert("search_toggle".into(), "csi-u".into());
+    keys.insert("escape".into(), "csi-u".into());
+    keys.insert("backspace".into(), "0x7f".into());
+    keys.insert("detach".into(), "0x04".into());
+    report.environment.pty = Some(Pty {
+        cols: SIZE.cols,
+        rows: SIZE.rows,
+        term: "xterm-256color".into(),
+        terminal_replies: options.replies.to_string(),
+        keys,
+    });
+    let modes: Vec<&str> = options
+        .plan
+        .cases()
+        .map(|case| case.mode.as_str())
+        .collect();
+    report.environment.tui_mode = Some(
+        if modes.iter().all(|mode| *mode == "fullscreen") {
+            "fullscreen"
+        } else {
+            "fullscreen+regular"
+        }
+        .into(),
+    );
+    report.environment.daemon = Some("foreground-isolated".into());
+    let backend: Backend = crate::fake_backend::BackendConfig::default().describe();
+    report.environment.backend = Some(backend);
+}
+
+/// Full mode's preconditions (design 4.12).
+fn qualify(report: &mut Report, options: &RunOptions) {
+    let platform = hostinfo::Platform::current();
+    let reasons = hostinfo::unqualified_reasons(
+        platform,
+        &report.hardware,
+        &hostinfo::pressure(),
+        hostinfo::free_disk_bytes(&options.out),
+    );
+    for reason in reasons {
+        report.disqualify(reason);
+    }
+    if report.build.quip_features_digest.is_none() {
+        report.disqualify("the quip-cli feature digest is unknown (cargo tree failed)");
+    }
+    for reason in &options.unqualified {
+        report.disqualify(reason.clone());
+    }
+}
+
+fn run_case(bench: &Bench, case: &Case, recorder: &Recorder, report: &mut Report) -> Collected {
+    let sampler = (case.id.split('.').next() != Some("narrow"))
+        .then(|| bench.daemon_pid())
+        .flatten()
+        .map(|daemon| hostinfo::ScenarioSampler::start(&[daemon]));
+    let collected = match case.kind {
+        Kind::ResumeDirect
+        | Kind::Continue
+        | Kind::PickerOpen
+        | Kind::PickerSelect
+        | Kind::InTuiSwitch => attach::run(bench, case, recorder),
+        Kind::Keys(keys) => keys::run(bench, case, keys, recorder),
+        Kind::IdleFresh | Kind::IdleAfterActivity => idle::run(bench, case, recorder, report),
+    };
+    if let Some(sampler) = sampler {
+        let conditions = sampler.stop();
+        if report.mode == Mode::Full {
+            for reason in conditions.unqualified_reasons() {
+                report.disqualify(format!("{}: {reason}", case.id));
+            }
+        }
+    }
+    collected
+}
+
+/// A `check.*` result: `count` failures against a budget of none.
+fn check_measurement(id: &str, count: usize) -> Measurement {
+    Measurement::from_samples(id, "count", &[count as f64], Some(0.0))
+}
+
+/// Adds a case's measurement, extras and check to the report and writes its
+/// samples.
+fn record(
+    report: &mut Report,
+    recorder: &Recorder,
+    case: &Case,
+    collected: Collected,
+) -> Result<(), Error> {
+    if !collected.samples.is_empty() {
+        let mut measurement = Measurement::from_samples(
+            case.id.clone(),
+            collected.unit,
+            &collected.samples,
+            case.budget(),
+        );
+        for (name, values) in &collected.breakdown {
+            measurement
+                .breakdown
+                .insert((*name).into(), finite_median(values).map(report::tidy));
+        }
+        report.results.push(measurement);
+    }
+    report.results.extend(collected.extra);
+    report.results.push(check_measurement(
+        &format!("check.{}", case.id),
+        collected.problems.len(),
+    ));
+    let mut rows = collected.rows;
+    rows.extend(
+        collected
+            .problems
+            .iter()
+            .map(|problem| json!({"problem": recorder.redactor.text(problem)})),
+    );
+    recorder.rows(&case.id, &rows)
+}
+
+/// The run directory's report path.
+pub fn report_path(directory: &Path) -> PathBuf {
+    directory.join("report.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::MetricClass;
+
+    #[test]
+    fn plans_cover_the_budgets_and_select_cases() {
+        let smoke = Plan::smoke();
+        let ids: Vec<&str> = smoke.cases().map(|case| case.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "rss.idle_fresh",
+                "attach.resume_direct",
+                "attach.resume_regular",
+                "keystroke.idle_full_window",
+                "keystroke.streaming_text",
+                "attach.continue",
+                "attach.picker_open",
+            ]
+        );
+        assert!(smoke.groups.iter().any(|group| !group.home));
+        let full = Plan::full();
+        for case in full.cases() {
+            let class = MetricClass::of(&case.id);
+            match case.id.split('.').next() {
+                Some("narrow") => assert_eq!(class, MetricClass::Informational, "{}", case.id),
+                _ => assert_eq!(class, MetricClass::Budget, "{}", case.id),
+            }
+            assert_eq!(case.budget().is_some(), class == MetricClass::Budget);
+        }
+        for id in [
+            "attach.continue_deep",
+            "attach.picker_select",
+            "attach.in_tui_switch",
+            "keystroke.idle_burst",
+            "keystroke.large_draft",
+            "keystroke.picker_search",
+            "keystroke.transcript_search",
+            "keystroke.streaming_tools",
+            "keystroke.regular_mode_streaming_tools",
+            "rss.idle_after_activity",
+        ] {
+            assert!(full.cases().any(|case| case.id == id), "{id}");
+        }
+
+        let only = Plan::full()
+            .only(&["attach.picker_open".into(), "rss".into()])
+            .unwrap();
+        let ids: Vec<&str> = only.cases().map(|case| case.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "rss.idle_fresh",
+                "rss.idle_after_activity",
+                "attach.picker_open"
+            ]
+        );
+        assert_eq!(only.groups.len(), 2);
+        assert!(Plan::smoke().only(&["attach.picker".into()]).is_err());
+        let few = Plan::full().at_most(2);
+        assert!(
+            few.cases()
+                .all(|case| case.samples <= 2 && case.warmups <= 1)
+        );
+    }
+
+    #[test]
+    fn checks_fail_on_any_problem_in_every_mode() {
+        for mode in [Mode::Smoke, Mode::Full] {
+            assert_eq!(
+                check_measurement("check.attach.continue", 0).judge(mode, false),
+                report::Status::Pass
+            );
+            assert_eq!(
+                check_measurement("check.attach.continue", 2).judge(mode, false),
+                report::Status::Fail
+            );
+        }
+        let timing = Measurement::from_samples(
+            "attach.continue",
+            "ms",
+            &[f64::INFINITY],
+            Some(ATTACH_BUDGET_MS),
+        );
+        assert_eq!(timing.judge(Mode::Smoke, true), report::Status::Info);
+    }
+}

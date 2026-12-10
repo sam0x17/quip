@@ -41,9 +41,10 @@ quip-models = { workspace = true, features = ["bench"] }
 # the capacity host fingerprint that matches hardware profiles (server), and
 # the daemon's journal worker for admission and benchmarks (bench).
 quip-runtime = { workspace = true, features = ["client", "server", "bench"] }
-# The OpenAI stream builders the provider fakes share. A harness may depend on
-# the other harness by path of any kind; neither is ever packaged.
-quip-test-support = { path = "../quip-test-support" }
+# The OpenAI stream builders the provider fakes share, and the PTY harness
+# and screen model the terminal scenarios run on (pty). A harness may depend
+# on the other harness by path of any kind; neither is ever packaged.
+quip-test-support = { path = "../quip-test-support", features = ["pty"] }
 # The headless terminal client the allocation probes and the tui and search
 # microbenchmarks drive (bench).
 quip-tui = { workspace = true, features = ["bench"] }
@@ -58,8 +59,9 @@ fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-# Linux clock ticks, to read process CPU time from /proc.
-rustix = { workspace = true, features = ["param"] }
+# Linux clock ticks, to read process CPU time from /proc; signals to stop
+# the daemons and terminals that scenarios start.
+rustix = { workspace = true, features = ["param", "process"] }
 # Fixtures build in a temporary directory beside their final one, and
 # reports are written through one.
 tempfile.workspace = true
