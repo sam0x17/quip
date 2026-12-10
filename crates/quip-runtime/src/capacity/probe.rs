@@ -13,17 +13,24 @@
 //!
 //! Neither the prompt nor the response is kept or logged: an [`Answer`] holds
 //! only whether the markers were recalled and numbers.
+//!
+//! While a probe measures, a [`Sampler`] watches the host and the probe
+//! engine ([`sample`]) on a [`Clock`] that tests control.
 
+mod clock;
 mod image;
 mod recall;
+pub mod sample;
 #[cfg(test)]
 mod tests;
 
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use image::ProbeImage;
 pub use recall::{
     CALIBRATION_SAMPLE_TOKENS, Calibration, MAX_SIZING_COUNTS, Markers, RECALL_OUTPUT_TOKENS,
     RecallPrompt, RecallSpec, SIZING_WINDOW_TOKENS,
 };
+pub use sample::{LinuxSample, LinuxSampler, MacSample, MacSampler, Sampler};
 
 use quip_models::{ErrorKind, FinishReason, ModelError, ModelEvent, OpenAiProvider};
 use std::{
