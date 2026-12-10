@@ -337,6 +337,12 @@ whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
 fields or invalid field types" and leaves the file unchanged, and its daemon
 will not start; set the default to `off`, `low`, `high` or `xhigh`, or remove
 it, before rolling back.
+A build from before goal recovery read `[goals]` accepts
+`resume_after_restart = false` without an error but ignores it, so its daemon
+resumes every running and waiting goal when it starts. Before rolling back to
+one, pause each goal that should stay stopped with `quip goal SESSION_ID pause`
+or `/goal pause` in its chat; `quip stop --force` pauses only the goals whose
+turns are running, not those waiting for a retry.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
 
