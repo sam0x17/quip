@@ -568,6 +568,9 @@ impl ChatScope {
             cwd: self.cwd.clone(),
             environment,
             call_timeout: settings.timeout(),
+            // Enabling a global definition approves it, whatever the
+            // executable holds.
+            verify: Vec::new(),
         }
     }
 

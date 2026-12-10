@@ -6,7 +6,11 @@
 //! returns a response or reports [`ExtensionHostError::effect_uncertain`]; the
 //! process is then stopped, because a late reply would desynchronize the stream.
 
-use super::{Cancellation, shell::OwnedProcess};
+use super::{
+    Cancellation,
+    launch_check::{self, FileIdentity, LaunchCheckError},
+    shell::OwnedProcess,
+};
 use crate::{
     ToolResult,
     extension::{
@@ -49,6 +53,10 @@ pub struct ExtensionLaunch {
     pub environment: Vec<(OsString, OsString)>,
     /// Deadline for each tool call or command.
     pub call_timeout: Duration,
+    /// Files checked with [`launch_check::verify`] before each start: empty,
+    /// or the executable's identity followed by those of files the arguments
+    /// name. A mismatch refuses the start.
+    pub verify: Vec<FileIdentity>,
 }
 
 impl std::fmt::Debug for ExtensionLaunch {
@@ -58,6 +66,7 @@ impl std::fmt::Debug for ExtensionLaunch {
             .field("cwd", &self.cwd)
             .field("environment", &"[redacted]")
             .field("call_timeout", &self.call_timeout)
+            .field("verify", &self.verify)
             .finish_non_exhaustive()
     }
 }
@@ -68,6 +77,8 @@ pub enum ExtensionHostError {
     Configuration(String),
     #[error("extension could not start: {0}")]
     Spawn(std::io::ErrorKind),
+    #[error("extension was not started: {0}")]
+    LaunchCheck(#[from] LaunchCheckError),
     #[error("extension handshake failed: {0}")]
     Handshake(String),
     #[error("extension access was disabled")]
@@ -147,9 +158,13 @@ impl ExtensionSession {
         let name = name.into();
         validate_extension_name(&name)
             .map_err(|error| ExtensionHostError::Configuration(error.to_string()))?;
-        if !launch.executable.is_absolute() || !launch.cwd.is_absolute() {
+        if !launch.executable.is_absolute()
+            || !launch.cwd.is_absolute()
+            || launch.verify.iter().any(|file| !file.path.is_absolute())
+        {
             return Err(ExtensionHostError::Configuration(
-                "extension executable and working directory must be absolute".into(),
+                "extension executable, working directory and verified files must be absolute"
+                    .into(),
             ));
         }
         if launch.call_timeout.is_zero()
@@ -411,6 +426,18 @@ impl ExtensionSession {
     async fn spawn(&mut self, cancellation: &Cancellation) -> Result<Running, ExtensionHostError> {
         if cancellation.is_cancelled() {
             return Err(ExtensionHostError::NotDispatched);
+        }
+        if !self.launch.verify.is_empty() {
+            // Reading a changed file again can take a while, so it runs off
+            // the async workers.
+            let files = self.launch.verify.clone();
+            let check = tokio::task::spawn_blocking(move || launch_check::verify(&files));
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(ExtensionHostError::NotDispatched),
+                checked = check => checked
+                    .map_err(|_| ExtensionHostError::Spawn(std::io::ErrorKind::Other))??,
+            }
         }
         let child = Command::new(&self.launch.executable)
             .args(&self.launch.args)

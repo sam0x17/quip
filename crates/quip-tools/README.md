@@ -229,7 +229,12 @@ too, because part of the frame may already be in the pipe. The next request
 starts a new process. Startup has a 10-second deadline, a cancelled call gets 2 seconds to
 answer, and shutdown waits 1 second before stopping the group. Dropping a
 running session blocks while it reaps; async owners call `shutdown` or move
-`detach_process` to a blocking thread. Extension standard error is discarded.
+`detach_process` to a blocking thread. Extension standard error is discarded. An
+`ExtensionLaunch` can list [launch check](#launch-checks) identities in
+`verify`, the executable's first. Each start, including the replacement for a
+process that exited, checks them first on a blocking thread and fails with
+`ExtensionHostError::LaunchCheck`, starting nothing, when one differs; an empty
+list skips the check.
 
 The extension process is not a sandbox. It runs with the user's permissions,
 so only configure executables you trust.
