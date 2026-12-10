@@ -858,12 +858,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
 }
 
 fn version_mismatch(version: u32) -> ProtocolError {
-    ProtocolError {
-        code: ErrorCode::VersionMismatch,
-        message: format!(
+    ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        format!(
             "protocol {version} is unsupported; daemon uses {PROTOCOL_VERSION}; upgrade client/daemon together"
         ),
-    }
+    )
 }
 
 /// The reply to a request whose envelope this daemon can read but whose action

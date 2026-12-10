@@ -650,6 +650,26 @@ pub enum ServerResult {
 pub struct ProtocolError {
     pub code: ErrorCode,
     pub message: String,
+    /// What a client can act on beyond the message, such as the chat whose
+    /// working directory is missing. Older daemons send none, and older
+    /// clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ErrorDetail>,
+}
+
+impl ProtocolError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
+        self.detail = Some(detail);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -661,4 +681,48 @@ pub enum ErrorCode {
     Conflict,
     Busy,
     Internal,
+}
+
+/// Why a refusal happened, in a form a client can act on. It holds IDs,
+/// paths and kinds, never environment names or values. A kind from a newer
+/// daemon reads as `Unknown`, and the client shows the message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ErrorDetail {
+    /// The directory the chat would run in does not exist: its override when
+    /// it has one, else its stored `cwd`.
+    MissingWorkingDirectory {
+        session_id: SessionId,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd_override: Option<String>,
+    },
+    /// The chat's environment snapshot cannot be used, so nothing that needs
+    /// it runs; the daemon's own environment is never used instead.
+    EnvironmentUnavailable {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<EnvironmentId>,
+        problem: EnvironmentProblem,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// What is wrong with a chat's environment snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentProblem {
+    /// The chat has no snapshot, as an imported chat before its first binding.
+    NotBound,
+    /// The snapshot file is gone.
+    Missing,
+    /// The file is not a private regular file of this user, or cannot be read.
+    Unreadable,
+    /// The file is not a snapshot this build can read.
+    Invalid,
+    /// The snapshot sets `SHELL` to something other than an existing absolute file.
+    InvalidShell,
+    #[serde(other)]
+    Unknown,
 }

@@ -1175,10 +1175,7 @@ impl ProcessObserver for UnboundProcess {
 }
 
 pub(crate) fn protocol(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
-    ProtocolError {
-        code,
-        message: message.into(),
-    }
+    ProtocolError::new(code, message)
 }
 
 pub(crate) fn store_error(error: quip_store::StoreError) -> ProtocolError {

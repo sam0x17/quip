@@ -116,13 +116,13 @@ mod tests {
             let response = ServerResponse {
                 version: daemon_version,
                 request_id: request.request_id,
-                result: Err(ProtocolError {
-                    code: ErrorCode::VersionMismatch,
-                    message: format!(
+                result: Err(ProtocolError::new(
+                    ErrorCode::VersionMismatch,
+                    format!(
                         "protocol {} is unsupported; daemon uses {daemon_version}; upgrade client/daemon together",
                         request.version
                     ),
-                }),
+                )),
             };
             framing::write_frame(stream.get_mut(), &response)
                 .await

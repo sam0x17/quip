@@ -1119,10 +1119,10 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
             &ServerResponse {
                 version: PROTOCOL_VERSION,
                 request_id: request.request_id,
-                result: Err(ProtocolError {
-                    code: ErrorCode::Conflict,
-                    message: "original epoch already ended".into(),
-                }),
+                result: Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "original epoch already ended",
+                )),
             },
         )
         .unwrap();

@@ -84,6 +84,14 @@ without a binding is at revision 1, with a source derived from its parent.
 `SessionEnvironmentBound` and `SessionDirectoryChanged` record each change.
 None of these types holds environment names or values.
 
+A `ProtocolError` can carry an `ErrorDetail` that a client acts on beyond the
+message: `MissingWorkingDirectory` names the chat and the stored directory and
+override, and `EnvironmentUnavailable` names the chat, its snapshot ID and an
+`EnvironmentProblem`. Details hold IDs, paths and kinds only. The field is
+omitted when absent, so older clients ignore it, and a kind or problem from a
+newer daemon decodes as `Unknown`. Build errors with `ProtocolError::new` and
+`with_detail`.
+
 Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the
 [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md)

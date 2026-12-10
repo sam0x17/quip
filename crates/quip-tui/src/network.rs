@@ -1308,10 +1308,10 @@ impl Worker {
             let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
             if !matches!(bound, ServerResult::BoundSession { session, ephemeral: actual } if session.id == session_id && actual == ephemeral)
             {
-                return Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "Selected session is unavailable.".into(),
-                }
+                return Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    "Selected session is unavailable.",
+                )
                 .into());
             }
             return exchange(&mut client, pending.action.clone()).await;

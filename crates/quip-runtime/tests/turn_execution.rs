@@ -922,7 +922,7 @@ fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
     assert!(
         matches!(
             &result,
-            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message }))
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. }))
                 if message.contains(expected)
         ),
         "{result:?}"
@@ -1107,7 +1107,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. })
                 if message.contains("still working")
         ),
         "{error:?}"
@@ -1160,7 +1160,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. })
                 if message.contains("bind the ephemeral session")
         ),
         "{error:?}"

@@ -110,7 +110,7 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
             assert_eq!(input.expanded, Some(format!("{prefix}{body}")));
             assert_eq!(input.attachments, [item]);
             assert_eq!(input.kind, QueuedInputKind::FollowUp);
-            reply_result(&mut stream, &retry, Err(ProtocolError { code: ErrorCode::Conflict, message: "branch changed".into() })).await;
+            reply_result(&mut stream, &retry, Err(ProtocolError::new(ErrorCode::Conflict, "branch changed"))).await;
         });
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
@@ -150,10 +150,7 @@ async fn reconnect_after_a_failed_switch_binds_before_sending_ephemeral_content(
             reply_result(
                 &mut stream,
                 &request,
-                Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "session expired".into(),
-                }),
+                Err(ProtocolError::new(ErrorCode::NotFound, "session expired")),
             )
             .await;
             let mut extra = String::new();
@@ -672,10 +669,7 @@ async fn goal_edit_reuses_the_same_request_and_criteria_after_lost_receipt() {
             reply_result(
                 &mut stream,
                 &busy,
-                Err(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: "execution queue is full".into(),
-                }),
+                Err(ProtocolError::new(ErrorCode::Busy, "execution queue is full")),
             )
             .await;
             let retry = read_request(&mut stream).await;
@@ -735,10 +729,10 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
             reply_result(
                 &mut stream,
                 &request,
-                Err(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: "wait for the current turn".into(),
-                }),
+                Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "wait for the current turn",
+                )),
             )
             .await;
         });
@@ -824,18 +818,14 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             }
             let request = read_request(&mut stream).await;
             assert!(matches!(&request.action, ClientAction::ExpandPromptTemplate { input, .. } if input == "/review first"));
-            reply_result(&mut stream, &request, Err(ProtocolError {
-                code: ErrorCode::Conflict, message: "template unavailable".into(),
-            })).await;
+            reply_result(&mut stream, &request, Err(ProtocolError::new(ErrorCode::Conflict, "template unavailable"))).await;
             reply_to_template(&mut stream, id, "/review second", "expanded body").await;
             let request = read_request(&mut stream).await;
             let ClientAction::StartTurn(ref start) = request.action else { panic!() };
             let Command::BeginTurn { ref message, session_id, .. } = start.command else { panic!() };
             assert_eq!(session_id, id);
             assert_eq!(*message, Message::text(Role::User, format!("{prefix}expanded body")));
-            reply_result(&mut stream, &request, Err(ProtocolError {
-                code: ErrorCode::Conflict, message: "branch changed".into(),
-            })).await;
+            reply_result(&mut stream, &request, Err(ProtocolError::new(ErrorCode::Conflict, "branch changed"))).await;
         });
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(32);
@@ -1206,12 +1196,10 @@ async fn a_refused_delete_is_reported_once_without_a_retry() {
             reply_result(
                 &mut stream,
                 &request,
-                Err(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message:
-                        "busy: This chat is still working. Press Esc to stop it, then delete it."
-                            .into(),
-                }),
+                Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "busy: This chat is still working. Press Esc to stop it, then delete it.",
+                )),
             )
             .await;
             let mut extra = String::new();
@@ -1260,10 +1248,10 @@ async fn a_full_daemon_queue_retries_the_same_delete_command() {
             reply_result(
                 &mut stream,
                 &first,
-                Err(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: "execution queue is full; retry the same command ID".into(),
-                }),
+                Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "execution queue is full; retry the same command ID",
+                )),
             )
             .await;
             let retry = read_request(&mut stream).await;
@@ -1358,10 +1346,7 @@ async fn a_lost_ephemeral_delete_receipt_is_recognized_on_rebinding() {
             reply_result(
                 &mut stream,
                 &bind,
-                Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "This chat was deleted.".into(),
-                }),
+                Err(ProtocolError::new(ErrorCode::NotFound, "This chat was deleted.")),
             )
             .await;
             serve_empty_picker(&listener).await;
@@ -1469,10 +1454,7 @@ async fn attaching_a_deleted_chat_shows_the_restore_command() {
             reply_result(
                 &mut stream,
                 &bind,
-                Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: refusal,
-                }),
+                Err(ProtocolError::new(ErrorCode::NotFound, refusal)),
             )
             .await;
         });
@@ -1672,10 +1654,10 @@ fn serve_chats(
                         }
                         _ => None,
                     };
-                    let result = result.ok_or(ProtocolError {
-                        code: ErrorCode::NotFound,
-                        message: "not served by this fixture".into(),
-                    });
+                    let result = result.ok_or(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "not served by this fixture",
+                    ));
                     reply_result(&mut stream, &request, result).await;
                 }
             });
@@ -1792,36 +1774,27 @@ fn serve_imports(
                     };
                     let result = match &request.action {
                         ClientAction::BindSession { session_id } => match chat(*session_id) {
-                            Some((session, _)) if session.archived => Err(ProtocolError {
-                                code: ErrorCode::NotFound,
-                                message: format!(
+                            Some((session, _)) if session.archived => Err(ProtocolError::new(
+                                ErrorCode::NotFound,
+                                format!(
                                     "This chat was deleted. Restore it with quip session unarchive {}.",
                                     session.id
                                 ),
-                            }),
+                            )),
                             Some((session, _)) => Ok(ServerResult::BoundSession {
                                 session,
                                 ephemeral: false,
                             }),
-                            None => Err(ProtocolError {
-                                code: ErrorCode::NotFound,
-                                message: "unknown chat".into(),
-                            }),
+                            None => Err(ProtocolError::new(ErrorCode::NotFound, "unknown chat")),
                         },
                         ClientAction::GetSession { session_id } => chat(*session_id)
                             .map(|(session, _)| ServerResult::Session(session))
-                            .ok_or(ProtocolError {
-                                code: ErrorCode::NotFound,
-                                message: "unknown chat".into(),
-                            }),
+                            .ok_or(ProtocolError::new(ErrorCode::NotFound, "unknown chat")),
                         ClientAction::GetBranch { branch_id } => chats
                             .iter()
                             .find(|(_, branch)| branch.id == *branch_id)
                             .map(|(_, branch)| ServerResult::Branch(branch.clone()))
-                            .ok_or(ProtocolError {
-                                code: ErrorCode::NotFound,
-                                message: "unknown branch".into(),
-                            }),
+                            .ok_or(ProtocolError::new(ErrorCode::NotFound, "unknown branch")),
                         ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
                         ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
                         ClientAction::GetQueuedInputs { .. } => {
@@ -1862,10 +1835,10 @@ fn serve_imports(
                                 other => panic!("unexpected transfer action {other:?}"),
                             })))
                         }
-                        other => Err(ProtocolError {
-                            code: ErrorCode::NotFound,
-                            message: format!("not served by this fixture: {other:?}"),
-                        }),
+                        other => Err(ProtocolError::new(
+                            ErrorCode::NotFound,
+                            format!("not served by this fixture: {other:?}"),
+                        )),
                     };
                     reply_result(&mut stream, &request, result).await;
                 }
@@ -2127,10 +2100,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
             reply(&mut stream, &read, ServerResult::ChatModels(launch_chat_models(id, 3))).await;
             let write = read_request(&mut stream).await;
             assert!(matches!(write.action, ClientAction::SetChatModels(_)));
-            reply_result(&mut stream, &write, Err(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: "fixture refusal".into(),
-            })).await;
+            reply_result(&mut stream, &write, Err(ProtocolError::new(ErrorCode::InvalidRequest, "fixture refusal"))).await;
             // The chat still opens on the same connection.
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::GetBranch { .. }));
@@ -2238,10 +2208,10 @@ async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused
             reply_result(
                 &mut stream,
                 &write,
-                Err(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: "fixture refusal".into(),
-                }),
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "fixture refusal",
+                )),
             )
             .await;
             answer_attach(&mut stream, id, &branch).await;
@@ -2324,10 +2294,10 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
             reply_result(
                 &mut stream,
                 &write,
-                Err(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: "fixture refusal".into(),
-                }),
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "fixture refusal",
+                )),
             )
             .await;
             let request = read_request(&mut stream).await;
