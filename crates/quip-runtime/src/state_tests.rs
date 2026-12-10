@@ -186,6 +186,17 @@ fn install_registration(file: &Path) {
     fs::write(file, "fixture registration").unwrap();
 }
 
+/// Copy a state directory's files, as `cp -Rp` would for these tests.
+fn copy_state(from: &Path, to: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
 fn create_chat(store: &mut quip_store::Store, cwd: &Path) -> quip_types::Session {
     let quip_types::CommandResult::Session(chat) = store
         .execute(
@@ -744,16 +755,106 @@ fn a_copied_state_directory_becomes_separate_only_when_asked() {
     .unwrap();
     assert_eq!(
         report.change.unwrap().warnings,
-        [format!(
-            "{} and {} are separate installations that share the repositories' agent worktree \
-             registrations and branch names.",
-            paths.state.display(),
-            old.state.display(),
-        )]
+        [
+            format!(
+                "{} and {} are separate installations that share the repositories' agent \
+                 worktree registrations and branch names.",
+                paths.state.display(),
+                old.state.display(),
+            ),
+            format!(
+                "{} and {} share the config directory {}, so only one of them can install the \
+                 user service there.",
+                paths.state.display(),
+                old.state.display(),
+                old.config.display(),
+            )
+        ]
     );
     assert_eq!(fs::read(old.state.join(BINDING_FILE)).unwrap(), original);
     drop(StateGuard::acquire(&old).unwrap());
     drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
+fn a_copy_needs_its_own_config_while_the_original_service_runs_from_the_shared_one() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    fs::write(old.config.join("settings.toml"), "schema_version = 1\n").unwrap();
+    let original = BoundPaths {
+        state: old.state.clone(),
+        config: old.config.clone(),
+    };
+    install_manifest(&old.config, &original);
+    install_registration(&installations.registration(&old.state));
+    copy_state(&old.state, &installations.root.join("copy-state"));
+    let independent = RebindOptions {
+        independent_copy: true,
+        ..installations.options()
+    };
+
+    let paths = installations.paths("copy-state", "config");
+    let settings = old.config.join("settings.toml");
+    assert_eq!(
+        refusal_text(rebind(&paths, &independent)),
+        format!(
+            "{} holds the user service of ({}, {}), which still runs from it, so {} needs a \
+             config directory of its own. Create one and rebind to it:\n  mkdir -m 700 \
+             NEW_CONFIG\n  cp {} NEW_CONFIG/\n  quip --state-dir {} --config-dir NEW_CONFIG \
+             daemon rebind --offline --independent-copy",
+            old.config.join("service").display(),
+            old.state.display(),
+            old.config.display(),
+            paths.state.display(),
+            settings.display(),
+            paths.state.display(),
+        )
+    );
+    assert!(old.config.join("service/owner.json").is_file());
+
+    // Following the printed commands leaves the original's service in place.
+    let own = installations.root.join("copy-config");
+    fs::DirBuilder::new().mode(0o700).create(&own).unwrap();
+    fs::copy(&settings, own.join("settings.toml")).unwrap();
+    let paths = installations.paths("copy-state", "copy-config");
+    let change = rebind(&paths, &independent).unwrap().change.unwrap();
+    assert_eq!(change.warnings.len(), 1, "{:?}", change.warnings);
+    assert!(old.config.join("service/owner.json").is_file());
+    drop(StateGuard::acquire(&old).unwrap());
+    drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
+fn a_copy_with_chats_in_the_original_worktrees_stays_a_copy() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    let mut store = quip_store::Store::open(old.database()).unwrap();
+    let child = create_chat(
+        &mut store,
+        &old.state.join("agent-workspaces/worktrees/child"),
+    );
+    drop(store);
+    copy_state(&old.state, &installations.root.join("copy-state"));
+    let paths = installations.paths("copy-state", "config");
+    let before = fs::read(paths.state.join(BINDING_FILE)).unwrap();
+
+    assert_eq!(
+        refusal_text(rebind(
+            &paths,
+            &RebindOptions {
+                independent_copy: true,
+                ..installations.options()
+            }
+        )),
+        format!(
+            "1 chat in the copy works in directories under {old}: {}. As a separate installation \
+             the copy would keep working in the agent worktrees of {old}, which rebind cannot move \
+             yet; keep using {old} instead of the copy.",
+            child.id,
+            old = old.state.display(),
+        )
+    );
+    assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
 }
 
 #[test]

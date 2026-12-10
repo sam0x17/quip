@@ -251,13 +251,13 @@ fn rebind_with(
     }
     refusals.extend(lost_settings(&previous, &paths, options)?);
     if state_changed {
-        refusals.extend(stranded_chats(&previous.state, &paths)?);
+        refusals.extend(stranded_chats(&previous.state, &paths, copy)?);
     }
     // A copy leaves the previous binding valid, so its service is not stranded.
     if !copy {
         refusals.extend(installed_service(name, &previous, &options.home)?);
     }
-    refusals.extend(service_directory(&paths)?);
+    refusals.extend(service_directory(&paths, copy)?);
     refuse(refusals)?;
     let mut warnings = Vec::new();
     if copy {
@@ -267,6 +267,15 @@ fn rebind_with(
             paths.state.display(),
             previous.state.display()
         ));
+        if paths.config == previous.config {
+            warnings.push(format!(
+                "{} and {} share the config directory {}, so only one of them can install the \
+                 user service there.",
+                paths.state.display(),
+                previous.state.display(),
+                paths.config.display()
+            ));
+        }
     }
     let change = RebindChange {
         previous: previous.clone(),
@@ -518,7 +527,11 @@ fn installed_service(
     ))))
 }
 
-fn service_directory(paths: &RuntimePaths) -> Result<Option<Refusal>> {
+/// A service directory in the new config that another binding installed.
+/// Setting it aside is safe only when that binding is no longer in use; a
+/// directory that a valid installation still runs from stays, and this one
+/// needs its own config directory.
+fn service_directory(paths: &RuntimePaths, copy: bool) -> Result<Option<Refusal>> {
     let directory = paths.config.join("service");
     let recorded = match service::manifest_binding(&paths.config) {
         Ok(recorded) => recorded,
@@ -530,23 +543,45 @@ fn service_directory(paths: &RuntimePaths) -> Result<Option<Refusal>> {
             ))));
         }
     };
-    match recorded {
-        Some((state, config)) if state != paths.state || config != paths.config => {
-            Ok(Some(Refusal::ServiceStep(format!(
-                "{} belongs to the binding ({}, {}). Rename it aside, then run `quip daemon \
-                 install` after rebinding.",
-                directory.display(),
-                state.display(),
-                config.display(),
-            ))))
-        }
-        _ => Ok(None),
+    let Some((state, config)) = recorded else {
+        return Ok(None);
+    };
+    if state == paths.state && config == paths.config {
+        return Ok(None);
     }
+    let owner = BoundPaths { state, config };
+    if owner.state != paths.state && still_bound(&owner) {
+        let settings = paths.config.join("settings.toml");
+        let copy_settings = if settings.try_exists()? {
+            format!("\n  cp {} NEW_CONFIG/", shell_word(&settings))
+        } else {
+            String::new()
+        };
+        return Ok(Some(Refusal::Blocking(format!(
+            "{} holds the user service of ({}, {}), which still runs from it, so {} needs a \
+             config directory of its own. Create one and rebind to it:\n  mkdir -m 700 \
+             NEW_CONFIG{copy_settings}\n  quip --state-dir {} --config-dir NEW_CONFIG daemon \
+             rebind --offline{}",
+            directory.display(),
+            owner.state.display(),
+            owner.config.display(),
+            paths.state.display(),
+            shell_word(&paths.state),
+            if copy { " --independent-copy" } else { "" },
+        ))));
+    }
+    Ok(Some(Refusal::ServiceStep(format!(
+        "{} belongs to the binding ({}, {}). Rename it aside, then run `quip daemon install` \
+         after rebinding.",
+        directory.display(),
+        owner.state.display(),
+        owner.config.display(),
+    ))))
 }
 
 /// Chats that work under the previous state directory, such as agents in
 /// its worktrees, would be left pointing at it.
-fn stranded_chats(old: &Path, paths: &RuntimePaths) -> Result<Option<Refusal>> {
+fn stranded_chats(old: &Path, paths: &RuntimePaths, copy: bool) -> Result<Option<Refusal>> {
     let uses = quip_store::sessions_under(&paths.database(), old).map_err(|error| {
         RuntimeError::State(format!(
             "the journal cannot be read to check for chats under {}: {error}",
@@ -555,6 +590,20 @@ fn stranded_chats(old: &Path, paths: &RuntimePaths) -> Result<Option<Refusal>> {
     })?;
     if uses.is_empty() {
         return Ok(None);
+    }
+    if copy {
+        // Nothing moved: the original still runs these worktrees.
+        return Ok(Some(Refusal::Blocking(format!(
+            "{} in directories under {old}: {}. As a separate installation the copy would keep \
+             working in the agent worktrees of {old}, which rebind cannot move yet; keep using \
+             {old} instead of the copy.",
+            match uses.len() {
+                1 => "1 chat in the copy works".to_owned(),
+                count => format!("{count} chats in the copy work"),
+            },
+            listed(uses.iter().map(|chat| chat.session_id)),
+            old = old.display(),
+        ))));
     }
     let active: Vec<_> = uses.iter().filter(|chat| chat.active).collect();
     if !active.is_empty() {
