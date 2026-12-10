@@ -319,8 +319,8 @@ limit:
   without a matching receipt still launches with the limit earlier releases
   used: the model limit on a Mac and 32,768 tokens on Linux.
 
-The runtime library now has the parts a capacity probe measures with, though
-no command runs them yet:
+The runtime library now has a capacity probe and the parts it measures with,
+though no command runs them yet:
 
 - Probe engines. A probe takes the managed engine's lease, so it can run only
   while the production engine is stopped, and stages each engine generation
@@ -439,13 +439,86 @@ no command runs them yet:
   swap the last cold load caused. Its time budget runs on a clock that tests
   control: 20 minutes soft and 45 hard on a Mac, and 8 and 20 per
   quantization tier on Linux.
+- The Mac search. After the start gate, the probe launches its engine,
+  reads the engine's footprint before the load and takes the budget `B`
+  from total memory, the lowest free level during the gate and that
+  footprint. The load gives `R`, and calibrations at 32,768 and 131,072
+  tokens give `s`, with a third at 65,536 and a least-squares fit when the
+  slope is not positive or above four times the planning estimate. The first
+  candidate is `(B - R) / s`, capped at the model limit and, for `k`
+  instances, the context each keeps with all of them busy. A validation
+  sends `C - 1,024` tokens. A guard refusal retries at 97% of the context
+  the guard's own numbers allow. A contract abort, a recall miss after one
+  retry with new markers, or decode under 5 tokens a second steps down to
+  seven eighths. A pass whose peak stayed within 85% of `B` steps up 6.25%
+  once if the soft budget allows. After three validations without a pass,
+  the largest calibration that passed stands, 131,072 tokens when both
+  did. When another backend loads a model,
+  or free memory falls under 12% while the probe's own peak stayed within
+  `B`, the probe stops its engine, waits 30 seconds and retries the step
+  once if the start gate passes over the last 10 seconds; otherwise the run
+  is deferred for memory pressure. An automatic instance count is planned
+  again with the measured `R` and `s`, and a new count relaunches the
+  engine. PLE SSD offload is validated as an alternative only when the run
+  asks for it.
+- The Linux search. `A` comes from the lowest `memory.free` during the
+  gate, and the first load is at the VRAM model's ceiling for `A`, each load
+  in a router of its own. A load passes when the worker loaded entirely on
+  the GPU and its short request left at least 1,056 MiB free, the reserve
+  and the creep allowance. Each measured load corrects the model: a line
+  through two measured points, else the planning model moved by the error
+  of the largest one, or 3% higher when a load failed before anything was
+  measured. A failed load after a measurement that missed the planning
+  prediction by more than 3% adds a load at 65,536 tokens for the second
+  point, and the next load goes to the corrected ceiling below the failure.
+  A first pass with room for at least one more 4,096-token step steps up
+  once, by as many steps as the free memory past the reserve holds. At most
+  four loads search. The validation sends `C - 1,024` tokens on the same
+  load and needs the markers back, deep decode at least 75% of the load's short
+  request, and the reserve kept throughout; a failure steps down 4,096
+  tokens once.
+- The probe controller. It refuses a run while `probe-run.json` holds an
+  unfinished one, and records each phase there before it changes and the
+  probe engine's identity once it starts. It waits for the drain barrier
+  (10 minutes by default, then `Deferred: busy`), stops production,
+  measures, writes the report, and in `Applying` writes the receipt with
+  the previous one kept in the run record before launching production. A
+  cancel, deferral or failure after production stopped passes through
+  `Restoring`, which relaunches production with the receipt in place; in
+  `Applying`, a cancel before the launch or a failed launch restores the
+  previous receipt first. A dry run writes a candidate and ends `Proposed`.
+  At the hard time budget a validated result applies, and with nothing
+  validated the previous limits stay. Calibrations and VRAM points stay in
+  the run record, and a later run of the same profile within 7 days reuses
+  them and starts at the prediction. The daemon does not run the
+  controller yet.
+- Decisions. The receipt names the measured profile with the chosen
+  instance count, and its method reads `quip-probe v1 omlx resident k=1:
+  validated <C> (recall 4/4, peak <X> GiB of B <B> GiB, min free <F>%);
+  quip <build>; run <id>`, or `calibrated <C> after failed validations`,
+  cut to 1,024 bytes without control characters. Output tokens are 32,768
+  on a Mac and `min(32,768, C / 8)` on Linux. The report records the instance count, one slot, the reasons for
+  both, which on Linux name the one-router and one-slot bounds, every
+  alternative count, the memory model or the measured VRAM points, and each
+  step. A pinned context or instance count that differs from the
+  measurement is returned as a proposal; the probe never changes settings.
+- Crash recovery decisions. From `probe-run.json` and `applied.json`, an
+  unfinished run is marked `Interrupted`, and its recorded probe engine is
+  stopped when the run had stopped production. An applying run is marked
+  `Applied` instead when `applied.json` names its candidate from a launch at
+  or after the run's last record; otherwise its previous receipt is
+  restored, or its own removed when there was none. No other phase has
+  replaced the receipt. The daemon does not call this yet.
 
 `tests/capacity_probe.rs` runs the recall request and the oMLX oracle against
 an in-process fake oMLX server that applies the guard's estimate and refusal
-body, and the llama.cpp oracle's tests use the fake router. The samplers'
-tests read a fake `/proc` tree, a scripted GPU inventory and a scripted Mac
-reader on a manual clock, and also this host's own files on Linux and
-macOS.
+body, and the Mac search through the controller with that oracle and fake,
+and the llama.cpp oracle's tests use the fake router. The controller's tests
+run whole probes against simulated oMLX engines and llama.cpp routers whose
+memory follows a script, with simulated samplers on a manual clock and a
+fake production engine. The samplers' tests read a fake `/proc` tree, a
+scripted GPU inventory and a scripted Mac reader on a manual clock, and also
+this host's own files on Linux and macOS.
 
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
