@@ -131,10 +131,7 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
             expected_revision: store.get_branch(branch).unwrap().context_revision,
             id: NodeId::new(),
             payload: NodePayload::AgentMail {
-                items: vec![AgentInboxItem {
-                    item: envelope.item,
-                    context: Some(forged),
-                }],
+                items: vec![AgentInboxItem::new(envelope.item, Some(forged))],
                 framing: None,
                 envelope: None,
             },

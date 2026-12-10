@@ -37,3 +37,4 @@ tempfile.workspace = true
 
 [dev-dependencies]
 quip-store.workspace = true
+rusqlite.workspace = true

@@ -33,7 +33,8 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
 /// journal events they write, which earlier clients cannot decode. Version 4
 /// added status mail, mail from Quip itself and delivery decisions, which
-/// earlier clients cannot decode either, and run origins.
+/// earlier clients cannot decode either, run origins, mailbox summaries, and
+/// each inbox item's state.
 pub const PROTOCOL_VERSION: u32 = 4;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;

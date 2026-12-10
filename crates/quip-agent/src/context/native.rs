@@ -570,6 +570,8 @@ mod mail_attachments {
                     attachments: vec![text.clone(), image.clone()],
                 },
             },
+            accepted_at: None,
+            state: None,
         };
         let [call, response] =
             mailbox_messages(NodeId::new(), &[make(AgentMailOrigin::User)], None, None).unwrap();
@@ -594,10 +596,8 @@ mod mail_formats {
     use super::*;
 
     fn item(sequence: u64, mail: AgentMail, origin: AgentMailOrigin) -> AgentInboxItem {
-        AgentInboxItem {
-            context: Some(AgentMailContext::new(mail.id, mail.id, origin)),
-            item: MailItem { sequence, mail },
-        }
+        let context = AgentMailContext::new(mail.id, mail.id, origin);
+        AgentInboxItem::new(MailItem { sequence, mail }, Some(context))
     }
 
     fn mail(from: SessionId, to: SessionId, kind: MailKind, body: &str) -> AgentMail {

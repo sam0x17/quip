@@ -1,0 +1,477 @@
+//! What the terminal and the CLI show about agent mail: each message's
+//! state, the bounded summary of a chat's pending area and resume badges.
+
+use super::*;
+use quip_store::{InboxQuery, MailView};
+
+const ENGINE: MailView = MailView {
+    engine_available: true,
+    paused_root: PausedRootMail::Hold,
+};
+
+/// A running child and its executor's actor.
+fn running_child(fixture: &mut Fixture) -> (AgentRecord, AgentActor) {
+    let child = fixture.spawn(fixture.root);
+    let lease = fixture.run_agent(&child);
+    (
+        child.clone(),
+        AgentActor::Session {
+            id: child.id,
+            lease,
+        },
+    )
+}
+
+fn mail(
+    fixture: &mut Fixture,
+    actor: AgentActor,
+    (from, to): (SessionId, SessionId),
+    kind: MailKind,
+    reply_to: Option<MailId>,
+    body: &str,
+) -> AgentMailEnvelope {
+    accepted(
+        fixture
+            .operation(actor, &send(from, to, kind, reply_to, body))
+            .unwrap(),
+    )
+}
+
+fn page(
+    fixture: &Fixture,
+    session: SessionId,
+    query: InboxQuery,
+    view: MailView,
+    now: u64,
+) -> Vec<(String, MailState)> {
+    fixture
+        .store
+        .agent_inbox_page(session, query, view, now)
+        .unwrap()
+        .into_iter()
+        .map(|item| {
+            assert!(item.accepted_at.is_some(), "{item:?}");
+            (item.item.mail.body, item.state.expect("a state"))
+        })
+        .collect()
+}
+
+fn all() -> InboxQuery {
+    InboxQuery {
+        limit: 32,
+        ..InboxQuery::default()
+    }
+}
+
+/// The root reads its unread mail in a mail-started turn that settles at
+/// `at`.
+fn root_reads(fixture: &mut Fixture, at: u64) {
+    let (root, branch) = (fixture.root, fixture.branch);
+    let claim = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", at)
+        .unwrap()
+        .unwrap();
+    let through = fixture.store.mailbox_cursor(root).unwrap().accepted;
+    consume(fixture, root, branch, claim.run.lease(), through);
+    run_state(fixture, claim.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(claim.run.id, at).unwrap();
+}
+
+#[test]
+fn inbox_reports_each_message_state_and_pages_unread_newest_first() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    let edge = (child.id, root);
+    mail(
+        &mut fixture,
+        actor,
+        edge,
+        MailKind::Update,
+        None,
+        "Started.",
+    );
+    root_reads(&mut fixture, 1_000);
+    let question = mail(
+        &mut fixture,
+        actor,
+        edge,
+        MailKind::Question,
+        None,
+        "Keep the old API?",
+    );
+    mail(
+        &mut fixture,
+        actor,
+        edge,
+        MailKind::Update,
+        None,
+        "Tests pass.",
+    );
+
+    // The read update stays read. The idle root's turn for the rest waits
+    // for the spacing after its last mail-started turn, then starts.
+    let deferred = MailState::Deferred { until: 3_000 };
+    assert_eq!(
+        page(&fixture, root, all(), ENGINE, 2_500),
+        [
+            ("Started.".into(), MailState::Read),
+            ("Keep the old API?".into(), deferred.clone()),
+            ("Tests pass.".into(), deferred),
+        ]
+    );
+    assert_eq!(
+        page(&fixture, root, all(), ENGINE, 3_000)[1].1,
+        MailState::Pending
+    );
+    // With the engine stopped, it waits for the user.
+    let stopped = MailState::Held {
+        reason: HoldReason::EngineStopped,
+    };
+    assert_eq!(
+        page(&fixture, root, all(), MailView::STOPPED, 3_000)[2].1,
+        stopped
+    );
+
+    // Unread only, newest first, and paged with `before`.
+    let unread = InboxQuery {
+        unread_only: true,
+        newest_first: true,
+        ..all()
+    };
+    let bodies = |items: Vec<(String, MailState)>| {
+        items.into_iter().map(|(body, _)| body).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bodies(page(&fixture, root, unread, ENGINE, 3_000)),
+        ["Tests pass.", "Keep the old API?"]
+    );
+    assert_eq!(
+        bodies(page(
+            &fixture,
+            root,
+            InboxQuery {
+                before: Some(question.item.sequence + 1),
+                limit: 1,
+                ..unread
+            },
+            ENGINE,
+            3_000
+        )),
+        ["Keep the old API?"]
+    );
+
+    // The user's answer marks the question answered.
+    let answer = mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Answer,
+        Some(question.context.id),
+        "Drop it.",
+    );
+    assert_eq!(
+        page(&fixture, root, all(), ENGINE, 3_000)[1].1,
+        MailState::Answered {
+            answer: answer.context.id
+        }
+    );
+    // The child reads the answer before its next model request.
+    assert_eq!(
+        page(&fixture, child.id, all(), ENGINE, 3_000),
+        [("Drop it.".into(), MailState::Pending)]
+    );
+}
+
+#[test]
+fn staged_mail_waits_for_the_model_and_quiet_mail_is_queued() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, actor) = running_child(&mut fixture);
+    let update = mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "Started.",
+    );
+    let claim = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 10)
+        .unwrap()
+        .unwrap();
+    let (cursor, items) = fixture.store.pending_agent_context(root, 8).unwrap();
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: root,
+                through: update.item.sequence,
+            }),
+            11,
+        )
+        .unwrap();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: root,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::AgentMail {
+                    items,
+                    framing: None,
+                    envelope: None,
+                },
+                lease: Some(claim.run.lease()),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed: cursor.consumed,
+                    through: update.item.sequence,
+                }),
+            }),
+            11,
+        )
+        .unwrap();
+    assert_eq!(
+        page(&fixture, root, all(), ENGINE, 20),
+        [("Started.".into(), MailState::Staged)]
+    );
+    // Mail during the live turn reaches it before its next model request.
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "More.",
+    );
+    assert_eq!(
+        page(&fixture, root, all(), ENGINE, 20)[1].1,
+        MailState::Pending
+    );
+
+    // A quiet note starts no turn by itself.
+    run_state(&mut fixture, claim.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(claim.run.id, 30).unwrap();
+    fixture
+        .store
+        .send_status(
+            root,
+            root,
+            MailEvent::Reconciled {
+                tool: ToolInvocationId::new(),
+                name: "bash".into(),
+                succeeded: false,
+            },
+            "reconciled",
+            40,
+        )
+        .unwrap()
+        .expect("a note");
+    assert_eq!(
+        page(&fixture, root, all(), ENGINE, 50)[2].1,
+        MailState::Queued
+    );
+}
+
+#[test]
+fn summary_shows_questions_updates_holds_and_what_the_user_sent_within_2_kib() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, actor) = running_child(&mut fixture);
+    let long = "Should I keep the old API? ".repeat(200);
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        &long,
+    );
+    for body in ["First update.", "Second update.", "Third update."] {
+        mail(
+            &mut fixture,
+            actor,
+            (child.id, root),
+            MailKind::Update,
+            None,
+            body,
+        );
+    }
+    let sent = mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Update,
+        None,
+        &"Use the new API. ".repeat(200),
+    );
+    // The user paused the root chat.
+    let lease = fixture.run(root, branch);
+    run_state(&mut fixture, lease, RunState::Paused);
+
+    let summary = fixture.store.mailbox_summary(root, ENGINE, 10).unwrap();
+    assert_eq!(summary.open_questions, 1);
+    let [question] = summary.questions.as_slice() else {
+        panic!("expected one question: {summary:?}");
+    };
+    assert_eq!(question.kind, MailKind::Question);
+    assert_eq!(question.from_name, "Research child");
+    assert!(question.preview.starts_with("Should I keep the old API?"));
+    assert!(question.preview.chars().count() <= MailboxSummary::PREVIEW + 3);
+    assert_eq!(summary.unread_count, 4);
+    assert_eq!(
+        summary
+            .unread
+            .iter()
+            .map(|line| line.preview.as_str())
+            .collect::<Vec<_>>(),
+        ["Third update.", "Second update."]
+    );
+    assert_eq!(
+        summary.held,
+        Some(MailHold {
+            reason: HoldReason::UserPaused,
+            messages: 4,
+            detail: None,
+        })
+    );
+    assert_eq!(summary.deferred, None);
+    let [line] = summary.sent.as_slice() else {
+        panic!("expected the user's message: {summary:?}");
+    };
+    assert_eq!(
+        (line.id, line.origin, line.to_name.as_str(), line.read),
+        (
+            sent.context.id,
+            AgentMailOrigin::User,
+            "Research child",
+            false
+        )
+    );
+    let bytes = serde_json::to_vec(&summary).unwrap().len();
+    assert!(bytes <= 2_560, "{bytes} bytes");
+
+    // The attached child sees the same message from its side.
+    let child_view = fixture.store.mailbox_summary(child.id, ENGINE, 10).unwrap();
+    assert_eq!(
+        child_view.sent.first().map(|line| line.id),
+        Some(sent.context.id)
+    );
+    assert!(child_view.unread.is_empty(), "{child_view:?}");
+    // What the user wrote stays in the summary past the window while it is
+    // unread.
+    let later = fixture
+        .store
+        .mailbox_summary(root, ENGINE, 10 + 6 * 60 * 1_000)
+        .unwrap();
+    assert_eq!(later.sent.len(), 1);
+}
+
+#[test]
+fn a_held_tool_call_names_its_command_and_badges_count_mail() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, actor) = running_child(&mut fixture);
+    let lease = fixture.run(root, branch);
+    tool_call(
+        &mut fixture,
+        lease,
+        "bash",
+        serde_json::json!({"command": "cargo build"}),
+        EffectKind::Mutating,
+    );
+    // Blocking the turn leaves the started call's outcome unknown.
+    run_state(&mut fixture, lease, RunState::Blocked);
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        "Which file?",
+    );
+    let summary = fixture.store.mailbox_summary(root, ENGINE, 10).unwrap();
+    assert_eq!(
+        summary.held,
+        Some(MailHold {
+            reason: HoldReason::UnknownEffect,
+            messages: 1,
+            detail: Some("bash `cargo build`".into()),
+        })
+    );
+    assert_eq!(
+        fixture.store.mail_badges(root, ENGINE, 10).unwrap(),
+        Some(MailBadges {
+            held: 1,
+            open_questions: 1,
+            deferred: 0,
+            mail_turns: 0,
+        })
+    );
+    assert_eq!(
+        fixture.store.mail_badges(child.id, ENGINE, 10).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "One.",
+    );
+    root_reads(&mut fixture, 1_000);
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "Two.",
+    );
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "Three.",
+    );
+    assert_eq!(
+        fixture.store.mail_badges(root, ENGINE, 2_000).unwrap(),
+        Some(MailBadges {
+            held: 0,
+            open_questions: 0,
+            deferred: 2,
+            mail_turns: 1,
+        })
+    );
+    let summary = fixture.store.mailbox_summary(root, ENGINE, 2_000).unwrap();
+    assert_eq!(
+        summary.deferred,
+        Some(MailDeferral {
+            until: 3_000,
+            senders: vec!["Research child".into()],
+        })
+    );
+    root_reads(&mut fixture, 3_000);
+    assert_eq!(
+        fixture.store.mail_badges(root, ENGINE, 3_500).unwrap(),
+        Some(MailBadges {
+            mail_turns: 2,
+            ..MailBadges::default()
+        })
+    );
+}

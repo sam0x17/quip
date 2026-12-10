@@ -30,6 +30,9 @@ async fn inbox(client: &mut Client, session_id: SessionId) -> Vec<AgentInboxItem
             session_id,
             after: 0,
             limit: 10,
+            unread_only: false,
+            newest_first: false,
+            before: None,
         },
     )
     .await
@@ -2335,6 +2338,9 @@ async fn newest_mail(client: &mut Client, session_id: SessionId) -> AgentInboxIt
             session_id,
             after: accepted - 1,
             limit: 1,
+            unread_only: false,
+            newest_first: false,
+            before: None,
         },
     )
     .await

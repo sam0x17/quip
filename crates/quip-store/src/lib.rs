@@ -25,7 +25,9 @@ mod user_shell;
 
 pub use agents::delivery::MailLimits;
 pub use agents::turns::{AgentClaim, AgentTurnClaim};
-pub use agents::{AgentActor, AgentExecution, AgentPolicy, FinalReply, RunFence};
+pub use agents::{
+    AgentActor, AgentExecution, AgentPolicy, FinalReply, InboxQuery, MailView, RunFence,
+};
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use error::{Result, StoreError};
@@ -255,6 +257,7 @@ impl Store {
             shell,
             goal: None,
             agent: self.agent_card(id)?,
+            mail: None,
         })
     }
     pub fn get_branch(&self, id: BranchId) -> Result<Branch> {

@@ -6,6 +6,7 @@ mod chat_models;
 mod extension_commands;
 pub(crate) mod goals;
 mod user_shell;
+pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
 
 use crate::{

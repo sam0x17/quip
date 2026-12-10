@@ -26,10 +26,7 @@ impl Store {
         } else {
             Ok(read_mail(&snapshot, id, after, limit)?
                 .into_iter()
-                .map(|item| AgentInboxItem {
-                    item,
-                    context: None,
-                })
+                .map(|item| AgentInboxItem::new(item, None))
                 .collect())
         }
     }

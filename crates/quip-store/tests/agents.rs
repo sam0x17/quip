@@ -11,6 +11,8 @@ mod answers;
 mod comms;
 #[path = "agents/obligations.rs"]
 mod obligations;
+#[path = "agents/surfaces.rs"]
+mod surfaces;
 
 struct Fixture {
     _directory: tempfile::TempDir,

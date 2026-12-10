@@ -1404,6 +1404,8 @@ fn mail_batch(bodies: &[String]) -> (NodePayload, Vec<MailId>) {
                     },
                 },
                 context: Some(AgentMailContext::new(id, id, AgentMailOrigin::Agent)),
+                accepted_at: None,
+                state: None,
             }
         })
         .collect::<Vec<_>>();

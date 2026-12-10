@@ -40,11 +40,22 @@ enum AgentAction {
     /// Show an agent's assignment and status. Defaults to the acting agent.
     Status { agent_id: Option<AgentId> },
     /// Read incoming mail and its user or agent provenance, including
-    /// Quip's reminders of questions the chat has not answered.
+    /// Quip's reminders of questions the chat has not answered. Each item
+    /// shows when it was accepted and its state: pending, queued, held,
+    /// deferred, staged, read or answered.
     #[command(visible_alias = "mail")]
     Inbox {
         #[arg(long, default_value_t = 0)]
         after: MailSequence,
+        /// Only mail the chat's model has not read yet.
+        #[arg(long)]
+        unread: bool,
+        /// Newest first.
+        #[arg(long)]
+        newest: bool,
+        /// Only mail before this mailbox position, to page newest first.
+        #[arg(long)]
+        before: Option<MailSequence>,
         #[command(flatten)]
         page: Page,
     },
@@ -92,14 +103,22 @@ enum AgentAction {
         rest: Vec<String>,
     },
     /// Let update and status mail between this session and a direct child
-    /// start turns again after an exchange of update-only turns stopped them.
+    /// start turns again after an exchange of update-only turns stopped them,
+    /// and let mail start a turn for a child whose last mail-started turn
+    /// failed before it read its mail.
     Wake {
         agent_id: AgentId,
         #[command(flatten)]
         request: RequestId,
     },
     /// Wait for an agent to finish. Ctrl-C detaches from the wait.
-    Wait { agent_id: Option<AgentId> },
+    Wait {
+        agent_id: Option<AgentId>,
+        /// Stop waiting after this many seconds and exit with an error. The
+        /// agent keeps running.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
     /// Read recorded results for an agent, including checks and changed paths.
     Result { agent_id: Option<AgentId> },
     /// Fast-forward the parent checkout to the recorded child work.
@@ -222,13 +241,22 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
         AgentAction::Status { agent_id } => {
             return print(&record(&paths, session, agent_id).await?);
         }
-        AgentAction::Inbox { after, page } => {
+        AgentAction::Inbox {
+            after,
+            unread,
+            newest,
+            before,
+            page,
+        } => {
             let ServerResult::AgentInbox(inbox) = query(
                 &paths,
                 ClientAction::ReadAgentInbox {
                     session_id: session,
                     after,
                     limit: page.limit,
+                    unread_only: unread,
+                    newest_first: newest,
+                    before,
                 },
             )
             .await?
@@ -250,13 +278,33 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
             request,
         } => (mail(agent_id, MailKind::Redirect, objective, None), request),
         AgentAction::Wake { agent_id, request } => (AgentUserCommand::Wake { agent_id }, request),
-        AgentAction::Wait { agent_id } => loop {
-            let record = record(&paths, session, agent_id).await?;
-            if record.state.is_terminal() {
-                return print(&record);
+        AgentAction::Wait { agent_id, timeout } => {
+            let deadline =
+                timeout.map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
+            loop {
+                let record = record(&paths, session, agent_id).await?;
+                if record.state.is_terminal() {
+                    return print(&record);
+                }
+                let mut pause = Duration::from_millis(500);
+                if let Some(deadline) = deadline {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(format!(
+                            "Timed out after {} s; agent {} is still {}.",
+                            timeout.unwrap_or_default(),
+                            record.id,
+                            serde_json::to_value(record.state)?
+                                .as_str()
+                                .unwrap_or("running")
+                        )
+                        .into());
+                    }
+                    pause = pause.min(left);
+                }
+                tokio::time::sleep(pause).await;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        },
+        }
         AgentAction::Result { agent_id } => {
             let record = record(&paths, session, agent_id).await?;
             return print(

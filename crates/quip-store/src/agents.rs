@@ -200,7 +200,9 @@ mod mail;
 mod notices;
 mod obligations;
 pub(super) mod recovery;
+mod surfaces;
 pub use obligations::FinalReply;
+pub use surfaces::{InboxQuery, MailView};
 pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
 

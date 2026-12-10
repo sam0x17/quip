@@ -189,6 +189,10 @@ pub struct SessionCard {
     pub goal: Option<GoalCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentCard>,
+    /// Agent mail that waits for the user or a rate limit, open questions
+    /// and turns that mail started; absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailBadges>,
 }
 
 /// Counts each recorded message in the session once, across every branch.
@@ -473,10 +477,24 @@ pub enum ClientAction {
         after: Option<AgentId>,
         limit: u32,
     },
+    /// Mail after `after` and, when given, before `before`, with each
+    /// item's acceptance time and state.
     ReadAgentInbox {
         session_id: SessionId,
         after: MailSequence,
         limit: u32,
+        /// Only mail its recipient's model has not answered after reading.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread_only: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<MailSequence>,
+    },
+    /// The bounded summary of a chat's agent mail that its pending area
+    /// shows.
+    GetMailboxSummary {
+        session_id: SessionId,
     },
     ListSessions {
         limit: u32,
@@ -625,6 +643,7 @@ pub enum ServerResult {
     Agent(Box<AgentRecord>),
     Agents(Vec<AgentRecord>),
     AgentInbox(Vec<AgentInboxItem>),
+    MailboxSummary(Box<MailboxSummary>),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,

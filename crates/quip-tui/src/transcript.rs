@@ -1924,6 +1924,8 @@ mod tests {
                     },
                 },
                 context: origin.map(|origin| AgentMailContext::new(id, id, origin)),
+                accepted_at: None,
+                state: None,
             }
         };
         let mut transcript = Transcript::new();

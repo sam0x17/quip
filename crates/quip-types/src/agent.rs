@@ -549,6 +549,173 @@ pub struct RunOrigin {
 pub struct AgentInboxItem {
     pub item: MailItem,
     pub context: Option<AgentMailContext>,
+    /// When the message was accepted. Inbox reads fill it; mail nodes never
+    /// carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<TimestampMs>,
+    /// Where the message stands now. Inbox reads fill it; mail nodes never
+    /// carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<MailState>,
+}
+
+impl AgentInboxItem {
+    /// An item as a mail node records it: the message and its provenance.
+    pub fn new(item: MailItem, context: Option<AgentMailContext>) -> Self {
+        Self {
+            item,
+            context,
+            accepted_at: None,
+            state: None,
+        }
+    }
+}
+
+/// Where a message in a mailbox stands, as an inbox read reports it. A
+/// message is unread until its recipient's model answers after reading it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MailState {
+    /// Unread. The recipient reads it before its next model request, or in
+    /// the turn it starts.
+    Pending,
+    /// Unread. It starts no turn by itself; the recipient reads it at its
+    /// next turn.
+    Queued,
+    /// Unread. It waits for a user action before any turn starts.
+    Held { reason: HoldReason },
+    /// Unread. A rate limit holds the turn it starts until `until`.
+    Deferred { until: TimestampMs },
+    /// A turn has it in context and its model has not answered yet.
+    Staged,
+    /// The recipient's model answered after reading it.
+    Read,
+    /// A question that has an answer.
+    Answered { answer: MailId },
+    #[serde(other)]
+    Unknown,
+}
+
+impl MailState {
+    /// Whether the recipient's model has not answered after reading it.
+    pub fn unread(&self) -> bool {
+        !matches!(self, Self::Read | Self::Answered { .. } | Self::Unknown)
+    }
+}
+
+/// What a chat's pending area shows about its agent mail. It is bounded to
+/// about 2 KiB, so the terminal can poll it on every tick.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxSummary {
+    pub cursor: MailboxCursor,
+    /// Unanswered questions this chat was asked, oldest first, at most
+    /// [`MailboxSummary::LINES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<MailLine>,
+    /// How many questions this chat owes answers to.
+    #[serde(default)]
+    pub open_questions: u32,
+    /// Unread messages that are not questions, newest first, at most
+    /// [`MailboxSummary::LINES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<MailLine>,
+    /// How many messages this chat has not read.
+    #[serde(default)]
+    pub unread_count: u32,
+    /// Why unread mail waits for the user, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<MailHold>,
+    /// When a rate limit lets unread mail start a turn, when it holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<MailDeferral>,
+    /// Messages the user wrote on this chat's edges in the last few minutes
+    /// or still unread, newest first, with whether each was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<MailLine>,
+    /// Tool processes running in the background for this chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<BackgroundJob>,
+}
+
+impl MailboxSummary {
+    /// The most lines of each kind a summary carries.
+    pub const LINES: usize = 2;
+    /// The most characters of a message a line previews.
+    pub const PREVIEW: usize = 96;
+}
+
+/// One message in a [`MailboxSummary`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailLine {
+    pub id: MailId,
+    pub kind: MailKind,
+    pub origin: AgentMailOrigin,
+    pub from: SessionId,
+    pub from_name: String,
+    pub to: SessionId,
+    pub to_name: String,
+    /// The start of the body on one line.
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<TimestampMs>,
+    /// The recipient's model answered after reading it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// For a question: its asker waits for the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+}
+
+/// Unread mail that waits for the user, and what would release it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailHold {
+    pub reason: HoldReason,
+    /// How many unread messages wait.
+    pub messages: u32,
+    /// For a tool call with an unknown outcome: its tool and the start of
+    /// its command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Unread mail whose turn a rate limit holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailDeferral {
+    pub until: TimestampMs,
+    /// Who sent the mail that waits.
+    pub senders: Vec<String>,
+}
+
+/// A tool process that keeps running in the background.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    pub id: String,
+    /// The tool and the start of its command.
+    pub label: String,
+    pub started_at: TimestampMs,
+}
+
+/// What `quip resume` shows beside a chat about its agent mail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailBadges {
+    /// Unread messages that wait for the user.
+    #[serde(default)]
+    pub held: u32,
+    /// Questions this chat owes answers to.
+    #[serde(default)]
+    pub open_questions: u32,
+    /// Unread messages whose turn a rate limit holds.
+    #[serde(default)]
+    pub deferred: u32,
+    /// Turns that agent mail started since the user last wrote here.
+    #[serde(default)]
+    pub mail_turns: u32,
+}
+
+impl MailBadges {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// What a mail node of format 2 shows beside its messages: who they are

@@ -15,6 +15,21 @@ use tokio::sync::{Mutex, Notify};
 
 const PAGE: u32 = 32;
 
+/// Gives reads of agent mail the current policy: whether the engine admits
+/// turns and what child mail does to a paused root.
+#[derive(Clone)]
+pub(crate) struct MailViews(Arc<Coordination>);
+
+impl MailViews {
+    pub(crate) fn view(&self) -> quip_store::MailView {
+        let policy = self.0.policy(self.0.settings());
+        quip_store::MailView {
+            engine_available: policy.engine_available,
+            paused_root: policy.paused_root,
+        }
+    }
+}
+
 pub(super) struct Coordination {
     journal: JournalHandle,
     model: String,
@@ -779,6 +794,12 @@ impl Supervisor {
 
     pub(crate) fn agent_signal(&self) -> Arc<Notify> {
         self.coordination.signal.clone()
+    }
+
+    /// What reads of agent mail on client connections take from this
+    /// daemon's settings and engine.
+    pub(crate) fn mail_views(&self) -> MailViews {
+        MailViews(self.coordination.clone())
     }
 
     /// Abort the session's executing turn, as Esc does.

@@ -399,6 +399,9 @@ impl Worker {
                 session_id: session,
                 after,
                 limit: ACTIVITY_PAGE,
+                unread_only: false,
+                newest_first: false,
+                before: None,
             })
             .await?
         else {
