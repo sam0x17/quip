@@ -535,7 +535,10 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
                 // Only a compaction started this; without automatic
-                // compaction an overflow blocks before one begins.
+                // compaction an overflow blocks before one begins. The
+                // policy is fixed for the whole run, so the last check is
+                // defensive: it keeps a policy that turned automatic
+                // compaction off between passes from compacting here.
                 if retry.compact_first && !retry.recovered_capacity && policy.automatic() {
                     retry.compact_first = false;
                     progress.phase(TurnPhase::Compacting);
