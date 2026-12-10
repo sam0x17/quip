@@ -758,6 +758,136 @@ fresh, empty directory. Like the real one, the fake `codex` prints a catalog
 larger than 64 KiB, which is why the bundled query may print up to 16 MiB while
 a version query may print 64 KiB.
 
+#### Reading, converting and fitting transcripts
+
+These pieces are libraries only so far; no command imports or exports a
+conversation yet.
+
+**Readers** (`quip_external_session::{claude,codex}::read`) take a
+transcript's bytes and return the conversation the other tool would resume.
+Lines that are not JSON objects, are over 8 MiB or have an unknown type are
+skipped and counted, an unparsable last line without a newline is counted as a
+live writer's partial line, and more than 1,000,000 lines is refused. Each
+reader takes two passes: the first reads only what classifies a line and never
+deserializes account fields, `base_instructions` or tool output; the second
+parses the lines that are kept. Every kept item carries its source line numbers
+and their SHA-256. The newest whole turns that fit 250,000 entries and 64 MiB
+are kept; older turns become index lines.
+
+- Claude Code: the head is the last-written leaf that is not a sidechain,
+  team or `isMeta` entry, with `last-prompt.leafUuid` breaking a tie between
+  leaves written in the same millisecond. Attachments, progress, `isMeta`
+  users and system entries other than the compact boundary are spliced out.
+  Assistant entries sharing `message.id` merge into one message, and the
+  results of parallel calls, which fork the tree, are placed after it in call
+  order. The latest compact boundary on the branch cuts history: its summary
+  becomes the prior summary and the prompts before it, reached through
+  `logicalParentUuid`, become index lines. Merge siblings and result forks do
+  not count as other branches. A file whose first chain line is a sidechain is
+  a subagent transcript; `Agent` and `Task` calls are counted, and their
+  transcripts are not read.
+- Codex: turns run from `task_started` to `task_complete` (or the `turn_*`
+  aliases). `thread_rolled_back` drops the newest N user turns and everything
+  after them. User messages starting with an injected-context prefix, a
+  transfer marker, and developer and system messages are spliced out; a goal
+  auto-continue is kept as a `codex.goal_continue` custom message. A genuine
+  prompt is marked confirmed by an `item_completed` `UserMessage`, else a
+  legacy `user_message`, with the same text ignoring whitespace in the same or
+  a neighbouring turn; a file with
+  neither falls back to the prefix filter alone, and a mismatch is counted
+  without dropping the prompt. The latest `compacted` record whose summary is
+  readable (its `message`, else a summary message in `replacement_history`,
+  without Codex's preamble) cuts history; a thread that starts from a
+  checkpoint also indexes the prompts that checkpoint retains. Encrypted-only
+  compactions are ignored, so the raw history before them stays. Only a turn's
+  last `token_count` is kept. When a thread has several `_<rollout id>`
+  files, `codex::filename::newest_rewrite` picks the newest by name;
+  discovery does not call it yet.
+
+**Conversion** (`quip_agent::interchange::import`) turns a read transcript into
+prepared nodes for an import transaction: a start notice, the source's summary
+as a `Compaction` node when there is one, the history, and an end notice. Both
+notices are `CustomMessage` nodes of kind `quip.import_boundary`; the start
+notice names the file by basename and a short hash, says the content is
+untrusted and that its tool calls ran in the other tool and will not run in
+Quip. Call ids become `imp_<id>`, or `imp_h<16 hex>` when unsafe, and a repeated
+id gets a `-2`, `-3` suffix (`#` is not valid in Claude tool ids). Every call
+gets exactly one result: a missing one gets a synthetic result saying Quip did
+not run it, and a result with no pending call becomes assistant text after its
+group. Tool output over 16 KiB or 2,000 lines keeps a head and a tail of at most
+600 bytes inline, with the full text in a `Resource` blob. Harness text,
+empty and redacted thinking are dropped and counted; images are admitted by
+signature and size as for Pi imports, and a rejected one leaves a placeholder.
+Codex tool namespaces go into the entry's provenance, never the tool name. The
+prepared nodes are checked with the native projector, and any issue makes the
+import read-only.
+
+**Keep rule.** When native compaction or a fit checkpoint covers a start
+notice, the notice is copied verbatim to the top of the checkpoint summary
+under `## Imported history notice`, outside the model-written part. The
+summarizer sees the earlier summary without that section, so repeated
+compaction neither drops nor rewrites it.
+
+**Secrets** (`quip_agent::secrets::KnownSecrets`). Values of environment
+variables whose name has a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`,
+`PASSWD`, `CREDENTIAL(S)` or `PAT` segment, or is one of the known credential
+names, are replaced wherever they occur with `<redacted:NAME>`; values under 8
+characters and paths are skipped. API keys, GitHub and Slack tokens, AWS key
+ids, JWTs and private key blocks become `<redacted>` in all text. Bearer tokens
+and `key = value` pairs are redacted only in text Quip generates. Other
+secrets pass through.
+
+**Counting** (`quip_agent::context::counters`). Every counter starts from the
+bytes the executor's estimate renders. `QuipConservative` is that estimate
+(`bytes + ceil(bytes / 8)` per message); `ClaudeEstimate` and `OpenAiEstimate`
+are `ceil(bytes × 11 / 28)` and `ceil(bytes × 11 / 30)` plus 8 tokens per
+message and 24 per tool call or result. `QuipExact` plans with the
+conservative estimate; checking the plan with the engine's tokenizer is not
+wired yet.
+
+**Fitting.** A destination's budget is `min(usable, --budget-tokens or
+floor(usable × fill))`, where `usable = limit − overhead − first turn` and the
+destination is too small below 8,192 usable tokens. A local chat's default
+capacity is its compaction trigger under its context ceiling, its fixed prompt
+and tool costs, and 8,000 tokens for the first turn: a 184,320-token ceiling
+gives a 138,240-token trigger and, with 9,000 tokens of overhead, a budget of
+60,620. The planner (`interchange::plan`) keeps the newest turn at the best
+tier that fits beside a summary reservation of `clamp(budget / 5, 2,000,
+24,000)`, squeezing the summary when only the bare request fits and clipping
+the request (over budget) when it does not fit beside 2,000 tokens. The room
+left is split 60/40 into independent pools for older turns in full and older
+turns without tool activity; everything older goes into the summary's index.
+An item cap demotes full turns, then elides conversation turns, keeping 64
+items free. For a Quip chat (`interchange::fit`) the plan becomes one
+checkpoint under the end notice: the start notice, a line saying which turns
+are shown, the extractive summary block, the conversation tier under
+`## Recent conversation (tool activity omitted)`, and the latest request
+under `## Latest request (verbatim)` when it is not kept as a node.
+
+The summary block (`interchange::extractive`) is wrapped in
+`<quip-transfer-summary>` and prefaced as a record, not instructions. It holds
+the source's earlier summary (at most 35%), goals and the first request, an
+index line per elided request (`YYYY-MM-DD HH:MM — first line`, short replies
+folded), files and commands (at most 10%), the last reply before the shown
+turns, tool error counts and where the full history is. When the index does
+not fit, its lines shorten from 180 to 120, 80 and 40 characters, then collapse
+to one line per day, then the oldest days are dropped.
+
+Adopted defaults for the transfer work, pending the remaining batches: the
+importing slice comes first; fits fill half the usable window unless
+`--fill` or `--budget-tokens` say otherwise; Codex exports are stamped with the
+resolved provider and warn on a mismatch; the built-in skill coexists with
+others by its description; no live resume checks are run; an import uses the
+importing folder unless `--use-recorded-cwd` is given; the sanitized source is
+kept locally and left out of Quip exports; and an import over 64 MiB
+materializes the newest window and indexes the rest.
+
+The reader fixtures in `fixtures/interchange/{claude,codex}` are synthetic.
+Each `*.input.jsonl` has an `*.expected.json` digest; after a deliberate change,
+rerun the reader tests with `QUIP_BLESS_FIXTURES=1` and review the diff. An
+ignored test reads files listed in `QUIP_INTERCHANGE_SMOKE` with both readers
+and prints counts only.
+
 ### Persistent goals
 
 Use `quip session list` to find the chat ID, then set an objective and any
@@ -1141,6 +1271,11 @@ credential canary passes either way:
 ```sh
 cargo test -p quip-external-config --no-default-features --locked
 ```
+
+`quip-agent` depends on `quip-external-session` for the transcript readers.
+That crate stays a pure leaf: no regex, Tokio, clock or Quip server crate, so
+the runtime client can keep using it; the regular expressions for secret
+redaction live in `quip-agent`.
 
 ## CI and packaging
 
