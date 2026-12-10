@@ -242,11 +242,19 @@ impl Worker {
     /// Whether a persistent chat can be shown. When its stored directory is
     /// gone (Pi's `existsSync` test, so a regular file counts as existing)
     /// the user is asked instead, and the attach stops here. A chat the user
-    /// just chose to continue is shown without asking.
+    /// just chose to continue is shown without asking, and so is the result
+    /// of a `/tree` move, fork or clone or a branch summary's jump: Pi asks
+    /// when it switches or imports a session, never in `navigateTree` or
+    /// `fork`, which keep the directory the chat runs in.
     pub(super) async fn directory_ready(&mut self, session: &mut Session) -> bool {
         // Shown in the directory just chosen, even when the stored one is
         // back or is a file.
-        if self.directory.checked == Some(session.id) {
+        if self.directory.checked == Some(session.id)
+            || self
+                .deferred_tree
+                .as_ref()
+                .is_some_and(|(id, ..)| *id == session.id)
+        {
             return true;
         }
         let stored = Path::new(&session.cwd);

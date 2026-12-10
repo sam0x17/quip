@@ -2020,7 +2020,9 @@ the question takes the editor's place. Up or `k` and Down or `j` move, Enter
 selects, and Escape or Ctrl+C cancels; in a chat Ctrl+O still toggles tool
 output and Ctrl+C twice still detaches. As in Pi, only a missing path asks: a
 stored path that is a regular file opens, and its first turn is refused.
-Ephemeral and deleted chats are never asked about.
+Ephemeral and deleted chats are never asked about, and neither is the chat a
+`/tree` move, fork or clone or a branch summary's jump opens, since Pi asks
+only when it switches to or imports a session.
 
 - Continue sets the chat's directory override to CWD, also for its agent chats
   that work in its directory, and opens it. The stored directory stays, so the

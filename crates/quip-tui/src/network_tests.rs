@@ -2505,6 +2505,10 @@ impl DirectoryDaemon {
                 if let Some(refusal) = self.refusals.pop_front() {
                     return Err(refusal);
                 }
+                if let Command::NavigateTree { session_id, .. } = &command.command {
+                    let (session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
+                    return Ok(command_receipt(command, CommandResult::Session(session)));
+                }
                 let (id, branch_id, cwd, name, environment) = match &command.command {
                     Command::ForkSession {
                         source_session_id,
@@ -3413,6 +3417,68 @@ async fn a_chat_shown_without_a_usable_snapshot_file_says_how_to_bind_one() {
         case.daemon.lock().unwrap().ephemeral.push(here);
         let updates = attach_bound(&mut case, here, None).await;
         assert!(statuses_after_attach(&updates).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn moving_in_the_tree_of_a_continued_chat_asks_nothing() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        case.answer(DirectoryChoice::Continue).await;
+        drain_seen(&mut case.seen);
+        let session = case.worker.attached.clone().unwrap();
+        assert_eq!(session.id, case.gone.id);
+        let branch = case.worker.branch.clone().unwrap();
+        let applied = |updates: &[Update], expected: Option<&str>| {
+            updates.iter().any(|update| {
+                matches!(update, Update::TreeApplied { session_id, draft, .. }
+                    if *session_id == case.gone.id && draft.as_deref() == expected)
+            })
+        };
+
+        // /tree navigation shows the same chat again, as Pi's navigateTree,
+        // which never asks.
+        let node = NodeId::new();
+        case.worker.pending = Some(Pending {
+            action: ClientAction::Execute(Box::new(CommandRequest::new(Command::NavigateTree {
+                session_id: session.id,
+                expected_revision: session.metadata_revision,
+                expected_context_revision: branch.context_revision,
+                node_id: node,
+                branch_id: BranchId::new(),
+            }))),
+            after: After::Tree {
+                mutation: TreeMutation::Navigate(node),
+                draft: Some("edit me".into()),
+            },
+        });
+        case.worker.finish_pending().await.unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(question(&updates).is_none());
+        assert_eq!(shown(&updates).unwrap().id, case.gone.id);
+        assert!(applied(&updates, Some("edit me")));
+        assert!(notices(&updates).is_empty());
+        assert!(case.worker.deferred_tree.is_none());
+        let seen = drain_seen(&mut case.seen);
+        assert!(
+            !seen
+                .iter()
+                .any(|action| matches!(action, ClientAction::SessionEnvironment(_))),
+            "{seen:?}"
+        );
+
+        // So does a branch summary's jump.
+        case.worker.deferred_tree = Some((session.id, TreeMutation::Navigate(node), None));
+        case.worker.attach(session.id).await.unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(question(&updates).is_none());
+        assert!(applied(&updates, None));
+        assert!(case.worker.deferred_tree.is_none());
+
+        // Opening the chat again from /resume asks, as Pi's switchSession.
+        case.ask().await;
     })
     .await
     .unwrap();
