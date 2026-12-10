@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
+use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
@@ -249,14 +249,20 @@ enum EffectOutcome {
 
 #[derive(Subcommand)]
 enum RunAction {
-    /// List unresolved external effects from interrupted ephemeral chats.
+    /// List unresolved external effects: with --session, the chat's tool
+    /// calls whose outcome is unknown; otherwise those of interrupted
+    /// ephemeral chats.
     UncertainEffects {
+        #[arg(long)]
+        session: Option<SessionId>,
         #[arg(long)]
         after: Option<ToolInvocationId>,
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Record a verified outcome for an uncertain ephemeral tool invocation.
+    /// Record a verified outcome for a tool invocation whose outcome is
+    /// unknown, in a chat or an ephemeral chat. Nothing resumes; the chat
+    /// reads a quiet notice.
     ReconcileEffect {
         run_id: RunId,
         tool_id: ToolInvocationId,
@@ -587,7 +593,10 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,
-                Action::Run { command } => run_action(command, &mut client).await?,
+                Action::Run { command } => match run_action(command, &mut client).await? {
+                    Some(request) => request,
+                    None => return Ok(()),
+                },
                 Action::Rpc => {
                     quip_runtime::proxy_rpc(
                         &mut client,
@@ -783,23 +792,50 @@ async fn read_input(
         .map_err(|_| "piped input must be UTF-8; supply a file for binary content".into())
 }
 
+/// The request a run subcommand sends, or None when it printed its result.
 async fn run_action(
     command: RunAction,
     client: &mut Client,
-) -> Result<ClientAction, Box<dyn std::error::Error>> {
-    Ok(match command {
-        RunAction::UncertainEffects { after, limit } => {
-            ClientAction::ListUncertainEphemeralEffects { after, limit }
+) -> Result<Option<ClientAction>, Box<dyn std::error::Error>> {
+    Ok(Some(match command {
+        RunAction::UncertainEffects {
+            session: Some(session),
+            ..
+        } => {
+            let unknown = client.unknown_tools(session).await?;
+            println!("{}", serde_json::to_string_pretty(&unknown)?);
+            return Ok(None);
         }
+        RunAction::UncertainEffects {
+            session: None,
+            after,
+            limit,
+        } => ClientAction::ListUncertainEphemeralEffects { after, limit },
         RunAction::ReconcileEffect {
             run_id,
             tool_id,
             outcome,
-        } => ClientAction::ReconcileEphemeralEffect {
-            run_id,
-            tool_id,
-            is_error: matches!(outcome, EffectOutcome::Failed),
-        },
+        } => {
+            let succeeded = matches!(outcome, EffectOutcome::Succeeded);
+            // A chat's tool call is in the journal; an ephemeral chat's is not.
+            match client.request(ClientAction::GetTool { tool_id }).await {
+                Ok(ServerResult::Tool(tool)) if tool.run_id == run_id => {
+                    let receipt = client.reconcile_tool(tool_id, succeeded).await?;
+                    println!("{}", serde_json::to_string_pretty(&receipt)?);
+                    return Ok(None);
+                }
+                Ok(ServerResult::Tool(_)) => {
+                    return Err(format!("{tool_id} belongs to another run").into());
+                }
+                Ok(_) | Err(RuntimeError::Remote(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            ClientAction::ReconcileEphemeralEffect {
+                run_id,
+                tool_id,
+                is_error: !succeeded,
+            }
+        }
         RunAction::Show { id } => ClientAction::GetRun { run_id: id },
         RunAction::List {
             session,
@@ -823,7 +859,7 @@ async fn run_action(
                 expected_epoch,
             })))
         }
-    })
+    }))
 }
 
 async fn run_epoch(

@@ -1985,3 +1985,104 @@ async fn a_remote_delete_discards_a_staged_import() {
     .await
     .unwrap();
 }
+
+/// `/reconcile succeeded` in the attached chat finds its one tool call
+/// whose outcome is unknown and records the user's outcome for it.
+#[tokio::test]
+async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let chat_id = chat.id;
+        let run = Run {
+            id: RunId::new(),
+            session_id: chat_id,
+            branch_id: chat.active_branch,
+            epoch: 2,
+            state: RunState::Interrupted,
+            reason: Some("the daemon stopped".into()),
+            pause_requested: false,
+            pause_reason: None,
+            final_response: None,
+        };
+        let tool = |id, state| ToolInvocation {
+            id,
+            run_id: run.id,
+            session_id: chat_id,
+            call_id: "build".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "cargo build"}),
+            effect: EffectKind::Mutating,
+            state,
+            process: None,
+            outcome: None,
+            result_node_id: None,
+        };
+        let (settled, unknown) = (ToolInvocationId::new(), ToolInvocationId::new());
+        let tools = vec![
+            tool(settled, ToolState::Settled),
+            tool(unknown, ToolState::OutcomeUnknown),
+        ];
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::ListRuns { session_id: Some(id), after: None, .. } if id == chat_id
+            ));
+            reply(&mut stream, &request, ServerResult::Runs(vec![run.clone()])).await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::ListRunTools { run_id, after: None, .. } if run_id == run.id
+            ));
+            reply(&mut stream, &request, ServerResult::Tools(tools.clone())).await;
+            let request = read_request(&mut stream).await;
+            let ClientAction::Execute(command) = &request.action else {
+                panic!("expected the reconciliation command");
+            };
+            let Command::ReconcileTool { id, outcome } = &command.command else {
+                panic!("expected ReconcileTool, got {:?}", command.command);
+            };
+            assert_eq!(*id, unknown);
+            assert!(!outcome.is_error);
+            let mut reconciled = tools[1].clone();
+            reconciled.state = ToolState::Settled;
+            reconciled.outcome = Some(outcome.clone());
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: command.id,
+                    first_event: 7,
+                    last_event: 7,
+                    result: CommandResult::Tool(reconciled),
+                })),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        let action = crate::agents::parse_reconcile("succeeded").unwrap();
+        worker
+            .handle(Action::AgentActivity {
+                session: chat,
+                action,
+                draft: "/reconcile succeeded".into(),
+            })
+            .await
+            .unwrap();
+        let Some(Update::AgentNotice(notice)) = rx.recv().await else {
+            panic!("expected a notice");
+        };
+        assert!(notice.contains(&unknown.to_string()), "{notice}");
+        assert!(notice.contains("succeeded"), "{notice}");
+        assert!(notice.contains("Nothing resumed"), "{notice}");
+        server.await.unwrap();
+    })
+    .await
+    .expect("the reconciliation must settle");
+}

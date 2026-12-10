@@ -1616,8 +1616,13 @@ impl App {
                 self.pending = true;
                 self.status = "Reloading resources...".into();
             }
-            "/agents" => {
-                let action = match agents::Action::parse(argument) {
+            "/agents" | "/reconcile" => {
+                let parsed = if command == "/reconcile" {
+                    agents::parse_reconcile(argument)
+                } else {
+                    agents::Action::parse(argument)
+                };
+                let action = match parsed {
                     Ok(action) => action,
                     Err(message) => {
                         self.status = message.into();
@@ -1625,7 +1630,7 @@ impl App {
                     }
                 };
                 let Some(session) = self.session.clone() else {
-                    self.status = "Open a chat before using /agents.".into();
+                    self.status = format!("Open a chat before using {command}.");
                     return false;
                 };
                 if !self.send(

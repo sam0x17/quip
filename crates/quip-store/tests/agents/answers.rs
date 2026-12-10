@@ -600,3 +600,67 @@ fn settle_unrun_call_is_idempotent() {
         revision
     );
 }
+
+/// The user's reconciliation tells the session quietly, once, and resumes
+/// nothing.
+#[test]
+fn reconcile_tells_the_session_quietly_and_resumes_nothing() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    // The notice is agent mail: a journal has its tables once agents run.
+    fixture.spawn(root);
+    let lease = fixture.run(root, fixture.branch);
+    let tool = ToolInvocationId::new();
+    for command in [
+        Command::PrepareTool {
+            lease,
+            id: tool,
+            call_id: "build".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "cargo build"}),
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool { lease, id: tool },
+        Command::SetRunState {
+            lease,
+            state: RunState::Interrupted,
+            reason: Some("the daemon stopped".into()),
+        },
+    ] {
+        fixture
+            .store
+            .execute(&CommandRequest::new(command), 4)
+            .unwrap();
+    }
+    assert_eq!(
+        fixture.store.get_tool(tool).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
+    let accepted = fixture.store.mailbox_cursor(root).unwrap().accepted;
+    let reconcile = CommandRequest::new(Command::ReconcileTool {
+        id: tool,
+        outcome: ToolOutcome {
+            content: vec![ContentBlock::text("The user recorded that it failed.")],
+            is_error: true,
+            structured_content: serde_json::Value::Null,
+        },
+    });
+    fixture.store.execute(&reconcile, 5).unwrap();
+    let inbox = fixture.store.read_agent_inbox(root, accepted, 10).unwrap();
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    let notice = &inbox[0];
+    assert_eq!(notice.item.mail.kind, MailKind::Status);
+    assert_eq!(notice.item.mail.to, root);
+    let context = notice.context.as_ref().unwrap();
+    assert!(context.quiet);
+    assert!(matches!(
+        context.event,
+        Some(MailEvent::Reconciled { tool: id, succeeded: false, .. }) if id == tool
+    ));
+    // Quiet mail starts no turn, and the run stays interrupted.
+    assert!(!fixture.store.agent_wake_pending(root).unwrap());
+    assert_eq!(
+        fixture.store.get_run(lease.run_id).unwrap().state,
+        RunState::Interrupted
+    );
+}

@@ -33,6 +33,82 @@ impl Client {
             .map_err(RuntimeError::Remote)
     }
 
+    /// The tool calls in the chat's runs whose outcome is unknown, oldest
+    /// run first: the calls the user must reconcile.
+    pub async fn unknown_tools(&mut self, session_id: SessionId) -> Result<Vec<ToolInvocation>> {
+        const PAGE: u32 = 100;
+        let unexpected =
+            |what: &str| RuntimeError::State(format!("expected {what} from the daemon"));
+        let mut unknown = Vec::new();
+        let mut after = None;
+        loop {
+            let ServerResult::Runs(runs) = self
+                .request(ClientAction::ListRuns {
+                    session_id: Some(session_id),
+                    after,
+                    limit: PAGE,
+                })
+                .await?
+            else {
+                return Err(unexpected("runs"));
+            };
+            for run in &runs {
+                let mut tool_after = None;
+                loop {
+                    let ServerResult::Tools(tools) = self
+                        .request(ClientAction::ListRunTools {
+                            run_id: run.id,
+                            after: tool_after,
+                            limit: PAGE,
+                        })
+                        .await?
+                    else {
+                        return Err(unexpected("tool calls"));
+                    };
+                    unknown.extend(
+                        tools
+                            .iter()
+                            .filter(|tool| tool.state == ToolState::OutcomeUnknown)
+                            .cloned(),
+                    );
+                    if tools.len() < PAGE as usize {
+                        break;
+                    }
+                    tool_after = tools.last().map(|tool| tool.id);
+                }
+            }
+            if runs.len() < PAGE as usize {
+                break;
+            }
+            after = runs.last().map(|run| run.id);
+        }
+        Ok(unknown)
+    }
+
+    /// Record the user's verified outcome for a chat's tool call whose
+    /// outcome is unknown. The chat reads a quiet notice; nothing resumes.
+    pub async fn reconcile_tool(
+        &mut self,
+        tool_id: ToolInvocationId,
+        succeeded: bool,
+    ) -> Result<CommandOutcome> {
+        let outcome = reconciliation(succeeded);
+        match self
+            .request(ClientAction::Execute(Box::new(CommandRequest::new(
+                Command::ReconcileTool {
+                    id: tool_id,
+                    outcome,
+                },
+            ))))
+            .await?
+        {
+            ServerResult::Command(outcome) => Ok(*outcome),
+            _ => Err(RuntimeError::State(
+                "expected a command receipt from the daemon".into(),
+            )),
+        }
+    }
+
     pub async fn exchange(&mut self, request: ClientRequest) -> Result<ServerResponse> {
         // Taking ownership makes cancellation close the stream. A partial reply
         // must never be interpreted as the next request's response.
@@ -68,6 +144,22 @@ impl Client {
 }
 
 /// Proxies bounded newline-framed requests without mixing diagnostics into stdout.
+/// The result the user's reconciliation records for a tool call whose
+/// outcome was unknown.
+pub fn reconciliation(succeeded: bool) -> ToolOutcome {
+    ToolOutcome {
+        content: vec![ContentBlock::Text {
+            text: if succeeded {
+                "The user checked this call and recorded that it succeeded.".into()
+            } else {
+                "The user checked this call and recorded that it failed.".into()
+            },
+        }],
+        is_error: !succeeded,
+        structured_content: serde_json::Value::Null,
+    }
+}
+
 pub async fn proxy_rpc(
     client: &mut Client,
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),

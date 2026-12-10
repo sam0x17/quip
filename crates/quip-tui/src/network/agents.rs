@@ -198,8 +198,153 @@ impl Worker {
                 )))
                 .await;
             }
+            agents::Action::Pause { child, stop } => {
+                let ServerResult::Agent(agent) =
+                    self.ask(ClientAction::GetAgent { agent_id: child }).await?
+                else {
+                    return Err(TuiError::Message(
+                        "Unexpected agent status response.".into(),
+                    ));
+                };
+                if agent.parent_id != session.id {
+                    return Err(TuiError::Message(
+                        "Expected an agent delegated by this chat.".into(),
+                    ));
+                }
+                let ServerResult::AgentCommand(_) = self
+                    .ask(ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                        id: CommandId::new(),
+                        session_id: session.id,
+                        command: AgentUserCommand::Pause {
+                            agent_id: child,
+                            expected_revision: agent.revision,
+                            stop,
+                        },
+                    })))
+                    .await?
+                else {
+                    return Err(TuiError::Message("Unexpected agent pause response.".into()));
+                };
+                self.emit(Update::AgentNotice(if stop {
+                    format!("Paused {child} and stopped its turn. It still answers mail in one turn.")
+                } else {
+                    format!(
+                        "{child} pauses at its next boundary; started tools finish. It still answers mail in one turn."
+                    )
+                }))
+                .await;
+            }
+            agents::Action::Reconcile {
+                target,
+                tool,
+                succeeded,
+            } => {
+                let chat = match target {
+                    Some(child) => {
+                        self.direct_child(session.id, child).await?;
+                        child
+                    }
+                    None => session.id,
+                };
+                let unknown = self.unknown_tools(chat).await?;
+                let tool = match tool {
+                    Some(tool) => unknown
+                        .into_iter()
+                        .find(|unknown| unknown.id == tool)
+                        .ok_or_else(|| {
+                            TuiError::Message(format!(
+                                "{tool} is not a tool call with an unknown outcome in this chat."
+                            ))
+                        })?,
+                    None => match <[ToolInvocation; 1]>::try_from(unknown) {
+                        Ok([only]) => only,
+                        Err(unknown) if unknown.is_empty() => {
+                            return Err(TuiError::Message(
+                                "No tool call in this chat has an unknown outcome.".into(),
+                            ));
+                        }
+                        Err(unknown) => {
+                            let calls = unknown
+                                .iter()
+                                .map(|tool| format!("{} ({})", tool.id, tool.name))
+                                .collect::<Vec<_>>();
+                            return Err(TuiError::Message(format!(
+                                "Several tool calls have unknown outcomes; name one: {}",
+                                calls.join(", ")
+                            )));
+                        }
+                    },
+                };
+                let ServerResult::Command(_) = self
+                    .ask(ClientAction::Execute(Box::new(CommandRequest::new(
+                        Command::ReconcileTool {
+                            id: tool.id,
+                            outcome: quip_runtime::reconciliation(succeeded),
+                        },
+                    ))))
+                    .await?
+                else {
+                    return Err(TuiError::Message("Unexpected reconcile response.".into()));
+                };
+                self.emit(Update::AgentNotice(format!(
+                    "Recorded that {} {} {}. Nothing resumed; resume the turn when you are ready.",
+                    tool.name,
+                    tool.id,
+                    if succeeded { "succeeded" } else { "failed" }
+                )))
+                .await;
+            }
         }
         Ok(())
+    }
+
+    /// The chat's tool calls whose outcome is unknown, oldest run first.
+    async fn unknown_tools(&mut self, chat: SessionId) -> Result<Vec<ToolInvocation>, TuiError> {
+        const PAGE: u32 = 100;
+        let mut unknown = Vec::new();
+        let mut after = None;
+        loop {
+            let ServerResult::Runs(runs) = self
+                .ask(ClientAction::ListRuns {
+                    session_id: Some(chat),
+                    after,
+                    limit: PAGE,
+                })
+                .await?
+            else {
+                return Err(TuiError::Message("Unexpected run list response.".into()));
+            };
+            for run in &runs {
+                let mut tool_after = None;
+                loop {
+                    let ServerResult::Tools(tools) = self
+                        .ask(ClientAction::ListRunTools {
+                            run_id: run.id,
+                            after: tool_after,
+                            limit: PAGE,
+                        })
+                        .await?
+                    else {
+                        return Err(TuiError::Message("Unexpected tool list response.".into()));
+                    };
+                    unknown.extend(
+                        tools
+                            .iter()
+                            .filter(|tool| tool.state == ToolState::OutcomeUnknown)
+                            .cloned(),
+                    );
+                    if tools.len() < PAGE as usize {
+                        break;
+                    }
+                    tool_after = tools.last().map(|tool| tool.id);
+                }
+            }
+            if runs.len() < PAGE as usize {
+                break;
+            }
+            after = runs.last().map(|run| run.id);
+        }
+        Ok(unknown)
     }
 
     pub(super) async fn send_agent_mail(
