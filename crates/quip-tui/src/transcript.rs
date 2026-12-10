@@ -339,6 +339,20 @@ impl Transcript {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
     }
 
+    /// Move the newest error line reading `message` below the entry `after`,
+    /// for an error added before that entry reached the window.
+    pub(crate) fn move_error(&mut self, message: &str, after: NodeId) {
+        let message = safe_text(message);
+        let index = self.notices.iter().rposition(
+            |notice| matches!(&notice.content, NoticeContent::Error(text) if *text == message),
+        );
+        if let Some(mut notice) = index.and_then(|index| self.notices.remove(index)) {
+            notice.after = Some(after);
+            self.notices.push_back(notice);
+            self.cached_width = None;
+        }
+    }
+
     /// Panel lines are untrusted display text; each is sanitized and kept on one row.
     pub(crate) fn add_panel(&mut self, label: &str, title: &str, lines: &[String]) {
         self.push_notice(NoticeContent::Panel(Panel {

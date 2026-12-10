@@ -439,6 +439,8 @@ struct App {
     started: Instant,
     /// The wall clock for the retry countdown.
     clock: retry::Clock,
+    /// Pi's retry-end error, until the History that may hold the run's last attempt.
+    retry_end: Option<retry::RetryEnd>,
     logo_frame: usize,
     logo_visible: bool,
     /// The live layout: the standalone picker stays on the main screen
@@ -509,6 +511,7 @@ impl Default for App {
             picker_flash: None,
             started: Instant::now(),
             clock: retry::Clock::default(),
+            retry_end: None,
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,
@@ -895,6 +898,7 @@ impl App {
                 });
                 self.branch = Some(branch);
                 self.transcript.replace(&nodes);
+                self.place_retry_end(&nodes, older);
                 self.older = older;
                 if !live {
                     self.scroll.scroll_to_end();
