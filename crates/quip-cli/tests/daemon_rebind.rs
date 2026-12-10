@@ -227,6 +227,7 @@ fn rebind_removes_only_a_service_it_can_verify_as_quips_own() {
         "--offline",
         "--yes",
         "--remove-stale-service",
+        "--rewrite-worktrees",
     ]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let text = stderr(&output);
@@ -248,6 +249,7 @@ fn rebind_removes_only_a_service_it_can_verify_as_quips_own() {
         "--offline",
         "--yes",
         "--remove-stale-service",
+        "--rewrite-worktrees",
     ]);
     assert!(output.status.success(), "{output:?}");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();

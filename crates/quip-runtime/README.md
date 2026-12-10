@@ -60,7 +60,9 @@ binding's user service, a service directory installed for another binding, or
 chats working under the previous state directory. When asked, it unloads and
 removes the previous binding's service registration through the platform
 service manager, once it has verified the file as one Quip wrote for that
-binding, and sets that binding's service directory aside.
+binding, and sets that binding's service directory aside. It also moves the
+finished and deleted chats under a moved state directory, with their agents'
+worktree assignments, after a journal backup.
 
 The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved

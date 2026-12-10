@@ -43,8 +43,8 @@ pub enum DaemonAction {
     ///
     /// Records --state-dir and --config-dir as the state directory's binding, refusing
     /// while the change would strand settings, a service or agent worktrees, and prints
-    /// a JSON report. --remove-stale-service removes the previous binding's service
-    /// instead of refusing.
+    /// a JSON report. --remove-stale-service and --rewrite-worktrees repair the service
+    /// and the worktrees instead of refusing.
     Rebind(Rebind),
     /// Internal entry used by a verified per-user service registration.
     #[command(hide = true)]
@@ -72,6 +72,10 @@ pub struct Rebind {
     /// directory it left in the new config; run `quip daemon install` afterwards.
     #[arg(long)]
     pub remove_stale_service: bool,
+    /// Move finished and deleted chats under a moved state directory, such as agents in
+    /// its worktrees, along with it; the report lists the `git worktree repair` commands.
+    #[arg(long)]
+    pub rewrite_worktrees: bool,
 }
 
 #[derive(Args, Default)]
@@ -191,6 +195,7 @@ async fn rebind(paths: RuntimePaths, options: Rebind) -> Result<()> {
         allow_empty_config: options.allow_empty_config,
         independent_copy: options.independent_copy,
         remove_stale_service: options.remove_stale_service,
+        rewrite_worktrees: options.rewrite_worktrees,
     };
     let yes = options.yes;
     let report = tokio::task::spawn_blocking(move || {
@@ -250,6 +255,19 @@ fn planned_repairs(change: &RebindChange) -> Vec<String> {
             change.config.join("service").display(),
             target.display()
         ));
+    }
+    match change.rewritten_sessions {
+        0 => {}
+        count => repairs.push(format!(
+            "move {} under {} to {}",
+            if count == 1 {
+                "1 chat".to_owned()
+            } else {
+                format!("{count} chats")
+            },
+            change.previous.state.display(),
+            change.state.display()
+        )),
     }
     repairs
 }
@@ -498,12 +516,18 @@ mod tests {
     fn the_confirmation_names_what_a_rebind_removes_and_moves() {
         let Arguments {
             command: DaemonAction::Rebind(options),
-        } = Arguments::try_parse_from(["daemon", "rebind", "--offline", "--remove-stale-service"])
-            .unwrap()
+        } = Arguments::try_parse_from([
+            "daemon",
+            "rebind",
+            "--offline",
+            "--remove-stale-service",
+            "--rewrite-worktrees",
+        ])
+        .unwrap()
         else {
             panic!("expected rebind");
         };
-        assert!(options.offline && options.remove_stale_service);
+        assert!(options.offline && options.remove_stale_service && options.rewrite_worktrees);
         assert!(!options.yes && !options.allow_empty_config && !options.independent_copy);
 
         let mut change = RebindChange {
@@ -523,12 +547,14 @@ mod tests {
         assert!(planned_repairs(&change).is_empty());
         change.removed_service = Some("/home/LaunchAgents/io.quip.daemon.x.plist".into());
         change.service_set_aside = Some("/config/service.rebound-7".into());
+        change.rewritten_sessions = 2;
         assert_eq!(
             planned_repairs(&change),
             [
                 "unload and remove the user service registration \
                  /home/LaunchAgents/io.quip.daemon.x.plist",
                 "set /config/service aside as /config/service.rebound-7",
+                "move 2 chats under /old/state to /new/state",
             ]
         );
     }

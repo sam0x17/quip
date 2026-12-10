@@ -171,6 +171,9 @@ pub struct RebindOptions {
     /// the new config's service directory when that binding installed it,
     /// once each is verified as Quip's own for that binding.
     pub remove_stale_service: bool,
+    /// Move the finished and deleted chats that work under a moved state
+    /// directory, such as agents in its worktrees, to the same place in it.
+    pub rewrite_worktrees: bool,
 }
 
 /// The outcome of a rebind. Only `rebound` is present when the binding
@@ -191,7 +194,8 @@ pub struct RebindChange {
     /// The state directory moved or was copied; otherwise only the config
     /// directory changed.
     pub state_changed: bool,
-    /// Chats whose directories were moved to the new state directory.
+    /// Chats whose directories move, once confirmed, or moved to the new
+    /// state directory.
     pub rewritten_sessions: u64,
     /// The previous binding's user service registration, unloaded and
     /// removed.
@@ -214,6 +218,8 @@ struct Repairs {
     registration: Option<(Registration, Vec<u8>)>,
     /// The new config's service directory, installed for the previous binding.
     service_directory: Option<PathBuf>,
+    /// The number of chats under the previous state directory to move.
+    chats: usize,
 }
 
 fn rebind_with(
@@ -278,7 +284,13 @@ fn rebind_with(
     let mut repairs = Repairs::default();
     refusals.extend(lost_settings(&previous, &paths, options)?);
     if state_changed {
-        refusals.extend(stranded_chats(&previous.state, &paths, copy)?);
+        refusals.extend(stranded_chats(
+            &previous.state,
+            &paths,
+            copy,
+            options,
+            &mut repairs,
+        )?);
     }
     // A copy leaves the previous binding valid, so its service is not stranded.
     if !copy {
@@ -325,7 +337,7 @@ fn rebind_with(
         state: paths.state.clone(),
         config: paths.config.clone(),
         state_changed,
-        rewritten_sessions: 0,
+        rewritten_sessions: repairs.chats as u64,
         removed_service: repairs
             .registration
             .as_ref()
@@ -344,7 +356,9 @@ fn rebind_with(
         persist_lock_owner(&mut lock.file, &paths.state, &marker, &mut File::sync_all)?;
     }
     // Each repair leaves the previous binding in place when it fails, and a
-    // failure names the repairs already made.
+    // failure names the repairs already made. The chats move last, so a
+    // failed service step leaves them naming the previous directory, where
+    // the user can still move the state directory back.
     let mut done = Vec::new();
     let unfinished = |done: &[String], error: RuntimeError| {
         if done.is_empty() {
@@ -372,6 +386,29 @@ fn rebind_with(
             directory.display(),
             target.display()
         ));
+    }
+    if repairs.chats > 0 {
+        let moved =
+            move_chats(&paths, &previous.state).map_err(|error| unfinished(&done, error))?;
+        done.push(format!(
+            "moved {} to {}",
+            match moved.sessions.len() {
+                1 => "1 chat".to_owned(),
+                count => format!("{count} chats"),
+            },
+            paths.state.display()
+        ));
+        change.rewritten_sessions = moved.sessions.len() as u64;
+        // Git finds a moved worktree again from inside it. A worktree that
+        // was cleaned up has nothing to repair.
+        change.next_steps.extend(
+            moved
+                .worktrees
+                .iter()
+                .map(Path::new)
+                .filter(|directory| directory.is_dir())
+                .map(|directory| format!("git -C {} worktree repair", shell_word(directory))),
+        );
     }
     if change.removed_service.is_some() || change.service_set_aside.is_some() {
         let quip = format!(
@@ -818,8 +855,15 @@ fn set_aside_service_directory(
 }
 
 /// Chats that work under the previous state directory, such as agents in
-/// its worktrees, would be left pointing at it.
-fn stranded_chats(old: &Path, paths: &RuntimePaths, copy: bool) -> Result<Option<Refusal>> {
+/// its worktrees, would be left pointing at it. With `--rewrite-worktrees`,
+/// finished and deleted ones move with the directory instead.
+fn stranded_chats(
+    old: &Path,
+    paths: &RuntimePaths,
+    copy: bool,
+    options: &RebindOptions,
+    repairs: &mut Repairs,
+) -> Result<Option<Refusal>> {
     let uses = quip_store::sessions_under(&paths.database(), old).map_err(|error| {
         RuntimeError::State(format!(
             "the journal cannot be read to check for chats under {}: {error}",
@@ -830,11 +874,13 @@ fn stranded_chats(old: &Path, paths: &RuntimePaths, copy: bool) -> Result<Option
         return Ok(None);
     }
     if copy {
-        // Nothing moved: the original still runs these worktrees.
+        // Nothing moved: the original still runs these worktrees, and Git
+        // registers each worktree at one place, so the copy cannot take them.
         return Ok(Some(Refusal::Blocking(format!(
             "{} in directories under {old}: {}. As a separate installation the copy would keep \
-             working in the agent worktrees of {old}, which rebind cannot move yet; keep using \
-             {old} instead of the copy.",
+             working in the agent worktrees of {old}, and --rewrite-worktrees moves only the \
+             worktrees of a moved state directory, because Git registers each worktree at one \
+             place; keep using {old} instead of the copy.",
             match uses.len() {
                 1 => "1 chat in the copy works".to_owned(),
                 count => format!("{count} chats in the copy work"),
@@ -853,16 +899,37 @@ fn stranded_chats(old: &Path, paths: &RuntimePaths, copy: bool) -> Result<Option
             listed(active.iter().map(|chat| chat.session_id)),
         ))));
     }
+    if options.rewrite_worktrees {
+        repairs.chats = uses.len();
+        return Ok(None);
+    }
     Ok(Some(Refusal::Blocking(format!(
         "{} working directories under the previous state directory {}: {}. Rebinding would \
-         leave them pointing there; move the state directory back to keep using them.",
+         leave them pointing there; rerun this command with --rewrite-worktrees to move them to \
+         {}, or move the state directory back.",
         match uses.len() {
             1 => "1 finished or deleted chat has".to_owned(),
             count => format!("{count} finished or deleted chats have"),
         },
         old.display(),
         listed(uses.iter().map(|chat| chat.session_id)),
+        paths.state.display(),
     ))))
+}
+
+/// Move the chats under the previous state directory, and their agents'
+/// worktree assignments, to the same places in this one, after a journal
+/// backup.
+fn move_chats(paths: &RuntimePaths, old: &Path) -> Result<quip_store::DirectoryRewrite> {
+    quip_store::Store::open(paths.database())
+        .and_then(|mut store| store.rewrite_cwd_prefix(old, &paths.state, crate::now_ms()))
+        .map_err(|error| {
+            RuntimeError::State(format!(
+                "the chats under {} could not be moved to {}: {error}. The binding is unchanged.",
+                old.display(),
+                paths.state.display(),
+            ))
+        })
 }
 
 /// Drive `future` to completion on a runtime of its own, on a thread of its

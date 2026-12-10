@@ -141,6 +141,7 @@ impl Installations {
             allow_empty_config: false,
             independent_copy: false,
             remove_stale_service: false,
+            rewrite_worktrees: false,
         }
     }
 
@@ -658,14 +659,15 @@ fn refusals_without_a_way_forward_come_before_any_service_step() {
     );
     fs::rename(&old.state, installations.root.join("new-state")).unwrap();
 
+    let paths = installations.paths("new-state", "config");
     let stranded = format!(
         "1 finished or deleted chat has working directories under the previous state directory \
-         {}: {}. Rebinding would leave them pointing there; move the state directory back to \
-         keep using them.",
+         {}: {}. Rebinding would leave them pointing there; rerun this command with \
+         --rewrite-worktrees to move them to {}, or move the state directory back.",
         old.state.display(),
         finished.id,
+        paths.state.display(),
     );
-    let paths = installations.paths("new-state", "config");
     assert_eq!(
         refusal_text(rebind(&paths, &installations.options())),
         stranded
@@ -834,11 +836,12 @@ fn chats_working_under_the_previous_state_directory_are_not_stranded() {
         refusal_text(rebind(&paths, &installations.options())),
         format!(
             "2 finished or deleted chats have working directories under the previous state \
-             directory {}: {}, {}. Rebinding would leave them pointing there; move the state \
-             directory back to keep using them.",
+             directory {}: {}, {}. Rebinding would leave them pointing there; rerun this command \
+             with --rewrite-worktrees to move them to {}, or move the state directory back.",
             old.state.display(),
             ids[0],
             ids[1],
+            paths.state.display(),
         )
     );
     assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
@@ -964,18 +967,21 @@ fn a_copy_with_chats_in_the_original_worktrees_stays_a_copy() {
     let paths = installations.paths("copy-state", "config");
     let before = fs::read(paths.state.join(BINDING_FILE)).unwrap();
 
+    // Moving the chats would take the original's worktrees from it.
     assert_eq!(
         refusal_text(rebind(
             &paths,
             &RebindOptions {
                 independent_copy: true,
+                rewrite_worktrees: true,
                 ..installations.options()
             }
         )),
         format!(
             "1 chat in the copy works in directories under {old}: {}. As a separate installation \
-             the copy would keep working in the agent worktrees of {old}, which rebind cannot move \
-             yet; keep using {old} instead of the copy.",
+             the copy would keep working in the agent worktrees of {old}, and \
+             --rewrite-worktrees moves only the worktrees of a moved state directory, because Git \
+             registers each worktree at one place; keep using {old} instead of the copy.",
             child.id,
             old = old.state.display(),
         )
@@ -1410,6 +1416,156 @@ fn a_failed_unload_keeps_the_binding_and_names_the_commands() {
 }
 
 #[test]
+fn finished_chats_move_with_a_moved_state_directory_when_asked() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    let mut store = quip_store::Store::open(old.database()).unwrap();
+    let blobs = quip_store::BlobStore::open(old.state.join("blobs")).unwrap();
+    let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
+    let project = installations.root.join("project");
+    let root = create_chat(&mut store, &project);
+    let worktrees = old.state.join("agent-workspaces/worktrees");
+    let mut spawn = |directory: &Path, now| {
+        let id = quip_types::SessionId::new();
+        let request = |command| quip_types::AgentRequest {
+            id: quip_types::CommandId::new(),
+            command,
+        };
+        store
+            .execute_agent(
+                &request(quip_types::AgentCommand::Spawn(Box::new(
+                    quip_types::SpawnAgent {
+                        id,
+                        parent_id: root.id,
+                        branch_id: quip_types::BranchId::new(),
+                        parent_goal: None,
+                        name: "Child".into(),
+                        objective: "Change the fixture in a worktree of its own.".into(),
+                        model: None,
+                        permissions: quip_types::AgentPermissions {
+                            files: quip_types::AgentFileAccess::ReadWrite,
+                            shell: true,
+                            browser: false,
+                            spawn: false,
+                        },
+                        workspace: quip_types::AgentWorkspace::Worktree {
+                            directory: directory.to_str().unwrap().into(),
+                            branch: format!("quip/{id}"),
+                            base_commit: "a".repeat(40),
+                        },
+                    },
+                ))),
+                quip_store::AgentActor::User,
+                &policy,
+                &blobs,
+                now,
+            )
+            .unwrap();
+        store
+            .execute_agent(
+                &request(quip_types::AgentCommand::Update {
+                    id,
+                    expected_revision: 1,
+                    state: quip_types::AgentState::Cancelled,
+                    reason: None,
+                    result: None,
+                }),
+                quip_store::AgentActor::User,
+                &policy,
+                &blobs,
+                now + 1,
+            )
+            .unwrap();
+        id
+    };
+    // One worktree is still on disk; the other was cleaned up.
+    let kept = spawn(&worktrees.join("kept"), 2);
+    let cleaned = spawn(&worktrees.join("cleaned"), 4);
+    fs::create_dir_all(worktrees.join("kept")).unwrap();
+    let deleted = create_chat(&mut store, &old.state.join("scratch"));
+    store
+        .execute(
+            &quip_types::CommandRequest::new(quip_types::Command::ArchiveSession {
+                session_id: deleted.id,
+                expected_revision: deleted.metadata_revision,
+            }),
+            6,
+        )
+        .unwrap();
+    drop(store);
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    let journal_backups = || {
+        fs::read_dir(&paths.state)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("journal.sqlite3.pre-v")
+            })
+            .count()
+    };
+    let earlier = journal_backups();
+
+    let mut planned = None;
+    let report = StateGuard::rebind(
+        &paths,
+        &RebindOptions {
+            rewrite_worktrees: true,
+            ..installations.options()
+        },
+        |change| {
+            planned = Some(change.rewritten_sessions);
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(planned, Some(3));
+    let change = report.change.unwrap();
+    assert_eq!(change.rewritten_sessions, 3);
+    let moved = paths.state.join("agent-workspaces/worktrees");
+    assert_eq!(
+        change.next_steps,
+        [format!(
+            "git -C {} worktree repair",
+            shell_word(&moved.join("kept"))
+        )]
+    );
+    assert_eq!(journal_backups(), earlier + 1);
+
+    let store = quip_store::Store::open(paths.database()).unwrap();
+    for (id, directory) in [(kept, "kept"), (cleaned, "cleaned")] {
+        let directory = moved.join(directory).to_str().unwrap().to_owned();
+        assert_eq!(store.get_session(id).unwrap().cwd, directory);
+        let quip_types::AgentWorkspace::Worktree {
+            directory: agent, ..
+        } = store.get_agent(id).unwrap().workspace
+        else {
+            panic!("expected a worktree agent");
+        };
+        assert_eq!(agent, directory);
+    }
+    assert_eq!(
+        store.get_session(deleted.id).unwrap().cwd,
+        paths.state.join("scratch").to_str().unwrap()
+    );
+    assert_eq!(
+        store.get_session(root.id).unwrap().cwd,
+        project.to_str().unwrap()
+    );
+    assert!(
+        quip_store::sessions_under(&paths.database(), &old.state)
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
 fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
     let installations = Installations::new();
     let old = installations.bound("old-state", "config");
@@ -1426,11 +1582,15 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
         &service_label(&registration),
         &old.config.join("service/bin/0123456789abcdef/quip"),
     );
+    let mut store = quip_store::Store::open(old.database()).unwrap();
+    let finished = create_chat(&mut store, &old.state.join("scratch"));
+    drop(store);
     fs::rename(&old.state, installations.root.join("new-state")).unwrap();
     let paths = installations.paths("new-state", "config");
     let before = fs::read(paths.state.join(BINDING_FILE)).unwrap();
     let options = RebindOptions {
         remove_stale_service: true,
+        rewrite_worktrees: true,
         ..installations.options()
     };
 
@@ -1455,7 +1615,13 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
         )),
         "{text}"
     );
-    assert!(text.ends_with(". Rerun this command to finish."), "{text}");
+    assert!(
+        text.ends_with(&format!(
+            "; moved 1 chat to {}. Rerun this command to finish.",
+            paths.state.display()
+        )),
+        "{text}"
+    );
     assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
 
     // Nothing is left to repair, so the rerun only writes the binding.
@@ -1465,7 +1631,14 @@ fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
         .change
         .unwrap();
     assert!(manager.commands().is_empty());
+    assert_eq!(change.rewritten_sessions, 0);
     assert_eq!(change.removed_service, None);
     assert!(change.next_steps.is_empty());
+    let store = quip_store::Store::open(paths.database()).unwrap();
+    assert_eq!(
+        store.get_session(finished.id).unwrap().cwd,
+        paths.state.join("scratch").to_str().unwrap()
+    );
+    drop(store);
     drop(StateGuard::acquire(&paths).unwrap());
 }
