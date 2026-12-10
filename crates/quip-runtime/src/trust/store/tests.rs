@@ -997,6 +997,33 @@ fn a_derived_record_stops_applying_under_a_nearer_untrusted_folder() {
 }
 
 #[test]
+fn a_derived_record_applies_while_its_parents_derived_record_does() {
+    let mut file = file_with(9);
+    let follows = |parent: &str, revision| {
+        let mut derived = record(true, revision, DecidedBy::Parent(parent.into()));
+        derived.approved = Some(manifest(0, 0));
+        derived
+    };
+    file.records
+        .insert("/p".into(), record(true, 1, DecidedBy::Tui));
+    file.records.insert("/p/q".into(), follows("/p", 2));
+    let leaf = follows("/p/q", 3);
+    file.records.insert("/p/q/r".into(), leaf.clone());
+    assert!(file.applies("/p/q/r", &leaf));
+    // Each link must apply: an untrusted record in the middle, or no record
+    // at the top, stops the chain.
+    let mut denied = file.clone();
+    denied
+        .records
+        .insert("/p/q".into(), record(false, 4, DecidedBy::Cli));
+    assert!(!denied.applies("/p/q/r", &leaf));
+    let mut revoked = file.clone();
+    revoked.records.remove("/p");
+    assert!(!revoked.applies("/p/q/r", &leaf));
+    assert_eq!(file.derived_stopped(&revoked), 2);
+}
+
+#[test]
 fn errors_map_to_protocol_codes() {
     use quip_types::{ErrorCode, ProtocolError};
     let code = |error: TrustError| ProtocolError::from(error).code;

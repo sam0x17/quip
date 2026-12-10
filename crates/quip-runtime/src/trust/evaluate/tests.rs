@@ -638,6 +638,61 @@ fn a_record_that_follows_a_parent_stops_applying_under_a_nearer_untrusted_folder
 }
 
 #[test]
+fn trust_parent_folder_chosen_in_a_trusted_folder_keeps_what_follows_it_applying() {
+    let fixture = Fixture::new();
+    let sub = fixture.root.join("sub");
+    project(&sub);
+    let sub_text = sub.to_str().unwrap();
+    let scan = fixture.scan_at(&sub);
+    fixture
+        .choose_with(
+            SessionId::new(),
+            &scan,
+            ProjectTrustChoice::TrustParent,
+            sub_text,
+            &scan.manifest_digest,
+        )
+        .unwrap();
+    let evaluate_sub = |fixture: &Fixture| {
+        evaluate(
+            &fixture.scan_at(&sub),
+            None,
+            &fixture.store.snapshot(),
+            DefaultProjectTrust::Ask,
+        )
+    };
+    assert_eq!(state(&evaluate_sub(&fixture), NOTES), APPROVED);
+
+    // Trust parent folder in the parent: it now follows the folder above.
+    fixture.choose(SessionId::new(), ProjectTrustChoice::TrustParent);
+    let file = fixture.store.snapshot().file.clone();
+    let top = fixture.top.to_str().unwrap();
+    assert_eq!(
+        file.records[&fixture.root_text()].decided_by,
+        DecidedBy::Parent(top.into())
+    );
+    assert!(file.records[top].is_explicit());
+    let evaluation = evaluate_sub(&fixture);
+    assert_eq!(state(&evaluation, NOTES), APPROVED);
+    assert_eq!(evaluation.prompt, None);
+    assert_eq!(evaluation.saved, saved(&fixture.root, true, true));
+
+    // Revoking the folder above stops both.
+    let stopped = fixture
+        .store
+        .update(&unknown, |change| {
+            let before = change.file().clone();
+            change.remove_record(top);
+            Ok(before.derived_stopped(change.file()))
+        })
+        .unwrap();
+    assert_eq!(stopped, 2);
+    let revoked = evaluate_sub(&fixture);
+    assert_eq!(state(&revoked, NOTES), NEW);
+    assert_eq!(revoked.prompt, Some(TrustPromptReason::FirstSeen));
+}
+
+#[test]
 fn trust_parent_folder_keeps_what_the_parent_itself_approved() {
     let fixture = Fixture::with_project();
     let approved = ApprovedManifest::of(&fixture.scan_at(&fixture.root));

@@ -108,8 +108,8 @@ pub enum DecidedBy {
     /// `quip trust`.
     Cli,
     /// A baseline under the trusted folder it names: it applies only while
-    /// that folder has an explicit trusted record and no folder between them
-    /// is explicitly untrusted.
+    /// that folder's own record is trusted and applies, and no folder
+    /// between them is explicitly untrusted.
     Parent(String),
 }
 
@@ -670,9 +670,11 @@ impl StoreFile {
 
     /// Whether `record`, saved in this file for the folder `path`, applies.
     /// An explicit record always does. A derived one applies while its
-    /// parent folder has an explicit trusted record, and no folder between
-    /// the two has an explicit untrusted record: the closest decision wins,
-    /// as in Pi.
+    /// parent folder's own record is trusted and applies, and no folder
+    /// between the two has an explicit untrusted record: the closest
+    /// decision wins, as in Pi. A parent whose record now follows a folder
+    /// further up, after Trust parent folder was chosen there, keeps the
+    /// records that follow it applying while its own record does.
     pub fn applies(&self, path: &str, record: &Record) -> bool {
         let (mut path, mut record) = (path, record);
         while let Some(parent) = record.parent() {
@@ -686,9 +688,7 @@ impl StoreFile {
                 return false;
             }
             match self.records.get_key_value(parent) {
-                Some((key, next)) if next.trusted && next.is_explicit() => {
-                    (path, record) = (key, next)
-                }
+                Some((key, next)) if next.trusted => (path, record) = (key, next),
                 _ => return false,
             }
         }
