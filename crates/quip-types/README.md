@@ -58,8 +58,10 @@ is the level a chat gets on its current model without a level of its own: the
 saved level for that model, else the saved default, else the daemon's
 default, clamped as Pi clamps them. The optional `thinking_default` is the
 global default that Pi's thinking selector marks, as saved and in Pi's
-spelling. It is omitted when absent, so older clients ignore it, and states
-from older daemons decode with `None`.
+spelling. The optional `switch_thinking` maps each other model with levels to
+the level a model switch without one would leave the chat. Both are omitted
+when absent or empty, so older clients ignore them, and states from older
+daemons decode with `None` and an empty map.
 
 A chat's model state and the `GetDisplayProfile` reply carry a
 `DisplayProfile`. Its optional `context_policy` is the `ContextPolicyView` a

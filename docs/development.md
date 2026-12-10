@@ -1650,18 +1650,20 @@ Use `/run-resume` to continue a paused or interrupted turn.
 ceiling. Type to search the model list. When the chat has a saved model scope,
 Tab switches between scoped and all models. Down past the last model, or Tab
 without a scope, reaches the **Effort** row and then the **Context** slider.
-The effort row lists the levels of the highlighted model. Left and Right
-change the focused row, and Home on the slider selects max. Enter saves the
-rows you changed together as one change. An effort row you did not change
-saves no level, so after a model switch the daemon picks the level as it does
-for Ctrl+P. An effort row you changed saves its level with a model switch,
-even a level the chat already has, unless the new model offers only one. Esc closes the panel without saving. If another client saves
-first, the panel stays open with the refreshed values. Rows you did not
-change, including the model, follow the other client's save, and Enter
-applies only your changes. `/model ID` switches directly when the ID matches
-one model. `/effort` opens the same panel on the effort row, and
-`/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
-selector. Ctrl+P and Shift+Tab still cycle models and levels.
+The effort row lists the levels of the highlighted model and marks the level
+the chat would get on it. Left and Right change the focused row, and Home on
+the slider selects max. Enter saves the rows you changed together as one
+change. An effort row you did not change saves no level, so after a model
+switch the daemon picks the level as it does for Ctrl+P, which is the level
+the row showed. An effort row you changed saves its level with a model
+switch, even a level the chat already has, unless the new model offers only
+one. Esc closes the panel without saving. If another client saves first, the
+panel stays open with the refreshed values. Rows you did not change,
+including the model, follow the other client's save, and Enter applies only
+your changes. `/model ID` switches directly when the ID matches one model.
+`/effort` opens the same panel on the effort row, and `/effort LEVEL` sets the
+level directly. `/thinking` keeps Pi's thinking selector. Ctrl+P and
+Shift+Tab still cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of Pi's levels, else `[thinking].default`,
@@ -1671,19 +1673,25 @@ it, else the nearest below. On Quip's models `minimal` gives `low`, `medium`
 gives `high` and `max` gives `xhigh`. A chat's own level is clamped the same
 way, and a model without levels gets none. A `[thinking.models]` value that is
 not one of Pi's levels, such as an external provider's effort name, is kept
-but ignored here. As in Pi, a model switch that does not also set a level,
-such as Ctrl+P, a `/model` save with the effort row unchanged or `--model`
-without a level, drops the chat's own level when a saved level or default
-applies to the new model. The chat then follows the saved levels, so a later
-save reaches it. A switch that sets a level keeps it. The daemon reads
+but ignored here. As in Pi, a model switch in a chat that does not also set
+a level, such as Ctrl+P, `/model ID` or a `/model` save with the effort row
+unchanged, drops the chat's own level when a saved level or default applies
+to the new model. The chat then follows the saved levels, so a later save
+reaches it. Otherwise the chat keeps its own level, saved clamped to the new
+model as Pi saves it, so the next switch starts from the clamped level; a
+model without levels leaves `off`. A switch that sets a level keeps it. The
+launch flags differ, as Pi's do: `--model` without a level on a chat with its
+own level, after `resume`, `continue` or `--session`, keeps that level clamped
+to the model, as Pi keeps a resumed session's level. The daemon reads
 `[thinking]` again when each turn starts, so a saved change applies from the
 next turn without a restart, and a running turn keeps its levels. A chat's
 model state reports `default_thinking`, the level the chat gets on its current
 model without its own, and `thinking_default`, the saved default as saved, or
-the backend's default, which Pi's selector marks. `GetDisplayProfile` reports
-the level a new chat gets on the daemon's default model. Until the settings
-panels edit them, save them in the settings file or with
-`quip settings set thinking.default medium` and
+the backend's default, which Pi's selector marks. Its `switch_thinking` gives
+the level a switch to each other model with levels would leave the chat,
+which `/model` shows. `GetDisplayProfile` reports the level a new chat gets on
+the daemon's default model. Until the settings panels edit them, save them in
+the settings file or with `quip settings set thinking.default medium` and
 `quip settings set thinking.models.ID LEVEL`, quoting an ID that contains a
 dot.
 
