@@ -322,6 +322,9 @@ pub(crate) struct Supervisor {
     /// Saved settings read at each turn start. Without them the turn
     /// settings stay those in `config`.
     live_settings: Option<Arc<crate::settings::LiveSettings>>,
+    /// How many goals startup recovery paused because the saved settings do
+    /// not resume goals after a restart. Lifecycle inspections report it.
+    goals_paused_at_startup: u64,
     /// Rebuilt when the turn settings' generation changes, because the custom
     /// prompt and the configured reserve decide the smallest usable ceiling.
     context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
@@ -395,6 +398,7 @@ impl Supervisor {
             admission: Arc::new(Semaphore::new(config.inference_slots)),
             preparation_admission: Arc::new(Semaphore::new(4)),
             live_settings,
+            goals_paused_at_startup: 0,
             context_choices: std::sync::Mutex::new(None),
             browsers: config
                 .lightpanda

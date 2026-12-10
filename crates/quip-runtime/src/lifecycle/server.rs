@@ -102,11 +102,6 @@ impl Lifecycle {
         }
     }
 
-    /// Inspections report how many goals startup recovery paused.
-    pub fn record_goals_paused_at_startup(&mut self, count: u64) {
-        self.status.goals_paused_at_startup = count;
-    }
-
     pub fn status(&self) -> LifecycleStatus {
         let mut status = self.status.clone();
         status.admission_open = self.admission.is_open();
@@ -155,6 +150,11 @@ impl Lifecycle {
         supervisor: Option<&Supervisor>,
         engine: Option<&mut ManagedEngine>,
     ) -> Option<oneshot::Receiver<()>> {
+        // Startup recovery finishes before the daemon takes a command, so
+        // every reply reports the goals it paused.
+        if let Some(supervisor) = supervisor {
+            self.status.goals_paused_at_startup = supervisor.goals_paused_at_startup();
+        }
         // Reading the settings file can take a parse, so it happens off the
         // daemon loop, and the reply follows when it is done.
         if let (LifecycleCommand::Inspect, Some(live)) = (&control.command, &self.settings) {

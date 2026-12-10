@@ -27,11 +27,11 @@ type ControlResult = std::result::Result<ServerResult, ProtocolError>;
 impl Supervisor {
     /// Settles the attempts the previous daemon left outstanding. Unless
     /// `[goals]` lets goals resume after a restart, it then pauses every goal
-    /// that would run, before the scheduler can claim one. Last it releases
-    /// the work that waited for the engine, which leaves a paused goal
-    /// paused, so a goal the user resumes later does not wait for an engine
-    /// that is already up. Returns how many goals it paused.
-    pub async fn recover_goals(&mut self) -> Result<u64> {
+    /// that would run, before the scheduler can claim one, and keeps the
+    /// count for lifecycle inspections. Last it releases the work that waited
+    /// for the engine, which leaves a paused goal paused, so a goal the user
+    /// resumes later does not wait for an engine that is already up.
+    pub async fn recover_goals(&mut self) -> Result<()> {
         let mut cursor = None;
         loop {
             let page = self
@@ -50,16 +50,22 @@ impl Supervisor {
                 self.settle_goal(goal.id, attempt.lease).await?;
             }
         }
-        let paused = if self.resume_goals_after_restart() {
-            0
-        } else {
-            self.pause_goals_after_restart().await?
-        };
-        if paused > 0 {
-            eprintln!("quip: {}", crate::lifecycle::goals_paused_notice(paused));
+        if !self.resume_goals_after_restart() {
+            self.goals_paused_at_startup = self.pause_goals_after_restart().await?;
+            if self.goals_paused_at_startup > 0 {
+                eprintln!(
+                    "quip: {}",
+                    crate::lifecycle::goals_paused_notice(self.goals_paused_at_startup)
+                );
+            }
         }
-        self.wake_engine_goals().await?;
-        Ok(paused)
+        self.wake_engine_goals().await
+    }
+
+    /// How many goals startup recovery paused because the saved settings do
+    /// not resume goals after a restart.
+    pub fn goals_paused_at_startup(&self) -> u64 {
+        self.goals_paused_at_startup
     }
 
     /// A daemon without saved settings resumes goals, as before `[goals]`.
