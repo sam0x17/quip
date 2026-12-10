@@ -12,7 +12,7 @@
 //! Ctrl+O and a saved appearance first fetch the patches the new boxes
 //! show, for at most two seconds, and then change the transcript once
 //! (design 3.13). Patches that miss that deadline are held until all of
-//! them are in, for at most one more reprint.
+//! them that are still coming are in, for at most one more reprint.
 
 use super::App;
 use crate::{
@@ -72,7 +72,7 @@ pub(super) struct Patches {
     /// The last list sent to the worker, with the serial it was sent at.
     sent: Option<(SessionId, Vec<ToolInvocationId>, u64)>,
     /// Patches a change went without at its deadline, which are shown
-    /// together once all of them are in.
+    /// together once all of them that are still asked for are in.
     late: HashSet<ToolInvocationId>,
 }
 
@@ -220,8 +220,8 @@ impl App {
     }
 
     /// Make the waiting change once its patches are in or its deadline has
-    /// passed. Patches still missing then are held until all are in.
-    /// Returns whether the change was made.
+    /// passed. Patches still missing then are held until all of them that
+    /// are still asked for are in. Returns whether the change was made.
     pub(super) fn poll_prefetch(&mut self) -> bool {
         let Some(prefetch) = &self.prefetch else {
             return false;
@@ -291,18 +291,11 @@ impl App {
             .collect();
         let (mut first, mut rest) = (Vec::new(), Vec::new());
         let mut diffs = HashMap::new();
-        // Late patches show together once all are in.
-        if self
-            .patches
-            .late
-            .iter()
-            .all(|tool_id| self.patches.settled(*tool_id))
-        {
-            self.patches.late.clear();
-        }
         // The window's fetchable edits, newest first, and those on screen.
         let mut window = Vec::new();
         let mut on_screen = HashSet::new();
+        // Edits whose patch is in, which wait while it is late.
+        let mut ready = Vec::new();
         for call_id in self.transcript.edits() {
             let summary = self.tool_summaries.get(&call_id);
             let diff = match summary {
@@ -313,10 +306,10 @@ impl App {
                         on_screen.insert(summary.tool_id);
                     }
                     match self.patches.get(summary.tool_id) {
-                        Some(_) if self.patches.late.contains(&summary.tool_id) => {
-                            EditDiff::Loading
+                        Some(Some(view)) => {
+                            ready.push((call_id.clone(), summary.tool_id));
+                            EditDiff::Ready(view)
                         }
-                        Some(Some(view)) => EditDiff::Ready(view),
                         Some(None) => continue,
                         None if self.patches.unsupported => EditDiff::Unavailable,
                         None if self.patches.failures.contains(&summary.tool_id) => {
@@ -340,7 +333,6 @@ impl App {
             };
             diffs.insert(call_id, diff);
         }
-        self.transcript.set_diffs(diffs);
         // Once a patch of the window was dropped, the window's patches do
         // not fit, and each patch fetched off screen would only drop another.
         let fits = !window.iter().any(|id| self.patches.evicted.contains(id));
@@ -361,6 +353,29 @@ impl App {
             first.retain(|tool_id| !waiting.contains(tool_id));
             first.splice(0..0, waiting);
         }
+        // Late patches show together once all of them that are still asked
+        // for are in. One not asked for will not come: its edit left the
+        // window or the chat, or is off screen while the window's patches do
+        // not fit.
+        let asked: HashSet<ToolInvocationId> = first.iter().copied().collect();
+        let late: HashSet<ToolInvocationId> = self
+            .patches
+            .late
+            .iter()
+            .copied()
+            .filter(|tool_id| asked.contains(tool_id) || self.patches.settled(*tool_id))
+            .collect();
+        self.patches.late = if late.iter().all(|tool_id| self.patches.settled(*tool_id)) {
+            HashSet::new()
+        } else {
+            late
+        };
+        for (call_id, tool_id) in ready {
+            if self.patches.late.contains(&tool_id) {
+                diffs.insert(call_id, EditDiff::Loading);
+            }
+        }
+        self.transcript.set_diffs(diffs);
         Some((session_id, first, self.patches.seen))
     }
 }

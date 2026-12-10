@@ -953,8 +953,11 @@ it. So there Ctrl-O, and an appearance saved in `/settings` such as the `Pi
 first and before any other, and change the transcript once they are in, or
 after two seconds at most. A second Ctrl-O while the first waits cancels it.
 Diffs that miss the two seconds show `Loading diff…` and appear together once
-all of them are in, so they take at most one more full render. Fullscreen has
-no scrollback to reprint and changes at once.
+all of them still being fetched are in, so they take at most one more full
+render. Diffs the terminal stopped fetching, those of edits that left the
+history window or that are off screen once the window's diffs no longer fit
+the cache, are not waited for. Fullscreen has no scrollback to reprint and
+changes at once.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy

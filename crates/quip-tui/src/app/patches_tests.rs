@@ -25,6 +25,18 @@ fn boxed_edits() -> App {
 
 /// `count` edits, each answered, with facts saying each has a patch.
 fn edits(app: &mut App, count: usize) -> Vec<ToolSummary> {
+    let (nodes, summaries) = edit_nodes(app, count);
+    app.update(Update::History {
+        branch: app.branch.clone().unwrap(),
+        nodes,
+        older: false,
+        summaries: summaries.clone(),
+    });
+    summaries
+}
+
+/// The nodes of `count` answered edits, two per edit, and their facts.
+fn edit_nodes(app: &App, count: usize) -> (Vec<ConversationNode>, Vec<ToolSummary>) {
     let branch = app.branch.clone().unwrap();
     let node = |message| ConversationNode {
         id: NodeId::new(),
@@ -66,13 +78,7 @@ fn edits(app: &mut App, count: usize) -> Vec<ToolSummary> {
             has_patch: true,
         });
     }
-    app.update(Update::History {
-        branch,
-        nodes,
-        older: false,
-        summaries: summaries.clone(),
-    });
-    summaries
+    (nodes, summaries)
 }
 
 fn draw(app: &mut App, width: u16, height: u16) -> String {
@@ -537,6 +543,205 @@ fn late_patches_take_at_most_one_more_reprint_in_regular_mode() {
     assert_eq!(fulls, 2, "one more for the late patches");
     draw(&mut app, &mut fulls);
     assert_eq!(fulls, 2);
+}
+
+/// A regular-mode terminal: the app's document drawn into a replayed
+/// terminal after each change, as the app's loop does.
+struct Regular {
+    width: u16,
+    height: u16,
+    replay: crate::terminal::model::Replay,
+    actions: mpsc::Sender<Action>,
+    received: mpsc::Receiver<Action>,
+    /// The latest patch list sent, and the patches answered from it.
+    list: Vec<ToolInvocationId>,
+    answered: HashSet<ToolInvocationId>,
+    serial: u64,
+}
+
+impl Regular {
+    fn new(app: &mut App) -> Self {
+        app.clock = crate::app::render::Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: 0,
+        };
+        let (actions, received) = mpsc::channel(256);
+        let (width, height) = (80, 24);
+        Self {
+            width,
+            height,
+            replay: crate::terminal::model::Replay::new(width, height),
+            actions,
+            received,
+            list: Vec::new(),
+            answered: HashSet::new(),
+            serial: 0,
+        }
+    }
+
+    /// Draw a frame and sync the patches. Returns the document's rows.
+    fn draw(&mut self, app: &mut App) -> Vec<String> {
+        app.poll_prefetch();
+        let lines = app.inline_document(self.width, self.height);
+        self.replay.draw(lines.clone());
+        app.inline_drawn(self.width, lines.len() - self.replay.rows_on_screen());
+        self.replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        app.sync_patches(&self.actions);
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    fn ctrl_o(&mut self, app: &mut App) {
+        app.key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('o'),
+                crossterm::event::KeyModifiers::CONTROL,
+            ),
+            &self.actions,
+        );
+    }
+
+    /// Answer every patch the terminal asks for, one at a time as the patch
+    /// task does, drawing after each. Returns how many were answered.
+    fn serve(
+        &mut self,
+        app: &mut App,
+        answer: impl Fn(ToolInvocationId) -> Arc<DiffView>,
+    ) -> usize {
+        for _ in 0..200 {
+            while let Ok(action) = self.received.try_recv() {
+                if let Action::ToolPatches { tool_ids, .. } = action {
+                    self.list = tool_ids;
+                }
+            }
+            let Some(&tool_id) = self.list.iter().find(|id| !self.answered.contains(*id)) else {
+                return self.answered.len();
+            };
+            self.answered.insert(tool_id);
+            self.serial += 1;
+            app.update(Update::ToolPatch {
+                tool_id,
+                view: Some(answer(tool_id)),
+                serial: self.serial,
+            });
+            self.draw(app);
+        }
+        panic!("the patches were never all answered");
+    }
+}
+
+/// Past the deadline the clock reads `PREFETCH_DEADLINE` and a bit more.
+fn after_deadline(app: &mut App) {
+    app.clock = crate::app::render::Clock::Fixed {
+        since_start: PREFETCH_DEADLINE + Duration::from_millis(100),
+        now_ms: 0,
+    };
+}
+
+/// Ctrl+O in regular mode on a window of large diffs that cannot all be
+/// cached, with no patch in by the deadline. Once the cache is full the
+/// terminal stops asking for the edits off screen, whose patches will then
+/// never come, so the late patches that did come are not held for them:
+/// the edits on screen show their diffs.
+#[test]
+fn late_patches_are_not_held_for_edits_no_longer_asked_for() {
+    let mut app = attached();
+    let mut terminal = Regular::new(&mut app);
+    let summaries = edits(&mut app, 30);
+    let line = format!("-{}\n", "x".repeat(600));
+    let large = Arc::new(DiffView::new(
+        &format!("@@ -1,1000 +1,0 @@\n{}", line.repeat(1000)),
+        false,
+        None,
+        None,
+    ));
+    let small = Arc::new(DiffView::new(PATCH, false, None, None));
+    let newest: Vec<ToolInvocationId> = summaries[27..]
+        .iter()
+        .map(|summary| summary.tool_id)
+        .collect();
+    terminal.draw(&mut app);
+    terminal.ctrl_o(&mut app);
+    terminal.draw(&mut app);
+    assert!(app.prefetch.is_some(), "the change waits for its patches");
+    after_deadline(&mut app);
+    terminal.draw(&mut app);
+    assert!(app.prefetch.is_none());
+    assert_eq!(app.patches.late.len(), 30, "every patch is late");
+
+    let answered = terminal.serve(&mut app, |tool_id| {
+        if newest.contains(&tool_id) {
+            small.clone()
+        } else {
+            large.clone()
+        }
+    });
+    assert!(
+        answered < 30,
+        "the window does not fit: {answered} answered"
+    );
+    assert!(app.patches.late.is_empty(), "{:?}", app.patches.late);
+    let rows = terminal.draw(&mut app);
+    let last = rows
+        .iter()
+        .rposition(|row| row.contains("edit file_29.txt"))
+        .expect("the newest edit's box");
+    assert!(
+        !rows[last..].iter().any(|row| row.contains("Loading diff")),
+        "{:#?}",
+        &rows[last..]
+    );
+    assert!(
+        rows[last..].iter().any(|row| row.contains(" +1 new line")),
+        "{:#?}",
+        &rows[last..]
+    );
+}
+
+/// Ctrl+O in regular mode with no patch in by the deadline, then new
+/// history in which the oldest edits left the window. Their patches are no
+/// longer asked for and will not come, so the rest show once they are in.
+#[test]
+fn late_patches_are_not_held_for_edits_that_left_the_window() {
+    let mut app = attached();
+    let mut terminal = Regular::new(&mut app);
+    let (nodes, summaries) = edit_nodes(&app, 20);
+    app.update(Update::History {
+        branch: app.branch.clone().unwrap(),
+        nodes: nodes.clone(),
+        older: false,
+        summaries: summaries.clone(),
+    });
+    terminal.draw(&mut app);
+    terminal.ctrl_o(&mut app);
+    terminal.draw(&mut app);
+    after_deadline(&mut app);
+    terminal.draw(&mut app);
+    assert_eq!(app.patches.late.len(), 20, "every patch is late");
+
+    // The first five edits leave the window.
+    app.update(Update::History {
+        branch: app.branch.clone().unwrap(),
+        nodes: nodes[10..].to_vec(),
+        older: false,
+        summaries: summaries[5..].to_vec(),
+    });
+    terminal.draw(&mut app);
+    let small = Arc::new(DiffView::new(PATCH, false, None, None));
+    assert_eq!(terminal.serve(&mut app, |_| small.clone()), 15);
+    assert!(app.patches.late.is_empty(), "{:?}", app.patches.late);
+    let rows = terminal.draw(&mut app);
+    assert!(
+        !rows.iter().any(|row| row.contains("Loading diff")),
+        "{rows:#?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains(" +1 new line"))
+            .count(),
+        15
+    );
 }
 
 /// In fullscreen there is no scrollback to reprint, so Ctrl+O shows its
