@@ -258,14 +258,19 @@ impl Supervisor {
     /// within `last`, what an attempt's checks last read. Settings that
     /// cannot be read now leave `last`, or full access.
     fn goal_settings(&self, last: Option<AgentPermissions>) -> GoalSettings {
-        let now = match self.coordination.ceiling() {
+        GoalSettings {
+            permissions: permissions::settled_settings(self.settings_permissions(), last),
+            browser: self.browsers.is_some(),
+        }
+    }
+
+    /// The agent permissions in settings, or `None` while they cannot be
+    /// read.
+    fn settings_permissions(&self) -> Option<AgentPermissions> {
+        match self.coordination.ceiling() {
             quip_agent::executor::Ceiling::Ready(permissions)
             | quip_agent::executor::Ceiling::Limited { permissions, .. } => Some(permissions),
             quip_agent::executor::Ceiling::Held { .. } => None,
-        };
-        GoalSettings {
-            permissions: permissions::settled_settings(now, last),
-            browser: self.browsers.is_some(),
         }
     }
 
@@ -297,18 +302,29 @@ impl Supervisor {
     /// its session use, or that no settings change could give it, and arms
     /// the settings watch while some still waits. The watch compares the
     /// settings file with its key from before this check read the settings,
-    /// so a change made after that read is seen at the next tick.
+    /// so a change made after that read is seen at the next tick, and the
+    /// permissions the file reads as with those this check read, which
+    /// change without the file when a removed file's grace ends.
     pub(super) async fn wake_permission_goals(&mut self) -> Result<()> {
-        let baseline = self.coordination.settings_key();
-        let settings = match self.coordination.ceiling() {
-            quip_agent::executor::Ceiling::Ready(permissions)
-            | quip_agent::executor::Ceiling::Limited { permissions, .. } => Some(GoalSettings {
-                permissions,
-                browser: self.browsers.is_some(),
-            }),
-            // Nothing is readied until the settings read again.
-            quip_agent::executor::Ceiling::Held { .. } => None,
-        };
+        self.check_permission_goals(|| {})
+            .await
+            .map_err(runtime_error)
+    }
+
+    /// Does what [`Self::wake_permission_goals`] does, and runs `after_read`
+    /// right after reading the settings, where a test saves them.
+    pub(super) async fn check_permission_goals(
+        &mut self,
+        after_read: impl FnOnce(),
+    ) -> StoreResult<()> {
+        let key = self.coordination.settings_key();
+        let permissions = self.settings_permissions();
+        after_read();
+        // Nothing is readied until the settings read again.
+        let settings = permissions.map(|permissions| GoalSettings {
+            permissions,
+            browser: self.browsers.is_some(),
+        });
         let mut waiting = false;
         let mut cursor = None;
         loop {
@@ -324,8 +340,7 @@ impl Supervisor {
                     }
                     Ok((page.last().map(|record| record.id), blocked))
                 })
-                .await
-                .map_err(runtime_error)?;
+                .await?;
             waiting |= blocked;
             cursor = last;
             if cursor.is_none() {
@@ -334,9 +349,20 @@ impl Supervisor {
         }
         // Settings that do not come from the file never change, so there is
         // nothing to watch for.
-        self.permission_watch = baseline.filter(|_| waiting);
+        self.permission_watch = key
+            .filter(|_| waiting)
+            .map(|key| PermissionWatch { key, permissions });
         self.notify_agent_scheduler();
-        self.refresh_goal_wake().await.map_err(runtime_error)
+        self.refresh_goal_wake().await
+    }
+
+    /// Whether the settings changed since the last check of goal work that
+    /// waits for a permission: the file, or the permissions it reads as.
+    pub(super) fn permission_settings_changed(&self) -> bool {
+        self.permission_watch.is_some_and(|watch| {
+            self.coordination.settings_key() != Some(watch.key)
+                || self.settings_permissions() != watch.permissions
+        })
     }
 
     pub(super) async fn refresh_goal_wake(&mut self) -> StoreResult<()> {
@@ -416,6 +442,17 @@ impl Supervisor {
         }
         Ok(result.0)
     }
+}
+
+/// What the last check of goal work that waits for a permission read of
+/// the settings, for the daemon's watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PermissionWatch {
+    /// The settings file's key from before the check read the settings.
+    key: Option<crate::settings::filesystem::FileKey>,
+    /// The permissions the check read, or `None` while they could not be
+    /// read.
+    permissions: Option<AgentPermissions>,
 }
 
 /// The keys of agent settings that cannot be read, or `None` while they

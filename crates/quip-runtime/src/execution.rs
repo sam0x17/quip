@@ -331,10 +331,10 @@ pub(crate) struct Supervisor {
     /// Set while a scheduler held back a turn because the agent settings
     /// cannot be read, until the daemon's watch finds them readable.
     settings_watch: bool,
-    /// While goal work waits for a permission, the settings file's key as
-    /// it was before the last check of that work read the settings. A
-    /// different key at the watch's tick checks the work again.
-    permission_watch: Option<Option<crate::settings::filesystem::FileKey>>,
+    /// While goal work waits for a permission, what the last check of that
+    /// work read of the settings. A change at the watch's tick checks the
+    /// work again.
+    permission_watch: Option<goals::PermissionWatch>,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
@@ -519,8 +519,9 @@ impl Supervisor {
 
     /// Runs every 500 ms while the settings watch is armed. Once the agent
     /// settings read again, both schedulers run, so the turns they held
-    /// back start. Once the settings file changes while goal work waits for
-    /// a permission, that work is checked again.
+    /// back start. Once the settings file, or the permissions it reads as,
+    /// change while goal work waits for a permission, that work is checked
+    /// again.
     pub async fn watch_settings(&mut self) -> Result<()> {
         if self.settings_watch
             && !matches!(
@@ -532,9 +533,7 @@ impl Supervisor {
             self.notify_agent_scheduler();
             self.goal_wake_at = Some(crate::now_ms());
         }
-        if let Some(baseline) = self.permission_watch
-            && self.coordination.settings_key() != Some(baseline)
-        {
+        if self.permission_settings_changed() {
             self.wake_permission_goals().await?;
         }
         Ok(())

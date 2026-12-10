@@ -737,74 +737,90 @@ done
     fixture.stop().await;
 }
 
-/// The settings watch compares the file with its key from before the wake
-/// check read the settings, so a grant made right after a check that left
-/// goal work blocked, before the watch's first tick, readies it at that
-/// tick. The test runs the check and the tick itself, so no timer decides.
-#[tokio::test]
-async fn a_grant_right_after_a_permission_wake_check_readies_the_work_at_the_next_tick() {
-    let no_shell = AgentPermissions {
-        shell: false,
-        ..AgentPermissions::FULL
-    };
-    let mut fixture = Fixture::with(|paths, config| {
-        crate::SettingsStore::open(&paths.config)
-            .unwrap()
-            .initialize(crate::Settings {
-                agents: AgentSettings {
-                    permissions: no_shell,
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .unwrap();
-        config.agents_from_settings = true;
-    })
-    .await;
-    let CommandResult::Session(session) = fixture
-        .command(Command::CreateSession {
-            id: SessionId::new(),
-            branch_id: BranchId::new(),
-            parent_id: None,
-            cwd: fixture.directory.path().to_str().unwrap().into(),
-            name: "permission watch".into(),
-            environment: None,
-        })
-        .await
-    else {
-        panic!("create_session did not return a session");
-    };
-    let id = CommandId::new();
-    fixture
-        .supervisor
-        .control_goal(GoalRequest {
-            id,
-            session_id: session.id,
-            command: GoalUserCommand::Create {
-                spec: GoalSpec {
-                    objective: "Run the checks.".into(),
-                    criteria: Vec::new(),
-                },
-            },
-        })
-        .await
-        .unwrap();
-    let goal = GoalId(id.0);
-    let blobs = fixture.supervisor.blobs.clone();
-    let status = |blobs: Arc<BlobStore>| {
-        fixture.journal.call(move |store| {
-            Ok(goals::get_goal(store, &blobs, session.id, Some(goal))?
+const NO_SHELL: AgentPermissions = AgentPermissions {
+    shell: false,
+    ..AgentPermissions::FULL
+};
+
+/// Saves `permissions` as the agent permissions in the settings in `config`.
+fn save_permissions(config: &std::path::Path, permissions: AgentPermissions) {
+    let store = crate::SettingsStore::open(config).unwrap();
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.agents.permissions = permissions;
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// A chat with a goal, under saved settings that keep shell commands from
+/// it.
+struct PermissionGoal {
+    fixture: Fixture,
+    session: SessionId,
+    goal: GoalId,
+}
+
+impl PermissionGoal {
+    async fn new() -> Self {
+        let mut fixture = Fixture::with(|paths, config| {
+            crate::SettingsStore::open(&paths.config)
                 .unwrap()
-                .record
-                .checkpoint
-                .status)
+                .initialize(crate::Settings {
+                    agents: AgentSettings {
+                        permissions: NO_SHELL,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            config.agents_from_settings = true;
         })
-    };
-    fixture
-        .journal
-        .call({
-            let blobs = blobs.clone();
-            move |store| {
+        .await;
+        let CommandResult::Session(session) = fixture
+            .command(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: fixture.directory.path().to_str().unwrap().into(),
+                name: "permission watch".into(),
+                environment: None,
+            })
+            .await
+        else {
+            panic!("create_session did not return a session");
+        };
+        let id = CommandId::new();
+        fixture
+            .supervisor
+            .control_goal(GoalRequest {
+                id,
+                session_id: session.id,
+                command: GoalUserCommand::Create {
+                    spec: GoalSpec {
+                        objective: "Run the checks.".into(),
+                        criteria: Vec::new(),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        Self {
+            fixture,
+            session: session.id,
+            goal: GoalId(id.0),
+        }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.fixture.directory.path().join("config")
+    }
+
+    /// Blocks the goal's first work item on shell commands, as a settlement
+    /// would.
+    async fn block(&self) {
+        let (blobs, goal) = (self.fixture.supervisor.blobs.clone(), self.goal);
+        self.fixture
+            .journal
+            .call(move |store| {
                 goals::block_work(
                     store,
                     &blobs,
@@ -814,29 +830,104 @@ async fn a_grant_right_after_a_permission_wake_check_readies_the_work_at_the_nex
                         next_action: "Needs shell commands.".into(),
                     },
                 )
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
+    }
 
+    async fn view(&self) -> GoalView {
+        let (blobs, session, goal) = (
+            self.fixture.supervisor.blobs.clone(),
+            self.session,
+            self.goal,
+        );
+        self.fixture
+            .journal
+            .call(move |store| Ok(goals::get_goal(store, &blobs, session, Some(goal))?.unwrap()))
+            .await
+            .unwrap()
+    }
+
+    async fn status(&self) -> GoalStatusKind {
+        self.view().await.record.checkpoint.status
+    }
+
+    fn watching(&self) -> bool {
+        self.fixture.supervisor.watching_settings()
+    }
+
+    async fn tick(&mut self) {
+        self.fixture.supervisor.watch_settings().await.unwrap();
+    }
+}
+
+/// A grant saved right after the wake check read the settings, which the
+/// check does not see, readies the work at the watch's next tick: the file's
+/// key differs from the one read before the check, and the permissions it
+/// reads as differ from those the check read. The test saves it there and
+/// runs the check and the tick itself, so no timer decides.
+#[tokio::test]
+async fn a_grant_right_after_a_permission_wake_check_read_the_settings_readies_the_work_at_the_next_tick()
+ {
+    let mut goal = PermissionGoal::new().await;
+    goal.block().await;
     // The check after a settlement leaves the work waiting and arms the
     // watch, which a tick without a change leaves armed.
-    fixture.supervisor.wake_permission_goals().await.unwrap();
-    assert!(fixture.supervisor.watching_settings());
-    fixture.supervisor.watch_settings().await.unwrap();
-    assert!(fixture.supervisor.watching_settings());
-    assert_eq!(
-        status(blobs.clone()).await.unwrap(),
-        GoalStatusKind::Blocked
-    );
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    assert!(goal.watching());
+    goal.tick().await;
+    assert!(goal.watching());
+    assert_eq!(goal.status().await, GoalStatusKind::Blocked);
 
-    let store = crate::SettingsStore::open(fixture.directory.path().join("config")).unwrap();
-    let snapshot = store.load().unwrap();
-    let mut settings = snapshot.settings;
-    settings.agents.permissions = AgentPermissions::FULL;
-    store.update(&snapshot.stamp, settings).unwrap();
-    fixture.supervisor.watch_settings().await.unwrap();
-    assert_eq!(status(blobs).await.unwrap(), GoalStatusKind::Running);
-    assert!(!fixture.supervisor.watching_settings());
-    assert!(fixture.supervisor.goal_wake_at.is_some());
+    let config = goal.config();
+    goal.fixture
+        .supervisor
+        .check_permission_goals(|| save_permissions(&config, AgentPermissions::FULL))
+        .await
+        .unwrap();
+    assert_eq!(
+        goal.status().await,
+        GoalStatusKind::Blocked,
+        "the check read the settings before the grant"
+    );
+    assert!(goal.watching());
+    goal.tick().await;
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+    assert!(!goal.watching());
+    assert!(goal.fixture.supervisor.goal_wake_at.is_some());
+}
+
+/// Removing the settings file brings back the defaults, full access, once
+/// it has been gone for a second. The file's key changes only when it goes,
+/// so the watch also compares the permissions the settings read as.
+#[tokio::test]
+async fn removing_the_settings_file_readies_the_work_once_the_defaults_apply() {
+    let mut goal = PermissionGoal::new().await;
+    goal.block().await;
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    let removed = std::time::Instant::now();
+    std::fs::remove_file(goal.config().join("settings.toml")).unwrap();
+    goal.tick().await;
+    if removed.elapsed() < Duration::from_millis(900) {
+        // An editor that renames the file away writes it again in less.
+        assert_eq!(goal.status().await, GoalStatusKind::Blocked);
+        assert!(goal.watching());
+    }
+    timeout(Duration::from_secs(5), async {
+        while goal.status().await != GoalStatusKind::Running {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            goal.tick().await;
+        }
+    })
+    .await
+    .expect("the defaults ready the work");
+    assert!(!goal.watching());
 }
