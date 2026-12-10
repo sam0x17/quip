@@ -12,6 +12,7 @@ mod daemon_cli;
 mod diagnostics;
 mod doctor_cli;
 mod engine_cli;
+mod env_cli;
 mod exit;
 mod export_cli;
 mod extension_cli;
@@ -250,6 +251,11 @@ enum Action {
     Session {
         #[command(subcommand)]
         command: SessionAction,
+    },
+    /// Manage the private environment snapshots that chats run with.
+    Env {
+        #[command(subcommand)]
+        command: env_cli::EnvAction,
     },
     /// Manage persistent goals in a session.
     Goal(goal_cli::GoalArgs),
@@ -609,6 +615,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command).await?,
+        Action::Env { command } => env_cli::run(&paths, command).await?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -662,6 +669,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Goal(_)
                 | Action::Agents(_)
                 | Action::Migration { .. }
+                | Action::Env { .. }
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate

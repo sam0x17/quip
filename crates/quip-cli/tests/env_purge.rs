@@ -1,0 +1,252 @@
+//! `quip env purge` through a journal-only daemon and offline, with the
+//! snapshot files aged by hand.
+
+use quip_types::*;
+use std::{
+    fs,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::{Path, PathBuf},
+    process::{Child, Command as Process, Output, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+/// macOS adds `__CF_USER_TEXT_ENCODING` to a process's environment when it
+/// is missing, so it is set here on every platform.
+const BASE: [(&str, &str); 4] = [
+    ("HOME", "/nonexistent-home"),
+    ("PATH", "/usr/bin:/bin"),
+    ("SHELL", "/bin/sh"),
+    ("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0"),
+];
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("quip-env-purge-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["state", "work"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        fs::set_permissions(root.path().join("state"), fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        fs::canonicalize(self.root.path().join(name)).unwrap()
+    }
+
+    fn quip(&self, arguments: &[&str]) -> Output {
+        Process::new(env!("CARGO_BIN_EXE_quip"))
+            .env_clear()
+            .envs(BASE)
+            .arg("--state-dir")
+            .arg(self.path("state"))
+            .arg("--config-dir")
+            .arg(self.root.path().join("config"))
+            .args(arguments)
+            .current_dir(self.path("work"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn daemon(&self) -> Daemon {
+        let mut daemon = Daemon(
+            Process::new(env!("CARGO_BIN_EXE_quip"))
+                .env_clear()
+                .envs(BASE)
+                .arg("--state-dir")
+                .arg(self.path("state"))
+                .arg("--config-dir")
+                .arg(self.root.path().join("config"))
+                .args(["daemon", "run"])
+                .current_dir(self.path("work"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let socket = self.path("state").join("daemon.sock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(&socket).is_err() {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "daemon exited before binding"
+            );
+            assert!(Instant::now() < deadline, "daemon socket did not appear");
+            thread::sleep(Duration::from_millis(20));
+        }
+        daemon
+    }
+
+    fn snapshot(&self, id: EnvironmentId) -> PathBuf {
+        self.path("state")
+            .join("environments")
+            .join(format!("{id}.json"))
+    }
+
+    /// A private file in the snapshot directory, as a client that captured
+    /// an environment and never sent its command would leave.
+    fn stray(&self) -> EnvironmentId {
+        let id = EnvironmentId::new();
+        fs::write(self.snapshot(id), b"{}").unwrap();
+        fs::set_permissions(self.snapshot(id), fs::Permissions::from_mode(0o600)).unwrap();
+        id
+    }
+
+    fn create(&self) -> Session {
+        let work = self.path("work");
+        let output = self.quip(&["session", "new", "--cwd", work.to_str().unwrap()]);
+        match result(&output) {
+            ServerResult::Command(outcome) => match outcome.result {
+                CommandResult::Session(session) => session,
+                other => panic!("expected a chat, got {other:?}"),
+            },
+            other => panic!("expected a receipt, got {other:?}"),
+        }
+    }
+}
+
+fn result(output: &Output) -> ServerResult {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn report(output: &Output) -> PurgeReport {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn refused(output: &Output, code: i32, message: &str) {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(stderr.contains(message), "{stderr}");
+}
+
+fn age(path: &Path, by: Duration) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - by)
+        .unwrap();
+}
+
+const TWO_HOURS: Duration = Duration::from_secs(2 * 3600);
+
+#[test]
+fn env_purge_deletes_unnamed_snapshots_through_the_daemon_and_offline() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon();
+    let chat = fixture.create();
+    let deleted = fixture.create();
+    let id = deleted.id.to_string();
+    assert!(fixture.quip(&["session", "archive", &id]).status.success());
+    // A refresh leaves the chat's previous snapshot named by no chat.
+    let refreshed = fixture.create();
+    let previous = refreshed.environment.unwrap();
+    let output = fixture.quip(&["session", "refresh-env", &refreshed.id.to_string()]);
+    let ServerResult::Command(outcome) = result(&output) else {
+        panic!("expected a receipt: {output:?}");
+    };
+    let CommandResult::EnvironmentBound { session, .. } = outcome.result else {
+        panic!("expected a binding");
+    };
+    let current = session.environment.unwrap();
+    let named = [
+        chat.environment.unwrap(),
+        deleted.environment.unwrap(),
+        current,
+    ];
+    let stray = fixture.stray();
+    for id in named.iter().copied().chain([previous, stray]) {
+        age(&fixture.snapshot(id), TWO_HOURS);
+    }
+    let mut stale = vec![previous, stray];
+    stale.sort();
+
+    // Too short a grace period is a usage error, before the daemon is asked.
+    let output = fixture.quip(&["env", "purge", "--older-than", "4m"]);
+    refused(&output, 2, "must be at least 5m");
+    // A dry run changes nothing.
+    let output = fixture.quip(&["env", "purge", "--dry-run"]);
+    assert_eq!(
+        report(&output),
+        PurgeReport {
+            dry_run: true,
+            deleted: stale.clone(),
+            kept_referenced: 3,
+            ..PurgeReport::default()
+        }
+    );
+    assert!(stale.iter().all(|id| fixture.snapshot(*id).exists()));
+    // Two hours is not older than three.
+    let output = fixture.quip(&["env", "purge", "--older-than", "3h"]);
+    assert_eq!(
+        report(&output),
+        PurgeReport {
+            kept_referenced: 3,
+            kept_recent: 2,
+            ..PurgeReport::default()
+        }
+    );
+    let output = fixture.quip(&["env", "purge"]);
+    assert_eq!(
+        report(&output),
+        PurgeReport {
+            deleted: stale.clone(),
+            kept_referenced: 3,
+            ..PurgeReport::default()
+        }
+    );
+    assert!(stale.iter().all(|id| !fixture.snapshot(*id).exists()));
+    assert!(named.iter().all(|id| fixture.snapshot(*id).exists()));
+
+    // Offline is refused while the daemon runs, and purges once it is gone,
+    // here after it was killed with its journal's last writes in the log.
+    let leftover = fixture.stray();
+    age(&fixture.snapshot(leftover), TWO_HOURS);
+    let output = fixture.quip(&["env", "purge", "--offline"]);
+    refused(&output, 1, "purge without --offline");
+    assert!(fixture.snapshot(leftover).exists());
+    drop(daemon);
+    let output = fixture.quip(&["env", "purge"]);
+    refused(&output, 8, "run `quip env purge --offline`");
+    let output = fixture.quip(&["env", "purge", "--offline", "--dry-run"]);
+    assert_eq!(
+        report(&output),
+        PurgeReport {
+            dry_run: true,
+            deleted: vec![leftover],
+            kept_referenced: 3,
+            ..PurgeReport::default()
+        }
+    );
+    let output = fixture.quip(&["env", "purge", "--offline"]);
+    assert_eq!(report(&output).deleted, [leftover]);
+    assert!(!fixture.snapshot(leftover).exists());
+    assert!(named.iter().all(|id| fixture.snapshot(*id).exists()));
+
+    // The daemon starts again on the journal the offline purge read.
+    let _daemon = fixture.daemon();
+    let output = fixture.quip(&["session", "show", &chat.id.to_string()]);
+    assert!(matches!(result(&output), ServerResult::Session(_)));
+}
