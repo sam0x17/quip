@@ -158,6 +158,30 @@ jobs:
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})
           PY
+      - name: Fault injection stays out of ordinary builds
+        run: |
+          # Without --all-features this builds quip-types alone, without the
+          # feature, and runs its feature-off tests.
+          cargo test -p quip-types --locked
+          python3 - <<'PY'
+          import subprocess
+
+          # Normal and build edges are what cargo build and cargo install
+          # resolve; development dependencies, which enable the feature for
+          # tests, are left out.
+          for scope in (["-p", "quip-cli"], ["--workspace"]):
+              output = subprocess.check_output([
+                  "cargo", "tree", *scope, "--edges", "normal,build", "--invert", "quip-types",
+                  "--prefix", "none", "--format", "{p} features=[{f}]", "--locked", "--color", "never",
+              ], text=True)
+              rows = output.splitlines()
+              if not rows or rows[0].split()[0] != "quip-types":
+                  raise SystemExit(f"{scope}: dependency tree is missing quip-types")
+              for row in rows:
+                  if row.split()[0] == "quip-types" and "fault-injection" in row:
+                      raise SystemExit(f"{scope}: an ordinary build enables fault injection: {row}")
+              print(f"{' '.join(scope)}: quip-types is built without fault-injection")
+          PY
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
         run: |
