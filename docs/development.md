@@ -84,15 +84,21 @@ compaction on or off, a reserve and a recent tail. A configured reserve stays
 between the output limit and a quarter of the window, so compaction never
 starts below three quarters of it, and a configured recent tail between one
 token and a sixteenth of the window. Both are applied again when a chat ceiling
-or the window a tokenizer reports lowers the window. When a configured reserve
-leaves no room below the trigger for the system prompt, the tool schemas and a
-summary, but the automatic reserve would, that request uses the automatic one.
-With automatic compaction off, a request over the trigger is sent as it is, as
-in Pi. A request that would need compaction to fit blocks instead: a token
-count or generation that reports the context over capacity, a request over a
-size limit, or an estimate that leaves no room for the output. The run stops
-with "Context exceeds the model's capacity and auto-compaction is off. Run
-/compact, or turn on Auto-compact in /pi-settings." `/compact` still works. The
+or the window a tokenizer reports lowers the window. When a configured reserve,
+larger than the automatic one, leaves no room below the trigger for the system
+prompt, the tool schemas and a summary, that request uses the automatic
+reserve, so it runs, compacts or fails as it would without the setting. A chat
+ceiling too small for the system prompt and tool schemas is judged the same
+way, and the larger ceiling it names is the smallest that holds them under the
+configured reserve. With automatic compaction off, a request over the trigger
+is sent as it is, as in Pi. A request that would need compaction to fit blocks
+instead: a token count or generation that reports the context over capacity, a
+request over a size limit that compaction would clear, or an estimate that
+leaves no room for the output. The run stops with "Context exceeds the model's
+capacity and auto-compaction is off. Run /compact, or turn on Auto-compact in
+/pi-settings." Compaction keeps the newest message or tool group, so a request
+whose newest message exceeds a size limit on its own blocks with that limit
+instead, as it does after automatic compaction. `/compact` still works. The
 daemon does not pass these settings to the executor yet, so every chat still
 compacts automatically with automatic budgets.
 
