@@ -2371,8 +2371,8 @@ cargo package --workspace --list --locked --allow-dirty
 Packages leave out the integration tests that need the workspace: those that
 read the shared `fixtures/` directory or build the example extension. Each such
 test file has a `!tests/...` entry in its crate's `include` list, and Cargo drops
-its target from the packaged manifest. Add one when a new integration test reads
-outside its crate. A unit test that reads a shared fixture returns early when
+its target from the packaged manifest with an "ignoring test" warning. Add one
+when a new integration test reads outside its crate. A unit test that reads a shared fixture returns early when
 the fixture is missing outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
@@ -2396,8 +2396,7 @@ published archive and runs its tests with all features against the registry.
 Finally it installs `quip-cli` from the registry, checks its version and
 verifies that `quip path` reports the supplied state and config directories.
 The script removes the temporary directory on exit. It builds and tests every
-crate from scratch, so it takes about as long as a cold CI run; set `TMPDIR` to
-put the build on another disk.
+crate from scratch in that directory; set `TMPDIR` to put it on another disk.
 
 ## Fixtures and live qualification
 

@@ -113,7 +113,9 @@ it builds against the published `quip-tools` SDK like any other extension.
    archive and installs `quip-cli` from a temporary local registry. The dry run
    packages each crate, builds its library and binaries (not its tests) against
    the packages before it, and stops short of uploading. Fix any warning, such
-   as a yanked dependency in `Cargo.lock`, before going on.
+   as a yanked dependency in `Cargo.lock`, before going on. The exception is
+   Cargo's "ignoring test ... is not included in the published package" for
+   each test that a crate's `include` list leaves out.
 
 4. **Publish.**
 
