@@ -61,11 +61,9 @@ const BACKGROUNDS: [(&str, (u16, u16), &[&str]); 5] = [
         (120, 40),
         &["toolSuccessBg", "customMessageBg"],
     ),
-    (
-        "04-finished",
-        (80, 24),
-        &["toolSuccessBg", "customMessageBg"],
-    ),
+    // The spawn and the wait are agent rows, so the bottom of the short
+    // screen has no tool box.
+    ("04-finished", (80, 24), &["customMessageBg"]),
     (
         "04-finished",
         (120, 160),
@@ -184,6 +182,12 @@ impl Fixture {
         .collect()
     }
 
+    /// The names the worker sends with `nodes`: the child's, from the spawn
+    /// in the root's window.
+    fn names(nodes: &[ConversationNode]) -> crate::transcript::AgentNames {
+        crate::transcript::names_in(nodes).0
+    }
+
     /// Shortly after the last node, so every age in the picker reads `now`.
     fn now_ms(&self) -> u64 {
         self.root
@@ -293,6 +297,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             nodes: nodes.to_vec(),
             run: None,
             summaries: Fixture::summaries(nodes),
+            names: Fixture::names(nodes),
         });
         // The worker reads the branch from the chat's directory.
         self.app.git_branch = Some("main".into());
@@ -306,6 +311,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             nodes: nodes.to_vec(),
             older: false,
             summaries: Fixture::summaries(nodes),
+            names: Fixture::names(nodes),
         });
     }
 

@@ -169,6 +169,8 @@ pub(crate) enum Update {
         run: Option<Run>,
         /// Every display fact known for the calls in `nodes`.
         summaries: Vec<ToolSummary>,
+        /// The names spawns in `nodes` gave the agents they started.
+        names: crate::transcript::AgentNames,
     },
     History {
         branch: Branch,
@@ -176,6 +178,8 @@ pub(crate) enum Update {
         older: bool,
         /// Every display fact known for the calls in `nodes`.
         summaries: Vec<ToolSummary>,
+        /// The names spawns in `nodes` gave the agents they started.
+        names: crate::transcript::AgentNames,
     },
     /// Display facts that changed for calls already painted.
     ToolSummaries(Vec<ToolSummary>),
@@ -1306,11 +1310,13 @@ impl Worker {
                     } else {
                         self.viewing_older = true;
                         let summaries = self.summaries_for(branch.session_id, &nodes).await;
+                        let (names, _) = crate::transcript::names_in(&nodes);
                         self.emit(Update::History {
                             branch,
                             nodes,
                             older: true,
                             summaries,
+                            names,
                         })
                         .await;
                     }
@@ -1654,6 +1660,7 @@ impl Worker {
         self.viewing_older = false;
         self.refresh_runs().await?;
         let summaries = self.summaries_for(id, &nodes).await;
+        let (names, _) = crate::transcript::names_in(&nodes);
         self.pending_attach = None;
         self.emit(Update::Attached {
             ephemeral,
@@ -1662,6 +1669,7 @@ impl Worker {
             nodes,
             run: self.run.clone(),
             summaries,
+            names,
         })
         .await;
         self.chat_model_state = None;
@@ -1843,11 +1851,13 @@ impl Worker {
             if !self.viewing_older {
                 let nodes = self.history(branch.id, None).await?;
                 let summaries = self.summaries_for(session.id, &nodes).await;
+                let (names, _) = crate::transcript::names_in(&nodes);
                 self.emit(Update::History {
                     branch: branch.clone(),
                     nodes,
                     older: false,
                     summaries,
+                    names,
                 })
                 .await;
             }

@@ -1,0 +1,40 @@
+ agent_wait Tester
+
+ Waits for Tester to finish
+ The turn ended; Quip wakes it when Tester finishes
+
+
+
+ agent_wait answer to question fe94f82a
+
+ Waits for the answer to question fe94f82a
+ The answer had already arrived
+
+
+
+ agent_interrupt Reviewer
+
+ Pauses Reviewer and stops its active turn
+ Reviewer is paused
+
+
+
+ agent_follow_up Reviewer
+
+ Objective: Now review the rollback script.
+ Sent to Reviewer · mail f612c926
+
+
+
+ agent_follow_up Tester
+
+ Sent to Tester · mail 755d453b
+
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high

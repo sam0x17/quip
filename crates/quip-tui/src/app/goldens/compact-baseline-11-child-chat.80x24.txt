@@ -1,3 +1,6 @@
+
+ ▟▀▀▙  v<version>
+ ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+
  Press ctrl+o to show full startup help and loaded resources.
 
  Quip can explain its own features and look up its docs. Ask it how to use or ex
@@ -6,16 +9,13 @@
 
  Starting the survey.
 
-
- agent_send
-
- [{"id":"01a25f01-0587-7233-9319-a471ccd4089a","correlation_id":"01a25f01-0587-
- 7233-9319-a471ccd4089a","origin":"agent"},1]
-
-
+ ⏺ Sent agent 60ca5b12 an update: Started: reading notes.txt now.
  Read notes.txt
 
  The fixture value is 42.
+
+
+
 
 ────────────────────────────────────────────────────────────────────────────────
 

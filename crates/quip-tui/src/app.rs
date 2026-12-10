@@ -865,6 +865,7 @@ impl App {
                 nodes,
                 run,
                 summaries,
+                names,
             } => {
                 if (self.ephemeral || ephemeral)
                     && self
@@ -924,6 +925,7 @@ impl App {
                 self.input_queue = None;
                 self.goal = None;
                 self.agent = None;
+                self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
                 self.preview = None;
@@ -939,6 +941,7 @@ impl App {
                 nodes,
                 older,
                 summaries,
+                names,
             } => {
                 // New nodes on the live branch leave a scrolled or held view
                 // where it is, as in Pi. Another branch or history page
@@ -967,6 +970,7 @@ impl App {
                         && !nodes.iter().any(|node| node.id.0 == record.request.id.0)
                 });
                 self.branch = Some(branch);
+                self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
                 self.older = older;
@@ -2075,6 +2079,7 @@ mod tests {
             nodes: Vec::new(),
             run: None,
             summaries: Vec::new(),
+            names: Default::default(),
         });
         app
     }
@@ -2822,6 +2827,7 @@ mod tests {
             nodes: vec![node],
             older: false,
             summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.shells.is_empty());
         app.update(Update::Shell(Box::new(record.clone())));
@@ -2855,6 +2861,7 @@ mod tests {
             nodes: Vec::new(),
             older: false,
             summaries,
+            names: Default::default(),
         };
         app.update(history(vec![
             summary("a", ToolState::Settled),
@@ -2926,6 +2933,7 @@ mod tests {
                 nodes: vec![node.clone()],
                 run: None,
                 summaries: vec![summary.clone()],
+                names: Default::default(),
             });
             let shown = drawn_screen(&mut app, 200, 24);
             assert!(shown.contains("Outcome unknown."), "{shown}");
@@ -2949,6 +2957,7 @@ mod tests {
             nodes: Vec::new(),
             run: None,
             summaries: Vec::new(),
+            names: Default::default(),
         });
         assert_eq!(app.editor.text(), "edited draft");
     }
@@ -3889,6 +3898,7 @@ mod tests {
             nodes,
             older: false,
             summaries: Vec::new(),
+            names: Default::default(),
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -4352,6 +4362,7 @@ mod tests {
             nodes: nodes.clone(),
             older: false,
             summaries: Vec::new(),
+            names: Default::default(),
         });
         redraw(&mut app, &mut terminal);
         assert_eq!((app.scroll.top(), app.scroll.following()), (80, false));
@@ -4361,6 +4372,7 @@ mod tests {
             nodes: nodes[..4].to_vec(),
             older: true,
             summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.scroll.following());
         app.scroll.scroll_by(-1);
@@ -4369,6 +4381,7 @@ mod tests {
             nodes,
             older: false,
             summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.scroll.following());
     }

@@ -1654,8 +1654,8 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
     assert!(transcript.live_calls().is_empty());
 }
 
-/// With the kind's switch off, under Ctrl+O, for agent tools, and once no
-/// run is live, a call that has not settled is Pi's pending box.
+/// With the kind's switch off, under Ctrl+O, and once no run is live, a
+/// call that has not settled is Pi's pending box.
 #[test]
 fn a_running_call_is_pi_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     let chat = running();
@@ -1687,22 +1687,6 @@ fn a_running_call_is_pi_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     let rows = shown(&mut transcript, 80, "Thinking...");
     assert_eq!(rows[rows.len() - 1..], pending[..1], "{rows:#?}");
     assert_eq!(transcript.live_row(), None);
-
-    // Agent tools keep Pi's box until their rows land (T4).
-    let mut chat = Chat::default();
-    chat.user("Wait for the reviewer.").assistant(vec![call(
-        "w1",
-        "agent_wait",
-        serde_json::json!({ "agent": "reviewer" }),
-    )]);
-    let mut transcript = chat.transcript(Appearance::default());
-    transcript.set_live(true);
-    let rows = shown_live(&mut transcript, 80, "Wait for", Duration::from_secs(3));
-    assert!(
-        rows.iter().any(|row| row.starts_with(" agent_wait")),
-        "{rows:#?}"
-    );
-    assert!(!rows.iter().any(|row| row.contains('⠋')), "{rows:#?}");
 }
 
 /// Each kind's verb in the present tense with its target; edits and

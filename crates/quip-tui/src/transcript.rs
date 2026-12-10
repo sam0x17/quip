@@ -1,5 +1,6 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
+mod agent;
 mod compact;
 mod diff;
 mod group;
@@ -12,8 +13,7 @@ use crate::markdown::{MarkdownOptions, render_markdown};
 
 use group::CallView;
 use quip_types::{
-    AgentMailOrigin, Collapse, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
-    TextBlobKind, ToolSummary,
+    Collapse, ContentBlock, ConversationNode, NodeId, NodePayload, Role, TextBlobKind, ToolSummary,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -27,6 +27,7 @@ use std::{
 };
 use tool::{BoxState, call_details, render_tool, tool_argument_preview};
 
+pub(crate) use agent::{AgentNames, names_in};
 pub(crate) use diff::{DiffView, EditFile};
 pub(crate) use group::Live;
 use unicode_segmentation::UnicodeSegmentation;
@@ -146,6 +147,8 @@ pub(crate) enum Item {
     Skill { node: NodeId, section: usize },
     /// A compaction or branch-summary card.
     Card(NodeId),
+    /// The `item`th message of a mail node: its row, or its card.
+    Mail { node: NodeId, item: usize },
 }
 
 impl Item {
@@ -155,7 +158,8 @@ impl Item {
             Self::Row { node, .. }
             | Self::Thinking { node, .. }
             | Self::Skill { node, .. }
-            | Self::Card(node) => Some(*node),
+            | Self::Card(node)
+            | Self::Mail { node, .. } => Some(*node),
         }
     }
 }
@@ -202,6 +206,8 @@ struct ToolPreview {
     range: String,
     /// What the call acts on, named as every view names it (`tool_target`).
     target: Option<String>,
+    /// What an agent tool's arguments say.
+    agent: Option<Box<agent::AgentCall>>,
 }
 
 enum EntryKind {
@@ -217,8 +223,12 @@ enum EntryKind {
         /// A failed result's last non-blank output line, which a failed
         /// command's `⎿` line shows.
         last_line: Option<String>,
+        /// What an agent tool's result recorded.
+        receipt: Option<Box<agent::Receipt>>,
     },
     Shell(shell::Card),
+    /// Delivered agent mail, one message per row or card.
+    Mail(Vec<agent::MailView>),
 }
 
 struct Entry {
@@ -226,6 +236,9 @@ struct Entry {
     kind: EntryKind,
     sections: Vec<Section>,
     bytes: usize,
+    /// The model that wrote an assistant message, which an agent it starts
+    /// on another model is compared with.
+    model: Option<String>,
 }
 
 struct Notice {
@@ -284,6 +297,8 @@ pub(crate) struct Transcript {
     cached_live: Option<usize>,
     /// Those calls as the last `live_rows` call drew them.
     overlay: Overlay,
+    /// The names of the chat's parent and child agents.
+    names: AgentNames,
 }
 
 /// The live calls as last drawn into the rows: where, how many rows, and
@@ -323,6 +338,7 @@ impl Default for Transcript {
             live: false,
             cached_live: None,
             overlay: Overlay::default(),
+            names: AgentNames::new(),
         }
     }
 }
@@ -465,6 +481,20 @@ impl Transcript {
         }
     }
 
+    /// Set the names agent rows and mail rows give the chat's parent and
+    /// child agents. Rows already drawn with other names are drawn again.
+    pub(crate) fn set_agent_names(&mut self, names: &AgentNames) {
+        let names: AgentNames = names
+            .iter()
+            .map(|(id, name)| (*id, fragment_of(name, 64)))
+            .collect();
+        if self.names != names {
+            self.names = names;
+            self.cache.forget();
+            self.cached_width = None;
+        }
+    }
+
     /// Set whether the attached chat is ephemeral.
     pub(crate) fn set_ephemeral(&mut self, ephemeral: bool) {
         if self.ephemeral != ephemeral {
@@ -592,11 +622,16 @@ impl Transcript {
         } else {
             arguments
         };
+        let agent = parsed
+            .as_ref()
+            .and_then(|json| agent::AgentCall::parse(&name, json))
+            .map(Box::new);
         let preview = ToolPreview {
             id: None,
             detail,
             range,
             target,
+            agent,
         };
         let call = CallView {
             name: &name,
@@ -604,6 +639,8 @@ impl Transcript {
             args: &arguments,
             result: None,
             summary: None,
+            names: &self.names,
+            spawner: None,
         };
         let row = self.live_call(
             &mut rows,
@@ -1029,6 +1066,7 @@ impl Entry {
                     detail: id.as_deref().map(fragment).unwrap_or_default(),
                     range: String::new(),
                     target: None,
+                    agent: None,
                 };
                 let call = CallView {
                     name: "Tool result",
@@ -1036,6 +1074,8 @@ impl Entry {
                     args: "",
                     result: Some(self),
                     summary: None,
+                    names: &AgentNames::new(),
+                    spawner: None,
                 };
                 let state = BoxState {
                     expanded: display.tools,
@@ -1044,6 +1084,8 @@ impl Entry {
                 render_tool(rows, width, &call, &state);
             }
             EntryKind::Shell(card) => card.render(rows, width, display.tools, ' '),
+            // Each message is a piece of its own.
+            EntryKind::Mail(_) => {}
         }
     }
 }
@@ -1523,10 +1565,13 @@ impl Builder {
                                 <= self.remaining()
                         })
                         .filter(|_| !interrupted);
+                    let agent = agent::AgentCall::parse(&name, arguments)
+                        .filter(|agent| agent.bytes() + 256 <= self.remaining());
                     self.bytes += id.as_ref().map_or(0, String::len)
                         + detail.len()
                         + range.len()
-                        + target.as_ref().map_or(0, String::len);
+                        + target.as_ref().map_or(0, String::len)
+                        + agent.as_ref().map_or(0, agent::AgentCall::bytes);
                     let (title, kind) = if interrupted {
                         (format!("Unexecuted tool fragment: {name}"), Kind::Plain)
                     } else {
@@ -1537,6 +1582,7 @@ impl Builder {
                                 detail,
                                 range,
                                 target,
+                                agent: agent.map(Box::new),
                             }),
                         )
                     };
@@ -1613,6 +1659,7 @@ impl Builder {
             kind,
             sections: self.sections,
             bytes: self.bytes,
+            model: None,
         }
     }
 }
@@ -1620,6 +1667,7 @@ impl Builder {
 fn preview(node: &ConversationNode) -> Entry {
     let mut builder = Builder::new();
     let mut kind = EntryKind::Diagnostic;
+    let mut model = None;
     match &node.payload {
         NodePayload::Message(message) => match message.role {
             Role::User => {
@@ -1628,6 +1676,8 @@ fn preview(node: &ConversationNode) -> Entry {
             }
             Role::Assistant => {
                 kind = EntryKind::Assistant;
+                model = message.model.as_deref().map(fragment);
+                builder.bytes += model.as_ref().map_or(0, String::len);
                 builder.content(&message.content, true, Color::Reset, false);
             }
             Role::Tool => {
@@ -1637,12 +1687,18 @@ fn preview(node: &ConversationNode) -> Entry {
                 let last_line = failed
                     .then(|| last_output_line(&message.content[1..]))
                     .flatten();
-                builder.bytes +=
-                    id.as_ref().map_or(0, String::len) + last_line.as_ref().map_or(0, String::len);
+                let receipt = (!failed)
+                    .then(|| agent::Receipt::parse(&message.content))
+                    .flatten()
+                    .filter(|receipt| receipt.bytes() <= MAX_NODE_BYTES / 2);
+                builder.bytes += id.as_ref().map_or(0, String::len)
+                    + last_line.as_ref().map_or(0, String::len)
+                    + receipt.as_ref().map_or(0, agent::Receipt::bytes);
                 kind = EntryKind::Tool {
                     id,
                     failed,
                     last_line,
+                    receipt: receipt.map(Box::new),
                 };
                 builder.content(
                     &message.content[usize::from(failed)..],
@@ -1710,34 +1766,9 @@ fn preview(node: &ConversationNode) -> Entry {
             }
         }
         NodePayload::AgentMail { items } => {
-            kind = EntryKind::Custom { collapsed: None };
-            builder.section("Agent activity", "", Kind::Plain, Color::Magenta);
-            for item in items.iter().take(MAX_BLOCKS) {
-                if builder.remaining() < 64 || builder.scan_remaining == 0 {
-                    builder.omitted = true;
-                    break;
-                }
-                let mail = &item.item.mail;
-                let origin = match item.context.as_ref().map(|context| context.origin) {
-                    Some(AgentMailOrigin::Agent) => "Agent",
-                    Some(AgentMailOrigin::User) => "User",
-                    None => "Legacy",
-                };
-                let mail_kind = match mail.kind {
-                    MailKind::Update => "update",
-                    MailKind::Question => "question",
-                    MailKind::Answer => "answer",
-                    MailKind::Redirect => "redirect",
-                    MailKind::Result => "result",
-                };
-                builder.section(
-                    &format!("{origin} {mail_kind} from {}", mail.from),
-                    &mail.body,
-                    Kind::Markdown,
-                    Color::Reset,
-                );
-            }
-            builder.omitted |= items.len() > MAX_BLOCKS;
+            let (views, bytes) = agent::MailView::of(items, builder.remaining(), MAX_BLOCKS);
+            builder.bytes += bytes;
+            kind = EntryKind::Mail(views);
         }
         NodePayload::ImportedMetadata(_) => {}
         NodePayload::ImportedOpaque { source_format, .. } => builder.section(
@@ -1750,7 +1781,9 @@ fn preview(node: &ConversationNode) -> Entry {
             Color::DarkGray,
         ),
     }
-    builder.finish(node.id, kind)
+    let mut entry = builder.finish(node.id, kind);
+    entry.model = model;
+    entry
 }
 
 fn fragment(text: &str) -> String {
@@ -1959,8 +1992,8 @@ fn json_preview(value: &serde_json::Value, limit: usize) -> (String, bool) {
 mod tests {
     use super::*;
     use quip_types::{
-        AgentInboxItem, AgentMail, AgentMailContext, BlobRef, BranchId, MailId, MailItem, Message,
-        RunId, SessionId, SystemPatch,
+        AgentInboxItem, AgentMail, AgentMailContext, AgentMailOrigin, BlobRef, BranchId, MailId,
+        MailItem, MailKind, Message, RunId, SessionId, SystemPatch,
     };
 
     fn node(payload: NodePayload) -> ConversationNode {
@@ -2436,7 +2469,9 @@ mod tests {
                 }),
             }
         };
+        // With `mail` off, as in the Pi preset, each message is its card.
         let mut transcript = Transcript::new();
+        transcript.set_collapse(Collapse::none());
         transcript.append(&node(NodePayload::AgentMail {
             items: vec![
                 mail(
@@ -2450,15 +2485,17 @@ mod tests {
             ],
         }));
         assert!(matches!(
-            transcript.entries[0].kind,
-            EntryKind::Custom { collapsed: None }
+            &transcript.entries[0].kind,
+            EntryKind::Mail(items) if items.len() == 3
         ));
 
         let output = lines(&mut transcript, 120);
-        assert!(output.contains("Agent activity"));
+        assert_eq!(output.matches("Agent activity").count(), 3);
+        // An agent the client has no name for is its short ID.
         for label in ["Agent question", "User answer", "Legacy update"] {
-            assert!(output.contains(&format!("{label} from {sender}")));
+            assert!(output.contains(&format!("{label} from agent {}", agent::short(sender))));
         }
+        assert!(!output.contains(&sender.to_string()));
         assert!(output.contains("Can we use UTF-8?"));
         assert!(output.contains("Earlier correspondence."));
         assert!(!output.contains("hidden title"));

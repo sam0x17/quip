@@ -1,0 +1,23 @@
+cursor hidden
+0 1..40 fg=#7f7f7f
+1 1..40 fg=#7f7f7f
+2 1..12 fg=#7f7f7f
+5 0..40 bg=#19294c
+6 0..40 bg=#19294c
+7 0..40 bg=#19294c
+11 1..3 fg=#7f7f7f
+11 3..4 fg=#9d9d9d bold
+11 4..39 fg=#9d9d9d
+12 1..4 fg=#9d9d9d
+12 4..6 fg=#7f7f7f
+12 6..14 fg=#9d9d9d bold
+12 14..39 fg=#9d9d9d
+13 1..4 fg=#9d9d9d
+13 4..6 fg=#7f7f7f
+13 6..12 fg=#9d9d9d bold
+13 12..39 fg=#9d9d9d
+15 0..40 fg=#d51dd4
+16 0..1 reversed
+17 0..40 fg=#d51dd4
+18 0..40 fg=#7f7f7f
+19 0..40 fg=#7f7f7f

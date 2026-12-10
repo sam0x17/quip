@@ -1,7 +1,7 @@
- Agent update from 01a25f01-02d1-75ee-9307-63c8e4d97d61
-
- Started: reading notes.txt now.
-
+ ⏺ Surveyor(Survey notes.txt and report the fixture value.)
+   ⎿  Started in the background · /agents to manage
+ ⏺ Wait for Surveyor
+ ⏺ Surveyor: Started: reading notes.txt now.
 
  Thinking...
 

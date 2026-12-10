@@ -178,6 +178,7 @@ fn attached(count: usize) -> App {
         nodes: nodes.to_vec(),
         run: None,
         summaries: summaries(nodes),
+        names: Default::default(),
     });
     app.git_branch = Some("main".into());
     app
@@ -464,6 +465,7 @@ fn live_screens_match_their_goldens() {
             nodes: released.to_vec(),
             older: false,
             summaries: summaries(released),
+            names: Default::default(),
         });
         goldens.check("compact-live-02-released", &mut app, width, height);
         let rows = transcript_text(&mut app, width);
@@ -633,6 +635,7 @@ fn queued(reads: usize) -> App {
             context_revision: all.len() as u64,
         },
         summaries: summaries(&all),
+        names: Default::default(),
         nodes: all,
         older: false,
     });

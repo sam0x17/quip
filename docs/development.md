@@ -179,7 +179,7 @@ reads = true    # read, grep, find, ls, web_search, web_fetch, load_skill, agent
 shell = true    # bash and shell, including commands that exit with a non-zero status
 changes = true  # edit and write
 other = true    # MCP, extension and any other tool
-mail = true     # agent mail; no effect until agent mail rows are built (batch T4)
+mail = true     # agent mail, one row per message instead of Pi's card
 ```
 
 A switch that is on draws its kind's successful calls as one-line rows (see
@@ -830,7 +830,7 @@ keeps only the head of the output, gets its exit there instead. The `⎿` line
 outlasts the mark when the terminal is too narrow for it. Rows have no blank rows between them and one blank row around them.
 Hidden thinking before visible text still shows `Thinking...`; thinking in a
 message that has only folded calls draws nothing. A run of rows ends at text,
-visible thinking, a box, a change row or a notice.
+visible thinking, a box, a change row, an agent or mail row, or a notice.
 
 The counts come from the calls' display facts (see [Tool display
 facts](#tool-display-facts)); without them, from an older daemon or an
@@ -839,8 +839,7 @@ out. A row never wraps. When it is too wide, the target is cut with `…` first,
 then the time and the line count are dropped, then the verb phrase is cut, and
 the diff counts and failure marks go last. These stay in Pi's boxes whatever
 the switches say: failed calls other than a shell command's exit, including
-refusals and cancellations; a command whose exit is not known; and agent tools
-and `propose_plan`, until their rows are built (batch T4). A call whose outcome is unknown
+refusals and cancellations, and a command whose exit is not known. A call whose outcome is unknown
 is an error box followed by a dim line. In an ephemeral chat whose call is
 still unknown, that line names the command that settles it, `quip run
 reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
@@ -855,11 +854,12 @@ the transcript: Quip's spinner, the call's verb in the present tense with its
 target, and, for the call the run is executing, from the first second, how
 long it has run by the terminal's clock since the terminal first saw it start:
 `⠋ Reading src/lib.rs`, `⠋ Searching /TODO/ in src`, `⠋ Writing NOTES.md…`, `⠋
-Editing src/calc.py…`, `⠋ Running cargo test · 12s`. Quip runs a message's
+Editing src/calc.py…`, `⠋ Running cargo test · 12s`, `⠋ Starting Reviewer…`,
+`⠋ Waiting for Tester`. Quip runs a message's
 calls in order, so the calls after it wait, and they, like a call the model is
 still streaming, show no time. A write's or edit's text is not shown, hence
-the `…`. The row is cut as other rows are. With the kind's switch off, while
-Ctrl-O is on, and for agent tools, the call is Pi's pending box instead, with
+the `…`. The row is cut as other rows are. With the kind's switch off, or while
+Ctrl-O is on, the call is Pi's pending box instead, with
 Pi's write preview. The rows before the first such call are drawn once; the
 calls after it are drawn on every frame, before the notices that follow them,
 so the spinner and the time move without drawing the transcript again. A call
@@ -882,7 +882,7 @@ the `reads` switch is on, so Ctrl-O never prints a whole file; with `reads`
 off it shows the file, as Pi does. An edit's box shows its diff. A second
 Ctrl-O folds every row again, and each Ctrl-O clears what clicks opened, as
 Pi's does. With every switch off, as in the `Pi 1.8` preset, there are no
-rows, and Ctrl-O is Pi's.
+rows but agent rows, and Ctrl-O is Pi's.
 
 A click shows one more level of one item, as a click on a folded row does in
 Claude Code, and then Pi's click takes over. A row of several calls opens into
@@ -897,9 +897,51 @@ An edit's diff is the same at both levels, so its row and its diff box simply
 toggle. Under Ctrl-O a click on an open group's row closes it, and a click on
 a single call's expanded box returns its row.
 
+Agent tools have rows of their own, as Claude Code's background agents do.
+Pi has no agent tools, so no switch governs these rows, and the `Pi 1.8`
+preset draws them too. Each is drawn from the call, its result and the names
+of the chat's parent and children alone, never from an agent's current state,
+so it never changes once drawn and reads the same after a restart. A spawn is
+a launch block, `⏺ Reviewer(<the objective's first line>)` over `⎿  Started
+in the background · /agents to manage`, with the child's model between the two
+when it is not the model that made the call. Spawns with nothing visible
+between them share a launch tree, `⏺ 2 agents started (/agents to manage)`,
+with each child's name and objective on a branch. Every other agent tool is
+one row: `⏺ Sent Tester an update: <first line>`, `⏺ Asked Reviewer: …`, `⏺
+Answered Tester: …`, `⏺ Redirected Tester: …`, `⏺ Reported the result to
+main: …`, `⏺ Wait for Tester`, `⏺ Wait for an answer (question 7f3a91c2)`, `⏺
+Paused Tester`, and `⏺ Reopened Tester: <objective>` or `⏺ Resumed Tester`.
+`agent_list` and `agent_result` fold into activity rows with the `reads`
+switch, as `Checked agents` and `Read Tester's result`. A plan from
+`propose_plan` is one row that names its outcome: `⏺ Plan approved 14:03: 3
+steps · 2 sub-agents on other models (plan 7f3a91c2)`, `⏺ Plan not approved:
+keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`. A refused
+or failed agent call stays Pi's error box. A row too wide for the terminal
+cuts the objective or message with `…`, then drops the model, then `/agents to
+manage`. Ctrl-O or a click opens an agent row into Pi's box, which says in
+words, never in JSON, what the call asked for and what its result recorded:
+a spawn's objective, workspace, model and permissions; a message's body and
+`Sent to Tester · mail 1ae917e2`; a result's summary, changed paths, checks
+and unresolved items; a plan's steps and the sub-agents it grants.
+
+Rows name a child by its spawn's `name` when the spawn is in the history
+window. Any other agent shows `agent ` and the last eight characters of its
+ID.
+
+With the `mail` switch on, delivered agent mail is one row per message: `⏺
+Tester: <first line>` for an update, `⏺ Tester reported its result: …` and `⏺
+Reviewer answered: …`. A question shows its body under its row, up to ten
+lines and Pi's hint. A parent's redirect, `⏺ main redirected you:`, and your
+own message to a child, `⏺ You, from main:`, show their whole body. With
+`mail` off, as in the `Pi 1.8` preset, each message is Pi's custom card titled
+`Agent activity`, over its origin (`Agent`, `User`, or `Legacy` for mail
+older than coordinated agents), kind, sender and short ID, and the Markdown
+body. Ctrl-O or a click opens a mail row into that card.
+
 The rows are drawn from pieces. A grouping pass, which reads no Markdown and
 wraps nothing, turns the window's entries into pieces: an entry's text, a
-call's box, an activity row, a change row, or the notices after an entry. It
+call's box, an activity row, a change row, an agent row, a message's row or
+card, or the notices after an entry. It
 runs whenever the window, a switch, a fact, a diff or a click changes. Each
 piece keeps the rows it was drawn with and everything they depend on besides
 the width and theme, so only pieces that changed are drawn again: appending a

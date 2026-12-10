@@ -1,12 +1,12 @@
 
- {"waiting":true,"dependency":{"kind":"child","agent_id":"01a25f01-02d1-75ee-93
- 07-63c8e4d97d61"}}
+ Waits for Surveyor to finish
+ The turn ended; Quip wakes it when Surveyor finishes
 
 
 
  Agent activity
 
- Agent update from 01a25f01-02d1-75ee-9307-63c8e4d97d61
+ Agent update from Surveyor · ccd4089a
 
  Started: reading notes.txt now.
 

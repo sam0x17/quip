@@ -18,6 +18,7 @@
 //! reports its palette gets; `Fallback` goldens, for a terminal that reports
 //! none, have `.fallback` before the size: `<name>.fallback.<width>x<height>`.
 
+mod agents;
 mod baseline;
 mod compact;
 

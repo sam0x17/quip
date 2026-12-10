@@ -4,15 +4,15 @@
 //! display facts, patches and clicks, so rows are not cached per entry.
 //! Instead every change to those runs the grouping pass, which turns the
 //! window's entries into pieces: an entry's text, a call in Pi's box, an
-//! activity row of consecutive calls, a change row, or the notices after an
-//! entry. It reads no Markdown and wraps nothing. Each piece holds what its
+//! activity row of consecutive calls, a change row, an agent row, a mail
+//! row, or the notices after an entry. It reads no Markdown and wraps nothing. Each piece holds what its
 //! rows depend on besides the width and theme, so a piece equal to the one
 //! drawn last time reuses that piece's rows. Appending a node draws only the
 //! pieces it changes, and a fact arriving draws only the rows that show it.
 
 use super::{
-    Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Region, Rows, Section, ToolPreview,
-    Transcript, TranscriptTheme, compact,
+    AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Region, Rows, Section,
+    ToolPreview, Transcript, TranscriptTheme, agent, compact,
     tool::{BoxState, render_tool},
 };
 use quip_types::{Collapse, NodeId, ToolSummary};
@@ -60,6 +60,22 @@ pub(super) enum Piece {
         spaced: bool,
         open: bool,
     },
+    /// An agent tool's row, or the launch tree of consecutive spawns
+    /// (design 3.10).
+    Agent {
+        calls: Vec<Call>,
+        spaced: bool,
+        open: bool,
+    },
+    /// The `item`th message of a mail node: a row, or with `open` its card.
+    /// `clickable`: the `mail` switch is on, so a click moves between them.
+    Mail {
+        node: NodeId,
+        item: usize,
+        spaced: bool,
+        open: bool,
+        clickable: bool,
+    },
     /// The notices after an entry. They change often and are cheap to draw,
     /// so they are drawn on every assembly.
     Notices(NodeId),
@@ -74,6 +90,7 @@ enum Key {
     Entry(NodeId),
     Call(NodeId, usize),
     Row(NodeId, usize),
+    Mail(NodeId, usize),
 }
 
 impl Piece {
@@ -82,13 +99,20 @@ impl Piece {
         match self {
             Self::Entry { node, .. } => Some(Key::Entry(*node)),
             Self::Box { call, .. } => Some(Key::Call(call.node, call.section)),
-            Self::Activity { calls, .. } | Self::Change { calls, .. } => first(calls),
+            Self::Activity { calls, .. }
+            | Self::Change { calls, .. }
+            | Self::Agent { calls, .. } => first(calls),
+            Self::Mail { node, item, .. } => Some(Key::Mail(*node, *item)),
             Self::Notices(_) | Self::Live { .. } => None,
         }
     }
 
     fn is_row(&self) -> bool {
-        matches!(self, Self::Activity { .. } | Self::Change { .. })
+        match self {
+            Self::Activity { .. } | Self::Change { .. } | Self::Agent { .. } => true,
+            Self::Mail { open, .. } => !open,
+            _ => false,
+        }
     }
 }
 
@@ -97,6 +121,8 @@ impl Piece {
 enum Shape {
     Activity,
     Change,
+    /// An agent row, which no switch governs.
+    Agent,
     Box,
 }
 
@@ -114,9 +140,12 @@ pub(super) enum ToolKind {
     Shell,
     Edit,
     Write,
-    /// Agent tools and plans get rows of their own in a later batch; until
-    /// then they keep Pi's box.
+    /// `agent_spawn`, whose rows share a launch tree.
+    Spawn,
+    /// `agent_send`, `agent_wait`, `agent_interrupt` and `agent_follow_up`.
     Agent,
+    /// `propose_plan`.
+    Plan,
     Other,
 }
 
@@ -134,10 +163,17 @@ impl ToolKind {
             "bash" | "shell" => Self::Shell,
             "edit" => Self::Edit,
             "write" => Self::Write,
-            "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt" | "agent_follow_up"
-            | "propose_plan" => Self::Agent,
+            "agent_spawn" => Self::Spawn,
+            "agent_send" | "agent_wait" | "agent_interrupt" | "agent_follow_up" => Self::Agent,
+            "propose_plan" => Self::Plan,
             _ => Self::Other,
         }
+    }
+
+    /// Whether a settled call of this kind is an agent row: Pi has no agent
+    /// tools, so no switch governs them (design 3.2).
+    pub(super) fn agent_row(self) -> bool {
+        matches!(self, Self::Spawn | Self::Agent | Self::Plan)
     }
 
     /// Whether Ctrl+O shows the kind's folded calls at Pi's expanded level.
@@ -161,8 +197,14 @@ impl ToolKind {
             Self::Shell => Some(collapse.shell),
             Self::Edit | Self::Write => Some(collapse.changes),
             Self::Other => Some(collapse.other),
-            Self::Agent => None,
+            Self::Spawn | Self::Agent | Self::Plan => None,
         }
+    }
+
+    /// Whether a call of this kind that has not settled is a live row
+    /// rather than Pi's pending box, Ctrl+O aside.
+    fn live_row(self, collapse: Collapse) -> bool {
+        self.agent_row() || self.switch(collapse) == Some(true)
     }
 }
 
@@ -174,6 +216,10 @@ pub(super) struct CallView<'a> {
     pub(super) args: &'a str,
     pub(super) result: Option<&'a Entry>,
     pub(super) summary: Option<&'a ToolSummary>,
+    /// The names of the chat's parent and child agents.
+    pub(super) names: &'a AgentNames,
+    /// The model that made the call.
+    pub(super) spawner: Option<&'a str>,
 }
 
 impl CallView<'_> {
@@ -204,6 +250,16 @@ impl CallView<'_> {
     /// into boxes later, keeping the rows' grouping.
     fn shape(&self, collapse: Collapse) -> Shape {
         let kind = self.kind();
+        if kind.agent_row() {
+            // A plan the user was never shown has a row of its own even when
+            // it is reported as an error; other failures are Pi's error box.
+            let settled = self.result.is_some() && !self.unknown();
+            return if settled && (!self.failed() || self.plan_not_shown()) {
+                Shape::Agent
+            } else {
+                Shape::Box
+            };
+        }
         let folds = kind.switch(collapse) == Some(true);
         if !folds || self.unknown() || self.result.is_none() {
             return Shape::Box;
@@ -291,6 +347,13 @@ pub(super) struct Cache {
     pub(super) draw_all: bool,
 }
 
+impl Cache {
+    /// Forget every piece's rows, so the next draw draws each again.
+    pub(super) fn forget(&mut self) {
+        self.pieces.clear();
+    }
+}
+
 impl Entry {
     /// The thinking runs the entry draws: runs of consecutive reasoning
     /// sections with any text, numbered as [`Item::Thinking`] numbers them.
@@ -335,7 +398,9 @@ impl Entry {
                 vec![display.expanded(&Item::Card(self.id))]
             }
             EntryKind::Tool { .. } | EntryKind::Shell(_) => vec![display.tools],
-            EntryKind::User | EntryKind::Custom { collapsed: None } => Vec::new(),
+            EntryKind::User | EntryKind::Custom { collapsed: None } | EntryKind::Mail(_) => {
+                Vec::new()
+            }
         }
     }
 
@@ -384,7 +449,8 @@ enum Member {
 
 /// Consecutive folded calls waiting to be drawn as one row.
 struct Group {
-    change: bool,
+    /// Activity, change or agent.
+    shape: Shape,
     members: Vec<Member>,
     spaced: bool,
 }
@@ -397,20 +463,25 @@ impl Group {
         })
     }
 
-    /// Whether `call` of `kind` joins the group: any activity call joins an
-    /// activity row, and an edit joins a row of edits of its path.
-    fn takes(&self, change: bool, kind: ToolKind, path: Option<&String>) -> bool {
-        if !change {
-            return !self.change;
+    /// Whether a call of `shape` and `kind` joins the group: any activity
+    /// call joins an activity row, an edit joins a row of edits of its path,
+    /// and a spawn joins a launch tree of spawns.
+    fn takes(&self, shape: Shape, kind: ToolKind, path: Option<&String>) -> bool {
+        if shape != self.shape {
+            return false;
         }
         let last = self.members.iter().rev().find_map(|member| match member {
             Member::Call { kind, path, .. } => Some((*kind, path.as_ref())),
             Member::Thinking(_) => None,
         });
-        self.change
-            && kind == ToolKind::Edit
-            && path.is_some()
-            && last == Some((ToolKind::Edit, path))
+        match shape {
+            Shape::Activity => true,
+            Shape::Change => {
+                kind == ToolKind::Edit && path.is_some() && last == Some((ToolKind::Edit, path))
+            }
+            Shape::Agent => kind == ToolKind::Spawn && last == Some((ToolKind::Spawn, None)),
+            Shape::Box => false,
+        }
     }
 }
 
@@ -448,18 +519,22 @@ impl Grouping<'_> {
         if !(open && single) {
             let calls: Vec<Call> = group.calls().cloned().collect();
             let (spaced, open) = (group.spaced, open);
-            self.pieces.push(if group.change {
-                Piece::Change {
+            self.pieces.push(match group.shape {
+                Shape::Change => Piece::Change {
                     calls,
                     spaced,
                     open,
-                }
-            } else {
-                Piece::Activity {
+                },
+                Shape::Agent => Piece::Agent {
                     calls,
                     spaced,
                     open,
-                }
+                },
+                Shape::Activity | Shape::Box => Piece::Activity {
+                    calls,
+                    spaced,
+                    open,
+                },
             });
         }
         self.after_row = !open;
@@ -505,18 +580,18 @@ impl Grouping<'_> {
     }
 
     /// Add a folded call, after the hidden thinking its message absorbed.
-    fn fold(&mut self, member: Member, change: bool, thinking: Option<NodeId>) {
+    fn fold(&mut self, member: Member, shape: Shape, thinking: Option<NodeId>) {
         let Member::Call { kind, ref path, .. } = member else {
             return;
         };
         if !self
             .group
             .as_ref()
-            .is_some_and(|group| group.takes(change, kind, path.as_ref()))
+            .is_some_and(|group| group.takes(shape, kind, path.as_ref()))
         {
             self.flush();
             self.group = Some(Group {
-                change,
+                shape,
                 members: Vec::new(),
                 spaced: !self.after_row,
             });
@@ -530,6 +605,14 @@ impl Grouping<'_> {
         self.flush();
         self.after_row = piece.is_row();
         self.pieces.push(piece);
+    }
+
+    /// Push a piece made knowing whether a blank row must separate it from
+    /// what is above, which is so unless a row is.
+    fn push_spaced(&mut self, piece: impl FnOnce(bool) -> Piece) {
+        self.flush();
+        let piece = piece(!self.after_row);
+        self.push(piece);
     }
 }
 
@@ -633,9 +716,24 @@ impl Transcript {
                     let calls = self.group_message(&mut grouping, entry_index, &results, live);
                     if !calls.is_empty() {
                         // A pending call ends a run.
-                        grouping.flush();
-                        let spaced = !grouping.after_row;
-                        grouping.push(Piece::Live { calls, spaced });
+                        grouping.push_spaced(|spaced| Piece::Live { calls, spaced });
+                    }
+                } else if let EntryKind::Mail(items) = &entry.kind {
+                    for item in 0..items.len() {
+                        let clickable = self.collapse.mail;
+                        let open = !clickable
+                            || display.expanded(&Item::Mail {
+                                node: entry.id,
+                                item,
+                            });
+                        // A card is spaced as Pi's custom cards are.
+                        grouping.push_spaced(|spaced| Piece::Mail {
+                            node: entry.id,
+                            item,
+                            spaced: spaced && !open,
+                            open,
+                            clickable,
+                        });
                     }
                 } else if entry.draws_text(false) {
                     grouping.push(Piece::Entry {
@@ -683,13 +781,16 @@ impl Transcript {
                 args: &section.body,
                 result,
                 summary,
+                names: &self.names,
+                spawner: entry.model.as_deref(),
             };
             let shape = view.shape(self.collapse);
-            // A box shows facts only for an unknown outcome, so a fact
-            // arriving draws no box again. With every switch off the box is
-            // Pi's, which has no such outcome.
+            // A box shows facts only for an unknown outcome, and an agent
+            // row none, so a fact arriving draws neither again. With every
+            // switch off the box is Pi's, which has no such outcome.
             let unknown = view.unknown() && self.collapse != Collapse::none();
-            let summary = summary.filter(|_| shape != Shape::Box || unknown);
+            let summary =
+                summary.filter(|_| matches!(shape, Shape::Activity | Shape::Change) || unknown);
             let call = Call {
                 node: entry.id,
                 section: section_index,
@@ -722,7 +823,7 @@ impl Transcript {
                 continue;
             }
             match shape {
-                Shape::Activity | Shape::Change => {
+                Shape::Activity | Shape::Change | Shape::Agent => {
                     let path = (kind == ToolKind::Edit && !preview.detail.is_empty())
                         .then(|| preview.detail.clone());
                     let member = Member::Call {
@@ -731,7 +832,7 @@ impl Transcript {
                         kind,
                         path,
                     };
-                    grouping.fold(member, shape == Shape::Change, thinking.take());
+                    grouping.fold(member, shape, thinking.take());
                 }
                 Shape::Box => {
                     let expanded = match &preview.id {
@@ -825,11 +926,8 @@ impl Transcript {
         call: &'a Call,
         index: &HashMap<NodeId, usize>,
     ) -> Option<CallView<'a>> {
-        let section: &Section = self
-            .entries
-            .get(*index.get(&call.node)?)?
-            .sections
-            .get(call.section)?;
+        let entry = self.entries.get(*index.get(&call.node)?)?;
+        let section: &Section = entry.sections.get(call.section)?;
         let Kind::Tool(preview) = &section.kind else {
             return None;
         };
@@ -843,6 +941,8 @@ impl Transcript {
             args: &section.body,
             result,
             summary: call.summary.as_deref(),
+            names: &self.names,
+            spawner: entry.model.as_deref(),
         })
     }
 
@@ -869,6 +969,11 @@ impl Transcript {
                 calls,
                 spaced,
                 open,
+            }
+            | Piece::Agent {
+                calls,
+                spaced,
+                open,
             } => {
                 let views: Vec<_> = calls
                     .iter()
@@ -878,10 +983,10 @@ impl Transcript {
                     rows.blank(ratatui::style::Style::default());
                 }
                 let start = rows.pushed;
-                if matches!(piece, Piece::Change { .. }) {
-                    compact::change(&mut rows, width, &views);
-                } else {
-                    compact::activity(&mut rows, width, &views);
+                match piece {
+                    Piece::Change { .. } => compact::change(&mut rows, width, &views),
+                    Piece::Agent { .. } => agent::rows(&mut rows, width, &views),
+                    _ => compact::activity(&mut rows, width, &views),
                 }
                 // A click opens the row, or closes the group it heads.
                 if let Some(first) = calls.first() {
@@ -890,6 +995,39 @@ impl Transcript {
                         section: first.section,
                     };
                     rows.region(start..rows.pushed, false, item, *open);
+                }
+            }
+            Piece::Mail {
+                node,
+                item,
+                spaced,
+                open,
+                clickable,
+            } => {
+                let mail = index
+                    .get(node)
+                    .and_then(|&entry| match &self.entries[entry].kind {
+                        EntryKind::Mail(items) => items.get(*item),
+                        _ => None,
+                    });
+                if let Some(mail) = mail {
+                    let region = Item::Mail {
+                        node: *node,
+                        item: *item,
+                    };
+                    let shown = if *open {
+                        agent::mail_card(&mut rows, width, mail, &self.names)
+                    } else {
+                        if *spaced {
+                            rows.blank(Style::default());
+                        }
+                        let start = rows.pushed;
+                        agent::mail_row(&mut rows, width, mail, &self.names);
+                        start..rows.pushed
+                    };
+                    if *clickable {
+                        rows.region(shown, *open, region, *open);
+                    }
                 }
             }
             Piece::Notices(_) | Piece::Live { .. } => {}
@@ -926,8 +1064,7 @@ impl Transcript {
         let open = row
             .as_ref()
             .is_some_and(|row| self.overrides.get(row) == Some(&true));
-        let folds = view.kind().switch(self.collapse) == Some(true);
-        if folds && !self.tools && !open {
+        if view.kind().live_row(self.collapse) && !self.tools && !open {
             if spaced {
                 rows.blank(Style::default());
             }
@@ -1049,7 +1186,12 @@ impl Transcript {
     /// which a live row after them joins without a blank row.
     pub(crate) fn ends_with_row(&self) -> bool {
         match self.cache.last.last() {
-            Some(Piece::Activity { open, .. } | Piece::Change { open, .. }) => !open,
+            Some(
+                Piece::Activity { open, .. }
+                | Piece::Change { open, .. }
+                | Piece::Agent { open, .. }
+                | Piece::Mail { open, .. },
+            ) => !open,
             Some(Piece::Live { .. }) => self.overlay.ends_with_row,
             _ => false,
         }

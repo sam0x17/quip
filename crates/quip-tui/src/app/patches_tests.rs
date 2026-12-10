@@ -31,6 +31,7 @@ fn edits(app: &mut App, count: usize) -> Vec<ToolSummary> {
         nodes,
         older: false,
         summaries: summaries.clone(),
+        names: Default::default(),
     });
     summaries
 }
@@ -373,6 +374,7 @@ fn a_daemon_too_old_for_patches_shows_that_diffs_are_unavailable() {
         nodes: Vec::new(),
         older: false,
         summaries: Vec::new(),
+        names: Default::default(),
     });
     let summaries = edits(&mut app, 1);
     app.update(Update::ToolPatchSupport(true));
@@ -712,6 +714,7 @@ fn late_patches_are_not_held_for_edits_that_left_the_window() {
         nodes: nodes.clone(),
         older: false,
         summaries: summaries.clone(),
+        names: Default::default(),
     });
     terminal.draw(&mut app);
     terminal.ctrl_o(&mut app);
@@ -726,6 +729,7 @@ fn late_patches_are_not_held_for_edits_that_left_the_window() {
         nodes: nodes[10..].to_vec(),
         older: false,
         summaries: summaries[5..].to_vec(),
+        names: Default::default(),
     });
     terminal.draw(&mut app);
     let small = Arc::new(DiffView::new(PATCH, false, None, None));

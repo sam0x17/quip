@@ -1,5 +1,5 @@
 use super::{
-    EditDiff, Item, MAX_SCAN_BYTES, Rows,
+    EditDiff, Item, MAX_SCAN_BYTES, Rows, agent,
     diff::{DiffRole, DiffView},
     fragment,
     group::CallView,
@@ -31,9 +31,11 @@ pub(super) struct BoxState {
 }
 
 /// A Pi tool box: a separator row, then a padded box of the title and body.
-/// A settled edit's body is its diff, as in Pi, whatever `expanded` says. A
-/// call whose outcome is unknown, which only a call with facts can be, is an
-/// error box followed by a line on settling it.
+/// A settled edit's body is its diff, as in Pi, whatever `expanded` says. An
+/// agent tool's body says in words what it asked for and what it recorded,
+/// names standing for agent IDs, with Pi's ten-line fallback cap while
+/// collapsed. A call whose outcome is unknown, which only a call with facts
+/// can be, is an error box followed by a line on settling it.
 pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, state: &BoxState) {
     let BoxState {
         expanded,
@@ -47,6 +49,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         args,
         result,
         summary,
+        ..
     } = *view;
     let failed = view.failed();
     let unknown = view.unknown();
@@ -60,11 +63,17 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     rows.blank(base);
     let shell = matches!(name, "bash" | "shell");
     let title_name = if shell { "$" } else { name };
+    let agent = view.agent().is_some();
+    let (detail, range) = if agent {
+        agent::title(view)
+    } else {
+        (call.detail.clone(), call.range.clone())
+    };
     let mut title = vec![Span::styled(title_name, rows.theme.tool_title)];
-    if !call.detail.is_empty() {
+    if !detail.is_empty() {
         title.push(Span::raw(" "));
         title.push(Span::styled(
-            call.detail.as_str(),
+            detail.as_str(),
             if shell {
                 rows.theme.tool_title
             } else {
@@ -72,9 +81,9 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             },
         ));
     }
-    if !call.range.is_empty() {
+    if !range.is_empty() {
         title.push(Span::styled(
-            call.range.as_str(),
+            range.as_str(),
             if name == "read" {
                 rows.theme.warning
             } else {
@@ -83,7 +92,31 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         ));
     }
     rows.styled(&title, width, base, true);
-    if name == "write" && !args.is_empty() {
+    if agent {
+        // A failure shows what was asked only when expanded, above Pi's
+        // error output; a success or pending call shows it with what the
+        // result recorded.
+        let (mut lines, done) = agent::details(view);
+        if failed {
+            lines.retain(|_| expanded);
+        } else if result.is_some() {
+            lines.extend(done);
+        }
+        if !lines.is_empty() {
+            rows.blank(base);
+            let limit = if expanded { usize::MAX } else { 10 };
+            let output = lines.join("\n");
+            render_tool_body(
+                rows,
+                width,
+                &output,
+                limit,
+                false,
+                base,
+                rows.theme.tool_output,
+            );
+        }
+    } else if name == "write" && !args.is_empty() {
         rows.blank(base);
         render_write_body(rows, width, args, expanded, base);
     } else if expanded && call.detail.is_empty() && !args.is_empty() {
@@ -91,7 +124,9 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         rows.padded(args, width, rows.theme.tool_output, base, false);
     }
     let edited = name == "edit" && result.is_some() && !failed;
-    if edited {
+    if agent && !failed {
+        // Its result is in the body above.
+    } else if edited {
         if let Some(diff) = diff {
             rows.blank(base);
             let dim = crate::palette::role("dim");
@@ -251,7 +286,7 @@ fn render_tool_body(
 
 /// Pi's hint under a shortened box: `text` muted, then its key hint, the key
 /// dim and ` to expand)` muted.
-fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) {
+pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) {
     let muted = crate::palette::role("muted");
     let spans = [
         Span::styled(text, muted),

@@ -4,7 +4,7 @@
 //! it is too wide, parts are dropped in a fixed order.
 
 use super::{
-    EntryKind, Rows, TranscriptTheme,
+    EntryKind, Rows, TranscriptTheme, agent,
     group::{CallView, ToolKind},
 };
 use ratatui::{
@@ -129,6 +129,18 @@ pub(super) fn live(
         let path = &call.preview.detail;
         (changes && !path.is_empty()).then(|| path.clone())
     });
+    if kind.agent_row() || matches!(kind, ToolKind::AgentList | ToolKind::AgentResult) {
+        let (verb, name) = agent::live_words(call);
+        let mut row = match name {
+            Some(name) => Row::target(&verb, Some(name)),
+            None => Row::new(vec![Phrase::text(&verb)]),
+        };
+        row.spinner = Some(spinner);
+        row.ellipsis = kind == ToolKind::Spawn;
+        row.elapsed = elapsed.and_then(running);
+        row.push(rows, width);
+        return;
+    }
     let calling = format!("Calling {}", call.name);
     let (verb, unnamed) = match kind {
         ToolKind::Read => ("Reading", "Reading a file"),
@@ -137,18 +149,20 @@ pub(super) fn live(
         ToolKind::WebSearch => ("Searching the web for", "Searching the web"),
         ToolKind::WebFetch => ("Fetching", "Fetching a page"),
         ToolKind::Skill => ("Loading skill", "Loading a skill"),
-        ToolKind::AgentList => ("Checking agents", "Checking agents"),
-        ToolKind::AgentResult => ("Reading an agent's result", "Reading an agent's result"),
         ToolKind::Shell => ("Running", "Running a command"),
         ToolKind::Edit => ("Editing", "Editing a file"),
         ToolKind::Write => ("Writing", "Writing a file"),
-        ToolKind::Agent | ToolKind::Other => (calling.as_str(), calling.as_str()),
+        ToolKind::AgentList
+        | ToolKind::AgentResult
+        | ToolKind::Spawn
+        | ToolKind::Agent
+        | ToolKind::Plan
+        | ToolKind::Other => (calling.as_str(), calling.as_str()),
     };
-    let mut row =
-        match target.filter(|_| !matches!(kind, ToolKind::AgentList | ToolKind::AgentResult)) {
-            Some(target) => Row::target(verb, Some(target)),
-            None => Row::new(vec![Phrase::text(unnamed)]),
-        };
+    let mut row = match target {
+        Some(target) => Row::target(verb, Some(target)),
+        None => Row::new(vec![Phrase::text(unnamed)]),
+    };
     row.spinner = Some(spinner);
     row.ellipsis = changes;
     row.elapsed = elapsed.and_then(running);
@@ -172,7 +186,7 @@ fn single(call: &CallView<'_>) -> Row {
         ToolKind::WebFetch => Row::target("Fetched", target),
         ToolKind::Skill => Row::target("Loaded skill", target),
         ToolKind::AgentList => Row::new(vec![Phrase::text("Checked agents")]),
-        ToolKind::AgentResult => Row::new(vec![Phrase::text("Read an agent's result")]),
+        ToolKind::AgentResult => Row::new(vec![Phrase::text(&agent::result_row(call))]),
         ToolKind::Shell => {
             let mut row = Row::target("Ran", target);
             row.lines = shell_lines(call);
@@ -184,7 +198,12 @@ fn single(call: &CallView<'_>) -> Row {
             }
             row
         }
-        ToolKind::Edit | ToolKind::Write | ToolKind::Agent | ToolKind::Other => match target {
+        ToolKind::Edit
+        | ToolKind::Write
+        | ToolKind::Spawn
+        | ToolKind::Agent
+        | ToolKind::Plan
+        | ToolKind::Other => match target {
             Some(_) => Row::target(&format!("Called {}", call.name), target),
             None => Row::new(vec![Phrase::text(&format!("Called {}", call.name))]),
         },
@@ -226,7 +245,12 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             ToolKind::Skill => Verb::Skill,
             ToolKind::AgentList => Verb::AgentList,
             ToolKind::AgentResult => Verb::AgentResult,
-            ToolKind::Edit | ToolKind::Write | ToolKind::Agent | ToolKind::Other => Verb::Other,
+            ToolKind::Edit
+            | ToolKind::Write
+            | ToolKind::Spawn
+            | ToolKind::Agent
+            | ToolKind::Plan
+            | ToolKind::Other => Verb::Other,
         };
         // Repeated reads of one path count once.
         let counts = !matches!(verb, Verb::Read | Verb::Image)
@@ -546,7 +570,7 @@ fn failure_line(rows: &mut Rows, width: u16, command: Option<&str>, facts: &str)
 }
 
 /// `text` in at most `columns` columns, ending with `…` when it was cut.
-fn cut(text: &str, columns: usize) -> String {
+pub(super) fn cut(text: &str, columns: usize) -> String {
     if text.width() <= columns {
         return text.to_owned();
     }
@@ -570,7 +594,7 @@ fn cut(text: &str, columns: usize) -> String {
 
 /// Spans cut to `columns` columns, the last resort for a row that does not
 /// fit once every part that may go is gone.
-fn clip(spans: Vec<Span<'static>>, columns: usize) -> Vec<Span<'static>> {
+pub(super) fn clip(spans: Vec<Span<'static>>, columns: usize) -> Vec<Span<'static>> {
     let mut used = 0;
     let mut clipped = Vec::new();
     for span in spans {

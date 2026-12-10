@@ -1,5 +1,5 @@
 cursor hidden
-0 1..55 fg=magenta bold
+0 1..38 fg=magenta bold
 5 0..120 dim italic
 7 47..55 bold
 9 0..120 fg=i2

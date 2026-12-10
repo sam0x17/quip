@@ -8,16 +8,16 @@
 
  Starting the survey.
 
-
- agent_send
-
- [{"id":"01a25f01-0587-7233-9319-a471ccd4089a","correlation_id":"01a25f01-0587-7233-9319-a471ccd4089a","origin":"agent"
- },1]
-
-
+ ⏺ Sent agent 60ca5b12 an update: Started: reading notes.txt now.
  Read notes.txt
 
  The fixture value is 42.
+
+
+
+
+
+
 
 
 
