@@ -493,6 +493,9 @@ struct Worker {
 /// How often the engine is asked why a run waiting for its model is held.
 /// Engine status reads the router, so it is polled slower than the run.
 const GPU_WAIT_POLL: Duration = Duration::from_secs(2);
+/// How long one engine status request may take, as for `quip status`. The
+/// daemon answers it in its main loop.
+const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the engine last said about a run that waits for its model.
 #[derive(Default)]
@@ -501,6 +504,10 @@ struct GpuWaitPoll {
     phase: Option<TurnPhase>,
     message: Option<String>,
     checked: Option<Instant>,
+    /// The daemon's engine, once a status named it. Only managed llama.cpp
+    /// waits for the GPU, so other engines are not asked again on this
+    /// connection.
+    backend: Option<EngineBackend>,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -549,6 +556,8 @@ impl Worker {
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
         );
         if self.client.is_none() {
+            // A new connection may reach a daemon with another engine.
+            self.gpu_wait.backend = None;
             let mut client = connect(&self.paths).await?;
             if let Some(session_id) = self.private_scope
                 && !scope_change
@@ -1860,22 +1869,36 @@ impl Worker {
         Ok(())
     }
 
-    /// While the run waits for its model, ask the engine whether the model
-    /// dispatch waits for the GPU. A daemon that cannot say, such as one
-    /// from before the GPU wait, shows nothing.
+    /// While the run waits for its model, ask a managed llama.cpp engine
+    /// whether the model dispatch waits for the GPU. A daemon that cannot
+    /// say, such as one from before the GPU wait, shows nothing, and one that
+    /// does not answer within two seconds is asked again at the next poll.
     async fn refresh_gpu_wait(&mut self) {
         let message = if self.gpu_wait.phase == Some(TurnPhase::WaitingForModel) {
             if self
                 .gpu_wait
                 .checked
                 .is_some_and(|at| at.elapsed() < GPU_WAIT_POLL)
+                || self
+                    .gpu_wait
+                    .backend
+                    .is_some_and(|backend| backend != EngineBackend::LlamaCpp)
             {
                 return;
             }
             self.gpu_wait.checked = Some(Instant::now());
-            match self.ask(ClientAction::Engine(EngineCommand::Status)).await {
-                Ok(ServerResult::Engine(status)) => status.gpu_wait,
-                _ => None,
+            let status = self.ask(ClientAction::Engine(EngineCommand::Status));
+            match tokio::time::timeout(GPU_WAIT_TIMEOUT, status).await {
+                Ok(Ok(ServerResult::Engine(status))) => {
+                    self.gpu_wait.backend = Some(status.backend);
+                    status.gpu_wait
+                }
+                Ok(_) => None,
+                Err(_) => {
+                    // The reply may still arrive on this connection.
+                    self.client = None;
+                    None
+                }
             }
         } else {
             self.gpu_wait.checked = None;

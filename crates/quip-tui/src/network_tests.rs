@@ -1983,8 +1983,12 @@ async fn a_remote_delete_discards_a_staged_import() {
 }
 
 fn engine_status(gpu_wait: Option<&str>) -> ServerResult {
+    engine_status_from(EngineBackend::LlamaCpp, gpu_wait)
+}
+
+fn engine_status_from(backend: EngineBackend, gpu_wait: Option<&str>) -> ServerResult {
     ServerResult::Engine(EngineStatus {
-        backend: EngineBackend::LlamaCpp,
+        backend,
         inhibited: false,
         process_id: Some(4242),
         activity: None,
@@ -2062,6 +2066,86 @@ async fn a_run_waiting_for_its_model_shows_why_the_engine_waits_for_the_gpu() {
             Update::GpuWait(None)
         ));
         assert_eq!(worker.gpu_wait.checked, None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_a_managed_llama_engine_is_asked_why_a_run_waits() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::Engine(EngineCommand::Status)
+            ));
+            reply_result(
+                &mut stream,
+                &request,
+                Ok(engine_status_from(EngineBackend::Omlx, None)),
+            )
+            .await;
+            // No further request arrives on this connection.
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        worker.gpu_wait.phase = Some(TurnPhase::WaitingForModel);
+        worker.refresh_gpu_wait().await;
+        assert_eq!(worker.gpu_wait.backend, Some(EngineBackend::Omlx));
+        for _ in 0..3 {
+            worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+            worker.refresh_gpu_wait().await;
+        }
+        assert!(received.try_recv().is_err());
+        worker.client = None;
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_engine_status_that_does_not_answer_is_dropped_after_two_seconds() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let message = "Another compute job is using the GPU.";
+        let server = tokio::spawn(async move {
+            // The first connection reads the request and never answers.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stalled = BufReader::new(socket);
+            read_request(&mut stalled).await;
+            // The next poll opens a new connection.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            reply_result(&mut stream, &request, Ok(engine_status(Some(message)))).await;
+            drop(stalled);
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        worker.gpu_wait.phase = Some(TurnPhase::WaitingForModel);
+        let started = Instant::now();
+        worker.refresh_gpu_wait().await;
+        assert!(started.elapsed() >= GPU_WAIT_TIMEOUT);
+        assert!(started.elapsed() < GPU_WAIT_TIMEOUT * 2);
+        assert!(worker.client.is_none());
+        assert!(received.try_recv().is_err());
+        worker.gpu_wait.checked = Some(Instant::now() - GPU_WAIT_POLL);
+        worker.refresh_gpu_wait().await;
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Update::GpuWait(Some(wait)) if wait == message
+        ));
+        server.await.unwrap();
     })
     .await
     .unwrap();
