@@ -13,6 +13,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use quip_external_config::{
     Secret,
     claude::credentials::{BaseUrl, TransportEnv},
+    command::CredentialValue,
 };
 use quip_models::{
     AssistantPart, BlockKind, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
@@ -47,7 +48,7 @@ fn endpoint_at(base: &str, bearer: Option<&str>) -> ResponsesEndpoint {
         provider_id: "gateway".into(),
         base_url: BaseUrl::parse(base).unwrap(),
         bearer: bearer.map(|value| Bearer {
-            secret: Secret::new(value),
+            value: CredentialValue::Fixed(Secret::new(value)),
             variable: "OPENAI_API_KEY".into(),
             source: "OPENAI_API_KEY from the environment".into(),
         }),

@@ -9,6 +9,7 @@ use quip_external_config::{
         credentials::{AuthPlan, BaseUrl, Credential, CustomHeader, Origin, TransportEnv},
         env::EnvSource,
     },
+    command::CredentialValue,
 };
 use quip_models::{
     ErrorKind,
@@ -26,7 +27,7 @@ use support::{
 
 fn credential(variable: &'static str, value: &str) -> Credential {
     Credential {
-        secret: Secret::new(value),
+        value: CredentialValue::Fixed(Secret::new(value)),
         origin: Origin {
             variable,
             source: EnvSource::Shell,

@@ -29,11 +29,11 @@ fn plan(bearer: Option<&str>, api_key: Option<&str>, headers: &[(&str, &str)]) -
         base("http://127.0.0.1:9/gw"),
         AuthPlan {
             bearer: bearer.map(|value| Credential {
-                secret: Secret::new(value),
+                value: CredentialValue::Fixed(Secret::new(value)),
                 origin: origin("ANTHROPIC_AUTH_TOKEN"),
             }),
             api_key: api_key.map(|value| Credential {
-                secret: Secret::new(value),
+                value: CredentialValue::Fixed(Secret::new(value)),
                 origin: origin("ANTHROPIC_API_KEY"),
             }),
         },
@@ -87,7 +87,7 @@ fn oauth_shaped_values_are_refused_in_any_secret_header() {
             "ANTHROPIC_CUSTOM_HEADERS (x-upstream)",
         ),
     ] {
-        let error = plan.check_guards().unwrap_err();
+        let error = plan.check_guards(&Vec::new()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Refused);
         assert_eq!(
             error.provider_code.as_deref(),
@@ -99,7 +99,7 @@ fn oauth_shaped_values_are_refused_in_any_secret_header() {
     }
     assert!(
         plan(Some("gateway-token-0123"), Some("api-key-0123"), &[])
-            .check_guards()
+            .check_guards(&Vec::new())
             .is_ok()
     );
 }
@@ -110,7 +110,7 @@ fn the_scrubber_knows_every_secret_the_plan_holds() {
         base("https://gw.example"),
         AuthPlan {
             bearer: Some(Credential {
-                secret: Secret::new("bearer-QUIP-UNIT-111111"),
+                value: CredentialValue::Fixed(Secret::new("bearer-QUIP-UNIT-111111")),
                 origin: origin("ANTHROPIC_AUTH_TOKEN"),
             }),
             api_key: None,
@@ -127,7 +127,7 @@ fn the_scrubber_knows_every_secret_the_plan_holds() {
     .with_known_secrets([Secret::new("known-QUIP-UNIT-444444")]);
     let text = "bearer-QUIP-UNIT-111111 header-QUIP-UNIT-222222 proxy-QUIP-UNIT-333333 \
                 known-QUIP-UNIT-444444 Bearer abc sk-ant-api03-abcdefghijkl";
-    let scrubbed = plan.scrubber().scrub(text);
+    let scrubbed = plan.scrub(text);
     assert!(!scrubbed.contains("QUIP-UNIT"), "{scrubbed}");
     assert!(!scrubbed.contains("abcdefghijkl"), "{scrubbed}");
     let debug = format!("{plan:?}");
@@ -152,7 +152,7 @@ fn only_credential_headers_reach_the_tool_output_redactor() {
         AuthPlan {
             bearer: None,
             api_key: Some(Credential {
-                secret: Secret::new("api-key-QUIP-UNIT-111111"),
+                value: CredentialValue::Fixed(Secret::new("api-key-QUIP-UNIT-111111")),
                 origin: origin("ANTHROPIC_API_KEY"),
             }),
         },
@@ -185,12 +185,7 @@ fn only_credential_headers_reach_the_tool_output_redactor() {
          <redacted:ANTHROPIC_CUSTOM_HEADERS>"
     );
     // Error text still loses the routing header's value.
-    assert!(
-        !plan
-            .scrubber()
-            .scrub("tag team-platform")
-            .contains("team-platform")
-    );
+    assert!(!plan.scrub("tag team-platform").contains("team-platform"));
 }
 
 #[test]
@@ -403,7 +398,7 @@ fn responses_plan(
         provider_id: "gateway".into(),
         base_url: base(url),
         bearer: bearer.map(|value| Bearer {
-            secret: Secret::new(value),
+            value: CredentialValue::Fixed(Secret::new(value)),
             variable: "CODEX_API_KEY".into(),
             source: "CODEX_API_KEY from the environment".into(),
         }),
@@ -476,7 +471,7 @@ fn the_chatgpt_backend_is_refused_by_host() {
         ("https://backend.example/codex", Some("Backend.Example.")),
     ] {
         let plan = responses_plan(url, Some("sk-test-0123456789"), &[], &[], extra);
-        let error = plan.check_guards().unwrap_err();
+        let error = plan.check_guards(&Vec::new()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Refused, "{url}");
         assert_eq!(
             error.provider_code.as_deref(),
@@ -503,7 +498,7 @@ fn the_chatgpt_backend_is_refused_by_host() {
     ] {
         assert!(
             responses_plan(url, Some("sk-test-0123456789"), &[], &[], None)
-                .check_guards()
+                .check_guards(&Vec::new())
                 .is_ok(),
             "{url}"
         );
@@ -535,7 +530,7 @@ fn a_chatgpt_access_token_is_refused_in_any_header_or_query_value() {
             "query_params (token)",
         ),
     ] {
-        let error = plan.check_guards().unwrap_err();
+        let error = plan.check_guards(&Vec::new()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Refused);
         assert_eq!(error.provider_code.as_deref(), Some("codex.chatgpt_token"));
         assert_eq!(
@@ -557,13 +552,17 @@ fn a_chatgpt_access_token_is_refused_in_any_header_or_query_value() {
     ] {
         assert!(
             responses_plan(url, Some(value), &[("x-key", value)], &[("k", value)], None)
-                .check_guards()
+                .check_guards(&Vec::new())
                 .is_ok(),
             "{value}"
         );
     }
     // The token shape is a Codex guard: a Claude plan doesn't apply it.
-    assert!(plan(Some(&token), None, &[]).check_guards().is_ok());
+    assert!(
+        plan(Some(&token), None, &[])
+            .check_guards(&Vec::new())
+            .is_ok()
+    );
 }
 
 #[test]
@@ -581,9 +580,8 @@ fn a_responses_plan_scrubs_and_redacts_its_query_and_headers() {
         ],
         None,
     );
-    let scrubbed = plan
-        .scrubber()
-        .scrub("bearer-QUIP-UNIT-111111 header-QUIP-UNIT-222222 query-QUIP-UNIT-333333");
+    let scrubbed =
+        plan.scrub("bearer-QUIP-UNIT-111111 header-QUIP-UNIT-222222 query-QUIP-UNIT-333333");
     assert!(!scrubbed.contains("QUIP-UNIT"), "{scrubbed}");
     let debug = format!("{plan:?}");
     assert!(!debug.contains("QUIP-UNIT"), "{debug}");
@@ -658,13 +656,13 @@ fn an_encoded_query_value_is_scrubbed_and_redacted_like_the_raw_one() {
         format!("for value {encoded}"),
         format!("for value {raw}"),
     ] {
-        let scrubbed = plan.scrubber().scrub(&text);
+        let scrubbed = plan.scrub(&text);
         assert!(!scrubbed.contains("Zx9"), "{scrubbed}");
         assert!(!scrubbed.contains("Pt7Rv8Sx"), "{scrubbed}");
     }
     // Every query value is a secret in error text.
     assert_eq!(
-        plan.scrubber().scrub(&echoed),
+        plan.scrub(&echoed),
         "No deployment at https://gw.example/v1/responses?deployment-auth=<redacted>\
          &api-version=<redacted>"
     );

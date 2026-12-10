@@ -41,6 +41,8 @@ use std::{
     time::Duration,
 };
 
+/// The `ant` token's label in messages.
+pub const ANT_LABEL: &str = "`ant auth print-credentials --access-token`";
 /// Claude Code's default helper TTL.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 /// The variable that replaces [`DEFAULT_TTL`] for `apiKeyHelper`, in
@@ -254,7 +256,7 @@ impl CommandSpec {
         let home = crate::home_dir(snapshot)?;
         Some(Self::new(
             CommandKind::AntToken,
-            "ant auth print-credentials".to_owned(),
+            ANT_LABEL.to_owned(),
             Secret::new("ant"),
             ANT_ARGS.iter().map(|arg| Secret::new(arg)).collect(),
             home,
@@ -339,6 +341,48 @@ impl CommandSpec {
     /// How long a value is reused; `None` until an endpoint rejects it.
     pub fn refresh(&self) -> Option<Duration> {
         self.refresh
+    }
+}
+
+/// A credential's value: fixed when the configuration was resolved, or
+/// what a credential command prints when a request needs it.
+pub enum CredentialValue {
+    Fixed(Secret),
+    Command(CommandCredential),
+}
+
+impl CredentialValue {
+    /// The value when it is fixed.
+    pub fn fixed(&self) -> Option<&Secret> {
+        match self {
+            Self::Fixed(secret) => Some(secret),
+            Self::Command(_) => None,
+        }
+    }
+
+    /// The command when one gives the value.
+    pub fn command(&self) -> Option<&CommandCredential> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Command(command) => Some(command),
+        }
+    }
+
+    /// Moves a command onto `cache`'s shared entry, so every chat whose
+    /// command is the same shares one value and one process.
+    pub fn share(&mut self, cache: &CredentialCache) {
+        if let Self::Command(command) = self {
+            *command = cache.share(command);
+        }
+    }
+}
+
+impl fmt::Debug for CredentialValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed(_) => f.write_str("Fixed(..)"),
+            Self::Command(command) => f.debug_tuple("Command").field(&command.label()).finish(),
+        }
     }
 }
 

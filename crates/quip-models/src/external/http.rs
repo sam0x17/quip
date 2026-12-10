@@ -32,6 +32,16 @@
 //!   leaves its `Secret` only here, in one private function, on its way into
 //!   a header, a [`Scrubber`] or the chat's redactor's opaque
 //!   [`Credentials`] set ([`HttpPlan::redaction_credentials`]).
+//! - **Credential commands** (EP §4.2.5, §4.3.4, §4.4). A slot a command
+//!   fills ([`CredentialValue::Command`]) takes the command's current value
+//!   before every request, off the async worker, so the cache's refresh
+//!   interval, JWT expiry and single flight apply; the guards then run on
+//!   that value, so a refreshed value is checked like a fixed one. A
+//!   response whose status the command's kind re-runs on (401, and 403 for
+//!   `apiKeyHelper`) marks the value rejected, and the request is sent
+//!   once more with the command's new value. A command that fails gives
+//!   [`ErrorKind::Authentication`] with its reason code and at most one
+//!   scrubbed line of its standard error.
 //! - **Error bodies** are read up to 64 KiB. Messages built from them are
 //!   scrubbed and cut to 500 characters, and provider codes to 64.
 //! - **Response headers** are read only for `retry-after`, `x-should-retry`,
@@ -53,6 +63,7 @@ use quip_external_config::{
         credentials::{CodexEndpoint, is_openai_api_host},
         guards::normalize_host,
     },
+    command::{self, CommandCredential, CredentialValue, Fresh},
     guidance,
     scrub::Scrubber,
 };
@@ -168,8 +179,9 @@ pub const OPENAI_API_HOST: &str = "api.openai.com";
 /// One secret header: a credential slot or a custom header.
 struct SecretHeader {
     name: HeaderName,
-    /// The header value without any scheme word.
-    value: Secret,
+    /// The header value without any scheme word, or the command that gives
+    /// it.
+    value: CredentialValue,
     /// Written before the value, such as `Bearer `.
     prefix: &'static str,
     /// Where the value came from, for a refusal.
@@ -182,7 +194,8 @@ struct SecretHeader {
 /// A bearer credential of a Responses endpoint and where it came from.
 #[derive(Debug)]
 pub struct Bearer {
-    pub secret: Secret,
+    /// The token, or the `[auth]` command that prints it.
+    pub value: CredentialValue,
     /// The variable or setting that holds it, such as `CODEX_API_KEY` or
     /// `experimental_bearer_token`; it names the value in redacted output.
     pub variable: String,
@@ -239,7 +252,7 @@ impl ResponsesEndpoint {
         let bearer = bearer.map(|credential| Bearer {
             source: credential.label(&provider_id),
             variable: credential.variable,
-            secret: credential.secret,
+            value: CredentialValue::Fixed(credential.secret),
         });
         Self {
             provider_id,
@@ -276,7 +289,20 @@ pub struct HttpPlan {
     provider_id: Option<String>,
     known_secrets: Vec<Secret>,
     idle_timeout: Duration,
+    /// Told the label of a command a request has waited
+    /// [`command::CommandKind::wait_notice`] for.
+    wait_notice: Option<WaitNotice>,
+    /// Replaces the kind's wait before the notice, for tests.
+    wait_notice_after: Option<Duration>,
 }
+
+/// What a plan calls when a request has waited long for a credential
+/// command, with the command's label, such as `apiKeyHelper in user
+/// settings`.
+pub type WaitNotice = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The values one request's command headers carry, by header index.
+type Fetched = Vec<Option<Fresh>>;
 
 /// A query parameter every request carries.
 struct QueryParam {
@@ -361,31 +387,32 @@ impl HttpPlan {
         transport: TransportEnv,
     ) -> Self {
         let mut secret_headers = Vec::new();
-        let credential = |name: &'static str, value: Secret, prefix, origin: Origin| SecretHeader {
-            name: HeaderName::from_static(name),
-            value,
-            prefix,
-            source: origin.label(),
-            variable: origin.variable.to_owned(),
-            credential: true,
-        };
+        let credential =
+            |name: &'static str, value: CredentialValue, prefix, origin: Origin| SecretHeader {
+                name: HeaderName::from_static(name),
+                value,
+                prefix,
+                source: origin.label(),
+                variable: origin.variable.to_owned(),
+                credential: true,
+            };
         if let Some(bearer) = auth.bearer {
             secret_headers.push(credential(
                 "authorization",
-                bearer.secret,
+                bearer.value,
                 "Bearer ",
                 bearer.origin,
             ));
         }
         if let Some(key) = auth.api_key {
-            secret_headers.push(credential("x-api-key", key.secret, "", key.origin));
+            secret_headers.push(credential("x-api-key", key.value, "", key.origin));
         }
         let mut invalid = Vec::new();
         for header in headers {
             match HeaderName::from_bytes(header.name.as_bytes()) {
                 Ok(name) => secret_headers.push(SecretHeader {
                     name,
-                    value: header.value,
+                    value: CredentialValue::Fixed(header.value),
                     prefix: "",
                     source: "ANTHROPIC_CUSTOM_HEADERS".to_owned(),
                     variable: "ANTHROPIC_CUSTOM_HEADERS".to_owned(),
@@ -409,6 +436,8 @@ impl HttpPlan {
             // and its value still scrubbed.
             known_secrets: invalid,
             idle_timeout: IDLE_READ_TIMEOUT,
+            wait_notice: None,
+            wait_notice_after: None,
         }
     }
 
@@ -428,7 +457,7 @@ impl HttpPlan {
         if let Some(bearer) = bearer {
             secret_headers.push(SecretHeader {
                 name: reqwest::header::AUTHORIZATION,
-                value: bearer.secret,
+                value: bearer.value,
                 prefix: "Bearer ",
                 source: bearer.source,
                 variable: bearer.variable,
@@ -440,7 +469,7 @@ impl HttpPlan {
             match HeaderName::from_bytes(header.name.as_bytes()) {
                 Ok(name) => secret_headers.push(SecretHeader {
                     name,
-                    value: header.value,
+                    value: CredentialValue::Fixed(header.value),
                     prefix: "",
                     variable: header.source.clone(),
                     source: header.source,
@@ -470,6 +499,8 @@ impl HttpPlan {
             provider_id: Some(provider_id),
             known_secrets: invalid,
             idle_timeout: IDLE_READ_TIMEOUT,
+            wait_notice: None,
+            wait_notice_after: None,
         }
     }
 
@@ -478,6 +509,34 @@ impl HttpPlan {
     pub fn with_known_secrets(mut self, secrets: impl IntoIterator<Item = Secret>) -> Self {
         self.known_secrets.extend(secrets);
         self
+    }
+
+    /// Calls `notice` with a command's label when a request has waited
+    /// [`command::CommandKind::wait_notice`] for it (EP §4.2.5: "waiting
+    /// for apiKeyHelper" after 10 s).
+    pub fn with_wait_notice(mut self, notice: WaitNotice) -> Self {
+        self.wait_notice = Some(notice);
+        self
+    }
+
+    /// Gives the notice after `after` instead of the kind's wait, for
+    /// every kind; tests use it.
+    pub fn with_wait_notice_after(mut self, after: Duration) -> Self {
+        self.wait_notice_after = Some(after);
+        self
+    }
+
+    /// The commands the plan's headers run, each once.
+    pub fn commands(&self) -> Vec<&CommandCredential> {
+        let mut commands: Vec<&CommandCredential> = Vec::new();
+        for header in &self.headers {
+            if let Some(command) = header.value.command()
+                && !commands.iter().any(|known| known.same_entry(command))
+            {
+                commands.push(command);
+            }
+        }
+        commands
     }
 
     /// Replaces the 300 s wait for headers and for each body read.
@@ -537,12 +596,30 @@ impl HttpPlan {
         (!labels.is_empty()).then(|| labels.join(" and "))
     }
 
-    /// The plan's known secrets plus the credential-shape patterns. It
-    /// borrows the plan, so it lives no longer than a request.
-    pub fn scrubber(&self) -> Scrubber<'_> {
+    /// Scrubs provider text with the plan's known secrets, the values its
+    /// commands printed lately and the credential-shape patterns.
+    pub fn scrub(&self, text: &str) -> String {
+        let recent: Vec<Arc<Secret>> = self
+            .commands()
+            .into_iter()
+            .flat_map(CommandCredential::recent)
+            .collect();
+        let mut scrubber = self.scrubber();
+        for value in &recent {
+            scrubber.add(reveal(value));
+        }
+        scrubber.scrub(text)
+    }
+
+    /// The plan's fixed secrets plus the credential-shape patterns. It
+    /// borrows the plan, so it lives no longer than a request; [`Self::scrub`]
+    /// adds the commands' values.
+    fn scrubber(&self) -> Scrubber<'_> {
         let mut scrubber = Scrubber::default();
         for header in &self.headers {
-            scrubber.add(reveal(&header.value));
+            if let Some(value) = header.value.fixed() {
+                scrubber.add(reveal(value));
+            }
         }
         for value in self.query.iter().flat_map(QueryParam::values) {
             scrubber.add(value);
@@ -558,7 +635,8 @@ impl HttpPlan {
 
     /// The values the chat's `SecretRedactor` keeps out of tool and shell
     /// output (EP §10.3), named by the variable that set each: both
-    /// credential slots, and each custom header or query parameter that
+    /// credential slots (for a command, the values it printed lately, named
+    /// by its kind), and each custom header or query parameter that
     /// carries a credential ([`quip_secrets::is_credential_header`]), a
     /// query value also in the encoded form the URL carries it in. A
     /// routing or tag header's value stays in tool output, which can hold a
@@ -568,7 +646,13 @@ impl HttpPlan {
     pub fn redaction_credentials(&self) -> Credentials {
         let mut credentials = Credentials::new();
         for header in &self.headers {
-            let value = reveal(&header.value);
+            let value = match &header.value {
+                CredentialValue::Fixed(value) => reveal(value),
+                CredentialValue::Command(command) => {
+                    credentials.extend(&command.redaction_credentials());
+                    continue;
+                }
+            };
             if header.credential {
                 credentials.add(&header.variable, value);
             } else {
@@ -596,16 +680,113 @@ impl HttpPlan {
         }
     }
 
+    /// A header's value for this request: its fixed value, or what its
+    /// command gave in `fetched`.
+    fn header_value<'a>(&'a self, index: usize, fetched: &'a Fetched) -> &'a str {
+        match (&self.headers[index].value, fetched.get(index)) {
+            (CredentialValue::Fixed(value), _) => reveal(value),
+            (CredentialValue::Command(_), Some(Some(fresh))) => reveal(&fresh.secret),
+            (CredentialValue::Command(_), _) => "",
+        }
+    }
+
+    /// Each header with its value for this request.
+    fn header_values<'a>(
+        &'a self,
+        fetched: &'a Fetched,
+    ) -> impl Iterator<Item = (&'a SecretHeader, &'a str)> {
+        self.headers
+            .iter()
+            .enumerate()
+            .map(move |(index, header)| (header, self.header_value(index, fetched)))
+    }
+
+    /// Takes each command's current value, running a command whose value is
+    /// stale off the async worker. A failed command fails the request with
+    /// [`ErrorKind::Authentication`].
+    async fn fetch(&self) -> Result<Fetched, ModelError> {
+        let mut fetched: Fetched = Vec::with_capacity(self.headers.len());
+        for (index, header) in self.headers.iter().enumerate() {
+            let fresh = match &header.value {
+                CredentialValue::Fixed(_) => None,
+                CredentialValue::Command(command) => {
+                    // Both slots of one helper share its value.
+                    let shared = self.headers[..index]
+                        .iter()
+                        .zip(&fetched)
+                        .find(|(earlier, _)| {
+                            earlier
+                                .value
+                                .command()
+                                .is_some_and(|earlier| earlier.same_entry(command))
+                        })
+                        .and_then(|(_, fresh)| fresh.clone());
+                    match shared {
+                        Some(fresh) => Some(fresh),
+                        None => Some(self.fetch_command(command).await?),
+                    }
+                }
+            };
+            fetched.push(fresh);
+        }
+        Ok(fetched)
+    }
+
+    async fn fetch_command(&self, command: &CommandCredential) -> Result<Fresh, ModelError> {
+        let handle = command.clone();
+        let mut task = tokio::task::spawn_blocking(move || handle.current());
+        let after = self.wait_notice_after.or(command.kind().wait_notice());
+        let joined = match (after, &self.wait_notice) {
+            (Some(after), Some(notice)) => match tokio::time::timeout(after, &mut task).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    notice(command.label());
+                    task.await
+                }
+            },
+            _ => task.await,
+        };
+        let failure = match joined {
+            Ok(Ok(fresh)) => return Ok(fresh),
+            Ok(Err(failure)) => failure,
+            Err(_) => {
+                return Err(ModelError::new(
+                    ErrorKind::Authentication,
+                    format!("Quip couldn't run {}", command.label()),
+                ));
+            }
+        };
+        let (code, text) = command::failure_reason(command.spec(), &failure);
+        Err(ModelError {
+            provider_code: Some(code.to_owned()),
+            ..ModelError::new(ErrorKind::Authentication, self.scrub(&text))
+        })
+    }
+
+    /// Marks rejected the command values `status` re-runs, and says whether
+    /// there were any.
+    fn reject(&self, status: StatusCode, fetched: &Fetched) -> bool {
+        let mut rejected = false;
+        for (header, fresh) in self.headers.iter().zip(fetched) {
+            if let (Some(command), Some(fresh)) = (header.value.command(), fresh)
+                && command.kind().rerun_statuses().contains(&status.as_u16())
+            {
+                command.reject(fresh.generation);
+                rejected = true;
+            }
+        }
+        rejected
+    }
+
     /// Runs the destination guards over the destination and every secret
-    /// header and query value.
-    fn check_guards(&self) -> Result<(), ModelError> {
+    /// header and query value, with the commands' values of this request.
+    fn check_guards(&self, fetched: &Fetched) -> Result<(), ModelError> {
         for guard in &self.guards {
             match guard {
                 Guard::ClaudeOauthShape => {
-                    if let Some(header) = self
-                        .headers
-                        .iter()
-                        .find(|header| reveal(&header.value).contains(OAUTH_TOKEN_PREFIX))
+                    if let Some((header, _)) = self
+                        .header_values(fetched)
+                        .find(|(_, value)| value.contains(OAUTH_TOKEN_PREFIX))
                     {
                         let source = Self::header_source(header);
                         return Err(refusal(
@@ -626,10 +807,9 @@ impl HttpPlan {
                 }
                 Guard::ChatGptToken => {
                     let header = self
-                        .headers
-                        .iter()
-                        .find(|header| holds_chatgpt_token(reveal(&header.value)))
-                        .map(Self::header_source);
+                        .header_values(fetched)
+                        .find(|(_, value)| holds_chatgpt_token(value))
+                        .map(|(header, _)| Self::header_source(header));
                     let query = || {
                         self.query
                             .iter()
@@ -968,25 +1148,52 @@ impl HttpClient {
         &self.inner.plan
     }
 
-    /// Scrubs provider text with the plan's secrets and the patterns.
+    /// Scrubs provider text with the plan's secrets, its commands' recent
+    /// values and the patterns.
     pub fn scrub(&self, text: &str) -> String {
-        self.inner.plan.scrubber().scrub(text)
+        self.inner.plan.scrub(text)
     }
 
-    /// Sends a request. The destination guards and the test egress guard run
-    /// first, so a refusal sends nothing. An error status reads at most
-    /// 64 KiB of the body.
-    pub async fn send(&self, request: HttpRequest) -> Result<Sent, ModelError> {
+    /// Sends a request. The commands' values are taken first, then the
+    /// destination guards and the test egress guard run, so a refusal sends
+    /// nothing. A status a command re-runs on (401, or 403 for
+    /// `apiKeyHelper`) sends the request once more with the command's new
+    /// value. An error status reads at most 64 KiB of the body.
+    pub async fn send(&self, mut request: HttpRequest) -> Result<Sent, ModelError> {
         let plan = &self.inner.plan;
-        plan.check_guards()?;
+        let body = request.body.take().map(Bytes::from);
+        let mut rerun = !plan.commands().is_empty();
+        loop {
+            let fetched = plan.fetch().await?;
+            plan.check_guards(&fetched)?;
+            let response = self.send_once(&request, body.clone(), &fetched).await?;
+            if rerun && plan.reject(response.status(), &fetched) {
+                // The rejected value's response is dropped unread, which
+                // closes its connection.
+                rerun = false;
+                continue;
+            }
+            return self.finish(response, request.timeout).await;
+        }
+    }
+
+    /// Sends one request with this attempt's command values; `body` is the
+    /// request's, which [`Self::send`] took out to send it again.
+    async fn send_once(
+        &self,
+        request: &HttpRequest,
+        body: Option<Bytes>,
+        fetched: &Fetched,
+    ) -> Result<Response, ModelError> {
+        let plan = &self.inner.plan;
         let url = plan.url(request.path, request.query.as_deref())?;
         egress::check_url(&url)
             .map_err(|denied| ModelError::new(ErrorKind::Transport, denied.to_string()))?;
         let mut headers = HeaderMap::new();
-        for (name, value) in request.headers {
-            headers.insert(name, value);
+        for (name, value) in &request.headers {
+            headers.insert(name.clone(), value.clone());
         }
-        for header in &plan.headers {
+        for (header, header_value) in plan.header_values(fetched) {
             // The request's protocol headers (`accept`, `anthropic-version`,
             // `anthropic-beta`) win over a custom header of the same name,
             // as a per-request header wins over a default one in Claude
@@ -995,10 +1202,9 @@ impl HttpClient {
                 continue;
             }
             let value = if header.prefix.is_empty() {
-                HeaderValue::from_str(reveal(&header.value))
+                HeaderValue::from_str(header_value)
             } else {
-                let joined =
-                    Secret::from_string(format!("{}{}", header.prefix, reveal(&header.value)));
+                let joined = Secret::from_string(format!("{}{header_value}", header.prefix));
                 HeaderValue::from_str(reveal(&joined))
             };
             let Ok(mut value) = value else {
@@ -1020,14 +1226,14 @@ impl HttpClient {
         let mut builder = self
             .inner
             .client
-            .request(request.method, url)
+            .request(request.method.clone(), url)
             .headers(headers);
-        if let Some(body) = request.body {
+        if let Some(body) = body {
             builder = builder.body(body);
         }
         let wait = request.timeout.unwrap_or(plan.idle_timeout);
         let host = plan.base.host.clone();
-        let response = tokio::time::timeout(wait, builder.send())
+        tokio::time::timeout(wait, builder.send())
             .await
             .map_err(|_| {
                 ModelError::transient(
@@ -1048,7 +1254,18 @@ impl HttpClient {
                     "failed to reach"
                 };
                 ModelError::transient(ErrorKind::Transport, format!("Quip {detail} {host}"), cause)
-            })?;
+            })
+    }
+
+    /// Reads a response's status and signals, and at most 64 KiB of an
+    /// error body.
+    async fn finish(
+        &self,
+        response: Response,
+        timeout: Option<Duration>,
+    ) -> Result<Sent, ModelError> {
+        let plan = &self.inner.plan;
+        let wait = timeout.unwrap_or(plan.idle_timeout);
         let status = response.status();
         let signals = ResponseSignals::read(response.headers(), plan.family, plan.is_first_party());
         if status.is_success() {

@@ -88,13 +88,15 @@ pub const CLAUDE_NONE: Guidance = Guidance {
     text: "Claude Code has no credentials Quip can use. Set ANTHROPIC_API_KEY, or ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN for a gateway.",
 };
 
-/// `apiKeyHelper` would fill a slot (slices 1-2).
+/// `apiKeyHelper` would fill a slot (slices 1-2). Since slice 3 Quip runs
+/// the helper, and no resolution gives this code.
 pub const CLAUDE_HELPER_NOT_YET: Guidance = Guidance {
     code: "claude.helper_not_yet",
     text: "Claude Code gets its key from apiKeyHelper (<layer>), which this version of Quip doesn't run yet. Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in this environment to use Claude in Quip.",
 };
 
-/// An Anthropic profile or federation (slices 1-2).
+/// An Anthropic profile or federation (slices 1-2). Since slice 3 Quip takes
+/// its token from `ant`, and no resolution gives this code.
 pub const CLAUDE_PROFILE_NOT_YET: Guidance = Guidance {
     code: "claude.profile_not_yet",
     text: "Claude Code uses an Anthropic profile (<source>), which this version of Quip doesn't support yet. Set ANTHROPIC_API_KEY to use Claude in Quip.",
@@ -112,10 +114,11 @@ pub const CLAUDE_ANT_MISSING: Guidance = Guidance {
     text: "Claude Code uses an Anthropic profile (<source>), but the `ant` CLI was not found on PATH. Install it or set ANTHROPIC_API_KEY.",
 };
 
-/// `apiKeyHelper` without an absolute `HOME` to run it in (slice 3).
-pub const CLAUDE_HELPER_NO_HOME: Guidance = Guidance {
-    code: "claude.helper_no_home",
-    text: "apiKeyHelper in <layer> runs from your home directory, but HOME isn't set to an absolute path in this chat's environment.",
+/// `apiKeyHelper` or `ant` without an absolute `HOME` to run it in (slice
+/// 3).
+pub const CLAUDE_COMMAND_NO_HOME: Guidance = Guidance {
+    code: "claude.command_no_home",
+    text: "Quip runs <source> from your home directory, but HOME isn't set to an absolute path in this chat's environment.",
 };
 
 /// `apiKeyHelper` failed every run of one refresh (slice 3, EP §4.2.5).

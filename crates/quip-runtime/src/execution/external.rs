@@ -9,6 +9,12 @@
 //! new environment id) at once. Every route builds on one HTTP client per
 //! resolution and one [`EndpointMemory`] per endpoint key, and takes a
 //! permit from the provider's own semaphore, separate from local admission.
+//!
+//! A credential command (`apiKeyHelper`, the `ant` token, a Codex `[auth]`
+//! command) is shared through the daemon's [`CredentialCache`], so every
+//! resolution and chat whose command is the same reuses one value within
+//! its refresh interval and runs one process at a time, and a chat's
+//! redactor knows every value the command printed lately (EP §4.2.5, §10.3).
 
 pub(crate) mod codex;
 pub(crate) mod codex_report;
@@ -35,9 +41,11 @@ use quip_external_config::{
         models::{self, ApiWindow, ResolvedClaudeModel},
         windows::{self, AUTOCOMPACT_BUFFER, ContextDefaultSource},
     },
+    command::{CommandCredential, CredentialCache},
 };
 use quip_models::{
     ModelProvider,
+    external::http::{HttpPlan, WaitNotice},
     wire::{
         anthropic::{
             AnthropicProvider, AnthropicSettings, UNKNOWN_API_WINDOW,
@@ -227,6 +235,8 @@ impl ClaudeModel {
 /// A usable Claude endpoint and the models it lists for one chat.
 pub(crate) struct ReadyClaude {
     provider: AnthropicProvider,
+    /// The credential commands its slots run, on the daemon's cache.
+    commands: Vec<CommandCredential>,
     pub(crate) models: Vec<ClaudeModel>,
     /// The headers it fills and where their values come from, as labels.
     credentials: Vec<CredentialSlot>,
@@ -287,9 +297,19 @@ impl ClaudeResolution {
         self.models().iter().find(|model| model.row.id == id)
     }
 
-    /// The credential values a chat's redactor removes.
-    pub(crate) fn credentials(&self) -> &Arc<Credentials> {
-        &self.credentials
+    /// The credential values a chat's redactor removes, with the values its
+    /// credential commands printed lately.
+    pub(crate) fn credentials(&self) -> Arc<Credentials> {
+        match &self.state {
+            ClaudeState::Ready(ready) if !ready.commands.is_empty() => {
+                let mut credentials = (*self.credentials).clone();
+                for command in &ready.commands {
+                    credentials.extend(&command.redaction_credentials());
+                }
+                Arc::new(credentials)
+            }
+            _ => Arc::clone(&self.credentials),
+        }
     }
 
     /// What `/login` and the model panel show for this chat: labels only.
@@ -372,9 +392,12 @@ impl ChatEntry {
 /// credential values, are dropped at each lookup and by the daemon's
 /// periodic reap; a chat's state goes when the chat is deleted or, for an
 /// ephemeral chat, closed. Endpoint memories last the daemon's lifetime by
-/// design (EP §5.6.1): one per endpoint, holding no credential.
+/// design (EP §5.6.1): one per endpoint, holding no credential. A
+/// credential command's value goes with the reap once no resolution holds
+/// the command and the value is stale.
 #[derive(Default)]
 pub(crate) struct ExternalProviders {
+    commands: CredentialCache,
     cache: Mutex<HashMap<ChatEnvironmentKey, Cached<ClaudeResolution>>>,
     codex_cache: Mutex<HashMap<ChatEnvironmentKey, Cached<codex::CodexResolution>>>,
     memories: Mutex<HashMap<String, Arc<EndpointMemory>>>,
@@ -467,7 +490,7 @@ impl ExternalProviders {
         credentials: &mut Credentials,
     ) -> ClaudeState {
         let resolved = credentials::resolve(config, view, &RealFs);
-        let endpoint = match resolved.verdict {
+        let mut endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {
                 return not_configured(settings, reason.code, &reason.text);
@@ -498,7 +521,19 @@ impl ExternalProviders {
         };
         let base =
             AnthropicSettings::new(first.external().wire_model.clone(), first.traits.clone());
-        let provider = match AnthropicProvider::new(*endpoint, base) {
+        endpoint.auth.share(&self.commands);
+        let commands = endpoint.auth.commands().into_iter().cloned().collect();
+        let credentials::ClaudeEndpoint {
+            base_url,
+            auth,
+            headers,
+            betas,
+            transport,
+            ..
+        } = *endpoint;
+        let plan = HttpPlan::claude(base_url, auth, headers, transport)
+            .with_wait_notice(command_wait_notice());
+        let provider = match AnthropicProvider::from_plan(plan, betas, base) {
             Ok(provider) => provider,
             Err(error) => {
                 return ClaudeState::Unavailable {
@@ -520,6 +555,7 @@ impl ExternalProviders {
         );
         ClaudeState::Ready(Box::new(ReadyClaude {
             provider: provider.with_memory(memory),
+            commands,
             models,
             credentials: slots,
             host,
@@ -555,18 +591,21 @@ impl ExternalProviders {
 
     /// Whether the periodic reap has anything to drop later.
     pub(crate) fn has_expiring(&self) -> bool {
-        !lock(&self.cache).is_empty()
+        !self.commands.is_empty()
+            || !lock(&self.cache).is_empty()
             || !lock(&self.codex_cache).is_empty()
             || lock(&self.chats)
                 .values()
                 .any(|entry| entry.owner.is_some())
     }
 
-    /// Drops expired resolutions and the state of closed ephemeral chats.
+    /// Drops expired resolutions, the state of closed ephemeral chats and
+    /// the stale values of credential commands no resolution holds.
     pub(crate) fn prune(&self) {
         retain_fresh(&mut lock(&self.cache));
         retain_fresh(&mut lock(&self.codex_cache));
         lock(&self.chats).retain(|_, entry| !entry.closed());
+        self.commands.prune();
     }
 
     /// Claude's concurrency permit, separate from Codex's and from local
@@ -663,6 +702,12 @@ fn retain_fresh<R>(cache: &mut HashMap<ChatEnvironmentKey, Cached<R>>) {
     cache.retain(|_, cached| cached.at.elapsed() < RESOLUTION_TTL);
 }
 
+/// What a request that waits long for a credential command writes to the
+/// daemon's log: the command's label, never its value (EP §4.2.5).
+pub(crate) fn command_wait_notice() -> WaitNotice {
+    Arc::new(|label: &str| eprintln!("quip: waiting for {label} to print a credential"))
+}
+
 /// The headers an endpoint fills, as labels (EP §6.8).
 pub(crate) fn credential_slots(endpoint: &credentials::ClaudeEndpoint) -> Vec<CredentialSlot> {
     [
@@ -675,7 +720,7 @@ pub(crate) fn credential_slots(endpoint: &credentials::ClaudeEndpoint) -> Vec<Cr
         Some(CredentialSlot {
             header: header.into(),
             source: origin.variable.into(),
-            layer: origin.source.layer_label().into(),
+            layer: origin.layer_label().into(),
         })
     })
     .collect()

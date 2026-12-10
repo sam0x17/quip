@@ -315,7 +315,7 @@ impl ExternalChat {
     /// Every credential value the chat's Claude Code and Codex
     /// configurations hold.
     fn credentials(&self) -> Arc<quip_agent::secrets::Credentials> {
-        let mut credentials = (**self.claude().credentials()).clone();
+        let mut credentials = (*self.claude().credentials()).clone();
         credentials.extend(self.codex().credentials());
         Arc::new(credentials)
     }

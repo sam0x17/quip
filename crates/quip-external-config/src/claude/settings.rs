@@ -3,7 +3,8 @@
 //! Only the keys below are deserialized. Every other key, including every
 //! credential-bearing `env` entry and unknown keys, is skipped with
 //! `serde::de::IgnoredAny`, so its value is never copied out of the input
-//! buffer. `apiKeyHelper` is checked for presence and type only.
+//! buffer. `apiKeyHelper` is checked for presence and type only, except by
+//! the `credentials` feature's pass, which reads the command into a secret.
 //!
 //! A layer is applied or dropped as Claude Code 2.1.340 does
 //! (`fixtures/claude-2.1.340/settings-layers.json`): a syntax error, a top
@@ -42,6 +43,7 @@ pub const ENV_ALLOWLIST: &[&str] = &[
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
     "CLAUDE_CODE_EFFORT_LEVEL",
     "CLAUDE_CODE_PROMPT_CACHE_TTL",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
     "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
@@ -76,7 +78,8 @@ pub struct ClaudeSettingsView {
     pub model: Option<String>,
     pub auto_compact_window: Option<u64>,
     pub available_models: Option<Vec<String>>,
-    /// Whether the file sets `apiKeyHelper`. The command is never read.
+    /// Whether the file sets `apiKeyHelper`. Only the credential pass reads
+    /// the command, into a secret (`SecretEnv`).
     pub api_key_helper: bool,
     pub force_login_method: Option<LoginMethod>,
     /// `allowedProviders`, as labels (see [`plain_label`]).
@@ -653,7 +656,7 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                     view.available_models.is_some()
                 }
                 RootKey::ApiKeyHelper => {
-                    view.api_key_helper = map.next_value_seed(StringPresence)?;
+                    view.api_key_helper = read_helper(&mut self.secrets, &mut map)?;
                     view.api_key_helper
                 }
                 RootKey::AutoCompactWindow => {
@@ -700,6 +703,70 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
             }
         }
         Ok(view)
+    }
+}
+
+/// Reads `apiKeyHelper`: whether it is a string, and for the credential
+/// pass the command itself, into a secret. A later key replaces an earlier
+/// one, and a wrong type leaves none.
+#[cfg(feature = "credentials")]
+fn read_helper<'de, A: MapAccess<'de>>(sink: &mut Sink<'_>, map: &mut A) -> Result<bool, A::Error> {
+    let Some(secrets) = sink.as_deref_mut() else {
+        return map.next_value_seed(StringPresence);
+    };
+    let helper = map.next_value_seed(HelperSeed)?;
+    let present = helper.is_some();
+    secrets.set_helper(helper);
+    Ok(present)
+}
+#[cfg(not(feature = "credentials"))]
+fn read_helper<'de, A: MapAccess<'de>>(_: &mut Sink<'_>, map: &mut A) -> Result<bool, A::Error> {
+    map.next_value_seed(StringPresence)
+}
+
+/// A string read straight into a secret; any other value is skipped unread.
+#[cfg(feature = "credentials")]
+struct HelperSeed;
+
+#[cfg(feature = "credentials")]
+impl<'de> DeserializeSeed<'de> for HelperSeed {
+    type Value = Option<crate::Secret>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+#[cfg(feature = "credentials")]
+impl<'de> Visitor<'de> for HelperSeed {
+    type Value = Option<crate::Secret>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(crate::Secret::new(value)))
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
     }
 }
 

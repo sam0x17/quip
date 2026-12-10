@@ -138,6 +138,8 @@ pub struct ClaudeReport {
     pub models: Vec<ReportedModel>,
     pub notices: Vec<Notice>,
     kind: Option<CredentialKind>,
+    /// Whether `apiKeyHelper` fills a slot.
+    helper: bool,
     aliases: Vec<(String, String)>,
     provider: Option<AnthropicProvider>,
     config: Option<ClaudeConfig>,
@@ -146,7 +148,8 @@ pub struct ClaudeReport {
 
 impl ClaudeReport {
     /// Resolves Claude for `env` and `cwd` under `settings`, reading files
-    /// only. Nothing is spawned and nothing is sent.
+    /// only. Nothing is spawned and nothing is sent: a credential command
+    /// runs only when [`Self::probe`] sends.
     pub fn resolve(env: EnvView, cwd: &Path, settings: &ProvidersSettings) -> Self {
         let settings = &settings.claude;
         let mut report = Self {
@@ -163,6 +166,7 @@ impl ClaudeReport {
             models: Vec::new(),
             notices: Vec::new(),
             kind: None,
+            helper: false,
             aliases: Vec::new(),
             provider: None,
             config: None,
@@ -225,6 +229,10 @@ impl ClaudeReport {
         };
         report.verdict = ClaudeVerdict::Ready;
         report.kind = endpoint.auth.kind();
+        report.helper = [&endpoint.auth.bearer, &endpoint.auth.api_key]
+            .into_iter()
+            .flatten()
+            .any(|slot| slot.origin.variable == credentials::HELPER_ORIGIN);
         report.credentials = credential_slots(&endpoint);
         report.headers = endpoint
             .headers
@@ -396,7 +404,7 @@ impl ClaudeReport {
             };
         }
         match self.kind {
-            Some(kind) if agrees(kind, &status) => LoginCheck::Agrees(status.label()),
+            Some(kind) if agrees(kind, self.helper, &status) => LoginCheck::Agrees(status.label()),
             Some(_) => LoginCheck::Differs {
                 reported: status.label(),
                 quip: self
@@ -437,10 +445,14 @@ impl ClaudeReport {
 
 /// Claude Code's answer agrees when it names the same credential: an API
 /// key as `apiKeySource ANTHROPIC_API_KEY`, a Bearer token as `authMethod
-/// oauth_token`, and both as both.
-fn agrees(kind: CredentialKind, status: &AuthStatus) -> bool {
+/// oauth_token`, both as both, and a slot `apiKeyHelper` fills as
+/// `authMethod api_key_helper`.
+fn agrees(kind: CredentialKind, helper: bool, status: &AuthStatus) -> bool {
     let key = status.api_key_source.as_deref() == Some("ANTHROPIC_API_KEY");
     let token = status.auth_method == "oauth_token";
+    if helper {
+        return status.logged_in && status.auth_method == "api_key_helper";
+    }
     status.logged_in
         && match kind {
             CredentialKind::ApiKey => key && status.auth_method == "api_key",
@@ -654,6 +666,7 @@ mod tests {
 
     #[test]
     fn claude_codes_answer_agrees_only_with_the_same_credential() {
+        let agrees_plain = |kind, status: &AuthStatus| agrees(kind, false, status);
         let status = |method: &str, source: Option<&str>| AuthStatus {
             logged_in: true,
             auth_method: method.into(),
@@ -663,20 +676,27 @@ mod tests {
         let key = status("api_key", Some("ANTHROPIC_API_KEY"));
         let token = status("oauth_token", None);
         let both = status("oauth_token", Some("ANTHROPIC_API_KEY"));
-        assert!(agrees(CredentialKind::ApiKey, &key));
-        assert!(!agrees(CredentialKind::ApiKey, &token));
-        assert!(agrees(CredentialKind::AuthToken, &token));
-        assert!(agrees(CredentialKind::AuthToken, &both));
-        assert!(agrees(CredentialKind::Both, &both));
-        assert!(!agrees(CredentialKind::Both, &token));
-        assert!(!agrees(
+        assert!(agrees_plain(CredentialKind::ApiKey, &key));
+        assert!(!agrees_plain(CredentialKind::ApiKey, &token));
+        assert!(agrees_plain(CredentialKind::AuthToken, &token));
+        assert!(agrees_plain(CredentialKind::AuthToken, &both));
+        assert!(agrees_plain(CredentialKind::Both, &both));
+        assert!(!agrees_plain(CredentialKind::Both, &token));
+        assert!(!agrees_plain(
             CredentialKind::AuthToken,
             &status("claude.ai", None)
         ));
+        // A helper agrees with Claude Code's own helper answer, whichever
+        // slots it fills, and nothing else does.
+        let helper = status("api_key_helper", Some("apiKeyHelper"));
+        assert!(agrees(CredentialKind::Both, true, &helper));
+        assert!(agrees(CredentialKind::ApiKey, true, &helper));
+        assert!(!agrees(CredentialKind::Both, true, &both));
+        assert!(!agrees_plain(CredentialKind::ApiKey, &helper));
         let signed_out = AuthStatus {
             logged_in: false,
             ..token
         };
-        assert!(!agrees(CredentialKind::AuthToken, &signed_out));
+        assert!(!agrees_plain(CredentialKind::AuthToken, &signed_out));
     }
 }

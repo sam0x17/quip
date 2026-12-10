@@ -803,3 +803,148 @@ async fn the_claude_concurrency_cap_holds_across_chats() {
     assert_eq!(claude.requests().len(), 2);
     daemon.stop().await;
 }
+
+/// `apiKeyHelper` fills both slots of a chat whose environment has no key
+/// (EP §4.2.5): its value is sent, reused within its TTL, run again once
+/// after a 401, and a tool that prints it is journaled and sent on only
+/// redacted (EP §10.3).
+#[tokio::test]
+async fn an_api_key_helper_fills_the_slots_and_its_value_is_redacted() {
+    const HELPER_TOKEN: &str = "quip-sentinel-helper-token-0006";
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let home = home(&fixture, "helper home");
+    let token_file = home.join("helper-token.txt");
+    fs::write(&token_file, format!("{HELPER_TOKEN}\n")).unwrap();
+    let runs = home.join("helper-runs.log");
+    let helper = format!(
+        "echo run >> '{}'; cat '{}'",
+        runs.display(),
+        token_file.display()
+    );
+    fs::write(
+        home.join(".claude/settings.json"),
+        json!({
+            "apiKeyHelper": helper,
+            "env": {"ANTHROPIC_BASE_URL": claude.base_url()},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(&mut client, environment(&home, &[]))
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let claude_status = &initial.providers[0];
+    assert_eq!(claude_status.state, ProviderState::Ready);
+    let layers: Vec<_> = claude_status
+        .credentials
+        .iter()
+        .map(|slot| (slot.source.as_str(), slot.layer.as_str()))
+        .collect();
+    assert_eq!(
+        layers,
+        [
+            ("apiKeyHelper", "user settings"),
+            ("apiKeyHelper", "user settings")
+        ]
+    );
+    assert!(!runs.exists(), "listing models runs no helper");
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+
+    claude.push(anthropic::error(
+        401,
+        "authentication_error",
+        "invalid x-api-key",
+    ));
+    claude.push(anthropic::tool_use(
+        "claude-opus-5-5",
+        "toolu_read",
+        "read",
+        json!({"path": token_file.to_str().unwrap()}),
+    ));
+    claude.push(anthropic::text("claude-opus-5-5", "Read it."));
+    let run = turn(&mut client, &session, "read the token").await;
+    let run = finished_run(&mut client, run.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 3);
+    for captured in &requests {
+        assert_eq!(captured.header("x-api-key"), Some(HELPER_TOKEN));
+        assert_eq!(
+            captured.header("authorization"),
+            Some(format!("Bearer {HELPER_TOKEN}").as_str())
+        );
+    }
+    // Once for the first request, once after its 401; the third request
+    // reuses the value.
+    assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 2);
+    let journaled =
+        serde_json::to_string(&history(&mut client, session.active_branch).await).unwrap();
+    assert!(journaled.contains("<redacted:apiKeyHelper>"), "{journaled}");
+    assert!(!journaled.contains(HELPER_TOKEN));
+    let body = String::from_utf8_lossy(&requests[2].body).into_owned();
+    assert!(body.contains("<redacted:apiKeyHelper>"), "{body}");
+    assert!(!body.contains(HELPER_TOKEN));
+    daemon.stop().await;
+}
+
+/// A helper that fails three times in a row blocks the turn with its
+/// reason code and one scrubbed line of its standard error, sends nothing,
+/// and runs again on the next message (EP §4.2.5).
+#[tokio::test]
+async fn a_failing_helper_blocks_the_turn_without_its_output() {
+    const PRINTED: &str = "quip-sentinel-helper-printed-0007";
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let home = home(&fixture, "failing helper home");
+    let runs = home.join("helper-runs.log");
+    let helper = format!(
+        "echo run >> '{}'; echo {PRINTED}; echo \"vault sealed for {PRINTED}\" >&2; exit 3",
+        runs.display()
+    );
+    fs::write(
+        home.join(".claude/settings.json"),
+        json!({
+            "apiKeyHelper": helper,
+            "env": {"ANTHROPIC_BASE_URL": claude.base_url()},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(&mut client, environment(&home, &[]))
+        .await;
+    let initial = state(&mut client, session.id).await;
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    let run = turn(&mut client, &session, "hello").await;
+    let run = finished_run(&mut client, run.id).await;
+    assert_ne!(run.state, RunState::Completed);
+    let reason = run.reason.clone().unwrap_or_default();
+    assert!(
+        reason.starts_with(
+            "Authentication: apiKeyHelper in user settings failed 3 times in a row (exited \
+             with status 3: vault sealed for <redacted>)."
+        ),
+        "{reason}"
+    );
+    assert!(!reason.contains(PRINTED), "{reason}");
+    assert!(claude.requests().is_empty(), "nothing is sent");
+    assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 3);
+    let journaled =
+        serde_json::to_string(&history(&mut client, session.active_branch).await).unwrap();
+    assert!(!journaled.contains(PRINTED), "{journaled}");
+    daemon.stop().await;
+}

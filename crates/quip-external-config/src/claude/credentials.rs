@@ -16,13 +16,22 @@
 //! 3. the OAuth-shape guard on every filled slot:
 //!    `Refused(claude.oauth_shaped_token)` (and, at step 6, on every custom
 //!    header value);
-//! 4. `apiKeyHelper` for a slot the environment leaves empty:
-//!    `Unsupported(claude.helper_not_yet)` until slice 3;
+//! 4. `apiKeyHelper` (EP §4.2.5), from the highest user or managed layer
+//!    that sets it, fills each slot the environment leaves empty with one
+//!    [`CommandCredential`]; a relative helper is
+//!    `Unsupported(claude.helper_relative)`;
 //! 5. with neither slot: `CLAUDE_CODE_OAUTH_TOKEN` gives
-//!    `Unsupported(claude.setup_token)`, an Anthropic profile
-//!    `Unsupported(claude.profile_not_yet)`, anything else
+//!    `Unsupported(claude.setup_token)`; an Anthropic profile fills the
+//!    bearer slot with the token `ant auth print-credentials --access-token`
+//!    prints (EP §4.4), or gives `NotConfigured(claude.ant_missing)` when
+//!    `ant` isn't on `PATH`; anything else gives
 //!    `NotConfigured(claude.no_usable_credential)`;
 //! 6. the base URL, custom headers, betas, transport variables and billing.
+//!
+//! Resolution runs no command: a command slot holds a
+//! [`CredentialValue::Command`] on its own entry, which the daemon moves
+//! onto its [`crate::command::CredentialCache`], and the request path runs
+//! it.
 //!
 //! An explicit check (`claude auth status --json`) can then refine
 //! `claude.no_usable_credential` with [`ClaudeCredentials::refine`], and
@@ -31,13 +40,17 @@
 //!
 //! Nothing here implements `Serialize` or `Clone`; values leave only through
 //! [`Secret::expose`].
+//!
+//! [`CommandCredential`]: crate::command::CommandCredential
 
 use super::auth_status::{AuthStatus, LoginState};
 use super::env::{ClaudeEnv, EnvSource, IGNORED_WHEN_MANAGED_BY_HOST, effective, managed_by_host};
 use super::settings::{ClaudeLayerKind, ClaudeSettings, JsString, plain_label};
 use super::transport::LoginKind;
 use crate::{
-    EnvView, FileKind, Fs, Notice, Platform, Secret, guidance, home_dir,
+    EnvView, FileKind, Fs, Notice, Platform, Secret,
+    command::{self, CommandCredential, CommandSpec, CredentialValue, HelperRefusal},
+    guidance, home_dir,
     scrub::{HEADER_SECRET_NAMES, Scrubber, URL_SECRET_NAMES, is_secret_name, url_credentials},
 };
 use quip_secrets::Credentials;
@@ -112,10 +125,11 @@ const REFUSED_HEADERS: &[&str] = &[
     "content-length",
 ];
 
-/// One layer's credential `env` entries.
+/// One layer's credential `env` entries and its `apiKeyHelper` command.
 #[derive(Default)]
 pub struct SecretEnv {
     values: BTreeMap<&'static str, Secret>,
+    helper: Option<Secret>,
 }
 
 impl SecretEnv {
@@ -123,18 +137,32 @@ impl SecretEnv {
         self.values.insert(name, value);
     }
 
+    /// Forgets the `env` entries, for a later `env` object; the helper
+    /// stays.
     pub(crate) fn clear(&mut self) {
         self.values.clear();
+    }
+
+    pub(crate) fn set_helper(&mut self, helper: Option<Secret>) {
+        self.helper = helper;
     }
 
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.values.keys().copied()
     }
+
+    /// The layer's `apiKeyHelper` command.
+    pub fn helper(&self) -> Option<&Secret> {
+        self.helper.as_ref()
+    }
 }
 
 impl fmt::Debug for SecretEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_set().entries(self.values.keys()).finish()
+        f.debug_struct("SecretEnv")
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .field("helper", &self.helper.is_some())
+            .finish()
     }
 }
 
@@ -177,6 +205,13 @@ impl<'de> DeserializeSeed<'de> for SecretSeed {
     }
 }
 
+/// The [`Origin::variable`] of a slot `apiKeyHelper` fills; its source is
+/// the settings layer that sets the helper.
+pub const HELPER_ORIGIN: &str = "apiKeyHelper";
+/// The [`Origin::variable`] of a slot the `ant` CLI's token fills; its
+/// source is where the profile came from.
+pub const ANT_ORIGIN: &str = "ant";
+
 /// Where a credential or endpoint value came from: a variable name and a
 /// source, never the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -186,9 +221,26 @@ pub struct Origin {
 }
 
 impl Origin {
-    /// `ANTHROPIC_AUTH_TOKEN from the env block of user settings`.
+    /// `ANTHROPIC_AUTH_TOKEN from the env block of user settings`,
+    /// `apiKeyHelper in user settings`, or `ant auth print-credentials`.
     pub fn label(&self) -> String {
-        format!("{} from {}", self.variable, self.source.label())
+        match self.variable {
+            HELPER_ORIGIN => format!("apiKeyHelper in {}", self.layer_label()),
+            ANT_ORIGIN => command::ANT_LABEL.to_owned(),
+            _ => format!("{} from {}", self.variable, self.source.label()),
+        }
+    }
+
+    /// The short form provider surfaces show next to the variable name:
+    /// `user settings env`, or `user settings` for a helper and `ant CLI`
+    /// for the `ant` token.
+    pub fn layer_label(&self) -> &'static str {
+        match (self.variable, self.source) {
+            (HELPER_ORIGIN, EnvSource::ManagedSettings) => "managed settings",
+            (HELPER_ORIGIN, _) => "user settings",
+            (ANT_ORIGIN, _) => "ant CLI",
+            (_, source) => source.layer_label(),
+        }
     }
 }
 
@@ -344,8 +396,18 @@ pub(crate) fn add_redaction(credentials: &mut Credentials, name: &str, value: &s
 /// One filled header slot.
 #[derive(Debug)]
 pub struct Credential {
-    pub secret: Secret,
+    pub value: CredentialValue,
     pub origin: Origin,
+}
+
+impl Credential {
+    /// A slot an environment value fills.
+    pub fn fixed(secret: Secret, origin: Origin) -> Self {
+        Self {
+            value: CredentialValue::Fixed(secret),
+            origin,
+        }
+    }
 }
 
 /// The two independent header slots.
@@ -367,6 +429,26 @@ pub enum CredentialKind {
 }
 
 impl AuthPlan {
+    /// Moves the slots' commands onto `cache`'s shared entries.
+    pub fn share(&mut self, cache: &command::CredentialCache) {
+        for slot in [&mut self.bearer, &mut self.api_key].into_iter().flatten() {
+            slot.value.share(cache);
+        }
+    }
+
+    /// The commands the slots run, each once.
+    pub fn commands(&self) -> Vec<&CommandCredential> {
+        let mut commands: Vec<&CommandCredential> = Vec::new();
+        for slot in [&self.bearer, &self.api_key].into_iter().flatten() {
+            if let Some(command) = slot.value.command()
+                && !commands.iter().any(|known| known.same_entry(command))
+            {
+                commands.push(command);
+            }
+        }
+        commands
+    }
+
     pub fn kind(&self) -> Option<CredentialKind> {
         match (&self.bearer, &self.api_key) {
             (Some(_), Some(_)) => Some(CredentialKind::Both),
@@ -663,7 +745,8 @@ const CLOUD_SWITCHES: [(&str, &str); 4] = [
 ];
 
 /// Resolves Claude credentials. Reads no file except the Anthropic profile
-/// marker, and runs nothing.
+/// marker, looks for `ant` on `PATH` only for a profile, and runs nothing:
+/// a helper or `ant` runs when a request needs its value.
 pub fn resolve(config: &ClaudeConfig, snapshot: &EnvView, fs: &dyn Fs) -> ClaudeCredentials {
     let mut notices = Vec::new();
     let verdict = verdict(config, snapshot, fs, &mut notices);
@@ -714,6 +797,7 @@ fn verdict(
         ));
     }
     let mut env = CredentialEnv::merge(snapshot, &config.secrets);
+    let command_env = command_env(snapshot, &env, &config.env);
     let bearer = env.take("ANTHROPIC_AUTH_TOKEN");
     let api_key = env.take("ANTHROPIC_API_KEY");
     for (secret, origin) in bearer.iter().chain(api_key.iter()) {
@@ -724,29 +808,52 @@ fn verdict(
             ));
         }
     }
-    let helper = config.settings.api_key_helper(config.env.managed_by_host());
-    if let Some(layer) = helper
-        && (bearer.is_none() || api_key.is_none())
-    {
-        let file = config
-            .settings
-            .layers()
-            .find(|candidate| candidate.kind == layer)
-            .map(|candidate| format!("{} ({})", layer.label(), candidate.file))
-            .unwrap_or_else(|| layer.label().to_owned());
-        return Verdict::Unsupported(reason(guidance::CLAUDE_HELPER_NOT_YET, &[("layer", &file)]));
+    let mut bearer = bearer.map(|(secret, origin)| Credential::fixed(secret, origin));
+    let mut api_key = api_key.map(|(secret, origin)| Credential::fixed(secret, origin));
+    if bearer.is_none() || api_key.is_none() {
+        match helper_command(config, snapshot, &command_env) {
+            Ok(Some((command, origin))) => {
+                for slot in [&mut bearer, &mut api_key] {
+                    if slot.is_none() {
+                        *slot = Some(Credential {
+                            value: CredentialValue::Command(command.clone()),
+                            origin,
+                        });
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(verdict) => return verdict,
+        }
     }
     if bearer.is_none() && api_key.is_none() {
         if env.get("CLAUDE_CODE_OAUTH_TOKEN").is_some() {
             return Verdict::Unsupported(reason(guidance::CLAUDE_SETUP_TOKEN, &[]));
         }
-        if let Some(source) = profile_source(&env, snapshot, fs) {
-            return Verdict::Unsupported(reason(
-                guidance::CLAUDE_PROFILE_NOT_YET,
-                &[("source", &source)],
-            ));
-        }
-        return Verdict::NotConfigured(reason(guidance::CLAUDE_NO_USABLE_CREDENTIAL, &[]));
+        let Some((source, profile)) = profile_source(&env, snapshot, fs) else {
+            return Verdict::NotConfigured(reason(guidance::CLAUDE_NO_USABLE_CREDENTIAL, &[]));
+        };
+        bearer = match ant_command(config, snapshot, &command_env, fs) {
+            Ok(command) => Some(Credential {
+                value: CredentialValue::Command(command),
+                origin: Origin {
+                    variable: ANT_ORIGIN,
+                    source: profile,
+                },
+            }),
+            Err(AntRefusal::Missing) => {
+                return Verdict::NotConfigured(reason(
+                    guidance::CLAUDE_ANT_MISSING,
+                    &[("source", &source)],
+                ));
+            }
+            Err(AntRefusal::NoHome) => {
+                return Verdict::NotConfigured(reason(
+                    guidance::CLAUDE_COMMAND_NO_HOME,
+                    &[("source", command::ANT_LABEL)],
+                ));
+            }
+        };
     }
     let (base_url, base_url_origin) = match env.get("ANTHROPIC_BASE_URL") {
         Some((value, origin)) => match BaseUrl::parse(value.value()) {
@@ -812,10 +919,7 @@ fn verdict(
     Verdict::Ready(Box::new(ClaudeEndpoint {
         base_url,
         base_url_origin,
-        auth: AuthPlan {
-            bearer: bearer.map(|(secret, origin)| Credential { secret, origin }),
-            api_key: api_key.map(|(secret, origin)| Credential { secret, origin }),
-        },
+        auth: AuthPlan { bearer, api_key },
         headers,
         betas,
         transport,
@@ -830,13 +934,124 @@ fn reason(guidance: guidance::Guidance, substitutions: &[(&str, &str)]) -> Reaso
     }
 }
 
+/// The environment a credential command gets, as Claude Code's would be:
+/// the snapshot with the credential, endpoint and transport variables and
+/// the allowlisted variables the settings layers set or remove applied.
+/// Other names in a settings `env` block are not read, so a command doesn't
+/// see them (EP §4.7).
+fn command_env(
+    snapshot: &EnvView,
+    merged: &CredentialEnv,
+    effective: &super::env::ClaudeEnv,
+) -> EnvView {
+    let mut env = snapshot.clone();
+    for &name in CREDENTIAL_ENV_NAMES {
+        env = match merged.get(name) {
+            Some((value, origin)) if origin.source != EnvSource::Shell => {
+                env.with(name, value.value())
+            }
+            Some(_) => env,
+            None => env.without(name),
+        };
+    }
+    for (name, value) in effective.iter() {
+        if value.source != EnvSource::Shell {
+            env = env.with(name, &value.value);
+        }
+    }
+    env
+}
+
+/// The `apiKeyHelper` of the highest user or managed layer that sets one,
+/// as a command and the origin of the slots it fills. `Ok(None)` without
+/// a helper, or with an empty one, which Claude Code ignores; a verdict
+/// when the helper can't run.
+fn helper_command(
+    config: &ClaudeConfig,
+    snapshot: &EnvView,
+    command_env: &EnvView,
+) -> Result<Option<(CommandCredential, Origin)>, Verdict> {
+    let Some(layer) = config.settings.api_key_helper(config.env.managed_by_host()) else {
+        return Ok(None);
+    };
+    let secrets = match layer {
+        ClaudeLayerKind::User => config.secrets.user.as_ref(),
+        ClaudeLayerKind::Managed => config.secrets.managed.as_ref(),
+    };
+    let Some(helper) = secrets
+        .and_then(SecretEnv::helper)
+        .filter(|helper| !helper.value().trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let file = config
+        .settings
+        .layers()
+        .find(|candidate| candidate.kind == layer)
+        .map(|candidate| format!("{} ({})", layer.label(), candidate.file))
+        .unwrap_or_else(|| layer.label().to_owned());
+    let ttl = command::helper_ttl(config.env.value(command::HELPER_TTL_VARIABLE));
+    let scrubber = config.scrubber(snapshot);
+    match CommandSpec::claude_helper(helper, layer.label(), command_env, ttl, &scrubber) {
+        Ok(spec) => Ok(Some((
+            CommandCredential::standalone(spec),
+            Origin {
+                variable: HELPER_ORIGIN,
+                source: layer.into(),
+            },
+        ))),
+        Err(HelperRefusal::Relative) => Err(Verdict::Unsupported(reason(
+            guidance::CLAUDE_HELPER_RELATIVE,
+            &[("layer", &file)],
+        ))),
+        Err(HelperRefusal::NoHome) => Err(Verdict::NotConfigured(reason(
+            guidance::CLAUDE_COMMAND_NO_HOME,
+            &[("source", &format!("apiKeyHelper in {file}"))],
+        ))),
+    }
+}
+
+/// Why the `ant` token can't be had.
+enum AntRefusal {
+    /// `ant` is not on the sanitized `PATH`.
+    Missing,
+    NoHome,
+}
+
+/// `ant auth print-credentials --access-token`, when `ant` is a file on
+/// the `PATH` the command gets (its absolute entries).
+fn ant_command(
+    config: &ClaudeConfig,
+    snapshot: &EnvView,
+    command_env: &EnvView,
+    fs: &dyn Fs,
+) -> Result<CommandCredential, AntRefusal> {
+    let path = command::sanitized_path(command_env.get_os("PATH").unwrap_or_default());
+    let found = std::env::split_paths(&path).any(|dir| {
+        fs.kind(&dir.join("ant"))
+            .is_ok_and(|kind| kind == FileKind::File)
+    });
+    if !found {
+        return Err(AntRefusal::Missing);
+    }
+    let scrubber = config.scrubber(snapshot);
+    CommandSpec::ant(command_env, &scrubber)
+        .map(CommandCredential::standalone)
+        .ok_or(AntRefusal::NoHome)
+}
+
 /// `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID`, or an active profile
 /// under `$XDG_CONFIG_HOME/anthropic` (else `~/.config/anthropic`): a label
-/// for the guidance.
-fn profile_source(env: &CredentialEnv, snapshot: &EnvView, fs: &dyn Fs) -> Option<String> {
+/// for the guidance and where it came from (the environment for the
+/// profile file).
+fn profile_source(
+    env: &CredentialEnv,
+    snapshot: &EnvView,
+    fs: &dyn Fs,
+) -> Option<(String, EnvSource)> {
     for name in ["ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID"] {
         if let Some((_, origin)) = env.get(name) {
-            return Some(origin.label());
+            return Some((origin.label(), origin.source));
         }
     }
     let base = snapshot
@@ -848,9 +1063,12 @@ fn profile_source(env: &CredentialEnv, snapshot: &EnvView, fs: &dyn Fs) -> Optio
     fs.kind(&marker)
         .is_ok_and(|kind| kind == FileKind::File)
         .then(|| {
-            format!(
-                "the active profile in {}",
-                crate::label(&base.join("anthropic"), snapshot)
+            (
+                format!(
+                    "the active profile in {}",
+                    crate::label(&base.join("anthropic"), snapshot)
+                ),
+                EnvSource::Shell,
             )
         })
 }

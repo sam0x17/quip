@@ -4,18 +4,23 @@
 
 mod support;
 
+use quip_external_config::command::{CommandCredential, CommandKind, DEFAULT_TTL};
 use quip_external_config::{
     EnvView, Platform, Secret,
     claude::{
         self,
         auth_status::AuthStatus,
-        credentials::{Billing, ClaudeConfig, ClaudeCredentials, CredentialKind, Verdict, resolve},
+        credentials::{
+            ANT_ORIGIN, Billing, ClaudeConfig, ClaudeCredentials, Credential, CredentialKind,
+            HELPER_ORIGIN, Verdict, resolve,
+        },
         env::EnvSource,
         transport::{
             LoginKind, SessionProfile, SettingSources, TransportChoice, TransportPolicy, choose,
         },
     },
 };
+use std::{path::Path, time::Duration};
 use support::{RecordingFs, Tree, env, sentinel::Sentinel};
 
 const MANAGED: &str = "/etc/claude-code/managed-settings.json";
@@ -119,12 +124,12 @@ fn each_slot_fills_from_the_shell_user_or_managed_env() {
             };
             assert_eq!(endpoint.auth.kind(), Some(expected), "{place} {slots:?}");
             if let Some(api_key) = &endpoint.auth.api_key {
-                assert!(api_key.secret.matches(key.as_str()));
+                assert!(api_key.value.fixed().unwrap().matches(key.as_str()));
                 assert_eq!(api_key.origin.source, source);
                 assert_eq!(api_key.origin.variable, "ANTHROPIC_API_KEY");
             }
             if let Some(bearer) = &endpoint.auth.bearer {
-                assert!(bearer.secret.matches(token.as_str()));
+                assert!(bearer.value.fixed().unwrap().matches(token.as_str()));
                 assert_eq!(bearer.origin.source, source);
             }
             assert_eq!(endpoint.base_url.as_string(), "https://api.anthropic.com");
@@ -152,7 +157,7 @@ fn managed_beats_user_beats_shell_and_empty_removes() {
     );
     let (_, resolved) = run(&tree, &[("ANTHROPIC_API_KEY", shell_key.as_str())]);
     let key = ready(&resolved).auth.api_key.as_ref().unwrap();
-    assert!(key.secret.matches(managed_key.as_str()));
+    assert!(key.value.fixed().unwrap().matches(managed_key.as_str()));
     assert_eq!(key.origin.source, EnvSource::ManagedSettings);
 
     let tree = Tree::new();
@@ -167,7 +172,9 @@ fn managed_beats_user_beats_shell_and_empty_removes() {
             .api_key
             .as_ref()
             .unwrap()
-            .secret
+            .value
+            .fixed()
+            .unwrap()
             .matches(user_key.as_str())
     );
 
@@ -296,45 +303,87 @@ fn an_oauth_token_behind_whitespace_a_scheme_or_in_a_header_is_refused() {
     assert!(matches!(resolved.verdict, Verdict::Ready(_)));
 }
 
+/// The command a slot holds, which resolution never runs.
+fn command_of(credential: &Credential) -> &CommandCredential {
+    credential.value.command().expect("a command slot")
+}
+
 #[test]
-fn a_helper_blocks_until_both_slots_come_from_the_environment() {
+fn a_helper_fills_each_slot_the_environment_leaves_empty() {
     let key = Sentinel::new();
     let token = Sentinel::new();
-    let helper = r#"{"apiKeyHelper":"/opt/bin/get-key"}"#;
-    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
+    let argument = Sentinel::new();
+    let helper =
+        serde_json::json!({ "apiKeyHelper": format!("/opt/bin/get-key {}", argument.as_str()) })
+            .to_string();
+    // (shell, bearer from the helper, x-api-key from the helper)
+    type Case<'a> = (&'a [(&'a str, &'a str)], bool, bool);
     let cases: [Case; 4] = [
-        (
-            &[("ANTHROPIC_API_KEY", key.as_str())],
-            Some("claude.helper_not_yet"),
-        ),
-        (
-            &[("ANTHROPIC_AUTH_TOKEN", token.as_str())],
-            Some("claude.helper_not_yet"),
-        ),
-        (&[], Some("claude.helper_not_yet")),
+        (&[("ANTHROPIC_API_KEY", key.as_str())], true, false),
+        (&[("ANTHROPIC_AUTH_TOKEN", token.as_str())], false, true),
+        (&[], true, true),
         (
             &[
                 ("ANTHROPIC_API_KEY", key.as_str()),
                 ("ANTHROPIC_AUTH_TOKEN", token.as_str()),
             ],
-            None,
+            false,
+            false,
         ),
     ];
-    for (shell, code) in cases {
+    for (shell, bearer_helper, key_helper) in cases {
         let tree = Tree::new();
-        tree.file(USER, helper);
-        let (_, resolved) = run(&tree, shell);
-        assert_eq!(resolved.verdict.code(), code, "{shell:?}");
-        if code.is_some() {
-            assert_eq!(
-                resolved.verdict.reason().unwrap().text,
-                "Claude Code gets its key from apiKeyHelper (user settings (~/.claude/settings.json)), which this version of Quip doesn't run yet. Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in this environment to use Claude in Quip."
+        tree.file(USER, &helper);
+        let (config, resolved) = run(&tree, shell);
+        let endpoint = ready(&resolved);
+        assert_eq!(
+            endpoint.auth.kind(),
+            Some(CredentialKind::Both),
+            "{shell:?}"
+        );
+        let bearer = endpoint.auth.bearer.as_ref().unwrap();
+        let api_key = endpoint.auth.api_key.as_ref().unwrap();
+        assert_eq!(bearer.value.command().is_some(), bearer_helper, "{shell:?}");
+        assert_eq!(api_key.value.command().is_some(), key_helper, "{shell:?}");
+        for slot in [bearer, api_key] {
+            if let Some(command) = slot.value.command() {
+                assert_eq!(slot.origin.variable, HELPER_ORIGIN);
+                assert_eq!(slot.origin.source, EnvSource::UserSettings);
+                assert_eq!(slot.origin.label(), "apiKeyHelper in user settings");
+                assert_eq!(slot.origin.layer_label(), "user settings");
+                assert_eq!(command.kind(), CommandKind::ClaudeHelper);
+                assert_eq!(command.label(), "apiKeyHelper in user settings");
+                assert_eq!(command.spec().cwd(), Path::new("/home/u"));
+                assert_eq!(command.spec().refresh(), Some(DEFAULT_TTL));
+            }
+        }
+        if bearer_helper && key_helper {
+            // One command fills both slots, so one process serves both.
+            assert!(command_of(bearer).same_entry(command_of(api_key)));
+        }
+        assert_eq!(
+            endpoint.auth.commands().len(),
+            usize::from(bearer_helper || key_helper)
+        );
+        let provenance = endpoint.provenance().join("\n");
+        if bearer_helper {
+            assert!(
+                provenance
+                    .contains("credential: apiKeyHelper in user settings -> Authorization: Bearer")
             );
         }
+        if key_helper {
+            assert!(provenance.contains("credential: apiKeyHelper in user settings -> x-api-key"));
+        }
+        let text = rendered(&config, &resolved);
+        for sentinel in [&key, &token, &argument] {
+            sentinel.assert_absent("the rendered resolution", &text);
+        }
     }
+
     // Under CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST the helper doesn't count.
     let tree = Tree::new();
-    tree.file(USER, helper);
+    tree.file(USER, &helper);
     let (_, resolved) = run(
         &tree,
         &[
@@ -343,6 +392,93 @@ fn a_helper_blocks_until_both_slots_come_from_the_environment() {
         ],
     );
     assert_eq!(ready(&resolved).auth.kind(), Some(CredentialKind::ApiKey));
+    assert!(ready(&resolved).auth.commands().is_empty());
+}
+
+#[test]
+fn the_managed_helper_wins_and_takes_the_ttl_and_env_of_the_settings() {
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &serde_json::json!({
+            "apiKeyHelper": "/opt/bin/user-key",
+            "env": {
+                "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "1500",
+                "ANTHROPIC_BASE_URL": "https://gateway.example",
+                "HTTPS_PROXY": "",
+            },
+        })
+        .to_string(),
+    );
+    tree.file(MANAGED, r#"{"apiKeyHelper":"/opt/bin/managed-key"}"#);
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("HTTPS_PROXY", "http://proxy.example:3128"),
+            ("PATH", ".:bin::/usr/bin"),
+            ("CLAUDECODE", "1"),
+        ],
+    );
+    let endpoint = ready(&resolved);
+    let command = command_of(endpoint.auth.api_key.as_ref().unwrap());
+    assert_eq!(command.label(), "apiKeyHelper in managed settings");
+    assert_eq!(
+        endpoint.auth.bearer.as_ref().unwrap().origin.layer_label(),
+        "managed settings"
+    );
+    assert_eq!(command.spec().refresh(), Some(Duration::from_millis(1500)));
+    let env = command.spec().env();
+    assert_eq!(
+        env.get("ANTHROPIC_BASE_URL"),
+        Some("https://gateway.example")
+    );
+    assert_eq!(env.get("HTTPS_PROXY"), None, "the user layer removes it");
+    assert_eq!(env.get("CLAUDE_CODE_API_KEY_HELPER_TTL_MS"), Some("1500"));
+    assert_eq!(env.get("PATH"), Some("/usr/bin"));
+    assert_eq!(env.get("CLAUDECODE"), None);
+
+    // A TTL of 0 from the shell runs the helper before every request.
+    let tree = Tree::new();
+    tree.file(USER, r#"{"apiKeyHelper":"/opt/bin/user-key"}"#);
+    let (_, resolved) = run(&tree, &[("CLAUDE_CODE_API_KEY_HELPER_TTL_MS", "0")]);
+    let endpoint = ready(&resolved);
+    let command = command_of(endpoint.auth.bearer.as_ref().unwrap());
+    assert_eq!(command.spec().refresh(), Some(Duration::ZERO));
+}
+
+#[test]
+fn a_helper_that_cant_run_says_why() {
+    let tree = Tree::new();
+    tree.file(USER, r#"{"apiKeyHelper":"./bin/get-key --json"}"#);
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.verdict.code(), Some("claude.helper_relative"));
+    assert_eq!(
+        resolved.verdict.reason().unwrap().text,
+        "apiKeyHelper in user settings (~/.claude/settings.json) is a relative path. Quip runs helpers from your home directory; use an absolute path."
+    );
+
+    let tree = Tree::new();
+    tree.file(USER, r#"{"apiKeyHelper":"get-key"}"#);
+    let view = env(&[("CLAUDE_CONFIG_DIR", "/home/u/.claude")]);
+    let (_, resolved) = run_view(&tree, &view);
+    assert_eq!(resolved.verdict.code(), Some("claude.command_no_home"));
+    assert_eq!(
+        resolved.verdict.reason().unwrap().text,
+        "Quip runs apiKeyHelper in user settings (/home/u/.claude/settings.json) from your home directory, but HOME isn't set to an absolute path in this chat's environment."
+    );
+
+    // An empty helper is no helper, as in Claude Code, and so is one of
+    // the wrong type.
+    for value in ["\"\"", "\"  \"", "42"] {
+        let tree = Tree::new();
+        tree.file(USER, &format!(r#"{{"apiKeyHelper":{value}}}"#));
+        let (_, resolved) = run(&tree, &[]);
+        assert_eq!(
+            resolved.verdict.code(),
+            Some("claude.no_usable_credential"),
+            "{value}"
+        );
+    }
 }
 
 #[test]
@@ -368,10 +504,10 @@ fn without_a_slot_the_other_logins_get_their_codes() {
     let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_PROFILE", "work")]);
     assert_eq!(
         resolved.verdict.reason().unwrap().text,
-        "Claude Code uses an Anthropic profile (ANTHROPIC_PROFILE from the environment), which this version of Quip doesn't support yet. Set ANTHROPIC_API_KEY to use Claude in Quip."
+        "Claude Code uses an Anthropic profile (ANTHROPIC_PROFILE from the environment), but the `ant` CLI was not found on PATH. Install it or set ANTHROPIC_API_KEY."
     );
     let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_FEDERATION_RULE_ID", "rule")]);
-    assert_eq!(resolved.verdict.code(), Some("claude.profile_not_yet"));
+    assert_eq!(resolved.verdict.code(), Some("claude.ant_missing"));
     let tree = Tree::new();
     tree.file("/home/u/.config/anthropic/active_config", "work");
     let (_, resolved) = run(&tree, &[]);
@@ -386,13 +522,67 @@ fn without_a_slot_the_other_logins_get_their_codes() {
     let tree = Tree::new();
     tree.file("/xdg/anthropic/active_config", "work");
     let (_, resolved) = run(&tree, &[("XDG_CONFIG_HOME", "/xdg")]);
-    assert_eq!(resolved.verdict.code(), Some("claude.profile_not_yet"));
+    assert_eq!(resolved.verdict.code(), Some("claude.ant_missing"));
 
     let (_, resolved) = run(&Tree::new(), &[]);
     let Verdict::NotConfigured(reason) = &resolved.verdict else {
         panic!("{:?}", resolved.verdict.code());
     };
     assert_eq!(reason.code, "claude.no_usable_credential");
+}
+
+#[test]
+fn a_profile_takes_its_token_from_ant_on_the_absolute_path() {
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "#!/bin/sh\n");
+    // A relative entry with `ant` under it doesn't count.
+    tree.file("/home/u/bin/ant", "#!/bin/sh\n");
+    let (_, resolved) = run(
+        &tree,
+        &[("ANTHROPIC_PROFILE", "work"), ("PATH", "bin:/usr/bin")],
+    );
+    assert_eq!(resolved.verdict.code(), Some("claude.ant_missing"));
+
+    tree.file(USER, &settings_env(&[("ANTHROPIC_PROFILE", "work")]));
+    let (config, resolved) = run(&tree, &[("PATH", "bin:/opt/ant/bin")]);
+    let endpoint = ready(&resolved);
+    assert_eq!(endpoint.auth.kind(), Some(CredentialKind::AuthToken));
+    let bearer = endpoint.auth.bearer.as_ref().unwrap();
+    assert_eq!(bearer.origin.variable, ANT_ORIGIN);
+    assert_eq!(bearer.origin.source, EnvSource::UserSettings);
+    assert_eq!(bearer.origin.layer_label(), "ant CLI");
+    let command = command_of(bearer);
+    assert_eq!(command.kind(), CommandKind::AntToken);
+    assert_eq!(command.spec().cwd(), Path::new("/home/u"));
+    assert_eq!(command.spec().env().get("ANTHROPIC_PROFILE"), Some("work"));
+    assert_eq!(command.spec().env().get("PATH"), Some("/opt/ant/bin"));
+    assert_eq!(command.spec().refresh(), Some(DEFAULT_TTL));
+    assert!(
+        endpoint.provenance().contains(
+            &"credential: `ant auth print-credentials --access-token` -> Authorization: Bearer"
+                .to_owned()
+        )
+    );
+    assert!(rendered(&config, &resolved).contains("Command"));
+
+    // The active profile file counts too; a key in the environment comes
+    // first.
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    tree.file("/home/u/.config/anthropic/active_config", "work");
+    let (_, resolved) = run(&tree, &[("PATH", "/opt/ant/bin")]);
+    let bearer = ready(&resolved).auth.bearer.as_ref().unwrap();
+    assert_eq!(bearer.origin.source, EnvSource::Shell);
+    assert!(bearer.value.command().is_some());
+    let key = Sentinel::new();
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("PATH", "/opt/ant/bin"),
+            ("ANTHROPIC_API_KEY", key.as_str()),
+        ],
+    );
+    assert!(ready(&resolved).auth.commands().is_empty());
 }
 
 #[test]
@@ -631,7 +821,7 @@ fn managed_by_host_keeps_settings_credentials_out() {
     let (_, resolved) = run(&tree, &[("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")]);
     assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
     let (_, resolved) = run(&tree, &[]);
-    assert_eq!(resolved.verdict.code(), Some("claude.profile_not_yet"));
+    assert_eq!(resolved.verdict.code(), Some("claude.ant_missing"));
 }
 
 #[test]
@@ -741,11 +931,13 @@ fn malformed_or_rejected_settings_never_echo_a_credential() {
             .api_key
             .as_ref()
             .unwrap()
-            .secret
+            .value
+            .fixed()
+            .unwrap()
             .matches(key.as_str())
     );
     let bearer = endpoint.auth.bearer.as_ref().unwrap();
-    assert!(bearer.secret.matches("null"));
+    assert!(bearer.value.fixed().unwrap().matches("null"));
     assert_eq!(bearer.origin.source, EnvSource::UserSettings);
     let text = rendered(&config, &resolved);
     key.assert_absent("a converted settings value", &text);
@@ -817,7 +1009,9 @@ fn a_wrong_typed_base_url_is_invalid_rather_than_dropped() {
             .api_key
             .as_ref()
             .unwrap()
-            .secret
+            .value
+            .fixed()
+            .unwrap()
             .matches("12345678901234")
     );
     assert!(endpoint.betas.is_empty(), "1e+21 is not a plain label");
@@ -1094,7 +1288,9 @@ fn redaction_credentials_cover_every_layer_credential_whatever_the_verdict() {
             .bearer
             .as_ref()
             .unwrap()
-            .secret
+            .value
+            .fixed()
+            .unwrap()
             .matches(sent.as_str())
     );
     let view = env(&[("HOME", "/home/u"), ("HTTPS_PROXY", &proxy)]);

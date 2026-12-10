@@ -23,6 +23,7 @@ use quip_external_config::{
         env::EnvSource,
         models::{ModelSource, ResolvedClaudeModel},
     },
+    command::CredentialValue,
 };
 use quip_models::{
     EndpointConfig, ModelProvider, OpenAiProvider, ProviderProfile, StreamLimits,
@@ -1891,7 +1892,7 @@ fn claude_router(fake: &FakeAnthropic, counts: CountTokensSupport) -> PolicyRout
         auth: AuthPlan {
             bearer: None,
             api_key: Some(Credential {
-                secret: Secret::new("quip-sentinel-executor-key-0001"),
+                value: CredentialValue::Fixed(Secret::new("quip-sentinel-executor-key-0001")),
                 origin: Origin {
                     variable: "ANTHROPIC_API_KEY",
                     source: EnvSource::Shell,
@@ -2074,7 +2075,7 @@ fn codex_router(fake: &FakeResponses) -> PolicyRouter {
         provider_id: "gateway".into(),
         base_url: BaseUrl::parse(&fake.base_url()).unwrap(),
         bearer: Some(Bearer {
-            secret: Secret::new("quip-sentinel-executor-bearer-0002"),
+            value: CredentialValue::Fixed(Secret::new("quip-sentinel-executor-bearer-0002")),
             variable: "GATEWAY_KEY".into(),
             source: "GATEWAY_KEY from the environment".into(),
         }),

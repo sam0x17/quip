@@ -20,6 +20,7 @@ use quip_external_config::{
         knobs::{CacheTtl, EffortKnob},
         models::{ModelSource, ResolvedClaudeModel},
     },
+    command::CredentialValue,
 };
 use quip_models::{
     AssistantPart, BlockKind, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
@@ -59,7 +60,7 @@ fn settings(id: &str) -> AnthropicSettings {
 
 fn credential(variable: &'static str, value: &str) -> Credential {
     Credential {
-        secret: Secret::new(value),
+        value: CredentialValue::Fixed(Secret::new(value)),
         origin: Origin {
             variable,
             source: EnvSource::Shell,
