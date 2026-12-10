@@ -857,6 +857,10 @@ runs whenever the window, a switch, a fact, a diff or a click changes. Each
 piece keeps the rows it was drawn with and everything they depend on besides
 the width and theme, so only pieces that changed are drawn again: appending a
 node draws the pieces it adds, and a fact draws only the row that shows it.
+Pieces are taken from the newest back until they hold more rows than the
+transcript keeps, so older pieces whose rows would be dropped are neither
+drawn nor kept, and the edits whose patches the terminal fetches are read from
+the pieces last drawn while nothing has changed.
 
 An edit in Pi's box, which is where an edit is with the `changes` switch off
 or while Ctrl-O is on, shows its diff as Pi 1.8 does, whether tool output is

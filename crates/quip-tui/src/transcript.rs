@@ -404,8 +404,16 @@ impl Transcript {
 
     /// Call IDs of the window's edits that succeeded and are drawn in Pi's
     /// box, which shows the diff, newest first. An edit on a change row
-    /// needs only its counts.
+    /// needs only its counts. The pieces of the last `rows` call are used
+    /// while nothing has changed since.
     pub(crate) fn edits(&self) -> Vec<String> {
+        let grouped;
+        let pieces = if self.cached_width.is_some() {
+            &self.cache.last
+        } else {
+            grouped = self.group();
+            &grouped
+        };
         let index: HashMap<NodeId, usize> = self
             .entries
             .iter()
@@ -413,7 +421,7 @@ impl Transcript {
             .map(|(index, entry)| (entry.id, index))
             .collect();
         let mut edits = Vec::new();
-        for piece in self.group().iter().rev() {
+        for piece in pieces.iter().rev() {
             if let group::Piece::Box { call, .. } = piece
                 && let Some(entry) = index.get(&call.node).map(|&entry| &self.entries[entry])
                 && let Some(section) = entry.sections.get(call.section)
@@ -671,6 +679,7 @@ impl Transcript {
             }
             let pieces = self.group();
             self.assemble(&pieces, width, &mut rows);
+            self.cache.last = pieces;
             let finished = rows.finish_with_marks(width);
             self.cached_rows = finished.rows;
             self.cached_prompts = finished.marks;

@@ -11,7 +11,7 @@
 //! pieces it changes, and a fact arriving draws only the rows that show it.
 
 use super::{
-    Display, EditDiff, Entry, EntryKind, Item, Kind, Region, Rows, Section, ToolPreview,
+    Display, EditDiff, Entry, EntryKind, Item, Kind, MAX_ROWS, Region, Rows, Section, ToolPreview,
     Transcript, TranscriptTheme, compact, tool::render_tool,
 };
 use quip_types::{Collapse, NodeId, ToolSummary};
@@ -259,9 +259,16 @@ pub(super) struct Cache {
     width: u16,
     theme: Option<TranscriptTheme>,
     pieces: HashMap<Key, (Piece, Rendered)>,
+    /// The pieces of the last `rows` call, in order. They are the window's
+    /// pieces until something changes, which clears `cached_width`.
+    pub(super) last: Vec<Piece>,
     /// Pieces drawn, for tests of what a change draws again.
     #[cfg(test)]
     pub(super) drawn: usize,
+    /// Draw every piece, even those whose rows the row limit drops, for
+    /// tests that leaving them out changes nothing.
+    #[cfg(test)]
+    pub(super) draw_all: bool,
 }
 
 impl Entry {
@@ -529,7 +536,9 @@ impl Transcript {
 
     /// Draw `pieces` at `width`, reusing each piece's rows from the last
     /// draw when nothing it depends on changed, and keep the rows of these
-    /// pieces only.
+    /// pieces only. Pieces are taken from the last back until they hold
+    /// more than `MAX_ROWS` rows: `rows` would drop every row of the pieces
+    /// before those, so they are neither drawn nor kept.
     pub(super) fn assemble(&mut self, pieces: &[Piece], width: u16, rows: &mut Rows) {
         if self.cache.width != width || self.cache.theme != Some(self.theme) {
             self.cache.pieces.clear();
@@ -538,26 +547,48 @@ impl Transcript {
         }
         let index = self.entry_index();
         let mut cache = std::mem::take(&mut self.cache.pieces);
-        let mut kept = HashMap::with_capacity(pieces.len());
-        for piece in pieces {
-            let Some(key) = piece.key() else {
-                if let Piece::Notices(after) = piece {
-                    self.render_notices(rows, width, Some(*after));
-                }
-                continue;
-            };
-            let rendered = match cache.remove(&key) {
-                Some((cached, rendered)) if cached == *piece => rendered,
-                _ => {
-                    #[cfg(test)]
-                    {
-                        self.cache.drawn += 1;
+        #[cfg(test)]
+        let limit = if self.cache.draw_all {
+            usize::MAX
+        } else {
+            MAX_ROWS
+        };
+        #[cfg(not(test))]
+        let limit = MAX_ROWS;
+        let mut shown = Vec::new();
+        let mut count = 0;
+        for piece in pieces.iter().rev() {
+            if count > limit {
+                break;
+            }
+            let rendered = match piece.key() {
+                None => {
+                    let mut notices = Rows::new(self.theme);
+                    if let Piece::Notices(after) = piece {
+                        self.render_notices(&mut notices, width, Some(*after));
                     }
-                    self.render_piece(piece, width, &index)
+                    notices.into_rendered()
                 }
+                Some(key) => match cache.remove(&key) {
+                    Some((cached, rendered)) if cached == *piece => rendered,
+                    _ => {
+                        #[cfg(test)]
+                        {
+                            self.cache.drawn += 1;
+                        }
+                        self.render_piece(piece, width, &index)
+                    }
+                },
             };
+            count += rendered.rows.len();
+            shown.push((piece, rendered));
+        }
+        let mut kept = HashMap::with_capacity(shown.len());
+        for (piece, rendered) in shown.into_iter().rev() {
             rows.extend_rendered(&rendered);
-            kept.insert(key, (piece.clone(), rendered));
+            if let Some(key) = piece.key() {
+                kept.insert(key, (piece.clone(), rendered));
+            }
         }
         self.cache.pieces = kept;
     }

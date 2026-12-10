@@ -407,6 +407,8 @@ fn with_changes_off_edits_and_writes_are_pi_boxes_and_other_calls_stay_rows() {
     assert_eq!(transcript.edits(), ["c5"]);
     transcript.set_diffs(HashMap::from([("c5".into(), EditDiff::Loading)]));
     assert!(text(&mut transcript, 120).contains(&" Loading diff…".into()));
+    // Drawn and unchanged, the pieces just drawn answer.
+    assert_eq!(transcript.edits(), ["c5"]);
     // Compact edits need only their counts.
     transcript.set_collapse(Collapse::default());
     assert!(transcript.edits().is_empty());
@@ -1079,6 +1081,60 @@ fn incremental_rows_equal_rows_drawn_from_scratch() {
                 assert!(incremental.click(start, 1, width));
                 check(&mut incremental, &format!("after click {index}"));
             }
+        }
+    }
+}
+
+/// Pieces whose rows the row limit would drop are neither drawn nor kept,
+/// and leaving them out changes no row, prompt mark or click region.
+#[test]
+fn pieces_past_the_row_limit_are_not_drawn() {
+    let output: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    let mut chat = Chat::default();
+    for turn in 0..60 {
+        let id = format!("b{turn}");
+        chat.user(&format!("Turn {turn}."))
+            .assistant(vec![thinking("Look."), bash(&id, "make")])
+            .result(&id, &output, false);
+    }
+    for appearance in [Appearance::default(), Appearance::pi()] {
+        let appearance = Appearance {
+            expand_tool_output: true,
+            ..appearance
+        };
+        for width in [40, 120] {
+            let build = |all: bool| {
+                let mut transcript = Transcript::new();
+                transcript.cache.draw_all = all;
+                transcript.set_visibility(!appearance.hide_thinking, true);
+                transcript.set_collapse(appearance.collapse);
+                for (index, node) in chat.nodes.iter().enumerate() {
+                    transcript.append(node);
+                    if index % 45 == 0 {
+                        transcript.add_notice(format!("Notice {index}."), false);
+                    }
+                }
+                transcript.add_notice("Last notice.".into(), false);
+                transcript.set_summaries(&chat.summaries);
+                transcript
+            };
+            let (mut limited, mut all) = (build(false), build(true));
+            for click in [false, true] {
+                if click {
+                    let last = limited.regions().last().unwrap().rows.start;
+                    assert!(limited.click(last, 1, width));
+                    assert!(all.click(last, 1, width));
+                }
+                let rows = limited.rows(width).to_vec();
+                assert_eq!(rows, all.rows(width), "{appearance:?} at {width}");
+                assert_eq!(limited.prompt_rows(), all.prompt_rows());
+                assert_eq!(limited.regions(), all.regions());
+                assert!(rows[0].to_string().starts_with("[Earlier display rows"));
+                assert!(rows.last().unwrap().to_string().contains("Last notice."));
+                assert!(!limited.prompt_rows().is_empty() && !limited.regions().is_empty());
+                assert!(limited.cache.pieces.len() * 2 < all.cache.pieces.len());
+            }
+            assert!(limited.cache.drawn * 2 < all.cache.drawn);
         }
     }
 }
