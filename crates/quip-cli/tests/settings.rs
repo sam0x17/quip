@@ -73,7 +73,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("appearance", "client"),
         ("context", "next_turn"),
         ("thinking", "next_turn"),
-        ("ui", "unused"),
+        ("ui", "client"),
         ("images", "next_use"),
         ("images.auto_resize", "unused"),
     ] {
@@ -273,10 +273,10 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     ));
 
     let set = receipt(&cli(root.path(), &["set", "ui.tui_mode", "regular"], None));
-    assert_eq!(set["activation"], "unused");
+    assert_eq!(set["activation"], "client");
     assert_eq!(
         set["changes"],
-        serde_json::json!([{"path": "ui.tui_mode", "class": "unused"}])
+        serde_json::json!([{"path": "ui.tui_mode", "class": "client"}])
     );
     let dotted = receipt(&cli(
         root.path(),

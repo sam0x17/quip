@@ -48,9 +48,10 @@ struct Arguments {
     /// Override the global configuration directory.
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
-    /// Choose how chat uses the terminal screen.
-    #[arg(long, global = true, value_enum, default_value = "fullscreen")]
-    tui_mode: TuiMode,
+    /// Choose how chat uses the terminal screen. Without it, chat uses the
+    /// saved [ui] tui_mode setting, which defaults to fullscreen.
+    #[arg(long, global = true, value_enum)]
+    tui_mode: Option<TuiMode>,
     /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
     #[arg(value_name = "PROMPT_OR_@FILE")]
     prompt: Vec<String>,
@@ -565,7 +566,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             arguments.prompt,
             arguments.print,
             arguments.json,
-            arguments.tui_mode.into(),
+            arguments.tui_mode.map(Into::into),
         )
         .await;
     }
@@ -705,7 +706,7 @@ async fn run_chat(
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
-    terminal_mode: quip_tui::TerminalMode,
+    terminal_mode: Option<quip_tui::TerminalMode>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The model flags resolve before any file, piped input or chat is read,
     // so a bad --model stops with Pi's error before the terminal changes.
@@ -1359,7 +1360,11 @@ mod tests {
         }
         assert!(Arguments::try_parse_from(["quip", "--resume", "--continue"]).is_err());
         let regular = Arguments::try_parse_from(["quip", "resume", "--tui-mode=regular"]).unwrap();
-        assert_eq!(regular.tui_mode, TuiMode::Regular);
+        assert_eq!(regular.tui_mode, Some(TuiMode::Regular));
+        // Without the flag, the terminal reads `[ui].tui_mode`; the flag is
+        // never saved.
+        let saved = Arguments::try_parse_from(["quip", "resume"]).unwrap();
+        assert_eq!(saved.tui_mode, None);
         assert_eq!(
             chat_target(&regular).unwrap(),
             Some(ChatTarget::Resume(None))

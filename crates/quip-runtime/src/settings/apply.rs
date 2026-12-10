@@ -62,7 +62,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     // Goal recovery reads it when the daemon starts. That is a use, not a
     // restart the save waits for, so no restart is reported for it.
     ("goals", ApplyClass::NextUse),
-    ("ui", ApplyClass::Unused),
+    // The terminal reads it when it starts.
+    ("ui", ApplyClass::Client),
     // Runs read it before each model request.
     ("images", ApplyClass::NextUse),
     // Quip has no image resizer, so nothing reads it.
@@ -431,7 +432,7 @@ command = "/bin/true"
         ("context", ApplyClass::NextTurn),
         ("thinking", ApplyClass::NextTurn),
         ("goals", ApplyClass::NextUse),
-        ("ui", ApplyClass::Unused),
+        ("ui", ApplyClass::Client),
         ("images", ApplyClass::NextUse),
         ("images.auto_resize", ApplyClass::Unused),
     ];
@@ -494,7 +495,7 @@ command = "/bin/true"
             class_of(&path("mcp.servers.x.enabled")),
             ApplyClass::NextUse
         );
-        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Unused);
+        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Client);
         assert_eq!(class_of(&path("images.block_images")), ApplyClass::NextUse);
         assert_eq!(class_of(&path("images.auto_resize")), ApplyClass::Unused);
         assert_eq!(
@@ -646,7 +647,7 @@ command = "/bin/true"
             .unwrap();
         assert_eq!(
             paths(&changes(&after.settings, &moved.settings).unwrap()),
-            [("ui.autocomplete_max_visible", ApplyClass::Unused)]
+            [("ui.autocomplete_max_visible", ApplyClass::Client)]
         );
     }
 

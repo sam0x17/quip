@@ -75,6 +75,19 @@ pub struct Snapshot {
     pub models: Vec<ModelSummary>,
     pub max_instances: Option<u32>,
     pub session: Arc<dyn Session>,
+    /// The saved preference tables, defaults included, as the snapshot read
+    /// them.
+    pub preferences: Preferences,
+}
+
+/// The saved preference tables a terminal reads. The terminal applies
+/// `ui` when it starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preferences {
+    pub ui: quip_types::UiPreferences,
+    pub images: quip_types::ImagePreferences,
+    pub context: quip_types::ContextPreferences,
+    pub thinking: quip_types::ThinkingPreferences,
 }
 
 pub trait Session: Send + Sync {

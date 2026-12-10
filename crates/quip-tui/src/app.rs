@@ -7,6 +7,7 @@ mod input;
 mod keys;
 mod models;
 mod picker;
+mod preferences;
 pub(crate) mod render;
 mod retry;
 mod scroll;
@@ -47,7 +48,7 @@ const WHEEL_ROWS: isize = 3;
 pub(crate) async fn run(
     paths: RuntimePaths,
     launch: Launch,
-    terminal_mode: TerminalMode,
+    requested_mode: Option<TerminalMode>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
 ) -> Result<(), TuiError> {
     let mut client = tokio::time::timeout(
@@ -93,6 +94,10 @@ pub(crate) async fn run(
         }
     );
     let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
+    // Read the settings before the terminal changes: `[ui].tui_mode` picks
+    // the layout when the command line names none.
+    let startup_settings = settings_source.as_deref().map(|source| source.open(&paths));
+    let terminal_mode = preferences::startup_layout(requested_mode, startup_settings.as_ref());
     let mut layout = if standalone_picker {
         TerminalMode::Regular
     } else {
@@ -125,10 +130,8 @@ pub(crate) async fn run(
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
     // Resolve display preferences before the first frame, including on resume.
-    if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
-        && let Ok(snapshot) = source.open(paths)
-    {
-        app.apply_appearance(snapshot.draft.appearance);
+    if let Some(snapshot) = startup_settings {
+        app.apply_startup_settings(snapshot);
     }
     let mut palette = Probe::query();
     let mut events = EventStream::new();
@@ -449,6 +452,7 @@ struct App {
     fullscreen: bool,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    preferences: preferences::Preferences,
 }
 
 impl Default for App {
@@ -518,6 +522,7 @@ impl Default for App {
             fullscreen: false,
             search: None,
             view: render::TranscriptView::default(),
+            preferences: preferences::Preferences::default(),
         }
     }
 }
@@ -866,6 +871,7 @@ impl App {
                 self.older = false;
                 self.pending = false;
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
+                self.show_startup_error();
                 self.switching = false;
             }
             Update::History {

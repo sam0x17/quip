@@ -1,0 +1,166 @@
+//! The terminal preferences of `[ui]`, read from the settings snapshot when
+//! the terminal starts.
+
+use super::App;
+use crate::{TerminalMode, settings::Snapshot};
+use quip_types::{QuietStartup, UiPreferences};
+
+/// The `[ui]` preferences this terminal follows.
+#[derive(Default)]
+pub(super) struct Preferences {
+    /// The saved `[ui]` table, as this terminal last read it.
+    pub(super) ui: UiPreferences,
+    /// Pi reads `quietStartup` only when it starts, so the header keeps the
+    /// value read then.
+    pub(super) quiet_startup: QuietStartup,
+    /// Why the settings could not be read at startup. The status line shows
+    /// it once a chat opens, since attaching replaces the status.
+    pub(super) startup_error: Option<String>,
+}
+
+/// The layout a terminal starts in: the command line's choice, then the
+/// saved `[ui].tui_mode`, then fullscreen. Unreadable settings leave the
+/// default.
+pub(super) fn startup_layout(
+    requested: Option<TerminalMode>,
+    snapshot: Option<&Result<Snapshot, String>>,
+) -> TerminalMode {
+    requested.unwrap_or_else(|| match snapshot {
+        Some(Ok(snapshot)) => snapshot.preferences.ui.tui_mode.into(),
+        Some(Err(_)) | None => TerminalMode::Fullscreen,
+    })
+}
+
+impl App {
+    /// Applies the settings a terminal read when it started. Without them,
+    /// every preference keeps its default and the status line says why.
+    pub(super) fn apply_startup_settings(&mut self, snapshot: Result<Snapshot, String>) {
+        match snapshot {
+            Ok(snapshot) => {
+                self.apply_appearance(snapshot.draft.appearance);
+                self.preferences.quiet_startup = snapshot.preferences.ui.quiet_startup;
+                self.apply_ui(snapshot.preferences.ui);
+            }
+            Err(error) => {
+                self.preferences.startup_error = Some(format!(
+                    "Could not read settings: {}. Terminal preferences use their defaults.",
+                    crate::transcript::safe_text(&error)
+                ));
+            }
+        }
+    }
+
+    /// Applies a `[ui]` table. The tree filter and the double-Escape action
+    /// are read when they are used, the editor padding at each frame.
+    pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
+        self.preferences.ui = ui;
+    }
+
+    /// The status line takes a startup settings error once a chat opens.
+    pub(super) fn show_startup_error(&mut self) {
+        if let Some(error) = self.preferences.startup_error.take() {
+            self.status = error;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Draft, Preferences as Saved, SaveFuture, Session};
+    use quip_types::TuiMode;
+    use std::sync::Arc;
+
+    struct Refusing;
+
+    impl Session for Refusing {
+        fn validate(&self, _: &Draft) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save(self: Arc<Self>, _: Option<Draft>) -> SaveFuture {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    fn snapshot(ui: UiPreferences) -> Result<Snapshot, String> {
+        Ok(Snapshot {
+            draft: Draft::default(),
+            models: Vec::new(),
+            max_instances: None,
+            session: Arc::new(Refusing),
+            preferences: Saved {
+                ui,
+                ..Saved::default()
+            },
+        })
+    }
+
+    #[test]
+    fn the_flag_wins_then_the_saved_mode_then_fullscreen() {
+        let regular = snapshot(UiPreferences {
+            tui_mode: TuiMode::Regular,
+            ..UiPreferences::default()
+        });
+        assert_eq!(startup_layout(None, Some(&regular)), TerminalMode::Regular);
+        assert_eq!(
+            startup_layout(Some(TerminalMode::Fullscreen), Some(&regular)),
+            TerminalMode::Fullscreen
+        );
+        let fullscreen = snapshot(UiPreferences::default());
+        assert_eq!(
+            startup_layout(Some(TerminalMode::Regular), Some(&fullscreen)),
+            TerminalMode::Regular
+        );
+        assert_eq!(
+            startup_layout(None, Some(&fullscreen)),
+            TerminalMode::Fullscreen
+        );
+        let unreadable = Err("invalid settings: unknown fields or invalid field types".into());
+        assert_eq!(
+            startup_layout(None, Some(&unreadable)),
+            TerminalMode::Fullscreen
+        );
+        assert_eq!(startup_layout(None, None), TerminalMode::Fullscreen);
+    }
+
+    #[test]
+    fn unreadable_settings_keep_the_defaults_and_show_why_once_a_chat_opens() {
+        let mut app = App::default();
+        app.apply_startup_settings(Err("invalid settings: \u{1b}[31mbad".into()));
+        assert_eq!(app.preferences.ui, UiPreferences::default());
+        assert!(app.thinking);
+        // Attaching replaces the status, so the error waits for it.
+        let mut app = {
+            let mut attached = super::super::tests::attached();
+            attached.preferences = std::mem::take(&mut app.preferences);
+            attached
+        };
+        app.show_startup_error();
+        assert_eq!(
+            app.status,
+            "Could not read settings: invalid settings: bad. Terminal preferences use their \
+             defaults."
+        );
+        app.status.clear();
+        app.show_startup_error();
+        assert!(app.status.is_empty());
+    }
+
+    #[test]
+    fn saved_preferences_apply_at_startup() {
+        let mut app = App::default();
+        let ui = UiPreferences {
+            quiet_startup: QuietStartup::Header,
+            editor_padding_x: 2,
+            ..UiPreferences::default()
+        };
+        app.apply_startup_settings(snapshot(ui));
+        assert_eq!(app.preferences.ui, ui);
+        assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
+        assert!(app.preferences.startup_error.is_none());
+        // A later `[ui]` table leaves the header as it started.
+        app.apply_ui(UiPreferences::default());
+        assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
+    }
+}

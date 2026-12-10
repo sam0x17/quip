@@ -61,6 +61,15 @@ pub enum TerminalMode {
     Regular,
 }
 
+impl From<quip_types::TuiMode> for TerminalMode {
+    fn from(mode: quip_types::TuiMode) -> Self {
+        match mode {
+            quip_types::TuiMode::Fullscreen => Self::Fullscreen,
+            quip_types::TuiMode::Regular => Self::Regular,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TuiError {
     #[error(transparent)]
@@ -83,14 +92,16 @@ impl From<quip_types::ProtocolError> for TuiError {
 /// Attach a terminal without moving model/tool ownership into the client.
 /// Returning or dropping this future detaches; an explicit pause is separate.
 pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
-    app::run(paths, mode.into(), TerminalMode::Fullscreen, None).await
+    app::run(paths, mode.into(), Some(TerminalMode::Fullscreen), None).await
 }
 
-/// Run chat with the selected terminal layout and a provider for global settings.
+/// Run chat with a provider for global settings. `terminal` is the layout
+/// the command line asked for; without one, chat uses the saved
+/// `[ui].tui_mode`, and fullscreen when the settings cannot be read.
 pub async fn run_with_settings(
     paths: RuntimePaths,
     launch: Launch,
-    terminal: TerminalMode,
+    terminal: Option<TerminalMode>,
     source: Arc<dyn settings::Source>,
 ) -> Result<(), TuiError> {
     app::run(paths, launch, terminal, Some(source)).await

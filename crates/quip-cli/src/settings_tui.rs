@@ -10,8 +10,8 @@ use quip_runtime::{
     settings::apply::changes,
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, PreferenceFuture, SaveControl, SaveFuture,
-    Session, Snapshot, Source,
+    Applied, Draft, ManagedOmlxDraft, ModelSummary, PreferenceFuture, Preferences, SaveControl,
+    SaveFuture, Session, Snapshot, Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
@@ -134,10 +134,17 @@ impl Source for SettingsSource {
                 name: crate::model_cli::model_name(entry),
             })
             .collect();
+        let preferences = Preferences {
+            ui: original.ui,
+            images: original.images,
+            context: original.context,
+            thinking: original.thinking.clone(),
+        };
         Ok(Snapshot {
             draft,
             models,
             max_instances,
+            preferences,
             session: Arc::new(EditSession {
                 paths: paths.clone(),
                 store,
@@ -805,6 +812,57 @@ mod tests {
         let saved = store.load().unwrap().settings;
         assert!(!saved.lightpanda);
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
+    }
+
+    /// The terminal reads `[ui]` and the other preference tables from the
+    /// snapshot it opens at startup; without a settings file they are the
+    /// defaults, and an unreadable file is an error the terminal reports.
+    #[test]
+    fn a_snapshot_carries_the_saved_preference_tables() {
+        use quip_types::{DoubleEscapeAction, QuietStartup, TreeFilterMode, TuiMode};
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource.open(&paths).unwrap().preferences,
+            Preferences::default()
+        );
+
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut settings = Settings::default();
+        settings.ui.tui_mode = TuiMode::Regular;
+        settings.ui.double_escape_action = DoubleEscapeAction::Fork;
+        settings.ui.tree_filter_mode = TreeFilterMode::UserOnly;
+        settings.ui.quiet_startup = QuietStartup::Header;
+        settings.ui.editor_padding_x = 2;
+        settings.ui.autocomplete_max_visible = 3;
+        settings.images.block_images = true;
+        settings.context.auto_compaction = false;
+        settings
+            .thinking
+            .models
+            .insert("qwen3.5".into(), "low".into());
+        let saved = store.initialize(settings).unwrap().settings;
+        let preferences = SettingsSource.open(&paths).unwrap().preferences;
+        assert_eq!(
+            preferences,
+            Preferences {
+                ui: saved.ui,
+                images: saved.images,
+                context: saved.context,
+                thinking: saved.thinking,
+            }
+        );
+        assert_eq!(preferences.ui.tree_filter_mode, TreeFilterMode::UserOnly);
+
+        std::fs::write(
+            paths.config.join("settings.toml"),
+            "schema_version = 1\nrevision = 3\n[execution]\nmode = \"journal_only\"\n\
+             [ui]\ntui_mode = \"sideways\"\n",
+        )
+        .unwrap();
+        let error = SettingsSource.open(&paths).err().unwrap();
+        assert!(error.starts_with("invalid settings"), "{error}");
     }
 
     #[tokio::test]
