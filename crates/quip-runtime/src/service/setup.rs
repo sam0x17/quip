@@ -24,7 +24,7 @@ pub(super) struct PendingSetup {
 }
 
 pub(super) fn require_no_setup(layout: &Layout) -> ServiceResult<()> {
-    if ownership::read_setup(layout)?.is_some() {
+    if ownership::setup_pending(layout)? {
         return Err(ServiceError::Degraded(
             "rerun quip setup to recover a pending activation".into(),
         ));

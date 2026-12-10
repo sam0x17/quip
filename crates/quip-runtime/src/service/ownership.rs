@@ -291,6 +291,17 @@ pub(super) fn read_setup(layout: &Layout) -> ServiceResult<Option<setup::Pending
     read_setup_within(layout, MAX_SETUP_RECORD_BYTES)
 }
 
+/// Whether a setup record exists. The record may hold two large settings
+/// documents, so commands that only refuse to run during a setup check the
+/// file without reading it. Only setup and its recovery read the record.
+pub(super) fn setup_pending(layout: &Layout) -> ServiceResult<bool> {
+    match fs::symlink_metadata(layout.directory.join("setup.json")) {
+        Ok(metadata) => private_metadata(&metadata).map(|()| true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Read the setup record under `limit`. Builds before setup records had their
 /// own limit read them with `MAX_MANIFEST_BYTES`; tests use that to check what
 /// such a build reports for a larger record.

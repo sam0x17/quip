@@ -5,7 +5,7 @@ use crate::{
 };
 use ownership::{MAX_MANIFEST_BYTES, MAX_SETUP_RECORD_BYTES};
 use serde_json::json;
-use std::fs;
+use std::{fs, os::unix::fs::PermissionsExt};
 
 const SETTINGS: &str = r#"schema_version = 1
 revision = 0
@@ -228,4 +228,39 @@ async fn setup_records_over_their_limit_are_refused_without_changes() {
     );
     assert_eq!(fs::read(&path).unwrap(), saved);
     assert_eq!(listing(), entries);
+}
+
+#[tokio::test]
+async fn service_commands_detect_a_setup_record_without_reading_it() {
+    let fixture = Fixture::new(true).await;
+    let layout = &fixture.daemon.layout;
+    let path = layout.directory.join("setup.json");
+    // Only setup reads the record, so the others never see that this one is
+    // over the limit.
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(MAX_SETUP_RECORD_BYTES as u64 + 1)
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let status = fixture.manager.status().await.unwrap();
+    assert_eq!(status.pending.as_deref(), Some("setting_up"));
+    assert!(status.daemon.is_some());
+    let error = fixture.manager.stop(false).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "service operation requires recovery: rerun quip setup to recover a pending activation"
+    );
+    let error = fixture.manager.recover_setup().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "service ownership check failed: service file exceeds its size limit"
+    );
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = fixture.manager.status().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "service ownership check failed: service file is not a private regular file owned by this user"
+    );
 }

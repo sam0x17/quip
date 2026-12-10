@@ -91,7 +91,7 @@ impl ServiceManager {
         };
         update::require_no_update(&layout)?;
         self.verify_cutover(&layout).await?;
-        if ownership::read_setup(&layout)?.is_some() {
+        if ownership::setup_pending(&layout)? {
             return Err(ServiceError::Degraded(
                 "setup and chat import both have pending operations".into(),
             ));
