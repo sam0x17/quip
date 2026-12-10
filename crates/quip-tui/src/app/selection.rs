@@ -146,6 +146,20 @@ impl<'a> Rows<'a> {
         }
         text
     }
+
+    /// A row as the screen shows it, which the highlight reads. With the scrollbar, that is Pi's
+    /// screen line after `paintScrollbar`: the row cut before the last column and padded up to
+    /// it, then the scrollbar's cell, so every row reaches the scrollbar, a blank one included.
+    fn screen_text(&self, row: usize, scrollbar: bool) -> String {
+        if !scrollbar || self.width == 0 {
+            return self.text(row);
+        }
+        let mut text = Rows::new(self.lines, self.width - 1).text(row);
+        let padding = self.width - 1 - columns(&text);
+        text.extend(std::iter::repeat_n(' ', padding));
+        text.push('│');
+        text
+    }
 }
 
 impl Selection {
@@ -580,21 +594,22 @@ impl App {
     }
 
     /// Reverse the selected cells on screen. `top` is the first document row the frame shows.
-    /// Pi paints the selection after compositing overlays, so it covers transcript search's
-    /// panel and the jump button too, but never the scrollbar.
+    /// Pi paints the selection after the scrollbar and the overlays, up to the transcript's
+    /// right edge, so it covers transcript search's panel, the jump button and the scrollbar's
+    /// cell too. Search highlights alone stop before the scrollbar.
     pub(super) fn draw_selection(&self, buffer: &mut Buffer, top: usize) {
         let Some(bounds) = self.selection.bounds() else {
             return;
         };
         let area = self.view.area;
-        let width = usize::from(area.width - u16::from(self.view.scrollbar));
         let rows = self.selection_rows();
         for y in 0..area.height {
             let row = top + usize::from(y);
             if row < bounds.0.row || row > bounds.1.row {
                 continue;
             }
-            let (from, to) = selected_columns(&rows.text(row), row, bounds, 0, width);
+            let line = rows.screen_text(row, self.view.scrollbar);
+            let (from, to) = selected_columns(&line, row, bounds, 0, usize::from(area.width));
             for x in from..to {
                 buffer[(area.x + x as u16, area.y + y)]
                     .modifier

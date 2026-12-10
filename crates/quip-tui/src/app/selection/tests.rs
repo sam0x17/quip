@@ -48,6 +48,16 @@ fn rows_read_as_drawn_and_padded_like_pi_lines() {
     assert_eq!(rows.text(2), "abcde");
     assert_eq!(rows.text(3), "abcd ");
     assert_eq!(rows.text(9), "");
+    // On screen, the scrollbar takes the last column of every row, as Pi paints it.
+    // A wide character the scrollbar cuts leaves a blank cell.
+    assert_eq!(rows.screen_text(0, false), "ab漢 ");
+    assert_eq!(rows.screen_text(0, true), "ab漢│");
+    assert_eq!(rows.screen_text(1, true), "    │");
+    assert_eq!(rows.screen_text(2, true), "abcd│");
+    let cut = lines(&["abc漢"]);
+    let rows = Rows::new(&cut, 5);
+    assert_eq!(rows.text(0), "abc漢");
+    assert_eq!(rows.screen_text(0, true), "abc │");
 }
 
 #[test]
@@ -296,12 +306,25 @@ fn a_fullscreen_drag_reverses_its_cells_and_stays_on_its_text_while_scrolling() 
     redraw(&mut app, &mut terminal);
     let moved = find_row(&terminal, "Reply 10 line two");
     assert_eq!(moved, row + 3);
+    // As in Pi, the highlight runs through the scrollbar's cell, which now shows, and covers
+    // the whole of the blank row between, up to the scrollbar.
+    let shown = screen(&terminal);
+    assert!(app.view.scrollbar);
     assert_eq!(
-        reversed(&terminal, moved).trim_end(),
-        screen(&terminal)[usize::from(moved)][usize::from(column) + 6..59].trim_end()
+        reversed(&terminal, moved),
+        shown[usize::from(moved)][usize::from(column) + 6..]
     );
-    // The scrollbar column is never reversed.
-    for y in 0..20 {
+    assert!(shown[usize::from(moved) + 1].ends_with(['│', '█']));
+    assert_eq!(
+        reversed(&terminal, moved + 1),
+        shown[usize::from(moved) + 1]
+    );
+    assert_eq!(
+        reversed(&terminal, moved + 2),
+        shown[usize::from(moved) + 2][..usize::from(column) + 8]
+    );
+    // Rows the selection leaves alone keep their scrollbar cell as it was.
+    for y in (0..20).filter(|y| !(moved..moved + 3).contains(y)) {
         assert!(
             !terminal.backend().buffer()[(59, y)]
                 .modifier
