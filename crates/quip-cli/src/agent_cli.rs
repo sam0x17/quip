@@ -72,6 +72,13 @@ enum AgentAction {
     Resume(RevisionTarget),
     /// Cancel a direct child and its descendants.
     Cancel(RevisionTarget),
+    /// Let update and status mail between this session and a direct child
+    /// start turns again after an exchange of update-only turns stopped them.
+    Wake {
+        agent_id: AgentId,
+        #[command(flatten)]
+        request: RequestId,
+    },
     /// Wait for an agent to finish. Ctrl-C detaches from the wait.
     Wait { agent_id: Option<AgentId> },
     /// Read recorded results for an agent, including checks and changed paths.
@@ -223,6 +230,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
             objective,
             request,
         } => (mail(agent_id, MailKind::Redirect, objective, None), request),
+        AgentAction::Wake { agent_id, request } => (AgentUserCommand::Wake { agent_id }, request),
         AgentAction::Wait { agent_id } => loop {
             let record = record(&paths, session, agent_id).await?;
             if record.state.is_terminal() {
@@ -440,6 +448,29 @@ mod tests {
             parse(&["--workspace", "research"]),
             Some(AgentWorkspaceChoice::Research)
         );
+    }
+
+    #[test]
+    fn agent_wake_names_a_child_and_accepts_a_command_id() {
+        let session = SessionId::new().to_string();
+        let child = SessionId::new();
+        let command = CommandId::new();
+        let args = [
+            "quip",
+            "agents",
+            &session,
+            "wake",
+            &child.to_string(),
+            "--command-id",
+            &command.to_string(),
+        ];
+        let Some(Action::Agents(parsed)) = Arguments::try_parse_from(args).unwrap().command else {
+            panic!("expected an agent command");
+        };
+        let AgentAction::Wake { agent_id, request } = parsed.command else {
+            panic!("expected wake");
+        };
+        assert_eq!((agent_id, request.command_id), (child, Some(command)));
     }
 
     #[tokio::test]

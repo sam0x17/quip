@@ -1,6 +1,6 @@
 use quip_types::{AgentId, AgentSendArgs, AgentState, MailKind, MailSequence};
 
-pub(super) const HELP: &str = "Use /agents to list children. /agents inbox [after] shows incoming mail. /agents sent <agent-id> [after] shows outgoing mail. /agents guide <agent-id> <message> gives a child guidance. /agents reply <agent-id> <mail-id> <answer> answers a question. /agents open <agent-id> opens its transcript. /agents parent returns to the parent chat.";
+pub(super) const HELP: &str = "Use /agents to list children. /agents inbox [after] shows incoming mail. /agents sent <agent-id> [after] shows outgoing mail. /agents guide <agent-id> <message> gives a child guidance. /agents reply <agent-id> <mail-id> <answer> answers a question. /agents wake <agent-id> lets updates between this chat and a child start turns again after an exchange of updates stopped them. /agents open <agent-id> opens its transcript. /agents parent returns to the parent chat.";
 
 pub(super) enum Action {
     Help,
@@ -10,6 +10,7 @@ pub(super) enum Action {
     Open(AgentId),
     Parent,
     Send(AgentSendArgs),
+    Wake(AgentId),
 }
 
 impl Action {
@@ -52,6 +53,7 @@ impl Action {
             ["sent", child] => Self::Sent(id(child)?, 0),
             ["sent", child, after] => Self::Sent(id(child)?, sequence(after)?),
             ["open", child] => Self::Open(id(child)?),
+            ["wake", child] => Self::Wake(id(child)?),
             ["parent"] => Self::Parent,
             _ => return Err(HELP),
         })
@@ -73,5 +75,26 @@ pub(super) fn state_label(state: AgentState) -> &'static str {
         AgentState::Complete => "complete",
         AgentState::Failed => "failed",
         AgentState::Cancelled => "cancelled",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_names_one_child_by_its_full_id() {
+        let child = AgentId::new();
+        assert!(matches!(
+            Action::parse(&format!("wake {child}")),
+            Ok(Action::Wake(id)) if id == child
+        ));
+        assert_eq!(
+            Action::parse("wake 7f3a").err(),
+            Some("Expected a full agent ID.")
+        );
+        for input in ["wake", &format!("wake {child} extra")] {
+            assert_eq!(Action::parse(input).err(), Some(HELP), "{input}");
+        }
     }
 }

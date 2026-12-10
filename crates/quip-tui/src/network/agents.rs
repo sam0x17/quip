@@ -181,6 +181,23 @@ impl Worker {
                 self.send_agent_mail(session.id, args, draft.to_owned(), Vec::new())
                     .await?
             }
+            agents::Action::Wake(child) => {
+                self.direct_child(session.id, child).await?;
+                let ServerResult::AgentCommand(_) = self
+                    .ask(ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                        id: CommandId::new(),
+                        session_id: session.id,
+                        command: AgentUserCommand::Wake { agent_id: child },
+                    })))
+                    .await?
+                else {
+                    return Err(TuiError::Message("Unexpected agent wake response.".into()));
+                };
+                self.emit(Update::AgentNotice(format!(
+                    "Updates between this chat and {child} start turns again."
+                )))
+                .await;
+            }
         }
         Ok(())
     }
