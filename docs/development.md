@@ -206,10 +206,10 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
-| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
+| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths`, `[goals]` | The next time the daemon uses it, such as before a tool call; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
+| `unused` | `[ui]`, `[images]` | Saved; nothing reads them yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
@@ -282,6 +282,8 @@ the cached verification receipt for managed model files and the startup
 configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
+When the running daemon paused goals at startup because
+`goals.resume_after_restart` is false, a `goals` notice says how many.
 
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The
@@ -321,7 +323,8 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
 `block_images`). The daemon applies `[context]` at the next turn, as the
 compaction section above describes, and `[thinking]` at the next turn, as the
-chat model section below describes. The other tables are validated and saved,
+chat model section below describes. It reads `[goals]` when it starts, as
+"Persistent goals" below describes. The other tables are validated and saved,
 but no behavior reads them yet; the features that use them will, and their
 apply class is `unused` until then. Defaults are never written. The same rollback
 limit applies: a build from before these tables refuses a file that contains
@@ -1515,6 +1518,22 @@ quip goal SESSION_ID resume
 The daemon keeps working when the client detaches and resumes eligible goals
 after restart. Use `quip goal SESSION_ID --help` for editing, queueing, and
 cancelling. A running attempt must settle before replacing its goal.
+
+To keep goals stopped after a restart instead, set `resume_after_restart =
+false` in `[goals]`, for example with `quip settings set
+goals.resume_after_restart false`. When a daemon starts with that setting, it
+settles the attempts the previous daemon left and then pauses every goal that
+is running or waiting, timed retries included, before it claims any of them. A
+goal the user paused, a blocked goal and a finished goal keep their state. Each
+pause is its own journaled goal operation whose reason is `RuntimeStopped`, the
+reason `quip stop --force` records, so a crash during startup leaves the
+remaining goals for the next start, which skips those already paused. The
+daemon logs `N goals paused at startup because goals.resume_after_restart is
+false`, and `quip doctor` reports the same count while that daemon runs. Resume
+each goal with `quip goal SESSION_ID resume` or `/goal resume` in its chat. The
+daemon reads the setting only when it starts, so a save takes effect at the
+next start; it is not reported as a pending restart, since restarting is what
+it controls. A daemon started without a settings file resumes goals.
 
 Inside chat, enter `/goal <objective>` to start a goal or `/goal help` to list
 the controls. Add acceptance criteria on separate lines beginning with `- `.
