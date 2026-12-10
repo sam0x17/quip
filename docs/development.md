@@ -219,27 +219,46 @@ the 16,384-token minimum, and the doctor reports a notice that names the
 changed fields, such as `host and backend revision`. Receipts written before
 the macOS and driver facts joined the host digest are ignored the same way.
 An automatic instance count accepts a receipt measured with any count this
-host can run. The daemon reads settings and receipts when it starts. When the
-running daemon uses a different ceiling, the doctor reports a notice with both
+host can run, and the launch then runs that count. The daemon reads settings
+when it starts. It reads a managed engine's receipt each time it starts the
+engine: at daemon start, `quip engine start` and `quip engine restart`. A new
+measurement therefore applies at the next engine start without a daemon
+restart, while an external endpoint's applies at the next daemon start. Chats,
+`/model` and the display profile show the limits of the engine generation
+that launched last, also while the engine is stopped. When the running engine
+or daemon uses a different ceiling, the doctor reports a notice with both
 values. Quip does not run capacity measurements yet; until a probe writes a
-receipt, the configured limit is unmeasured.
+receipt, the fallback applies unmeasured.
 
 Capacity values in the settings file are pins, and a missing value is
 automatic. Quip does not measure capacity yet, so automatic values match
 earlier releases:
 
-- Managed oMLX `instances`: without it, one instance runs. Earlier releases
-  always saved this key, so an existing file keeps its count as a pin. Remove
-  the line to make the count automatic; earlier builds read a missing count as
-  one instance.
+- Managed oMLX `instances`: without it, one instance runs until a matching
+  receipt names another count. A launch stages one model alias per instance,
+  each limited to one concurrent request, and Quip routes each request to an
+  alias through its own slot. Earlier releases always saved this key, so an
+  existing file keeps its count as a pin, which ignores a receipt measured
+  with another count. Remove the line to make the count automatic; earlier
+  builds read a missing count as one instance.
 - Managed oMLX `context_tokens`: a context pin from 16,384 tokens to the
-  model's limit. Without it, the model limit applies. Builds before this one
+  model's limit. Without it, a matching receipt's ceiling applies, or else the
+  model limit. Each launch writes the ceiling as every alias's
+  `max_context_window` and the sampling default, with an output limit of an
+  eighth of it, at most the model's 32,768 tokens. Builds before this one
   refuse a managed oMLX file that sets it, so remove the line before rolling
   back to one.
-- Managed llama.cpp `context_tokens` and `output_tokens`: without them, the
-  shipped defaults of 32,768 and 1,024 tokens apply. An explicit value stays
-  in the file as a pin, even when it equals the default. Earlier builds read
-  both keys the same way, so a rollback needs no edit.
+- Managed llama.cpp `context_tokens`: without it, a matching receipt sets the
+  router's `ctx-size`, up to the model limit, and without one the shipped
+  default of 32,768 tokens applies.
+- Managed llama.cpp `output_tokens`: without it, `predict` is an eighth of the
+  launched context, at most 32,768 tokens, so 4,096 at the default context.
+  Earlier builds used 1,024. A pin applies whenever it is below the launched
+  context; otherwise the derived value does.
+
+An explicit value stays in the file as a pin, even when it equals the default.
+Earlier builds read the llama.cpp keys the same way, so a rollback needs no
+edit.
 
 `quip probe --plan` shows what the automatic probe would choose on this host.
 It starts no daemon or engine and writes no file. It prints the host facts,
@@ -282,8 +301,8 @@ limit:
 - The planned conservative fallback is 262,144 tokens on a Mac with 128 GiB
   or more, 131,072 on a smaller Mac, 32,768 on Linux and the configured value
   for an external endpoint. The plan shows it, but an automatic profile
-  without a matching receipt still falls back to the configured limit in this
-  release.
+  without a matching receipt still launches with the limit earlier releases
+  used: the model limit on a Mac and 32,768 tokens on Linux.
 
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
@@ -310,7 +329,7 @@ every layer on the GPU. Before the load, it checks that no other compute
 process uses the GPU and that the GPU has the free memory the load needs: the
 GPU memory the worker held after the last full load of the same launch settings
 and context, plus a 1,024 MiB reserve. Without such a load it is the capacity
-planner's estimate of the worker at the configured context, plus the reserve
+planner's estimate of the worker at the launched context, plus the reserve
 and 32 MiB for growth after new request shapes: 20,081 MiB at 32,768 tokens for
 Q3_K_M. An estimate above the GPU's total memory blocks the run, since waiting
 cannot help. Until both hold, the turn waits for the model and Quip reads the
@@ -326,7 +345,7 @@ it. The turn waits when the same load fit before or another compute process was
 running. It loads again only after free GPU memory rose above its level after
 the failure or the GPU's compute processes changed, and at most once every 5
 minutes, because each load may read the weights from disk. Later turns wait for
-the same change until a load succeeds. Otherwise the configured context does
+the same change until a load succeeds. Otherwise the launched context does
 not fit, and the run is blocked with the reason, such as the worker's exit code
 and the GPU's free memory: free GPU memory or lower `context_tokens`, then
 retry the turn with `/run-resume`.
@@ -345,7 +364,9 @@ during a turn, the next request is refused and the run is blocked until you
 resume it, when Quip loads and checks the model again. Each engine start
 removes the previous generation directories under `managed-llama/` once the
 new router is healthy. The record of full loads, `managed-llama/vram-loads.json`,
-stays.
+stays. A managed oMLX start keeps the three newest previous generation
+directories under `managed-omlx/`, whose `omlx.log` files help after a crash,
+and removes older ones once the new server is healthy.
 
 The idle unload counts requests other clients send to the router directly:
 when its token, time or decode counters change, or a load Quip did not
@@ -1018,7 +1039,7 @@ one model. `/effort` opens the same panel on the effort row, and
 `/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
 selector. Ctrl+P and Shift+Tab still cycle models and levels.
 
-Each chat uses the daemon's effective context ceiling unless you choose a
+Each chat uses the backend's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
 smallest size whose compaction trigger holds the base and custom prompts, the
@@ -1027,14 +1048,17 @@ instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
 Choose it in `/model`, then use `/run-resume`. The last position, max, follows
-the daemon ceiling when it changes. A smaller ceiling starts automatic
-compaction sooner in that chat and also bounds `/compact`. If the daemon's
+the backend ceiling when it changes. A smaller ceiling starts automatic
+compaction sooner in that chat and also bounds `/compact`. If the backend's
 ceiling later falls below a saved choice, the chat uses the ceiling until it
 rises again. The footer shows the chat's ceiling. `/session` adds the
-effective daemon ceiling and why it has that value. The panel says what would
-raise the daemon ceiling: a larger `context_tokens` in the backend settings, a
-new capacity measurement, or nothing when it is the model's own limit. The
-daemon applies either change when it restarts.
+effective backend ceiling and why it has that value. The panel says what would
+raise the backend ceiling: a larger `context_tokens` in the backend settings, a
+new capacity measurement, either one for an automatic limit that was never
+measured, or nothing when it is the model's own limit. A managed engine applies
+a new measurement when it next starts, such as after `quip engine restart`. A
+settings change, or an external endpoint's measurement, applies when the
+daemon restarts.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
