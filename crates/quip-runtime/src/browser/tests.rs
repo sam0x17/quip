@@ -132,8 +132,8 @@ async fn revoking_browser_permission_during_startup_refuses_before_browser_dispa
         result.content,
         [ContentBlock::text(
             "Browser tools are turned off in Quip's agent permissions. The user can turn them \
-             on at any time with /permissions or in /settings; mcp__lightpanda__search then \
-             appears in your tool list."
+             on at any time in /settings, under Agent permissions and coordination; \
+             mcp__lightpanda__search then appears in your tool list."
         )]
     );
     assert_eq!(

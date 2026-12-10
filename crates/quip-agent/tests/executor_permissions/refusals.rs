@@ -126,16 +126,16 @@ async fn refusals_name_the_capability_and_its_source() {
             ("bash", json!({"command": "touch ran"})),
             "shell",
             "Shell commands are turned off in Quip's agent permissions. The user can turn them \
-             on at any time with /permissions or in /settings; bash then appears in your tool \
-             list.",
+             on at any time in /settings, under Agent permissions and coordination; bash then \
+             appears in your tool list.",
         ),
         settings(
             NO_SPAWN,
             ("agent_spawn", json!({"objective": "Inspect the fixture."})),
             "spawn",
             "Starting sub-agents is turned off in Quip's agent permissions. The user can turn \
-             it on at any time with /permissions or in /settings; agent_spawn then appears in \
-             your tool list.",
+             it on at any time in /settings, under Agent permissions and coordination; \
+             agent_spawn then appears in your tool list.",
         ),
         Case {
             external: Some(browser),
@@ -144,8 +144,8 @@ async fn refusals_name_the_capability_and_its_source() {
                 (browser, json!({})),
                 "browser",
                 "Browser tools are turned off in Quip's agent permissions. The user can turn \
-                 them on at any time with /permissions or in /settings; mcp__lightpanda__goto \
-                 then appears in your tool list.",
+                 them on at any time in /settings, under Agent permissions and coordination; \
+                 mcp__lightpanda__goto then appears in your tool list.",
             )
         },
         Case {
@@ -154,8 +154,8 @@ async fn refusals_name_the_capability_and_its_source() {
                 NO_SHELL,
                 (NOTE_TOOL, json!({})),
                 "full_access",
-                "MCP tools need full agent permissions in Quip settings. The user can turn them \
-                 on with /permissions full.",
+                "MCP tools need full agent permissions in Quip settings. The user can allow \
+                 everything in /settings, under Agent permissions and coordination.",
             )
         },
         Case {
@@ -164,8 +164,8 @@ async fn refusals_name_the_capability_and_its_source() {
                 NO_SHELL,
                 ("ext__hello__greet", json!({})),
                 "full_access",
-                "Extension tools need full agent permissions in Quip settings. The user can turn \
-                 them on with /permissions full.",
+                "Extension tools need full agent permissions in Quip settings. The user can \
+                 allow everything in /settings, under Agent permissions and coordination.",
             )
         },
         Case {

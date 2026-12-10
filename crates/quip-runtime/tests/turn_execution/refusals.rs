@@ -147,14 +147,14 @@ async fn sub_agents_off_refuse_a_redirect_and_a_follow_up_but_send_an_update() {
     assert_spawn_refused(
         follow_up,
         "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
-         at any time with /permissions or in /settings; agent_follow_up then appears in your \
-         tool list.",
+         at any time in /settings, under Agent permissions and coordination; agent_follow_up \
+         then appears in your tool list.",
     );
     assert_spawn_refused(
         redirect,
         "Redirecting a child can restart it, and starting sub-agents is turned off in Quip's \
          agent permissions. Use kind update to message a running child, or ask the user to turn \
-         sub-agents on with /permissions.",
+         sub-agents on in /settings, under Agent permissions and coordination.",
     );
     assert_eq!(update.state, ToolState::Settled);
     assert!(!update.outcome.as_ref().unwrap().is_error, "{update:?}");
@@ -207,7 +207,7 @@ async fn user_spawn_refusals_say_why_nothing_started() {
     assert_eq!(
         refused(off),
         "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
-         with /permissions or in /settings."
+         in /settings, under Agent permissions and coordination."
     );
     set_permissions(&store, AgentPermissions::FULL);
     let research = client
@@ -267,8 +267,8 @@ async fn an_ephemeral_chat_reads_a_refusal_made_before_the_call_started() {
             "bash",
             json!({"command": "touch ran"}),
             "Shell commands are turned off in Quip's agent permissions. The user can turn them \
-             on at any time with /permissions or in /settings; bash then appears in your tool \
-             list.",
+             on at any time in /settings, under Agent permissions and coordination; bash then \
+             appears in your tool list.",
         ),
         (
             AgentPermissions::FULL,

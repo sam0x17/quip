@@ -743,7 +743,7 @@ fn spawn_refusal(
     }
     (!settings.spawn).then(|| {
         "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
-         with /permissions or in /settings."
+         in /settings, under Agent permissions and coordination."
             .into()
     })
 }
@@ -837,7 +837,7 @@ mod tests {
                 full,
                 Some(
                     "Starting sub-agents is turned off in Quip's agent permissions. The user \
-                     can turn it on with /permissions or in /settings.",
+                     can turn it on in /settings, under Agent permissions and coordination.",
                 ),
             ),
         ] {

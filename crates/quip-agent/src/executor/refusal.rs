@@ -64,6 +64,9 @@ fn not_started(text: String, denied: Value) -> ToolResult {
     result
 }
 
+/// Where the user changes the agent permissions.
+const WHERE: &str = "in /settings, under Agent permissions and coordination";
+
 fn refusal_text(tool: &str, capability: AgentCapability, cause: &Cause) -> String {
     let (subject, verb, pronoun) = match capability {
         AgentCapability::FileRead => ("Reading files", "is", "it"),
@@ -90,27 +93,27 @@ fn refusal_text(tool: &str, capability: AgentCapability, cause: &Cause) -> Strin
             "{subject} {verb} outside the permissions your parent gave you. Ask your parent \
              with agent_send if you need {pronoun}."
         ),
-        Cause::Settings if redirect => "Redirecting a child can restart it, and starting \
-             sub-agents is turned off in Quip's agent permissions. Use kind update to message a \
-             running child, or ask the user to turn sub-agents on with /permissions."
-            .into(),
+        Cause::Settings if redirect => format!(
+            "Redirecting a child can restart it, and starting sub-agents is turned off in \
+             Quip's agent permissions. Use kind update to message a running child, or ask the \
+             user to turn sub-agents on {WHERE}."
+        ),
         Cause::Settings if capability == AgentCapability::FullAccess => {
             let family = if is_mcp_tool(tool) {
                 "MCP"
             } else if is_extension_tool(tool) {
                 "Extension"
             } else {
-                subject
+                "MCP and extension"
             };
             format!(
-                "{family} tools need full agent permissions in Quip settings. The user can turn \
-                 them on with /permissions full."
+                "{family} tools need full agent permissions in Quip settings. The user can allow \
+                 everything {WHERE}."
             )
         }
         Cause::Settings => format!(
             "{subject} {verb} turned off in Quip's agent permissions. The user can turn \
-             {pronoun} on at any time with /permissions or in /settings; {tool} then appears \
-             in your tool list."
+             {pronoun} on at any time {WHERE}; {tool} then appears in your tool list."
         ),
     }
 }
@@ -238,13 +241,14 @@ mod tests {
         assert_eq!(
             text("bash", AgentCapability::Shell, Cause::Settings),
             "Shell commands are turned off in Quip's agent permissions. The user can turn them \
-             on at any time with /permissions or in /settings; bash then appears in your tool \
-             list."
+             on at any time in /settings, under Agent permissions and coordination; bash then \
+             appears in your tool list."
         );
         assert_eq!(
             text("read", AgentCapability::FileRead, Cause::Settings),
             "Reading files is turned off in Quip's agent permissions. The user can turn it on \
-             at any time with /permissions or in /settings; read then appears in your tool list."
+             at any time in /settings, under Agent permissions and coordination; read then \
+             appears in your tool list."
         );
         assert_eq!(
             text("bash", AgentCapability::Shell, Cause::Assignment),
@@ -262,8 +266,8 @@ mod tests {
                 AgentCapability::FullAccess,
                 Cause::Settings
             ),
-            "MCP tools need full agent permissions in Quip settings. The user can turn them on \
-             with /permissions full."
+            "MCP tools need full agent permissions in Quip settings. The user can allow \
+             everything in /settings, under Agent permissions and coordination."
         );
         assert_eq!(
             text(
@@ -271,14 +275,14 @@ mod tests {
                 AgentCapability::FullAccess,
                 Cause::Settings
             ),
-            "Extension tools need full agent permissions in Quip settings. The user can turn \
-             them on with /permissions full."
+            "Extension tools need full agent permissions in Quip settings. The user can allow \
+             everything in /settings, under Agent permissions and coordination."
         );
         assert_eq!(
             text("agent_send", AgentCapability::Spawn, Cause::Settings),
             "Redirecting a child can restart it, and starting sub-agents is turned off in \
              Quip's agent permissions. Use kind update to message a running child, or ask the \
-             user to turn sub-agents on with /permissions."
+             user to turn sub-agents on in /settings, under Agent permissions and coordination."
         );
         assert_eq!(
             text(
