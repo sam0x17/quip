@@ -46,10 +46,11 @@ A `ChatModel` also carries its context ceiling, output limit and image support.
 These fields are optional on the wire: older clients ignore them, and models
 from older daemons decode with zero limits and no images. `ListChatModels`
 returns a `ChatModelCatalog`, the daemon's models and its default model, with
-no chat. `ChatModelPreferences.scoped_thinking` holds a thinking level per
-scoped model and is omitted when empty, so older binaries ignore it; one that
-rewrites the record drops it. `ChatModelChange::ScopedThinking` replaces it
-inside a `Batch` or alone. Protocol 4 added both requests.
+no chat. `ChatModelPreferences.scoped_thinking` holds Pi's requested
+thinking level per scoped model, in Pi's spelling, and is omitted when empty,
+so older binaries ignore it; one that rewrites the record drops it.
+`ChatModelChange::ScopedThinking` replaces it inside a `Batch` or alone.
+Protocol 4 added the request and the change.
 
 `fuzzy` is a port of Pi 1.8's fuzzy matcher (`fuzzy_match` and
 `fuzzy_filter`). It scores lowercase UTF-16 code units in `f64` with Pi's

@@ -49,7 +49,9 @@ preferences with a revision. A batch applies up to eight changes as one
 revision, checking a thinking level against the model chosen earlier in it.
 A scope can carry a thinking level per model, as Pi's `--models a:high`, whose
 models must be in the scope that results from the change; narrowing the scope
-drops the levels of the models it removes. `ListChatModels` returns the
+drops the levels of the models it removes. These are Pi's levels, kept as
+requested and clamped to the model where they apply, as Pi clamps them when
+cycling, so a level such as `max` can reach a model that offers efforts. `ListChatModels` returns the
 daemon's models without a chat, each with the effective context ceiling, the
 request output limit and image support, and the model a chat without a saved
 model uses. A daemon without an inference backend returns an empty catalog.

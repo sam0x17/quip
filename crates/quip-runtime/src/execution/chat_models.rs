@@ -214,7 +214,8 @@ impl ChatInference {
     /// Applies one change, or one batch, as a single revision. Scoped
     /// thinking levels are checked against the scope that results from the
     /// whole change; without a new map, the levels of models no longer in
-    /// scope are dropped.
+    /// scope are dropped. A scoped level is any of Pi's, kept as requested:
+    /// whoever applies it clamps it to its model, as Pi does when cycling.
     fn apply(
         &self,
         preferences: &mut ChatModelPreferences,
@@ -313,19 +314,15 @@ impl ChatInference {
                 preferences.scoped_models = scope;
             }
             ChatModelChange::ScopedThinking(levels) => {
-                for (id, level) in &levels {
-                    let Some(model) = self.models.iter().find(|model| model.id == *id) else {
-                        return Err(protocol(
-                            ErrorCode::InvalidRequest,
-                            "scoped thinking levels must name models in the chat's model scope",
-                        ));
-                    };
-                    if !model.thinking_levels.contains(level) {
-                        return Err(protocol(
-                            ErrorCode::InvalidRequest,
-                            "a scoped thinking level is unavailable for its model",
-                        ));
-                    }
+                // A saved scope can name a model the daemon no longer routes.
+                if !levels
+                    .keys()
+                    .all(|id| self.models.iter().any(|model| model.id == *id))
+                {
+                    return Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "scoped thinking levels must name models in the chat's model scope",
+                    ));
                 }
                 preferences.scoped_thinking = levels;
                 *scoped_thinking = true;
@@ -592,40 +589,51 @@ mod tests {
             (chosen.model.as_deref(), chosen.thinking),
             (Some("plain"), Some(ReasoningLevel::Xhigh))
         );
-        // A scoped level must be one its own model offers.
+        // A scoped level is kept as Pi's requested level, even one its model
+        // lacks, because it is clamped where it applies, as in Pi.
+        let requested = BTreeMap::from([
+            ("off-only".into(), PiThinkingLevel::Max),
+            ("plain".into(), PiThinkingLevel::Medium),
+            ("qwen".into(), PiThinkingLevel::Minimal),
+        ]);
+        let every = apply(
+            &initial,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Scope(vec!["qwen".into(), "off-only".into(), "plain".into()]),
+                ChatModelChange::ScopedThinking(requested.clone()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(every.scoped_thinking, requested);
         let scope = ChatModelChange::Scope(vec!["qwen".into(), "off-only".into()]);
-        for (id, level) in [
-            ("off-only", ReasoningLevel::High),
-            ("plain", ReasoningLevel::Off),
-        ] {
-            assert!(
-                apply(
-                    &initial,
-                    ChatModelChange::Batch(vec![
-                        ChatModelChange::Scope(vec![
-                            "qwen".into(),
-                            "off-only".into(),
-                            "plain".into()
-                        ]),
-                        ChatModelChange::ScopedThinking(BTreeMap::from([(id.into(), level)])),
-                    ])
-                )
-                .unwrap_err()
-                .contains("unavailable for its model")
-            );
-        }
         let scoped = apply(
             &initial,
             ChatModelChange::Batch(vec![
                 scope.clone(),
                 ChatModelChange::ScopedThinking(BTreeMap::from([
-                    ("off-only".into(), ReasoningLevel::Off),
-                    ("qwen".into(), ReasoningLevel::Low),
+                    ("off-only".into(), PiThinkingLevel::Off),
+                    ("qwen".into(), PiThinkingLevel::Low),
                 ])),
             ]),
         )
         .unwrap();
         assert_eq!(scoped.scoped_thinking.len(), 2);
+        // A model the daemon does not route can have no level, even when a
+        // saved scope still names it.
+        let stale = ChatModelPreferences {
+            scoped_models: vec!["qwen".into(), "retired".into()],
+            ..initial.clone()
+        };
+        assert_eq!(
+            apply(
+                &stale,
+                ChatModelChange::ScopedThinking(BTreeMap::from([(
+                    "retired".into(),
+                    PiThinkingLevel::High
+                )]))
+            ),
+            Err("scoped thinking levels must name models in the chat's model scope".into())
+        );
         // Changes that leave the scope alone keep the levels.
         let thought = apply(&scoped, ChatModelChange::Thinking(ReasoningLevel::Off)).unwrap();
         assert_eq!(thought.scoped_thinking, scoped.scoped_thinking);

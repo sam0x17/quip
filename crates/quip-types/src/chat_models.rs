@@ -40,8 +40,11 @@ impl ReasoningLevel {
 }
 
 /// Pi's seven thinking levels, from least to most effort. Quip offers a
-/// subset as [`ReasoningLevel`]; [`PiThinkingLevel::clamp`] maps between them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// subset as [`ReasoningLevel`], and external models offer efforts;
+/// [`PiThinkingLevel::clamp`] and [`PiThinkingLevel::clamp_by`] map onto
+/// them. The wire form is Pi's spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PiThinkingLevel {
     Off,
     Minimal,
@@ -172,10 +175,12 @@ pub struct ChatModelPreferences {
     pub scoped_models: Vec<String>,
     /// Thinking levels that model cycling applies with particular scoped
     /// models, as Pi's `--models a:high`. Every key is in `scoped_models`.
-    /// Omitted when empty, so older binaries ignore it; one that rewrites the
-    /// record drops it.
+    /// Each level is stored as requested and clamped to its model's levels
+    /// or efforts where it applies, as Pi clamps it when cycling. Omitted
+    /// when empty, so older binaries ignore it; one that rewrites the record
+    /// drops it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub scoped_thinking: BTreeMap<String, ReasoningLevel>,
+    pub scoped_thinking: BTreeMap<String, PiThinkingLevel>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,10 +259,11 @@ pub enum ChatModelChange {
     Context(Option<u64>),
     /// Also drops the scoped thinking levels of models it removes.
     Scope(Vec<String>),
-    /// Replaces the scoped thinking levels. Each level must be one its model
-    /// offers, and each model must be in the scope that results from the
-    /// whole change, so a batch may set the scope before or after this.
-    ScopedThinking(BTreeMap<String, ReasoningLevel>),
+    /// Replaces the scoped thinking levels. Each model must be in the scope
+    /// that results from the whole change, so a batch may set the scope
+    /// before or after this. Any Pi level is accepted for any model, as Pi
+    /// accepts `--models a:max`; it is clamped where it applies.
+    ScopedThinking(BTreeMap<String, PiThinkingLevel>),
     /// Applies several non-batch changes in order as one revision. A thinking
     /// level is validated against the model selected earlier in the batch.
     Batch(Vec<ChatModelChange>),
@@ -313,12 +319,19 @@ mod tests {
                 .unwrap()
                 .contains("scoped_thinking")
         );
+        // Levels Quip's local models lack keep Pi's spelling.
         let scoped = ChatModelPreferences {
-            scoped_thinking: BTreeMap::from([("b".into(), ReasoningLevel::Xhigh)]),
+            scoped_thinking: BTreeMap::from([
+                ("a".into(), PiThinkingLevel::Medium),
+                ("b".into(), PiThinkingLevel::Max),
+            ]),
             ..older
         };
         let wire = serde_json::to_value(&scoped).unwrap();
-        assert_eq!(wire["scoped_thinking"], serde_json::json!({"b": "xhigh"}));
+        assert_eq!(
+            wire["scoped_thinking"],
+            serde_json::json!({"a": "medium", "b": "max"})
+        );
         assert_eq!(
             serde_json::from_value::<ChatModelPreferences>(wire).unwrap(),
             scoped
@@ -332,13 +345,22 @@ mod tests {
             wire,
             serde_json::json!({"type": "batch", "data": [
                 {"type": "scope", "data": ["a", "b"]},
-                {"type": "scoped_thinking", "data": {"b": "xhigh"}},
+                {"type": "scoped_thinking", "data": {"a": "medium", "b": "max"}},
             ]})
         );
         assert_eq!(
             serde_json::from_value::<ChatModelChange>(wire).unwrap(),
             change
         );
+        for level in PiThinkingLevel::ALL {
+            let wire = serde_json::to_value(level).unwrap();
+            assert_eq!(wire, level.as_str());
+            assert_eq!(
+                serde_json::from_value::<PiThinkingLevel>(wire).unwrap(),
+                level
+            );
+        }
+        assert!(serde_json::from_str::<PiThinkingLevel>(r#""High""#).is_err());
     }
 
     #[test]

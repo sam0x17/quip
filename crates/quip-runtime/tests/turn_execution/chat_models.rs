@@ -297,7 +297,7 @@ async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
     let (daemon, mut client) = fixture.start_config(Some(two_models(endpoint))).await;
     let session = fixture.session(&mut client).await;
     let initial = state(&mut client, session.id).await;
-    let levels = |pairs: &[(&str, ReasoningLevel)]| {
+    let levels = |pairs: &[(&str, PiThinkingLevel)]| {
         ChatModelChange::ScopedThinking(
             pairs
                 .iter()
@@ -308,33 +308,34 @@ async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
     let scope = |ids: &[&str]| ChatModelChange::Scope(ids.iter().map(|id| (*id).into()).collect());
     for refused in [
         // The default scope is empty, so no model can have a level.
-        levels(&[("alternate", ReasoningLevel::Low)]),
+        levels(&[("alternate", PiThinkingLevel::Low)]),
         // The scope that results from the batch decides, whatever the order.
         ChatModelChange::Batch(vec![
             scope(&["primary"]),
-            levels(&[("alternate", ReasoningLevel::Low)]),
+            levels(&[("alternate", PiThinkingLevel::Low)]),
         ]),
         ChatModelChange::Batch(vec![
-            levels(&[("alternate", ReasoningLevel::Low)]),
+            levels(&[("alternate", PiThinkingLevel::Low)]),
             scope(&["primary"]),
         ]),
         // Only models the daemon routes.
         ChatModelChange::Batch(vec![
             scope(&["primary"]),
-            levels(&[("unserved", ReasoningLevel::Low)]),
+            levels(&[("unserved", PiThinkingLevel::Low)]),
         ]),
     ] {
         assert!(rejected(client.request(update(&initial, refused)).await));
     }
     assert_eq!(state(&mut client, session.id).await, initial);
 
+    // Pi's levels are stored as requested, including ones these models lack.
     let scoped = change(
         &mut client,
         &initial,
         ChatModelChange::Batch(vec![
             levels(&[
-                ("alternate", ReasoningLevel::Xhigh),
-                ("primary", ReasoningLevel::Off),
+                ("alternate", PiThinkingLevel::Max),
+                ("primary", PiThinkingLevel::Medium),
             ]),
             scope(&["alternate", "primary"]),
             ChatModelChange::Model("alternate".into()),
@@ -348,16 +349,23 @@ async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
     assert_eq!(
         scoped.preferences.scoped_thinking,
         BTreeMap::from([
-            ("alternate".into(), ReasoningLevel::Xhigh),
-            ("primary".into(), ReasoningLevel::Off),
+            ("alternate".into(), PiThinkingLevel::Max),
+            ("primary".into(), PiThinkingLevel::Medium),
         ])
     );
     // Narrowing the scope drops the levels of the models it removes.
     let narrowed = change(&mut client, &scoped, scope(&["alternate"])).await;
     assert_eq!(
         narrowed.preferences.scoped_thinking,
-        BTreeMap::from([("alternate".into(), ReasoningLevel::Xhigh)])
+        BTreeMap::from([("alternate".into(), PiThinkingLevel::Max)])
     );
+    daemon.stop().await;
+
+    // The levels left are read back from the journal.
+    let (daemon, mut client) = fixture
+        .start_config(Some(two_models(listener().await.1)))
+        .await;
+    assert_eq!(state(&mut client, session.id).await, narrowed);
     // An empty map clears them, inside the current scope.
     let cleared = change(&mut client, &narrowed, levels(&[])).await;
     assert!(cleared.preferences.scoped_thinking.is_empty());
