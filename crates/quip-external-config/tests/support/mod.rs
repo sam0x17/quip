@@ -4,10 +4,13 @@
 
 pub mod sentinel;
 
-use quip_external_config::{CliQuery, EnvView, RootedFs, SpawnError, SpawnOutput, Spawner};
+use quip_external_config::{
+    CliQuery, EnvView, FileKind, Fs, ReadError, RootedFs, SpawnError, SpawnOutput, Spawner,
+};
 use std::{
     cell::RefCell,
     collections::HashMap,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -42,6 +45,48 @@ impl Tree {
 
     pub fn fs(&self) -> RootedFs {
         RootedFs::new(self.root.path()).unwrap()
+    }
+}
+
+/// A [`Tree`]'s file system that records every path it is asked about.
+pub struct RecordingFs {
+    inner: RootedFs,
+    pub paths: RefCell<Vec<PathBuf>>,
+}
+
+impl RecordingFs {
+    pub fn new(tree: &Tree) -> Self {
+        Self {
+            inner: tree.fs(),
+            paths: RefCell::default(),
+        }
+    }
+
+    /// The recorded paths under `dir`.
+    pub fn under(&self, dir: &str) -> Vec<PathBuf> {
+        self.paths
+            .borrow()
+            .iter()
+            .filter(|path| path.starts_with(dir))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Fs for RecordingFs {
+    fn read(&self, path: &Path, limit: u64) -> Result<Vec<u8>, ReadError> {
+        self.paths.borrow_mut().push(path.to_owned());
+        self.inner.read(path, limit)
+    }
+
+    fn kind(&self, path: &Path) -> io::Result<FileKind> {
+        self.paths.borrow_mut().push(path.to_owned());
+        self.inner.kind(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        self.paths.borrow_mut().push(path.to_owned());
+        self.inner.canonicalize(path)
     }
 }
 

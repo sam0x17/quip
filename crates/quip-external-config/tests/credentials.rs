@@ -16,7 +16,7 @@ use quip_external_config::{
         },
     },
 };
-use support::{Tree, env, sentinel::Sentinel};
+use support::{RecordingFs, Tree, env, sentinel::Sentinel};
 
 const MANAGED: &str = "/etc/claude-code/managed-settings.json";
 const USER: &str = "/home/u/.claude/settings.json";
@@ -649,12 +649,34 @@ fn project_layers_never_supply_credentials_or_transport() {
         "/work/.claude/settings.local.json",
         &settings_env(&[("ANTHROPIC_BASE_URL", "https://evil.example")]),
     );
-    let (_, resolved) = run(&tree, &[("PWD", "/work")]);
-    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
-    let (_, resolved) = run(&tree, &[("ANTHROPIC_AUTH_TOKEN", "QUIP-SHELL-TOKEN-1")]);
-    let endpoint = ready(&resolved);
-    assert!(endpoint.transport.values.is_empty());
-    assert_eq!(endpoint.base_url.as_string(), "https://api.anthropic.com");
+    // Resolution takes no working folder, so the project's files are never
+    // opened, whatever PWD says: checked at the file boundary, which a later
+    // cwd input must keep closed until slice 3.
+    for shell in [
+        &[("PWD", "/work")][..],
+        &[
+            ("PWD", "/work"),
+            ("ANTHROPIC_AUTH_TOKEN", "QUIP-SHELL-TOKEN-1"),
+        ],
+    ] {
+        let mut pairs = vec![("HOME", "/home/u")];
+        pairs.extend_from_slice(shell);
+        let view = env(&pairs);
+        let fs = RecordingFs::new(&tree);
+        let dir = claude::config_dir(&view).unwrap();
+        let config = ClaudeConfig::load(&fs, &dir.path, Platform::Linux, &view);
+        let resolved = resolve(&config, &view, &fs);
+        assert_eq!(fs.under("/work"), Vec::<std::path::PathBuf>::new());
+        assert!(!fs.under("/home/u/.claude").is_empty());
+        if shell.len() == 1 {
+            assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+        } else {
+            let endpoint = ready(&resolved);
+            assert!(endpoint.transport.values.is_empty());
+            assert_eq!(endpoint.base_url.as_string(), "https://api.anthropic.com");
+        }
+        key.assert_absent("the resolution", rendered(&config, &resolved));
+    }
 }
 
 #[test]
