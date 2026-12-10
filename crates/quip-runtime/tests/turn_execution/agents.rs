@@ -1910,3 +1910,98 @@ async fn answer_read_during_a_continuation_starts_no_second_turn() {
     assert_eq!(record.result.unwrap().summary, RESULT);
     daemon.stop().await;
 }
+
+/// A redirect gives a running child a new assignment once the child reads it,
+/// so `result` mail the child sent before reading it no longer reports. That
+/// holds for result mail sent while the redirect was already waiting, when
+/// `in_flight` is set.
+#[tokio::test]
+async fn reading_a_redirect_retires_earlier_result_mail() {
+    const REPORT: &str = "Fixture value: 42, confirmed in both files.";
+    const REDIRECT: &str = "Report the archive value instead.";
+    const REOPENED: &str = "The archive value is 43.";
+    for in_flight in [false, true] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let parent = fixture.session(&mut client).await;
+        let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+        let report = tool(
+            "result",
+            "agent_send",
+            json!({"recipient": parent.id, "kind": "result", "body": REPORT}),
+        );
+        let (mut call, _) = next_child_request(&listener).await;
+        if in_flight {
+            user_mail(
+                &mut client,
+                (parent.id, child.id),
+                MailKind::Redirect,
+                REDIRECT,
+            )
+            .await;
+            reply(&mut call, &report).await;
+        } else {
+            reply(&mut call, &report).await;
+            let (next, _) = next_child_request(&listener).await;
+            call = next;
+            user_mail(
+                &mut client,
+                (parent.id, child.id),
+                MailKind::Redirect,
+                REDIRECT,
+            )
+            .await;
+            say(&mut call, "Done.").await;
+        }
+        let (mut call, body) = next_child_request(&listener).await;
+        assert_model_mail(&body, REDIRECT, AgentMailOrigin::User);
+        say(&mut call, REOPENED).await;
+        let record = child_at(&mut client, child.id, AgentState::Complete).await;
+        assert_eq!(
+            record.result.unwrap().summary,
+            REOPENED,
+            "in flight: {in_flight}"
+        );
+        daemon.stop().await;
+    }
+}
+
+/// A redirect that arrives while the child replies to a question is new work,
+/// even when the child then uses only read-only tools.
+#[tokio::test]
+async fn a_redirect_read_during_a_reply_replaces_the_report() {
+    const REDIRECT: &str = "Report the archive value instead.";
+    const REOPENED: &str = "The archive value is 43.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+    let (mut call, _) = next_child_request(&listener).await;
+    let question = "Did you check both files?";
+    user_mail(
+        &mut client,
+        (parent.id, child.id),
+        MailKind::Question,
+        question,
+    )
+    .await;
+    say(&mut call, RESULT).await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, question, AgentMailOrigin::User);
+    user_mail(
+        &mut client,
+        (parent.id, child.id),
+        MailKind::Redirect,
+        REDIRECT,
+    )
+    .await;
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, REDIRECT, AgentMailOrigin::User);
+    say(&mut call, REOPENED).await;
+    let record = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(record.result.unwrap().summary, REOPENED);
+    daemon.stop().await;
+}

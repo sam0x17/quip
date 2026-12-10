@@ -781,9 +781,10 @@ with a question or update from the parent, and used no tools but `agent_send`
 and read-only ones, is a reply: a child that reports, is asked whether it
 checked both files, and answers "yes" keeps its report. An update that replies
 to the child's own question is its answer, so the child's work continues from
-it. A redirect is new work, so the response to it replaces the report. A redirect that reopens a finished
-child starts a new assignment, and `result` mail from the old one no longer
-counts.
+it. A redirect is new work wherever the child reads it, even in the middle of
+a reply, so the response to it replaces the report. It starts a new
+assignment, whether it reopens a finished child or reaches one that is still
+working, and `result` mail the child sent before reading it no longer counts.
 
 Coordination calls have known outcomes. The daemon commits each call together
 with its receipt in one journal transaction. When the journal refuses a call,

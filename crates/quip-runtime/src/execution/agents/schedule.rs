@@ -453,7 +453,8 @@ fn child_result(
 /// end of its branch. A segment runs from just after one final response (an
 /// assistant message without tool calls) through the next. It is a reply
 /// segment when it begins with mail from the parent that only asks or
-/// informs, and it called no tools but `agent_send` and read-only ones. An
+/// informs, it called no tools but `agent_send` and read-only ones, and it
+/// read no redirect, which starts a new assignment wherever it arrives. An
 /// update that replies to a question the child asked does not count: the
 /// child reads it as its answer and carries on with its work. Every other
 /// segment, including the first on the branch, is work. `None` when the
@@ -502,8 +503,9 @@ enum Step {
     Final(String),
     /// Assistant tool calls, and whether all of them leave the reply intact.
     Calls(bool),
-    /// Agent mail, and whether all of it asks or informs from the parent.
-    Mail(bool),
+    /// Agent mail: whether all of it asks or informs from the parent, and
+    /// whether any of it redirects the child.
+    Mail { asks: bool, redirect: bool },
     /// Anything else a turn can begin with, such as user input.
     Other,
     /// Tool results, partial responses, prompt changes, and compaction.
@@ -542,9 +544,10 @@ impl Segment {
             NodePayload::AgentMail { items } => {
                 // An update that replies to the child's own open question
                 // resumes the child's work rather than asking for a reply.
-                let mut asks = true;
+                let (mut asks, mut redirect) = (true, false);
                 for item in items {
                     let mail = &item.item.mail;
+                    redirect |= mail.kind == MailKind::Redirect;
                     asks &= mail.from == child.parent_id
                         && mail.to == child.id
                         && match mail.kind {
@@ -553,7 +556,7 @@ impl Segment {
                             _ => false,
                         };
                 }
-                Step::Mail(asks)
+                Step::Mail { asks, redirect }
             }
             _ => Step::Neutral,
         })
@@ -565,7 +568,11 @@ impl Segment {
                 self.worked |= !allowed;
                 self.first = Some(false);
             }
-            Step::Mail(from_parent) => self.first = Some(from_parent),
+            // A redirect is new work wherever the child reads it.
+            Step::Mail { asks, redirect } => {
+                self.worked |= redirect;
+                self.first = Some(asks);
+            }
             Step::Other => self.first = Some(false),
             Step::Final(_) | Step::Neutral => {}
         }

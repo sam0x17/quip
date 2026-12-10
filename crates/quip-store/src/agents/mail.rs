@@ -155,12 +155,39 @@ pub(crate) fn validate_context(
 }
 
 /// Bookkeeping for mail that session `id` has just read, in the transaction
-/// that consumes it. An answer wait whose answer it read is over.
-pub(crate) fn consumed(c: &Connection, id: SessionId) -> Result<()> {
+/// that consumes it. An answer wait whose answer it read is over. A child
+/// that read a redirect from its parent starts a new assignment here, so
+/// `result` mail it sent before reading the redirect no longer reports.
+pub(crate) fn consumed(
+    c: &Connection,
+    id: SessionId,
+    consumption: MailConsumption,
+    now: TimestampMs,
+) -> Result<()> {
     if !schema_available(c)? {
         return Ok(());
     }
-    turns::retire_read_answer(c, id)
+    turns::retire_read_answer(c, id)?;
+    let Some(mut child) = find_agent(c, id)? else {
+        return Ok(());
+    };
+    let redirected: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail m
+         WHERE m.recipient = ?1 AND m.sender = ?2 AND m.sequence > ?3 AND m.sequence <= ?4
+           AND json_extract(m.record, '$.mail.kind') = 'redirect')",
+        params![
+            id.to_string(),
+            child.parent_id.to_string(),
+            sql_integer(consumption.expected_consumed)?,
+            sql_integer(consumption.through)?,
+        ],
+        |row| row.get(0),
+    )?;
+    if redirected {
+        child.assignment_event = last_sequence(c)?;
+        put_agent(c, &mut child, now)?;
+    }
+    Ok(())
 }
 
 pub(super) fn send(

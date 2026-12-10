@@ -3299,6 +3299,75 @@ fn result_mail_reports_only_on_the_current_assignment() {
 }
 
 #[test]
+fn reading_a_redirect_starts_a_new_assignment() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let spawned = fixture.spawn(root);
+    let lease = fixture.run_agent(&spawned);
+    let actor = AgentActor::Session {
+        id: spawned.id,
+        lease,
+    };
+    let latest = |fixture: &Fixture| {
+        let child = fixture.store.get_agent(spawned.id).unwrap();
+        let mail = fixture
+            .store
+            .latest_result_mail(child.id, child.assignment_event)
+            .unwrap();
+        (child, mail.map(|mail| mail.body))
+    };
+    fixture
+        .operation(
+            actor,
+            &send(spawned.id, root, MailKind::Result, None, "A is 1."),
+        )
+        .unwrap();
+    let redirect = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(
+                    root,
+                    spawned.id,
+                    MailKind::Redirect,
+                    None,
+                    "Check B instead.",
+                ),
+            )
+            .unwrap(),
+    );
+    // Result mail sent before the child reads the redirect still reports on
+    // the assignment it was working on.
+    fixture
+        .operation(
+            actor,
+            &send(spawned.id, root, MailKind::Result, None, "A is 2."),
+        )
+        .unwrap();
+    let (running, mail) = latest(&fixture);
+    assert_eq!(running.state, AgentState::Running);
+    assert_eq!(mail.as_deref(), Some("A is 2."));
+    consume(
+        &mut fixture,
+        spawned.id,
+        spawned.branch_id,
+        lease,
+        redirect.item.sequence,
+    );
+    let (redirected, mail) = latest(&fixture);
+    assert_eq!(redirected.state, AgentState::Running);
+    assert!(redirected.assignment_event > running.assignment_event);
+    assert_eq!(mail, None);
+    fixture
+        .operation(
+            actor,
+            &send(spawned.id, root, MailKind::Result, None, "B is 3."),
+        )
+        .unwrap();
+    assert_eq!(latest(&fixture).1.as_deref(), Some("B is 3."));
+}
+
+#[test]
 fn an_update_after_an_open_question_replies_to_it() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
