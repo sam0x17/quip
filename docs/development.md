@@ -402,15 +402,14 @@ the terminal reports `extensions require full agent permissions in settings`.
 In the terminal, extension commands appear in the `/` menu after built-in
 commands and prompt templates, tagged `[u]` like Pi's user-scope extension
 commands. A command whose name matches a built-in is skipped with Pi's warning.
-The first extension diagnostic appears in the status line, and all of them
-are listed under `[Extension issues]` below the startup header. When names
-collide, an extension command runs instead of a prompt template, as in Pi.
-When two extensions declare the same command, Quip keeps the one whose
-extension name sorts first and reports the other; Pi offers both as `/name:1`
-and `/name:2`. Output appears in the transcript as a notice and failures as
-error lines. A panel appears as a card titled with the extension name.
-Commands and panels are shown only to you; they do not enter the model's
-context.
+The first extension diagnostic appears in the status line, and the startup listing shows
+them all under `[Extension issues]`. When names collide, an extension command
+runs instead of a prompt template, as in Pi. When two extensions declare the
+same command, Quip keeps the one whose extension name sorts first and reports
+the other; Pi offers both as `/name:1` and `/name:2`. Output appears in the
+transcript as a notice and failures as error lines. A panel appears as a card
+titled with the extension name. Commands and panels are shown only to you; they
+do not enter the model's context.
 
 `/reload` restarts the chat's extension processes, so a rebuilt executable takes
 effect, and lists their commands again. It leaves processes alone while a turn
@@ -806,7 +805,7 @@ reference. Full text remains stored for model replay and print output.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display, startup help and resource paths |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
