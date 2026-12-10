@@ -212,6 +212,66 @@ async fn a_widening_reaches_a_child_that_left_its_permissions_out_and_not_restri
     daemon.stop().await;
 }
 
+/// A goal attempt under read-only settings starts a child without
+/// permissions and waits for it. The child stores full access and belongs
+/// to the goal, and the user's widening during the child's turn reaches
+/// its next request while the goal waits.
+#[tokio::test]
+async fn a_widening_during_a_goal_reaches_the_child_its_attempt_started() {
+    const OBJECTIVE: &str = "Have the fixture checks fixed.";
+    const CHILD: &str = "Fix the fixture checks.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let create = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: OBJECTIVE.into(),
+                criteria: vec!["The fixture checks pass.".into()],
+            },
+        },
+    };
+    let goal = GoalId(create.id.0);
+    let ServerResult::GoalCommand(_) =
+        ask(&mut client, ClientAction::GoalCommand(Box::new(create))).await
+    else {
+        panic!("expected a goal receipt");
+    };
+    let (mut call, first) = request(&listener).await;
+    assert!(first.to_string().contains(OBJECTIVE) && delegated(&first).is_none());
+    assert!(!writes(&first) && !shell(&first));
+    let spawn = json!({"objective": CHILD, "workspace": "shared"});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let (mut call, second) = request(&listener).await;
+    assert_eq!(delegated(&second), None);
+    let spawned = receipt(&last_result(&second));
+    let child: AgentId = serde_json::from_value(spawned["result"]["data"]["id"].clone()).unwrap();
+    let wait = json!({"kind": "child", "agent_id": child});
+    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+
+    let (mut call, started) = request(&listener).await;
+    assert_eq!(delegated(&started).as_deref(), Some(CHILD));
+    assert!(!writes(&started) && !shell(&started));
+    let ServerResult::Agent(record) =
+        ask(&mut client, ClientAction::GetAgent { agent_id: child }).await
+    else {
+        panic!("expected the child");
+    };
+    assert_eq!(record.permissions, AgentPermissions::FULL);
+    assert_eq!(record.parent_goal, Some(goal));
+    set_permissions(&store, AgentPermissions::FULL);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, next) = request(&listener).await;
+    assert_eq!(delegated(&next).as_deref(), Some(CHILD));
+    assert!(writes(&next) && shell(&next), "the child's running turn");
+    say(&mut call, "Fixed.").await;
+    daemon.stop().await;
+}
+
 /// A model under read-only settings that passes its own effective
 /// permissions keeps them as the child's cap, a deliberate one, and is told
 /// so. The child's list entry shows nothing more, since the settings leave
