@@ -132,12 +132,12 @@ impl FitPolicy {
     /// thousandth; `None` outside 0.2 to 0.95.
     pub fn with_fill(fill: f64, budget_tokens: Option<u64>) -> Option<Self> {
         let permille = (fill * 1000.0).round();
-        (permille >= f64::from(MIN_FILL_PERMILLE) && permille <= f64::from(MAX_FILL_PERMILLE)).then(
-            || Self {
-                fill_permille: permille as u16,
-                budget_tokens,
-            },
-        )
+        let in_range =
+            permille >= f64::from(MIN_FILL_PERMILLE) && permille <= f64::from(MAX_FILL_PERMILLE);
+        in_range.then_some(Self {
+            fill_permille: permille as u16,
+            budget_tokens,
+        })
     }
 
     /// Whether the fill share is in range.

@@ -43,7 +43,7 @@ pub fn referenced(bytes: &[u8]) -> Vec<String> {
             }
         }
     }
-    seen.sort_by(|left, right| right.1.cmp(&left.1));
+    seen.sort_by_key(|(_, position)| std::cmp::Reverse(*position));
     seen.into_iter().map(|(id, _)| id).collect()
 }
 
