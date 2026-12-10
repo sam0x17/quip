@@ -13,6 +13,7 @@ mod commands;
 mod compact;
 mod ephemeral;
 mod error;
+mod foreign_import;
 mod goals;
 mod input_queue;
 mod migration;
@@ -27,7 +28,15 @@ pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
+pub use compact::checkpoint_payload;
 pub use error::{Result, StoreError};
+pub use foreign_import::{
+    ForeignCheckpoint, ForeignEntryRole, ForeignImportDetails, ForeignImportMetadata,
+    ForeignImportOutcome, ForeignImportRequest, ForeignImportRevision, ForeignSourceIdentity,
+    MAX_FOREIGN_NODES, MAX_FOREIGN_PAYLOAD_BYTES, MAX_FOREIGN_SOURCE_BYTES,
+    MAX_FOREIGN_TITLE_BYTES, PreparedForeignImport, PreparedForeignNode, check_foreign_descriptors,
+    check_foreign_entries,
+};
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
@@ -386,6 +395,21 @@ impl Store {
         read_history_page(&self.connection, branch.session_id, start, None, limit)
     }
 
+    /// A page of `node` and its ancestors, newest first: `node` itself, then
+    /// its parent, and so on. Continue from the last node's parent. The node
+    /// must belong to the session.
+    pub fn read_ancestry(
+        &self,
+        session_id: SessionId,
+        node: NodeId,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        session(&self.connection, session_id)?;
+        commands::own_node(&self.connection, session_id, node)?;
+        read_history_page(&self.connection, session_id, Some(node), None, limit)
+    }
+
     pub fn read_events(&self, after: EventSequence, limit: u32) -> Result<Vec<JournalEvent>> {
         query_limit(limit)?;
         let mut stmt = self.connection.prepare(
@@ -499,9 +523,19 @@ impl Store {
 /// Callers must include envelope overhead or reserve room before spilling data;
 /// validating only a payload does not guarantee its eventual record fits.
 pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
+    validate_record_size_within(value, MAX_RECORD_BYTES)
+}
+
+/// [`validate_record_size`] against a smaller limit, for content that a
+/// record wraps.
+pub(crate) fn validate_record_size_within<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<()> {
     #[derive(Default)]
     struct Counter {
         bytes: usize,
+        limit: usize,
         exceeded: bool,
     }
     impl std::io::Write for Counter {
@@ -509,7 +543,7 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
             let Some(bytes) = self
                 .bytes
                 .checked_add(value.len())
-                .filter(|&n| n <= MAX_RECORD_BYTES)
+                .filter(|&n| n <= self.limit)
             else {
                 self.exceeded = true;
                 return Err(std::io::Error::other("record size limit exceeded"));
@@ -521,7 +555,10 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
             Ok(())
         }
     }
-    let mut counter = Counter::default();
+    let mut counter = Counter {
+        limit,
+        ..Counter::default()
+    };
     let result = serde_json::to_writer(&mut counter, value);
     if counter.exceeded {
         return Err(StoreError::Invalid(

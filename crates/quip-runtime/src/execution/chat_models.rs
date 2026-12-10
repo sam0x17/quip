@@ -48,6 +48,10 @@ impl ExecutionConfig {
     /// chat; a turn whose ceiling cannot hold them stops with a message
     /// naming a size that can.
     fn fixed_context_estimate(&self, tools: &NativeTools) -> u64 {
+        self.fixed_context_costs(tools).total()
+    }
+
+    fn fixed_context_costs(&self, tools: &NativeTools) -> FixedContextCosts {
         let mut definitions = tools.definitions();
         definitions.extend(coordinated_tool_definitions());
         let system = SystemState {
@@ -55,7 +59,17 @@ impl ExecutionConfig {
             sections: vec![("custom".into(), self.custom_system_prompt.clone())],
             tools: definitions,
         };
-        FixedContextCosts::from_system(&system, 0, 0).total()
+        FixedContextCosts::from_system(&system, 0, 0)
+    }
+
+    /// The chat a Claude Code or Codex import is fitted to: a new chat at
+    /// the daemon's ceiling, with its fixed prompt and tool costs.
+    pub(crate) fn import_target(&self) -> crate::interchange::ImportTarget {
+        crate::interchange::ImportTarget::new(
+            self.policy,
+            self.fixed_context_costs(&NativeTools::new()),
+            self.provider.profile().image_tokens.unknown_image_tokens(),
+        )
     }
 }
 

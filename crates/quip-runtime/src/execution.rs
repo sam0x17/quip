@@ -239,6 +239,12 @@ struct PreparedExecution {
 
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
+    /// The daemon's directories, canonical, which a `quip` run by a chat's
+    /// processes connects to.
+    quip_paths: RuntimePaths,
+    /// The skills shipped with Quip, written at start; `None` when turned
+    /// off or when they could not be written.
+    builtin_skills: Option<PathBuf>,
     config: ExecutionConfig,
     journal: JournalHandle,
     environments: EnvironmentStore,
@@ -279,8 +285,21 @@ impl Supervisor {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
         let tools = Arc::new(NativeTools::new());
+        let builtin_skills = (config.skill_settings.enabled && config.skill_settings.builtin)
+            .then(|| match skills::materialize_builtin(&paths.state) {
+                Ok(materialized) => Some(materialized.root),
+                Err(error) => {
+                    // Chats still run, without the built-in skills.
+                    eprintln!("quip: the built-in skills could not be written: {error}");
+                    None
+                }
+            })
+            .flatten();
         Ok(Self {
             resource_config_dir: paths.config.clone(),
+            // `new` resolves the existing directories to canonical paths.
+            quip_paths: RuntimePaths::new(&paths.state, &paths.config)?,
+            builtin_skills,
             environments: EnvironmentStore::open(&paths.state)?,
             tools: tools.clone(),
             coordination: Arc::new(agents::Coordination::new(
@@ -735,6 +754,10 @@ impl Supervisor {
                 None => SkillPaths::from_environment_snapshot(&environment)
                     .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
             }
+            .map(|paths| match (&paths.builtin, &self.builtin_skills) {
+                (None, Some(root)) => paths.with_builtin(root),
+                _ => paths,
+            })
         } else {
             None
         };
@@ -749,7 +772,8 @@ impl Supervisor {
                 "captured SHELL must be an existing absolute file",
             ));
         }
-        let tool_context = ToolContext {
+        let session_id = session.id.to_string();
+        let mut tool_context = ToolContext {
             cwd: PathBuf::from(session.cwd),
             shell,
             exec_helper: self.config.exec_helper.clone(),
@@ -758,6 +782,10 @@ impl Supervisor {
             artifacts: Arc::new(StoredArtifacts(blobs)),
             process_observer: Arc::new(UnboundProcess),
         };
+        // The bash tool, `!` commands, MCP servers and extensions of this
+        // chat all see its id, and a `quip` they run reaches this daemon.
+        tool_context.set_session_id(&session_id);
+        tool_context.set_quip_dirs(&self.quip_paths.state, &self.quip_paths.config);
         tool_context
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;

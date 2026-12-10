@@ -19,6 +19,9 @@ quip-tools = { path = "crates/quip-tools", version = "0.1.0-alpha.1", default-fe
 quip-agent = { path = "crates/quip-agent", version = "0.1.0-alpha.1" }
 quip-tui = { path = "crates/quip-tui", version = "0.1.0-alpha.1" }
 quip-runtime = { path = "crates/quip-runtime", version = "0.1.0-alpha.1", default-features = false }
+quip-external-config = { path = "crates/quip-external-config", version = "0.1.0-alpha.1", default-features = false }
+quip-external-session = { path = "crates/quip-external-session", version = "0.1.0-alpha.1" }
+quip-secrets = { path = "crates/quip-secrets", version = "0.1.0-alpha.1" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"
@@ -31,6 +34,9 @@ tempfile = "3.27.0"
 fs2 = "0.4.3"
 rustix = { version = "1.1", features = ["process"] }
 time = { version = "0.3.55", features = ["parsing"] }
+toml_edit = { version = "0.23.10", default-features = false, features = ["parse"] }
+unicode-normalization = "0.1.26"
+zeroize = "1.9.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

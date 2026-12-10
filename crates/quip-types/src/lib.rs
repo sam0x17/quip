@@ -9,6 +9,7 @@ mod chat_models;
 mod command;
 mod goal;
 mod ids;
+mod interchange;
 mod journal;
 mod lifecycle;
 mod live;
@@ -22,6 +23,7 @@ pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
 pub use ids::*;
+pub use interchange::*;
 pub use journal::*;
 pub use lifecycle::*;
 pub use live::*;
@@ -31,8 +33,11 @@ pub use transfer::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
-/// journal events they write, which earlier clients cannot decode.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// journal events they write, which earlier clients cannot decode. Version 4
+/// added Claude Code and Codex imports and exports: `InspectForeign`,
+/// `CommitForeign`, `ExportExternal`, their results and the
+/// `ForeignImportPublished` event.
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

@@ -330,6 +330,18 @@ pub enum Event {
         created_nodes: u64,
         read_only: bool,
     },
+    /// A Claude Code session or Codex rollout became a new chat. Nothing in
+    /// it was executed.
+    ForeignImportPublished {
+        source_id: String,
+        revision: Revision,
+        agent: crate::ExternalAgent,
+        external_session_id: String,
+        consumed_sha256: String,
+        entry_count: u64,
+        checkpoint: Option<NodeId>,
+        read_only: bool,
+    },
     /// A native export became a new chat. Nothing in it was executed.
     SessionImported {
         sha256: String,

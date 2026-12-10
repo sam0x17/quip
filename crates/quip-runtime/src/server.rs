@@ -222,6 +222,10 @@ async fn serve_inner(
                 automatic_compaction: true,
             })
         });
+        let foreign_imports = crate::interchange::ForeignServices::new(
+            execution.as_ref().map_or_else(crate::interchange::ImportTarget::fallback, ExecutionConfig::import_target),
+            crate::EnvironmentStore::open(&paths.state).ok(),
+        );
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
@@ -369,6 +373,7 @@ async fn serve_inner(
                             blobs: blobs.clone(),
                             ephemeral: ephemeral_chats.clone(),
                             permits: blob_admission.clone(),
+                            foreign: foreign_imports.clone(),
                         },
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
@@ -501,8 +506,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             || matches!(&request.action, ClientAction::Compact(action)
                 if matches!(action.as_ref(), CompactionAction::Start(_)))
             || matches!(&request.action, ClientAction::SessionTransfer(action)
-                if matches!(action.as_ref(), SessionTransferAction::Commit { .. }))
-        {
+            if matches!(
+                action.as_ref(),
+                SessionTransferAction::Commit { .. } | SessionTransferAction::CommitForeign(_)
+            )) {
             admission.enter().map(Some)
         } else {
             Ok(None)

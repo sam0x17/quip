@@ -465,6 +465,10 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
+    /// The skills shipped with Quip (`conversation-transfer`). Written only
+    /// when turned off, so older releases still read the file.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub builtin: bool,
     pub additional_dirs: Vec<PathBuf>,
     pub disabled_skills: Vec<String>,
 }
@@ -476,6 +480,7 @@ impl Default for SkillPreferences {
             codex: true,
             claude: true,
             claude_plugins: true,
+            builtin: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
         }
@@ -757,6 +762,7 @@ impl Settings {
             codex: self.skills.codex,
             claude: self.skills.claude,
             claude_plugins: self.skills.claude_plugins,
+            builtin: self.skills.builtin,
             additional_dirs: self.skills.additional_dirs.clone(),
             disabled_skills: self.skills.disabled_skills.clone(),
         };
