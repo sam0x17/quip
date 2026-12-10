@@ -96,62 +96,79 @@ fn inventories_read_across_the_added_fields_in_both_directions() {
     assert_eq!(older, serde_json::from_value(legacy).unwrap());
 }
 
+/// A path of control characters, which JSON writes as six bytes each.
+fn escaped(bytes: usize) -> String {
+    "\u{1}".repeat(bytes)
+}
+
+fn wire_bytes(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).unwrap().len()
+}
+
 #[test]
-fn a_full_inventory_fits_one_frame() {
-    // Discovery's limits: 512 skills, 256 prompt templates, 64 prompt and
-    // context diagnostics each, and 128 skill diagnostics.
-    let path = "p".repeat(1024);
-    let diagnostic = ResourceDiagnostic {
-        severity: DiagnosticSeverity::Warning,
-        path: Some(path.clone()),
-        message: "m".repeat(1024),
-        collision: Some(ResourceCollision {
-            name: "n".repeat(64),
-            winner_path: path.clone(),
-            loser_path: path.clone(),
-        }),
+fn todays_inventory_stays_within_the_budget_at_discoverys_caps() {
+    // quip-tools discovery bounds the fields a daemon fills today:
+    // instruction sections to 128 KiB of JSON, path included; template
+    // metadata to 1 MiB of JSON; and context and prompt warnings together to
+    // 64 entries of any length. A Linux path can be 4 KiB, and a collision
+    // warning names two paths.
+    let path = escaped(4096);
+    let template = PromptTemplateInfo {
+        name: escaped(64),
+        description: escaped(1024),
+        argument_hint: Some(escaped(256)),
+        path: path.clone(),
     };
+    let templates = (1024 * 1024) / wire_bytes(&template);
     let inventory = ResourceInventory {
-        instructions: vec![path.clone(); 64],
-        templates: vec![
-            PromptTemplateInfo {
-                name: "n".repeat(64),
-                description: "d".repeat(1024),
-                argument_hint: Some("a".repeat(256)),
-                path: path.clone(),
-            };
-            256
-        ],
-        diagnostics: vec![format!("{path}: {}", "m".repeat(1024)); 128],
-        prompt_diagnostics: vec![diagnostic.clone(); 64],
-        context_diagnostics: vec![diagnostic.clone(); 64],
-        skills: vec![
-            SkillInfo {
-                name: "n".repeat(64),
-                description: "d".repeat(MAX_SKILL_DESCRIPTION_BYTES),
-                path: path.clone(),
-                scope: ResourceScope::User,
-                package: Some(format!("plugin:{}", "n".repeat(64))),
-                model_invocable: true,
-            };
-            512
-        ],
-        skill_diagnostics: vec![diagnostic; 128],
-        extensions: vec![
-            ExtensionInfo {
-                name: "n".repeat(64),
-                path,
-                scope: ResourceScope::User,
-            };
+        instructions: vec![path.clone(); (128 * 1024) / wire_bytes(&path)],
+        templates: vec![template; templates],
+        diagnostics: vec![
+            format!(
+                "{path}: prompt /{} already loaded from {path}",
+                escaped(255)
+            );
             64
         ],
+        ..ResourceInventory::default()
     };
+    let bytes = wire_bytes(&inventory);
+    assert!(bytes > 4 * 1024 * 1024, "{bytes}");
+    assert!(bytes <= MAX_RESOURCE_INVENTORY_BYTES, "{bytes}");
+}
+
+#[test]
+fn an_inventory_at_the_budget_fits_one_frame() {
+    // Skill and skill diagnostic entries big enough to reach the budget.
+    let diagnostic = ResourceDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        path: Some(escaped(4096)),
+        message: escaped(1024),
+        collision: Some(ResourceCollision {
+            name: escaped(255),
+            winner_path: escaped(4096),
+            loser_path: escaped(4096),
+        }),
+    };
+    let entries = MAX_RESOURCE_INVENTORY_BYTES / wire_bytes(&diagnostic);
+    let mut inventory = ResourceInventory {
+        skill_diagnostics: vec![diagnostic; entries],
+        ..ResourceInventory::default()
+    };
+    // Fill the rest with ASCII so the inventory lands just under the budget.
+    let fill = MAX_RESOURCE_INVENTORY_BYTES - wire_bytes(&inventory);
+    inventory.instructions = vec!["i".repeat(fill - 64)];
+    let bytes = wire_bytes(&inventory);
+    assert!(bytes <= MAX_RESOURCE_INVENTORY_BYTES, "{bytes}");
+    assert!(bytes > MAX_RESOURCE_INVENTORY_BYTES - 128, "{bytes}");
     let response = ServerResponse {
         version: PROTOCOL_VERSION,
         request_id: CommandId::new(),
         result: Ok(ServerResult::SessionResources(inventory)),
     };
     // The frame limit includes the terminating newline.
-    let bytes = serde_json::to_vec(&response).unwrap().len() + 1;
+    let bytes = wire_bytes(&response) + 1;
     assert!(bytes <= MAX_FRAME_BYTES, "{bytes}");
+    // A reload's settings status and MCP outcome fit in the remainder.
+    assert!(MAX_FRAME_BYTES - bytes >= 1024 * 1024, "{bytes}");
 }

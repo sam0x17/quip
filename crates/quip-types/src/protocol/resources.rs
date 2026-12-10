@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 
 /// Longest skill description an inventory carries: one line.
 pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
+/// The largest inventory a daemon sends, serialized with its JSON escapes.
+/// The rest of a frame holds the reply envelope and a reload's settings
+/// status. Discovery caps diagnostics by count, not bytes, and JSON writes a
+/// control character in a file name as six bytes, so a daemon that fills the
+/// structured lists trims them to stay under this size.
+pub const MAX_RESOURCE_INVENTORY_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceInventory {
