@@ -17,7 +17,8 @@ sentinel.
   `CODEX_OSS_BASE_URL`), and the destination guards. The expectations follow
   the 0.175.0 source: `model-provider-info/src/lib.rs` (built-in providers,
   the table merge, `validate`), `model-provider/src/auth.rs` (credential
-  order), `config/src/config_toml.rs` (reserved ids, empty names, `aws`) and
+  order), `config/src/config_toml.rs` (reserved ids, empty names, `aws`),
+  `http-client/src/chatgpt_hosts.rs` (the ChatGPT hosts) and
   `core/src/config/mod.rs` (`openai_base_url`, `chatgpt_base_url`). They
   were not observed with a real credential: no model call was allowed.
   `quip-external-config/tests/codex_credentials.rs` runs every case.

@@ -469,6 +469,8 @@ fn the_chatgpt_backend_is_refused_by_host() {
         ("https://CHATGPT.com./backend-api", None),
         ("https://ab.chatgpt.com/backend-api/codex", None),
         ("https://chat.openai.com/backend-api", None),
+        ("https://chatgpt-staging.com/backend-api/codex", None),
+        ("https://api.chatgpt-staging.com/backend-api/codex", None),
         ("https://backend.example/codex", Some("Backend.Example.")),
     ] {
         let plan = responses_plan(url, Some("sk-test-0123456789"), &[], &[], extra);
@@ -495,6 +497,7 @@ fn the_chatgpt_backend_is_refused_by_host() {
         "https://chatgpt.com.example/v1",
         "http://127.0.0.1:2455/backend-api/codex",
         "https://chat.openai.com.example/v1",
+        "https://notchatgpt-staging.com/v1",
     ] {
         assert!(
             responses_plan(url, Some("sk-test-0123456789"), &[], &[], None)

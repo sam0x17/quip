@@ -3,18 +3,24 @@
 //! resolves, and `quip-models`' HTTP layer applies them again before every
 //! request.
 //!
-//! - The host guard refuses the ChatGPT backend: `chatgpt.com` and its
-//!   subdomains, `chat.openai.com`, and the host of the resolved
-//!   `chatgpt_base_url`, after IDNA mapping to ASCII, lower-casing and
-//!   removing a trailing dot. There is no path rule: a gateway on another
-//!   host is direct, whatever its path.
+//! - The host guard refuses the ChatGPT backend as Codex 0.175's
+//!   `is_allowed_chatgpt_host` defines it (`chatgpt.com`,
+//!   `chatgpt-staging.com` and their subdomains, and `chat.openai.com`), and
+//!   the host of the resolved `chatgpt_base_url`, after IDNA mapping to
+//!   ASCII, lower-casing and removing a trailing dot. There is no path rule:
+//!   a gateway on another host is direct, whatever its path.
 //! - The token guard refuses a value that holds a ChatGPT access token: a
 //!   JWT whose payload has the `https://api.openai.com/auth` claim.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-/// The ChatGPT backend's hosts; subdomains of the first are refused too.
-pub const CHATGPT_HOSTS: [&str; 2] = ["chatgpt.com", "chat.openai.com"];
+/// The ChatGPT backend's hosts, as Codex 0.175's `is_allowed_chatgpt_host`
+/// lists them (`http-client/src/chatgpt_hosts.rs`).
+pub const CHATGPT_HOSTS: [&str; 3] = ["chatgpt.com", "chat.openai.com", "chatgpt-staging.com"];
+
+/// The hosts whose subdomains are the ChatGPT backend too. `chat.openai.com`
+/// has none, as in Codex.
+pub const CHATGPT_DOMAINS: [&str; 2] = ["chatgpt.com", "chatgpt-staging.com"];
 
 /// The claim that marks a ChatGPT access token.
 pub const CHATGPT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
@@ -33,14 +39,16 @@ pub fn normalize_host(host: &str) -> String {
     ascii.trim_end_matches('.').to_owned()
 }
 
-/// Whether `host` is the ChatGPT backend: `chatgpt.com` or a subdomain,
-/// `chat.openai.com`, or one of `extra` (normalized hosts, such as the
-/// resolved `chatgpt_base_url`'s).
+/// Whether `host` is the ChatGPT backend: one of [`CHATGPT_HOSTS`], a
+/// subdomain of one of [`CHATGPT_DOMAINS`], or one of `extra` (normalized
+/// hosts, such as the resolved `chatgpt_base_url`'s).
 pub fn is_chatgpt_host(host: &str, extra: &[String]) -> bool {
     let host = normalize_host(host);
-    host == CHATGPT_HOSTS[0]
-        || host.ends_with(".chatgpt.com")
-        || host == CHATGPT_HOSTS[1]
+    CHATGPT_HOSTS.contains(&host.as_str())
+        || CHATGPT_DOMAINS.iter().any(|domain| {
+            host.strip_suffix(domain)
+                .is_some_and(|rest| rest.ends_with('.'))
+        })
         || extra.iter().any(|known| normalize_host(known) == host)
 }
 
@@ -140,10 +148,21 @@ mod tests {
             "chat.openai.com.",
             "ｃｈａｔｇｐｔ.com",
             "ＣＨＡＴ.openai.com",
+            "chatgpt-staging.com",
+            "api.chatgpt-staging.com.",
         ] {
             assert!(is_chatgpt_host(host, &[]), "{host}");
         }
-        for host in ["notchatgpt.com", "chatgpt.com.evil.test", "api.openai.com"] {
+        // Codex's own negative cases: no suffix tricks, and no subdomains
+        // of chat.openai.com.
+        for host in [
+            "notchatgpt.com",
+            "evilchatgpt.com",
+            "chatgpt.com.evil.test",
+            "api.openai.com",
+            "foo.chat.openai.com",
+            "notchatgpt-staging.com",
+        ] {
             assert!(!is_chatgpt_host(host, &[]), "{host}");
         }
         assert!(is_chatgpt_host(

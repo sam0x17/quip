@@ -528,6 +528,27 @@
    }
   },
   {
+   "name": "chatgpt-staging.com is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://chatgpt-staging.com/backend-api/codex\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.chatgpt_backend",
+    "text": "The Codex provider gw points at the ChatGPT backend (chatgpt-staging.com), which only Codex may use. Point a provider at the OpenAI API or a gateway that holds its own API credentials."
+   }
+  },
+  {
+   "name": "a chatgpt-staging.com subdomain is refused",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://api.chatgpt-staging.com/backend-api/codex\"\nenv_key = \"GW_KEY\"\n",
+   "env": {
+    "GW_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.chatgpt_backend"
+   }
+  },
+  {
    "name": "an upper-case, trailing-dot host is refused",
    "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://ChatGPT.COM./backend-api/codex\"\n",
    "env": {},

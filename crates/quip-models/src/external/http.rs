@@ -9,8 +9,9 @@
 //!
 //! - **Guards** (EP §4.1.7). A Claude plan refuses a subscription-shaped
 //!   token (`sk-ant-oat`) in any credential or custom header. A Responses
-//!   plan refuses the ChatGPT backend (`chatgpt.com` and its subdomains,
-//!   `chat.openai.com` and the resolved `chatgpt_base_url`'s host) and a
+//!   plan refuses the ChatGPT backend (`chatgpt.com`, `chatgpt-staging.com`
+//!   and their subdomains, `chat.openai.com` and the resolved
+//!   `chatgpt_base_url`'s host) and a
 //!   ChatGPT access token (a JWT carrying the `https://api.openai.com/auth`
 //!   claim) in any header or query value.
 //!
@@ -149,8 +150,9 @@ impl fmt::Display for EndpointKey {
 pub enum Guard {
     /// Refuse any credential or custom header value holding `sk-ant-oat`.
     ClaudeOauthShape,
-    /// Refuse the ChatGPT backend: `chatgpt.com` or a subdomain,
-    /// `chat.openai.com`, or the host of the resolved `chatgpt_base_url`.
+    /// Refuse the ChatGPT backend: `chatgpt.com`, `chatgpt-staging.com` or a
+    /// subdomain of either, `chat.openai.com`, or the host of the resolved
+    /// `chatgpt_base_url`.
     ChatGptBackend,
     /// Refuse any header or query value holding a ChatGPT access token: a
     /// JWT whose payload has the `https://api.openai.com/auth` claim.
