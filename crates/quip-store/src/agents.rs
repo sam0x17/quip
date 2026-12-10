@@ -63,6 +63,27 @@ macro_rules! awaited {
     };
 }
 
+/// The asker of `q` waits for its answer: through a registered answer wait,
+/// which a goal's wait also registers, or as an agent waiting for an answer
+/// to `q` that has read no reply in another form.
+macro_rules! asker_waiting {
+    () => {
+        concat!(
+            "(EXISTS(SELECT 1 FROM agent_waits qw WHERE qw.session_id = q.sender
+                     AND qw.retired = 0 AND json_extract(qw.wait, '$.kind') = 'answer'
+                     AND json_extract(qw.wait, '$.correlation_id') = q.id)
+              OR (EXISTS(SELECT 1 FROM agents qx WHERE qx.id = q.sender
+                         AND qx.state = 'waiting'
+                         AND json_extract(qx.record, '$.reason') = 'awaiting answer')
+                  AND ",
+            agent_question!(),
+            " AND ",
+            unreplied!(),
+            "))"
+        )
+    };
+}
+
 /// Mail `m` (with context `a`) replies to a question its recipient sent the
 /// sender earlier and still waits on.
 macro_rules! replies_to_awaited {
@@ -456,6 +477,17 @@ impl Store {
     /// question goes, and the question it answers: the only open question
     /// anyone asked `sender`. A retry of the answer already accepted as
     /// `mail` gets what it was bound to.
+    /// The format 2 envelope of the mail batch `id` is about to read at
+    /// `now`, or `None` where agent mail does not exist.
+    pub fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: &[AgentInboxItem],
+        now: TimestampMs,
+    ) -> Result<Option<MailEnvelope>> {
+        obligations::envelope(&self.connection, id, items, now)
+    }
+
     pub fn implicit_answer(&self, sender: SessionId, mail: MailId) -> Result<(SessionId, MailId)> {
         mail::implicit_answer(&self.connection, sender, mail)
     }

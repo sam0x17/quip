@@ -147,4 +147,12 @@ impl Journal for JournalHandle {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(self.call(move |store| store.pending_agent_context(id, limit)))
     }
+
+    fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        Box::pin(self.call(move |store| store.mail_envelope(id, &items, crate::now_ms())))
+    }
 }

@@ -214,6 +214,14 @@ impl Journal for MemoryJournal {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async move { self.store.lock().unwrap().pending_agent_context(id, limit) })
     }
+
+    fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        Box::pin(async move { self.store.lock().unwrap().mail_envelope(id, &items, 1_000) })
+    }
 }
 
 struct NoProcesses;

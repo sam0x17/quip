@@ -512,6 +512,73 @@ pub struct AgentInboxItem {
     pub context: Option<AgentMailContext>,
 }
 
+/// What a mail node of format 2 shows beside its messages: who they are
+/// from, when they arrived and what the recipient owes and awaits. It is
+/// captured when the node is staged, so the node's text never changes.
+/// Nodes without it render as format 1.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailEnvelope {
+    pub format: u8,
+    pub staged_at: TimestampMs,
+    /// The sessions the messages and obligations name, as the recipient
+    /// sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parties: Vec<MailParty>,
+    /// When each message was accepted, where that is known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<MailTime>,
+    /// Questions in this batch that were already answered when it was staged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<MailId>,
+    /// Questions the recipient owes answers to, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<MailObligation>,
+    /// Questions the recipient asked and still has no answer to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaited: Vec<MailObligation>,
+}
+
+impl MailEnvelope {
+    pub const FORMAT: u8 = 2;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailParty {
+    pub id: SessionId,
+    pub name: String,
+    pub relation: MailRelation,
+}
+
+/// How a mail recipient is related to a session its mail names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailRelation {
+    /// The recipient itself.
+    Own,
+    Parent,
+    Child,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailTime {
+    pub mail: MailId,
+    pub at: TimestampMs,
+}
+
+/// A question between the recipient and `peer`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailObligation {
+    pub question: MailId,
+    pub peer: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<TimestampMs>,
+    /// The asker waits for the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",

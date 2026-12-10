@@ -1938,6 +1938,7 @@ mod tests {
                 mail(3, None, MailKind::Update, "Earlier correspondence."),
             ],
             framing: None,
+            envelope: None,
         }));
         assert!(matches!(
             transcript.entries[0].kind,

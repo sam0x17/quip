@@ -619,6 +619,7 @@ fn read_cursor_advances_with_the_next_assistant_message() {
         NodePayload::AgentMail {
             items,
             framing: None,
+            envelope: None,
         },
         Some(MailConsumption {
             expected_consumed: 0,
@@ -727,6 +728,7 @@ fn stage(
                 payload: NodePayload::AgentMail {
                     items: items.clone(),
                     framing: None,
+                    envelope: None,
                 },
                 lease: Some(lease),
                 consume_mail: Some(MailConsumption {

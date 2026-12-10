@@ -136,6 +136,7 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
                     context: Some(forged),
                 }],
                 framing: None,
+                envelope: None,
             },
             lease: Some(fixture.run.lease()),
             consume_mail: Some(MailConsumption {
@@ -213,14 +214,15 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
         assert!(received.next().is_none());
         assert_eq!(received_mail["role"], "tool");
         let data = received_mail["content"].as_str().unwrap();
-        let items: Vec<AgentInboxItem> =
-            serde_json::from_str(data.split_once('\n').unwrap().1).unwrap();
-        assert_eq!(items[0].item.mail.from, child);
-        assert_eq!(items[0].item.mail.kind, MailKind::Result);
-        assert_eq!(
-            items[0].context.as_ref().unwrap().origin,
-            AgentMailOrigin::Agent
-        );
+        // The text shows the body; the record on the last line has the rest.
+        let (text, record) = data.rsplit_once('\n').unwrap();
+        assert!(text.contains(body));
+        let record: serde_json::Value = serde_json::from_str(record).unwrap();
+        let item = &record["mail"][0];
+        assert_eq!(item["item"]["mail"]["from"], child.to_string());
+        assert_eq!(item["item"]["mail"]["kind"], "result");
+        assert!(item["item"]["mail"].get("body").is_none());
+        assert_eq!(item["context"]["origin"], "agent");
         assert!(messages.iter().any(|message| message["role"] == "user"));
         assert!(messages.iter().any(|message| message["role"] == "system"));
     }

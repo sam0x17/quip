@@ -189,3 +189,83 @@ fn mail_stays_on_direct_edges() {
     // Each hop is allowed.
     ask(&mut fixture, actor, grandchild.id, child.id);
 }
+
+#[test]
+fn envelopes_list_what_each_side_owes_and_awaits() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, question) = child_awaiting_answer(&mut fixture);
+    let items = fixture.store.read_agent_inbox(root, 0, 8).unwrap();
+    let envelope = fixture
+        .store
+        .mail_envelope(root, &items, 60_002)
+        .unwrap()
+        .unwrap();
+    assert_eq!(envelope.format, 2);
+    assert_eq!(envelope.staged_at, 60_002);
+    assert_eq!(
+        envelope.owed,
+        vec![MailObligation {
+            question: question.context.id,
+            peer: child.id,
+            asked_at: Some(2),
+            waiting: true,
+        }]
+    );
+    assert!(envelope.awaited.is_empty());
+    assert!(envelope.answered.is_empty());
+    assert_eq!(
+        envelope.accepted,
+        vec![MailTime {
+            mail: question.context.id,
+            at: 2
+        }]
+    );
+    let party = |id| {
+        envelope
+            .parties
+            .iter()
+            .find(|party| party.id == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(party(root).relation, MailRelation::Own);
+    assert_eq!(party(child.id).relation, MailRelation::Child);
+    assert_eq!(party(child.id).name, "Research child");
+
+    // The asker sees the question it awaits; once answered, the batch that
+    // holds it says so.
+    let child_view = fixture
+        .store
+        .mail_envelope(child.id, &items, 60_002)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_view.awaited.len(), 1);
+    assert_eq!(child_view.awaited[0].peer, root);
+    assert_eq!(
+        fixture
+            .store
+            .mail_envelope(child.id, &items, 60_002)
+            .unwrap()
+            .unwrap()
+            .parties
+            .iter()
+            .find(|party| party.id == root)
+            .unwrap()
+            .relation,
+        MailRelation::Parent
+    );
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Answer, None, "Yes."),
+        )
+        .unwrap();
+    let envelope = fixture
+        .store
+        .mail_envelope(root, &items, 60_003)
+        .unwrap()
+        .unwrap();
+    assert!(envelope.owed.is_empty());
+    assert_eq!(envelope.answered, vec![question.context.id]);
+}

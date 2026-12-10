@@ -455,6 +455,13 @@ impl Journal for LateMail {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         self.inner.pending_agent_context(id, limit)
     }
+    fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        self.inner.mail_envelope(id, items)
+    }
 }
 
 #[tokio::test]
@@ -570,11 +577,12 @@ fn staged_mail(requests: &[Value]) -> Vec<usize> {
 
 #[tokio::test]
 async fn staging_budget_splits_a_large_backlog_without_overflow() {
-    // 70 short questions exceed the 64 messages one request stages. Six 3 KiB
-    // questions exceed 20% of a 64K-token window at three: 13,107 tokens, or
-    // 11,650 bytes by the executor's conservative estimate.
+    // 70 short questions exceed the 64 messages one request stages. Six
+    // 2.5 KiB questions, with the text each message and the node add, exceed
+    // 20% of a 64K-token window at four: 13,107 tokens, or 11,650 bytes by
+    // the executor's conservative estimate.
     for (window, count, size, batches) in
-        [(None, 70, 0, [64, 6]), (Some(65_536), 6, 3 * 1024, [3, 3])]
+        [(None, 70, 0, [64, 6]), (Some(65_536), 6, 5 * 512, [3, 3])]
     {
         let server = FakeServer::start(vec![
             answer("Answered the first questions."),
@@ -1213,6 +1221,7 @@ async fn answer_run_frames_mail_the_stopped_turn_staged() {
                 payload: NodePayload::AgentMail {
                     items,
                     framing: None,
+                    envelope: None,
                 },
                 lease: Some(lease),
                 consume_mail: Some(MailConsumption {

@@ -696,6 +696,7 @@ fn stage(fixture: &mut Fixture, child: &AgentRecord, lease: RunLease) {
                 payload: NodePayload::AgentMail {
                     items,
                     framing: None,
+                    envelope: None,
                 },
                 lease: Some(lease),
                 consume_mail: Some(MailConsumption {

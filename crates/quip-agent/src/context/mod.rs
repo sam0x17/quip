@@ -6,6 +6,7 @@
 //! Pi compatibility source attribution is retained in `PI-NOTICE.md`.
 
 mod groups;
+mod mail;
 mod native;
 pub mod pi;
 mod system;

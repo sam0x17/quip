@@ -98,6 +98,15 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async { Ok((MailboxCursor::default(), Vec::new())) })
     }
+    /// The format 2 envelope of a mail batch the session is about to read.
+    /// `None` stages the batch in format 1.
+    fn mail_envelope(
+        &self,
+        _id: SessionId,
+        _items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference

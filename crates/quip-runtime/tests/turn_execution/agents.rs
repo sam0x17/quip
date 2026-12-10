@@ -113,17 +113,19 @@ async fn say(stream: &mut TcpStream, message: &str) {
 
 fn assert_model_mail(request: &Value, body: &str, origin: AgentMailOrigin) {
     let messages = request["messages"].as_array().unwrap();
-    // The body sits inside the envelope's JSON, so it appears escaped.
-    let encoded = serde_json::to_string(body).unwrap();
-    let encoded = &encoded[1..encoded.len() - 1];
+    // The text indents each line of a body, so its lines are found one by one.
+    let lines = body
+        .lines()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
     let containing = messages
         .iter()
         .filter(|message| {
             message.get("content").is_some_and(|content| {
-                content.as_str().map_or_else(
-                    || content.to_string().contains(encoded),
-                    |text| text.contains(encoded),
-                )
+                let text = content
+                    .as_str()
+                    .map_or_else(|| content.to_string(), str::to_owned);
+                lines.iter().all(|line| text.contains(line))
             })
         })
         .collect::<Vec<_>>();
@@ -144,14 +146,53 @@ fn assert_model_mail(request: &Value, body: &str, origin: AgentMailOrigin) {
             })
     }));
     let content = envelope["content"].as_str().unwrap();
-    // An answer run's framing opens the mail; the envelope is the last line.
-    let (_, json) = content.rsplit_once('\n').expect("mail has a JSON envelope");
-    let items: Vec<AgentInboxItem> = serde_json::from_str(json).unwrap();
-    let item = items
-        .iter()
-        .find(|item| item.item.mail.body == body)
-        .unwrap();
-    assert_eq!(item.context.as_ref().unwrap().origin, origin);
+    let (record, _) = mail_entries(content)
+        .into_iter()
+        .find(|(_, text)| text == body)
+        .expect("the body is one of the messages");
+    assert_eq!(
+        record["context"]["origin"],
+        serde_json::to_value(origin).unwrap()
+    );
+}
+
+/// The messages of a format 2 mail node's text: each one's record, which
+/// has no body, beside its body. An answer run's framing opens the mail and
+/// the record of the batch is its last line.
+fn mail_entries(content: &str) -> Vec<(Value, String)> {
+    let (text, json) = content.rsplit_once('\n').expect("mail has a JSON record");
+    let record: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(record["format"], 2, "{content}");
+    // Each message is its numbered header, how to reply, then its body
+    // indented by three spaces.
+    let mut entries: Vec<Vec<&str>> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("You owe answers to:") {
+            break;
+        }
+        let numbered = line
+            .split_once(". ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if numbered {
+            entries.push(Vec::new());
+        }
+        if let Some(entry) = entries.last_mut() {
+            entry.push(line);
+        }
+    }
+    let bodies = entries.into_iter().map(|lines| {
+        let mut body = lines[2..]
+            .iter()
+            .map(|line| line.strip_prefix("   ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        body.truncate(body.trim_end().len());
+        body
+    });
+    let records = record["mail"].as_array().unwrap().clone();
+    let bodies = bodies.collect::<Vec<_>>();
+    assert_eq!(records.len(), bodies.len(), "{content}");
+    records.into_iter().zip(bodies).collect()
 }
 
 fn assert_research_tools(request: &Value) {
