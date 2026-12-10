@@ -253,14 +253,16 @@ the permissions when each tool call starts and again before each model
 request, so the model's next request lists only the tools they allow. That
 includes a request that was already waiting for an inference slot, a
 compaction or a token count when you saved. When a change made while the
-request waited for its slot allows the browser, MCP servers or extensions,
-the request gives up its place in the queue while Quip loads their tools,
-then queues again. Their tools reach the next request when the change comes
-during a compaction or a token count. A tool that has already started is not
-stopped. With a managed model service, a `/settings` save that also changes a
-setting the service restarts for, such as the model, is refused as a whole
-while chats or goals run, permissions included. Save a permission change on
-its own to apply it at once.
+request waited for its slot allows the browser, MCP servers or extensions, or
+you enable or edit an MCP server, an extension or Lightpanda during that wait,
+the request gives up its place in the queue while Quip loads their tools, then
+queues again. A change that leaves nothing new to load, such as full access
+with no MCP server or extension enabled, keeps its place. Their tools reach
+the next request when the change comes during a compaction or a token count. A
+tool that has already started is not stopped. With a managed model service, a
+`/settings` save that also changes a setting the service restarts for, such as
+the model, is refused as a whole while chats or goals run, permissions
+included. Save a permission change on its own to apply it at once.
 
 ### Lightpanda browser tools
 
@@ -306,8 +308,9 @@ bearer credentials. Each enabled server gets its own connection per root chat.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last
-error. `quip mcp disable notes` applies at the next dispatch check. A request
-already admitted can finish within its deadline.
+error. Enabling a server needs no new turn: running chats offer its tools from
+their next model request. `quip mcp disable notes` applies at the next dispatch
+check. A request already admitted can finish within its deadline.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
 
@@ -344,7 +347,9 @@ its definition changes or is disabled, or when the daemon stops. A process that
 exits is replaced on the next request. Each process handles one request at a
 time. While a command runs, the chat's model requests still offer that
 extension's tools from its last handshake, and other extensions are not
-delayed; a call to the busy extension waits for the command to finish.
+delayed; a call to the busy extension waits for the command to finish. An
+extension enabled while a chat's turn runs is offered from that turn's next
+model request.
 
 Extension tools appear to the model as `ext__<extension>__<tool>`. Like MCP
 tools, they require full agent permissions and are not available to child
