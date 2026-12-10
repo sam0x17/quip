@@ -176,10 +176,12 @@ the measurement ran with until a full probe measures the recommended one, so
 after a probe under the `instances = 1` that earlier releases saved, it reads
 `Automatic (1 until a probe; recommended 2)`. Choosing a count other than
 the measured one asks first: `Changing instances invalidates the capacity
-measurement. Quip uses 262,144 until it is measured again (about 10
-minutes).` Choosing **Automatic** while it would run another count than the
-recommended one asks too: `Automatic runs 1 instance, the measured count,
-until a probe measures the recommended 2 (about 10 minutes).` **Apply and
+measurement. Quip uses 262,144 until it is measured again (about 8 minutes,
+usually under 20, at most 45).` Choosing **Automatic** while it would run
+another count than the recommended one asks too: `Automatic runs 1
+instance, the measured count, until a probe measures the recommended 2
+(about 8 minutes, usually under 20, at most 45).` The duration is the one
+`quip probe` plans for the backend. **Apply and
 probe** saves and applies the draft through the settings transaction and
 then asks the daemon that runs it for a probe that lets running turns finish
 (`quip probe --status` follows it): a context-only probe at a saved count,
@@ -202,20 +204,29 @@ command to switch to managed oMLX.
 With a managed engine, **Model memory** sets how the engine holds the Qwen4
 per-layer embeddings, and **Hardware probe** shows the measurement, such as
 `Hardware probe: measured 2026-12-09, 589,824 tokens · Re-run`, `stale:
-measured for another host or profile` or `not measured`. Enter on it runs
-`/probe instances` and opens its progress. Model memory offers **Resident**,
+measured for another host or profile` or `not measured`. Enter on it opens
+the plan `/probe` shows, and nothing starts before Enter there. With unsaved
+changes it asks for them to be saved or discarded first, since the probe
+measures the saved settings. Model memory offers **Resident**,
 the default, and **SSD-backed** embeddings with what each costs. A matching
 report gives its numbers: `Resident: 58.4 GiB, 589,824 tokens measured` and
 `SSD-backed: 36.9 GiB, 1,048,576 measured, ~10% slower` after a probe with
 `--include-offload`. Without one, the row uses the benchmark below and says so:
-`36.9 GiB, ~10% slower (benchmark)`. The instance picker lists the counts
-the report gives for the chosen mode. Saving uses the settings transaction of
-the instance picker. When the last probe validated the new mode at the
-instance count that will run, saving applies that measurement as a receipt
-without probing again. Otherwise choosing the mode asks first, as a count
-does: `SSD-backed embeddings has no measurement at this instance count. Quip
-uses 262,144 until it is measured (about 8 minutes, usually under 20, at
-most 45).` with **Apply and probe**, **Apply** and **Cancel**. The probe
+`36.9 GiB, ~10% slower (benchmark)`. A mode reads as measured only while a
+receipt or an unexpired candidate of that run applies to it; after the
+candidate expires the row gives the report's footprint without a context,
+such as `36.9 GiB measured, ~10% slower`. The instance picker lists the
+counts the report gives for the chosen mode. Saving uses the settings
+transaction of the instance picker. When the last probe validated the new
+mode at the instance count that will run, saving applies that measurement
+as a receipt without probing again, and the rows keep reading that run's
+report. Otherwise choosing the mode asks first, as a count does:
+`SSD-backed embeddings has no measurement at this instance count. Quip uses
+262,144 until it is measured (about 8 minutes, usually under 20, at most
+45).` with **Apply and probe**, **Apply** and **Cancel**, and a save that
+leaves the new mode at the fallback says so: `SSD-backed embeddings has no
+measurement that applies, so Quip uses 262,144 tokens until a probe measures
+it.` The probe
 never turns SSD-backed embeddings on by itself. On Linux the row reads
 `SSD-backed embeddings (always on with llama.cpp)` and cannot be changed,
 since llama.cpp maps the embeddings from the GGUF file. The row and the
@@ -264,7 +275,9 @@ The check ends with the memory mode, such as `Model memory: Resident.` With
 managed oMLX in resident mode, it suggests SSD-backed embeddings when memory
 limits the resident ceiling, or when another instance fits only with them,
 and gives the numbers the report measured or the benchmark's, labelled as
-such: `Memory limits the resident ceiling of 589,824 tokens; SSD-backed
+such. Offload numbers read as measured only while the probe's offload
+candidate applies; otherwise they are predicted from the measured footprint:
+`Memory limits the resident ceiling of 589,824 tokens; SSD-backed
 embeddings keep 36.9 GiB per instance resident instead of 58.4 GiB and allow
 1,048,576 tokens (measured), about 10% slower: choose Model memory in
 /settings or run `quip settings set execution.qwen4_ple_ssd_offload true`.`
@@ -420,7 +433,9 @@ run until it ends and prints the context and instances before and after:
   its measured footprint, each with the reason it fits or does not. A
   validated offload alternative is kept as candidate `RUN-ssd-ple`, which
   applies once the settings switch to SSD-backed embeddings, through
-  `/settings` or `quip probe --apply RUN-ssd-ple`.
+  `/settings` or `quip probe --apply RUN-ssd-ple`. The run's own measurement
+  is kept beside it as `RUN-resident`, so switching back to resident
+  embeddings within 7 days applies it again without a probe.
 - Start. `--at-turn-boundary` is the default; `--when-idle` and
   `--at-request-boundary` choose the other policies, and `--wait 90s`, `10m`
   or `1h` bounds the drain (10 minutes by default, at most an hour).
@@ -1667,7 +1682,9 @@ measured, or nothing when it is the model's own limit. A managed engine applies
 a new measurement when it next starts, such as after `quip engine restart`. A
 settings change, or an external endpoint's measurement, applies when the
 daemon restarts. With the slider focused, the hint reads `←/→ ceiling · Home
-automatic · p re-probe hardware`, and `p` starts `/probe instances`. An
+automatic · p re-probe hardware`, and `p` opens the plan `/probe` shows
+over the panel: Enter starts the probe, and Esc returns to the panel as it
+was. While a probe runs `p` does nothing, and with a search typed it types. An
 unmeasured backend ceiling is marked `(not measured)` after the slider, and a
 stale one `(stale: host changed)` with the facts that changed. While a probe
 runs, the row reads `probing…` and cannot change; once the probe applies, the
@@ -1683,11 +1700,23 @@ embeddings** checkbox, and **Cancel**. Running turns finish first by default.
 During the probe it shows the step, percentage, ETA and phase, and `c`
 cancels. Esc hides the dialog while the footer keeps `probe 50%`, and
 `/probe status` brings it back. The result shows the context and instances
-before and after, the reason, and whether this chat compacts at its next turn
-because its context exceeds the new ceiling. `/probe context`, `/probe
-instances` and `/probe dry-run` start `quip probe --context-only`, the
-default and `--dry-run`; `/probe status` and `/probe cancel` match `--status`
-and `--cancel`. Once per daemon start, a chat on a managed engine whose
+before and after, the reason, and whether this chat compacts at its next
+turn: it does once its context passes the compaction point of the new
+ceiling, or of its own lower ceiling, which is the window less a reserve of
+a quarter of it, at most 65,536 tokens, such as 524,288 tokens of 589,824.
+Otherwise the result names that point. `/probe context` and `/probe dry-run`
+start `quip probe --context-only` and `--dry-run`, and **Start probe** runs
+the default full probe. `/probe instances` decides as `quip probe
+--instances-only` does: for a pinned, unchanged or Linux count it says why
+and starts nothing, and when the automatic count would change it starts the
+full probe that measures it. `/probe status` and `/probe cancel` match
+`--status` and `--cancel`. The terminal also reads the daemon's capacity in
+the background once a chat opens, when `/model` opens, after a settings save
+and on a new connection, so a restarted daemon or a probe started elsewhere
+shows, and asks a running probe for its progress once a second however the
+daemon answers. A daemon that refuses a background read, such as an older
+one, is said once on the status line, not in the transcript. Once
+per daemon start, a chat on a managed engine whose
 automatic context is not measured shows `This host's capacity is not measured: chats use a conservative
 262,144-token context. /probe measures it (about 8 minutes, usually under 20,
 at most 45).` above the editor. Esc on an empty editor dismisses it for that
