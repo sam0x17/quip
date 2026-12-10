@@ -120,7 +120,6 @@ struct Notice {
 
 enum NoticeContent {
     Session(session::SessionInfo),
-    Environment(session::EnvironmentInfo),
     Text(String),
     Status(String),
     Error(String),
@@ -408,7 +407,6 @@ impl Transcript {
                 }
                 NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
                 NoticeContent::Session(info) => info.render(rows, width),
-                NoticeContent::Environment(info) => info.render(rows, width),
             }
         }
     }

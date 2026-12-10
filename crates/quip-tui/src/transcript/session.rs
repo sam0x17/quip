@@ -7,7 +7,24 @@ use quip_types::{
     ChatModelState, EnvironmentProblem, EnvironmentSource, Session, SessionId, SessionStats,
 };
 
-pub(super) struct SessionInfo {
+/// A report drawn as Pi draws /session: bold headings over dim labels.
+pub(super) enum SessionInfo {
+    /// `/session`.
+    Stats(StatsReport),
+    /// `/env`.
+    Environment(EnvironmentInfo),
+}
+
+impl SessionInfo {
+    pub fn render(&self, rows: &mut Rows, width: u16) {
+        match self {
+            Self::Stats(report) => report.render(rows, width),
+            Self::Environment(report) => report.render(rows, width),
+        }
+    }
+}
+
+pub(super) struct StatsReport {
     id: SessionId,
     name: String,
     file: String,
@@ -41,14 +58,16 @@ impl Transcript {
                 limit: state.context_limit,
                 reason: single_line(&state.context_reason),
             });
-        self.push_notice(super::NoticeContent::Session(SessionInfo {
-            id: session.id,
-            name: single_line(&session.name),
-            file: single_line(file),
-            cwd: single_line(session.effective_cwd()),
-            stats,
-            context,
-        }));
+        self.push_notice(super::NoticeContent::Session(SessionInfo::Stats(
+            StatsReport {
+                id: session.id,
+                name: single_line(&session.name),
+                file: single_line(file),
+                cwd: single_line(session.effective_cwd()),
+                stats,
+                context,
+            },
+        )));
     }
 }
 
@@ -76,8 +95,8 @@ fn field(rows: &mut Rows, width: u16, label: &str, value: &str, word_wrap: bool)
     );
 }
 
-impl SessionInfo {
-    pub fn render(&self, rows: &mut Rows, width: u16) {
+impl StatsReport {
+    fn render(&self, rows: &mut Rows, width: u16) {
         let heading = |rows: &mut Rows, name| heading(rows, width, name);
         let field = |rows: &mut Rows, label, value: &str| field(rows, width, label, value, false);
         heading(rows, "Session Info");
@@ -183,20 +202,20 @@ impl Transcript {
     /// `/env` for a persistent chat, with its snapshot as this client
     /// compared it with its own environment.
     pub(crate) fn show_environment(&mut self, session: &Session, snapshot: SnapshotState) {
-        self.push_notice(super::NoticeContent::Environment(
+        self.push_notice(super::NoticeContent::Session(SessionInfo::Environment(
             EnvironmentInfo::Persistent(environment_lines(session, snapshot, local_minute)),
-        ));
+        )));
     }
 
     pub(crate) fn show_ephemeral_environment(&mut self) {
-        self.push_notice(super::NoticeContent::Environment(
+        self.push_notice(super::NoticeContent::Session(SessionInfo::Environment(
             EnvironmentInfo::Ephemeral,
-        ));
+        )));
     }
 }
 
 impl EnvironmentInfo {
-    pub fn render(&self, rows: &mut Rows, width: u16) {
+    fn render(&self, rows: &mut Rows, width: u16) {
         heading(rows, width, "Environment");
         rows.push(Line::raw(""));
         match self {
