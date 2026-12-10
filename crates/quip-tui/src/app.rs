@@ -3,6 +3,8 @@ mod compaction;
 pub(crate) mod completion;
 mod delete;
 mod extensions;
+#[cfg(test)]
+mod golden;
 mod input;
 mod models;
 mod picker;
@@ -427,6 +429,7 @@ struct App {
     /// A picker delete's outcome, shown for a moment in the picker header.
     picker_flash: Option<delete::Flash>,
     started: Instant,
+    clock: render::Clock,
     logo_frame: usize,
     logo_visible: bool,
     /// The live layout: the standalone picker stays on the main screen
@@ -496,6 +499,7 @@ impl Default for App {
             picker_notice: None,
             picker_flash: None,
             started: Instant::now(),
+            clock: render::Clock::System,
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,

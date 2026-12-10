@@ -1,0 +1,24 @@
+ build step 58
+ build step 59
+ build step 60
+
+
+ I will edit, write, run the build, then delegate.
+
+ Delegating the survey to a research child.
+
+
+ agent_spawn
+
+
+ I will edit, write, run the build, then delegate.
+
+
+ agent_wait
+
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑10k ↓320 0.2%/1.0M (auto)                                    local-qwen4 • high

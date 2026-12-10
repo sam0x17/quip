@@ -1,0 +1,324 @@
+//! Today's screens for the transcript fixture, before the transcript-ui
+//! batches change them. `goldens/baseline.json` holds the two histories the
+//! local PTY baseline scenario recorded (`.local/verification/transcript-ui`):
+//! a root chat that edits a file, writes another, runs a build, spawns the
+//! `Surveyor` child and waits for it, then runs `!seq 1 45`; and the child,
+//! which sends an update, reads a file and answers.
+//!
+//! The walk replays that scenario's steps as the worker's updates and keys,
+//! and checks each of its screens at 120x40 and 80x24, and the screens the
+//! scenario captured tall at a tall size too. The PTY captures `02` and `03`
+//! are one screen here: on `main` the root's screen does not change while the
+//! child works.
+
+use super::{super::*, Goldens};
+use crate::{app::render::Clock, network::SummaryUpdate, terminal::model::Replay};
+use crossterm::event::KeyEvent;
+
+const PROJECT: &str = "/work/fixture/project";
+const OBJECTIVE: &str = "Survey notes.txt and report the fixture value.";
+const BUILD: &str = "cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'";
+const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
+/// The screens the scenario captured on a tall terminal, and their sizes.
+const TALL: [(&str, (u16, u16)); 4] = [
+    ("04-finished", (120, 160)),
+    ("06-expanded", (120, 200)),
+    ("07-expanded-thinking-hidden", (120, 200)),
+    ("12-child-chat-expanded", (120, 80)),
+];
+
+struct Fixture {
+    root: Vec<ConversationNode>,
+    child: Vec<ConversationNode>,
+}
+
+impl Fixture {
+    fn load() -> Self {
+        let value: serde_json::Value =
+            serde_json::from_str(include_str!("../goldens/baseline.json")).expect("fixture JSON");
+        let nodes = |key: &str| -> Vec<ConversationNode> {
+            serde_json::from_value(value[key].clone()).expect("fixture nodes")
+        };
+        Self {
+            root: nodes("root"),
+            child: nodes("child"),
+        }
+    }
+
+    fn session(&self, child: bool) -> Session {
+        let (nodes, root) = (if child { &self.child } else { &self.root }, &self.root[0]);
+        Session {
+            id: nodes[0].session_id,
+            root_id: root.session_id,
+            parent_id: child.then_some(root.session_id),
+            copied_from: None,
+            cwd: PROJECT.into(),
+            name: if child {
+                "Surveyor".into()
+            } else {
+                String::new()
+            },
+            environment: None,
+            active_branch: nodes[0].branch_id,
+            metadata_revision: 1,
+            created_at: nodes[0].created_at,
+            updated_at: nodes.last().expect("fixture nodes").created_at,
+            archived: false,
+        }
+    }
+
+    fn agent(&self) -> AgentCard {
+        AgentCard {
+            objective: OBJECTIVE.into(),
+            state: AgentState::Complete,
+            model: "local-qwen4".into(),
+            updated_at: self.child.last().expect("child nodes").created_at,
+        }
+    }
+
+    /// Shortly after the last node, so every age in the picker reads `now`.
+    fn now_ms(&self) -> u64 {
+        self.root
+            .iter()
+            .chain(&self.child)
+            .map(|node| node.created_at)
+            .max()
+            .expect("nodes")
+            + 1_000
+    }
+}
+
+fn branch(session: &Session, nodes: &[ConversationNode]) -> Branch {
+    Branch {
+        id: session.active_branch,
+        session_id: session.id,
+        head: nodes.last().map(|node| node.id),
+        context_revision: nodes.len() as u64,
+    }
+}
+
+fn run(session: &Session, state: RunState) -> Run {
+    Run {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        epoch: 1,
+        state,
+        reason: None,
+        pause_requested: false,
+        pause_reason: None,
+    }
+}
+
+struct Walk<F> {
+    app: App,
+    actions: mpsc::Sender<Action>,
+    received: mpsc::Receiver<Action>,
+    visit: F,
+}
+
+impl<F: FnMut(&str, &mut App)> Walk<F> {
+    fn check(&mut self, name: &str) {
+        (self.visit)(name, &mut self.app);
+    }
+
+    fn attach(&mut self, session: &Session, nodes: &[ConversationNode]) {
+        self.app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(session.clone()),
+            branch: branch(session, nodes),
+            nodes: nodes.to_vec(),
+            run: None,
+        });
+        // The worker reads the branch from the chat's directory.
+        self.app.git_branch = Some("main".into());
+    }
+
+    fn history(&mut self, session: &Session, nodes: &[ConversationNode]) {
+        self.app.update(Update::History {
+            branch: branch(session, nodes),
+            nodes: nodes.to_vec(),
+            older: false,
+        });
+    }
+
+    fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        self.app.key(KeyEvent::new(code, modifiers), &self.actions);
+    }
+
+    fn control(&mut self, character: char) {
+        self.key(KeyCode::Char(character), KeyModifiers::CONTROL);
+    }
+}
+
+/// Replay the scenario on a fullscreen or regular-mode `App`, passing each
+/// screen's name and the app to `visit`.
+fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
+    let fixture = Fixture::load();
+    let (root, child) = (fixture.session(false), fixture.session(true));
+    let (actions, received) = mpsc::channel(64);
+    let mut walk = Walk {
+        app: App {
+            fullscreen,
+            launch_cwd: PROJECT.into(),
+            profile: Some(DisplayProfile {
+                model: "local-qwen4".into(),
+                thinking: "high".into(),
+                context_tokens: 1_048_576,
+                automatic_compaction: true,
+            }),
+            clock: Clock::Fixed {
+                since_start: Duration::ZERO,
+                now_ms: fixture.now_ms(),
+            },
+            ..App::default()
+        },
+        actions,
+        received,
+        visit,
+    };
+
+    walk.attach(&root, &[]);
+    walk.check("01-startup");
+
+    // The build call is held while the message that made it is still the
+    // streaming preview, so the call shows twice (P4).
+    let running = run(&root, RunState::Running);
+    walk.app.update(Update::Run(Some(running.clone())));
+    walk.history(&root, &fixture.root[..7]);
+    walk.app.update(Update::Preview(TurnPreview {
+        lease: running.lease(),
+        stream_id: "fixture".into(),
+        revision: 3,
+        phase: TurnPhase::ExecutingTool,
+        text: String::new(),
+        thinking: "I will edit, write, run the build, then delegate.".into(),
+        tools: vec![PreviewToolCall {
+            index: 0,
+            call_id: "call_bash".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": BUILD }).to_string(),
+        }],
+        usage: TokenUsage::default(),
+        truncated: false,
+    }));
+    walk.check("01b-bash-running");
+
+    // The root's turn ends on `agent_wait` while the child works.
+    walk.app
+        .update(Update::Run(Some(run(&root, RunState::Completed))));
+    walk.history(&root, &fixture.root[..11]);
+    walk.check("02-child-running");
+
+    // The child's completion wakes the root, which answers.
+    walk.history(&root, &fixture.root[..15]);
+    walk.check("04-finished");
+    walk.control('o');
+    walk.check("06-expanded");
+    walk.control('t');
+    walk.check("07-expanded-thinking-hidden");
+    walk.control('t');
+    walk.control('o');
+
+    // `!seq 1 45`, once its node is in the history.
+    walk.history(&root, &fixture.root);
+    walk.check("08-user-shell");
+
+    // `/agents`.
+    let child_id = child.id;
+    walk.app.update(Update::AgentNotice(format!(
+        "{child_id} · complete · {OBJECTIVE}"
+    )));
+    walk.check("09-agents-list");
+
+    // `/resume`, threaded, with the child under its parent.
+    let row = |session: &Session, first_prompt: Option<&str>, message_count| PickerRow {
+        ephemeral: false,
+        session: session.clone(),
+        run: None,
+        shell: None,
+        goal: None,
+        first_prompt: first_prompt.map(Into::into),
+        message_count,
+        coordination: Default::default(),
+    };
+    let mut rows = vec![
+        row(&root, Some("Run the transcript fixture scenario."), 12),
+        row(&child, None, 5),
+    ];
+    rows[0].coordination.child_count = 1;
+    rows[1].coordination.agent = Some(fixture.agent());
+    rows[1].coordination.depth = 1;
+    walk.app.update(Update::Picker(rows));
+    walk.check("10-resume-threaded");
+    walk.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // `/agents open <child>`.
+    walk.attach(&child, &fixture.child);
+    walk.app.update(Update::AgentCard {
+        session_id: child.id,
+        agent: Some(fixture.agent()),
+    });
+    walk.check("11-child-chat");
+    walk.control('o');
+    walk.check("12-child-chat-expanded");
+    walk.control('o');
+
+    // `/agents parent`.
+    walk.attach(&root, &fixture.root);
+    walk.check("13-back-to-parent");
+
+    // `/compact`, which the daemon refuses.
+    assert!(walk.app.start_compaction("", &walk.actions));
+    let mut compaction = None;
+    while let Ok(action) = walk.received.try_recv() {
+        if let Action::Compact(request) = action {
+            compaction = Some(request.id);
+        }
+    }
+    walk.app.update(Update::Compaction {
+        id: compaction.expect("a compaction request"),
+        state: SummaryUpdate::Finished("Nothing to compact (session too small)"),
+    });
+    walk.check("14-compacted");
+}
+
+#[test]
+fn baseline_screens_match_their_goldens() {
+    let mut goldens = Goldens::new();
+    for (width, height) in SIZES {
+        walk(true, |name, app| {
+            goldens.check(&format!("baseline-{name}"), app, width, height);
+        });
+    }
+    walk(true, |name, app| {
+        if let Some((_, (width, height))) = TALL.iter().find(|(tall, _)| *tall == name) {
+            goldens.check(&format!("baseline-{name}"), app, *width, *height);
+        }
+    });
+    goldens.finish("baseline-");
+}
+
+/// Regular mode prints the same walk inline. While each change starts inside
+/// the rewind window, the terminal shows exactly the document. On `main`,
+/// Ctrl+O changes rows above that window and they stay as they were (P5);
+/// on a terminal tall enough for the whole chat, every step matches.
+#[test]
+fn regular_mode_shows_the_document_until_a_change_above_the_window() {
+    for (width, height, diverges) in [
+        (120, 40, Some("06-expanded")),
+        (80, 24, Some("06-expanded")),
+        (120, 200, None),
+    ] {
+        let mut replay = Replay::new(width, height);
+        let mut first_difference = None;
+        walk(false, |name, app| {
+            let lines = app.inline_document(width, height);
+            replay.draw(lines.clone());
+            if first_difference.is_none() && replay.check(&lines).is_err() {
+                first_difference = Some(name.to_owned());
+            }
+        });
+        assert_eq!(first_difference.as_deref(), diverges, "at {width}x{height}");
+    }
+}

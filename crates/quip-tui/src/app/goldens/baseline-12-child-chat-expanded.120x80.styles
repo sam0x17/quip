@@ -1,0 +1,45 @@
+cursor hidden
+0 2..9 fg=i99 bold
+1 1..10 fg=i99 bold
+1 13..23 dim
+2 1..3 fg=i99 bold
+2 5..7 fg=i33 bold
+2 7..10 fg=i99 bold
+2 13..32 dim
+3 1..7 fg=i99 bold
+3 7..10 fg=i33 bold
+3 13..29 dim
+4 3..7 fg=i99 bold
+4 7..11 fg=i33 bold
+4 13..34 dim
+5 0..23 dim
+6 0..18 dim
+7 0..24 dim
+8 0..34 dim
+9 0..36 dim
+10 0..23 dim
+11 0..23 dim
+12 0..26 dim
+13 0..27 dim
+14 0..15 dim
+15 0..14 dim
+16 0..28 dim
+17 0..32 dim
+18 0..38 dim
+19 0..48 dim
+20 0..21 dim
+22 1..90 dim
+28 1..11 bold
+30 1..110 dim
+32 1..119 dim
+33 1..5 dim
+36 0..120 dim italic
+39 1..5 bold
+39 6..15 fg=magenta
+41 1..25 dim
+46 1..22 dim
+75 0..120 fg=i5
+76 0..1 reversed
+77 0..120 fg=i5
+78 0..120 dim
+79 0..120 dim

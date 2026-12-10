@@ -1,0 +1,15 @@
+cursor hidden
+0 1..79 dim
+1 1..32 dim
+3 1..79 dim
+4 1..45 dim
+7 0..80 dim italic
+10 1..5 bold
+10 6..15 fg=magenta
+12 1..25 dim
+17 1..22 dim
+19 0..80 fg=i5
+20 0..1 reversed
+21 0..80 fg=i5
+22 0..80 dim
+23 0..80 dim

@@ -18,7 +18,10 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -41,6 +44,39 @@ pub(super) struct TranscriptView {
     pub prompts: Vec<usize>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
+}
+
+/// Where drawing reads the time: the spinner frame and the picker's ages.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Clock {
+    #[default]
+    System,
+    /// A stopped clock for whole-screen goldens.
+    #[cfg(test)]
+    Fixed {
+        /// What `App::started` has elapsed.
+        since_start: Duration,
+        /// The wall-clock time, in milliseconds since the Unix epoch.
+        now_ms: u64,
+    },
+}
+
+impl Clock {
+    pub(super) fn since(self, started: Instant) -> Duration {
+        match self {
+            Self::System => started.elapsed(),
+            #[cfg(test)]
+            Self::Fixed { since_start, .. } => since_start,
+        }
+    }
+
+    pub(super) fn now_ms(self) -> u64 {
+        match self {
+            Self::System => quip_runtime::now_ms(),
+            #[cfg(test)]
+            Self::Fixed { now_ms, .. } => now_ms,
+        }
+    }
 }
 
 impl App {
@@ -563,7 +599,7 @@ impl App {
 
     fn spinner(&self) -> char {
         let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let frame = (self.started.elapsed().as_millis() / 80) as usize % spinner.len();
+        let frame = (self.clock.since(self.started).as_millis() / 80) as usize % spinner.len();
         spinner[frame]
     }
 
@@ -819,7 +855,7 @@ impl App {
                 }
             }
             let cursor = if selected { "› " } else { "  " };
-            let age = format_age(row.last_activity(), quip_runtime::now_ms());
+            let age = format_age(row.last_activity(), self.clock.now_ms());
             let right = if self.picker_paths {
                 format!("{} {} {} {age}", cwd, row.session.id, row.message_count)
             } else if !cwd_scope {

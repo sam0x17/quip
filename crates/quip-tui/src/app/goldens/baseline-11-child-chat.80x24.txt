@@ -1,0 +1,24 @@
+
+ Quip can explain its own features and look up its docs. Ask it how to use or ex
+ tend Quip.
+
+
+ Starting the survey.
+
+
+ agent_send
+
+
+ Read the notes first.
+
+
+ read notes.txt
+
+
+ The fixture value is 42.
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main) • Surveyor • agent complete
+↑6.1k ↓192 0.2%/1.0M (auto)                                   local-qwen4 • high

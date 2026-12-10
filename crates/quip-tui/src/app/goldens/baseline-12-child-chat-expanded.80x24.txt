@@ -1,0 +1,24 @@
+ {"recipient":"01a25f00-cb9b-761c-bf77-160260ca5b12","kind":"update","body":"St
+ arted: reading notes.txt now."}
+
+ [{"id":"01a25f01-0587-7233-9319-a471ccd4089a","correlation_id":"01a25f01-0587-
+ 7233-9319-a471ccd4089a","origin":"agent"},1]
+
+
+ Read the notes first.
+
+
+ read notes.txt
+
+ The fixture value is 42.
+
+
+ The fixture value is 42.
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main) • Surveyor • agent complete
+↑6.1k ↓192 0.2%/1.0M (auto)                                   local-qwen4 • high
