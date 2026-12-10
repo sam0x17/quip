@@ -369,6 +369,26 @@ async fn a_chats_mcp_view_lists_lightpanda_once_its_catalog_is_checked() {
     );
     let row = checked(&mut client, &session).await;
     assert_eq!((row.state, row.attempt), (McpConnectionState::Connected, 2));
+
+    // The executable applies at the next daemon start, so the row stays
+    // once the file names none and follows the saved flag.
+    let current = settings.load().unwrap();
+    settings
+        .update(
+            &current.stamp,
+            Settings {
+                lightpanda: false,
+                lightpanda_executable: None,
+                ..current.settings
+            },
+        )
+        .unwrap();
+    let row = lightpanda_row(&mut client, &session, CONNECT).await;
+    assert!(row.target.ends_with("lightpanda mcp"), "{}", row.target);
+    assert_eq!(
+        (row.enabled, row.state),
+        (false, McpConnectionState::Disabled)
+    );
     daemon.stop().await;
 }
 
