@@ -577,8 +577,13 @@ impl Scanner<'_> {
         let read = match fs::read_dir(&directory) {
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            // A `.quip` that is a file holds no extensions and is passed
+            // over in silence, as Pi passes over a `.pi` that is a file.
             Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
-                return self.diagnose(EXTENSIONS, "is not a directory");
+                if fs::metadata(&directory).is_ok() {
+                    self.diagnose(EXTENSIONS, "is not a directory");
+                }
+                return;
             }
             Err(error) => {
                 return self.diagnose(EXTENSIONS, format_args!("cannot be read: {}", error.kind()));
@@ -710,7 +715,9 @@ fn resolved(
     }
 }
 
-/// Reads at most `max` bytes of a regular file; `None` when it is missing.
+/// Reads at most `max` bytes of a regular file; `None` when it is missing,
+/// also because a folder on its path is a file, which Pi's `existsSync`
+/// takes for a missing file.
 fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     let file = match OpenOptions::new()
         .read(true)
@@ -718,7 +725,14 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(format!("cannot be read: {}", error.kind())),
     };
     let metadata = file

@@ -726,6 +726,33 @@ fn unreadable_and_malformed_files_give_diagnostics() {
 }
 
 #[test]
+fn a_quip_or_pi_that_is_a_file_holds_nothing_and_is_not_reported() {
+    let fixture = Fixture::new();
+    write(&fixture.root.join(".quip"), "a file");
+    write(&fixture.root.join(".pi"), "a file");
+    let scan = fixture.scan();
+    assert!(scan.entries.is_empty(), "{:?}", scan.entries);
+    assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
+
+    // A link to a file is the same, as is a `.quip` that leads to one.
+    fs::remove_file(fixture.root.join(".quip")).unwrap();
+    let file = write(&fixture.top.join("file"), "");
+    symlink(&file, fixture.root.join(".quip")).unwrap();
+    let scan = fixture.scan();
+    assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
+
+    // Inside a real `.quip`, an `extensions` that is not a directory is
+    // still reported.
+    fs::remove_file(fixture.root.join(".quip")).unwrap();
+    fs::create_dir(fixture.root.join(".quip")).unwrap();
+    symlink(&file, fixture.root.join(".quip/extensions")).unwrap();
+    assert_eq!(
+        fixture.scan().diagnostics,
+        [".quip/extensions: is not a directory"]
+    );
+}
+
+#[test]
 fn a_working_directory_that_cannot_be_opened_is_an_error() {
     let fixture = Fixture::new();
     let scan = |cwd: &Path| {
