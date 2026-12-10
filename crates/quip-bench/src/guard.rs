@@ -10,6 +10,11 @@
 //! socket that a live daemon answers on. Paths are judged after resolving
 //! symbolic links in their nearest existing ancestor, so a link or a missing
 //! directory cannot hide a protected one.
+//!
+//! The harness starts its own processes without the override variables
+//! (`daemon::harness_command`), so that they cannot reach a live
+//! installation, and passes their values on under [`PROTECT_PREFIX`]: a child
+//! guards what its parent guards.
 
 use crate::Error;
 use std::{
@@ -35,7 +40,7 @@ const HOME_DIRECTORIES: [&str; 6] = [
 ];
 
 /// Environment variables that move those directories.
-const OVERRIDES: [&str; 8] = [
+pub const OVERRIDES: [&str; 8] = [
     "QUIP_HOME",
     "QUIP_CONFIG_HOME",
     "STRAPON_HOME",
@@ -46,6 +51,24 @@ const OVERRIDES: [&str; 8] = [
     "QWEN_PI_CONFIG_HOME",
 ];
 
+/// The prefix of the variables that carry a parent harness's overrides to a
+/// process it starts: `QUIP_PERF_PROTECT_0`, `QUIP_PERF_PROTECT_1` and so on.
+/// Their values are protected as the overrides themselves are.
+pub const PROTECT_PREFIX: &str = "QUIP_PERF_PROTECT_";
+
+/// The values of the [`OVERRIDES`] and the [`PROTECT_PREFIX`] variables among
+/// `variables`, in their order.
+pub fn override_values(variables: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<OsString> {
+    variables
+        .into_iter()
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| OVERRIDES.contains(&name) || name.starts_with(PROTECT_PREFIX))
+        })
+        .map(|(_, value)| value)
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Guard {
     protected: Vec<PathBuf>,
@@ -53,13 +76,14 @@ pub struct Guard {
 
 impl Guard {
     /// Protects the installations of this process's `HOME` and the
-    /// directories its environment overrides name.
+    /// directories its environment overrides name, including those a parent
+    /// harness passed on ([`override_values`]).
     pub fn from_environment() -> Result<Self, Error> {
         let home = env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| refuse("HOME is unset, so live installations cannot be located"))?;
-        Self::with_home(&home, OVERRIDES.into_iter().filter_map(env::var_os))
+        Self::with_home(&home, override_values(env::vars_os()))
     }
 
     /// Protects the installations under `home` and the `overrides`
@@ -378,6 +402,34 @@ mod tests {
         guard.check_served(&state).unwrap();
         let message = refused(guard.check_copy(&state));
         assert!(message.contains("live daemon"), "{message}");
+    }
+
+    #[test]
+    fn overrides_a_parent_passed_on_are_protected() {
+        let os = |text: &str| OsString::from(text);
+        let values = override_values([
+            (os("QUIP_HOME"), os("/live/quip")),
+            (os("PATH"), os("/usr/bin")),
+            (os("QUIP_PERF_PROTECT_0"), os("/parent/strapon")),
+            (os("QUIP_OTHER"), os("/not/an/override")),
+            (os("QWEN_PI_CONFIG_HOME"), os("/live/qwen config")),
+        ]);
+        assert_eq!(
+            values,
+            [
+                os("/live/quip"),
+                os("/parent/strapon"),
+                os("/live/qwen config")
+            ]
+        );
+        let home = home();
+        let passed = home.other.join("relocated");
+        let guard = Guard::with_home(
+            &home.home,
+            override_values([(os("QUIP_PERF_PROTECT_7"), passed.clone().into_os_string())]),
+        )
+        .unwrap();
+        refused(guard.check_directory(&passed.join("state")));
     }
 
     #[test]

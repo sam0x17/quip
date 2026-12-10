@@ -8,10 +8,15 @@
 //! daemon's. Neither has a model endpoint: they serve the journal, as
 //! `quip_runtime::serve` does.
 
-use crate::{Error, fixtures::Fixture, guard::HARNESS_MARKER};
+use crate::{
+    Error,
+    fixtures::Fixture,
+    guard::{HARNESS_MARKER, PROTECT_PREFIX, override_values},
+};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_test_support::dirs::RuntimeDirs;
 use std::{
+    ffi::OsString,
     fs,
     io::{BufRead, BufReader, ErrorKind},
     path::Path,
@@ -174,17 +179,27 @@ fn move_entries(from: &Path, to: &Path) -> Result<(), Error> {
 
 /// A command for `quip_perf` with this process's environment minus its
 /// `QUIP_*`, `STRAPON_*` and `QWEN*` variables, which could point it at a
-/// live installation or change what it does.
+/// live installation or change what it does. The directories those
+/// variables move stay protected: their values, and those a parent harness
+/// passed on to this process, reach the child's [`crate::guard::Guard`] as
+/// `QUIP_PERF_PROTECT_<N>` ([`PROTECT_PREFIX`]).
 pub fn harness_command(quip_perf: &Path) -> Command {
+    command_with(quip_perf, std::env::vars_os().collect())
+}
+
+fn command_with(quip_perf: &Path, variables: Vec<(OsString, OsString)>) -> Command {
     let mut command = Command::new(quip_perf);
-    for (name, _) in std::env::vars_os() {
+    for (name, _) in &variables {
         let text = name.to_string_lossy();
         if ["QUIP_", "STRAPON_", "QWEN"]
             .iter()
             .any(|prefix| text.starts_with(prefix))
         {
-            command.env_remove(&name);
+            command.env_remove(name);
         }
+    }
+    for (index, value) in override_values(variables).into_iter().enumerate() {
+        command.env(format!("{PROTECT_PREFIX}{index}"), value);
     }
     command
 }
@@ -294,5 +309,39 @@ impl DaemonProcess {
 impl Drop for DaemonProcess {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashMap, ffi::OsStr};
+
+    #[test]
+    fn a_harness_child_loses_the_overrides_but_keeps_their_protection() {
+        let os = |text: &str| OsString::from(text);
+        let command = command_with(
+            Path::new("quip-perf"),
+            vec![
+                (os("PATH"), os("/usr/bin")),
+                (os("QUIP_HOME"), os("/relocated/quip")),
+                (os("QUIP_DEBUG"), os("1")),
+                (os("QWEN4_HARNESS_HOME"), os("/relocated/qwen")),
+                // From the harness that started this process.
+                (os("QUIP_PERF_PROTECT_0"), os("/grandparent/strapon")),
+                (os("HARNESS_RUNTIME_DIR"), os("/relocated/runtime")),
+            ],
+        );
+        let envs: HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        for removed in ["QUIP_HOME", "QUIP_DEBUG", "QWEN4_HARNESS_HOME"] {
+            assert_eq!(envs[OsStr::new(removed)], None, "{removed}");
+        }
+        let passed = |index: usize| envs[OsStr::new(&format!("{PROTECT_PREFIX}{index}"))];
+        assert_eq!(passed(0), Some(OsStr::new("/relocated/quip")));
+        assert_eq!(passed(1), Some(OsStr::new("/relocated/qwen")));
+        assert_eq!(passed(2), Some(OsStr::new("/grandparent/strapon")));
+        assert_eq!(passed(3), Some(OsStr::new("/relocated/runtime")));
+        assert!(!envs.contains_key(OsStr::new("PATH")));
+        assert_eq!(envs.len(), 7, "{envs:?}");
     }
 }

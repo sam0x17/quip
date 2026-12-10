@@ -607,3 +607,51 @@ fn the_allocation_probe_refuses_live_state_directories() {
     let help = sandbox.quip_perf(&["help", "__alloc-probe"]);
     assert!(stdout(&help).starts_with("Usage: quip-perf __alloc-probe"));
 }
+
+#[test]
+fn directories_a_parent_harness_protects_are_refused() {
+    let sandbox = Sandbox::new();
+    // A relocated installation that the parent's QUIP_HOME named; the
+    // parent passes it on because the child starts without QUIP_HOME.
+    let relocated = sandbox.base.join("relocated");
+    let state = relocated.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("quip-perf-state"), "").unwrap();
+    fs::write(state.join("binding.json"), "{}").unwrap();
+    let config = sandbox.base.join("config");
+    let protect = [("QUIP_PERF_PROTECT_0", relocated.to_str().unwrap())];
+    for scenario in ["attach", "load_context"] {
+        let refused = sandbox.quip_perf_as(
+            &[
+                "__alloc-probe",
+                scenario,
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--config-dir",
+                config.to_str().unwrap(),
+                "--session",
+                "019a0000-0000-7000-8000-000000000000",
+            ],
+            &protect,
+        );
+        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("overlaps"),
+            "{}",
+            text(&refused)
+        );
+    }
+    let refused = sandbox.quip_perf_as(
+        &[
+            "__daemon",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--config-dir",
+            config.to_str().unwrap(),
+        ],
+        &protect,
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("overlaps"));
+    assert!(!config.exists());
+}

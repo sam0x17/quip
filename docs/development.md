@@ -2612,7 +2612,11 @@ a daemon binds the empty directory, and the copy moves back beside its
 `binding.json`). It refuses live directories, prints `ready` once it accepts
 clients, and with `--until-stdin-closes` stops when its standard input closes.
 `daemon::DaemonProcess` starts it on a copy under `/tmp`, without the
-environment's `QUIP_*`, `STRAPON_*` and `QWEN*` variables. The client is
+environment's `QUIP_*`, `STRAPON_*` and `QWEN*` variables
+(`daemon::harness_command`). The directories that `QUIP_HOME` and the other
+overrides name stay protected: the harness passes their values on as
+`QUIP_PERF_PROTECT_0`, `QUIP_PERF_PROTECT_1` and so on, and the child's guard
+refuses them as its parent's does. The client is
 `quip-tui`'s hidden `bench` feature: `quip_tui::bench::HeadlessChat` is the
 terminal client's own state and drawing over ratatui's `TestBackend`, and
 `attach_headless` runs the client's real network worker against a daemon,
