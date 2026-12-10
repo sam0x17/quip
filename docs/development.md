@@ -67,6 +67,18 @@ of the oMLX, unscaled processor, and llama.cpp counts: 11,752 tokens for a
 profile's largest image (16,386 tokens for an unmanaged endpoint). Unlike Pi,
 which resizes images to at most 2000 x 2000 pixels before sending them, Quip
 sends stored images unchanged and leaves resizing to the server.
+`[images] auto_resize` is saved for Pi's **Auto-resize images**, but nothing
+reads it yet.
+
+With `[images] block_images = true`, as with Pi's **Block images**, a model
+request carries the text `Image reading is disabled.` in place of each image in
+user input and tool results. Consecutive copies in one message become one, as
+in Pi. The images are not read, so the image count and size limits do not
+apply to them, and the chat keeps them: turning the setting off sends them
+again. The daemon reads the setting before each model request, so a change
+also applies to the next request of a running turn. A turn's token estimates
+and its automatic compaction then charge each image's placeholder text instead
+of its vision tokens.
 
 Compaction charges each image to the message that carries it. Summarizing older
 turns therefore frees their images, and only images in retained messages count
@@ -206,10 +218,10 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
-| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths`, `[goals]` | The next time the daemon uses it, such as before a tool call; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
+| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths`, `[goals]`, `[images]` except `auto_resize` | The next time the daemon uses it, such as before a tool call or, for `[images]`, a model request; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `[ui]`, `[images]` | Saved; nothing reads them yet |
+| `unused` | `[ui]`, `images.auto_resize` | Saved; nothing reads them yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
@@ -326,11 +338,13 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `block_images`). The daemon applies `[context]` at the next turn, as the
 compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
-"Persistent goals" below describes. The other tables are validated and saved,
-but no behavior reads them yet; the features that use them will, and their
-apply class is `unused` until then. Defaults are never written. The same rollback
-limit applies: a build from before these tables refuses a file that contains
-one, even an empty one, and names it, so remove them before rolling back.
+"Persistent goals" below describes, and `[images] block_images` before each
+model request, as the image section above describes. `[ui]` and
+`images.auto_resize` are validated and saved, but no behavior reads them yet;
+the features that use them will, and their apply class is `unused` until then.
+Defaults are never written. The same rollback limit applies: a build from
+before these tables refuses a file that contains one, even an empty one, and
+names it, so remove them before rolling back.
 `[thinking].default` takes any of Pi's levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
@@ -343,6 +357,10 @@ resumes every running and waiting goal when it starts. Before rolling back to
 one, pause each goal that should stay stopped with `quip goal SESSION_ID pause`
 or `/goal pause` in its chat; `quip stop --force` pauses only the goals whose
 turns are running, not those waiting for a retry.
+A build from before image blocking read `[images]` likewise accepts
+`block_images = true` without an error but sends every image in a chat's
+context to the model. After rolling back to one, continue only chats whose
+images may reach the model, and attach no images that must not.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
 
