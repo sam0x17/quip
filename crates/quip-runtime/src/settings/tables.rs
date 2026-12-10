@@ -16,7 +16,11 @@
 //! until the file is fixed. `[mcp]` and `[extensions]` that cannot be read
 //! leave the last ones that did in force.
 //!
-//! Each [`SettingsStore`] remembers what its readers last found. A file that
+//! Each [`SettingsStore`] remembers what its readers last found. While the
+//! file's device, inode, size and timestamps are those it last read, and
+//! its bytes were read over two seconds after it was modified, a reader
+//! costs one `openat` and `fstat` and reuses the last parse of its tables,
+//! as [`SettingsStore::load_cached`] does for the whole file. A file that
 //! disappears keeps its last contents in force until it has been gone for a
 //! second, the gap an editor leaves when it renames the original away before
 //! it writes the new file; after that, no file means the defaults. The
@@ -26,7 +30,7 @@
 
 use super::{
     ExtensionsSettings, McpSettings, SETTINGS_SCHEMA_VERSION, Settings, SettingsError,
-    SettingsResult, SettingsStore, unknown_setting,
+    SettingsResult, SettingsStore, filesystem::FileKey, store::racy, unknown_setting,
 };
 use quip_types::{AgentFileAccess, AgentSettings, AgentWorkspaceChoice};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -123,6 +127,9 @@ pub enum AgentsRead {
 pub(super) struct Recent {
     /// The contents last read.
     contents: Option<Arc<[u8]>>,
+    /// The file's key when `contents` were read from it, and the time
+    /// before that read, while the file has not changed since.
+    read_at: Option<(FileKey, SystemTime)>,
     /// When a read first found the file missing since it was last read.
     missing_since: Option<Instant>,
     /// The last parse of the agent tables and the contents it parsed.
@@ -136,6 +143,10 @@ pub(super) struct Recent {
     mcp: Option<McpSettings>,
     /// The last `[extensions]` that read.
     extensions: Option<ExtensionsSettings>,
+    /// The last valid `[mcp]` parse and the contents it parsed.
+    mcp_parsed: Option<(Arc<[u8]>, McpSettings)>,
+    /// The last valid `[extensions]` parse and the contents it parsed.
+    extensions_parsed: Option<(Arc<[u8]>, ExtensionsSettings)>,
 }
 
 impl Recent {
@@ -144,14 +155,13 @@ impl Recent {
     /// least as long as reads have found it missing.
     fn contents(
         &mut self,
-        read: SettingsResult<Option<Vec<u8>>>,
+        read: SettingsResult<Option<Arc<[u8]>>>,
         now: Instant,
         absent_for: Duration,
     ) -> SettingsResult<Option<Arc<[u8]>>> {
         match read {
             Ok(Some(bytes)) => {
                 self.missing_since = None;
-                let bytes: Arc<[u8]> = bytes.into();
                 self.contents = Some(bytes.clone());
                 Ok(Some(bytes))
             }
@@ -170,7 +180,7 @@ impl Recent {
 
     fn agents(
         &mut self,
-        read: SettingsResult<Option<Vec<u8>>>,
+        read: SettingsResult<Option<Arc<[u8]>>>,
         now: Instant,
         absent_for: Duration,
     ) -> AgentsRead {
@@ -184,11 +194,15 @@ impl Recent {
             }
             Err(error) => return AgentsRead::Held(unreadable(&error)),
         };
-        let parsed = match &self.parsed {
-            Some((parsed_from, parsed)) if *parsed_from == contents => parsed.clone(),
-            _ => {
+        let parsed = match &mut self.parsed {
+            Some((parsed_from, parsed)) if *parsed_from == contents => {
+                // Later reads of these contents compare by pointer.
+                *parsed_from = contents;
+                parsed.clone()
+            }
+            last => {
                 let parsed = parse_agents(&contents);
-                self.parsed = Some((contents, parsed.clone()));
+                *last = Some((contents, parsed.clone()));
                 parsed
             }
         };
@@ -238,7 +252,7 @@ impl SettingsStore {
     /// that a newer Quip saved, leaves the tables last in force.
     pub fn load_agents(&self) -> AgentsRead {
         let mut recent = self.recent();
-        let read = self.read_settings();
+        let read = self.read_settings(&mut recent);
         let absent_for = self.absent_for(&read);
         recent.agents(read, Instant::now(), absent_for)
     }
@@ -288,9 +302,11 @@ impl SettingsStore {
     /// `[mcp]` as the file has it now, for a status that reports what
     /// cannot be read by key.
     pub(crate) fn read_mcp(&self) -> SettingsResult<McpSettings> {
-        let settings: McpSettings = self.read_table("mcp")?;
-        settings.validate()?;
-        Ok(settings)
+        self.read_table(
+            "mcp",
+            |recent| &mut recent.mcp_parsed,
+            McpSettings::validate,
+        )
     }
 
     /// The `[extensions]` in force, read and validated on its own. No file
@@ -304,24 +320,70 @@ impl SettingsStore {
     /// `[extensions]` as the file has it now, for a status that reports
     /// what cannot be read by key.
     pub(crate) fn read_extensions(&self) -> SettingsResult<ExtensionsSettings> {
-        let settings: ExtensionsSettings = self.read_table("extensions")?;
-        settings.validate()?;
-        Ok(settings)
+        self.read_table(
+            "extensions",
+            |recent| &mut recent.extensions_parsed,
+            ExtensionsSettings::validate,
+        )
     }
 
-    fn read_table<T: DeserializeOwned + Default>(&self, name: &str) -> SettingsResult<T> {
+    /// The top-level table `name`, validated, or its default when there is
+    /// no file. `parsed` is where `Recent` keeps the last valid parse, which
+    /// is reused while the contents are the same.
+    fn read_table<T: DeserializeOwned + Default + Clone>(
+        &self,
+        name: &str,
+        parsed: impl FnOnce(&mut Recent) -> &mut Option<(Arc<[u8]>, T)>,
+        validate: impl FnOnce(&T) -> SettingsResult<()>,
+    ) -> SettingsResult<T> {
         let mut recent = self.recent();
-        let read = self.read_settings();
+        let read = self.read_settings(&mut recent);
         let absent_for = self.absent_for(&read);
-        match recent.contents(read, Instant::now(), absent_for)? {
-            Some(contents) => parse_table(&contents, name),
-            None => Ok(T::default()),
+        let Some(contents) = recent.contents(read, Instant::now(), absent_for)? else {
+            return Ok(T::default());
+        };
+        let last = parsed(&mut recent);
+        if let Some((parsed_from, table)) = last.as_mut()
+            && *parsed_from == contents
+        {
+            // Later reads of these contents compare by pointer.
+            *parsed_from = contents;
+            return Ok(table.clone());
+        }
+        let table: T = parse_table(&contents, name)?;
+        validate(&table)?;
+        *last = Some((contents, table.clone()));
+        Ok(table)
+    }
+
+    /// `settings.toml`'s bytes, or `None` when it is absent. While the file
+    /// has the key `recent` last read its contents at, and that read began
+    /// over two seconds after the file was modified, the contents stand for
+    /// its bytes and nothing is read.
+    fn read_settings(&self, recent: &mut Recent) -> SettingsResult<Option<Arc<[u8]>>> {
+        let last = recent.read_at.filter(|_| recent.contents.is_some());
+        let verified_at = SystemTime::now();
+        let read = self.read_settings_unless(|key| {
+            last.is_some_and(|(read_at, at)| read_at == *key && !racy(key, at))
+        });
+        recent.read_at = None;
+        match read? {
+            None => Ok(None),
+            Some((key, None)) => {
+                recent.read_at = last;
+                debug_assert_eq!(last.map(|(read_at, _)| read_at), Some(key));
+                Ok(recent.contents.clone())
+            }
+            Some((key, Some(bytes))) => {
+                recent.read_at = Some((key, verified_at));
+                Ok(Some(bytes.into()))
+            }
         }
     }
 
     /// How long a file that `read` found missing has been gone at least:
     /// since a file in the directory was last created, removed or renamed.
-    fn absent_for(&self, read: &SettingsResult<Option<Vec<u8>>>) -> Duration {
+    fn absent_for(&self, read: &SettingsResult<Option<Arc<[u8]>>>) -> Duration {
         if !matches!(read, Ok(None) | Err(SettingsError::Missing)) {
             return Duration::ZERO;
         }
@@ -617,7 +679,7 @@ mod tests {
     impl Recent {
         /// A read in a directory that changed just now.
         fn observe(&mut self, read: SettingsResult<Option<Vec<u8>>>, now: Instant) -> AgentsRead {
-            self.agents(read, now, Duration::ZERO)
+            self.agents(read.map(|bytes| bytes.map(Into::into)), now, Duration::ZERO)
         }
 
         fn text(&mut self, text: &str) -> AgentsRead {
@@ -679,6 +741,25 @@ mod tests {
 
     fn edit(root: &tempfile::TempDir, text: &str) {
         std::fs::write(root.path().join("config/settings.toml"), text).unwrap();
+    }
+
+    /// Sets `path`'s modification time to `time`.
+    fn set_modified(path: &std::path::Path, time: SystemTime) {
+        let since = time.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let time = rustix::fs::Timespec {
+            tv_sec: since.as_secs().try_into().unwrap(),
+            tv_nsec: since.subsec_nanos().into(),
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &rustix::fs::Timestamps {
+                last_access: time,
+                last_modification: time,
+            },
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -971,23 +1052,72 @@ mod tests {
         std::fs::remove_file(config.join("settings.toml")).unwrap();
         assert_eq!(permissions(&store.load_agents()), research());
         // The directory last changed five seconds ago.
-        let past = SystemTime::now() - Duration::from_secs(5);
-        let since = past.duration_since(std::time::UNIX_EPOCH).unwrap();
-        let time = rustix::fs::Timespec {
-            tv_sec: since.as_secs().try_into().unwrap(),
-            tv_nsec: since.subsec_nanos().into(),
-        };
-        rustix::fs::utimensat(
-            rustix::fs::CWD,
-            &config,
-            &rustix::fs::Timestamps {
-                last_access: time,
-                last_modification: time,
-            },
-            rustix::fs::AtFlags::empty(),
-        )
-        .unwrap();
+        set_modified(&config, SystemTime::now() - Duration::from_secs(5));
         assert_eq!(store.load_agents(), AgentsRead::Missing);
+    }
+
+    /// Readers that run before every use read the file only when it may
+    /// have changed: while its key is the one they last read it at, and it
+    /// was modified over two seconds before that read, they reuse the
+    /// contents and the parses of their tables. A file modified just now is
+    /// read again at every use, and a save is read at once.
+    #[test]
+    fn an_unchanged_file_is_not_read_again() {
+        let good = "schema_version = 1\nrevision = 1\n\n[execution]\nmode = \"journal_only\"\n\n[agents.permissions]\nfiles = \"read\"\nshell = false\nbrowser = false\nspawn = true\n\n[mcp.servers.notes]\ntransport = \"stdio\"\nenabled = true\nexecutable = \"/bin/sh\"\ncwd = \"/tmp\"\n\n[extensions.fake]\nenabled = true\ncommand = \"/bin/sh\"\n";
+        let (root, store) = store_with(good);
+        let file = root.path().join("config/settings.toml");
+        let contents = |store: &SettingsStore| store.recent().contents.clone().unwrap();
+        let read_all = |store: &SettingsStore| {
+            (
+                permissions(&store.load_agents()),
+                store.load_mcp().unwrap().servers["notes"].enabled(),
+                store.load_extensions().unwrap().0["fake"].enabled,
+            )
+        };
+
+        // Modified within two seconds of each read, which a time a minute
+        // ahead keeps true on a slow machine: each use reads it again.
+        set_modified(&file, SystemTime::now() + Duration::from_secs(60));
+        assert_eq!(read_all(&store), (research(), true, true));
+        let first = contents(&store);
+        assert_eq!(permissions(&store.load_agents()), research());
+        assert!(!Arc::ptr_eq(&first, &contents(&store)), "read again");
+
+        // Modified long before the read: the first read takes it, and later
+        // uses reuse it and their parses.
+        set_modified(&file, SystemTime::now() - Duration::from_secs(10));
+        assert_eq!(read_all(&store), (research(), true, true));
+        let verified = contents(&store);
+        for _ in 0..3 {
+            assert_eq!(read_all(&store), (research(), true, true));
+            let recent = store.recent();
+            let reused = recent.contents.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&verified, reused), "not read again");
+            for parsed_from in [
+                &recent.parsed.as_ref().unwrap().0,
+                &recent.mcp_parsed.as_ref().unwrap().0,
+                &recent.extensions_parsed.as_ref().unwrap().0,
+            ] {
+                assert!(Arc::ptr_eq(&verified, parsed_from), "parse reused");
+            }
+        }
+
+        // A save, even one aged at once, is read at the next use.
+        edit(
+            &root,
+            &good
+                .replace("shell = false", "shell = true")
+                .replace("files = \"read\"", "files = \"read_write\"")
+                .replace("enabled = true", "enabled = false"),
+        );
+        set_modified(&file, SystemTime::now() - Duration::from_secs(10));
+        let wider = AgentPermissions {
+            files: AgentFileAccess::ReadWrite,
+            shell: true,
+            ..research()
+        };
+        assert_eq!(read_all(&store), (wider, false, false));
+        assert!(!Arc::ptr_eq(&verified, &contents(&store)));
     }
 
     #[test]

@@ -97,7 +97,9 @@ impl SnapshotCache {
     }
 }
 
-fn racy(key: &FileKey, verified_at: SystemTime) -> bool {
+/// Whether bytes read at `verified_at` could differ from the file at `key`
+/// although its metadata has not changed, so they must be read again.
+pub(super) fn racy(key: &FileKey, verified_at: SystemTime) -> bool {
     let (seconds, nanos) = key.mtime;
     let modified = u64::try_from(seconds)
         .ok()
@@ -400,10 +402,14 @@ impl SettingsStore {
         &self.inner.recent
     }
 
-    /// The bytes of `settings.toml`, or `None` when it is absent.
-    pub(super) fn read_settings(&self) -> SettingsResult<Option<Vec<u8>>> {
+    /// `settings.toml`'s key and bytes, or `None` when it is absent. The
+    /// bytes are `None` when `reuse` accepts the key, and are then not read.
+    pub(super) fn read_settings_unless(
+        &self,
+        reuse: impl Fn(&FileKey) -> bool,
+    ) -> SettingsResult<Option<(FileKey, Option<Vec<u8>>)>> {
         self.directory(false)?
-            .read(SETTINGS_FILE, MAX_SETTINGS_BYTES)
+            .read_unless(SETTINGS_FILE, MAX_SETTINGS_BYTES, reuse)
     }
 
     /// When a file in the settings directory was last created, removed or
