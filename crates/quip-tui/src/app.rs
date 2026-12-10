@@ -1993,18 +1993,21 @@ mod tests {
                     name: "Abliterated Qwen".into(),
                     provider: "local".into(),
                     thinking_levels: vec![Off, Low, High, Xhigh],
+                    ..Default::default()
                 },
                 ChatModel {
                     id: "qwen-standard".into(),
                     name: "Standard Qwen".into(),
                     provider: "local".into(),
                     thinking_levels: vec![Off, Low, High, Xhigh],
+                    ..Default::default()
                 },
                 ChatModel {
                     id: "non-reasoning".into(),
                     name: "Other model".into(),
                     provider: "external".into(),
                     thinking_levels: vec![Off],
+                    ..Default::default()
                 },
             ],
             display: DisplayProfile {

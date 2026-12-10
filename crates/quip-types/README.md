@@ -42,6 +42,20 @@ in effect (`hot`), the saved paths that wait for a restart and any error
 reading the file. The field is omitted when absent, so older clients ignore it
 and replies from older daemons decode with `None`.
 
+A `ChatModel` also carries its context ceiling, output limit and image support.
+These fields are optional on the wire: older clients ignore them, and models
+from older daemons decode with zero limits and no images.
+
+`fuzzy` is a port of Pi 1.8's fuzzy matcher (`fuzzy_match` and
+`fuzzy_filter`). It scores lowercase UTF-16 code units in `f64` with Pi's
+operation order, so scores, ties and orderings equal Pi's. `PiThinkingLevel`
+names Pi's seven thinking levels and parses only Pi's spellings. `clamp` picks
+the nearest level a model offers: the requested level, else the first offered
+level above it, else the nearest below, as pi-ai's `clampThinkingLevel`. A
+model that offers no levels gets `None`. The tests compare both with outputs
+captured from Pi 1.8; the generators under `tests/fixtures` record the source
+files and hashes they ran.
+
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated
 session queries use update time and ID as their cursor; paginated run queries
 order opaque IDs and do not establish creation chronology.

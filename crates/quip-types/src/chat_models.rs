@@ -38,6 +38,105 @@ impl ReasoningLevel {
     }
 }
 
+/// Pi's seven thinking levels, from least to most effort. Quip offers a
+/// subset as [`ReasoningLevel`]; [`PiThinkingLevel::clamp`] maps between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PiThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl PiThinkingLevel {
+    /// Every level in Pi's order.
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Pi's spelling only: names are lowercase and case-sensitive.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == text)
+    }
+
+    /// The Quip level with the same name, if Quip has one.
+    pub const fn reasoning(self) -> Option<ReasoningLevel> {
+        match self {
+            Self::Off => Some(ReasoningLevel::Off),
+            Self::Low => Some(ReasoningLevel::Low),
+            Self::High => Some(ReasoningLevel::High),
+            Self::Xhigh => Some(ReasoningLevel::Xhigh),
+            Self::Minimal | Self::Medium | Self::Max => None,
+        }
+    }
+
+    /// The nearest level a model offers, as pi-ai's `clampThinkingLevel`:
+    /// the requested level, else the first offered level above it, else the
+    /// nearest below it. A model that offers no levels has no thinking
+    /// setting, so the result is `None`.
+    pub fn clamp(self, offered: &[ReasoningLevel]) -> Option<ReasoningLevel> {
+        let requested = self as usize;
+        let available = |level: &Self| level.reasoning().filter(|level| offered.contains(level));
+        Self::ALL[requested..]
+            .iter()
+            .find_map(available)
+            .or_else(|| Self::ALL[..requested].iter().rev().find_map(available))
+    }
+}
+
+impl From<ReasoningLevel> for PiThinkingLevel {
+    fn from(level: ReasoningLevel) -> Self {
+        match level {
+            ReasoningLevel::Off => Self::Off,
+            ReasoningLevel::Low => Self::Low,
+            ReasoningLevel::High => Self::High,
+            ReasoningLevel::Xhigh => Self::Xhigh,
+        }
+    }
+}
+
+impl std::fmt::Display for PiThinkingLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Pi's diagnostic for a thinking level it does not know.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Invalid thinking level \"{0}\". Valid values: off, minimal, low, medium, high, xhigh, max"
+)]
+pub struct InvalidThinkingLevel(pub String);
+
+impl std::str::FromStr for PiThinkingLevel {
+    type Err = InvalidThinkingLevel;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or_else(|| InvalidThinkingLevel(text.to_owned()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
     pub temperature: f64,
@@ -59,12 +158,23 @@ pub struct ChatModelPreferences {
     pub scoped_models: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatModel {
     pub id: String,
     pub name: String,
     pub provider: String,
     pub thinking_levels: Vec<ReasoningLevel>,
+    /// The largest context a chat on this model can use: the daemon's
+    /// effective ceiling, which a per-chat ceiling can only lower. Zero from
+    /// daemons older than this field.
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// The most output tokens one request may ask for. Zero from older daemons.
+    #[serde(default)]
+    pub output_tokens: u32,
+    /// Whether the model accepts image input. False from older daemons.
+    #[serde(default)]
+    pub images: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +265,49 @@ mod tests {
         assert!(state.context_reason.is_empty());
         assert!(state.context_hint.is_empty());
         assert_eq!(state.default_thinking, None);
+    }
+
+    #[test]
+    fn model_limits_are_optional_in_both_directions() {
+        // A daemon from before the limits sends models without them.
+        let older: ChatModel = serde_json::from_value(serde_json::json!({
+            "id": "local-qwen4",
+            "name": "Qwen4",
+            "provider": "oMLX",
+            "thinking_levels": ["off", "high"],
+        }))
+        .unwrap();
+        assert_eq!(
+            older,
+            ChatModel {
+                id: "local-qwen4".into(),
+                name: "Qwen4".into(),
+                provider: "oMLX".into(),
+                thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::High],
+                ..ChatModel::default()
+            }
+        );
+        // A client from before them ignores the new keys, as this struct
+        // without them shows.
+        #[derive(Deserialize)]
+        struct BeforeLimits {
+            id: String,
+            thinking_levels: Vec<ReasoningLevel>,
+        }
+        let current = ChatModel {
+            context_tokens: 262_144,
+            output_tokens: 32_768,
+            images: true,
+            ..older
+        };
+        let wire = serde_json::to_value(&current).unwrap();
+        assert_eq!(wire["context_tokens"], 262_144);
+        assert_eq!(wire["output_tokens"], 32_768);
+        assert_eq!(wire["images"], true);
+        let decoded: BeforeLimits = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.id, "local-qwen4");
+        assert_eq!(decoded.thinking_levels.len(), 2);
+        assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), current);
     }
 
     #[test]

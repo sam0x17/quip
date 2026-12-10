@@ -26,6 +26,7 @@ pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel
         } else {
             Vec::new()
         },
+        ..ChatModel::default()
     }
 }
 

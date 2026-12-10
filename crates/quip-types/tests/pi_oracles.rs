@@ -1,0 +1,136 @@
+//! The fuzzy matcher and thinking-level clamp against outputs captured from
+//! Pi 1.8. The fixtures' generators sit next to them and name the source
+//! files and hashes they ran.
+
+use quip_types::{
+    InvalidThinkingLevel, PiThinkingLevel, ReasoningLevel,
+    fuzzy::{fuzzy_filter, fuzzy_match},
+};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct FuzzyFixture {
+    source: Source,
+    matches: Vec<MatchCase>,
+    filters: Vec<FilterCase>,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    version: String,
+}
+
+#[derive(Deserialize)]
+struct MatchCase {
+    query: String,
+    text: String,
+    matches: bool,
+    bits: String,
+}
+
+#[derive(Deserialize)]
+struct FilterCase {
+    query: String,
+    items: Vec<String>,
+    expected: Vec<String>,
+}
+
+#[test]
+fn fuzzy_scores_are_bit_identical_to_pi() {
+    let fixture: FuzzyFixture =
+        serde_json::from_str(include_str!("fixtures/pi-fuzzy.json")).unwrap();
+    assert_eq!(fixture.source.version, "1.8.0");
+    assert!(fixture.matches.len() > 40);
+    for case in &fixture.matches {
+        let found = fuzzy_match(&case.query, &case.text);
+        let bits = u64::from_str_radix(&case.bits, 16).unwrap();
+        assert_eq!(
+            (found.matches, found.score.to_bits()),
+            (case.matches, bits),
+            "{:?} in {:?}: Quip scored {} where Pi scored {}",
+            case.query,
+            case.text,
+            found.score,
+            f64::from_bits(bits),
+        );
+    }
+}
+
+#[test]
+fn fuzzy_filters_keep_pi_order() {
+    let fixture: FuzzyFixture =
+        serde_json::from_str(include_str!("fixtures/pi-fuzzy.json")).unwrap();
+    for case in &fixture.filters {
+        let filtered = fuzzy_filter(case.items.clone(), &case.query, |item| item.clone());
+        assert_eq!(filtered, case.expected, "query {:?}", case.query);
+    }
+}
+
+#[derive(Deserialize)]
+struct ClampFixture {
+    source: Source,
+    cases: Vec<ClampCase>,
+}
+
+#[derive(Deserialize)]
+struct ClampCase {
+    levels: Vec<String>,
+    requested: String,
+    clamped: String,
+}
+
+fn reasoning(level: &str) -> ReasoningLevel {
+    serde_json::from_value(serde_json::Value::String(level.into())).unwrap()
+}
+
+#[test]
+fn thinking_levels_clamp_upward_first_then_downward_as_pi_does() {
+    let fixture: ClampFixture =
+        serde_json::from_str(include_str!("fixtures/pi-thinking-clamp.json")).unwrap();
+    assert_eq!(fixture.source.version, "1.8.0");
+    // Every subset of Quip's four levels, and Pi's model without reasoning.
+    assert_eq!(fixture.cases.len(), 7 * 17);
+    for case in &fixture.cases {
+        let offered: Vec<ReasoningLevel> =
+            case.levels.iter().map(|level| reasoning(level)).collect();
+        let requested = PiThinkingLevel::parse(&case.requested).unwrap();
+        // Pi answers "off" for a model with no levels at all; such a Quip
+        // model has no thinking setting.
+        let expected = Some(reasoning(&case.clamped)).filter(|level| offered.contains(level));
+        assert_eq!(
+            requested.clamp(&offered),
+            expected,
+            "{} over {:?}",
+            case.requested,
+            case.levels
+        );
+    }
+}
+
+#[test]
+fn thinking_levels_parse_only_pi_spellings() {
+    for level in PiThinkingLevel::ALL {
+        assert_eq!(PiThinkingLevel::parse(level.as_str()), Some(level));
+        assert_eq!(level.as_str().parse(), Ok(level));
+        assert_eq!(level.to_string(), level.as_str());
+    }
+    for invalid in ["HIGH", "High", " high", "medium-high", "", "none"] {
+        assert_eq!(PiThinkingLevel::parse(invalid), None);
+    }
+    assert_eq!(
+        "bogus".parse::<PiThinkingLevel>().unwrap_err().to_string(),
+        r#"Invalid thinking level "bogus". Valid values: off, minimal, low, medium, high, xhigh, max"#
+    );
+    assert_eq!(
+        "x".parse::<PiThinkingLevel>(),
+        Err(InvalidThinkingLevel("x".into()))
+    );
+    for level in [
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::High,
+        ReasoningLevel::Xhigh,
+    ] {
+        assert_eq!(PiThinkingLevel::from(level).reasoning(), Some(level));
+    }
+}

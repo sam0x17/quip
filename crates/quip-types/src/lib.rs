@@ -7,6 +7,7 @@ mod agent;
 mod appearance;
 mod chat_models;
 mod command;
+pub mod fuzzy;
 mod goal;
 mod ids;
 mod journal;
