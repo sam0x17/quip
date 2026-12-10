@@ -427,6 +427,21 @@ fn statuses_follow_class_mode_and_qualification() {
     // A metric with no samples fails its budget.
     let empty = Measurement::from_samples("ipc.attach_requests", "requests", &[], Some(16.0));
     assert_eq!(empty.judge(Mode::Smoke, true), Status::Fail);
+
+    // Live runs are reported only, over budget or not.
+    let slow = Measurement::from_samples("attach.resume_direct", "ms", &[600.0; 30], Some(500.0));
+    assert_eq!(slow.judge(Mode::Full, true), Status::Fail);
+    assert_eq!(slow.judge(Mode::Live, true), Status::Info);
+    assert_eq!(empty.judge(Mode::Live, true), Status::Info);
+    report.mode = Mode::Live;
+    report.settle();
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|result| result.status == Status::Info)
+    );
+    assert!(report.failures().is_empty());
 }
 
 #[test]

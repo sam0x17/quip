@@ -46,7 +46,8 @@ pub enum Mode {
     Full,
     /// CI: debug builds, deterministic gates only.
     Smoke,
-    /// A real engine behind the recording proxy.
+    /// A real engine behind the recording proxy; reported only, never
+    /// gated.
     Live,
 }
 
@@ -427,7 +428,7 @@ impl Measurement {
     /// The status this result has in a run of `mode`.
     pub fn judge(&self, mode: Mode, qualified: bool) -> Status {
         let class = self.class();
-        if class == MetricClass::Informational {
+        if class == MetricClass::Informational || mode == Mode::Live {
             return Status::Info;
         }
         if class.needs_qualification() {

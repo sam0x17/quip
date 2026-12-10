@@ -261,8 +261,8 @@ Each result's class comes from the first segment of its ID:
 | Informational | anything else, such as `stream.*` | none | no | no |
 
 A result's status is `pass` or `fail` against its budget, `info` when it has
-no budget or is not gated in this mode, and `unqualified` for a timing,
-footprint or CPU result of an unqualified run. A timed-out sample makes the
+no budget or is not gated in this mode (a live run gates nothing), and
+`unqualified` for a timing, footprint or CPU result of an unqualified run. A timed-out sample makes the
 gated statistic infinite, so it fails.
 
 A run is compared with a baseline only when it is a qualified full run and its
