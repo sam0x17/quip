@@ -283,9 +283,8 @@ impl App {
         let max_visible_lines = (height.saturating_mul(3) / 10)
             .max(5)
             .min(height.saturating_sub(5).max(1));
-        let view = self
-            .editor
-            .display(width.saturating_sub(1).max(1), max_visible_lines);
+        let columns = EditorColumns::new(width, self.preferences.ui.editor_padding_x);
+        let view = self.editor.display(columns.layout, max_visible_lines);
         let working = self
             .run
             .as_ref()
@@ -321,11 +320,23 @@ impl App {
         }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
-        dock.extend(view.lines.into_iter().map(Line::raw));
+        let indent = " ".repeat(usize::from(columns.padding));
+        dock.extend(
+            view.lines
+                .into_iter()
+                .map(|line| Line::raw(format!("{indent}{line}"))),
+        );
         dock.push(rule(width, self.border_style()));
-        dock.extend(self.completion_rows(width, role("accent"), role("muted")));
+        dock.extend(
+            self.completion_rows(columns.content, role("accent"), role("muted"))
+                .into_iter()
+                .map(|line| indent_line(line, &indent)),
+        );
 
-        let cursor = Some((view.cursor.0, view.cursor.1.saturating_add(editor_row)));
+        let cursor = Some((
+            view.cursor.0.saturating_add(columns.padding),
+            view.cursor.1.saturating_add(editor_row),
+        ));
         dock.extend(self.footer(width));
         Surface {
             document,
@@ -1003,6 +1014,51 @@ fn jump_button(
     buffer.set_stringn(column, row, &text, usize::from(end - column), style);
     Some((row, column..end))
 }
+/// The editor's columns at a terminal width, as Pi's `Editor.render` lays
+/// them out: `[ui].editor_padding_x` blank columns on each side, at most
+/// half the width less one. Without padding, the last column is kept for
+/// the cursor; with padding, the cursor may stand in the right padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditorColumns {
+    padding: u16,
+    /// The text and completion menu between the padding.
+    content: u16,
+    /// Where the text wraps.
+    layout: u16,
+}
+
+impl EditorColumns {
+    fn new(width: u16, padding: u8) -> Self {
+        let padding = u16::from(padding).min(width.saturating_sub(1) / 2);
+        let content = width.saturating_sub(padding * 2).max(1);
+        let layout = if padding == 0 {
+            content.saturating_sub(1).max(1)
+        } else {
+            content
+        };
+        Self {
+            padding,
+            content,
+            layout,
+        }
+    }
+}
+
+/// `line` after `indent`, which keeps the line's own style off the indent.
+fn indent_line(line: Line<'static>, indent: &str) -> Line<'static> {
+    if indent.is_empty() {
+        return line;
+    }
+    let style = line.style;
+    let mut spans = vec![Span::raw(indent.to_owned())];
+    spans.extend(
+        line.spans
+            .into_iter()
+            .map(|span| Span::styled(span.content, style.patch(span.style))),
+    );
+    Line::from(spans)
+}
+
 fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'static>>) {
     for (row, line) in lines.into_iter().enumerate() {
         frame.render_widget(
@@ -1481,5 +1537,64 @@ mod header_tests {
                 .iter()
                 .any(|line| line.to_string().contains(&version))
         );
+    }
+}
+
+#[cfg(test)]
+mod editor_padding_tests {
+    use super::*;
+
+    #[test]
+    fn editor_columns_follow_pi_padding_rules() {
+        let columns = |width, padding| {
+            let EditorColumns {
+                padding,
+                content,
+                layout,
+            } = EditorColumns::new(width, padding);
+            (padding, content, layout)
+        };
+        // Without padding the last column holds the cursor, as before.
+        assert_eq!(columns(80, 0), (0, 80, 79));
+        assert_eq!(columns(80, 3), (3, 74, 74));
+        // Padding takes at most half the width less one column.
+        assert_eq!(columns(5, 3), (2, 1, 1));
+        assert_eq!(columns(4, 3), (1, 2, 2));
+        assert_eq!(columns(1, 3), (0, 1, 1));
+        assert_eq!(columns(0, 0), (0, 1, 1));
+    }
+
+    #[test]
+    fn editor_padding_indents_the_draft_its_cursor_and_the_menu() {
+        let mut app = crate::app::tests::attached();
+        app.status.clear();
+        app.preferences.ui.editor_padding_x = 2;
+        let text = "x".repeat(37);
+        app.editor.set_text(&text).unwrap();
+        let surface = app.surface(40, 30);
+        // A blank row and the border precede the editor.
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], format!("  {}", "x".repeat(36)));
+        assert_eq!(rows[3], "  x");
+        assert_eq!(surface.cursor, Some((3, 3)));
+        assert!(rows[4].starts_with('─'));
+
+        app.editor.set_text("/").unwrap();
+        app.refresh_completion();
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(surface.cursor, Some((3, 2)));
+        assert!(rows[4].starts_with("  → settings"), "{rows:?}");
+        assert!(rows[5].starts_with("    model"), "{rows:?}");
+        // The selected row's accent stays off the padding.
+        assert_eq!(surface.dock[4].spans[0].style, Style::default());
+        assert_eq!(surface.dock[4].spans[1].style, role("accent"));
+
+        app.preferences.ui.editor_padding_x = 0;
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], "/");
+        assert!(rows[4].starts_with("→ settings"), "{rows:?}");
+        assert_eq!(surface.cursor, Some((1, 2)));
     }
 }
