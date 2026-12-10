@@ -9,7 +9,7 @@ use crate::{
 };
 use clap::Args;
 use quip_runtime::{
-    Client, RuntimePaths,
+    RuntimePaths,
     interchange_client::{
         EnvView, ExternalAgent, ExternalExportError, ExternalExportOptions,
         ExternalExportRequestOptions, ProcessSpawner, ResolvedExport, WrittenExport,
@@ -41,7 +41,8 @@ is changed. It prints the command that resumes the session; Quip never runs it.
 Exit codes for --to: 0 written (or the identical file was already there), 1 an
 error, such as another file with the same name, 2 usage, 3 the target cannot be
 used or the chat cannot be exported, 6 confirmation needed without a terminal
-(pass --yes, or --dry-run to preview), 7 store or chat not found.";
+(pass --yes, or --dry-run to preview), 7 store or chat not found, 8 no daemon
+is running.";
 
 #[derive(Args, Clone, Debug, PartialEq)]
 pub struct ExportArgs {
@@ -115,7 +116,7 @@ fn export_error(error: ExternalExportError) -> Box<dyn Error> {
 
 pub async fn run(paths: &RuntimePaths, args: ExportArgs) -> Result<(), Box<dyn Error>> {
     let Some(to) = args.to else {
-        let mut client = Client::connect(paths).await?;
+        let mut client = crate::exit::connect(paths).await?;
         let (path, format) = export_destination(args.id, args.path, args.format);
         let exported = quip_runtime::export_session(&mut client, args.id, format, &path).await?;
         println!(
@@ -173,7 +174,7 @@ pub async fn run(paths: &RuntimePaths, args: ExportArgs) -> Result<(), Box<dyn E
         created_at: quip_runtime::now_ms(),
         from_chat,
     };
-    let mut client = Client::connect(paths).await?;
+    let mut client = crate::exit::connect(paths).await?;
     let prepared = prepare_external_export(&mut client, &resolved, request, args.dry_run)
         .await
         .map_err(export_error)?;

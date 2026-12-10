@@ -211,14 +211,15 @@ step that is still running.
 | Code | `session external list` | `session import --from` | `session export --to` |
 | --- | --- | --- | --- |
 | 0 | listed (possibly nothing) | imported, or previewed | written, or previewed, or the identical file was already there |
-| 1 | error | error, such as no daemon | error, such as another file with the same name |
+| 1 | error | error | error, such as another file with the same name |
 | 2 | usage | usage | usage |
 | 3 | | refused: a limit, a chat window too small to fit into, or the recorded folder does not match | the target cannot be used: provider not configured, legacy Codex profile, window too small, ephemeral chat |
 | 6 | | confirmation needed without a terminal | confirmation needed without a terminal |
 | 7 | store not found | store, session or file not found | store or chat not found |
+| 8 | | no daemon is running | no daemon is running |
 
-Codes 8 (unreachable) and 9 (credentials rejected) are reserved for these
-commands and for external providers; none of the three uses them yet.
+Listing reads the stores itself and needs no daemon. Code 9 (credentials
+rejected) is reserved for external providers.
 
 ## Seeing the result yourself
 

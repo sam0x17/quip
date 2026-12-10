@@ -1,13 +1,15 @@
 //! The CLI-wide exit codes, shared by every command.
 //!
 //! Print mode keeps its own meanings for 2 to 5 (paused, blocked,
-//! interrupted, cancelled); 3 means blocked or unusable everywhere.
+//! interrupted, cancelled); 3 means blocked or unusable everywhere. Every
+//! command that needs a running daemon exits 8 (`Unreachable`) when none
+//! answers.
 
 use crate::print::PrintExitError;
-use std::{error::Error, fmt};
+use quip_runtime::{Client, RuntimeError, RuntimePaths};
+use std::{error::Error, fmt, io};
 
-/// Process exit codes. `ChoiceNeeded`, `Unreachable` and `AuthRejected`
-/// are reserved for interchange import and export and for external providers.
+/// Process exit codes. `AuthRejected` is reserved for external providers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum ExitCode {
@@ -97,10 +99,37 @@ impl fmt::Display for CliExit {
 
 impl Error for CliExit {}
 
+/// What a command that needs the daemon reports when none is running.
+pub const NO_DAEMON: &str =
+    "quip daemon is unavailable; start `quip daemon run --endpoint <chat-completions-url>` first";
+
+/// Whether connecting failed because no daemon listens at the socket.
+pub fn is_no_daemon(error: &RuntimeError) -> bool {
+    matches!(error, RuntimeError::Io(error)
+        if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
+}
+
+/// A connection error as a command reports it: no daemon listening exits 8.
+pub fn connect_error(error: RuntimeError) -> Box<dyn Error> {
+    if is_no_daemon(&error) {
+        Box::new(CliExit::new(ExitCode::Unreachable, NO_DAEMON))
+    } else {
+        Box::new(error)
+    }
+}
+
+/// Connects to the running daemon; with none listening, the error exits 8.
+pub async fn connect(paths: &RuntimePaths) -> Result<Client, Box<dyn Error>> {
+    Client::connect(paths).await.map_err(connect_error)
+}
+
 /// The exit code for an error returned from a command.
 pub fn code_for(error: &(dyn Error + 'static)) -> ExitCode {
     if let Some(exit) = error.downcast_ref::<CliExit>() {
         return exit.code();
+    }
+    if let Some(quip_tui::TuiError::Unreachable(_)) = error.downcast_ref::<quip_tui::TuiError>() {
+        return ExitCode::Unreachable;
     }
     if let Some(print) = error.downcast_ref::<PrintExitError>() {
         return print.exit_code();
@@ -156,6 +185,24 @@ mod tests {
                 "{state:?} {user_interrupt}"
             );
         }
+    }
+
+    #[test]
+    fn no_daemon_exits_8_and_other_connection_errors_exit_1() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused] {
+            let error = connect_error(RuntimeError::Io(kind.into()));
+            assert_eq!(code_for(error.as_ref()), ExitCode::Unreachable);
+            assert_eq!(error.to_string(), NO_DAEMON);
+        }
+        let denied = connect_error(RuntimeError::Io(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(code_for(denied.as_ref()), ExitCode::Error);
+        let foreign = connect_error(RuntimeError::ForeignPeer);
+        assert_eq!(code_for(foreign.as_ref()), ExitCode::Error);
+        // A file that is missing is not a missing daemon.
+        let missing: Box<dyn Error> = Box::new(RuntimeError::Io(io::ErrorKind::NotFound.into()));
+        assert_eq!(code_for(missing.as_ref()), ExitCode::Error);
+        let chat: Box<dyn Error> = Box::new(quip_tui::TuiError::Unreachable("gone".into()));
+        assert_eq!(code_for(chat.as_ref()), ExitCode::Unreachable);
     }
 
     #[test]

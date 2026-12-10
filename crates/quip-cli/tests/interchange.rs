@@ -531,6 +531,7 @@ fn long_help_gives_examples_and_exit_codes_for_each_transfer_command() {
                 "3 refused",
                 "6 confirmation needed",
                 "7 store, session or file",
+                "8 no daemon",
             ][..],
         ),
         (
@@ -540,6 +541,7 @@ fn long_help_gives_examples_and_exit_codes_for_each_transfer_command() {
                 "3 the target cannot be",
                 "6 confirmation needed",
                 "7 store or chat",
+                "8 no daemon",
             ][..],
         ),
     ] {

@@ -1345,7 +1345,7 @@ user shell command.
 | 4, 5 | Print mode only: interrupted, cancelled. |
 | 6 | A choice is needed and there is no terminal or `--yes`. |
 | 7 | Not found: an external store, a session id, a chat or a file. |
-| 8 | Reserved: a provider endpoint or the daemon is unreachable. |
+| 8 | Unreachable: no daemon is running. |
 | 9 | Reserved: a provider rejected the credentials. |
 | 130 | This client received Ctrl-C. |
 
@@ -1681,12 +1681,14 @@ meanings for 2 to 5.
 | 4 / 5 | Print mode only: the run was interrupted / cancelled |
 | 6 | A choice is needed and there is no terminal or `--yes`; the message names the flag |
 | 7 | Not found: a Claude Code or Codex store, a session ID, or a file |
-| 8 | Unreachable: a provider endpoint or the daemon |
+| 8 | Unreachable: no daemon is running, or a provider endpoint did not answer |
 | 9 | A provider rejected the credentials |
 | 130 | This client received Ctrl-C |
 
 `crates/quip-cli/src/exit.rs` defines the table. A command picks a code by
-returning a `CliExit`; other errors exit 1.
+returning a `CliExit`; other errors exit 1. Every command that needs a running
+daemon, print mode and the interactive chat included, exits 8 when no daemon
+listens at the state directory's socket.
 
 Ctrl-C records a pause request for the accepted execution epoch and waits for
 cleanup. A second Ctrl-C detaches while cleanup remains owned by the daemon.

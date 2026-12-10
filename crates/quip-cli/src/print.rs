@@ -99,7 +99,7 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     options.prompt.validate_limits()?;
     let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut client = tokio::select! {
-        result = connect(&paths) => result?,
+        result = crate::exit::connect(&paths) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     let (session, ephemeral) = tokio::select! {
@@ -248,15 +248,6 @@ async fn apply_setup(
     .await
     .map_err(|_| "daemon request timed out while applying the model flags")??;
     Ok(())
-}
-
-pub(crate) async fn connect(paths: &RuntimePaths) -> Result<Client> {
-    Client::connect(paths).await.map_err(|error| match error {
-        RuntimeError::Io(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-            "quip daemon is unavailable; start `quip daemon run --endpoint <chat-completions-url>` first".into()
-        }
-        error => Box::new(error) as Box<dyn Error>,
-    })
 }
 
 async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResult> {
@@ -556,7 +547,7 @@ async fn connect_for_pause(
     paths: &RuntimePaths,
     private_scope: Option<SessionId>,
 ) -> Result<Client> {
-    let mut client = connect(paths).await?;
+    let mut client = crate::exit::connect(paths).await?;
     if let Some(id) = private_scope
         && !bind(&mut client, id).await?.1
     {

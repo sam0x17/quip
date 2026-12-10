@@ -54,15 +54,24 @@ pub(crate) async fn run(
     )
     .await
     .map_err(|_| {
-        TuiError::Message(
+        TuiError::Unreachable(
             "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
                 .into(),
         )
     })?
     .map_err(|error| {
-        TuiError::Message(format!(
-            "{error}; start quip daemon run --endpoint URL in another terminal"
-        ))
+        let message = format!("{error}; start quip daemon run --endpoint URL in another terminal");
+        match &error {
+            quip_runtime::RuntimeError::Io(io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                TuiError::Unreachable(message)
+            }
+            _ => TuiError::Message(message),
+        }
     })?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
@@ -1914,6 +1923,20 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+
+    /// A chat opened with no daemon listening fails before it touches the
+    /// terminal, with the error the CLI exits 8 for.
+    #[tokio::test]
+    async fn opening_a_chat_without_a_daemon_is_unreachable() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let error = crate::run(paths, crate::LaunchMode::Resume { session: None })
+            .await
+            .expect_err("no daemon is running");
+        assert!(matches!(error, TuiError::Unreachable(_)), "{error}");
+        assert!(error.to_string().contains("quip daemon run"), "{error}");
+    }
 
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {

@@ -69,6 +69,9 @@ pub enum TuiError {
     Runtime(#[from] quip_runtime::RuntimeError),
     #[error("{0}")]
     Message(String),
+    /// No daemon answered when the chat opened.
+    #[error("{0}")]
+    Unreachable(String),
 }
 
 impl From<quip_types::ProtocolError> for TuiError {

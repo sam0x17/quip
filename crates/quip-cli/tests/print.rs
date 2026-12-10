@@ -971,7 +971,7 @@ fn missing_daemon_reports_how_to_start_without_creating_directories() {
         .args(["--print", "task"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(8), "unreachable");
     assert!(output.stdout.is_empty());
     assert!(
         String::from_utf8(output.stderr)

@@ -614,7 +614,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             command: SessionAction::Import(args),
         } => import_cli::run(&paths, args).await?,
         action => {
-            let mut client = Client::connect(&paths).await?;
+            let mut client = exit::connect(&paths).await?;
             let request = match action {
                 #[cfg(target_os = "macos")]
                 Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
@@ -821,7 +821,7 @@ async fn prepare_chat_setup(
     setup: &ChatSetup,
 ) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
-        let mut client = print::connect(paths).await?;
+        let mut client = exit::connect(paths).await?;
         tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
             .await
             .map_err(|_| "the daemon did not list its models in time")??
@@ -942,7 +942,7 @@ async fn archive_session(
         SessionAction::Unarchive { json, .. } => (*json, true),
         _ => return Err("expected an archive or unarchive command".into()),
     };
-    let mut client = Client::connect(paths).await?;
+    let mut client = exit::connect(paths).await?;
     let request = session_action(command, paths, &mut client).await?;
     let result = client.request(request).await?;
     if json {
