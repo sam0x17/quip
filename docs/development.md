@@ -1663,8 +1663,9 @@ addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
 Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
-`/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
-`/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
+`/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/env`, `/older`,
+`/latest`, and `/quit`. `/run-resume` retries an unfinished turn after its
+blockers are resolved.
 During an active turn, Enter submits a steering message after the current
 response and tool group. Alt+Enter queues a follow-up for when the turn would
 otherwise finish. Alt+Up moves pending input back to the editor, with steering
@@ -1965,8 +1966,8 @@ so a directory that comes back (a volume mounted again) or a change committed
 while no daemon with a model ran lets the goal run too. Once a refresh or
 override has committed, its reply is the receipt: a goal the daemon cannot
 re-evaluate is reported on the daemon's standard error by its chat ID and the
-error kind only. The messages name the terminal client's `/env refresh`,
-which is still to come, and `quip session refresh-env`.
+error kind only. The messages name the terminal client's `/env refresh` and
+`quip session refresh-env`.
 
 ```sh
 quip session refresh-env CHAT_ID --dry-run       # names that would change
@@ -2007,6 +2008,44 @@ into another build, the command keeps the snapshot and exits 1 with the
 daemon's message, which says when `quip restart` helps. The command refuses to
 run where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it
 will mark the processes a chat's tools start.
+
+In the terminal client, `/env` shows the environment of the chat shown: the
+environment revision and how the chat got its snapshot (captured when the chat
+was created, bound on import, refreshed at a local time, or inherited from the
+chat whose ID starts with the eight characters shown, for an agent chat), the
+number of variables in the snapshot, the stored directory, the directory
+override when one is set, and how many variables this terminal adds, removes
+or sets to another value than the snapshot. It shows counts only, never a
+variable's name or value; the client reads the snapshot itself, and the
+comparison never reaches the daemon. A snapshot that
+is missing or cannot be read is named as such, with `Use /env refresh to
+capture this terminal's environment.`, and a chat without one says `Use /env
+refresh to bind this terminal's environment.`
+
+`/env refresh` binds the chat to the terminal's environment, as `quip session
+refresh-env CHAT_ID` does, with the agent chats that share its snapshot. The
+status is `Environment refreshed (revision N). It applies after the current
+turn.` while a response is being generated, which keeps its snapshot, and
+`It applies from the next turn.` otherwise, a paused turn included, with `Also
+updated K agent(s).` when agent chats followed. `/env refresh` keeps the chat's
+directory; `quip session refresh-env --cwd` moves it. A chat that another
+client changed meanwhile is read again and the refresh tried once more; a
+second change ends with `Chat changed; run /env refresh again.` A terminal
+whose `SHELL` is not an existing absolute file is refused with `This
+terminal's SHELL is not an existing absolute file; the environment was not
+refreshed.` Like `quip session refresh-env`, the client deletes the snapshot
+it captured only after a refusal that shows the change did not commit. A lost
+reply sends the same request again until an answer comes, and an internal
+error, or a retry that a daemon on another build cannot read, keeps the
+snapshot and says to check `/env` before refreshing again. In an ephemeral
+chat, whose environment stays in the daemon's memory, `/env` says so and
+`/env refresh` is refused with `Environment refresh is unavailable for
+ephemeral chats.` `/env` is a hidden built-in, like `/pause`: autocomplete
+does not offer it, and a prompt template or extension command named `env` is
+not available. `.local/verification/env-refresh.py` creates a chat from one
+environment, opens it from a terminal where a variable differs and checks
+`/env`, `/env refresh` and a `!` command before and after, with temporary
+directories and a loopback stub endpoint that no request reaches.
 
 The terminal client asks before it shows a chat whose stored directory no
 longer exists, as Pi does: for `quip resume ID` and `--session ID`, a chat
@@ -2068,7 +2107,7 @@ environment, such as an imported chat never bound, shows `This chat has no
 captured environment. Use /env refresh to bind this terminal's environment.`,
 and opening one whose snapshot file is gone shows `This chat's environment
 snapshot is missing. Use /env refresh to capture this terminal's
-environment.` Until `/env refresh` arrives, use `quip session refresh-env`.
+environment.`
 
 The footer path and its Git branch, `/session`'s Directory, path completion
 and the directory `/new` starts in follow the directory the chat runs in,
