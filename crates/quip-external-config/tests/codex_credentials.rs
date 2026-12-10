@@ -259,6 +259,38 @@ fn provider_tables_merge_key_by_key_over_the_layers_and_never_from_a_project() {
         credentials.names().collect::<Vec<_>>(),
         ["experimental_bearer_token"]
     );
+
+    // Each value names the layer it came from, not the highest layer that
+    // mentions the table.
+    let tree = Tree::new();
+    let token = Sentinel::new();
+    tree.file(
+        "/etc/codex/config.toml",
+        &format!(
+            "[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://system.example/v1\"\nexperimental_bearer_token = \"{}\"\n",
+            token.as_str()
+        ),
+    )
+    .file(
+        USER,
+        "model_provider = \"gw\"\n[model_providers.gw]\nhttp_headers = { \"X-User\" = \"u\" }\n",
+    );
+    let config = load(&tree, &view, None);
+    let resolved = resolve(&config, &view, CodexOverrides::default());
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        panic!("{:?}", resolved.verdict.code());
+    };
+    assert_eq!(
+        endpoint.base_url_source,
+        "base_url of model_providers.gw in /etc/codex/config.toml"
+    );
+    let bearer = endpoint.bearer.as_ref().unwrap();
+    assert!(bearer.secret.matches(token.as_str()));
+    assert_eq!(bearer.layer, "/etc/codex/config.toml");
+    assert_eq!(
+        bearer.label("gw"),
+        "experimental_bearer_token of model_providers.gw in /etc/codex/config.toml"
+    );
 }
 
 #[test]

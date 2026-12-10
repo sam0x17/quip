@@ -111,8 +111,10 @@ struct ProviderTable {
     /// Every key any layer set, and whether the value that wins is
     /// `ModelProviderInfo::default()`'s, for the built-in providers' rules.
     keys: BTreeMap<String, bool>,
-    /// The highest layer that defines the table.
-    file: Option<PathLabel>,
+    /// The layer whose `base_url` wins.
+    base_url_file: Option<PathLabel>,
+    /// The layer whose `experimental_bearer_token` wins.
+    bearer_file: Option<PathLabel>,
 }
 
 impl ProviderTable {
@@ -135,7 +137,8 @@ impl ProviderTable {
             &mut self.stream_idle_timeout_ms,
             upper.stream_idle_timeout_ms,
         );
-        take(&mut self.file, upper.file);
+        take(&mut self.base_url_file, upper.base_url_file);
+        take(&mut self.bearer_file, upper.bearer_file);
         self.auth |= upper.auth;
         self.aws |= upper.aws;
         self.gateway_oauth |= upper.gateway_oauth;
@@ -175,7 +178,8 @@ impl fmt::Debug for ProviderTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProviderTable")
             .field("keys", &self.keys)
-            .field("file", &self.file)
+            .field("base_url_file", &self.base_url_file)
+            .field("bearer_file", &self.bearer_file)
             .finish_non_exhaustive()
     }
 }
@@ -245,7 +249,8 @@ impl CodexConfig {
         for (visited, file, secrets) in files {
             if visited != VisitedFile::Requirements {
                 for (id, mut table) in secrets.tables {
-                    table.file = Some(file.clone());
+                    table.base_url_file = table.base_url.as_ref().map(|_| file.clone());
+                    table.bearer_file = table.bearer.as_ref().map(|_| file.clone());
                     tables.entry(id).or_default().merge(table);
                 }
                 if let Some(url) = secrets.openai_base_url {
@@ -935,7 +940,7 @@ fn verdict(
                 format!(
                     "base_url of model_providers.{shown} in {}",
                     table
-                        .file
+                        .base_url_file
                         .as_ref()
                         .map_or("Codex configuration", PathLabel::as_str)
                 ),
@@ -1253,7 +1258,7 @@ fn credential(
                 source: CredentialSource::BearerToken,
                 variable: "experimental_bearer_token".into(),
                 layer: table
-                    .file
+                    .bearer_file
                     .as_ref()
                     .map_or_else(|| "Codex configuration".into(), ToString::to_string),
             }));
