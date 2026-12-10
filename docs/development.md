@@ -938,6 +938,16 @@ A diff dropped from the cache is fetched again only when its edit is on
 screen, and once the window's diffs do not all fit, the rest of the window is
 no longer fetched ahead.
 
+In regular mode, a box that appears above the screen changes rows in
+scrollback, which takes a full render, and so would each diff arriving after
+it. So there Ctrl-O, and an appearance saved in `/settings` such as the `Pi
+1.8` preset, first fetch the diffs of the edits whose boxes they show, newest
+first and before any other, and change the transcript once they are in, or
+after two seconds at most. A second Ctrl-O while the first waits cancels it.
+Diffs that miss the two seconds show `Loading diff…` and appear together once
+all of them are in, so they take at most one more full render. Fullscreen has
+no scrollback to reprint and changes at once.
+
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
 the last assistant reply on the active branch, including its full stored text.
@@ -1397,11 +1407,14 @@ render) and then writes it. Tests in `crates/quip-tui/src/terminal/model.rs`
 and the baseline walk, which draws after every update and key as the run loop
 does, feed the written bytes to a small terminal with scrollback and check that
 it shows exactly the document, scrollback included, after each update (TX-16).
+Further tests check that Ctrl-O and the `Pi 1.8` preset each take one full
+render with the diff already shown, that late diffs take at most one more, and
+that a live row in scrollback holds still (TX-12).
 The cursor can climb only over the document rows still on the screen: at most
 one row less than the terminal's height, and fewer after the document shrinks,
 because the rows above it have scrolled into scrollback. A change above that
-window, such as Ctrl+O on a long chat or a diff arriving for an edit drawn
-earlier, and a new terminal width or height take Pi's full render, as in Pi's
+window, such as Ctrl+O on a long chat or a diff arriving late for an edit
+drawn earlier, and a new terminal width or height take Pi's full render, as in Pi's
 `doRender`: one synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that
 clears the screen, homes the cursor, clears the scrollback and prints the whole
 document. Clearing the document before a suspend only rewinds over the rows on

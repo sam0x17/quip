@@ -441,6 +441,11 @@ impl Transcript {
         }
     }
 
+    /// Which kinds of successful call fold into rows.
+    pub(crate) fn collapse(&self) -> Collapse {
+        self.collapse
+    }
+
     /// Set the display facts of the window's calls, by call ID.
     pub(crate) fn set_summaries(&mut self, summaries: &HashMap<String, ToolSummary>) {
         if self.summaries != *summaries {
@@ -471,19 +476,34 @@ impl Transcript {
     /// needs only its counts. The pieces of the last `rows` call are used
     /// while nothing has changed since.
     pub(crate) fn edits(&self) -> Vec<String> {
-        let grouped;
-        let pieces = if self.cached_width.is_some() {
-            &self.cache.last
+        if self.cached_width.is_some() {
+            self.edits_in(&self.cache.last)
         } else {
-            grouped = self.group();
-            &grouped
-        };
-        let index: HashMap<NodeId, usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| (entry.id, index))
-            .collect();
+            self.edits_in(&self.group())
+        }
+    }
+
+    /// The edits [`Transcript::edits`] would list with Ctrl+O at `tools`
+    /// and the switches of `collapse`, after a change of Ctrl+O cleared what
+    /// clicks set. Nothing drawn changes.
+    pub(crate) fn edits_with(&mut self, tools: bool, collapse: Collapse) -> Vec<String> {
+        let overrides = self.overrides.clone();
+        if tools != self.tools {
+            self.overrides
+                .retain(|item, _| matches!(item, Item::Thinking { .. }));
+        }
+        let saved = (
+            std::mem::replace(&mut self.tools, tools),
+            std::mem::replace(&mut self.collapse, collapse),
+        );
+        let edits = self.edits_in(&self.group());
+        (self.tools, self.collapse) = saved;
+        self.overrides = overrides;
+        edits
+    }
+
+    fn edits_in(&self, pieces: &[group::Piece]) -> Vec<String> {
+        let index = self.entry_index();
         let mut edits = Vec::new();
         for piece in pieces.iter().rev() {
             if let group::Piece::Box { call, .. } = piece

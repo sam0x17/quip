@@ -202,12 +202,13 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
+                    app.poll_prefetch();
                     app.sync_patches(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() || app.prefetch.is_some() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -221,6 +222,7 @@ pub(crate) async fn run(
                 }
                 dirty |= app.poll_settings(&actions);
                 dirty |= app.poll_flash();
+                dirty |= app.poll_prefetch();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
@@ -459,6 +461,8 @@ struct App {
     tool_summaries: HashMap<String, ToolSummary>,
     /// The window's edit patches.
     patches: patches::Patches,
+    /// A change waiting for the patches of the edits it shows.
+    prefetch: Option<patches::Prefetch>,
 }
 
 impl Default for App {
@@ -539,6 +543,7 @@ impl Default for App {
             view: render::TranscriptView::default(),
             tool_summaries: HashMap::new(),
             patches: Default::default(),
+            prefetch: None,
         }
     }
 }
@@ -591,7 +596,7 @@ impl App {
             let appearance = modal.changed_appearance();
             self.settings = None;
             if let Some(appearance) = appearance {
-                self.apply_appearance(appearance);
+                self.change_display(patches::Change::Appearance(appearance));
             }
             self.notice(safe_text(&outcome.message));
         }

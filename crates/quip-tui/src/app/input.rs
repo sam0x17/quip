@@ -1,6 +1,6 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search};
+use super::{Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
@@ -271,11 +271,12 @@ impl App {
                 );
             }
             KeyCode::Char('o') if control && !alt => {
-                self.tools = !self.tools;
-                self.transcript.set_visibility(self.thinking, self.tools);
-                let state = if self.tools { "expanded" } else { "collapsed" };
-                self.transcript
-                    .add_notice(format!("Tool output: {state}"), true);
+                // A second Ctrl+O while the first waits for patches leaves
+                // the transcript as it is.
+                match self.prefetch.as_ref().map(|prefetch| prefetch.change) {
+                    Some(Change::Tools(_)) => self.prefetch = None,
+                    _ => self.change_display(Change::Tools(!self.tools)),
+                }
             }
             KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
             KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),

@@ -1,5 +1,3 @@
-  ⣠⣤⣤⣤⣤⣄⡀
- ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
  ⣿⣿  ⢤⣤⣌⠻⡇   escape to interrupt
  ⠻⢿⣷⣶⣶⣿⣿⣷⡀    ctrl+c to clear
    ⠉⠉⠉⠉⠉⠛⠛⠂   ctrl+c twice to exit
@@ -125,6 +123,8 @@
 
 
  edit src/calc.py
+
+ Loading diff…
 
 
  Adding edge-case tests.

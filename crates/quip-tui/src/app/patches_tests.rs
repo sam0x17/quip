@@ -450,3 +450,111 @@ fn edits_on_change_rows_ask_for_no_patch_until_they_show_their_box() {
             .collect::<Vec<_>>()
     );
 }
+
+/// TX-12/TX-16 (design 3.13): in regular mode, Ctrl+O waits at most two
+/// seconds for the patches of the boxes it shows. Patches that miss the
+/// deadline show `Loading diff…` and are held until all of them are in, so
+/// they take at most one more full reprint, however they arrive. After
+/// every draw the terminal shows the document.
+#[test]
+fn late_patches_take_at_most_one_more_reprint_in_regular_mode() {
+    use crate::{
+        app::render::Clock,
+        terminal::{InlinePlan, model::Replay},
+    };
+    let (width, height) = (80, 24);
+    let mut app = attached();
+    app.clock = Clock::Fixed {
+        since_start: Duration::ZERO,
+        now_ms: 0,
+    };
+    let (actions, mut received) = mpsc::channel(64);
+    // The oldest edits' boxes are above the screen.
+    let summaries = edits(&mut app, 20);
+    let ids: Vec<ToolInvocationId> = summaries.iter().map(|summary| summary.tool_id).collect();
+    let mut replay = Replay::new(width, height);
+    let mut fulls = 0;
+    let mut draw = |app: &mut App, fulls: &mut usize| {
+        app.poll_prefetch();
+        let lines = app.inline_document(width, height);
+        let plan = replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        app.sync_patches(&actions);
+        *fulls += usize::from(plan == InlinePlan::Full);
+        lines
+            .iter()
+            .filter(|line| line.to_string().contains("Loading diff"))
+            .count()
+    };
+    let answer = |app: &mut App, tool_id, serial| {
+        app.update(Update::ToolPatch {
+            tool_id,
+            view: Some(Arc::new(DiffView::new(PATCH, false, None, None))),
+            serial,
+        });
+        app.poll_prefetch();
+        app.sync_patches(&actions);
+    };
+    draw(&mut app, &mut fulls);
+    sent(&mut received);
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('o'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        &actions,
+    );
+    assert_eq!(draw(&mut app, &mut fulls), 0, "nothing changes yet");
+    // The waiting change's patches are asked for first, newest first.
+    let lists = sent(&mut received);
+    let newest: Vec<_> = ids.iter().rev().copied().collect();
+    assert_eq!(lists.last(), Some(&newest), "{lists:?}");
+    answer(&mut app, ids[19], 1);
+    answer(&mut app, ids[18], 2);
+    assert!(app.prefetch.is_some(), "the change waits for the rest");
+    app.clock = Clock::Fixed {
+        since_start: PREFETCH_DEADLINE + Duration::from_millis(100),
+        now_ms: 0,
+    };
+    assert_eq!(draw(&mut app, &mut fulls), 18);
+    assert!(app.prefetch.is_none());
+    assert_eq!(fulls, 1, "the change itself");
+
+    // A late patch shows nothing yet; the last of them shows them all.
+    answer(&mut app, ids[0], 3);
+    assert_eq!(draw(&mut app, &mut fulls), 18);
+    assert_eq!(fulls, 1);
+    for (serial, &tool_id) in ids[1..18].iter().enumerate() {
+        answer(&mut app, tool_id, 4 + serial as u64);
+        if serial % 5 == 0 {
+            draw(&mut app, &mut fulls);
+        }
+    }
+    assert_eq!(draw(&mut app, &mut fulls), 0);
+    assert_eq!(fulls, 2, "one more for the late patches");
+    draw(&mut app, &mut fulls);
+    assert_eq!(fulls, 2);
+}
+
+/// In fullscreen there is no scrollback to reprint, so Ctrl+O shows its
+/// boxes at once, each with `Loading diff…` until its patch arrives.
+#[test]
+fn fullscreen_ctrl_o_does_not_wait_for_patches() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, _received) = mpsc::channel(16);
+    edits(&mut app, 2);
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('o'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        &actions,
+    );
+    assert!(app.prefetch.is_none());
+    let screen = draw(&mut app, 80, 24);
+    assert!(screen.contains("Loading diff"), "{screen}");
+}

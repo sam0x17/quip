@@ -242,14 +242,17 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
         (self.visit)(Visit::Screen(name), &mut self.app);
     }
 
-    /// The run loop draws, then asks for the patches the frame needs.
+    /// The run loop makes a change whose patches are in, draws, then asks
+    /// for the patches the frame needs.
     fn step(&mut self) {
+        self.app.poll_prefetch();
         (self.visit)(Visit::Step, &mut self.app);
         self.app.sync_patches(&self.actions);
     }
 
     fn update(&mut self, update: Update) {
         self.app.update(update);
+        self.app.poll_prefetch();
         self.app.sync_patches(&self.actions);
         self.step();
     }

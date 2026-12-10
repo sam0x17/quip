@@ -15,6 +15,7 @@
 //! the edit recorded, which the Ctrl+O screens fetch.
 
 use super::{super::*, Goldens};
+use crate::app::patches::Change;
 use crate::{
     app::render::Clock,
     palette::TestPalette,
@@ -586,4 +587,122 @@ fn regular_mode_keeps_a_live_row_in_scrollback_still() {
         assert_ne!(plan, InlinePlan::Full, "at {millis} ms");
         assert_eq!(still, pushed, "at {millis} ms");
     }
+}
+
+/// TX-12 (design 3.13): in regular mode, Ctrl+O first fetches the patch of
+/// the edit whose box it shows, then changes the transcript once. The edit
+/// is above the screen, so the change takes one full reprint, which already
+/// shows the diff; without the wait, the patch arriving would take a
+/// second. A second Ctrl+O while the first waits leaves everything as it
+/// is, and one that folds the boxes again waits for nothing.
+#[test]
+fn regular_mode_ctrl_o_waits_for_the_diff_and_reprints_once() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let mut app = attached(TURN);
+    app.fullscreen = false;
+    let (actions, mut asked) = mpsc::channel(16);
+    let mut replay = Replay::new(width, height);
+    // As the run loop does: make a change that is ready, draw, then ask
+    // for the patches the frame needs.
+    let mut draw = |app: &mut App| {
+        app.poll_prefetch();
+        let lines = app.inline_document(width, height);
+        let plan = replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        app.sync_patches(&actions);
+        let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        (plan, text)
+    };
+    let shows = |text: &[String], what: &str| text.iter().any(|row| row.contains(what));
+    let (_, compact) = draw(&mut app);
+
+    control(&mut app, &actions, 'o');
+    let (plan, text) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(text, compact, "nothing changes while the patch is fetched");
+    control(&mut app, &actions, 'o');
+    assert!(
+        app.prefetch.is_none(),
+        "the second Ctrl+O cancels the first"
+    );
+    let (plan, text) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(text, compact);
+
+    control(&mut app, &actions, 'o');
+    draw(&mut app);
+    serve_patches(&mut app, &actions, &mut asked);
+    let (plan, text) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Full);
+    assert!(shows(&text, " -23     # BUG"), "{text:#?}");
+    assert!(!shows(&text, "Loading diff"), "{text:#?}");
+    assert!(shows(&text, " Tool output: expanded"));
+    let (plan, _) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Unchanged);
+
+    // Folding needs no patch, so it is made at once.
+    control(&mut app, &actions, 'o');
+    assert!(app.prefetch.is_none());
+    let (plan, text) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Full);
+    assert!(shows(&text, " Tool output: collapsed"));
+    assert!(!shows(&text, "# BUG"));
+    let (plan, _) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Unchanged);
+
+    // The `Pi 1.8` preset, saved in the settings, shows the edit's box with
+    // its diff, whose patch is in the cache: one reprint, at once.
+    app.change_display(Change::Appearance(Appearance::pi()));
+    assert!(app.prefetch.is_none());
+    let (plan, text) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Full);
+    assert!(shows(&text, " -23     # BUG"), "{text:#?}");
+    assert!(!shows(&text, "Loading diff"));
+}
+
+/// The `Pi 1.8` preset saved in regular mode waits for the edit's patch
+/// as Ctrl+O does, then reprints once with the diff (TX-12).
+#[test]
+fn regular_mode_preset_waits_for_the_diff_and_reprints_once() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let mut app = attached(TURN);
+    app.fullscreen = false;
+    let (actions, mut asked) = mpsc::channel(16);
+    let mut replay = Replay::new(width, height);
+    let mut fulls = 0;
+    let mut draw = |app: &mut App| {
+        app.poll_prefetch();
+        let lines = app.inline_document(width, height);
+        let plan = replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        app.sync_patches(&actions);
+        fulls += usize::from(plan == InlinePlan::Full);
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+    let compact = draw(&mut app);
+    app.change_display(Change::Appearance(Appearance::pi()));
+    assert!(app.prefetch.is_some());
+    assert_eq!(draw(&mut app), compact);
+    serve_patches(&mut app, &actions, &mut asked);
+    let text = draw(&mut app);
+    draw(&mut app);
+    assert_eq!(fulls, 1);
+    assert!(
+        text.iter().any(|row| row.contains(" -23     # BUG")),
+        "{text:#?}"
+    );
+    assert!(!text.iter().any(|row| row.contains("Loading diff")));
+    // Pi shows thinking.
+    assert!(!text.iter().any(|row| row.contains("Thinking...")));
 }

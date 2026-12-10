@@ -542,7 +542,7 @@ impl Transcript {
         }
     }
 
-    fn entry_index(&self) -> HashMap<NodeId, usize> {
+    pub(super) fn entry_index(&self) -> HashMap<NodeId, usize> {
         self.entries
             .iter()
             .enumerate()
