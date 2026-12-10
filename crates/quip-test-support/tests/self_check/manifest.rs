@@ -2,94 +2,74 @@
 //! build and development trees may not contain the store, agent, model or
 //! tool crates (the TUI boundary check in `.github/workflows/checks.yml`).
 
-const MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+use serde_json::Value;
+use std::{env, process::Command};
 
 /// Quip crates that the base features may depend on.
 const BASE_QUIP_DEPENDENCIES: &[&str] = &["quip-types"];
 
-#[derive(Debug)]
-struct Dependency {
-    section: String,
-    name: String,
-    optional: bool,
-}
-
-/// Reads the dependency tables of this package's manifest. The manifest keeps
-/// one dependency per line; anything else in a dependency table fails loudly
-/// instead of being skipped.
-fn dependencies() -> (Vec<Dependency>, Vec<String>) {
-    let mut section = String::new();
-    let mut dependencies = Vec::new();
-    let mut default_features = Vec::new();
-    for line in MANIFEST.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            section = line.to_owned();
-            continue;
-        }
-        let in_dependencies = section.ends_with("dependencies]");
-        if section == "[features]" && line.starts_with("default") {
-            let (_, value) = line.split_once('=').expect("default feature list");
-            default_features = value
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split(',')
-                .map(|feature| feature.trim().trim_matches('"').to_owned())
-                .filter(|feature| !feature.is_empty())
-                .collect();
-        }
-        if !in_dependencies {
-            continue;
-        }
-        let name: String = line
-            .chars()
-            .take_while(|character| character.is_ascii_alphanumeric() || "-_".contains(*character))
-            .collect();
-        let rest = &line[name.len()..];
-        assert!(
-            !name.is_empty() && (rest.starts_with(" =") || rest.starts_with(".workspace")),
-            "unrecognized dependency line in {section}: {line:?}"
-        );
-        dependencies.push(Dependency {
-            section: section.clone(),
-            name,
-            optional: line.contains("optional = true"),
-        });
-    }
-    (dependencies, default_features)
+/// This package as Cargo reads its manifest. Cargo resolves every way of
+/// declaring a dependency (inline, dotted and target tables, renames), so
+/// none of them can slip past the check.
+fn package() -> Value {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+        ])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value = serde_json::from_slice(&output.stdout).expect("cargo metadata JSON");
+    metadata["packages"]
+        .as_array()
+        .expect("metadata packages")
+        .iter()
+        .find(|package| package["name"] == env!("CARGO_PKG_NAME"))
+        .cloned()
+        .expect("this package in the workspace metadata")
 }
 
 #[test]
 fn base_features_depend_on_no_quip_crate_beyond_quip_types() {
-    let (dependencies, default_features) = dependencies();
+    let package = package();
+    let default = &package["features"]["default"];
     assert!(
-        default_features.is_empty(),
-        "the default feature set must stay empty: {default_features:?}"
+        default.as_array().is_none_or(Vec::is_empty),
+        "the default feature set must stay empty: {default}"
     );
+    let dependencies = package["dependencies"]
+        .as_array()
+        .expect("package dependencies");
     assert!(
         dependencies
             .iter()
-            .any(|dependency| dependency.section == "[dependencies]"),
-        "no normal dependencies were read; the manifest parser is out of date"
+            .any(|dependency| dependency["kind"].is_null()),
+        "no normal dependencies were read: {dependencies:?}"
     );
-    for dependency in &dependencies {
-        let normal = !dependency.section.contains("dev-dependencies");
-        if normal && !dependency.optional && dependency.name.starts_with("quip-") {
-            assert!(
-                BASE_QUIP_DEPENDENCIES.contains(&dependency.name.as_str()),
-                "base features must not depend on {} ({})",
-                dependency.name,
-                dependency.section
-            );
+    for dependency in dependencies {
+        let name = dependency["name"].as_str().expect("dependency name");
+        if !name.starts_with("quip-") {
+            continue;
         }
-        assert!(
-            !dependency.section.contains("build-dependencies")
-                || !dependency.name.starts_with("quip-"),
-            "build dependencies must not include {}",
-            dependency.name
-        );
+        match dependency["kind"].as_str() {
+            Some("dev") => {}
+            Some("build") => panic!("build dependencies must not include {name}: {dependency}"),
+            None => assert!(
+                dependency["optional"] == true || BASE_QUIP_DEPENDENCIES.contains(&name),
+                "base features must not depend on {name}: {dependency}"
+            ),
+            Some(kind) => panic!("unknown dependency kind {kind:?}: {dependency}"),
+        }
     }
 }
