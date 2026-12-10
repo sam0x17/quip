@@ -1,5 +1,5 @@
 use super::{Field, Modal, Mode, checkbox};
-use quip_types::{AgentFileAccess, AgentSettings, AgentWorkspaceChoice};
+use quip_types::{AgentFileAccess, AgentSettings, AgentWorkspaceChoice, PausedRootMail};
 use std::num::NonZeroU16;
 
 const FILE_ACCESS: &[(AgentFileAccess, &str)] = &[
@@ -31,7 +31,7 @@ impl Page {
 
     pub(super) fn len(self) -> usize {
         match self {
-            Self::Permissions => 8,
+            Self::Permissions => 9,
             Self::Files => FILE_ACCESS.len(),
             Self::Workspace => WORKSPACES.len(),
         }
@@ -60,6 +60,10 @@ impl Page {
                 format!(
                     "Default workspace: {}",
                     WORKSPACES[Self::Workspace.selected(settings, 0)].1
+                ),
+                checkbox(
+                    "Paused chats answer agent mail in one turn",
+                    settings.mail.paused_root == PausedRootMail::OneTurn,
                 ),
                 "Back to settings".into(),
             ],
@@ -137,6 +141,13 @@ impl Modal {
             1 => p.shell = !p.shell,
             2 => p.browser = !p.browser,
             3 => p.spawn = !p.spawn,
+            7 => {
+                let mail = &mut self.draft.agents.mail;
+                mail.paused_root = match mail.paused_root {
+                    PausedRootMail::Hold => PausedRootMail::OneTurn,
+                    PausedRootMail::OneTurn => PausedRootMail::Hold,
+                };
+            }
             _ => return false,
         }
         true
@@ -149,7 +160,7 @@ impl Modal {
                 4 => self.edit(Field::AgentLimit(Limit::FanOut)),
                 5 => self.edit(Field::AgentLimit(Limit::Depth)),
                 6 => self.show(Mode::Agents(Page::Workspace)),
-                7 => self.show(Mode::Main),
+                8 => self.show(Mode::Main),
                 _ => unreachable!(),
             },
             Page::Files => {

@@ -36,5 +36,6 @@ id_type!(
     ToolInvocationId,
     MailId,
     EnvironmentId,
-    GoalId
+    GoalId,
+    JobId
 );

@@ -6,15 +6,19 @@ mod gate;
 mod git;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod process;
 mod search;
 mod shell;
 mod shell_guard;
+mod spool;
 
 pub(crate) use common::*;
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
 pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
+pub use shell::{BackgroundJob, JOB_TAIL_BYTES, JobEnd, SpooledJob};
 pub use shell_guard::run_shell_guard;
+pub use spool::{JOB_SPOOL_COMMAND, Spool, SpooledOutput, run_job_spool};
 
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};
@@ -58,6 +62,25 @@ pub trait ProcessObserver: Send + Sync {
 
     /// A live display can observe captured stdout and stderr before the final result.
     fn output(&self, _bytes: &[u8]) {}
+}
+
+pub type JobFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Keeps a long `bash` command running in the background after its call
+/// settles, so the call's turn can go on. The runtime decides when a call
+/// should detach and owns the job afterwards.
+pub trait JobHost: Send + Sync {
+    /// How long a call runs before it may detach.
+    fn detach_after(&self) -> Duration;
+
+    /// Resolves once the call should detach. The shell waits for it only
+    /// after the call has run `detach_after`.
+    fn wanted(&self) -> JobFuture<'_, ()>;
+
+    /// Takes the running command and returns the job's ID, or gives the
+    /// command back when it may not detach, as over a job limit. A command
+    /// given back keeps running in the foreground and does not detach again.
+    fn adopt(&self, job: BackgroundJob) -> JobFuture<'_, Result<String, BackgroundJob>>;
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +141,9 @@ pub struct ToolContext {
     pub limits: ToolLimits,
     pub artifacts: Arc<dyn ArtifactSink>,
     pub process_observer: Arc<dyn ProcessObserver>,
+    /// Where a long `bash` call may detach to; `None` keeps every call in
+    /// the foreground.
+    pub jobs: Option<Arc<dyn JobHost>>,
 }
 
 /// The variable naming the chat that a tool or a user shell command runs for,

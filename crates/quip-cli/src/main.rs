@@ -1,6 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use quip_runtime::chat_setup::{self, ChatSetup, PreparedSetup};
-use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
+use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
@@ -183,6 +183,9 @@ enum Action {
     /// Own the process group of an interactive shell until its daemon disconnects.
     #[command(name = "__shell-guard", hide = true)]
     ShellGuard,
+    /// Append a detached shell job's output to its spool file.
+    #[command(name = "__job-spool", hide = true)]
+    JobSpool { limit: u64 },
     /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
@@ -281,14 +284,20 @@ enum EffectOutcome {
 
 #[derive(Subcommand)]
 enum RunAction {
-    /// List unresolved external effects from interrupted ephemeral chats.
+    /// List unresolved external effects: with --session, the chat's tool
+    /// calls whose outcome is unknown; otherwise those of interrupted
+    /// ephemeral chats.
     UncertainEffects {
+        #[arg(long)]
+        session: Option<SessionId>,
         #[arg(long)]
         after: Option<ToolInvocationId>,
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Record a verified outcome for an uncertain ephemeral tool invocation.
+    /// Record a verified outcome for a tool invocation whose outcome is
+    /// unknown, in a chat or an ephemeral chat. Nothing resumes; the chat
+    /// reads a quiet notice.
     ReconcileEffect {
         run_id: RunId,
         tool_id: ToolInvocationId,
@@ -317,6 +326,18 @@ enum RunAction {
         id: RunId,
         #[arg(long)]
         epoch: Option<u64>,
+    },
+    /// List the background jobs still running: long bash calls that moved
+    /// to the background so their chat could read mail. With --kill, stop
+    /// one; its chat hears that you killed it.
+    Jobs {
+        /// Only this chat's jobs.
+        #[arg(long)]
+        session: Option<SessionId>,
+        /// The job to kill: its ID, or a unique start or end of it, such as
+        /// the eight characters the terminal shows.
+        #[arg(long, value_name = "JOB")]
+        kill: Option<String>,
     },
 }
 
@@ -486,6 +507,12 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::run_shell_guard()?;
         return Ok(());
     }
+    // A job's output outlives the daemon through this spooler, which needs
+    // nothing else.
+    if let Some(Action::JobSpool { limit }) = arguments.command {
+        quip_tools::run_job_spool(limit)?;
+        return Ok(());
+    }
     if matches!(
         &arguments.command,
         Some(Action::Session {
@@ -591,7 +618,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::ClipboardRead { .. } => {
             unreachable!("clipboard read is handled before runtime startup")
         }
-        Action::ExecGate | Action::ShellGuard => {
+        Action::ExecGate | Action::ShellGuard | Action::JobSpool { .. } => {
             unreachable!("exec gate is handled before runtime startup")
         }
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
@@ -636,7 +663,10 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,
-                Action::Run { command } => run_action(command, &mut client).await?,
+                Action::Run { command } => match run_action(command, &mut client).await? {
+                    Some(request) => request,
+                    None => return Ok(()),
+                },
                 Action::Rpc => {
                     quip_runtime::proxy_rpc(
                         &mut client,
@@ -664,6 +694,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Path
                 | Action::ExecGate
                 | Action::ShellGuard
+                | Action::JobSpool { .. }
                 | Action::Resume { .. }
                 | Action::Continue { .. } => unreachable!(),
             };
@@ -865,23 +896,50 @@ async fn read_input(
         .map_err(|_| "piped input must be UTF-8; supply a file for binary content".into())
 }
 
+/// The request a run subcommand sends, or None when it printed its result.
 async fn run_action(
     command: RunAction,
     client: &mut Client,
-) -> Result<ClientAction, Box<dyn std::error::Error>> {
-    Ok(match command {
-        RunAction::UncertainEffects { after, limit } => {
-            ClientAction::ListUncertainEphemeralEffects { after, limit }
+) -> Result<Option<ClientAction>, Box<dyn std::error::Error>> {
+    Ok(Some(match command {
+        RunAction::UncertainEffects {
+            session: Some(session),
+            ..
+        } => {
+            let unknown = client.unknown_tools(session).await?;
+            println!("{}", serde_json::to_string_pretty(&unknown)?);
+            return Ok(None);
         }
+        RunAction::UncertainEffects {
+            session: None,
+            after,
+            limit,
+        } => ClientAction::ListUncertainEphemeralEffects { after, limit },
         RunAction::ReconcileEffect {
             run_id,
             tool_id,
             outcome,
-        } => ClientAction::ReconcileEphemeralEffect {
-            run_id,
-            tool_id,
-            is_error: matches!(outcome, EffectOutcome::Failed),
-        },
+        } => {
+            let succeeded = matches!(outcome, EffectOutcome::Succeeded);
+            // A chat's tool call is in the journal; an ephemeral chat's is not.
+            match client.request(ClientAction::GetTool { tool_id }).await {
+                Ok(ServerResult::Tool(tool)) if tool.run_id == run_id => {
+                    let receipt = client.reconcile_tool(tool_id, succeeded).await?;
+                    println!("{}", serde_json::to_string_pretty(&receipt)?);
+                    return Ok(None);
+                }
+                Ok(ServerResult::Tool(_)) => {
+                    return Err(format!("{tool_id} belongs to another run").into());
+                }
+                Ok(_) | Err(RuntimeError::Remote(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            ClientAction::ReconcileEphemeralEffect {
+                run_id,
+                tool_id,
+                is_error: !succeeded,
+            }
+        }
         RunAction::Show { id } => ClientAction::GetRun { run_id: id },
         RunAction::List {
             session,
@@ -905,7 +963,50 @@ async fn run_action(
                 expected_epoch,
             })))
         }
-    })
+        RunAction::Jobs {
+            session,
+            kill: None,
+        } => ClientAction::ListJobs {
+            session_id: session,
+        },
+        RunAction::Jobs {
+            session,
+            kill: Some(job),
+        } => ClientAction::KillJob {
+            job_id: running_job(client, session, &job).await?,
+        },
+    }))
+}
+
+/// The running job `word` names: its whole ID, or a unique start or end of
+/// it.
+async fn running_job(
+    client: &mut Client,
+    session_id: Option<SessionId>,
+    word: &str,
+) -> Result<JobId, Box<dyn std::error::Error>> {
+    if let Ok(id) = word.parse() {
+        return Ok(id);
+    }
+    let ServerResult::Jobs(jobs) = client
+        .request(ClientAction::ListJobs { session_id })
+        .await?
+    else {
+        return Err("daemon returned the wrong result type".into());
+    };
+    let word = word.to_lowercase();
+    let named = jobs
+        .iter()
+        .filter(|job| {
+            let id = job.id.to_string();
+            !word.is_empty() && (id.starts_with(&word) || id.ends_with(&word))
+        })
+        .collect::<Vec<_>>();
+    match named.as_slice() {
+        [job] => Ok(job.id),
+        [] => Err(format!("no running background job is {word}; quip run jobs lists them").into()),
+        _ => Err(format!("{word} names several running jobs; give more of its ID").into()),
+    }
 }
 
 async fn run_epoch(
@@ -1362,6 +1463,7 @@ mod tests {
             (vec!["quip", "--continue"], Some(ChatTarget::Continue)),
             (vec!["quip", "status"], None),
             (vec!["quip", "__exec-gate"], None),
+            (vec!["quip", "__job-spool", "1024"], None),
             (
                 vec!["quip", "--print", "--", "status"],
                 Some(ChatTarget::New),

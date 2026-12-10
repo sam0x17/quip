@@ -177,12 +177,14 @@ impl Executor {
     /// Wait out a scheduled backoff without an inference permit, gate lease or
     /// engine route, and journal the retried request. `None` means dispatch
     /// continues. A withdrawn engine generation ends the wait early; dispatch
-    /// then routes again and blocks only if no engine is available.
+    /// then routes again and blocks only if no engine is available. `stop` is
+    /// the run's boundary-pause token, a child of `cancellation`: a boundary
+    /// pause ends the wait too, and the run pauses with no retried request.
     pub(super) async fn back_off(
         &self,
         lease: RunLease,
         delay_ms: u64,
-        (cancellation, revoked): (&Cancellation, Option<Cancellation>),
+        (cancellation, stop, revoked): (&Cancellation, &Cancellation, Option<Cancellation>),
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         progress.phase(TurnPhase::WaitingForModel);
@@ -193,12 +195,15 @@ impl Executor {
         };
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => {}
+            _ = stop.cancelled() => {}
             _ = wait_for_engine_revoke(revoked.as_ref()) => {}
             _ = sleep => {}
         }
         if cancellation.is_cancelled() {
             return self.pause(lease, RETRY_CANCELLED_REASON).await.map(Some);
+        }
+        if stop.is_cancelled() {
+            return self.pause(lease, BOUNDARY_PAUSE).await.map(Some);
         }
         match self
             .command(Command::RecordModelRetry {

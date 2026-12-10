@@ -42,8 +42,12 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// added Claude Code and Codex imports and exports (`InspectForeign`,
 /// `CommitForeign`, `ExportExternal`, their results and the
 /// `ForeignImportPublished` event), `ListChatModels` and the `ScopedThinking`
-/// chat model change.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// chat model change. Version 5 added agent comms: status mail, mail from
+/// Quip itself and delivery decisions, which earlier clients cannot decode
+/// either, run origins, mailbox summaries, each inbox item's state, and
+/// background jobs: `ListJobs`, `KillJob`, `ServerResult::Jobs`,
+/// `MailEvent::JobExited` and `MailEvent::JobLost`.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

@@ -48,6 +48,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("appearance", ApplyClass::Client),
     ("lightpanda", ApplyClass::NextUse),
     ("agents", ApplyClass::NextUse),
+    // The agent scheduler and every mail view read it at each decision, so
+    // mail that arrives after a save follows the saved value.
+    ("agents.mail", ApplyClass::NextUse),
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
@@ -361,6 +364,9 @@ codex = false
 [agents]
 max_depth = 5
 
+[agents.mail]
+paused_root = "one_turn"
+
 [model_storage.locations]
 qwen4-standard = "/models/qwen"
 
@@ -430,6 +436,10 @@ command = "/bin/true"
         ("images", ApplyClass::Unused),
     ];
 
+    /// Keys inside a field that have a row of their own, with the class
+    /// docs/development.md gives them.
+    const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[("agents.mail", ApplyClass::NextUse)];
+
     #[test]
     fn every_settings_field_has_a_row_with_its_documented_class() {
         let mut fields: Vec<&str> = settings_fields()
@@ -438,31 +448,59 @@ command = "/bin/true"
             .filter(|field| !matches!(*field, "schema_version" | "revision"))
             .collect();
         fields.sort_unstable();
-        let mut rows: Vec<&str> = APPLY_CLASSES.iter().map(|(path, _)| *path).collect();
+        let (nested, top): (Vec<&str>, Vec<&str>) = APPLY_CLASSES
+            .iter()
+            .map(|(path, _)| *path)
+            .partition(|path| path.contains('.'));
+        let mut rows = top;
         rows.sort_unstable();
         assert_eq!(rows, fields, "every field needs exactly one row");
         let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(field, _)| *field).collect();
         documented.sort_unstable();
         assert_eq!(documented, fields, "every field needs a documented class");
-        for (field, class) in DOCUMENTED {
-            assert_eq!(class_of(&[(*field).to_owned()]), *class, "{field}");
+        for (field, class) in DOCUMENTED.iter().chain(DOCUMENTED_NESTED) {
+            let path: Vec<String> = field.split('.').map(str::to_owned).collect();
+            assert_eq!(class_of(&path), *class, "{field}");
         }
+        let mut nested = nested;
+        nested.sort_unstable();
+        let mut documented: Vec<&str> = DOCUMENTED_NESTED.iter().map(|(key, _)| *key).collect();
+        documented.sort_unstable();
+        assert_eq!(
+            nested, documented,
+            "every nested row needs a documented class"
+        );
 
-        // `populated` changes every field, and each change has its field's
-        // class. No entry is nested yet, so a nested path has it too.
+        // `populated` changes every field, and each change has the class of
+        // the longest documented entry that covers it.
         let changes = changes(&Settings::default(), &populated()).unwrap();
         let mut changed = Vec::new();
+        let mut changed_nested = Vec::new();
         for change in &changes {
             let keys = toml_edit::Key::parse(&change.path).unwrap();
-            let field = keys[0].get();
-            let class = DOCUMENTED
+            let keys: Vec<&str> = keys.iter().map(|key| key.get()).collect();
+            let field = keys[0];
+            let (entry, class) = DOCUMENTED
                 .iter()
-                .find(|(name, _)| *name == field)
-                .unwrap()
-                .1;
-            assert_eq!(change.class, class, "{}", change.path);
+                .chain(DOCUMENTED_NESTED)
+                .filter(|(entry, _)| {
+                    let entry: Vec<&str> = entry.split('.').collect();
+                    entry.len() <= keys.len() && entry.iter().zip(&keys).all(|(a, b)| a == b)
+                })
+                .max_by_key(|(entry, _)| entry.split('.').count())
+                .unwrap();
+            assert_eq!(change.class, *class, "{}", change.path);
+            if entry.contains('.') {
+                changed_nested.push(*entry);
+            }
             changed.push(field.to_owned());
         }
+        changed_nested.sort_unstable();
+        changed_nested.dedup();
+        assert_eq!(
+            changed_nested, nested,
+            "populated() must set every nested row"
+        );
         changed.sort_unstable();
         changed.dedup();
         assert_eq!(changed, fields, "populated() must set every field");

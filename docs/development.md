@@ -154,7 +154,14 @@ quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
 `settings set PATH --unset` removes the key, which returns it to its default.
 Setting a key to a default the file leaves out, such as
 `settings set skills.builtin true`, removes it too, so a build that does not
-know the key still reads the file.
+know the key still reads the file. A table that this leaves empty, and that a
+whole-document save would not write, goes with its last key: removing
+`paused_root` from `[agents.mail]` removes the table, while an emptied
+`[agents]` or `[skills]` stays. Such a table that is already empty goes when
+`settings set` unsets one of its keys or sets one to its default, and whenever
+`/settings` or another save that merges its changes into the file finds it. A
+comment on the removed table's header moves to the end of the file.
+`settings edit` and `settings update --stdin` save the document they are given.
 It refuses a path that names a table, such as `mcp` or `agents`, so that a
 whole table and its comments are never removed by accident, and a path that
 names no setting, so that a misspelled key does not report success.
@@ -168,7 +175,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
-| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
+| `next_use` | `lightpanda`, `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call or the next mail decision |
 | `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
@@ -986,12 +993,13 @@ Current limits:
 - Attachments from a rejected import can remain in the content-addressed blob
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
-  local protocol 2, and those from before the chat model catalog and Claude
-  Code and Codex transfers use protocol 3; this build uses protocol 4. A
-  protocol 3 daemon answers every request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to
-  run `quip restart`. Only daemons from before protocol 3 close the connection
-  on a request they cannot read; the client reports that with the same hint. A
+  local protocol 2, those from before the chat model catalog and Claude Code
+  and Codex transfers use protocol 3, and those from before status mail and
+  background jobs use protocol 4; this build uses protocol 5. A protocol 3 or
+  4 daemon answers every request from this client, new actions included, with
+  a version mismatch, which the client reports with a hint to run `quip
+  restart`. Only daemons from before protocol 3 close the connection on a
+  request they cannot read; the client reports that with the same hint. A
   terminal still open from an older build gets a mismatch from an updated
   daemon; open it again. Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,
@@ -1152,8 +1160,9 @@ restarted daemon needs a new upload. Without a TTY an import needs `--yes`
 
 The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do), through any earlier versions it has not reached;
-journals that never import one keep their current schema, at most 11. The
-import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
+journals that never import one keep their current schema, at most 11, unless
+their first agent or background job took them to schema 16, which includes
+this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
 statement. The transaction holds the journal, so an import is capped at
@@ -1688,6 +1697,422 @@ The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
 back a daemon that has accepted a goal.
 
+### Coordinated agents and agent mail
+
+A persistent chat delegates work through the model tools `agent_spawn`,
+`agent_send`, `agent_wait`, `agent_follow_up`, `agent_interrupt`, `agent_list`,
+`agent_result` and `agent_mail_read`. `quip agents SESSION_ID --help` lists the
+same controls for a user acting as that chat. Mail goes one level at a time,
+between a parent and its direct child. A reply needs no recipient: `agent_send`
+with `reply_to` goes to the other participant of the message it replies to.
+Mail of any kind to a cancelled or deleted agent is refused, and the refusal
+gives the UTC time the agent was cancelled or its chat deleted. When an agent
+is cancelled with mail from other agents still unread, each sender gets one
+notice listing the messages that will not be read.
+
+Every message reaches its recipient as conversation input, and a recipient
+without a live turn gets a new turn that begins with it. That turn is recorded
+as started by agent mail, with the first message that started it, and appends
+no user message: the model reads the mail as a tool result labelled with its
+origin, which is the user, an agent, or Quip. The result of `agent_send` begins
+with what acceptance decided, for example `Sent.` when the message starts a
+turn, `Sent. Builder sees it before its next model request.`, `Sent and
+deferred until 2026-12-09 20:15:02 UTC (rate limit).`, or `Sent and held: ...`
+when the recipient's chat is paused by the user, blocked or interrupted, or the
+engine is stopped. Mail to a paused or finished child, or to a child below a
+paused chat, starts one answering turn, and the result says so.
+
+An answering turn reads the mail after a note on why the agent is stopped. It
+can use `read`, `grep`, `find`, `ls`, `load_skill`, `agent_list`,
+`agent_result`, `agent_mail_read`, and
+`agent_send` with an update, a question or an answer, and makes at most 16
+model requests. Other tools return a refusal as their result. A call from
+before the pause that never started shows that it did not run, and a call whose
+outcome is unknown shows a placeholder and stays unknown. Afterwards the agent
+returns to where it was: a paused agent stays paused, and a finished agent
+keeps its recorded result. A finished child whose worktree was removed answers
+with mail tools only. Three answering turns started by each other's mail are
+the limit; later mail in that exchange is held. When a turn that mail started
+fails before reading it, later mail that would start an answering turn is held
+until `/agents wake`, and each agent whose mail it left unread gets one notice.
+A root whose failed turn the user resumes takes mail again. Escape ends an
+answering turn: the mail it had already taken in starts no other answering turn
+until `/agents wake AGENT_ID`, and a turn that began its own run, for a finished
+child or a blocked goal, completes that run.
+
+A pause records its cause: the user, the parent, Quip after a tool call with
+an unknown outcome, or a paused chat above. The user's cause outranks the
+parent's, which outranks Quip's and the ancestor's. A pause, including
+`agent_interrupt`, stops a child at its next boundary: its model stops, started
+tools finish, and it pauses before its next model request. `agent_interrupt`
+takes an optional `reason` of up to 4,096 bytes. It becomes the pause's reason,
+which `quip agents SESSION_ID status AGENT_ID` shows (`/agents` shows only who
+paused the child), and the child reads it when mail wakes it for one answering
+turn; without one the reason is `requested pause`. `quip agents
+SESSION_ID pause AGENT_ID --stop`, `/agents pause AGENT_ID --stop`, or Escape
+in the child's chat also stops its turn now, including after a plain pause
+of the same child. When the user pauses a chat, its
+running descendants pause at their boundaries and resume when it resumes. A
+blocked or interrupted chat pauses nothing below it. A parent's
+`agent_follow_up` without an objective resumes a child it paused. It cannot
+resume a child the user paused, and its result says what it can do instead.
+
+Mail to a root chat the user paused is held until the user resumes it. Check
+**Paused chats answer agent mail in one turn** under **Agent permissions and
+coordination** in `/settings`, or set `paused_root = "one_turn"` under
+`[agents.mail]` in `~/.quip/settings.toml`, to give such a root one answering
+turn instead. A running daemon applies the change to the next mail it
+decides on, without a restart. The settings file stays at schema 1, and the
+default is never written: turning the setting off in `/settings`, or
+`settings set agents.mail.paused_root hold`, removes the table. A build from
+before agent mail settings refuses a file whose `[agents]` table has a `mail`
+table, even an empty one, so remove it before rolling back to one. What you
+type while it answers is queued, as for any paused chat, and is sent when you
+resume the chat with `/run-resume`; the answering turn
+leaves the chat paused. Mail to a root whose turn is blocked or
+interrupted is held, and the result names the reason. A root whose goal is
+blocked, other than by an unknown effect, gets one answering turn for mail, and
+its goal stays blocked. A paused goal holds mail. A goal attempt that mail
+started is not counted as an attempt without progress until the fourth such
+attempt in a row.
+
+A running recipient reads mail in its next model request. Mail accepted during
+a tool group is in the request after that group, and mail accepted while the
+session waits for an inference slot is in the request it is waiting to send.
+Queued steering is applied first, so it comes before the mail, as in Pi. Mail
+that arrives while the session writes its final response, or during a tool
+group that registers an `agent_wait`, continues the same run: the next request
+carries it after that response or group, and the wait stays registered. An
+answer wait ends once its session reads the answer, so a run that reads the
+answer before it ends finishes as usual instead of waking again with nothing
+new to read. The run ends only when no queued input and no unread mail that
+would continue it remain, in one journal transaction, so a message accepted as
+the run ends either reaches that run or arrives after it, as mail to an idle
+session. A pause still ends the run and leaves the mail for the turn that
+resumes it.
+
+One request reads at most 64 messages, and at most 512 KiB of them or 20% of
+the model's context window, whichever is smaller. Quip measures the window with
+the same conservative estimate it uses to decide when to compact, so a large
+backlog never pushes the request past its window; the rest is read in later
+requests of the same run.
+
+Agents that only acknowledge each other cannot keep each other busy. Quip
+counts update-only turns on each parent/child edge: a turn, or a continuation
+of one, that began with mail from the other side, read only updates that no
+user wrote and status mail about pauses and resumes by the user, and sent at
+most updates back. After four in a row, on either side, such mail on that edge
+no longer starts or continues a turn. The recipient reads it in its next model
+request, which may come only in a turn that starts for another reason, and the
+sender's `agent_send` result says so. A question, answer, redirect or result,
+a message the user writes, a report that the child completed, failed, was
+cancelled or was paused by Quip, or that mail will not be read, or a turn that
+does other work on the edge resets the count, and so does
+`quip agents SESSION_ID wake AGENT_ID`, or `/agents wake AGENT_ID` in the
+terminal.
+
+Turns that agent mail starts are rate limited per session: each starts at least
+2 seconds after the previous one settled, and at most 240 start in any hour. A
+deferred turn starts when the limit allows, and the sender's result gives the
+time. The limits never drop mail, and mail the user writes is exempt from both.
+An answer to a registered `agent_wait` ends the wait, and a turn that a wait
+starts is not rate limited, so that answer's result says `Sent.`.
+
+Quip reports on each child to its parent with `status` mail, written in the
+journal transaction that changes the child: its completion, failure or
+cancellation, a pause by the user or by Quip, and a resume by the user. A
+completion repeats up to 2 KiB of the child's summary, or names the `result`
+message it sent, and shows the `agent_result` call that returns the whole
+result. A child the user resumes also gets a note, which it reads in the turn
+that resumes it. Status mail wakes its recipient like any other message, and
+the limit on update-only turns holds back only reports of pauses and resumes
+by the user, so a parent hears that a child finished even when the child sent
+no mail, and a session woken because its children settled or its wait on a
+child ended reads the report instead of a generic instruction. Models cannot
+send status mail.
+It may exceed the recipient's limit on unread messages, 256 by default, by 64;
+past that, Quip drops the notice rather than fail the change it reports. Quiet
+notes, such as copies of what the user sent as a session, wait for its next
+turn that starts for another reason, so they do not count toward the limit
+that refuses agent mail or waking notices; a quiet note counts every unread
+message, so they stay bounded too.
+
+A child that ends its turn with an unanswered question it sent does not finish:
+it waits as `awaiting answer`, and the reply wakes it, so it needs no
+`agent_wait` call. The wait ends with an answer, or once the child has read any
+other message from the question's recipient except a further question: guidance
+the user types into the child's chat, or a parent's update, counts as the
+reply. The question itself stays open for a formal answer. If the question's
+recipient is cancelled, finished, or deleted first, the child is woken with a
+note naming the questions that will not be answered. `agent_wait` on an answer
+is admitted for any question the caller sent, named by that question's message
+ID, and waits for the answer itself. `agent_wait` on a child is refused only
+when that child is waiting for the caller's answer to a question the caller has
+already read. The refusal names the question and shows the `agent_send` call
+that answers it. The same deadlock can form after the fact: a parent that waits
+on a child, or awaits its delegated work, reads the child's question without
+answering, and the child then waits for the answer. Two agents can also each
+wait for the other's answer. Quip then wakes the session that owes the answer
+once, with a note that names the question and shows the call that answers it.
+An agent that ignores it gets a second notice; after that its parent gets one,
+saying who asked what, and the root chat, when it is not that parent, gets a
+quiet copy that `/agents inbox` shows. A root chat that owes the answer gets
+the second notice and then a quiet note in its own inbox that the user can
+answer as the chat. An owner that passed the question on, by sending mail about
+it or asking someone else a question of its own, gets no notices: the answer it
+waits for will wake it. A retry or restart never sends a notice twice, because
+each notice's ID derives from the question and its number.
+
+An idle agent that owes an answer to an asker that waits for it, with no
+deadlock and nothing passed on, is reminded 5 minutes after the question
+arrived and again 5 minutes later, and then no more. Each reminder wakes it
+with the call that answers. A paused agent is reminded the same way and reads
+each reminder in a one-turn answer run. A root chat's reminders start no turn,
+whether it is idle or the user stopped it: the root's model has usually asked
+the user already, so they are quiet notes in `/agents inbox` that the user can
+answer as the chat. A reminder a full mailbox drops is tried again 5 minutes
+later.
+
+`agent_wait` takes an optional `timeout_seconds`, from 1 to 86,400. When it
+passes, the wait ends and wakes its session with a note: a child wait says the
+child has not finished, and an answer wait says the asker no longer waits for
+that answer, which still arrives as mail. The asker can then end its turn and
+report without it, rather than wait as `awaiting answer`; another
+`agent_wait` on the question waits again. An answer wait on an agent that has finished stays until
+the agent's answering turn answers; one on an agent that was cancelled, or
+whose chat was deleted, ends at once.
+
+Mail reaches the model as numbered messages. Each says who sent it and when,
+and as whom when the user wrote it. A question shows the exact `agent_send`
+call that answers it, or says it was already answered. The batch ends with the
+questions its recipient owes and the answers it waits for. Mail staged before
+this change keeps its earlier form. An `answer` that names neither `reply_to`
+nor `recipient` answers the only open question its sender owes; with only
+`recipient`, the only one it owes that recipient. When that is not exactly one,
+the call is refused with the open question IDs. A second answer to the same
+question is refused with the first, for example `Not sent: 7f3a1b2c was already
+answered by the user acting as you at 12:04: '...'. Send an update with
+reply_to to add to it.` When the user sends mail as one side of an edge, that
+side gets a quiet copy at its next turn, so it knows what was said in its name.
+
+Local models often answer in prose. When an answering turn, or a child's reply
+to its parent, ends with a final message while its session owes exactly one
+open question to an asker that waits for it, has read that question or a
+notice about it, and sent the asker nothing, Quip sends that final message as
+the answer. The asker sees it as an answer "captured from Builder's final
+message". This holds for the one-turn answer run of a paused child too: only
+what the answer run itself did counts, so an update the child sent before it
+was paused does not stop the capture, and a question its stopped turn had
+already staged counts as read. A long answer is sent whole up to 64 KiB, the
+most one message carries; past that it ends with a note such as `[Quip cut
+this answer after 65426 of its 88000 bytes, the most one message carries. Ask
+Builder for the rest.]`.
+
+Delegated agents are told: "Messages from your parent arrive automatically; do
+not poll. When you need an answer, send a question; you do not need
+agent_wait. If you end your turn with an unanswered question, Quip keeps you
+waiting and wakes you with the answer. Do not send acknowledgement-only
+messages. Report your result with agent_send kind result, or in your final
+message." Root chats read the same in the descriptions of `agent_spawn` and
+`agent_send`.
+
+Compaction keeps the newest mail the model has not answered yet. When context
+overflows, or a request limit forces compaction, the newest mail batch that no
+model response has followed stays verbatim after the summary, also when it
+already follows an earlier summary, which is then summarized again. If that batch
+alone does not fit, each message shows its first 2 KiB and a marker such as
+`[Excerpt: the first 2048 of 52113 bytes. Read the whole message with
+agent_mail_read {"mail": ["..."]}.]`; attachments are shown by reference only.
+`agent_mail_read` takes up to 16 message IDs and returns whole messages the
+chat sent or has already received; it changes nothing and works in answering
+turns. Every checkpoint also restates, after the summary, the questions the
+chat owes with the calls that answer them, the questions it waits on, its child
+agents and their states, and how many messages it sent are held, read from the
+journal rather than summarized.
+
+A finished child's recorded result, which `agent_result` returns, is the latest
+`result` mail it sent for its current assignment. Without one, it is the final
+response of the child's latest stretch of work. A stretch that began with a
+question or update from the parent, and used no tools but `agent_send`, an
+`agent_wait` for an answer, and read-only ones, is a reply: a child that
+reports, is asked whether it checked both files, and answers "yes" keeps its
+report. An answer, or an update that replies to the child's own question,
+continues whatever the child was doing when it asked: its work if it asked
+while working, and its reply if it asked back while replying, so a child that
+asks "which two files?" before answering still keeps its report. A redirect is
+new work wherever the child reads it, even in the middle of a reply, so the
+response to it replaces the report. It starts a new assignment, whether it
+reopens a finished child or reaches one that is still working, and `result`
+mail the child sent before reading it no longer counts.
+
+Coordination calls have known outcomes. The daemon commits each call together
+with its receipt in one journal transaction. When the journal refuses a call,
+the model gets an error result saying what did not happen and why, and the turn
+continues. Examples are `Not sent: Builder has 256 unread messages (limit 256).
+...` and `Not started: you already have 4 active agents (limit 4).` When the
+journal fails for any other reason, the daemon looks up the receipt. If there
+is one, the call's result comes from it; if not, the result is `Not sent:
+<error>. Nothing was changed.` A call that a stopped turn never dispatched
+settles as `Not run: the turn was stopped before this call ran.` After a
+restart, a call that was in flight gets its result from its receipt, or settles
+as `Not applied` when it has none. Two cases can still need reconciliation: a
+worktree child whose checkout may exist but whose registration did not commit
+(after a restart this includes a spawn that left its workspace to the
+settings), and a `git_integrate` or `git_worktree` call whose Git command may
+have run.
+
+In the terminal, the pending area shows agent mail below Pi's queued
+messages and their Alt+Up hint, which do not change. The terminal reads the
+chat's mailbox every 250 ms. A question shows as `Agent question (Builder ·
+5d1e9a7c): ...` with the message's short ID, followed by `↳ /agents reply
+<answer>` when it is the chat's only open question, or by `↳ /agents reply
+<agent|id> <answer>` and, when more are open than shown, how many `/agents
+inbox` lists. The two newest unread updates follow, then
+why mail waits, for example `Held: chat paused. Resume to deliver 2
+messages.`, `Held: the engine is stopped. Start it to deliver 1 message.` or
+`Deferred until 14:02:10: rate limit (Builder)`. A message you sent shows as
+`Sent to Builder: ...` until Builder reads it and `Read by Builder: ...`
+after, for 5 minutes after you sent it or until it is read. If Builder is
+cancelled or its chat deleted before it reads it, it shows as `Not delivered
+to Builder (cancelled): ...` for 5 minutes, and `/agents` and `quip agents
+inbox` report it as undelivered instead of unread. In the transcript, a turn
+that mail started is headed `Woken by mail from Builder`; mail read when a
+turn reached its final response continues that turn and gets no header. A
+one-turn answer run is labelled with why the agent was stopped, for example
+`Woken for one turn to answer mail (paused by parent)`, and ends with `Back to
+paused` where the run ended: at its final response, at its request limit, or
+before the next message you typed or the next turn's mail. Each mail node
+records where it was staged, so these labels need no guessing. A message an
+answer run sent says so in its recipient's transcript, and each message there
+shows its kind, origin, sender and short ID: the last 8 characters, which
+differ between IDs made within the same minute. Esc still only aborts the
+turn, as in Pi.
+
+`/agents` lists the chat's direct agents with their state and pause cause,
+whether each is answering mail in a one-turn run, its unread mail in both
+directions and the questions it has open; `/agents help` lists every command.
+An agent can be named by its name, its ID, or a unique start of either. A name
+may have several words: the longest run of leading words that is a whole name
+is the agent, and quotes end a name where that is ambiguous. Two agents with
+the same name are refused until the ID or more of the name picks one. Commands
+reach any agent below the chat, a direct agent first; for one further down you
+act as its parent. `/agents ask AGENT QUESTION`, `/agents tell AGENT MESSAGE`
+(or `guide`) and `/agents follow-up AGENT OBJECTIVE` send a question, an
+update and a new task, which reopens a finished agent. `/agents reply ANSWER`
+answers the chat's only open question; `/agents reply AGENT ANSWER` or
+`/agents reply MAIL_ID ANSWER` picks one, where MAIL_ID is the short ID Quip
+shows or the whole ID. A first word that looks like a mail ID but names no
+message to the chat is refused rather than sent as the answer. `/agents inbox`
+shows unread mail and the questions the chat has not answered, newest first
+with each message's state, and `/agents inbox all` shows everything.
+`/agents activity [AGENT]` shows every message on the chat's edges, including
+what you and Quip sent. `/agents pause AGENT [--stop]`, `resume`, `cancel`,
+`reconcile` and `wake` act as the CLI commands do. Typing in an agent's chat
+sends it an update.
+
+`quip agents SESSION_ID inbox` shows when each message was accepted and its
+state: pending, queued for the recipient's next turn, held with the reason,
+deferred until a time, staged, read, answered with the answer's ID, or
+undelivered when its recipient was cancelled or deleted before reading it.
+`--unread` keeps only mail the chat's model has not read and the questions it
+has not answered, `--newest` lists the
+newest first, and `--before SEQUENCE` pages back from a mailbox position.
+`quip agents SESSION_ID wait AGENT_ID --timeout SECONDS` gives up after that
+many seconds with an error and leaves the agent as it was. In `quip resume`, a
+chat's row shows its held mail, open questions, deferred wakes and the turns
+agent mail started since you last wrote there, for example `2 held messages ·
+1 open question · 3 turns started by agent mail`.
+
+A `bash` call that has run for 10 seconds moves to the background when mail
+that needs a reply waits for its chat: a question, a redirect, or anything the
+user sent. Updates and status mail wait for the call to end. The call then
+settles with a known, provisional result: `"status": "detached"` with the job
+ID, the PID, the output so far and a note that the exit will be delivered. The
+turn goes on and reads the mail in its next model request. The command keeps
+the call's timeout, and reaching it stops the command as a failure. When the
+command ends, Quip sends its chat a status message about itself, such as
+``Your background command `cargo build` (job ...) failed with exit code
+101.`` with the end of its output, and the whole output attached when that end
+omits some. The message wakes the chat like any other mail. While a job runs,
+an agent whose turn ends waits, with the reason `background command running`,
+instead of completing, or `awaiting answer` while a question it asked is
+open; a root chat's turn completes; and a goal waits for the
+job's exit before its next attempt. A chat may run 4 jobs at once, and a root
+chat with all its agents 16; a call over a limit stays in the foreground.
+Answering turns, ephemeral chats and your own `!` commands never move to the
+background. Quip does not stop a model's response or a started call to deliver
+mail; only `bash` moves aside.
+
+A job keeps its directory as busy as the turn that started it did, because a
+shared child that writes works alone in its checkout. While a shared child's
+job runs, no other chat starts a turn or a `!` command in an overlapping
+directory, and the root says `a shared child is still working in this
+directory`; while any other job runs there, a shared child that writes does
+not start one. A chat's own jobs never hold it up. A one-turn answer run only
+reads files and sends mail, so it starts beside any job or shared child and
+keeps no directory busy: a paused or finished shared child still answers, and
+a shared child that writes starts while another chat answers mail in its
+directory. Mail that would start a turn for a chat whose directory is busy,
+whether a shared child that writes or its job works there, starts a one-turn
+answer run instead; this is how an idle root, a pending agent or an agent
+waiting for an answer reads its mail. Its transcript shows `Woken for one turn
+to answer mail (directory busy)` and `Back to waiting for the directory`. Once
+the run has read its mail, the chat, root or agent, is owed the work turn that
+mail would have started, even when the run failed before the model replied: it
+starts when the directory is free, with a note that the mail came while the
+directory was busy. An agent keeps its state meanwhile, so one waiting for an
+answer still counts as waiting. Your own turn in a root takes the owed turn's
+place, and an agent's pause or end drops it. Escape in the answer run stops it
+as it would the work turn: a root owes nothing, and an agent is paused by you
+and its parent hears so. A pending agent with a run that stopped, such as one
+you resumed, answers in that run and returns it as it was, and its work turn
+continues the run. What you type and your own `!` commands are still refused
+there, including input typed during a root's answer run, which stays your
+draft. A root with an active goal, a chat with a tool call of unknown
+outcome, and an agent with a chat above it that is paused, finished or
+archived hold their mail until the directory is free.
+
+The pending area shows each of the chat's running jobs as `Background: cargo
+build (job 3c4d5e6f, 3 min)`, and a job's end as `Quip: Background job
+3c4d5e6f failed with exit code 101: cargo build` until the chat reads it. A
+chat you paused with Escape holds that notice with its other mail, under
+`Held: chat paused. Resume to deliver 1 message.` `/jobs` lists the running jobs of every chat,
+and `/jobs kill JOB` stops one, named by those 8 characters or the whole ID;
+its chat hears that you killed it. `quip run jobs [--session SESSION_ID]` and
+`quip run jobs --kill JOB` do the same from the CLI. Escape does not stop a
+background job. Cancelling an agent or deleting a chat kills its jobs.
+
+When a call detaches, its command's standard output and error, which share one
+pipe, go to a small spooler process, `quip __job-spool`, that appends them to
+`jobs/JOB.out` in the state directory, after the output so far. The daemon
+holds no end of that pipe, so a command keeps writing while the daemon stops,
+as it does at every update. A daemon that stops leaves its jobs and their
+spoolers running, and the next daemon re-attaches each job by its recorded
+process identity, polls whether it still runs, and reads its output from the
+spool, also for a job that ended while no daemon ran. It cannot see such a
+job's exit code, so the exit notice says the exit code is unknown and quotes
+the end of the output. A job whose process is gone after a restart and that has
+no spool, as when the machine restarted, is reported as lost, with its outcome
+unknown. The spool is deleted once the job's end is recorded; it holds at most
+the call's output capture limit, at which the job is stopped. Should the
+spooler fail to start, the daemon reads the pipe itself, and a command that
+writes after that daemon stops dies of SIGPIPE.
+
+The first delegated agent or background job in a journal advances it to
+schema 16 in one step and saves a verified backup of the previous schema. The
+step covers schemas 13 to 16: waking mail, wait timeouts, background jobs and
+the work turns that answer runs owe. A journal that already has agents, or
+that took only some of those schemas, takes the rest when the daemon opens it,
+and a journal from before schema 12 takes the Claude Code and Codex import
+ledger on the way. Mail left unread across the waking-mail schema keeps the
+rule it was accepted under, so only a question, answer, redirect or result, or
+a reply to a question its recipient still waits on, starts a turn; an older
+update is read at the recipient's next turn. Use a schema 16 binary when
+rolling back a daemon that has done so.
+Status mail, delivery decisions, run origins, mailbox summaries, each
+message's state and background jobs use local protocol 5, so run
+`quip restart` after updating.
+
 ### Terminal controls
 
 The terminal client displays the transcript, current model progress, run state,
@@ -1766,8 +2191,10 @@ of showing a restore command. The daemon archives the root chat together with
 its delegated agent chats. It refuses while any of them is running or waiting
 for inference, runs a `!` shell command, or compacts or summarizes a branch.
 Paused, blocked, and interrupted runs are cancelled in the same transaction:
-the run epoch advances and started tools become `outcome_unknown`, so they are
-never replayed. Unfinished agents and goals are cancelled and journaled. An
+the run epoch advances and started tools with side effects become
+`outcome_unknown`, so they are never replayed; started read-only tools settle
+as interrupted, and started agent coordination calls settle from their
+receipts. Unfinished agents and goals are cancelled and journaled. An
 archived chat leaves the picker and `quip session list`, rejects new commands,
 and cannot be attached until it is restored. It also starts no extension
 processes; one that was already open exits after its idle timeout. Restoring
@@ -1799,14 +2226,15 @@ addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
 Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
-`/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
-`/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
+`/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
+`/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
 During an active turn, Enter submits a steering message after the current
 response and tool group. Alt+Enter queues a follow-up for when the turn would
 otherwise finish. Alt+Up moves pending input back to the editor, with steering
 messages first, follow-ups next, and the original draft last. A persistent
 chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
+Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
 
 `/model` opens one panel for the chat's model, reasoning effort and context
@@ -1948,9 +2376,34 @@ storing these requests in its prefix cache. External inference endpoints and
 MCP servers control their own storage.
 
 After a daemon crash, use `quip run uncertain-effects` to list the run and
-invocation IDs of tools with an unknown outcome. Check the external effect,
-then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded` or use `failed`.
-Quip records the outcome without running the tool again.
+invocation IDs of tools with an unknown outcome in ephemeral chats, or `quip run
+uncertain-effects --session SESSION_ID` for a persistent chat. Check the
+external effect, then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded`
+or use `failed`. Quip records the outcome without running the tool again.
+`quip agents SESSION_ID reconcile AGENT_ID [TOOL_ID] succeeded|failed` does the
+same for a child, and `/reconcile [TOOL_ID] succeeded|failed` does it for the
+chat attached in the terminal. The tool ID may be left out when only one call
+is unknown. Reconciling resumes nothing; the chat reads a quiet notice at its
+next turn. Restart recovery,
+and any other stop of a run while tools are running (a pause, an executor
+failure, a goal closing its run, or deleting the chat), settles what it can
+know. A read-only tool that was running settles as `Interrupted before it
+finished. It has no side effects; run it again if needed.` An agent
+coordination call with a receipt gets its committed result. One without a
+receipt settles as `Not applied: Quip stopped before this call committed.
+Repeat it if it is still needed.`, except an `agent_wait` whose dependency had
+already settled, which reports that it is not waiting. None of these blocks the
+chat.
+
+A `bash` call that Quip stops at its timeout or output limit is a failed
+result, not an unknown effect, once its whole process group is verified
+stopped and its output pipes are closed. The model reads the result, which
+says that changes made before the stop remain and that a process that left the
+group may still be running, and the turn continues. A process outside the group
+that still holds the output pipes keeps the call `outcome_unknown`. A user
+abort, a capture failure, and a stop whose cleanup cannot be verified still
+leave the call `outcome_unknown`. A `!` shell command stopped the same way
+reports that it did not finish normally.
 
 ### Session and run inspection
 
@@ -1963,9 +2416,12 @@ without starting inference.
 `run cancel RUN_ID` journals a pause request, then signals execution. Its receipt
 does not claim that cleanup has already finished. `run resume RUN_ID` acquires a
 new execution epoch after the previous actor retires; uncertain tool effects must
-be reconciled first. These commands accept an explicit `--epoch` when a caller
-needs to reject state changes since an earlier observation. After a daemon
-restart, inspect unfinished runs and resume them explicitly. Automatic goal
+be reconciled first. A turn paused just after its final response resumes at
+that response: it takes queued input and unread agent mail, and finishes
+without asking the model to answer its own reply again. These commands accept
+an explicit `--epoch` when a caller needs to reject state changes since an
+earlier observation. After a daemon restart, inspect unfinished runs and resume
+them explicitly. Automatic goal
 continuation remains a later milestone.
 
 ### Skills and captured environments
