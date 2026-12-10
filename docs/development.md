@@ -1858,8 +1858,8 @@ a chat opens.
 | `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
 | `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. As in Pi, Esc during a turn still interrupts it, and Esc with a draft opens nothing |
 | `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
-| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints but leaves the loaded `[Context]` and `[Prompts]` lists out of the Ctrl+O view. `true` draws no header, so the chat starts with its transcript. Resource diagnostics and extension issues still appear when Ctrl+O expands the header |
-| `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal as Pi narrows them |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints but never lists the loaded `[Context]` and `[Prompts]`, even with Ctrl+O. `true` draws no header. Both show `[Resource diagnostics]` and `[Extension issues]` below the header, or at the top of the chat without one, whether or not Ctrl+O is pressed, as Pi does. With `false`, they still appear only when Ctrl+O expands the header |
+| `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal as Pi narrows them. As in Pi, a cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 
 ### Print, piped input, and JSONL
