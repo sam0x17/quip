@@ -49,9 +49,11 @@ listed; files are never opened, and no other file's name is shown.
 
 missing lists the snapshots on the page that chats name but whose file is \
 gone, with the chats to refresh: refreshing a chat rebinds its agent chats \
-that share its snapshot, so those are left out. Those chats cannot run tools \
-until `quip session refresh-env CHAT_ID`, or /env refresh in the chat, binds \
-them to a terminal's environment.
+that share its snapshot, so those are left out. unreadable, shown only when \
+there are some, lists the same for snapshots whose entry is not a private \
+regular file of this user, such as a file others can read or a link. Those \
+chats cannot run tools until `quip session refresh-env CHAT_ID`, or /env \
+refresh in the chat, binds them to a terminal's environment.
 
 When more snapshots follow, next is the last ID on the page; pass it to \
 --after for the next page. The running daemon lists by default. --offline \

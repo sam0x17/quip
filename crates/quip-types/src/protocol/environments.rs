@@ -26,8 +26,8 @@ pub enum EnvironmentAction {
     Purge { grace_ms: u64, dry_run: bool },
     /// List the snapshots in ID order after `after`, at most `limit` of
     /// them, from 1 to [`MAX_ENVIRONMENT_PAGE`]: the snapshot files, and the
-    /// snapshots that chats name but whose file is gone. Files are never
-    /// opened.
+    /// snapshots that chats name but whose file is gone or is not a private
+    /// regular file. Files are never opened.
     List {
         after: Option<EnvironmentId>,
         limit: u16,
@@ -72,7 +72,13 @@ pub struct EnvironmentPage {
     /// and has no ancestor that names it too, since refreshing that
     /// ancestor rebinds the agent chats below it. In snapshot, then chat ID
     /// order. A snapshot only deleted chats name is not listed.
-    pub missing: Vec<MissingSnapshot>,
+    pub missing: Vec<SnapshotHolder>,
+    /// The same for each snapshot on this page that chats name whose entry
+    /// is not a private regular file of this user, such as a file others
+    /// can read, another user's file, a link or a directory. Those chats
+    /// cannot load it either. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<SnapshotHolder>,
 }
 
 /// One snapshot file, from its metadata alone.
@@ -91,10 +97,10 @@ pub struct EnvironmentSummary {
     pub archived_sessions: u32,
 }
 
-/// A chat whose environment snapshot file is gone. Ordered by snapshot,
-/// then chat, as a page lists them.
+/// A chat to refresh and the snapshot it names, which it cannot load.
+/// Ordered by snapshot, then chat, as a page lists them.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct MissingSnapshot {
+pub struct SnapshotHolder {
     pub environment: EnvironmentId,
     pub session_id: SessionId,
 }

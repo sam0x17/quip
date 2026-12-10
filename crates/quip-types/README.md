@@ -102,8 +102,9 @@ skipped or could not be deleted, never a file's contents or an unexpected
 file's name. `EnvironmentAction::List` pages the snapshots by ID, at most
 `MAX_ENVIRONMENT_PAGE` at a time. Its `EnvironmentPage` gives each snapshot
 file's size and modification time and how many live, root and deleted chats
-name it, and, for each snapshot that chats name but whose file is gone, the
-chats to refresh as `MissingSnapshot` pairs.
+name it, and, for each snapshot that chats name but whose file is gone
+(`missing`) or is not a private regular file of this user (`unreadable`), the
+chats to refresh as `SnapshotHolder` pairs.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the

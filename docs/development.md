@@ -2160,8 +2160,11 @@ and deleted chats (`archived_sessions`). A snapshot no chat names is one a
 purge deletes once it is old enough. `missing` lists the snapshots on the page
 that chats name but whose file is gone, with the chats to refresh: a refresh
 rebinds the agent chats that share the refreshed chat's snapshot, so those are
-left out. Such chats cannot run tools until `quip session refresh-env
-CHAT_ID`, or `/env refresh` in the chat, binds them again. `--limit` takes 1
+left out. `unreadable`, present only when there are some, lists the same for
+snapshots whose entry is not a private regular file of this user, such as a
+file others can read after a restore, another user's file or a link. Such
+chats cannot run tools until `quip session refresh-env CHAT_ID`, or `/env
+refresh` in the chat, binds them again. `--limit` takes 1
 to 500 (100 by default); when more follow, `next` is the last ID on the page
 and `--after` takes it. Only private snapshot files of this user are listed,
 from their metadata: no file is opened, and no other name in the directory is

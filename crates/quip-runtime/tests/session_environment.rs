@@ -769,7 +769,7 @@ async fn a_listing_pages_the_snapshots_by_id_and_names_the_chats_whose_snapshot_
     assert_eq!(whole.next, None);
     assert_eq!(
         whole.missing,
-        [MissingSnapshot {
+        [SnapshotHolder {
             session_id: gone.id,
             environment: gone.environment.unwrap(),
         }]

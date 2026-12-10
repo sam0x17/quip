@@ -343,6 +343,14 @@ fn env_list_pages_snapshots_and_names_chats_whose_snapshot_is_gone_without_their
     let chat = fixture.create_with(&[("QUIP_PRIVACY_MARKER", &marker), (&name, "named")]);
     let gone = fixture.create();
     fs::remove_file(fixture.snapshot(gone.environment.unwrap())).unwrap();
+    // A snapshot others can read, as a restore with the wrong mode leaves
+    // it: the chat cannot load it, so it is listed with the chat to refresh.
+    let shared = fixture.create();
+    fs::set_permissions(
+        fixture.snapshot(shared.environment.unwrap()),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     let deleted = fixture.create();
     let id = deleted.id.to_string();
     assert!(fixture.quip(&["session", "archive", &id]).status.success());
@@ -353,9 +361,13 @@ fn env_list_pages_snapshots_and_names_chats_whose_snapshot_is_gone_without_their
         stray,
     ];
     files.sort();
-    let missing = vec![MissingSnapshot {
-        session_id: gone.id,
+    let missing = vec![SnapshotHolder {
         environment: gone.environment.unwrap(),
+        session_id: gone.id,
+    }];
+    let unreadable = vec![SnapshotHolder {
+        environment: shared.environment.unwrap(),
+        session_id: shared.id,
     }];
     let private = |output: &Output| {
         let text = String::from_utf8_lossy(&output.stdout).into_owned()
@@ -369,6 +381,7 @@ fn env_list_pages_snapshots_and_names_chats_whose_snapshot_is_gone_without_their
     let whole = page(&output);
     assert_eq!(whole.next, None);
     assert_eq!(whole.missing, missing);
+    assert_eq!(whole.unreadable, unreadable);
     assert_eq!(
         whole.items.iter().map(|item| item.id).collect::<Vec<_>>(),
         files
@@ -391,6 +404,7 @@ fn env_list_pages_snapshots_and_names_chats_whose_snapshot_is_gone_without_their
     // Pages of one snapshot: a file, then the next after it.
     let mut paged = Vec::new();
     let mut gaps = Vec::new();
+    let mut unusable = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let mut arguments = vec!["env", "list", "--limit", "1"];
@@ -400,9 +414,13 @@ fn env_list_pages_snapshots_and_names_chats_whose_snapshot_is_gone_without_their
         let output = fixture.quip(&arguments);
         private(&output);
         let page = page(&output);
-        assert_eq!(page.items.len() + usize::from(!page.missing.is_empty()), 1);
+        assert_eq!(
+            page.items.len() + page.missing.len() + page.unreadable.len(),
+            1
+        );
         paged.extend(page.items.into_iter().map(|item| item.id));
         gaps.extend(page.missing);
+        unusable.extend(page.unreadable);
         match page.next {
             Some(next) => after = Some(next.to_string()),
             None => break,
@@ -410,6 +428,7 @@ fn env_list_pages_snapshots_and_names_chats_whose_snapshot_is_gone_without_their
     }
     assert_eq!(paged, files);
     assert_eq!(gaps, missing);
+    assert_eq!(unusable, unreadable);
     for limit in ["0", "501"] {
         let output = fixture.quip(&["env", "list", "--limit", limit]);
         refused(&output, 2, "--limit");

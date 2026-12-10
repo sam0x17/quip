@@ -96,10 +96,11 @@ fn a_listing_request_and_its_page_carry_ids_sizes_times_and_counts_only() {
             archived_sessions: 2,
         }],
         next: Some(listed),
-        missing: vec![MissingSnapshot {
-            session_id: chat,
+        missing: vec![SnapshotHolder {
             environment: gone,
+            session_id: chat,
         }],
+        unreadable: Vec::new(),
     };
     let value = serde_json::to_value(ServerResult::EnvironmentList(page.clone())).unwrap();
     assert_eq!(
@@ -124,25 +125,50 @@ fn a_listing_request_and_its_page_carry_ids_sizes_times_and_counts_only() {
         panic!("expected a snapshot page");
     };
     assert_eq!(decoded, page);
+
+    // A snapshot whose entry chats cannot load is listed with its chats too,
+    // and a page without such snapshots omits the field.
+    let unusable = EnvironmentId::new();
+    let page = EnvironmentPage {
+        unreadable: vec![SnapshotHolder {
+            environment: unusable,
+            session_id: chat,
+        }],
+        ..EnvironmentPage::default()
+    };
+    let value = serde_json::to_value(&page).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "items": [],
+            "next": null,
+            "missing": [],
+            "unreadable": [{"environment": unusable, "session_id": chat}],
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<EnvironmentPage>(value).unwrap(),
+        page
+    );
 }
 
 #[test]
-fn missing_snapshots_sort_by_snapshot_then_chat_as_a_page_lists_them() {
+fn snapshot_holders_sort_by_snapshot_then_chat_as_a_page_lists_them() {
     let mut snapshots = [EnvironmentId::new(), EnvironmentId::new()];
     snapshots.sort();
     let mut chats = [SessionId::new(), SessionId::new(), SessionId::new()];
     chats.sort();
     // The later snapshot's chat sorts first by chat ID.
     let listed = vec![
-        MissingSnapshot {
+        SnapshotHolder {
             environment: snapshots[0],
             session_id: chats[1],
         },
-        MissingSnapshot {
+        SnapshotHolder {
             environment: snapshots[0],
             session_id: chats[2],
         },
-        MissingSnapshot {
+        SnapshotHolder {
             environment: snapshots[1],
             session_id: chats[0],
         },

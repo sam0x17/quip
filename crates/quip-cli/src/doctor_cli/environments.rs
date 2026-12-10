@@ -30,7 +30,7 @@ pub(super) enum Source {
 #[derive(Default)]
 struct Snapshots {
     items: Vec<EnvironmentSummary>,
-    missing: Vec<MissingSnapshot>,
+    missing: Vec<SnapshotHolder>,
 }
 
 pub(super) async fn check(
@@ -341,7 +341,7 @@ mod tests {
     fn each_chat_whose_snapshot_is_gone_gets_the_refresh_command_and_old_unnamed_ones_are_counted()
     {
         let mut missing: Vec<_> = (0..12)
-            .map(|_| MissingSnapshot {
+            .map(|_| SnapshotHolder {
                 session_id: SessionId::new(),
                 environment: EnvironmentId::new(),
             })

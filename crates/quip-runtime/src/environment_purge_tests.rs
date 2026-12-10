@@ -570,11 +570,12 @@ fn counts(sessions: u32, roots: u32, archived_sessions: u32) -> EnvironmentRefer
 #[test]
 fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id() {
     let fixture = Fixture::new();
-    let ids = ordered(6);
+    let ids = ordered(8);
     let at = |millis: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
     // 0: a file two chats and a deleted one name; 1: named, file gone;
     // 2: a file nothing names; 3: only a deleted chat names it, file gone;
-    // 4: named, but not a private file; 5: a file dated in the future.
+    // 4: named, but a file others can read; 5: a file dated in the future;
+    // 6: named, but a link to a snapshot; 7: named, but a directory.
     let named = fixture.file(&format!("{}.json", ids[0]), at(1_700_000_000_123));
     let contents = br#"{"version":1,"variables":[]}"#;
     fs::write(&named, contents).unwrap();
@@ -584,7 +585,13 @@ fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id()
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
     let future = SystemTime::now() + 2 * HOUR;
     fixture.file(&format!("{}.json", ids[5]), future);
-    // Never listed: temporary files, other names, links and directories.
+    symlink(&named, fixture.path(&format!("{}.json", ids[6]))).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.path(&format!("{}.json", ids[7])))
+        .unwrap();
+    // Never listed: temporary files, other names, and links, directories
+    // and shared files that no chat names.
     fixture.file(&format!("{}.tmp", ids[1]), at(0));
     fixture.file("notes.txt", at(0));
     symlink(
@@ -596,11 +603,15 @@ fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id()
         .mode(0o700)
         .create(fixture.path(&format!("{}.json", EnvironmentId::new())))
         .unwrap();
+    let unnamed_shared = fixture.file(&format!("{}.json", EnvironmentId::new()), at(0));
+    fs::set_permissions(&unnamed_shared, fs::Permissions::from_mode(0o644)).unwrap();
     let references = BTreeMap::from([
         (ids[0], counts(2, 1, 1)),
         (ids[1], counts(1, 1, 0)),
         (ids[3], counts(0, 0, 1)),
         (ids[4], counts(1, 1, 0)),
+        (ids[6], counts(1, 0, 0)),
+        (ids[7], counts(2, 1, 0)),
     ]);
     let before = fixture.names();
     let summary =
@@ -614,7 +625,7 @@ fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id()
         };
     let first = summary(ids[0], contents.len() as u64, 1_700_000_000_123, (2, 1, 1));
     let unnamed = summary(ids[2], 2, 1_700_000_100_000, (0, 0, 0));
-    let last = summary(ids[5], 2, millis(future), (0, 0, 0));
+    let future = summary(ids[5], 2, millis(future), (0, 0, 0));
 
     assert_eq!(
         list(&fixture.state, &references, None, 2).unwrap(),
@@ -622,14 +633,25 @@ fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id()
             items: vec![first.clone()],
             next: Some(ids[1]),
             missing: vec![ids[1]],
+            unreadable: Vec::new(),
         }
     );
     assert_eq!(
         list(&fixture.state, &references, Some(ids[1]), 2).unwrap(),
         Listing {
-            items: vec![unnamed.clone(), last.clone()],
-            next: None,
+            items: vec![unnamed.clone()],
+            next: Some(ids[4]),
             missing: Vec::new(),
+            unreadable: vec![ids[4]],
+        }
+    );
+    assert_eq!(
+        list(&fixture.state, &references, Some(ids[4]), 2).unwrap(),
+        Listing {
+            items: vec![future.clone()],
+            next: Some(ids[6]),
+            missing: Vec::new(),
+            unreadable: vec![ids[6]],
         }
     );
     // A page that ends exactly at the last snapshot has no next one.
@@ -643,47 +665,67 @@ fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id()
     assert_eq!(
         whole,
         Listing {
-            items: vec![first, unnamed, last.clone()],
+            items: vec![first, unnamed, future],
             next: None,
             missing: vec![ids[1]],
+            unreadable: vec![ids[4], ids[6], ids[7]],
         }
     );
-    assert_eq!(list(&fixture.state, &references, None, 4).unwrap(), whole);
+    assert_eq!(list(&fixture.state, &references, None, 7).unwrap(), whole);
     assert_eq!(
-        list(&fixture.state, &references, Some(ids[4]), 1).unwrap(),
+        list(&fixture.state, &references, Some(ids[6]), 1).unwrap(),
         Listing {
-            items: vec![last],
-            next: None,
-            missing: Vec::new(),
+            unreadable: vec![ids[7]],
+            ..Listing::default()
         }
     );
     // The cursor need not be a listed snapshot.
     assert_eq!(
-        list(&fixture.state, &references, Some(ids[5]), 1).unwrap(),
-        Listing {
-            items: Vec::new(),
-            next: None,
-            missing: Vec::new(),
-        }
+        list(&fixture.state, &references, Some(ids[7]), 1).unwrap(),
+        Listing::default()
     );
     // Listing reads metadata only and changes nothing.
     assert_eq!(fixture.names(), before);
-    let chat = SessionId::new();
+    let chats = {
+        let mut chats = [SessionId::new(), SessionId::new(), SessionId::new()];
+        chats.sort();
+        chats
+    };
+    let holder = |environment, session_id| SnapshotHolder {
+        environment,
+        session_id,
+    };
     assert_eq!(
         Listing {
-            items: Vec::new(),
-            next: None,
             missing: vec![ids[1]],
+            unreadable: vec![ids[4], ids[6]],
+            ..Listing::default()
         }
-        .finish(vec![(ids[1], chat)]),
+        .finish(vec![
+            (ids[1], chats[2]),
+            (ids[4], chats[0]),
+            (ids[4], chats[1]),
+            (ids[6], chats[0]),
+        ]),
         EnvironmentPage {
             items: Vec::new(),
             next: None,
-            missing: vec![MissingSnapshot {
-                session_id: chat,
-                environment: ids[1],
-            }],
+            missing: vec![holder(ids[1], chats[2])],
+            unreadable: vec![
+                holder(ids[4], chats[0]),
+                holder(ids[4], chats[1]),
+                holder(ids[6], chats[0]),
+            ],
         }
+    );
+    assert_eq!(
+        Listing {
+            missing: vec![ids[6], ids[1]],
+            unreadable: vec![ids[4]],
+            ..Listing::default()
+        }
+        .unloadable(),
+        [ids[1], ids[4], ids[6]]
     );
 }
 
@@ -739,9 +781,8 @@ fn a_listing_of_a_missing_store_has_only_missing_snapshots_and_a_shared_one_is_r
     assert_eq!(
         list(&fixture.state, &references, None, 10).unwrap(),
         Listing {
-            items: Vec::new(),
-            next: None,
             missing: vec![named],
+            ..Listing::default()
         }
     );
     assert!(!directory.exists());
@@ -818,7 +859,7 @@ fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
     let before = fixture.names();
     let mut missing: Vec<_> = chats[1..]
         .iter()
-        .map(|session_id| MissingSnapshot {
+        .map(|session_id| SnapshotHolder {
             session_id: *session_id,
             environment: gone,
         })

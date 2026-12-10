@@ -14,7 +14,8 @@
 //! refresh left behind can go while that turn runs.
 //!
 //! A listing reads the same references and each snapshot file's metadata,
-//! and names the chats to refresh for a snapshot whose file is gone.
+//! and names the chats to refresh for a snapshot whose file is gone or is
+//! not a private regular file of this user.
 //!
 //! Snapshot files are never opened here, and reports hold snapshot and chat
 //! IDs, sizes, times and counts only; other names in the directory are
@@ -84,12 +85,12 @@ pub(crate) async fn serve(
             .await
             .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
             .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?;
-            let missing = listing.missing.clone();
-            let holders = if missing.is_empty() {
+            let unloadable = listing.unloadable();
+            let holders = if unloadable.is_empty() {
                 Vec::new()
             } else {
                 journal
-                    .call(move |store| store.environment_holders(&missing))
+                    .call(move |store| store.environment_holders(&unloadable))
                     .await
                     .map_err(store_error)?
             };
@@ -123,7 +124,7 @@ pub fn list_offline(
         .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?
         .ok_or_else(|| RuntimeError::State(NO_JOURNAL_LIST.into()))?;
     let listing = list(&paths.state, &references, after, usize::from(limit))?;
-    let holders = quip_store::read_environment_holders(&database, &listing.missing)
+    let holders = quip_store::read_environment_holders(&database, &listing.unloadable())
         .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?;
     Ok(listing.finish(holders))
 }
@@ -142,29 +143,47 @@ const NO_BINDING: &str = "this state directory has no binding yet; start the dae
 const NO_JOURNAL_LIST: &str = "this state directory has a binding but no journal, so the \
      snapshots its chats name are unknown; restore journal.sqlite3 before listing them";
 
-/// A page of [`EnvironmentAction::List`] before the chats that name its
-/// missing snapshots are read.
-#[derive(Debug, PartialEq, Eq)]
+/// A page of [`EnvironmentAction::List`] before the chats that name the
+/// snapshots they cannot load are read.
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Listing {
     items: Vec<EnvironmentSummary>,
     next: Option<EnvironmentId>,
     /// The snapshots on the page that chats name but whose file is gone.
     missing: Vec<EnvironmentId>,
+    /// The snapshots on the page that chats name whose entry is not a
+    /// private regular file of this user.
+    unreadable: Vec<EnvironmentId>,
 }
 
 impl Listing {
-    /// The page, with `holders` from `environment_holders` of `missing`.
+    /// The snapshots whose holders the page names, in ID order.
+    fn unloadable(&self) -> Vec<EnvironmentId> {
+        let mut ids: Vec<_> = self
+            .missing
+            .iter()
+            .chain(&self.unreadable)
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The page, with `holders` from `environment_holders` of
+    /// [`Self::unloadable`].
     fn finish(self, holders: Vec<(EnvironmentId, SessionId)>) -> EnvironmentPage {
+        let (unreadable, missing) = holders
+            .into_iter()
+            .map(|(environment, session_id)| SnapshotHolder {
+                environment,
+                session_id,
+            })
+            .partition(|holder| self.unreadable.contains(&holder.environment));
         EnvironmentPage {
             items: self.items,
             next: self.next,
-            missing: holders
-                .into_iter()
-                .map(|(environment, session_id)| MissingSnapshot {
-                    environment,
-                    session_id,
-                })
-                .collect(),
+            missing,
+            unreadable,
         }
     }
 }
@@ -173,10 +192,10 @@ impl Listing {
 /// private regular files of this user named `<id>.json` as the store names
 /// them, with their size and time from their metadata and the counts of
 /// `references`, and the snapshots that chats that are not deleted name but
-/// whose file is gone. Up to `limit` snapshots, in ID order. A snapshot whose
-/// entry is something else, such as a link, is neither listed nor missing,
-/// and so are other names. A missing directory holds no file; one that is
-/// not private to this user is refused.
+/// whose file is gone or whose entry is something else, such as a link. Up
+/// to `limit` snapshots, in ID order. Such an entry that no live chat names
+/// is left out, and so are other names. A missing directory holds no file;
+/// one that is not private to this user is refused.
 fn list(
     state: &Path,
     references: &BTreeMap<EnvironmentId, EnvironmentReferences>,
@@ -209,11 +228,7 @@ fn list_with(
         .range(range)
         .filter(|(_, counts)| counts.sessions > 0)
         .map(|(id, _)| *id);
-    let mut listing = Listing {
-        items: Vec::new(),
-        next: None,
-        missing: Vec::new(),
-    };
+    let mut listing = Listing::default();
     let mut last = None;
     for id in merged(files.range(range).copied(), named) {
         let counts = references.get(&id).copied().unwrap_or_default();
@@ -226,9 +241,9 @@ fn list_with(
         } else {
             None
         };
-        let item = match file {
+        let found = match file {
             Some(metadata) if metadata.is_file() && private(&metadata) => {
-                Some(EnvironmentSummary {
+                Found::Item(EnvironmentSummary {
                     id,
                     bytes: metadata.len(),
                     modified_at: metadata.modified().map_or(0, millis),
@@ -237,24 +252,34 @@ fn list_with(
                     archived_sessions: counts.archived_sessions,
                 })
             }
-            // An entry with a snapshot's name that is not a snapshot file.
-            Some(_) => continue,
-            None if counts.sessions > 0 => None,
-            // Gone since the directory was read, and named by no live chat.
-            None => continue,
+            // An entry with a snapshot's name that is not a snapshot file,
+            // which the chats naming it cannot load.
+            Some(_) if counts.sessions > 0 => Found::Unreadable,
+            None if counts.sessions > 0 => Found::Missing,
+            // Not a snapshot file, or gone since the directory was read, and
+            // named by no live chat.
+            Some(_) | None => continue,
         };
-        if listing.items.len() + listing.missing.len() == limit {
+        if listing.items.len() + listing.missing.len() + listing.unreadable.len() == limit {
             // Another snapshot follows the page.
             listing.next = last;
             break;
         }
-        match item {
-            Some(item) => listing.items.push(item),
-            None => listing.missing.push(id),
+        match found {
+            Found::Item(item) => listing.items.push(item),
+            Found::Missing => listing.missing.push(id),
+            Found::Unreadable => listing.unreadable.push(id),
         }
         last = Some(id);
     }
     Ok(listing)
+}
+
+/// What a listing found for one snapshot on its page.
+enum Found {
+    Item(EnvironmentSummary),
+    Missing,
+    Unreadable,
 }
 
 /// The snapshots in `directory` by the names of its entries, `<id>.json` as
