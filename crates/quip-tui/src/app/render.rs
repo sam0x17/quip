@@ -11,9 +11,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{
-    QueuedInputKind, QuietStartup, ResourceInventory, RunState, SessionShellActivity, TurnPhase,
-};
+use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -354,6 +352,7 @@ impl App {
             &self.extension_issues,
             self.preferences.quiet_startup,
         );
+        lines.extend(self.quiet_diagnostics(width));
         let offset = lines.len();
         lines.extend_from_slice(self.transcript.rows(width));
         let mut prompts: Vec<usize> = self
@@ -422,7 +421,7 @@ impl App {
 
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
         self.screen == Screen::Chat
-            && self.preferences.quiet_startup != QuietStartup::On
+            && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
             && self.models.modal.is_none()
             && self.tree.is_none()
@@ -1037,29 +1036,20 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-/// The startup header, which Pi's `quietStartup` trims: `header` keeps the
-/// logo, version and key hints but never lists loaded resources, and `true`
-/// draws no header. Resource diagnostics stay in every mode, as Pi shows
-/// them when quiet.
+/// The startup header. Pi's `quietStartup` trims it: `header` keeps the
+/// logo, version and key hints but lists no loaded resources, and `true`
+/// draws none. A quiet startup's diagnostics follow the header
+/// (`App::quiet_diagnostics`).
 fn header(
     width: u16,
     expanded: bool,
     frame: usize,
     resources: &ResourceInventory,
     extension_issues: &[String],
-    quiet: QuietStartup,
+    quiet: quip_types::QuietStartup,
 ) -> Vec<Line<'static>> {
-    let sections = resource_sections(resources, extension_issues, quiet == QuietStartup::Off);
-    if quiet == QuietStartup::On {
-        // Pi follows each diagnostics block with one blank row.
-        let mut lines = Vec::new();
-        if expanded {
-            for section in sections {
-                lines.extend(section.rows(width));
-                lines.push(Line::raw(""));
-            }
-        }
-        return lines;
+    if quiet == quip_types::QuietStartup::On {
+        return Vec::new();
     }
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
@@ -1118,7 +1108,7 @@ fn header(
             first.push(Span::styled(format!(" {text}"), role("muted")));
         }
         lines.push(Line::from(first));
-        let onboarding = if quiet == QuietStartup::Off {
+        let onboarding = if quiet == quip_types::QuietStartup::Off {
             "Press ctrl+o to show full startup help and loaded resources."
         } else {
             "Press ctrl+o to show full startup help."
@@ -1128,10 +1118,55 @@ fn header(
             Span::styled(onboarding, role("dim")),
         ]));
     }
-    if expanded {
-        for section in sections {
+    if expanded && quiet == quip_types::QuietStartup::Off {
+        // Pi draws its warning headings, such as "[Extension issues]", in the
+        // warning color.
+        for (label, entries, style, heading) in [
+            (
+                "[Context]",
+                resources
+                    .instructions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                role("muted"),
+                role("accent"),
+            ),
+            (
+                "[Prompts]",
+                resources
+                    .templates
+                    .iter()
+                    .map(|t| t.path.as_str())
+                    .collect(),
+                role("muted"),
+                role("accent"),
+            ),
+            (
+                "[Resource diagnostics]",
+                resources.diagnostics.iter().map(String::as_str).collect(),
+                role("warning"),
+                role("warning"),
+            ),
+            (
+                "[Extension issues]",
+                extension_issues.iter().map(String::as_str).collect(),
+                role("warning"),
+                role("warning"),
+            ),
+        ] {
+            if entries.is_empty() {
+                continue;
+            }
             lines.push(Line::raw(""));
-            lines.extend(section.rows(width));
+            lines.push(Line::styled(label, heading));
+            for entry in entries {
+                lines.extend(
+                    wrap_preview(entry, width.saturating_sub(1))
+                        .into_iter()
+                        .map(|line| pad_line(line, style)),
+                );
+            }
         }
     }
     lines.push(Line::raw(""));
@@ -1143,74 +1178,6 @@ fn header(
     );
     lines.push(Line::raw(""));
     lines
-}
-
-/// One non-empty block of the expanded header's resource listing or
-/// diagnostics.
-struct ResourceSection<'a> {
-    label: &'static str,
-    entries: Vec<&'a str>,
-    style: Style,
-    heading: Style,
-}
-
-impl ResourceSection<'_> {
-    fn rows(&self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::styled(self.label, self.heading)];
-        for entry in &self.entries {
-            lines.extend(
-                wrap_preview(entry, width.saturating_sub(1))
-                    .into_iter()
-                    .map(|line| pad_line(line, self.style)),
-            );
-        }
-        lines
-    }
-}
-
-/// The header's resource blocks that have entries. `[Context]` and
-/// `[Prompts]` list loaded resources, which quiet startup hides; the
-/// diagnostics follow either way.
-fn resource_sections<'a>(
-    resources: &'a ResourceInventory,
-    extension_issues: &'a [String],
-    listing: bool,
-) -> Vec<ResourceSection<'a>> {
-    // Pi draws its warning headings, such as "[Extension issues]", in the
-    // warning color.
-    let mut sections = Vec::new();
-    if listing {
-        sections.push(ResourceSection {
-            label: "[Context]",
-            entries: resources.instructions.iter().map(String::as_str).collect(),
-            style: role("muted"),
-            heading: role("accent"),
-        });
-        sections.push(ResourceSection {
-            label: "[Prompts]",
-            entries: resources
-                .templates
-                .iter()
-                .map(|t| t.path.as_str())
-                .collect(),
-            style: role("muted"),
-            heading: role("accent"),
-        });
-    }
-    sections.push(ResourceSection {
-        label: "[Resource diagnostics]",
-        entries: resources.diagnostics.iter().map(String::as_str).collect(),
-        style: role("warning"),
-        heading: role("warning"),
-    });
-    sections.push(ResourceSection {
-        label: "[Extension issues]",
-        entries: extension_issues.iter().map(String::as_str).collect(),
-        style: role("warning"),
-        heading: role("warning"),
-    });
-    sections.retain(|section| !section.entries.is_empty());
-    sections
 }
 
 fn wide_logo(width: u16, expanded: bool) -> bool {
@@ -1275,7 +1242,7 @@ fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn pad_line(line: Line<'static>, style: Style) -> Line<'static> {
+pub(super) fn pad_line(line: Line<'static>, style: Style) -> Line<'static> {
     Line::from(vec![Span::raw(" "), Span::styled(line.to_string(), style)])
 }
 
@@ -1351,6 +1318,7 @@ fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+    use quip_types::QuietStartup;
 
     #[test]
     fn expanded_header_lists_extension_issues() {
@@ -1387,7 +1355,14 @@ mod header_tests {
     }
 
     fn quiet_rows(quiet: QuietStartup, expanded: bool, issues: &[String]) -> Vec<String> {
-        let resources = ResourceInventory {
+        header(100, expanded, 0, &resources(), issues, quiet)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    fn resources() -> ResourceInventory {
+        ResourceInventory {
             instructions: vec!["/project/AGENTS.md".into()],
             templates: vec![quip_types::PromptTemplateInfo {
                 name: "review".into(),
@@ -1396,15 +1371,11 @@ mod header_tests {
                 path: "/project/.quip/prompts/review.md".into(),
             }],
             diagnostics: vec!["Context file is too large".into()],
-        };
-        header(100, expanded, 0, &resources, issues, quiet)
-            .iter()
-            .map(|line| line.to_string().trim_end().to_owned())
-            .collect()
+        }
     }
 
     #[test]
-    fn quiet_startup_keeps_the_header_without_resources_or_drops_it() {
+    fn quiet_startup_trims_the_header_or_drops_it() {
         let issues = ["Extension broken: extension could not start".to_owned()];
         let off = quiet_rows(QuietStartup::Off, false, &issues);
         assert!(off.iter().any(|row| {
@@ -1421,7 +1392,8 @@ mod header_tests {
         }
 
         // `header`: the logo, version and hints stay; the onboarding line
-        // drops " and loaded resources", and only the diagnostics remain.
+        // drops " and loaded resources", and the header lists nothing, even
+        // with Ctrl+O. The diagnostics follow it.
         let trimmed = quiet_rows(QuietStartup::Header, false, &issues);
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         assert!(trimmed.iter().any(|row| row.ends_with(&version)));
@@ -1439,39 +1411,47 @@ mod header_tests {
                 .iter()
                 .any(|row| row.ends_with(" ctrl+z to suspend"))
         );
-        assert!(
-            !expanded
-                .iter()
-                .any(|row| row == "[Context]" || row == "[Prompts]")
-        );
+        assert!(!expanded.iter().any(|row| row.starts_with('[')));
         assert!(!expanded.iter().any(|row| row.contains("AGENTS.md")));
-        for label in ["[Resource diagnostics]", "[Extension issues]"] {
-            assert!(expanded.iter().any(|row| row == label), "{label}");
-        }
+        assert_eq!(expanded.last().map(String::as_str), Some(""));
 
-        // `true`: no header at all; Ctrl+O shows only the diagnostics, each
-        // followed by a blank row.
+        // `true`: no header at all.
         assert!(quiet_rows(QuietStartup::On, false, &issues).is_empty());
-        assert_eq!(
-            quiet_rows(QuietStartup::On, true, &issues),
-            [
-                "[Resource diagnostics]",
-                " Context file is too large",
-                "",
-                "[Extension issues]",
-                " Extension broken: extension could not start",
-                "",
-            ]
-        );
-        let lines = header(
-            100,
-            true,
-            0,
-            &ResourceInventory::default(),
-            &issues,
-            QuietStartup::On,
-        );
-        assert_eq!(lines[0].style, role("warning"));
+        assert!(quiet_rows(QuietStartup::On, true, &issues).is_empty());
+    }
+
+    #[test]
+    fn a_quiet_startup_shows_its_diagnostics_below_the_header_without_ctrl_o() {
+        let mut app = crate::app::tests::attached();
+        app.status.clear();
+        app.resources = resources();
+        app.extension_issues = vec!["Extension broken: extension could not start".into()];
+        let diagnostics = [
+            "[Resource diagnostics]",
+            " Context file is too large",
+            "",
+            "[Extension issues]",
+            " Extension broken: extension could not start",
+            "",
+        ];
+        for quiet in [QuietStartup::Header, QuietStartup::On] {
+            app.preferences.quiet_startup = quiet;
+            for expanded in [false, true] {
+                app.tools = expanded;
+                let header = quiet_rows(quiet, expanded, &app.extension_issues);
+                let (document, _) = app.document(100);
+                let rows: Vec<String> = document
+                    .iter()
+                    .map(|line| line.to_string().trim_end().to_owned())
+                    .collect();
+                assert_eq!(rows[..header.len()], header[..], "{quiet:?}");
+                assert_eq!(rows[header.len()..], diagnostics, "{quiet:?} {expanded}");
+                let heading = &document[header.len()];
+                assert_eq!(heading.style, role("warning"));
+            }
+        }
+        app.preferences.quiet_startup = QuietStartup::Off;
+        assert!(app.quiet_diagnostics(100).is_empty());
     }
 
     #[test]
