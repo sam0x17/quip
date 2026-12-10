@@ -1063,7 +1063,9 @@ silently pull execution back into the terminal client.
 x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
 example extension with only the SDK, and builds the TUI in isolation with its
-normal/build/development dependency boundary enforced.
+normal/build/development dependency boundary enforced. It also runs the
+`quip-types` tests without fault injection and checks that no ordinary build
+enables it (see [Fault injection](#fault-injection)).
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
@@ -1149,7 +1151,13 @@ fakes against the real client, does not reach crates that use it.
   context. A reply can hold, delay, truncate or reset the connection. `finish`
   fails on an unexpected, oversized or unrequested exchange.
 - `process`: `ChildGuard` kills and reaps a child, and the process group it
-  leads, when a test ends or panics.
+  leads, when a test ends or panics. `helper!` declares an ignored test whose
+  body runs only in a copy of the test binary that `reexec!` starts for it,
+  for crash tests that need a process to kill. `PidHolder` keeps a PID a test
+  can record, and `sigkill`, `sigkill_group` and `assert_gone` signal and
+  check processes, refusing to signal the test itself.
+- `fault`: fault plans (below), and waits for the process that reached a
+  point.
 - `oracle`, `ledger` and `canary`: byte-exact document checks, a hidden
   temporary-file rule, directory snapshots, an effect ledger that counts side
   effects, and canary secrets with a scan over files, trees and captured
@@ -1171,3 +1179,72 @@ Run the package's self-tests with:
 ```sh
 cargo test -p quip-test-support --all-targets --locked
 ```
+
+### Fault injection
+
+`quip_types::fault` marks places in production code where a test may pause,
+kill, slow or fail a process, so a crash test can stop the daemon at an exact
+step instead of racing it. The points exist in every build, but without the
+`quip-types` feature `fault-injection` they are inline no-ops that never read
+the environment. No product crate enables the feature. A crate whose tests
+inject faults enables it as a development dependency:
+
+```toml
+[dev-dependencies]
+quip-types = { workspace = true, features = ["fault-injection"] }
+```
+
+Cargo then turns it on for every artifact of that test build, including the
+`quip` binary that `quip-cli`'s integration tests run, and for no ordinary
+build: `cargo build`, `cargo build --release`, `cargo install` and the
+package rehearsal never see development dependencies. `--all-features`, as in
+CI's workspace check and tests, turns it on too, so treat a build with that
+flag as a test build. `quip --version` prints `quip <version>
+(fault-injection)` when the feature is on. CI runs `cargo test -p quip-types`
+without the feature and checks that the normal dependency trees of `quip-cli`
+and the workspace build `quip-types` without it.
+
+`quip_types::fault::KNOWN_POINTS` lists the points; each accepts only the
+actions its call site can perform. No production code calls them yet: the
+journal, settings, blob, environment, setup, executor and workspace sites land
+with the failure-matrix rows that use them.
+
+A `quip` process reads its plan once, from `QUIP_FAULTS`, after the hidden
+`__exec-gate`, `__shell-guard` and clipboard helpers have returned, so those
+never act on one. Entries are separated by `;`:
+
+```text
+role:point[/qualifier]=action[@hit][~scope]
+```
+
+- `role` is `daemon` for `quip daemon run` and the service's managed daemon,
+  and `cli` for every other command. A process applies only its own role's
+  entries, but checks all of them: an unknown point or an action the point
+  cannot perform makes it exit with `quip: QUIP_FAULTS: ...`.
+- `qualifier` narrows a point, for example to one file name or command kind;
+  without one, the entry matches every qualifier.
+- `action` is `pause` (create `<QUIP_FAULT_MARKERS>/<point>.<pid>.reached`
+  and park the thread until the test kills the process), `exit[:code]` (exit
+  at once, code 86 by default, without running destructors), one of
+  `error:ENOSPC`, `error:EIO`, `error:EDQUOT` and `error:EACCES`,
+  `delay:<ms>`, `hang` (create the marker and never finish an asynchronous
+  step) or `param:<n>`.
+- `@hit` fires on that matching call only, counting from 1; otherwise every
+  matching call fires.
+- `~scope` limits the entry to call sites whose path lies under that absolute
+  path.
+
+Build plans with `FaultPlan` rather than by hand: `to_env()` gives the
+variables for a child process, and `quip_test_support::fault::wait_reached`
+returns the PID of the process that paused, ready for `process::sigkill`.
+Environment snapshots never capture `QUIP_FAULTS` or `QUIP_FAULT_MARKERS`, so
+a plan never reaches the tools, MCP servers and extensions a chat launches, or
+a `quip` command one of them runs.
+
+In-process tests call `FaultPlan::install`, which keeps the plan until the
+returned guard is dropped. Each entry must be scoped to the test's own
+temporary directory, so tests running in parallel cannot trigger each other's
+faults. `install_exclusive` also accepts unscoped entries while it holds a
+process-wide lock; use it only in a test target whose fault tests all take
+that lock. Without the feature, `install` and `to_env` panic instead of letting
+a test pass without its fault.
