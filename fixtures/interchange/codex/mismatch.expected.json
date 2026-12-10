@@ -1,0 +1,66 @@
+{
+  "meta": {
+    "thread_id": "0199a0b1-0000-7000-8000-000000000000",
+    "cwd": "/work/demo",
+    "originator": "codex_cli_rs",
+    "cli_version": "0.175.0",
+    "model_provider": "openai",
+    "source": "cli",
+    "forked_from_id": null,
+    "git_branch": "main",
+    "model": null,
+    "subagent": false
+  },
+  "items": [
+    {
+      "line": 3,
+      "timestamp_ms": 1796202003000,
+      "turn": 0,
+      "kind": {
+        "prompt": "Check the version.",
+        "images": 0,
+        "confirmation": "Mismatch"
+      }
+    },
+    {
+      "line": 5,
+      "timestamp_ms": 1796202005000,
+      "turn": 0,
+      "kind": {
+        "assistant": "0.1.0.",
+        "phase": null
+      }
+    }
+  ],
+  "turns": [
+    [
+      "turn-1",
+      true,
+      null
+    ]
+  ],
+  "prior": null,
+  "compacted": [],
+  "unmaterialized": [],
+  "goals": [],
+  "stats": {
+    "lines": 6,
+    "blank_lines": 0,
+    "invalid_lines": 0,
+    "oversized_lines": 0,
+    "partial_last_line": false,
+    "unknown_types": 0,
+    "metadata_lines": 3,
+    "harness_items": 0,
+    "rollbacks": 0,
+    "rolled_back_items": 0,
+    "compacted_items": 0,
+    "encrypted_compactions": 0,
+    "encrypted_items": 0,
+    "empty_reasoning": 0,
+    "confirmed_prompts": 0,
+    "mismatched_prompts": 1,
+    "unmatched_confirmations": 1,
+    "thread_id_mismatch": true
+  }
+}

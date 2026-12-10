@@ -1,0 +1,85 @@
+{
+  "meta": {
+    "thread_id": "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b",
+    "cwd": "/work/demo",
+    "originator": "codex_cli_rs",
+    "cli_version": "0.175.0",
+    "model_provider": "openai",
+    "source": "cli",
+    "forked_from_id": null,
+    "git_branch": "main",
+    "model": null,
+    "subagent": false
+  },
+  "items": [
+    {
+      "line": 5,
+      "timestamp_ms": 1796202005000,
+      "turn": null,
+      "kind": {
+        "prompt": "Rename foo to bar.",
+        "images": 0,
+        "confirmation": "PrefixOnly"
+      }
+    },
+    {
+      "line": 6,
+      "timestamp_ms": 1796202006000,
+      "turn": null,
+      "kind": {
+        "call": "call_r1",
+        "name": "shell",
+        "namespace": null,
+        "arguments": "{\"command\": [\"sed\", \"-i\", \"s/foo/bar/\", \"x.rs\"]}"
+      }
+    },
+    {
+      "line": 7,
+      "timestamp_ms": 1796202007000,
+      "turn": null,
+      "kind": {
+        "output": "call_r1",
+        "custom": false,
+        "parts": [
+          {
+            "text": ""
+          }
+        ]
+      }
+    },
+    {
+      "line": 8,
+      "timestamp_ms": 1796202008000,
+      "turn": null,
+      "kind": {
+        "assistant": "Renamed.",
+        "phase": null
+      }
+    }
+  ],
+  "turns": [],
+  "prior": null,
+  "compacted": [],
+  "unmaterialized": [],
+  "goals": [],
+  "stats": {
+    "lines": 8,
+    "blank_lines": 0,
+    "invalid_lines": 0,
+    "oversized_lines": 0,
+    "partial_last_line": false,
+    "unknown_types": 0,
+    "metadata_lines": 0,
+    "harness_items": 3,
+    "rollbacks": 0,
+    "rolled_back_items": 0,
+    "compacted_items": 0,
+    "encrypted_compactions": 0,
+    "encrypted_items": 0,
+    "empty_reasoning": 0,
+    "confirmed_prompts": 0,
+    "mismatched_prompts": 0,
+    "unmatched_confirmations": 0,
+    "thread_id_mismatch": false
+  }
+}

@@ -38,6 +38,7 @@ fn worker(paths: RuntimePaths) -> Worker {
     let (updates, _) = mpsc::channel(8);
     Worker {
         paths,
+        launch_setup: None,
         ephemeral_launch: false,
         private_scope: None,
         client: None,
@@ -373,6 +374,7 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
                             reason: None,
                             pause_requested: false,
                             pause_reason: None,
+                            model_retry: None,
                         }),
                     }))),
                 };
@@ -966,6 +968,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            model_retry: None,
         };
         let mut new_session = old_session.clone();
         new_session.active_branch = BranchId::new();
@@ -985,6 +988,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             reason: None,
             pause_requested: true,
             pause_reason: None,
+            model_retry: None,
         };
         let expected = new_run.clone();
 
@@ -1137,6 +1141,7 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
         partial_response: serde_json::Value::Null,
         model: None,
         usage: None,
+        failure: None,
     });
     let completed = node(NodePayload::Message(Message::text(
         Role::Assistant,
@@ -1241,6 +1246,7 @@ async fn deleting_the_attached_chat_forgets_it_and_opens_the_picker() {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            model_retry: None,
         });
         worker.input_queue = Some((branch.id, Vec::new()));
         worker.goal_refresh = Some(Instant::now());
@@ -1959,6 +1965,7 @@ fn preview(existing: Option<SessionId>, cwd: &str) -> SessionImportPreview {
         branches: 1,
         nodes: 1,
         existing,
+        foreign: None,
     }
 }
 
@@ -2062,4 +2069,418 @@ async fn a_remote_delete_discards_a_staged_import() {
     })
     .await
     .unwrap();
+}
+
+/// The state the launch-setup test's daemon reports, with two models that
+/// offer Qwen's levels.
+fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
+    let levels = vec![
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::High,
+        ReasoningLevel::Xhigh,
+    ];
+    let model = |id: &str| ChatModel {
+        id: id.into(),
+        name: id.into(),
+        provider: "oMLX".into(),
+        thinking_levels: levels.clone(),
+        ..ChatModel::default()
+    };
+    ChatModelState {
+        session_id,
+        preferences: ChatModelPreferences {
+            revision,
+            ..ChatModelPreferences::default()
+        },
+        models: vec![model("qwen4-abliterated"), model("qwen4-standard")],
+        display: DisplayProfile {
+            model: "qwen4-abliterated".into(),
+            thinking: "high".into(),
+            context_tokens: 4_096,
+            automatic_compaction: false,
+        },
+        context_limit: 4_096,
+        context_choices: vec![4_096],
+        context_reason: String::new(),
+        context_hint: String::new(),
+        default_thinking: Some(ReasoningLevel::High),
+    }
+}
+
+#[tokio::test]
+async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_once() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            // Extension listings come on connections of their own.
+            let others = tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    tokio::spawn(async move {
+                        let mut stream = BufReader::new(socket);
+                        let request = read_request(&mut stream).await;
+                        assert!(matches!(request.action, ClientAction::ListExtensionCommands { .. }));
+                        reply(&mut stream, &request, ServerResult::ExtensionCommands(ExtensionCommandList::default())).await;
+                    });
+                }
+            });
+            let mut stream = BufReader::new(socket);
+            for first in [true, false] {
+                let bind = read_request(&mut stream).await;
+                assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
+                reply(&mut stream, &bind, ServerResult::BoundSession { session: session.clone(), ephemeral: false }).await;
+                if first {
+                    let read = read_request(&mut stream).await;
+                    assert!(matches!(read.action, ClientAction::GetChatModels { session_id } if session_id == id));
+                    reply(&mut stream, &read, ServerResult::ChatModels(launch_chat_models(id, 3))).await;
+                    let write = read_request(&mut stream).await;
+                    let ClientAction::SetChatModels(update) = &write.action else {
+                        panic!("expected the launch flags' write, got {:?}", write.action);
+                    };
+                    assert_eq!((update.session_id, update.expected_revision), (id, 3));
+                    assert_eq!(update.change, ChatModelChange::Batch(vec![
+                        ChatModelChange::Model("qwen4-standard".into()),
+                        ChatModelChange::Thinking(ReasoningLevel::Low),
+                    ]));
+                    reply(&mut stream, &write, ServerResult::ChatModels(launch_chat_models(id, 4))).await;
+                }
+                for step in 0..6 {
+                    let request = read_request(&mut stream).await;
+                    let result = match (&request.action, step) {
+                        (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
+                        (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
+                        (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
+                        (ClientAction::GetChatModels { .. }, 3) => ServerResult::ChatModels(launch_chat_models(id, 4)),
+                        (ClientAction::GetSessionResources { .. }, 4) => ServerResult::SessionResources(Default::default()),
+                        (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                        _ => panic!("unexpected attach request {request:?}"),
+                    };
+                    reply(&mut stream, &request, result).await;
+                }
+            }
+            others.abort();
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        // `minimal` is clamped to the chosen model's lowest level above off.
+        worker.launch_setup = Some(PreparedSetup {
+            models: chat_setup::ModelChoice {
+                model: Some("qwen4-standard".into()),
+                thinking: Some(PiThinkingLevel::Minimal),
+            },
+            name: None,
+        });
+        worker.attach(id).await.unwrap();
+        assert!(worker.launch_setup.is_none());
+        worker.attach(id).await.unwrap();
+        server.await.unwrap();
+        drop(worker);
+        let mut attached = 0;
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Attached { .. } => attached += 1,
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(attached, 2);
+    })
+    .await
+    .expect("the launch flags must apply within the timeout");
+}
+
+#[tokio::test]
+async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(&mut stream, &bind, ServerResult::BoundSession { session, ephemeral: false }).await;
+            let read = read_request(&mut stream).await;
+            reply(&mut stream, &read, ServerResult::ChatModels(launch_chat_models(id, 3))).await;
+            let write = read_request(&mut stream).await;
+            assert!(matches!(write.action, ClientAction::SetChatModels(_)));
+            reply_result(&mut stream, &write, Err(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: "fixture refusal".into(),
+            })).await;
+            // The chat still opens on the same connection.
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetBranch { .. }));
+            reply(&mut stream, &request, ServerResult::Branch(branch)).await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::ReadBranch { .. }));
+            reply(&mut stream, &request, ServerResult::Nodes(Vec::new())).await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetActiveRun { .. }));
+            reply(&mut stream, &request, ServerResult::ActiveRun(None)).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(PreparedSetup {
+            models: chat_setup::ModelChoice {
+                model: Some("qwen4-standard".into()),
+                thinking: None,
+            },
+            name: None,
+        });
+        // The fixture stops answering after the chat is shown.
+        let _ = worker.attach(id).await;
+        server.await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(
+            matches!(rx.recv().await, Some(Update::Error { message, draft: None }) if message.contains("fixture refusal"))
+        );
+        assert!(worker.launch_setup.is_none());
+    })
+    .await
+    .expect("a refused launch flag must not stop the chat from opening");
+}
+
+fn launch_model_setup() -> PreparedSetup {
+    PreparedSetup {
+        models: chat_setup::ModelChoice {
+            model: Some("qwen4-standard".into()),
+            thinking: None,
+        },
+        name: None,
+    }
+}
+
+/// Answers the requests that show a bound chat after its launch flags.
+async fn answer_attach(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    branch: &Branch,
+) {
+    for step in 0..6 {
+        let request = read_request(stream).await;
+        let result = match (&request.action, step) {
+            (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
+            (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
+            (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
+            (ClientAction::GetChatModels { .. }, 3) => {
+                ServerResult::ChatModels(launch_chat_models(id, 3))
+            }
+            (ClientAction::GetSessionResources { .. }, 4) => {
+                ServerResult::SessionResources(Default::default())
+            }
+            (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+            _ => panic!("unexpected attach request {request:?}"),
+        };
+        reply(stream, &request, result).await;
+    }
+}
+
+#[tokio::test]
+async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let prefix = "<file name=\"/tmp/launch.txt\">launch file</file>\n";
+        let mut prompt = UserPrompt::new(
+            prefix.into(),
+            vec![Attachment::text("notes.txt".into(), "launch notes".into())],
+        );
+        prompt.append_invocation("a prompt for qwen4-standard only");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            let read = read_request(&mut stream).await;
+            assert!(matches!(read.action, ClientAction::GetChatModels { .. }));
+            reply(
+                &mut stream,
+                &read,
+                ServerResult::ChatModels(launch_chat_models(id, 3)),
+            )
+            .await;
+            let write = read_request(&mut stream).await;
+            assert!(matches!(write.action, ClientAction::SetChatModels(_)));
+            reply_result(
+                &mut stream,
+                &write,
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "fixture refusal".into(),
+                }),
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+            // Nothing is submitted: the connection closes with the worker.
+            let mut line = String::new();
+            assert_eq!(
+                stream.read_line(&mut line).await.unwrap(),
+                0,
+                "unexpected request {line}"
+            );
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(launch_model_setup());
+        worker.deferred_prompt = Some((id, prompt.clone()));
+        worker.attach(id).await.unwrap();
+        assert!(
+            worker.pending.is_none(),
+            "the launch prompt must not start a turn"
+        );
+        assert!(worker.deferred_prompt.is_none() && worker.launch_setup.is_none());
+        // Submitting the restored draft keeps the CLI file boundary.
+        assert_eq!(worker.launch_prefix, Some((id, prefix.to_owned())));
+        drop(worker);
+        server.await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Attached { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::SubmittingAttachments(session_id, files))
+                if session_id == id && files == prompt.attachments
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Error { message, draft: Some(draft) })
+                if message.contains("fixture refusal") && draft == prompt.text
+        ));
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                Update::Accepted => panic!("unexpected acceptance"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a refused launch flag must keep its prompt");
+}
+
+#[tokio::test]
+async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            // The refusal is lost with a connection that closes before the
+            // chat is shown.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session: session.clone(),
+                    ephemeral: false,
+                },
+            )
+            .await;
+            let read = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &read,
+                ServerResult::ChatModels(launch_chat_models(id, 3)),
+            )
+            .await;
+            let write = read_request(&mut stream).await;
+            assert!(matches!(write.action, ClientAction::SetChatModels(_)));
+            reply_result(
+                &mut stream,
+                &write,
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "fixture refusal".into(),
+                }),
+            )
+            .await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetBranch { .. }));
+            drop(stream);
+            // The retry applies the flags before the chat is shown.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            assert!(
+                matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id)
+            );
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            let read = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &read,
+                ServerResult::ChatModels(launch_chat_models(id, 3)),
+            )
+            .await;
+            let write = read_request(&mut stream).await;
+            let ClientAction::SetChatModels(update) = &write.action else {
+                panic!("expected the launch flags' write, got {:?}", write.action);
+            };
+            assert_eq!(
+                update.change,
+                ChatModelChange::Model("qwen4-standard".into())
+            );
+            reply(
+                &mut stream,
+                &write,
+                ServerResult::ChatModels(launch_chat_models(id, 4)),
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.launch_setup = Some(launch_model_setup());
+        worker.deferred_prompt = Some((id, UserPrompt::from("launch prompt")));
+        assert!(worker.attach(id).await.is_err());
+        assert_eq!(worker.pending_attach, Some(id));
+        assert!(worker.launch_setup.is_some() && worker.deferred_prompt.is_some());
+        assert!(worker.pending.is_none());
+        worker.refresh().await.unwrap();
+        server.await.unwrap();
+        assert!(worker.launch_setup.is_none() && worker.deferred_prompt.is_none());
+        assert!(matches!(
+            worker.pending.as_ref().map(|pending| &pending.action),
+            Some(ClientAction::StartTurn(_))
+        ));
+        drop(worker);
+        let mut attached = 0;
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Attached { .. } => attached += 1,
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(attached, 1);
+    })
+    .await
+    .expect("the retried launch flags must apply within the timeout");
 }

@@ -1,0 +1,1070 @@
+//! Automatic retry of transient model failures. Backoffs run on an injected
+//! clock that records each requested delay, except in one test of the default
+//! sleep; loopback HTTP keeps real time.
+
+use super::*;
+use quip_agent::executor::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
+use std::{collections::VecDeque, future::Future, pin::Pin};
+
+/// Records each backoff. Without `release` a sleep returns at once; with it a
+/// sleep waits until the test releases it.
+#[derive(Default)]
+struct TestClock {
+    delays: Mutex<Vec<u64>>,
+    entered: Notify,
+    release: Option<Notify>,
+}
+
+impl TestClock {
+    fn held() -> Arc<Self> {
+        Arc::new(Self {
+            release: Some(Notify::new()),
+            ..Self::default()
+        })
+    }
+
+    fn delays(&self) -> Vec<u64> {
+        self.delays.lock().unwrap().clone()
+    }
+}
+
+impl RetryClock for TestClock {
+    fn sleep(&self, delay: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.delays
+            .lock()
+            .unwrap()
+            .push(u64::try_from(delay.as_millis()).unwrap());
+        self.entered.notify_one();
+        Box::pin(async move {
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+        })
+    }
+}
+
+fn enable_retry(fixture: &mut Fixture, clock: Arc<TestClock>) {
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::QWEN_PI));
+    fixture.executor.retry_clock = Some(clock);
+}
+
+fn unavailable() -> Reply {
+    Reply {
+        bytes: br#"{"error":{"message":"Try again shortly.","type":"server_error"}}"#.to_vec(),
+        hold_open: false,
+        status: 503,
+    }
+}
+
+fn unauthorized() -> Reply {
+    Reply {
+        bytes: br#"{"error":{"message":"Invalid API key.","type":"authentication_error"}}"#
+            .to_vec(),
+        hold_open: false,
+        status: 401,
+    }
+}
+
+/// A stream that ends cleanly without its completion marker.
+fn cut_short(value: Value) -> Reply {
+    Reply {
+        bytes: delta(value, Value::Null),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+/// A tokenizer reply that counts three tokens.
+fn counted() -> Reply {
+    Reply {
+        bytes: json!({"count":3,"tokens":[1,2,3],"max_model_len":262_144})
+            .to_string()
+            .into_bytes(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+/// The fake server's endpoint, counting tokens on the same server first.
+fn counting(server: &FakeServer) -> EndpointConfig {
+    server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap()
+}
+
+/// A stream that reports a context overflow after some text.
+fn overflow_after(text: &str) -> Reply {
+    Reply {
+        bytes: [
+            delta(json!({ "content": text }), Value::Null),
+            br#"data: {"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#.to_vec(),
+            b"\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+/// Failed attempts kept as history, oldest first.
+fn attempts(fixture: &Fixture) -> Vec<(Vec<ContentBlock>, Value, Option<AttemptFailure>)> {
+    fixture
+        .history()
+        .into_iter()
+        .filter_map(|node| match node.payload {
+            NodePayload::InterruptedAssistant {
+                content,
+                partial_response,
+                failure,
+                ..
+            } => Some((content, partial_response, failure)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn failures(fixture: &Fixture) -> Vec<Option<(Option<TransientCause>, Option<u32>)>> {
+    attempts(fixture)
+        .into_iter()
+        .map(|(_, _, failure)| failure.map(|failure| (failure.cause, failure.retry_attempt)))
+        .collect()
+}
+
+fn answers(fixture: &Fixture, text: &str) -> usize {
+    fixture
+        .history()
+        .iter()
+        .filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Assistant && message.content == [ContentBlock::text(text)]))
+        .count()
+}
+
+fn checkpoints(fixture: &Fixture) -> usize {
+    fixture
+        .history()
+        .iter()
+        .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+        .count()
+}
+
+async fn run(fixture: &Fixture, cancellation: Cancellation) -> TurnOutcome {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.executor.execute(fixture.run.lease(), cancellation),
+    )
+    .await
+    .expect("the executor must not wait out a real backoff")
+    .unwrap()
+}
+
+/// Routes through `permit`, counting live engine assignments. Each call takes
+/// the next scripted revocation signal; `None` means no engine is available.
+struct ScriptedRouter {
+    provider: OpenAiProvider,
+    permit: Arc<Semaphore>,
+    gate: Option<Arc<InferenceProbe>>,
+    script: Mutex<VecDeque<Option<Cancellation>>>,
+    calls: AtomicUsize,
+    assignments: Arc<AtomicUsize>,
+}
+
+impl ScriptedRouter {
+    fn new(fixture: &Fixture, script: impl IntoIterator<Item = Option<Cancellation>>) -> Self {
+        Self {
+            provider: fixture.executor.provider.clone(),
+            permit: fixture.executor.admission.clone(),
+            gate: None,
+            script: Mutex::new(script.into_iter().collect()),
+            calls: AtomicUsize::new(0),
+            assignments: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+struct Assignment(Arc<AtomicUsize>);
+
+impl Drop for Assignment {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl InferenceRouter for ScriptedRouter {
+    fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.script.lock().unwrap().pop_front();
+            let revoked = match next {
+                Some(None) => return Ok(None),
+                Some(Some(revoked)) => revoked,
+                None => Cancellation::new(),
+            };
+            self.assignments.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(InferenceRoute {
+                provider: self.provider.clone(),
+                permit: self.permit.clone(),
+                gate: self.gate.clone().map(|gate| gate as Arc<dyn InferenceGate>),
+                reasoning: None,
+                context_tokens: None,
+                revoked,
+                assignment: Box::new(Assignment(self.assignments.clone())),
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_transient_failure_is_retried_after_its_delay_with_the_same_request() {
+    let server = FakeServer::start(vec![unavailable(), answer("Recovered.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(clock.delays(), [2_000]);
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Completed);
+    assert_eq!(
+        run.model_retry, None,
+        "an accepted response clears the record"
+    );
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::ServerError), Some(1)))]
+    );
+    let (content, _, failure) = attempts(&fixture).remove(0);
+    assert!(content.is_empty());
+    assert_eq!(failure.unwrap().message, "Try again shortly.");
+    assert_eq!(answers(&fixture, "Recovered."), 1);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0], requests[1],
+        "only the failed request is repeated"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_retries_block_with_a_typed_transient_failure() {
+    let server = FakeServer::start(vec![unavailable(), unavailable(), unavailable()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("exhausted retries must block");
+    };
+    assert_eq!(reason, "Backend: Try again shortly.");
+    assert_eq!(clock.delays(), [2_000, 4_000]);
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Blocked);
+    assert_eq!(run.reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(
+        run.model_retry,
+        Some(ModelRetry {
+            attempt: 2,
+            max_attempts: 2,
+            cause: Some(TransientCause::ServerError),
+            error: "Try again shortly.".into(),
+            status: ModelRetryStatus::Failed {
+                final_transient: true
+            },
+        })
+    );
+    let cause = Some(TransientCause::ServerError);
+    assert_eq!(
+        failures(&fixture),
+        [
+            Some((cause, Some(1))),
+            Some((cause, Some(2))),
+            Some((cause, None))
+        ],
+        "each attempt records the retry its failure scheduled"
+    );
+    assert_eq!(server.finish().await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_lasting_failure_is_final_and_records_no_cause() {
+    for after_retry in [false, true] {
+        let mut replies = vec![unauthorized()];
+        if after_retry {
+            replies.insert(0, unavailable());
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+            panic!("an authentication failure must block");
+        };
+        assert_eq!(reason, "Authentication: Invalid API key.");
+        let lasting = Some((None, None));
+        let run = fixture.saved_run();
+        if after_retry {
+            assert_eq!(clock.delays(), [2_000]);
+            assert_eq!(
+                failures(&fixture),
+                [Some((Some(TransientCause::ServerError), Some(1))), lasting]
+            );
+            assert_eq!(
+                run.model_retry,
+                Some(ModelRetry {
+                    attempt: 1,
+                    max_attempts: 2,
+                    cause: None,
+                    error: "Invalid API key.".into(),
+                    status: ModelRetryStatus::Failed {
+                        final_transient: false
+                    },
+                }),
+                "the live retry is marked failed with the bare diagnostic"
+            );
+            assert_eq!(server.finish().await.len(), 2);
+        } else {
+            assert!(clock.delays().is_empty());
+            assert_eq!(failures(&fixture), [lasting]);
+            assert_eq!(run.model_retry, None, "no retry was ever scheduled");
+            assert_eq!(server.finish().await.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_requests_and_length_truncation_are_never_retried() {
+    let invalid = Reply {
+        bytes: br#"{"error":{"message":"Unknown field.","type":"invalid_request_error"}}"#.to_vec(),
+        hold_open: false,
+        status: 400,
+    };
+    let truncated = Reply {
+        bytes: [
+            delta(
+                json!({"content":"Cut at the output limit"}),
+                json!("length"),
+            ),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    };
+    for (reply, kind) in [(invalid, "InvalidRequest"), (truncated, "Truncated")] {
+        let server = FakeServer::start(vec![reply]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+            panic!("a lasting failure must block");
+        };
+        assert!(reason.starts_with(&format!("{kind}: ")), "{reason}");
+        assert!(clock.delays().is_empty());
+        assert_eq!(failures(&fixture), [Some((None, None))]);
+        assert_eq!(fixture.saved_run().model_retry, None);
+        assert_eq!(server.finish().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn without_a_policy_a_transient_failure_is_final_but_typed() {
+    let server = FakeServer::start(vec![unavailable()]).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("a disabled policy must block");
+    };
+    assert_eq!(reason, "Backend: Try again shortly.");
+    let retry = fixture.saved_run().model_retry.unwrap();
+    assert_eq!((retry.attempt, retry.max_attempts), (0, 0));
+    assert_eq!(
+        retry.status,
+        ModelRetryStatus::Failed {
+            final_transient: true
+        }
+    );
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::ServerError), None))]
+    );
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_policy_is_sampled_again_at_each_failure() {
+    let server = FakeServer::start(vec![unavailable(), unavailable()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let samples = Arc::new(AtomicUsize::new(0));
+    let counted = samples.clone();
+    fixture.executor.retry_policy = Some(Arc::new(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            RetryPolicy::QWEN_PI
+        } else {
+            RetryPolicy::DISABLED
+        }
+    }));
+    assert!(matches!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Blocked { .. }
+    ));
+    assert_eq!(samples.load(Ordering::SeqCst), 2);
+    assert_eq!(clock.delays(), [2_000]);
+    let retry = fixture.saved_run().model_retry.unwrap();
+    assert_eq!((retry.attempt, retry.max_attempts), (1, 0));
+    assert_eq!(server.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn partial_tool_call_fragments_of_a_failed_attempt_never_execute() {
+    let server = FakeServer::start(vec![
+        cut_short(json!({"tool_calls":[{"index":0,"id":"fragment-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"result.txt\",\"content\":\"partial"}}]})),
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"result.txt","content":"complete\n"}),
+        ),
+        answer("Saved."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    enable_retry(&mut fixture, Arc::new(TestClock::default()));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("result.txt")).unwrap(),
+        "complete\n"
+    );
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 1, "only the accepted call is prepared");
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert_ne!(tools[0].call_id, "fragment-1");
+    let attempts = attempts(&fixture);
+    assert_eq!(attempts.len(), 1);
+    let (_, partial, failure) = &attempts[0];
+    assert_eq!(partial["tool_calls"][0]["id"], "fragment-1");
+    assert_eq!(
+        failure.as_ref().unwrap().cause,
+        Some(TransientCause::StreamTruncated)
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[1]);
+    assert!(!requests[2].to_string().contains("fragment-1"));
+}
+
+#[tokio::test]
+async fn a_retry_after_a_tool_round_repeats_only_the_model_request() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"result.txt","content":"once\n"}),
+        ),
+        unavailable(),
+        answer("Written once."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    enable_retry(&mut fixture, Arc::new(TestClock::default()));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 1, "the settled tool is not dispatched again");
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("result.txt")).unwrap(),
+        "once\n"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1], requests[2]);
+    assert!(
+        requests[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool"),
+        "the retried request carries the settled result"
+    );
+}
+
+#[tokio::test]
+async fn the_backoff_holds_no_permit_gate_lease_or_engine_route() {
+    let server = FakeServer::start(vec![unavailable(), answer("A recovered.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = TestClock::held();
+    enable_retry(&mut fixture, clock.clone());
+    let probe = Arc::new(InferenceProbe::default());
+    let mut router = ScriptedRouter::new(&fixture, []);
+    router.gate = Some(probe.clone());
+    let router = Arc::new(router);
+    fixture.executor.inference_router = Some(router.clone());
+    let shared = fixture.executor.admission.clone();
+    let other_server = FakeServer::start(vec![answer("B ran during the backoff.")]).await;
+    let mut other = Fixture::new(other_server.endpoint.clone());
+    other.executor.admission = shared.clone();
+    let during_backoff = async {
+        clock.entered.notified().await;
+        assert_eq!(shared.available_permits(), 1);
+        assert_eq!(probe.active.load(Ordering::SeqCst), 0);
+        assert_eq!(router.assignments.load(Ordering::SeqCst), 0);
+        let waiting = fixture.saved_run();
+        assert_eq!(waiting.state, RunState::Waiting);
+        assert_eq!(
+            waiting.model_retry.unwrap().status,
+            ModelRetryStatus::Scheduled {
+                delay_ms: 2_000,
+                scheduled_at: 1_000,
+                eligible_at: 3_000
+            }
+        );
+        // The other chat runs on the single slot while this one waits.
+        assert_eq!(
+            run(&other, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        clock.release.as_ref().unwrap().notify_one();
+    };
+    let (outcome, ()) = tokio::join!(run(&fixture, Cancellation::new()), during_backoff);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(
+        router.calls.load(Ordering::SeqCst),
+        2,
+        "the retry routes again"
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(router.assignments.load(Ordering::SeqCst), 0);
+    assert_eq!(server.finish().await.len(), 2);
+    assert_eq!(other_server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn revoking_the_engine_during_the_backoff_routes_again() {
+    for available in [false, true] {
+        let mut replies = vec![unavailable()];
+        if available {
+            replies.push(answer("A new engine generation answered."));
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = TestClock::held();
+        enable_retry(&mut fixture, clock.clone());
+        let revoked = Cancellation::new();
+        let next = available.then(Cancellation::new);
+        let router = Arc::new(ScriptedRouter::new(&fixture, [Some(revoked.clone()), next]));
+        fixture.executor.inference_router = Some(router.clone());
+        let revoke = async {
+            clock.entered.notified().await;
+            revoked.cancel();
+        };
+        let (outcome, ()) = tokio::join!(run(&fixture, Cancellation::new()), revoke);
+        assert_eq!(router.calls.load(Ordering::SeqCst), 2);
+        if available {
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(server.finish().await.len(), 2);
+        } else {
+            assert_eq!(
+                outcome,
+                TurnOutcome::Blocked {
+                    reason: ENGINE_DISABLED_RUN_REASON.into()
+                }
+            );
+            let run = fixture.saved_run();
+            assert_eq!(run.reason.as_deref(), Some(ENGINE_DISABLED_RUN_REASON));
+            assert_eq!(server.finish().await.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_or_pausing_during_the_backoff_sends_no_retry() {
+    for durable_pause in [false, true] {
+        let server = FakeServer::start(vec![unavailable()]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = TestClock::held();
+        enable_retry(&mut fixture, clock.clone());
+        let cancellation = Cancellation::new();
+        let interrupt = async {
+            clock.entered.notified().await;
+            if durable_pause {
+                // The journal refuses the retried request after the pause.
+                fixture
+                    .journal
+                    .store
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        &CommandRequest::new(Command::RequestRunPause {
+                            lease: fixture.run.lease(),
+                        }),
+                        1_000,
+                    )
+                    .unwrap();
+                clock.release.as_ref().unwrap().notify_one();
+            } else {
+                cancellation.cancel();
+            }
+        };
+        let (outcome, ()) = tokio::join!(run(&fixture, cancellation.clone()), interrupt);
+        let reason = if durable_pause {
+            "user requested pause"
+        } else {
+            RETRY_CANCELLED_REASON
+        };
+        assert_eq!(
+            outcome,
+            TurnOutcome::Paused {
+                reason: reason.into()
+            }
+        );
+        let run = fixture.saved_run();
+        assert_eq!(run.state, RunState::Paused);
+        let retry = run.model_retry.unwrap();
+        assert_eq!(
+            (retry.attempt, retry.status),
+            (1, ModelRetryStatus::Cancelled)
+        );
+        assert_eq!(server.finish().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_schedule_refused_by_a_pause_records_no_retry_on_the_attempt() {
+    let server = FakeServer::start(vec![unavailable()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    *fixture.journal.before_retry_schedule.lock().unwrap() = Some(Box::new(|store, lease| {
+        store
+            .execute(
+                &CommandRequest::new(Command::RequestRunPause { lease }),
+                1_000,
+            )
+            .unwrap();
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Paused {
+            reason: "user requested pause".into()
+        }
+    );
+    assert!(clock.delays().is_empty());
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::ServerError), None))],
+        "the attempt must not name a retry the journal refused"
+    );
+    assert_eq!(fixture.saved_run().model_retry, None);
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_schedule_refused_for_an_unsettled_tool_blocks_with_a_reason() {
+    let server = FakeServer::start(vec![unavailable()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    // No executor path prepares a tool here; the hook breaks R2 on purpose
+    // so the journal's refusal is exercised.
+    *fixture.journal.before_retry_schedule.lock().unwrap() = Some(Box::new(|store, lease| {
+        store
+            .execute(
+                &CommandRequest::new(Command::PrepareTool {
+                    lease,
+                    id: ToolInvocationId::new(),
+                    call_id: "call_unsettled".into(),
+                    name: "write".into(),
+                    arguments: json!({}),
+                    effect: EffectKind::Mutating,
+                }),
+                1_000,
+            )
+            .unwrap();
+    }));
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("a refused schedule must block");
+    };
+    assert_eq!(
+        reason,
+        "a model retry cannot be scheduled while a tool of this run is unsettled"
+    );
+    assert!(clock.delays().is_empty());
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Blocked);
+    assert_eq!(run.reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(run.model_retry, None);
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::ServerError), None))]
+    );
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_transient_token_count_failure_uses_the_same_budget() {
+    let server = FakeServer::start(vec![
+        unavailable(),
+        counted(),
+        answer("Counted after the retry."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(counting(&server));
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::ServerError), Some(1)))]
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[1], "the count is repeated");
+}
+
+#[tokio::test]
+async fn token_count_and_generation_failures_share_one_budget() {
+    let server = FakeServer::start(vec![
+        unavailable(),
+        counted(),
+        unavailable(),
+        counted(),
+        unavailable(),
+    ])
+    .await;
+    let mut fixture = Fixture::new(counting(&server));
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("the shared budget must run out");
+    };
+    assert_eq!(reason, "Backend: Try again shortly.");
+    assert_eq!(clock.delays(), [2_000, 4_000]);
+    let cause = Some(TransientCause::ServerError);
+    assert_eq!(
+        failures(&fixture),
+        [
+            Some((cause, Some(1))),
+            Some((cause, Some(2))),
+            Some((cause, None))
+        ]
+    );
+    let retry = fixture.saved_run().model_retry.unwrap();
+    assert_eq!((retry.attempt, retry.max_attempts), (2, 2));
+    assert_eq!(
+        retry.status,
+        ModelRetryStatus::Failed {
+            final_transient: true
+        }
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0], requests[1], "the failed count is repeated");
+    assert_eq!(
+        requests[2], requests[4],
+        "the failed generation is repeated"
+    );
+}
+
+#[tokio::test]
+async fn without_a_clock_the_backoff_sleeps_in_real_time() {
+    let server = FakeServer::start(vec![unavailable(), answer("Recovered in real time.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
+        base_delay_ms: 100,
+        ..RetryPolicy::QWEN_PI
+    }));
+    assert!(fixture.executor.retry_clock.is_none());
+    let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+    fixture.executor.observer = Some(observer.clone());
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .expect("the backoff must wake")
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "the backoff must not return at once"
+    );
+    assert!(
+        observer.previews.lock().unwrap().iter().any(|item| {
+            item.snapshot.phase == TurnPhase::WaitingForModel
+                && item.durable_state == Some(RunState::Waiting)
+        }),
+        "the run waits durably during the backoff"
+    );
+    assert_eq!(answers(&fixture, "Recovered in real time."), 1);
+    assert_eq!(fixture.saved_run().model_retry, None);
+    assert_eq!(server.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_lasting_token_count_failure_is_a_failed_attempt() {
+    for after_retry in [false, true] {
+        let mut replies = vec![unauthorized()];
+        if after_retry {
+            replies.insert(0, unavailable());
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(counting(&server));
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+            panic!("an authentication failure must block");
+        };
+        assert_eq!(reason, "Authentication: Invalid API key.");
+        let lasting = Some((None, None));
+        if after_retry {
+            assert_eq!(clock.delays(), [2_000]);
+            assert_eq!(
+                failures(&fixture),
+                [Some((Some(TransientCause::ServerError), Some(1))), lasting],
+                "both counts are failed attempts, as both generations would be"
+            );
+            let retry = fixture.saved_run().model_retry.unwrap();
+            assert_eq!((retry.attempt, retry.cause), (1, None));
+            assert_eq!(retry.error, "Invalid API key.");
+        } else {
+            assert!(clock.delays().is_empty());
+            assert_eq!(failures(&fixture), [lasting]);
+            assert_eq!(fixture.saved_run().model_retry, None);
+        }
+        let attempts = attempts(&fixture);
+        let (content, _, failure) = attempts.last().unwrap();
+        assert!(content.is_empty(), "a count has no output");
+        assert_eq!(failure.as_ref().unwrap().message, "Invalid API key.");
+        assert_eq!(server.finish().await.len(), 1 + usize::from(after_retry));
+    }
+}
+
+#[tokio::test]
+async fn a_transient_summary_failure_after_capacity_compacts_once_after_the_retry() {
+    let summary = "The user asked for a file write, a read, and a report.";
+    // An overflow before any output, after streamed text, and with two
+    // failed summaries in a row.
+    for (streamed, failed_summaries) in [(false, 1), (true, 1), (false, 2)] {
+        let overflow = if streamed {
+            overflow_after("Text before the overflow")
+        } else {
+            capacity_error()
+        };
+        let mut replies = vec![overflow];
+        replies.extend((0..failed_summaries).map(|_| unavailable()));
+        replies.extend([answer(summary), answer("Continued after compaction.")]);
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        assert_eq!(clock.delays(), [2_000, 4_000][..failed_summaries]);
+        assert_eq!(checkpoints(&fixture), 1);
+        assert_eq!(answers(&fixture, "Continued after compaction."), 1);
+        let attempts = attempts(&fixture);
+        if streamed {
+            assert_eq!(attempts.len(), 1, "the overflow is kept once");
+            let (content, _, failure) = &attempts[0];
+            assert_eq!(content, &[ContentBlock::text("Text before the overflow")]);
+            let failure = failure.as_ref().unwrap();
+            assert_eq!((failure.cause, failure.retry_attempt), (None, None));
+        } else {
+            assert!(
+                attempts.is_empty(),
+                "a failed summary request is not an assistant attempt"
+            );
+        }
+        assert_eq!(fixture.saved_run().model_retry, None);
+        let requests = server.finish().await;
+        assert_eq!(
+            requests.len(),
+            3 + failed_summaries,
+            "the request known to overflow is not sent again"
+        );
+        let summaries = &requests[1..=1 + failed_summaries];
+        assert!(summaries[0].get("tools").is_none(), "summary request");
+        assert!(
+            summaries.iter().all(|request| *request == summaries[0]),
+            "the same summary is requested again"
+        );
+        assert!(
+            requests.last().unwrap()["messages"]
+                .to_string()
+                .contains(summary)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_transient_summary_failure_at_the_threshold_compacts_once_after_the_retry() {
+    let summary = "The user asked for a report after a long padded exchange.";
+    let server = FakeServer::start(vec![
+        unavailable(),
+        answer(summary),
+        answer("Threshold report complete."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    // About 54K estimated tokens: above the 49,152-token trigger of a 64K
+    // chat ceiling.
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "ceiling-padding|".repeat(3_000),
+    )));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Continue the report.",
+    )));
+    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        provider: fixture.executor.provider.clone(),
+        ceiling: Some(65_536),
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(checkpoints(&fixture), 1);
+    assert_eq!(answers(&fixture, "Threshold report complete."), 1);
+    assert!(attempts(&fixture).is_empty());
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[1]);
+    assert!(requests[0].get("tools").is_none(), "summary request");
+    assert!(requests[2]["messages"].to_string().contains(summary));
+}
+
+#[tokio::test]
+async fn a_retry_does_not_renew_the_compaction_budget() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user asked for a file write, a read, and a report."),
+        unavailable(),
+        capacity_error(),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("a second overflow of the same request must block");
+    };
+    assert!(reason.starts_with("ContextOverflow: "), "{reason}");
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(checkpoints(&fixture), 1, "one compaction per request");
+    assert_eq!(server.finish().await.len(), 4);
+}
+
+#[tokio::test]
+async fn the_failed_attempt_leaves_the_preview_before_the_backoff() {
+    let server = FakeServer::start(vec![
+        cut_short(json!({"content":"Partial answer that failed"})),
+        answer("Recovered answer."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    enable_retry(&mut fixture, Arc::new(TestClock::default()));
+    let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+    fixture.executor.observer = Some(observer.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    observer.assert_ordered(fixture.run.lease());
+    let previews = std::mem::take(&mut *observer.previews.lock().unwrap());
+    let first = previews
+        .iter()
+        .position(|item| item.snapshot.phase == TurnPhase::Generating)
+        .unwrap();
+    let failed_stream = previews[first].snapshot.stream_id.clone();
+    let backoff = first
+        + previews[first..]
+            .iter()
+            .position(|item| item.snapshot.phase == TurnPhase::WaitingForModel)
+            .unwrap();
+    let waiting = &previews[backoff].snapshot;
+    assert_ne!(waiting.stream_id, failed_stream);
+    assert!(waiting.text.is_empty() && waiting.thinking.is_empty() && waiting.tools.is_empty());
+    assert!(
+        previews[backoff..]
+            .iter()
+            .all(|item| !item.snapshot.text.contains("Partial answer")),
+        "the persisted attempt must not be drawn again"
+    );
+    let (content, _, _) = attempts(&fixture).remove(0);
+    assert_eq!(content, [ContentBlock::text("Partial answer that failed")]);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0], requests[1],
+        "the failed partial text is not sent with the retry"
+    );
+}
+
+#[tokio::test]
+async fn only_model_failures_carry_a_failure_record() {
+    // A capacity error after streamed text keeps that text as a failed
+    // attempt before compaction.
+    let server = FakeServer::start(vec![
+        overflow_after("Text before the overflow"),
+        answer("The user asked for a file write, a read, and a report."),
+        answer("Done after compaction."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    let attempts_after_capacity = attempts(&fixture);
+    assert_eq!(attempts_after_capacity.len(), 1);
+    let (content, _, failure) = &attempts_after_capacity[0];
+    assert_eq!(content, &[ContentBlock::text("Text before the overflow")]);
+    let failure = failure
+        .as_ref()
+        .expect("a capacity failure is a model failure");
+    assert_eq!((failure.cause, failure.retry_attempt), (None, None));
+    assert_eq!(failure.message, "Fixture context capacity exceeded");
+    assert_eq!(server.finish().await.len(), 3);
+
+    // A cancelled stream is not a model failure.
+    let server = FakeServer::start(vec![Reply {
+        bytes: delta(json!({"content":"Cancelled text"}), Value::Null),
+        hold_open: true,
+        status: 200,
+    }])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    enable_retry(&mut fixture, Arc::new(TestClock::default()));
+    let cancellation = Cancellation::new();
+    let cancel = async {
+        while server.sent_count.load(Ordering::SeqCst) < 1 {
+            server.sent.notified().await;
+        }
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::join!(run(&fixture, cancellation.clone()), cancel);
+    assert!(matches!(outcome, TurnOutcome::Paused { .. }));
+    assert_eq!(failures(&fixture), [None]);
+    assert_eq!(fixture.saved_run().model_retry, None);
+    assert_eq!(server.finish().await.len(), 1);
+}

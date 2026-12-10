@@ -9,7 +9,8 @@ mod tree;
 
 pub(crate) use picker::PickerRow;
 
-use crate::{LaunchMode, TuiError, goal};
+use crate::{Launch, LaunchMode, TuiError, goal};
+use quip_runtime::chat_setup::{self, PreparedSetup};
 use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -22,6 +23,9 @@ use tokio::sync::mpsc;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Applying the launch flags reads and writes the chat's models, rereading
+/// and retrying once after another client's change.
+const LAUNCH_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) enum Action {
     New {
@@ -378,12 +382,14 @@ fn start_pending(session: Session, branch: Branch, message: Message, draft: Stri
 
 pub(crate) async fn work(
     paths: RuntimePaths,
-    mode: LaunchMode,
+    launch: Launch,
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) {
+    let Launch { mode, setup } = launch;
     let mut worker = Worker {
         paths,
+        launch_setup: (setup != PreparedSetup::default()).then_some(setup),
         ephemeral_launch: matches!(
             mode,
             LaunchMode::New {
@@ -462,6 +468,9 @@ pub(crate) async fn work(
 
 struct Worker {
     paths: RuntimePaths,
+    /// The launch flags, until the first chat the client attaches to is
+    /// shown with them, or with the error that refused them.
+    launch_setup: Option<PreparedSetup>,
     ephemeral_launch: bool,
     private_scope: Option<SessionId>,
     client: Option<Client>,
@@ -1594,6 +1603,13 @@ impl Worker {
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
         }
         self.private_scope = ephemeral.then_some(id);
+        // Before the chat is shown, so its first chat model state already
+        // has the flags' model and level. They stay until the chat is shown:
+        // a bind that fails first applies them again when it is retried.
+        let setup_error = match self.launch_setup.clone() {
+            Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
+            None => None,
+        };
         self.leave_extension_command(Some(id));
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
@@ -1607,6 +1623,7 @@ impl Worker {
         self.viewing_older = false;
         self.refresh_runs().await?;
         self.pending_attach = None;
+        self.launch_setup = None;
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
@@ -1615,6 +1632,20 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        if let Some(error) = setup_error {
+            // As in Pi, the launch message goes only to the model the flags
+            // chose. When they did not apply, it waits in the editor.
+            match self
+                .deferred_prompt
+                .take_if(|(session_id, _)| *session_id == id)
+            {
+                Some((_, prompt)) => {
+                    self.stage_launch_prompt(id, &prompt).await;
+                    self.error(error, Some(prompt.text)).await;
+                }
+                None => self.error(error, None).await,
+            }
+        }
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
         self.resources(id, false).await;
@@ -1643,15 +1674,7 @@ impl Worker {
             .is_some_and(|(session_id, _)| *session_id == id)
             && let Some((_, prompt)) = self.deferred_prompt.take()
         {
-            let prefix = prompt.input_prefix();
-            self.launch_prefix = (!prefix.is_empty()).then(|| (id, prefix.to_owned()));
-            if !prompt.attachments.is_empty() {
-                self.emit(Update::SubmittingAttachments(
-                    id,
-                    prompt.attachments.clone(),
-                ))
-                .await;
-            }
+            self.stage_launch_prompt(id, &prompt).await;
             let result = self
                 .expand_template(id, session.active_branch, &prompt, false)
                 .await
@@ -1669,6 +1692,48 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Keeps a launch prompt's CLI prefix and attachments, so a refusal that
+    /// returns its text to the editor returns them too.
+    async fn stage_launch_prompt(&mut self, id: SessionId, prompt: &UserPrompt) {
+        let prefix = prompt.input_prefix();
+        self.launch_prefix = (!prefix.is_empty()).then(|| (id, prefix.to_owned()));
+        if !prompt.attachments.is_empty() {
+            self.emit(Update::SubmittingAttachments(
+                id,
+                prompt.attachments.clone(),
+            ))
+            .await;
+        }
+    }
+
+    /// Gives a just-bound chat the launch flags' model and level, as one
+    /// revision, on the connection that bound it.
+    async fn apply_launch_setup(
+        &mut self,
+        session_id: SessionId,
+        setup: &PreparedSetup,
+    ) -> Result<(), TuiError> {
+        let Some(client) = self.client.as_mut() else {
+            return Err(TuiError::Message(
+                "the daemon connection closed before the launch flags applied".into(),
+            ));
+        };
+        let applied = tokio::time::timeout(
+            LAUNCH_SETUP_TIMEOUT,
+            chat_setup::apply(client, session_id, setup, true),
+        )
+        .await
+        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))
+        .and_then(|result| result.map_err(TuiError::from));
+        if applied
+            .as_ref()
+            .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))
+        {
+            self.client = None;
+        }
+        applied
     }
 
     async fn refresh_runs(&mut self) -> Result<(), TuiError> {

@@ -1,0 +1,15 @@
+{"timestamp":"2026-12-02T09:00:01.000Z","type":"session_meta","payload":{"id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","timestamp":"2026-12-02T09:00:00.000Z","cwd":"/work/demo","originator":"codex_cli_rs","cli_version":"0.175.0","model_provider":"openai","source":"cli","base_instructions":{"text":"You are a coding agent. (synthetic)"},"git":{"branch":"main","commit_hash":"0000000000000000000000000000000000000000"}}}
+{"timestamp":"2026-12-02T09:00:02.000Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions instructions>synthetic</permissions instructions>"}]}}
+{"timestamp":"2026-12-02T09:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/work/demo</cwd>\n</environment_context>"}]}}
+{"timestamp":"2026-12-02T09:00:04.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","model_context_window":272000}}
+{"timestamp":"2026-12-02T09:00:05.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Summarize the design doc."}]}}
+{"timestamp":"2026-12-02T09:00:06.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","turn_id":"t","item":{"type":"UserMessage","id":"um","content":[{"type":"text","text":"Summarize the design doc.","text_elements":[]}]}}}
+{"timestamp":"2026-12-02T09:00:07.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"It proposes a two-pass reader."}]}}
+{"timestamp":"2026-12-02T09:00:08.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":null}}
+{"timestamp":"2026-12-02T09:00:09.000Z","type":"response_item","payload":{"type":"compaction","encrypted_content":"gAAAAsynthetic-compaction"}}
+{"timestamp":"2026-12-02T09:00:10.000Z","type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Summarize the design doc."}]},{"type":"compaction","encrypted_content":"gAAAAsynthetic-compaction"}]}}
+{"timestamp":"2026-12-02T09:00:11.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2","model_context_window":272000}}
+{"timestamp":"2026-12-02T09:00:12.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Which pass reads tool output?"}]}}
+{"timestamp":"2026-12-02T09:00:13.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","turn_id":"t","item":{"type":"UserMessage","id":"um","content":[{"type":"text","text":"Which pass reads tool output?","text_elements":[]}]}}}
+{"timestamp":"2026-12-02T09:00:14.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The second."}]}}
+{"timestamp":"2026-12-02T09:00:15.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","last_agent_message":null}}

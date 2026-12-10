@@ -1,8 +1,6 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
-use quip_runtime::{
-    Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths, serve_with_executor,
-};
+use quip_runtime::{Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths};
 use quip_types::*;
 use serde_json::{Value, json};
 use std::{
@@ -26,14 +24,20 @@ use tokio::{
 mod agents;
 #[path = "turn_execution/browser.rs"]
 mod browser;
+#[path = "turn_execution/builtin_skills.rs"]
+mod builtin_skills;
 #[path = "turn_execution/chat_models.rs"]
 mod chat_models;
+#[path = "turn_execution/chat_setup.rs"]
+mod chat_setup;
 #[path = "turn_execution/child_permissions.rs"]
 mod child_permissions;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
 #[path = "turn_execution/goals.rs"]
 mod goals;
+#[path = "turn_execution/imports.rs"]
+mod imports;
 #[path = "turn_execution/live.rs"]
 mod live;
 #[path = "turn_execution/mcp.rs"]
@@ -48,6 +52,10 @@ mod quip_paths;
 mod refusals;
 #[path = "turn_execution/resources.rs"]
 mod resources;
+#[path = "turn_execution/retry.rs"]
+mod retry;
+#[path = "turn_execution/settings.rs"]
+mod settings;
 #[path = "turn_execution/settings_reads.rs"]
 mod settings_reads;
 
@@ -103,16 +111,21 @@ impl Fixture {
     }
 
     async fn start_config(&self, config: Option<ExecutionConfig>) -> (Daemon, Client) {
+        self.start_options(quip_runtime::ServeOptions {
+            execution: config,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn start_options(&self, options: quip_runtime::ServeOptions) -> (Daemon, Client) {
         let (shutdown, receiver) = oneshot::channel();
         let paths = self.paths.clone();
         let task = tokio::spawn(async move {
             let shutdown = async {
                 let _ = receiver.await;
             };
-            match config {
-                Some(config) => serve_with_executor(paths, config, shutdown).await,
-                None => quip_runtime::serve(paths, shutdown).await,
-            }
+            quip_runtime::serve_with_options(paths, options, shutdown).await
         });
         let mut daemon = Daemon {
             shutdown: Some(shutdown),
@@ -682,6 +695,14 @@ async fn invalid_start_and_direct_actor_commands_leave_no_partial_prompt() {
             id: RunId::new(),
             session_id: session.id,
             branch_id: session.active_branch,
+        }),
+        // Only the executor may schedule or settle an automatic model retry.
+        CommandRequest::new(Command::RecordModelRetry {
+            lease: RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            update: ModelRetryUpdate::Begin,
         }),
     ] {
         let error = bounded(client.request(ClientAction::Execute(Box::new(command))))

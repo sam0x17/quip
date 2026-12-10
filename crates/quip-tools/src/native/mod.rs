@@ -25,7 +25,7 @@ use std::{
     ffi::OsString,
     future::Future,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -121,7 +121,39 @@ pub struct ToolContext {
     pub process_observer: Arc<dyn ProcessObserver>,
 }
 
+/// The variable naming the chat that a tool or a user shell command runs for,
+/// as `CODEX_THREAD_ID` does in Codex. The chat id is not a secret.
+pub const SESSION_ID_VARIABLE: &str = "QUIP_SESSION_ID";
+
+/// The variables that point a `quip` client at a daemon's state and
+/// configuration directories, as `--state-dir` and `--config-dir` do.
+pub const STATE_DIR_VARIABLE: &str = "QUIP_HOME";
+pub const CONFIG_DIR_VARIABLE: &str = "QUIP_CONFIG_HOME";
+
 impl ToolContext {
+    /// Names the chat in the environment of every process this context
+    /// starts, replacing any value captured from the client (a client run
+    /// inside another chat's shell carries that chat's id).
+    pub fn set_session_id(&mut self, id: &str) {
+        self.set_variable(SESSION_ID_VARIABLE, id);
+    }
+
+    /// Points a `quip` that a process of this context runs at the daemon
+    /// that owns the chat, whose directories are `state` and `config`. The
+    /// captured client environment may name another daemon, or none when
+    /// the daemon was started with flags, and `QUIP_SESSION_ID` means
+    /// nothing to another daemon.
+    pub fn set_quip_dirs(&mut self, state: &Path, config: &Path) {
+        self.set_variable(STATE_DIR_VARIABLE, state);
+        self.set_variable(CONFIG_DIR_VARIABLE, config);
+    }
+
+    /// Sets one variable, replacing any captured value.
+    fn set_variable(&mut self, name: &str, value: impl Into<OsString>) {
+        self.environment.retain(|(key, _)| key.as_os_str() != name);
+        self.environment.push((name.into(), value.into()));
+    }
+
     pub fn validate(&self) -> Result<(), ToolError> {
         self.limits.validate()?;
         if !self.cwd.is_absolute() || !self.cwd.is_dir() {

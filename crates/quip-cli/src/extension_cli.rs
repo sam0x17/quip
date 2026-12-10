@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use quip_runtime::{Client, RuntimePaths, SettingsError, SettingsStore};
+use quip_runtime::{RuntimePaths, SettingsError, SettingsStore};
 use quip_types::{ClientAction, ServerResult};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -56,10 +56,8 @@ fn list(store: &SettingsStore) -> Result<Value> {
 
 async fn status(paths: &RuntimePaths, name: Option<&str>) -> Result<Value> {
     let response = tokio::time::timeout(Duration::from_secs(5), async {
-        Client::connect(paths)
-            .await?
-            .request(ClientAction::GetExtensionStatus)
-            .await
+        let mut client = crate::exit::connect(paths).await?;
+        Ok::<_, Box<dyn std::error::Error>>(client.request(ClientAction::GetExtensionStatus).await?)
     })
     .await
     .map_err(|_| "timed out waiting for extension status from the daemon")??;

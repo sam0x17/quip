@@ -261,7 +261,8 @@ let selected = catalog.load("fix-slop", Invocation::Model)?;
 ```
 
 Additional directories have precedence in their configured order, followed by
-Codex, Claude, and Claude plugins. Duplicate names keep the earlier source;
+Codex, Claude, Claude plugins, and last the skills shipped with Quip
+(`SkillSource::Builtin`). Duplicate names keep the earlier source;
 canonical inode identity deduplicates symlinks and hard links. Directory entries
 are sorted, hidden directories are skipped except `.system`, and traversal has
 depth, entry, directory, path-byte, skill-count, and index-byte limits. A skill
@@ -282,8 +283,19 @@ tags, and duplicate top-level keys are rejected explicitly. `allowed-tools` and
 other informational fields never grant tool permissions. A true
 `disable-model-invocation` hides the skill from `model_index` and rejects a model
 load; an explicit user invocation can still load it. `disabled_skills` removes
-selected names entirely. The `enabled`, `codex`, `claude`, and `claude_plugins`
-settings control sources, with `claude = false` also disabling its plugins.
+selected names entirely. The `enabled`, `codex`, `claude`, `claude_plugins`, and
+`builtin` settings control sources, with `claude = false` also disabling its
+plugins.
+
+Built-in skills (`BUILTIN_SKILLS`, currently `conversation-transfer`) are
+embedded in the crate. `materialize_builtin(state)` writes each one to
+`<state>/skills/builtin/<version>/<name>/SKILL.md`, creating owner-only (0700)
+directories and a 0644 file through a temporary file and a rename. It rewrites a
+file only when its bytes differ from the embedded ones, restores loosened modes,
+and refuses directories that are symlinks or belong to another user. Pass the
+returned root as `SkillPaths::builtin` (or `with_builtin`); discovery searches it
+last, so any other skill with the same name replaces the built-in one without a
+diagnostic.
 
 Loading checks the original path and canonical file identity, size, mtime, ctime,
 and frontmatter SHA256 against discovery. Changed sources require rediscovery.

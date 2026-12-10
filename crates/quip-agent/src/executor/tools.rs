@@ -333,6 +333,7 @@ impl Executor {
             partial_response: serde_json::json!({"kind":"tool_uncertainty","tool_id":tool.id}),
             content: vec![ContentBlock::text(format!("Tool {} ({}) requires reconciliation. Its observed output and process diagnostics are saved below.", tool.name, tool.id)),
                 ContentBlock::Resource { source, description: "Observed tool output; effect remains uncertain".into() }],
+            failure: None,
         }).await?;
         Ok(())
     }

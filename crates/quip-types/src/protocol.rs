@@ -436,6 +436,8 @@ pub enum ClientAction {
         session_id: SessionId,
     },
     SetChatModels(ChatModelUpdate),
+    /// The daemon's routable models and its default, without a chat.
+    ListChatModels,
     GetSessionStats {
         session_id: SessionId,
     },
@@ -598,6 +600,7 @@ pub enum ServerResult {
     ExtensionCommand(Box<ExtensionCommandOutcome>),
     DisplayProfile(Option<DisplayProfile>),
     ChatModels(ChatModelState),
+    ChatModelCatalog(ChatModelCatalog),
     SessionCard(SessionCard),
     SessionStats(SessionStats),
     GoalCard(Option<GoalCard>),

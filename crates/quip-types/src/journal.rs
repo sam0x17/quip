@@ -82,6 +82,10 @@ pub struct Run {
     /// A deliberate runtime stop keeps its reason through cleanup and recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// Automatic retry state of the pending model request. Older journals and
+    /// clients omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_retry: Option<ModelRetry>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -339,6 +343,18 @@ pub enum Event {
         reopened_branch: BranchId,
         entry_count: u64,
         created_nodes: u64,
+        read_only: bool,
+    },
+    /// A Claude Code session or Codex rollout became a new chat. Nothing in
+    /// it was executed.
+    ForeignImportPublished {
+        source_id: String,
+        revision: Revision,
+        agent: crate::ExternalAgent,
+        external_session_id: String,
+        consumed_sha256: String,
+        entry_count: u64,
+        checkpoint: Option<NodeId>,
         read_only: bool,
     },
     /// A native export became a new chat. Nothing in it was executed.

@@ -1,0 +1,182 @@
+{
+  "meta": {
+    "thread_id": "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b",
+    "cwd": "/work/demo",
+    "originator": "codex_cli_rs",
+    "cli_version": "0.175.0",
+    "model_provider": "openai",
+    "source": "cli",
+    "forked_from_id": null,
+    "git_branch": "main",
+    "model": "gpt-5.5",
+    "subagent": false
+  },
+  "items": [
+    {
+      "line": 5,
+      "timestamp_ms": 1796202005000,
+      "turn": 0,
+      "kind": {
+        "model": "gpt-5.5",
+        "effort": "medium"
+      }
+    },
+    {
+      "line": 6,
+      "timestamp_ms": 1796202006000,
+      "turn": 0,
+      "kind": {
+        "prompt": "Add a test for the parser.\nKeep it small.",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
+      "line": 8,
+      "timestamp_ms": 1796202008000,
+      "turn": 0,
+      "kind": {
+        "reasoning": "**Planning** the test."
+      }
+    },
+    {
+      "line": 9,
+      "timestamp_ms": 1796202009000,
+      "turn": 0,
+      "kind": {
+        "custom_call": "call_p1",
+        "name": "apply_patch",
+        "input": "*** Begin Patch\n*** Add File: t.rs\n+#[test] fn t() {}\n*** End Patch\n"
+      }
+    },
+    {
+      "line": 10,
+      "timestamp_ms": 1796202010000,
+      "turn": 0,
+      "kind": {
+        "output": "call_p1",
+        "custom": true,
+        "parts": [
+          {
+            "text": "Success. Updated: t.rs"
+          }
+        ]
+      }
+    },
+    {
+      "line": 11,
+      "timestamp_ms": 1796202011000,
+      "turn": 0,
+      "kind": {
+        "assistant": "Added t.rs with one test.",
+        "phase": "final_answer"
+      }
+    },
+    {
+      "line": 13,
+      "timestamp_ms": 1796202013000,
+      "turn": 0,
+      "kind": {
+        "usage": [
+          5100,
+          2550,
+          90,
+          3,
+          5190
+        ]
+      }
+    },
+    {
+      "line": 16,
+      "timestamp_ms": 1796202016000,
+      "turn": 1,
+      "kind": {
+        "model": "gpt-5.5",
+        "effort": "high"
+      }
+    },
+    {
+      "line": 17,
+      "timestamp_ms": 1796202017000,
+      "turn": 1,
+      "kind": {
+        "prompt": "Run it.",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
+      "line": 20,
+      "timestamp_ms": 1796202020000,
+      "turn": 1,
+      "kind": {
+        "call": "call_p2",
+        "name": "exec_command",
+        "namespace": null,
+        "arguments": "{\"cmd\": \"cargo test\"}"
+      }
+    },
+    {
+      "line": 21,
+      "timestamp_ms": 1796202021000,
+      "turn": 1,
+      "kind": {
+        "output": "call_p2",
+        "custom": false,
+        "parts": [
+          {
+            "text": "test t ... ok"
+          },
+          {
+            "image_bytes": 34
+          }
+        ]
+      }
+    },
+    {
+      "line": 22,
+      "timestamp_ms": 1796202022000,
+      "turn": 1,
+      "kind": {
+        "assistant": "It passes.",
+        "phase": "final_answer"
+      }
+    }
+  ],
+  "turns": [
+    [
+      "turn-1",
+      true,
+      null
+    ],
+    [
+      "turn-2",
+      true,
+      null
+    ]
+  ],
+  "prior": null,
+  "compacted": [],
+  "unmaterialized": [],
+  "goals": [],
+  "stats": {
+    "lines": 26,
+    "blank_lines": 0,
+    "invalid_lines": 0,
+    "oversized_lines": 0,
+    "partial_last_line": false,
+    "unknown_types": 0,
+    "metadata_lines": 10,
+    "harness_items": 2,
+    "rollbacks": 0,
+    "rolled_back_items": 0,
+    "compacted_items": 0,
+    "encrypted_compactions": 0,
+    "encrypted_items": 0,
+    "empty_reasoning": 1,
+    "confirmed_prompts": 2,
+    "mismatched_prompts": 0,
+    "unmatched_confirmations": 0,
+    "thread_id_mismatch": false
+  }
+}

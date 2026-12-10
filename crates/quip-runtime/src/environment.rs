@@ -148,6 +148,16 @@ pub struct EnvironmentStore {
     directory: PathBuf,
 }
 
+/// Choices for a new top-level chat made before it exists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionCreation {
+    /// A chat ID reserved in advance, for a client that reports it before
+    /// creating the chat. `None` picks a new one.
+    pub id: Option<SessionId>,
+    /// Applied in the same command that creates the chat. Empty for none.
+    pub name: String,
+}
+
 impl EnvironmentStore {
     pub fn open(state_directory: impl AsRef<Path>) -> Result<Self> {
         let state = fs::canonicalize(state_directory)?;
@@ -165,6 +175,18 @@ impl EnvironmentStore {
 
     /// Build a new top-level chat request with the environment of this client.
     pub fn create_session(state: &Path, cwd: &Path, ephemeral: bool) -> Result<ClientAction> {
+        Self::create_session_with(state, cwd, ephemeral, SessionCreation::default())
+    }
+
+    /// [`EnvironmentStore::create_session`] with a reserved ID or a name. The
+    /// request is idempotent by its command ID, which the caller resends on a
+    /// retry.
+    pub fn create_session_with(
+        state: &Path,
+        cwd: &Path,
+        ephemeral: bool,
+        creation: SessionCreation,
+    ) -> Result<ClientAction> {
         let cwd = fs::canonicalize(cwd)?;
         let cwd = cwd
             .to_str()
@@ -176,11 +198,11 @@ impl EnvironmentStore {
             Some(Self::open(state)?.capture_current()?)
         };
         let request = Box::new(CommandRequest::new(Command::CreateSession {
-            id: SessionId::new(),
+            id: creation.id.unwrap_or_default(),
             branch_id: BranchId::new(),
             parent_id: None,
             cwd,
-            name: String::new(),
+            name: creation.name,
             environment,
         }));
         if ephemeral {
@@ -232,6 +254,19 @@ impl EnvironmentStore {
         }
         result?;
         Ok(id)
+    }
+
+    /// Removes a snapshot nothing was bound to, such as one captured for an
+    /// import the user declined. A missing snapshot is not an error.
+    pub fn discard(&self, id: EnvironmentId) -> Result<()> {
+        match fs::remove_file(self.directory.join(format!("{id}.json"))) {
+            Ok(()) => {
+                File::open(&self.directory)?.sync_all()?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Values are for process launch only; never put them into logs or protocol results.

@@ -8,6 +8,7 @@ use crate::{
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::LivePreviews,
+    settings::{LiveSettings, SettingsBaseline},
     transfer::{Transfer, TransferServices},
 };
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
@@ -66,6 +67,10 @@ pub struct ServeOptions {
     pub managed_llama: Option<ManagedLlamaPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
+    /// The saved settings the daemon started from. With a baseline, turns read
+    /// the custom prompt and skill settings from the saved file when they
+    /// start, and inspections report both applied revisions.
+    pub settings: Option<SettingsBaseline>,
 }
 
 pub type ReadyCallback = Box<dyn FnOnce(&DaemonIdentity) -> Result<()> + Send>;
@@ -168,6 +173,11 @@ async fn serve_inner(
         service_id: options.service_id.take(),
     };
     let mut lifecycle = Lifecycle::new(identity);
+    let live_settings = options
+        .settings
+        .take()
+        .map(|baseline| Arc::new(LiveSettings::new(baseline)));
+    lifecycle.settings = live_settings.clone();
     let database = guard.paths.database();
     let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
@@ -222,7 +232,11 @@ async fn serve_inner(
                 automatic_compaction: true,
             })
         });
-        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        let foreign_imports = crate::interchange::ForeignServices::new(
+            execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
+            crate::EnvironmentStore::open(&paths.state).ok(),
+        );
+        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
             supervisor.recover_goals().await?;
@@ -333,7 +347,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. })
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -382,6 +396,7 @@ async fn serve_inner(
                             blobs: blobs.clone(),
                             ephemeral: ephemeral_chats.clone(),
                             permits: blob_admission.clone(),
+                            foreign: foreign_imports.clone(),
                         },
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
@@ -516,8 +531,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             || matches!(&request.action, ClientAction::Compact(action)
                 if matches!(action.as_ref(), CompactionAction::Start(_)))
             || matches!(&request.action, ClientAction::SessionTransfer(action)
-                if matches!(action.as_ref(), SessionTransferAction::Commit { .. }))
-        {
+            if matches!(
+                action.as_ref(),
+                SessionTransferAction::Commit { .. } | SessionTransferAction::CommitForeign(_)
+            )) {
             admission.enter().map(Some)
         } else {
             Ok(None)
@@ -757,6 +774,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::RunExtensionCommand(_)
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
+                    | ClientAction::ListChatModels
                     | ClientAction::AgentCommand(_)
             ) || (control.is_some()
                 && (matches!(
@@ -792,6 +810,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     Ok(ServerResult::ExtensionCommands(
                         ExtensionCommandList::default(),
                     ))
+                } else if matches!(request.action, ClientAction::ListChatModels) {
+                    // A journal-only daemon routes no models.
+                    Ok(ServerResult::ChatModelCatalog(ChatModelCatalog::default()))
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -955,6 +976,7 @@ fn actor_command(action: &ClientAction) -> bool {
             | Command::RequestRunPause { .. }
             | Command::RequestRunStopPause { .. }
             | Command::SetRunState { .. }
+            | Command::RecordModelRetry { .. }
             | Command::PrepareTool { .. }
             | Command::StartTool { .. }
             | Command::BindToolProcess { .. }
@@ -1034,6 +1056,7 @@ fn dispatch(
         | ClientAction::RunExtensionCommand(_)
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
+        | ClientAction::ListChatModels
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_) => {
             return Err(quip_store::StoreError::Invalid(
