@@ -281,6 +281,42 @@ fn deleting_a_chat_waits_for_its_goal_attempt_then_cancels_the_idle_run() {
     );
 }
 
+/// Blocks the goal's next work item on a dependency, as admission does when
+/// its chat cannot run.
+fn block(store: &mut Store, blobs: &BlobStore, id: GoalId) {
+    let record = store.get_goal(id).unwrap();
+    let mut goal = read_goal(blobs, &record).unwrap();
+    let now = crate::now_ms();
+    let item = goal.next_runnable(now).unwrap();
+    let progress = goal.work()[&item].progress.clone();
+    store
+        .execute_goal_operation(
+            blobs,
+            CommandId::new(),
+            &(id, record.revision, "test_block"),
+            now,
+            |tx| {
+                mutate(
+                    tx,
+                    blobs,
+                    &record,
+                    &mut goal,
+                    Authority::Controller,
+                    GoalCommand::Observe {
+                        item,
+                        progress,
+                        availability: WorkAvailability::Blocked {
+                            reason: dependency("The chat's directory is missing.".into()),
+                        },
+                    },
+                    now,
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
 /// Runs the startup pass over every page of active goals, as recovery does
 /// when `goals.resume_after_restart` is false, and returns how many it paused.
 fn pause_all_after_restart(store: &mut Store, blobs: &BlobStore) -> u64 {
@@ -347,6 +383,12 @@ fn a_restart_pass_pauses_each_runnable_goal_once_and_resumes_after_a_crash() {
     .unwrap();
     let held_before = fixture.store.get_goal(held).unwrap();
 
+    // A blocked goal keeps its block, which needs the user or a recheck
+    // rather than a pause.
+    let (blocked_session, blocked) = fixture.add_goal();
+    block(&mut fixture.store, &fixture.blobs, blocked);
+    let blocked_before = fixture.store.get_goal(blocked).unwrap();
+
     let (last_session, last) = fixture.add_goal();
     let status = |fixture: &Fixture, session, goal| {
         let view = get_goal(&fixture.store, &fixture.blobs, session, Some(goal))
@@ -354,6 +396,8 @@ fn a_restart_pass_pauses_each_runnable_goal_once_and_resumes_after_a_crash() {
             .unwrap();
         (view.record.checkpoint.status, view.reason)
     };
+    let blocked_status = status(&fixture, blocked_session, blocked);
+    assert_eq!(blocked_status.0, GoalStatusKind::Blocked);
     assert_eq!(
         status(&fixture, waiting_session, waiting).0,
         GoalStatusKind::Waiting
@@ -375,6 +419,8 @@ fn a_restart_pass_pauses_each_runnable_goal_once_and_resumes_after_a_crash() {
     );
     assert_eq!(fixture.store.get_goal(running).unwrap(), paused_first);
     assert_eq!(fixture.store.get_goal(held).unwrap(), held_before);
+    assert_eq!(fixture.store.get_goal(blocked).unwrap(), blocked_before);
+    assert_eq!(status(&fixture, blocked_session, blocked), blocked_status);
     let stopped = (GoalStatusKind::Paused, Some("RuntimeStopped".to_owned()));
     assert_eq!(status(&fixture, fixture.session, running), stopped);
     assert_eq!(status(&fixture, waiting_session, waiting), stopped);
@@ -385,13 +431,14 @@ fn a_restart_pass_pauses_each_runnable_goal_once_and_resumes_after_a_crash() {
     );
 
     // Startup then releases the work that waited for the engine. That
-    // leaves every goal paused, with nothing for the scheduler, and a third
-    // start changes nothing.
-    for id in [running, waiting, last, held] {
+    // leaves every goal paused or blocked, with nothing for the scheduler,
+    // and a third start changes nothing.
+    for id in [running, waiting, last, held, blocked] {
         let record = fixture.store.get_goal(id).unwrap();
         wake_engine_goal(&mut fixture.store, &fixture.blobs, &record).unwrap();
     }
     assert_eq!(status(&fixture, waiting_session, waiting), stopped);
+    assert_eq!(fixture.store.get_goal(blocked).unwrap(), blocked_before);
     assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
     assert!(
         fixture
