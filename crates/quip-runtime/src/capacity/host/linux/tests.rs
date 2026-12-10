@@ -240,3 +240,34 @@ fn fincore_residency_is_present_absent_or_unparsable() {
     );
     assert_eq!(Fincore::system(), Fincore::new(FINCORE));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn this_hosts_own_files_parse() {
+    let linux = LinuxRoot::system();
+    let memory = linux.meminfo().unwrap();
+    assert!(
+        memory.total_kib.is_some() && memory.available_kib.is_some(),
+        "{memory:?}"
+    );
+    linux.vmstat().unwrap();
+    let pid = std::process::id();
+    linux.process_io(pid).unwrap();
+    let cgroup = linux.cgroup_memory(pid).unwrap();
+    assert!(cgroup.path.starts_with('/'), "{cgroup:?}");
+    // Kernels without pressure stall information have no file.
+    if Path::new("/proc/pressure/memory").exists() {
+        linux.pressure(PressureResource::Memory).unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("cached");
+    fs::write(&file, vec![1; 1 << 20]).unwrap();
+    let residency = Fincore::system().residency(&file);
+    if Path::new(FINCORE).exists() {
+        // Overlay filesystems can report freshly written pages as absent, so
+        // only the format is checked.
+        assert!(matches!(residency, Residency::Resident(_)), "{residency:?}");
+    } else {
+        assert_eq!(residency, Residency::Unknown(ResidencyUnknown::NoTool));
+    }
+}
