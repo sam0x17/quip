@@ -971,7 +971,11 @@ mod tests {
             4_096,
         )
         .unwrap();
-        let vision = config.provider.profile().image_tokens.unknown_image_tokens();
+        let vision = config
+            .provider
+            .profile()
+            .image_tokens
+            .unknown_image_tokens();
         let placeholder = compaction::estimate_text(quip_agent::bridge::BLOCKED_IMAGE_TEXT).tokens;
         assert!(placeholder < vision);
         let charged = |config: &ExecutionConfig, live: Option<&Arc<LiveSettings>>| {
