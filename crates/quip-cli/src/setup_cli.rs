@@ -14,7 +14,8 @@ use quip_models::{
     download::{ArtifactManifest, DownloadCancellation, DownloadError},
 };
 use quip_runtime::{
-    RuntimePaths,
+    RuntimeError, RuntimePaths,
+    engine::{EngineIntent, read_engine_intent},
     migration::{
         ChatImportSelection, InventoryLimits, QwenPiPreferences, QwenPiSource, ReviewedChatBatch,
         SettingsImportReview,
@@ -385,8 +386,28 @@ async fn run_setup(
         let report = service.import_reviewed_chats(&activated, chats).await?;
         return finish_chat_import(&report);
     }
-    println!("Quip is ready. Run `quip` to start a chat.");
+    println!("{}", finish_line(read_engine_intent(&paths.state)));
     Ok(())
+}
+
+/// Setup's last line, which says whether chats can use the model. Setup
+/// does not start an engine that `quip engine stop` stopped, as on a shared
+/// GPU host that released the GPU, so the daemon it activated leaves that
+/// engine stopped.
+fn finish_line(intent: std::result::Result<EngineIntent, RuntimeError>) -> String {
+    match intent {
+        Ok(EngineIntent::Inhibited) => "Quip is installed. The inference engine is stopped \
+                                        (quip engine stop). Run `quip engine start` to use it, \
+                                        then `quip probe` to measure this hardware."
+            .into(),
+        Ok(EngineIntent::Enabled | EngineIntent::Unrecorded) => {
+            "Quip is ready. Run `quip` to start a chat.".into()
+        }
+        Err(error) => format!(
+            "Quip is installed, but the inference engine's recorded state is unreadable: \
+             {error}. Run `quip doctor`."
+        ),
+    }
 }
 
 /// Setup keeps saved capacities. It explains how to replace the earlier
@@ -805,5 +826,58 @@ mod linux_tests {
             assert_eq!(managed.context_tokens, Some(chosen));
             assert_eq!(capacity_notice(&execution), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    /// A private state directory whose intent file holds `intent`, as `quip
+    /// engine stop` or `quip engine start` leaves it.
+    fn state_with(intent: Option<&[u8]>) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state dir");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(intent) = intent {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(state.join("inference-engine"))
+                .unwrap()
+                .write_all(intent)
+                .unwrap();
+        }
+        (root, state)
+    }
+
+    #[test]
+    fn setup_says_the_engine_is_stopped_instead_of_ready_when_it_is_inhibited() {
+        let (_root, state) = state_with(Some(b"inhibited-v1\n"));
+        let line = finish_line(read_engine_intent(&state));
+        assert!(!line.contains("Quip is ready"), "{line}");
+        assert_eq!(
+            line,
+            "Quip is installed. The inference engine is stopped (quip engine stop). Run `quip \
+             engine start` to use it, then `quip probe` to measure this hardware."
+        );
+
+        // An enabled or unrecorded intent keeps the line earlier releases
+        // printed.
+        for intent in [Some(&b"enabled-v1\n"[..]), None] {
+            let (_root, state) = state_with(intent);
+            assert_eq!(
+                finish_line(read_engine_intent(&state)),
+                "Quip is ready. Run `quip` to start a chat."
+            );
+        }
+
+        let (_root, state) = state_with(Some(b"probing-v1\n"));
+        let line = finish_line(read_engine_intent(&state));
+        assert!(!line.contains("Quip is ready"), "{line}");
+        assert!(line.contains("invalid managed engine intent"), "{line}");
     }
 }

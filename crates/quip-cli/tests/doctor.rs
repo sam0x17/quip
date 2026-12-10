@@ -450,3 +450,58 @@ fn version_and_doctor_name_the_same_build_commit() {
         "{text:?}"
     );
 }
+
+/// With a managed backend saved, the doctor's `engine` check warns when
+/// `quip engine stop` left the engine stopped, and says how to start it.
+#[test]
+fn doctor_warns_when_quip_engine_stop_left_the_engine_stopped() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        })
+        .unwrap();
+    let engine = |paths: &RuntimePaths| -> (String, String) {
+        // The backend check fails without model files; the report is still
+        // complete.
+        let report: Value = serde_json::from_slice(&doctor(paths).stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "engine")
+            .unwrap()
+            .clone();
+        (
+            check["status"].as_str().unwrap().into(),
+            check["detail"].as_str().unwrap().into(),
+        )
+    };
+    assert_eq!(engine(&paths).0, "ok");
+    std::fs::create_dir(&paths.state).unwrap();
+    std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(paths.state.join("inference-engine"))
+        .unwrap()
+        .write_all(b"inhibited-v1\n")
+        .unwrap();
+    let (status, detail) = engine(&paths);
+    assert_eq!(status, "warning");
+    assert!(detail.contains("(intent inhibited-v1)"), "{detail}");
+    assert!(
+        detail.ends_with("Run `quip engine start` to use it."),
+        "{detail}"
+    );
+    let text = command(&paths).arg("doctor").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("\n[warning] engine  The inference engine"),
+        "{text:?}"
+    );
+}

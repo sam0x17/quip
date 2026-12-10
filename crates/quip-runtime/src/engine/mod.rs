@@ -16,6 +16,7 @@ pub(crate) use controller::{
     EngineControl, EngineController, EnginePlan, EngineRequest, EngineRoutes, PROBE_CANCEL_BOUND,
     ProbeEnd, ProbeHandle, ProbeStop,
 };
+pub use controller::{EngineIntent, read_engine_intent};
 pub use generations::{ProbeEngineClaim, ProbeGenerations};
 pub use linux_managed::{
     ManagedLlamaPlan, candidate_host, check_candidate_host, runs_managed_llama,

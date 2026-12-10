@@ -2,7 +2,11 @@ use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     capacity::{CapacityTarget, ContextCapacity, grouped, host::Eligibility},
-    engine::omlx::{OmlxError, provision},
+    engine::{
+        EngineIntent,
+        omlx::{OmlxError, provision},
+        read_engine_intent,
+    },
     lifecycle_status,
     service::{
         CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
@@ -35,6 +39,9 @@ impl std::error::Error for ChecksFailed {}
 enum Status {
     Ok,
     Notice,
+    /// Something to act on that is not a failure, such as an engine that
+    /// `quip engine stop` left stopped.
+    Warning,
     Failed,
 }
 
@@ -43,6 +50,7 @@ impl Status {
         match self {
             Self::Ok => "ok",
             Self::Notice => "notice",
+            Self::Warning => "warning",
             Self::Failed => "failed",
         }
     }
@@ -531,9 +539,49 @@ fn check_settings(
             executable,
             credential_mode,
         );
+        check_engine(report, &snapshot.settings, paths);
         check_context(report, &snapshot.settings, paths, live_context, runs_saved);
         check_previous_defaults(report, &snapshot.settings);
         check_lightpanda(report, &snapshot.settings);
+    }
+}
+
+/// Whether the managed engine starts with the daemon, from the intent that
+/// `quip engine stop` and `quip engine start` record, read with the parser
+/// the daemon uses when it starts.
+fn check_engine(report: &mut Report, settings: &Settings, paths: &RuntimePaths) {
+    if settings.execution.managed_model().is_none() {
+        return;
+    }
+    let (status, detail) = engine_detail(read_engine_intent(&paths.state), &paths.state);
+    report.record("engine", status, detail);
+}
+
+fn engine_detail(intent: Result<EngineIntent, RuntimeError>, state: &Path) -> (Status, String) {
+    match intent {
+        Ok(EngineIntent::Inhibited) => (
+            Status::Warning,
+            "The inference engine is stopped by `quip engine stop` (intent inhibited-v1) and \
+             stays stopped across daemon restarts. Run `quip engine start` to use it."
+                .into(),
+        ),
+        Ok(EngineIntent::Enabled) => (
+            Status::Ok,
+            "The inference engine starts with the daemon (intent enabled-v1).".into(),
+        ),
+        Ok(EngineIntent::Unrecorded) => (
+            Status::Ok,
+            "The inference engine starts with the daemon; `quip engine stop` has not stopped it."
+                .into(),
+        ),
+        Err(error) => (
+            Status::Failed,
+            format!(
+                "{error}: the daemon does not start while {} holds it. Remove that file to \
+                 start the engine with the daemon.",
+                state.join("inference-engine").display()
+            ),
+        ),
     }
 }
 
@@ -1063,6 +1111,68 @@ mod tests {
             ..applied
         };
         assert!(!runs_saved_settings(None, Some(&startup), Some(&daemon)));
+    }
+
+    /// The engine check reads the intent with the daemon's parser: an
+    /// enabled or unrecorded engine is ok, one `quip engine stop` left
+    /// stopped warns with the command that starts it, and an intent the
+    /// daemon refuses is the daemon's own error.
+    #[test]
+    fn the_engine_check_follows_the_intent_the_daemon_honors() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let check = |state: &Path| engine_detail(read_engine_intent(state), state);
+        assert_eq!(
+            check(&state),
+            (
+                Status::Ok,
+                "The inference engine starts with the daemon; `quip engine stop` has not \
+                 stopped it."
+                    .into()
+            )
+        );
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let write = |intent: &[u8]| {
+            let path = state.join("inference-engine");
+            let _ = std::fs::remove_file(&path);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(intent)
+                .unwrap();
+        };
+        write(b"enabled-v1\n");
+        assert_eq!(
+            check(&state),
+            (
+                Status::Ok,
+                "The inference engine starts with the daemon (intent enabled-v1).".into()
+            )
+        );
+        write(b"inhibited-v1\n");
+        let (status, detail) = check(&state);
+        assert_eq!(status, Status::Warning);
+        assert_eq!(status.label(), "warning");
+        assert_eq!(
+            detail,
+            "The inference engine is stopped by `quip engine stop` (intent inhibited-v1) and \
+             stays stopped across daemon restarts. Run `quip engine start` to use it."
+        );
+        write(b"probing-v1\n");
+        let daemon = read_engine_intent(&state).unwrap_err().to_string();
+        assert_eq!(daemon, "invalid managed engine intent");
+        let (status, detail) = check(&state);
+        assert_eq!(status, Status::Failed);
+        assert!(
+            detail.starts_with(&format!("{daemon}: the daemon does not start")),
+            "{detail}"
+        );
+        assert!(detail.contains("inference-engine"), "{detail}");
     }
 
     #[test]

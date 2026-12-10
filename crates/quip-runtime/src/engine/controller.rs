@@ -34,6 +34,64 @@ pub(super) const INTENT_FILE: &str = "inference-engine";
 pub(super) const INHIBITED: &[u8] = b"inhibited-v1\n";
 const ENABLED: &[u8] = b"enabled-v1\n";
 
+/// What `quip engine stop` or `quip engine start` last recorded for the
+/// managed engine in `<state>/inference-engine`. The daemon honors it each
+/// time it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineIntent {
+    /// Nothing is recorded: the engine starts with the daemon.
+    Unrecorded,
+    /// `enabled-v1`, from `quip engine start`: the engine starts with the
+    /// daemon.
+    Enabled,
+    /// `inhibited-v1`, from `quip engine stop`: the engine stays stopped,
+    /// across daemon restarts, until `quip engine start`.
+    Inhibited,
+}
+
+impl EngineIntent {
+    pub fn is_inhibited(self) -> bool {
+        self == Self::Inhibited
+    }
+
+    /// The recorded value, such as `inhibited-v1`, or `none`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unrecorded => "none",
+            Self::Enabled => "enabled-v1",
+            Self::Inhibited => "inhibited-v1",
+        }
+    }
+}
+
+/// The intent in `directory`, the daemon's private state directory. An
+/// unknown value is an error, so a daemon never starts an engine that a
+/// later build's intent may have stopped.
+fn read_intent(directory: &Directory) -> Result<EngineIntent> {
+    match directory
+        .read(INTENT_FILE, INHIBITED.len())
+        .map_err(state_error)?
+        .as_deref()
+    {
+        Some(INHIBITED) => Ok(EngineIntent::Inhibited),
+        Some(ENABLED) => Ok(EngineIntent::Enabled),
+        None => Ok(EngineIntent::Unrecorded),
+        Some(_) => Err(state_error("invalid managed engine intent")),
+    }
+}
+
+/// The managed engine's intent in the state directory `state_dir`, read
+/// with the parser the daemon uses when it starts, so a client such as
+/// `quip doctor` or `quip setup` reports what the daemon does. A state
+/// directory that does not exist yet records nothing. An error is the one
+/// that stops the daemon's start.
+pub fn read_engine_intent(state_dir: &Path) -> Result<EngineIntent> {
+    match Directory::open(state_dir).map_err(state_error)? {
+        Some(directory) => read_intent(&directory),
+        None => Ok(EngineIntent::Unrecorded),
+    }
+}
+
 pub(crate) struct EngineControl {
     pub request: EngineRequest,
     pub reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
@@ -385,15 +443,7 @@ impl EngineController {
         let directory = Directory::open(&paths.state)
             .map_err(state_error)?
             .ok_or_else(|| state_error("private engine state directory is missing"))?;
-        let inhibited = match directory
-            .read(INTENT_FILE, INHIBITED.len())
-            .map_err(state_error)?
-            .as_deref()
-        {
-            Some(INHIBITED) => true,
-            Some(ENABLED) | None => false,
-            Some(_) => return Err(state_error("invalid managed engine intent")),
-        };
+        let inhibited = read_intent(&directory)?.is_inhibited();
         // A probe the previous daemon did not finish holds production's
         // lease or replaced its receipt (design section 8.4).
         let last_probe = probe::recover(paths).await;
@@ -687,6 +737,54 @@ impl EngineRoutes {
 #[cfg(test)]
 mod tests {
     use super::busy;
+
+    /// Clients read the intent with the daemon's parser: what `quip engine
+    /// stop` and `quip engine start` write, nothing for fresh state, and the
+    /// daemon's own error for anything else.
+    #[test]
+    fn clients_read_the_engine_intent_as_the_daemon_does() {
+        use super::{
+            ENABLED, EngineIntent, INHIBITED, INTENT_FILE, read_engine_intent, read_intent,
+        };
+        use crate::settings::filesystem::Directory;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state dir");
+        assert_eq!(
+            read_engine_intent(&state).unwrap(),
+            EngineIntent::Unrecorded
+        );
+        let directory = Directory::create(&state).unwrap();
+        assert_eq!(
+            read_engine_intent(&state).unwrap(),
+            EngineIntent::Unrecorded
+        );
+        for (bytes, intent, label) in [
+            (INHIBITED, EngineIntent::Inhibited, "inhibited-v1"),
+            (ENABLED, EngineIntent::Enabled, "enabled-v1"),
+        ] {
+            directory.write(INTENT_FILE, bytes, || Ok(())).unwrap();
+            assert_eq!(read_engine_intent(&state).unwrap(), intent);
+            assert_eq!(intent.label(), label);
+            assert_eq!(intent.is_inhibited(), intent == EngineIntent::Inhibited);
+        }
+        for invalid in [&b"probing-v1\n"[..], b"inhibited-v1", b"\n"] {
+            directory.write(INTENT_FILE, invalid, || Ok(())).unwrap();
+            let error = read_engine_intent(&state).unwrap_err();
+            assert_eq!(error.to_string(), "invalid managed engine intent");
+            assert_eq!(
+                read_intent(&directory).unwrap_err().to_string(),
+                error.to_string()
+            );
+        }
+        // A value too long for any intent fails as the daemon's read does.
+        directory
+            .write(INTENT_FILE, b"inhibited-v1\nand more", || Ok(()))
+            .unwrap();
+        assert_eq!(
+            read_engine_intent(&state).unwrap_err().to_string(),
+            read_intent(&directory).unwrap_err().to_string()
+        );
+    }
 
     #[test]
     fn a_refused_stop_names_the_gpu_wait_and_how_to_end_it() {
