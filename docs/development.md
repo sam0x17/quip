@@ -849,9 +849,10 @@ either. It covers only HTTP clients built through
 `egress::guard` and requests passed to `egress::check_request`: the external
 provider layer and its test harness. The workspace's other HTTP clients (the
 OpenAI-compatible provider, the model downloader, the oMLX and llama.cpp
-engines, Linux provisioning and MCP) don't consult it. `FakeAnthropic` in
-`crates/quip-models/tests/support` serves scripted Messages streams on
-127.0.0.1 and captures each request. Credential tests use random sentinels
+engines, Linux provisioning and MCP) don't consult it. `FakeAnthropic` and
+`FakeResponses` in `crates/quip-models/tests/support` serve scripted Messages
+and Responses streams on 127.0.0.1 and capture each request; the Responses
+fake's base URL ends in `/v1`, as a Codex provider's does. Credential tests use random sentinels
 (`crates/quip-external-config/tests/support/sentinel.rs`) and check every
 rendered output, error and captured request for the whole sentinel and its
 first and last eight characters.
@@ -866,6 +867,18 @@ change to a request, rewrite them and review the diff:
 ```sh
 QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test anthropic_provider --locked
 git diff crates/quip-models/tests/fixtures/external/anthropic
+```
+
+The Responses provider's goldens in
+`crates/quip-models/tests/fixtures/external/responses/` pin the synthetic
+conversation (instructions, replayed reasoning, a tool call and its result
+with an image, a later system message), one body per combination of effort,
+summary, verbosity, cache key and tools, and images in user messages and tool
+results:
+
+```sh
+QUIP_UPDATE_GOLDENS=1 QUIP_TEST_DENY_EGRESS=1 cargo test -p quip-models --test responses_provider --locked
+git diff crates/quip-models/tests/fixtures/external/responses
 ```
 
 #### Importing a session
