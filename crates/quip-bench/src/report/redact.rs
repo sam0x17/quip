@@ -13,8 +13,9 @@
 //!    a whole path component.
 //! 3. Any other `/Users/<name>` or `/home/<name>` becomes `/Users/<user>` or
 //!    `/home/<user>` (`/Users/Shared` is kept).
-//! 4. IPv4 and IPv6 addresses other than loopback and unspecified become
-//!    `<ip>`, and MAC addresses `<mac>`.
+//! 4. IPv4 and IPv6 addresses other than loopback, unspecified and
+//!    `0.0.0.0/8` become `<ip>`, and MAC addresses `<mac>`, unless a letter
+//!    or digit touches them (`Store::execute`).
 //! 5. The host's names become `<host>` and the user's names `<user>`, as
 //!    whole words, ignoring case. Generic names (`localhost`, `root`) are
 //!    kept.
@@ -428,18 +429,22 @@ fn address(run: &str) -> Option<&'static str> {
         && !run.contains(':')
         && let Ok(ip) = run.parse::<Ipv4Addr>()
     {
-        return (!ip.is_loopback() && !ip.is_unspecified()).then_some(IP);
+        return (!local_ipv4(ip)).then_some(IP);
     }
     if run.contains(':')
         && let Ok(ip) = run.parse::<Ipv6Addr>()
     {
-        let mapped = ip.to_ipv4_mapped();
-        let local = ip.is_loopback()
-            || ip.is_unspecified()
-            || mapped.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified());
+        let local =
+            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(local_ipv4);
         return (!local).then_some(IP);
     }
     None
+}
+
+/// Loopback, and `0.0.0.0/8` ("this network"), which names no peer. The
+/// latter keeps four-part versions such as `0.4.1.2`.
+fn local_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.octets()[0] == 0
 }
 
 fn is_mac(run: &str) -> bool {
@@ -456,37 +461,63 @@ fn is_mac(run: &str) -> bool {
 /// Replaces IP and MAC addresses in maximal runs of address characters. A
 /// run that is not an address as a whole is tried without trailing
 /// punctuation (`10.0.0.1.` at the end of a sentence) and split at hyphens.
+/// A run that a letter or digit touches is part of a word (`Store::execute`,
+/// `std::fs::copy`) and is kept.
 fn addresses(text: &str) -> String {
+    let glued = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let mut output = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(address_char) {
-        output.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let end = rest.find(|c| !address_char(c)).unwrap_or(rest.len());
-        output.push_str(&address_run(&rest[..end]));
-        rest = &rest[end..];
+    let mut offset = 0;
+    while let Some(start) = text[offset..]
+        .find(address_char)
+        .map(|start| offset + start)
+    {
+        let end = text[start..]
+            .find(|c| !address_char(c))
+            .map_or(text.len(), |end| start + end);
+        output.push_str(&text[offset..start]);
+        output.push_str(&address_run(
+            &text[start..end],
+            glued(text[..start].chars().next_back()),
+            glued(text[end..].chars().next()),
+        ));
+        offset = end;
     }
-    output.push_str(rest);
+    output.push_str(&text[offset..]);
     output
 }
 
-fn address_run(run: &str) -> String {
-    if let Some(token) = address(run) {
+/// `run` with its addresses replaced. `glued_before` and `glued_after` say
+/// whether a letter or digit touches it on that side.
+fn address_run(run: &str, glued_before: bool, glued_after: bool) -> String {
+    if !glued_before
+        && !glued_after
+        && let Some(token) = address(run)
+    {
         return token.to_owned();
     }
     if !run.contains(['.', ':', '-']) {
         return run.to_owned();
     }
     let trimmed = run.trim_end_matches(['.', ':', '-']);
-    if trimmed.len() < run.len()
+    if !glued_before
+        && trimmed.len() < run.len()
         && let Some(token) = address(trimmed)
     {
         return format!("{token}{}", &run[trimmed.len()..]);
     }
     if run.contains('-') {
-        return run
-            .split('-')
-            .map(address_run)
+        let pieces: Vec<&str> = run.split('-').collect();
+        let last = pieces.len() - 1;
+        return pieces
+            .iter()
+            .enumerate()
+            .map(|(index, piece)| {
+                address_run(
+                    piece,
+                    index == 0 && glued_before,
+                    index == last && glued_after,
+                )
+            })
             .collect::<Vec<_>>()
             .join("-");
     }
@@ -628,6 +659,9 @@ mod tests {
         assert_eq!(redactor.text("::ffff:10.1.2.3"), "<ip>");
         assert_eq!(redactor.text("ether a4:83:e7:01:02:03"), "ether <mac>");
         assert_eq!(redactor.text("AA-BB-CC-DD-EE-FF"), "<mac>");
+        assert_eq!(redactor.text("gpu-box-10.0.0.1"), "gpu-box-<ip>");
+        assert_eq!(redactor.text("peer=fe80::1, up"), "peer=<ip>, up");
+        assert_eq!(redactor.text("(10.0.0.12)"), "(<ip>)");
         for kept in [
             "127.0.0.1",
             "::1",
@@ -638,6 +672,9 @@ mod tests {
             "Linux 6.8.0-48-generic",
             "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             "580.95.05",
+            "slower after Store::execute and std::fs::copy changes",
+            "engine 0.4.1.2",
+            "Vec::new and HashMap::default",
         ] {
             assert_eq!(redactor.text(kept), kept, "{kept}");
         }

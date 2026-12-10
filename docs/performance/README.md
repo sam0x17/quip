@@ -232,8 +232,9 @@ text is redacted in this order:
 2. The home directory becomes `~`.
 3. Any other `/Users/<name>` or `/home/<name>` becomes `/Users/<user>` or
    `/home/<user>`.
-4. IP addresses other than loopback and unspecified become `<ip>`, and MAC
-   addresses `<mac>`.
+4. IP addresses other than loopback, unspecified and `0.0.0.0/8` become
+   `<ip>`, and MAC addresses `<mac>`, unless a letter or digit touches them
+   (`Store::execute`, `v1.2.3.4`).
 5. The host's names (`uname -n`, and on macOS the computer, local host and
    host names) become `<host>`, and the user's names `<user>`, as whole words
    in any case. Names that identify no one, such as `localhost` and `root`,
