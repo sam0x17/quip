@@ -754,6 +754,7 @@ fn answer_run(
     AnswerMode {
         tools: AnswerTools::ReadAndMail,
         framing,
+        requests: 0,
     }
 }
 
@@ -968,6 +969,29 @@ async fn answer_mode_refuses_mutating_and_extension_tools_as_results() {
     }
     assert!(!fixture.root.path().join("a.txt").exists());
     assert!(!fixture.root.path().join("b.txt").exists());
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+}
+
+#[tokio::test]
+async fn answer_run_counts_the_requests_it_made_before_a_restart() {
+    let replies = (0..2)
+        .map(|index| tool_reply(&format!("ls{index}"), "ls", json!({})))
+        .collect();
+    let server = FakeServer::start(replies).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let mut mode = answer_run(&mut fixture, paused);
+    mode.requests = AnswerRun::REQUEST_LIMIT - 2;
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    assert_eq!(server.finish().await.len(), 2);
+    // Its record counts the requests this execution made, for a restart
+    // after it.
+    let store = fixture.journal.store.lock().unwrap();
+    let turn = store.agent_turn(fixture.run.id).unwrap().unwrap();
+    assert_eq!(turn.answer.unwrap().requests, 2);
+    drop(store);
     assert_eq!(fixture.saved_run().state, RunState::Paused);
 }
 
@@ -1210,6 +1234,7 @@ async fn answer_run_frames_mail_the_stopped_turn_staged() {
     let mode = AnswerMode {
         tools: AnswerTools::ReadAndMail,
         framing: framing.clone(),
+        requests: 0,
     };
     assert!(matches!(
         execute_answer(&fixture, mode).await,

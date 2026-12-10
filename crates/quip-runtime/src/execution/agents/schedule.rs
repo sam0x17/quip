@@ -195,7 +195,11 @@ impl Supervisor {
             .await
             .map_err(runtime_error)?
             .unwrap_or_default();
-        Ok(AnswerMode { tools, framing })
+        Ok(AnswerMode {
+            tools,
+            framing,
+            requests: record.requests,
+        })
     }
 
     async fn agent_wake_prompt(&self, claim: &AgentTurnClaim) -> Result<Option<String>> {

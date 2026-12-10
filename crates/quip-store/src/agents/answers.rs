@@ -290,6 +290,19 @@ pub(in crate::agents) fn answers_mail(
     })
 }
 
+/// Count a model request of the answer run in `run`, if it is one, so that
+/// its bound holds across restarts.
+pub(crate) fn count_answer_request(c: &Connection, run: RunId) -> Result<()> {
+    if let Some(mut record) = answer_record(c, run)? {
+        record.requests = record.requests.saturating_add(1);
+        c.execute(
+            "UPDATE agent_turns SET wake = ?2 WHERE run_id = ?1",
+            params![run.to_string(), json(&record)?],
+        )?;
+    }
+    Ok(())
+}
+
 /// Forget that the turn in `run` could not take its turn: the user resumed
 /// the run it stopped in.
 pub(crate) fn run_resumed(c: &Connection, run: RunId) -> Result<()> {

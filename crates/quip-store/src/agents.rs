@@ -211,7 +211,8 @@ pub(super) use mail::{consumed as mail_consumed, validate_context as validate_ma
 
 pub use answers::RunFence;
 pub(crate) use answers::{
-    answer_record, end_answer, request_boundary_pause, run_resumed, settle_unrun,
+    answer_record, count_answer_request, end_answer, request_boundary_pause, run_resumed,
+    settle_unrun,
 };
 
 use crate::*;

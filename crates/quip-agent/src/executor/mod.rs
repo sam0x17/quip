@@ -151,6 +151,9 @@ pub struct AnswerMode {
     pub tools: AnswerTools,
     /// The text that opens the run's first mail.
     pub framing: String,
+    /// Model requests the run made before this execution, as its record
+    /// counts them; a restart counts the request it may have cut short.
+    pub requests: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,7 +326,7 @@ impl Executor {
         // stages its framing with its first mail, and bounds its requests.
         let mut unrun_settled = answer.is_none();
         let mut framed = false;
-        let mut requests: u8 = 0;
+        let mut requests: u8 = answer.map_or(0, |mode| mode.requests);
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;

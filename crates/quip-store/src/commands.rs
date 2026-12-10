@@ -217,16 +217,25 @@ fn apply_with_waiting(
                 )?;
                 agents::mail_consumed(c, *session_id, consumption, now)?;
             }
-            if lease.is_some()
-                && matches!(payload, NodePayload::Message(message) if message.role == Role::Assistant)
+            // What a model request returned, in full or cut short.
+            let response = match payload {
+                NodePayload::Message(message) => message.role == Role::Assistant,
+                NodePayload::InterruptedAssistant { .. } => true,
+                _ => false,
+            };
+            if let Some(lease) = lease
+                && response
                 && schema::version(c)? >= schema::AGENT_COMMS_SCHEMA_VERSION
             {
-                // The model has answered everything it was given.
-                c.execute(
-                    "UPDATE mailbox_cursors SET read = consumed
-                     WHERE session_id = ?1 AND read != consumed",
-                    [session_id.to_string()],
-                )?;
+                if matches!(payload, NodePayload::Message(_)) {
+                    // The model has answered everything it was given.
+                    c.execute(
+                        "UPDATE mailbox_cursors SET read = consumed
+                         WHERE session_id = ?1 AND read != consumed",
+                        [session_id.to_string()],
+                    )?;
+                }
+                agents::count_answer_request(c, lease.run_id)?;
             }
             Ok(CommandResult::Node { node, branch })
         }

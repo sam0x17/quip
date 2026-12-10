@@ -389,6 +389,8 @@ fn claim(
                     && run.branch_id == chat.active_branch =>
             {
                 require_model(agent.as_ref(), model)?;
+                // The restart may have cut a model request short: it counts.
+                answers::count_answer_request(c, run.id)?;
                 let Some(recorded) = recorded_turn(c, run.id)? else {
                     return Ok(AgentClaim::Idle);
                 };

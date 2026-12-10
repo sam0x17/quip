@@ -1030,7 +1030,10 @@ fn an_answer_run_resumed_after_it_ended_restores_its_run() {
     // restored run, and the claim resumed it in answer mode.
     run_state(&mut fixture, ended.lease(), RunState::Interrupted);
     let again = claim(&mut fixture, child.id, 12).expect("the answer run resumes");
-    assert_eq!(again.answer, answer.answer);
+    assert_eq!(
+        again.answer.as_ref().map(|record| &record.resumed),
+        answer.answer.as_ref().map(|record| &record.resumed)
+    );
     let ended = end(&mut fixture, again.run.lease(), 13);
     assert_eq!(
         (ended.state, ended.pause_reason.as_deref()),
@@ -1255,4 +1258,78 @@ fn a_root_recovers_from_a_failed_mail_turn() {
             "resumes: {resumes}"
         );
     }
+}
+
+/// An answer run's record counts its model requests, and the restart that
+/// resumes it counts the request it may have cut short, so the bound holds
+/// across restarts.
+#[test]
+fn an_answer_run_counts_its_requests_across_restarts() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, child_lease, _) = running(&mut fixture);
+    fixture
+        .operation(AgentActor::User, &change(&child, AgentState::Paused))
+        .unwrap();
+    stop_at_boundary(&mut fixture, child_lease);
+    fixture
+        .store
+        .settle_agent_turn(child_lease.run_id, 9)
+        .unwrap();
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Question, None, "Which file?"),
+        )
+        .unwrap();
+    let answer = claim(&mut fixture, child.id, 10).expect("an answer run");
+    let requests = |fixture: &Fixture| {
+        fixture
+            .store
+            .agent_turn(answer.run.id)
+            .unwrap()
+            .unwrap()
+            .answer
+            .unwrap()
+            .requests
+    };
+    assert_eq!(requests(&fixture), 0);
+    // Each response counts: one appended in full, one cut short.
+    for payload in [
+        NodePayload::Message(Message::text(Role::Assistant, "Looking.")),
+        NodePayload::InterruptedAssistant {
+            run_id: answer.run.id,
+            content: vec![ContentBlock::text("Still loo")],
+            model: None,
+            usage: None,
+            reason: "the provider stopped".into(),
+            partial_response: serde_json::Value::Null,
+        },
+    ] {
+        let revision = fixture
+            .store
+            .get_branch(child.branch_id)
+            .unwrap()
+            .context_revision;
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: child.id,
+                    branch_id: child.branch_id,
+                    expected_revision: revision,
+                    id: NodeId::new(),
+                    payload,
+                    lease: Some(answer.run.lease()),
+                    consume_mail: None,
+                }),
+                11,
+            )
+            .unwrap();
+    }
+    assert_eq!(requests(&fixture), 2);
+    // A restart interrupts the run; resuming it counts one more.
+    run_state(&mut fixture, answer.run.lease(), RunState::Interrupted);
+    let resumed = claim(&mut fixture, child.id, 12).expect("the answer run resumes");
+    assert_eq!(resumed.answer.unwrap().requests, 3);
 }
