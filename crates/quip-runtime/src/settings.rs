@@ -445,7 +445,7 @@ fn model_path(path: &Path) -> SettingsResult<PathBuf> {
     Ok(home.join(path.strip_prefix("~").expect("home-relative path")))
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthReference {
     Environment { name: String },

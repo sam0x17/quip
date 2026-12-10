@@ -24,6 +24,16 @@ pub trait ExternalTools: Send + Sync {
         context: &'a ToolContext,
         cancellation: &'a Cancellation,
     ) -> ExternalToolFuture<'a, Result<ToolResult, ToolError>>;
+
+    /// What [`ExternalTools::definitions`] would return now, read from
+    /// settings without discovery: `None` when it would return no tools,
+    /// otherwise a digest that changes when the tools may change, such as when
+    /// a server is enabled or edited. A request that waited for its inference
+    /// permit gives the permit up and discovers again when this changed. The
+    /// default always has tools and never changes.
+    fn revision(&self) -> Option<u64> {
+        Some(0)
+    }
 }
 
 pub(super) fn is_browser_tool(name: &str) -> bool {
@@ -55,16 +65,37 @@ impl Executor {
         .filter_map(|(tools, prefix)| tools.as_ref().map(|tools| (tools, prefix)))
     }
 
-    /// Whether `latest` permits an external tool family that `previous` did
-    /// not. Discovering its tools can start the family's processes.
-    pub(super) fn adds_external_family(
+    /// The revision of each external family, in [`Executor::external_families`]
+    /// order, read before its tools are discovered.
+    pub(super) fn external_revisions(&self) -> Vec<Option<u64>> {
+        self.external_families()
+            .map(|(tools, _)| tools.revision())
+            .collect()
+    }
+
+    /// Whether the external tools `latest` allows may differ from those
+    /// discovered under `previous`, when the families had the revisions
+    /// `seen`: a family with tools is newly permitted, or a permitted family's
+    /// revision changed. Discovering them can start the family's processes.
+    pub(super) fn external_tools_changed(
         &self,
         previous: Option<AgentPermissions>,
         latest: Option<AgentPermissions>,
+        seen: &[Option<u64>],
     ) -> bool {
-        self.external_families().any(|(_, prefix)| {
-            self.tool_permitted(prefix, latest) && !self.tool_permitted(prefix, previous)
-        })
+        self.external_families()
+            .zip(seen)
+            .any(|((tools, prefix), seen)| {
+                if !self.tool_permitted(prefix, latest) {
+                    return false;
+                }
+                let revision = tools.revision();
+                if self.tool_permitted(prefix, previous) {
+                    revision != *seen
+                } else {
+                    revision.is_some()
+                }
+            })
     }
 
     pub(super) async fn external_tools_patch(

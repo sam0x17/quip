@@ -32,6 +32,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as SyncMutex,
@@ -51,13 +52,13 @@ const MAX_COMMAND_TASKS: usize = 32;
 const STARTUP_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Where an extension definition came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ExtensionSource {
     /// `[extensions.NAME]` in the user's global settings file.
     GlobalSettings,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DiscoveredExtension {
     pub name: String,
     pub source: ExtensionSource,
@@ -505,6 +506,27 @@ async fn shutdown_all(closed: Vec<Open>) {
 type Guard<'a> = MutexGuard<'a, Option<Open>>;
 
 impl ChatScope {
+    /// The tools' revision for [`ExternalTools::revision`]: the extensions
+    /// that may launch, while this chat may use them.
+    fn revision(&self) -> Option<u64> {
+        let snapshot = self.settings.load().ok()?;
+        if self.agents_from_settings
+            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
+        {
+            return None;
+        }
+        let launchable: Vec<_> = discover(&snapshot.settings)
+            .into_iter()
+            .filter(may_launch)
+            .collect();
+        if launchable.is_empty() {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        launchable.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
     fn access(&self, name: &str) -> Access {
         let Ok(snapshot) = self.settings.load() else {
             return Access::Unavailable;
@@ -947,6 +969,10 @@ impl ExternalTools for TurnExtensions {
         cancellation: &'a Cancellation,
     ) -> ExternalToolFuture<'a, std::result::Result<ToolResult, ToolError>> {
         Box::pin(self.scope.call(self.lease, name, arguments, cancellation))
+    }
+
+    fn revision(&self) -> Option<u64> {
+        self.scope.revision()
     }
 }
 

@@ -362,6 +362,7 @@ impl Executor {
                     .block(lease, "context contains unresolved projection issues")
                     .await;
             }
+            let external_seen = self.external_revisions();
             let external_patch = self
                 .external_tools_patch(&loaded.projection, &cancellation, permissions)
                 .await;
@@ -451,10 +452,11 @@ impl Executor {
                 permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let permit = (slot, inference_lease);
-            // Tools of a browser, MCP server or extension allowed while the
-            // request waited are discovered at the loop top, never under a
-            // permit, so the request then queues again.
-            if self.adds_external_family(permissions, self.current_permissions()) {
+            // Tools of a browser, MCP server or extension allowed, enabled or
+            // changed while the request waited are discovered at the loop
+            // top, never under a permit, so the request then queues again.
+            if self.external_tools_changed(permissions, self.current_permissions(), &external_seen)
+            {
                 drop(permit);
                 continue;
             }

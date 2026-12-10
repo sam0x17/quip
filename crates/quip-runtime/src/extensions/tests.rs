@@ -77,10 +77,14 @@ impl Fixture {
     }
 
     fn set_permissions(&self, permissions: AgentPermissions) {
+        self.update(|settings| settings.agents.permissions = permissions);
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Settings)) {
         let store = SettingsStore::open(self.directory.path().join("config")).unwrap();
         let snapshot = store.load().unwrap();
         let mut settings = snapshot.settings;
-        settings.agents.permissions = permissions;
+        change(&mut settings);
         store.update(&snapshot.stamp, settings).unwrap();
     }
 }
@@ -255,4 +259,44 @@ async fn model_requests_back_off_from_an_extension_that_failed_to_start() {
     assert!(scope.definitions(lease(), &cancellation).await.is_empty());
     assert_eq!(fixture.lines("starts"), 3);
     fixture.extensions.shutdown().await.unwrap();
+}
+
+/// The revision a model request that waited for its slot compares. Only
+/// what the definitions depend on changes it, and reading it starts nothing.
+#[tokio::test]
+async fn the_tool_revision_changes_only_with_what_the_tools_depend_on() {
+    let mut fixture = Fixture::new(AgentPermissions::FULL);
+    let turn = TurnExtensions::new(fixture.scope(SessionId::new()), lease());
+    let first = turn.revision();
+    assert!(first.is_some());
+
+    fixture.update(|settings| settings.system_prompt = "Answer briefly.".into());
+    assert_eq!(turn.revision(), first, "an unrelated save");
+
+    let edit = |settings: &mut Settings| {
+        let mut extension = settings.extensions.0["fake"].clone();
+        extension.timeout_seconds = 30;
+        settings.extensions.insert("fake", extension);
+    };
+    fixture.update(edit);
+    let edited = turn.revision();
+    assert!(edited.is_some() && edited != first);
+
+    fixture.set_permissions(AgentPermissions::RESEARCH);
+    assert_eq!(
+        turn.revision(),
+        None,
+        "restricted agents get no extension tools"
+    );
+    fixture.set_permissions(AgentPermissions::FULL);
+    assert_eq!(turn.revision(), edited);
+
+    fixture.update(|settings| {
+        let mut extension = settings.extensions.0["fake"].clone();
+        extension.enabled = false;
+        settings.extensions.insert("fake", extension);
+    });
+    assert_eq!(turn.revision(), None);
+    assert_eq!(fixture.running(), 0);
+    assert!(fixture.extensions.status().unwrap()[0].last_error.is_none());
 }

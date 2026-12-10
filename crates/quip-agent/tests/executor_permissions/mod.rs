@@ -419,30 +419,48 @@ async fn a_change_during_token_counting_prepares_the_request_again() {
     assert_eq!(fixture.executor.admission.available_permits(), 1);
 }
 
-/// A browser whose discovery records whether the turn held an inference
-/// permit at that moment.
-struct DiscoveringBrowser {
+/// An external tool adapter with one tool while its settings enable it, as
+/// a browser or an MCP server. Each discovery records whether the turn held
+/// an inference permit at that moment.
+struct Discovering {
+    tool: String,
+    enabled: AtomicBool,
     admission: Arc<Semaphore>,
     gate: Arc<InferenceProbe>,
-    /// Free admission permits and held gate leases at each discovery.
+    /// Free admission permits and held gate leases at each discovery that
+    /// found the tool.
     discoveries: Mutex<Vec<(usize, usize)>>,
 }
 
-impl ExternalTools for DiscoveringBrowser {
+impl Discovering {
+    fn new(fixture: &Fixture, gate: &Arc<InferenceProbe>, tool: String, enabled: bool) -> Self {
+        Self {
+            tool,
+            enabled: AtomicBool::new(enabled),
+            admission: fixture.executor.admission.clone(),
+            gate: gate.clone(),
+            discoveries: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ExternalTools for Discovering {
     fn definitions<'a>(
         &'a self,
         _: &'a Cancellation,
     ) -> ExternalToolFuture<'a, Vec<ToolDefinition>> {
         Box::pin(async move {
+            if !self.enabled.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
             self.discoveries.lock().unwrap().push((
                 self.admission.available_permits(),
                 self.gate.active.load(Ordering::SeqCst),
             ));
             vec![ToolDefinition {
-                name: format!("{LIGHTPANDA_TOOL_PREFIX}goto"),
-                description: "Open a page.".into(),
-                parameters: json!({"type": "object", "properties": {"url": {"type": "string"}},
-                    "required": ["url"], "additionalProperties": false}),
+                name: self.tool.clone(),
+                description: "A fake external tool.".into(),
+                parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             }]
         })
     }
@@ -454,18 +472,28 @@ impl ExternalTools for DiscoveringBrowser {
         _: &'a ToolContext,
         _: &'a Cancellation,
     ) -> ExternalToolFuture<'a, Result<ToolResult, ToolError>> {
-        Box::pin(async { panic!("the scripted model never calls the browser") })
+        Box::pin(async { panic!("the scripted model never calls an external tool") })
+    }
+
+    fn revision(&self) -> Option<u64> {
+        self.enabled.load(Ordering::SeqCst).then_some(1)
     }
 }
 
-fn with_browser(fixture: &mut Fixture, gate: &Arc<InferenceProbe>) -> Arc<DiscoveringBrowser> {
-    let browser = Arc::new(DiscoveringBrowser {
-        admission: fixture.executor.admission.clone(),
-        gate: gate.clone(),
-        discoveries: Mutex::new(Vec::new()),
-    });
+fn with_browser(fixture: &mut Fixture, gate: &Arc<InferenceProbe>) -> Arc<Discovering> {
+    let goto = format!("{LIGHTPANDA_TOOL_PREFIX}goto");
+    let browser = Arc::new(Discovering::new(fixture, gate, goto, true));
     fixture.executor.browser = Some(browser.clone());
     browser
+}
+
+const NOTE_TOOL: &str = "mcp__notes__write_note";
+
+/// An MCP adapter, as a root chat has, whose one server starts disabled.
+fn with_mcp(fixture: &mut Fixture, gate: &Arc<InferenceProbe>) -> Arc<Discovering> {
+    let mcp = Arc::new(Discovering::new(fixture, gate, NOTE_TOOL.into(), false));
+    fixture.executor.mcp = Some(mcp.clone());
+    mcp
 }
 
 #[tokio::test]
@@ -519,6 +547,60 @@ async fn a_browser_turned_off_while_queued_loses_its_tools_without_requeueing() 
     let last = system_patches(&fixture).pop().unwrap();
     assert_eq!(last.tools_removed, [goto]);
     assert!(last.tools_added.is_empty());
+}
+
+#[tokio::test]
+async fn an_mcp_server_enabled_while_queued_requeues_the_request_and_starts_without_a_permit() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, _ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let mcp = with_mcp(&mut fixture, &gate);
+    let (request, waiting) = queued_turn(&fixture, &gate, &mut model, || {
+        mcp.enabled.store(true, Ordering::SeqCst)
+    })
+    .await;
+    assert!(
+        waiting
+            .iter()
+            .all(|patch| !added(patch).contains(NOTE_TOOL))
+    );
+    assert!(tool_names(&request).contains(NOTE_TOOL), "{request}");
+    let discoveries = mcp.discoveries.lock().unwrap().clone();
+    assert!(!discoveries.is_empty());
+    assert!(
+        discoveries.iter().all(|state| *state == (1, 0)),
+        "the server starts after the turn released its permit and engine lease: {discoveries:?}"
+    );
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        2,
+        "the request queued again"
+    );
+    let patches = system_patches(&fixture);
+    assert_eq!(patches.len(), 2);
+    assert_eq!(added(&patches[1]), names(&[NOTE_TOOL]));
+    assert!(patches[1].tools_removed.is_empty());
+}
+
+/// A root chat has an MCP adapter even with no server enabled. Full access
+/// allows its family, but it has nothing to discover, so the request keeps
+/// its place.
+#[tokio::test]
+async fn widening_to_full_access_with_no_mcp_server_enabled_keeps_the_permit() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::RESEARCH);
+    let mcp = with_mcp(&mut fixture, &gate);
+    let (request, _) = queued_turn(&fixture, &gate, &mut model, || {
+        ceiling.set(AgentPermissions::FULL)
+    })
+    .await;
+    let tools = tool_names(&request);
+    assert!(
+        tools.contains("write") && !tools.contains(NOTE_TOOL),
+        "{tools:?}"
+    );
+    assert!(mcp.discoveries.lock().unwrap().is_empty());
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1, "it keeps its permit");
+    assert_eq!(system_patches(&fixture).len(), 2);
 }
 
 /// Routes requests through the executor's own admission slot with a 64K

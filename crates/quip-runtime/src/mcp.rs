@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, Mutex as SyncMutex},
     time::{Duration, Instant},
 };
@@ -395,6 +396,29 @@ impl ExternalTools for TurnTools {
                 Err(error) => refusal(error.to_string()),
             }
         })
+    }
+
+    /// The enabled servers' settings, while this chat may use them.
+    fn revision(&self) -> Option<u64> {
+        let snapshot = self.settings.load().ok()?;
+        if self.agents_from_settings
+            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
+        {
+            return None;
+        }
+        let enabled: Vec<_> = snapshot
+            .settings
+            .mcp
+            .servers
+            .iter()
+            .filter(|(_, server)| server.enabled())
+            .collect();
+        if enabled.is_empty() {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        enabled.hash(&mut hasher);
+        Some(hasher.finish())
     }
 }
 

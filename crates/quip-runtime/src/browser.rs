@@ -210,6 +210,12 @@ impl BrowserTools for SessionBrowser {
             }
         })
     }
+
+    /// Lightpanda's catalog is fixed, so only whether it is enabled and
+    /// allowed matters.
+    fn revision(&self) -> Option<u64> {
+        self.shared.enabled().then_some(0)
+    }
 }
 
 fn refusal(message: impl Into<String>) -> std::result::Result<ToolResult, ToolError> {
