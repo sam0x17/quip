@@ -563,12 +563,76 @@ fn resync_records_name_their_reason_and_the_cursor() {
         );
         assert_ignores_unknown_fields(&RpcEvent::Resync(resync));
     }
+    // A reason added later still tells the client to read its state again.
+    let later: RpcEvent = serde_json::from_value(
+        json!({"type": "resync", "reason": "daemon_upgraded", "cursor": 81, "since": 3}),
+    )
+    .unwrap();
+    assert_eq!(
+        later,
+        RpcEvent::Resync(Resync {
+            reason: ResyncReason::Unknown,
+            cursor: 81
+        })
+    );
+    assert!(serde_json::to_string(&later).is_err());
+    // A known reason still needs its fields.
     assert!(
         serde_json::from_value::<RpcEvent>(
-            json!({"type": "resync", "reason": "later", "cursor": 1})
+            json!({"type": "resync", "reason": "stream_gap", "cursor": 1})
         )
         .is_err()
     );
+}
+
+#[test]
+fn values_added_later_read_as_unknown_and_are_never_written() {
+    // A failure with a code added later still answers its request.
+    let response: RpcResponse = serde_json::from_value(json!({
+        "id": "r9",
+        "type": "response",
+        "command": "prompt",
+        "success": false,
+        "error": "Too many prompts",
+        "code": "rate_limited",
+        "retryable": true
+    }))
+    .unwrap();
+    assert_eq!(response.id.as_deref(), Some("r9"));
+    assert_eq!(response.code, Some(RpcErrorCode::Unknown));
+    assert_eq!(response.retryable, Some(true));
+    assert!(!RpcErrorCode::Unknown.retryable());
+    assert!(serde_json::to_string(&response).is_err());
+
+    let state: RpcEvent =
+        serde_json::from_value(json!({"type": "connection_state", "state": "degraded"})).unwrap();
+    assert_eq!(
+        state,
+        RpcEvent::ConnectionState {
+            state: ConnectionState::Unknown,
+            daemon_pid: None
+        }
+    );
+    let notice: RpcEvent =
+        serde_json::from_value(json!({"type": "notice", "level": "debug", "text": "t"})).unwrap();
+    assert_eq!(
+        notice,
+        RpcEvent::Notice {
+            level: NoticeLevel::Unknown,
+            text: "t".into()
+        }
+    );
+    for record in [state, notice] {
+        assert!(serde_json::to_string(&record).is_err());
+    }
+    // Unknown is a fallback, not a name: "unknown" reads as it, and a value
+    // of another JSON type is still an error.
+    assert_eq!(
+        serde_json::from_str::<RpcErrorCode>(r#""unknown""#).unwrap(),
+        RpcErrorCode::Unknown
+    );
+    assert!(serde_json::from_str::<RpcErrorCode>("7").is_err());
+    assert!(serde_json::from_str::<NoticeLevel>("null").is_err());
 }
 
 #[test]

@@ -7,8 +7,10 @@
 //! camelCase as in Pi; only the native journal event inside a
 //! `journal_event` record keeps its snake_case form.
 //!
-//! Clients ignore record types and fields they do not know, so additions keep
-//! [`RPC_VERSION`]. Removing a record or changing what one means raises it.
+//! Clients ignore record types and fields they do not know, and read an error
+//! code, resync reason, notice level or connection state they do not know as
+//! `Unknown`, so additions keep [`RPC_VERSION`]. Removing a record or changing
+//! what one means raises it.
 //! This version is separate from the daemon's local
 //! [`PROTOCOL_VERSION`](crate::PROTOCOL_VERSION). Pi's own event shapes are
 //! not defined here; this module holds the envelope, the error codes, the
@@ -462,6 +464,10 @@ pub enum RpcErrorCode {
     /// `switch_session`.
     SessionUnavailable,
     Internal,
+    /// A code from a newer build. The response's `retryable` still says
+    /// whether to send the command again. Never written.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 impl RpcErrorCode {
@@ -690,6 +696,9 @@ pub enum ResyncReason {
     /// chat could not be bound again. Chat commands fail with
     /// `session_unavailable` until `new_session` or `switch_session`.
     SessionLost,
+    /// A reason from a newer build. Never written.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,6 +706,9 @@ pub enum ResyncReason {
 pub enum ConnectionState {
     Lost,
     Restored,
+    /// A state from a newer build. Never written.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,4 +717,7 @@ pub enum NoticeLevel {
     Info,
     Warning,
     Error,
+    /// A level from a newer build. Never written.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
