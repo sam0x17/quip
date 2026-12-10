@@ -158,7 +158,8 @@ async fn summary_requests_are_bounded_per_request_and_per_connection() {
         "{result:?}"
     );
 
-    // The refused request above counts toward this connection's four a second.
+    // The refused request above takes one of the four this connection may
+    // make at once.
     for _ in 0..3 {
         answered(ask_summaries(&mut client, session.id, &["call"]).await);
     }
@@ -181,6 +182,20 @@ async fn summary_requests_are_bounded_per_request_and_per_connection() {
     answered(ask_summaries(&mut other, session.id, &["call"]).await);
     sleep(Duration::from_millis(1100)).await;
     answered(ask_summaries(&mut client, session.id, &["call"]).await);
+
+    // A terminal asks at most once per 250 ms refresh, some time after the
+    // tick. History refreshes on consecutive ticks are all answered, even
+    // when a later one asks sooner after its tick than the first did.
+    let mut terminal = Client::connect(&fixture.paths).await.unwrap();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    for refresh in 0..6 {
+        tick.tick().await;
+        if refresh == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        answered(ask_summaries(&mut terminal, session.id, &["call"]).await);
+    }
     daemon.stop().await;
 }
 

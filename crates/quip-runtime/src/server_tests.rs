@@ -173,19 +173,58 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
 }
 
 #[test]
-fn recent_requests_admit_a_limit_within_any_second() {
+fn request_pace_admits_four_at_once_then_four_a_second() {
     let start = Instant::now();
-    let mut recent = RecentRequests::default();
+    let mut pace = RequestPace::default();
     let at = |millis| start + Duration::from_millis(millis);
-    for millis in [0, 100, 200, 300] {
-        assert!(recent.admit(at(millis), 4));
+    for _ in 0..4 {
+        assert!(pace.admit(at(0), 4));
     }
-    assert!(!recent.admit(at(999), 4));
-    // Each earlier request stops counting one second after it was admitted.
-    assert!(recent.admit(at(1000), 4));
-    assert!(!recent.admit(at(1099), 4));
-    assert!(recent.admit(at(1100), 4));
-    // The requests at 200 and 300 have expired by 1300.
-    assert!(recent.admit(at(1300), 4) && recent.admit(at(1300), 4));
-    assert!(!recent.admit(at(1300), 4));
+    assert!(!pace.admit(at(0), 4));
+    assert!(!pace.admit(at(249), 4));
+    // The bucket refills by one request every 250 ms.
+    assert!(pace.admit(at(250), 4));
+    assert!(!pace.admit(at(499), 4));
+    assert!(pace.admit(at(500), 4));
+    // A refused request takes nothing from it.
+    for _ in 0..10 {
+        assert!(!pace.admit(at(600), 4));
+    }
+    assert!(pace.admit(at(750), 4));
+    // After a quiet second it holds four again, and no more.
+    for _ in 0..4 {
+        assert!(pace.admit(at(2000), 4));
+    }
+    assert!(!pace.admit(at(2000), 4));
+}
+
+/// The terminal asks at most once per 250 ms refresh tick, some time after
+/// the tick, depending on the requests the refresh made before.
+#[test]
+fn request_pace_never_refuses_a_request_per_quarter_second_tick() {
+    let start = Instant::now();
+    let at = |tick: u64, delay: u64| start + Duration::from_millis(tick * 250 + delay);
+    // Five History refreshes in a row, the first asking 10 ms after its
+    // tick and the rest 5 ms after theirs: the fifth comes 995 ms after the
+    // first, which a count of the last second refused.
+    let mut pace = RequestPace::default();
+    let admitted = [10, 5, 5, 5, 5]
+        .into_iter()
+        .enumerate()
+        .map(|(tick, delay)| pace.admit(at(tick as u64, delay), 4))
+        .collect::<Vec<_>>();
+    assert_eq!(admitted, [true; 5]);
+    // Any delay within a tick, over a long run with every tick asking.
+    let mut pace = RequestPace::default();
+    for tick in 0..400 {
+        let delay = (tick * 37 + tick * tick * 11) % 249;
+        assert!(pace.admit(at(tick, delay), 4), "tick {tick}");
+    }
+    // A client asking five times a second, over 9.8 s, gets the four the
+    // bucket held and one more each 250 ms.
+    let mut pace = RequestPace::default();
+    let admitted = (0..50)
+        .filter(|&request| pace.admit(start + Duration::from_millis(request * 200), 4))
+        .count();
+    assert_eq!(admitted, 4 + 9800 / 250);
 }

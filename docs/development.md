@@ -981,11 +981,12 @@ none. A fork or clone copies a chat's calls but not their invocations, so a
 call it copied is summarized from the chat that made it, up to 16 copies back.
 An ID with no invocation is left out. A reply stops at 64 KiB and lists the IDs
 it did not reach in `more`. More than 256 IDs are refused as an invalid
-request, and one connection may ask four times a second before the daemon
-answers busy. An ephemeral chat answers only on its bound connection. Each
-lookup uses the `tools_session_call` index; `tools_session_id` lists a chat's
-tools by ID. A journal gains both indexes when it opens, without a schema
-change.
+request, and one connection may ask four times at once, and then four times a
+second, before the daemon answers busy. A terminal that asks on each 250 ms
+refresh is never refused, however late in the refresh it asks. An ephemeral
+chat answers only on its bound connection. Each lookup uses the
+`tools_session_call` index; `tools_session_id` lists a chat's tools by ID. A
+journal gains both indexes when it opens, without a schema change.
 
 The request needs no protocol change: a daemon too old for it answers
 `InvalidRequest`, and the terminal stops asking on that connection, without an
