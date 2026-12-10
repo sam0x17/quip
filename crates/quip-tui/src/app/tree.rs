@@ -43,6 +43,19 @@ impl Filter {
     }
 }
 
+impl From<quip_types::TreeFilterMode> for Filter {
+    fn from(mode: quip_types::TreeFilterMode) -> Self {
+        use quip_types::TreeFilterMode;
+        match mode {
+            TreeFilterMode::Default => Self::Default,
+            TreeFilterMode::NoTools => Self::NoTools,
+            TreeFilterMode::UserOnly => Self::User,
+            TreeFilterMode::LabeledOnly => Self::Labeled,
+            TreeFilterMode::All => Self::All,
+        }
+    }
+}
+
 const FILTERS: [Filter; 5] = [
     Filter::Default,
     Filter::NoTools,
@@ -78,7 +91,7 @@ pub(super) struct Picker {
 }
 
 impl Picker {
-    fn new(mode: Mode, id: SessionId) -> Self {
+    fn new(mode: Mode, id: SessionId, filter: Filter) -> Self {
         Self {
             mode,
             id,
@@ -89,7 +102,7 @@ impl Picker {
             rows: Vec::new(),
             selected: 0,
             page_size: 10,
-            filter: Filter::Default,
+            filter,
             folded: HashSet::new(),
             show_label_times: false,
             label_edit: None,
@@ -610,7 +623,13 @@ impl App {
             },
         );
         if self.pending {
-            self.tree = Some(Picker::new(mode, session_id));
+            // Like Pi's `/tree`, the tree opens with `[ui].tree_filter_mode`.
+            // The fork selector lists user messages and has no filter.
+            let filter = match mode {
+                Mode::Tree => self.preferences.ui.tree_filter_mode.into(),
+                Mode::Fork => Filter::Default,
+            };
+            self.tree = Some(Picker::new(mode, session_id, filter));
             self.status.clear();
         }
     }
@@ -623,7 +642,13 @@ impl App {
         if !tree.install(page, after) {
             self.tree = None;
             self.status = "Session tree changed. Open it again.".into();
-        } else if tree.rows.is_empty() && tree.next.is_none() && after.is_none() {
+        } else if tree.rows.is_empty()
+            && tree.next.is_none()
+            && after.is_none()
+            // A saved filter that hides every entry still opens the tree,
+            // as in Pi, where only an empty session closes it.
+            && (tree.filter == Filter::Default || tree.entries.is_empty())
+        {
             let message = if tree.mode == Mode::Fork {
                 "No messages to fork from"
             } else {
@@ -888,5 +913,121 @@ impl App {
             self.switching = true;
             self.status = "Opening selected history…".into();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{attached, key};
+    use quip_types::TreeFilterMode;
+
+    fn entry(kind: TreeEntryKind, preview: &str, parent: Option<NodeId>) -> SessionTreeEntry {
+        SessionTreeEntry {
+            id: NodeId::new(),
+            parent,
+            kind,
+            preview: preview.into(),
+            on_active_path: true,
+            label: None,
+            label_timestamp: None,
+        }
+    }
+
+    /// A chat with two prompts, a reply and a tool call, newest first.
+    fn chat(app: &App) -> SessionTreePage {
+        let first = entry(TreeEntryKind::User, "first prompt", None);
+        let reply = entry(TreeEntryKind::Assistant, "first reply", Some(first.id));
+        let second = entry(TreeEntryKind::User, "second prompt", Some(reply.id));
+        let tool = entry(TreeEntryKind::Tool, "tool output", Some(second.id));
+        let mut branch = app.branch.clone().unwrap();
+        branch.head = Some(tool.id);
+        SessionTreePage {
+            session: app.session.clone().unwrap(),
+            branch,
+            entries: vec![tool, second, reply, first],
+            next: None,
+        }
+    }
+
+    fn rows(app: &mut App) -> Vec<String> {
+        let (lines, _) = app.tree.as_mut().unwrap().rows(100, 30);
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    fn open(app: &mut App, mode: Mode, mode_filter: TreeFilterMode) -> mpsc::Receiver<Action> {
+        app.preferences.ui.tree_filter_mode = mode_filter;
+        let (actions, receiver) = mpsc::channel(4);
+        app.open_tree(mode, &actions);
+        assert!(app.pending);
+        receiver
+    }
+
+    #[test]
+    fn the_tree_opens_with_the_saved_filter_and_its_keys_still_cycle() {
+        let mut app = attached();
+        let _receiver = open(&mut app, Mode::Tree, TreeFilterMode::UserOnly);
+        app.tree_page(chat(&app), None);
+        let tree = app.tree.as_ref().expect("the tree stays open");
+        assert!(tree.filter == Filter::User);
+        assert_eq!(tree.rows.len(), 2);
+        assert!(
+            rows(&mut app)
+                .iter()
+                .any(|row| row.ends_with("(2/2) [user]"))
+        );
+
+        let (actions, _receiver) = mpsc::channel(4);
+        app.tree_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &actions);
+        let tree = app.tree.as_ref().unwrap();
+        assert!(tree.filter == Filter::Default);
+        assert_eq!(tree.rows.len(), 4);
+        app.tree_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &actions);
+        assert!(app.tree.as_ref().unwrap().filter == Filter::NoTools);
+
+        // Each tree opens with the saved filter again.
+        app.tree = None;
+        let _receiver = open(&mut app, Mode::Tree, TreeFilterMode::NoTools);
+        app.tree_page(chat(&app), None);
+        assert!(app.tree.as_ref().unwrap().filter == Filter::NoTools);
+        assert_eq!(app.tree.as_ref().unwrap().rows.len(), 3);
+    }
+
+    #[test]
+    fn a_saved_filter_that_hides_every_entry_still_opens_the_tree() {
+        let mut app = attached();
+        let _receiver = open(&mut app, Mode::Tree, TreeFilterMode::LabeledOnly);
+        app.tree_page(chat(&app), None);
+        assert!(!app.pending);
+        assert!(app.tree.as_ref().unwrap().rows.is_empty());
+        let screen = rows(&mut app);
+        assert!(
+            screen.contains(&"  No entries found".to_owned()),
+            "{screen:?}"
+        );
+        assert!(
+            screen.contains(&"  (0/0) [labeled]".to_owned()),
+            "{screen:?}"
+        );
+
+        // Only an empty chat closes it.
+        app.tree = None;
+        let _receiver = open(&mut app, Mode::Tree, TreeFilterMode::LabeledOnly);
+        let mut empty = chat(&app);
+        empty.entries.clear();
+        app.tree_page(empty, None);
+        assert!(app.tree.is_none());
+        assert!(!app.pending);
+    }
+
+    #[test]
+    fn the_fork_selector_ignores_the_saved_filter() {
+        let mut app = attached();
+        let _receiver = open(&mut app, Mode::Fork, TreeFilterMode::LabeledOnly);
+        app.tree_page(chat(&app), None);
+        let tree = app.tree.as_ref().expect("both prompts can be forked");
+        assert!(tree.filter == Filter::Default);
+        assert_eq!(tree.rows.len(), 2);
+        assert!(!rows(&mut app).iter().any(|row| row.contains("[labeled]")));
     }
 }
