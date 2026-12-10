@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("agents/comms.sql"),
     include_str!("agents/waits.sql"),
     include_str!("agents/jobs.sql"),
+    include_str!("agents/owed.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -32,11 +33,13 @@ pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
 pub(super) const AGENT_COMMS_SCHEMA_VERSION: u32 = 12;
-/// Wait timeouts. Every journal with agents takes this step with the
-/// waking-mail step, so agent code may rely on both.
-pub(super) const AGENT_WAIT_TIMEOUT_SCHEMA_VERSION: u32 = 13;
-/// Detached shell jobs, taken when the first job detaches.
+// Step 13 adds wait timeouts.
+/// Detached shell jobs.
 pub(super) const JOB_SCHEMA_VERSION: u32 = 14;
+/// Work turns that one-turn answer runs owe. Every journal with agents or
+/// jobs takes the waking-mail, wait timeout, jobs and owed-turn steps
+/// together, so agent code may rely on all of them.
+pub(super) const AGENT_OWED_TURN_SCHEMA_VERSION: u32 = 15;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -84,22 +87,23 @@ pub(super) fn version(connection: &Connection) -> Result<u32> {
 }
 
 /// Initialize an empty journal or open a supported one without advancing it,
-/// except that a journal whose agents predate waking mail or wait timeouts
-/// takes those steps now: the scheduler and every agent command read their
-/// tables.
+/// except that a journal whose agents predate the later agent steps, or that
+/// took only some of them, takes the rest now: the scheduler and every agent
+/// command read their tables.
 pub(super) fn initialize(connection: &mut Connection, path: Option<&Path>) -> Result<()> {
     let (tx, existing) = open_base(connection, SCHEMA_VERSION)?;
     if let Some(version) = existing
-        && (AGENT_SCHEMA_VERSION..AGENT_WAIT_TIMEOUT_SCHEMA_VERSION).contains(&version)
-        && tx.query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| {
-            row.get::<_, bool>(0)
-        })?
+        && (AGENT_SCHEMA_VERSION..AGENT_OWED_TURN_SCHEMA_VERSION).contains(&version)
+        && (version >= AGENT_COMMS_SCHEMA_VERSION
+            || tx.query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| {
+                row.get::<_, bool>(0)
+            })?)
     {
         apply_steps(
             &tx,
             path,
             version,
-            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION,
+            AGENT_OWED_TURN_SCHEMA_VERSION,
             MIGRATIONS,
         )?;
     }
@@ -176,25 +180,27 @@ pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Resul
     )
 }
 
-/// The first agent takes the journal through waking mail and wait timeouts
-/// as well, which every agent command and the scheduler need.
+/// The first agent takes the journal through waking mail, wait timeouts,
+/// jobs and owed turns as well, which every agent command and the scheduler
+/// need.
 pub(super) fn activate_agents(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
         validate(tx, SCHEMA_VERSION)?,
-        AGENT_WAIT_TIMEOUT_SCHEMA_VERSION,
+        AGENT_OWED_TURN_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
 
-/// The first detached job takes the journal through every earlier step.
+/// The first detached job takes the journal through every agent step: its
+/// end reaches its chat as agent mail.
 pub(super) fn activate_jobs(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
         validate(tx, SCHEMA_VERSION)?,
-        JOB_SCHEMA_VERSION,
+        AGENT_OWED_TURN_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -740,7 +746,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(
             version(&store.connection).unwrap(),
-            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION
+            AGENT_OWED_TURN_SCHEMA_VERSION
         );
         let saved = backups("agents.sqlite3");
         assert_eq!(saved.len(), 1, "{saved:?}");
@@ -758,6 +764,38 @@ mod tests {
         assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
         assert!(backups("plain.sqlite3").is_empty());
         assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
+    }
+
+    /// A journal that took only some of the agent steps, as the builds before
+    /// the owed-turn step left it, takes the rest when it is opened, whether
+    /// or not it has agents: agent code relies on all of them.
+    #[test]
+    fn a_journal_part_way_through_the_agent_steps_takes_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for from in [JOB_SCHEMA_VERSION - 1, JOB_SCHEMA_VERSION] {
+            let path = directory.path().join(format!("journal-{from}.sqlite3"));
+            let mut connection = Connection::open(&path).unwrap();
+            let taken = (from - BASE_SCHEMA_VERSION) as usize;
+            initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..taken]).unwrap();
+            drop(connection);
+            let store = Store::open(&path).unwrap();
+            assert_eq!(
+                version(&store.connection).unwrap(),
+                AGENT_OWED_TURN_SCHEMA_VERSION
+            );
+            let owed: i64 = store
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM agent_turns WHERE owes_turn = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(owed, 0);
+            assert!(store.agent_candidates(None, 10).unwrap().is_empty());
+        }
     }
 
     /// A journal whose agents predate wait timeouts takes that step when it
@@ -883,7 +921,7 @@ mod tests {
         let mut store = Store::open(&path).unwrap();
         assert_eq!(
             version(&store.connection).unwrap(),
-            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION
+            AGENT_OWED_TURN_SCHEMA_VERSION
         );
         let backups = std::fs::read_dir(directory.path())
             .unwrap()
@@ -1051,7 +1089,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(
             version(&store.connection).unwrap(),
-            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION
+            AGENT_OWED_TURN_SCHEMA_VERSION
         );
         let mut woken = store.agent_candidates(None, 10).unwrap();
         woken.sort();

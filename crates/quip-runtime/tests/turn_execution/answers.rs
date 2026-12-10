@@ -56,12 +56,17 @@ pub(super) async fn resume_run(client: &mut Client, run: &Run) {
 }
 
 /// The user pauses `child` as the TUI does, without stopping its turn.
-async fn user_pause(client: &mut Client, parent: SessionId, child: AgentId) {
+pub(super) async fn user_pause(client: &mut Client, parent: SessionId, child: AgentId) {
     user_pause_with(client, parent, child, false).await;
 }
 
 /// The user pauses `child`; `stop` also stops its turn now, as Esc does.
-async fn user_pause_with(client: &mut Client, parent: SessionId, child: AgentId, stop: bool) {
+pub(super) async fn user_pause_with(
+    client: &mut Client,
+    parent: SessionId,
+    child: AgentId,
+    stop: bool,
+) {
     let record = agent(client, child).await;
     control(
         client,
@@ -78,7 +83,7 @@ async fn user_pause_with(client: &mut Client, parent: SessionId, child: AgentId,
     .await;
 }
 
-async fn agent(client: &mut Client, agent_id: AgentId) -> AgentRecord {
+pub(super) async fn agent(client: &mut Client, agent_id: AgentId) -> AgentRecord {
     let ServerResult::Agent(record) = ask(client, ClientAction::GetAgent { agent_id }).await else {
         panic!("expected agent {agent_id}");
     };
@@ -96,7 +101,7 @@ async fn quiet(listener: &TcpListener) {
 }
 
 /// Acknowledges every root turn until the root is idle with its mail read.
-async fn settle_root(client: &mut Client, listener: &TcpListener, root: SessionId) {
+pub(super) async fn settle_root(client: &mut Client, listener: &TcpListener, root: SessionId) {
     bounded(async {
         loop {
             match timeout(Duration::from_millis(100), request(listener)).await {
@@ -117,7 +122,7 @@ async fn settle_root(client: &mut Client, listener: &TcpListener, root: SessionI
 }
 
 /// The session's live run once it is no longer executing.
-async fn stopped_run(client: &mut Client, session_id: SessionId) -> Run {
+pub(super) async fn stopped_run(client: &mut Client, session_id: SessionId) -> Run {
     bounded(async {
         loop {
             if let ServerResult::ActiveRun(Some(run)) =

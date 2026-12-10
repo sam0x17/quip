@@ -497,7 +497,8 @@ pub struct AnswerRun {
     pub after: Option<NodeId>,
     /// The run took the place of the work turn mail would have started,
     /// because a shared agent that changes files kept the chat's directory
-    /// busy. An agent gets that turn once the directory is free.
+    /// busy. When the run reads that mail and the user does not stop it, the
+    /// chat gets the work turn once the directory is free.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub busy: bool,
 }
@@ -520,8 +521,9 @@ pub enum AnswerCause {
     Paused { why: String },
     /// The chat's goal is blocked.
     GoalBlocked,
-    /// The chat's directory is busy: a shared agent that changes files works
-    /// there alone, so the chat may only read and send mail for now.
+    /// The chat's directory is busy with other work: a shared agent that
+    /// changes files works there alone, so the chat may only read and send
+    /// mail until it is free.
     Busy,
 }
 
@@ -541,7 +543,7 @@ impl AnswerCause {
                 "Your goal is blocked; it stays blocked until its blocker is resolved.".into()
             }
             Self::Busy => {
-                "Your working directory is busy: a shared agent that changes files works there alone.".into()
+                "Your working directory is busy with other work, and you can work there again once it is free.".into()
             }
         }
     }
@@ -635,7 +637,7 @@ pub enum AgentTurnTrigger {
     AnswerOwed {
         question: MailId,
     },
-    /// The agent read its mail in a one-turn answer run while its shared
+    /// The chat read its mail in a one-turn answer run while its shared
     /// directory was busy; this is the turn that mail would have started,
     /// now that the directory is free.
     DirectoryFree,

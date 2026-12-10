@@ -896,6 +896,8 @@ pub(super) fn begin_run(
             "reconcile unknown tool outcomes before starting another run".into(),
         ));
     }
+    // A turn of its own replaces the work turn a busy answer run owed it.
+    agents::turns::clear_owed_turn(c, session_id)?;
     insert_run(c, id, session_id, branch_id, now)
 }
 

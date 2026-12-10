@@ -127,9 +127,10 @@ impl Store {
     /// is busy: a shared agent that changes files works there alone, so this
     /// claims only a one-turn answer run, which reads and sends mail and
     /// changes no files. Mail that would start a work turn for a root chat or
-    /// an agent with no live run starts an answer run in its place, and an
-    /// agent gets that work turn once the directory is free. Any other work
-    /// stays unclaimed for a later claim.
+    /// a pending or waiting agent starts an answer run in its place. When that
+    /// run reads the mail and the user does not stop it, the session gets the
+    /// work turn once the directory is free. Any other work stays unclaimed
+    /// for a later claim.
     pub fn try_claim_answer_run(
         &mut self,
         session_id: SessionId,
@@ -305,7 +306,8 @@ const CANDIDATES: &str = concat!(
                               WHERE q.sender = a.id AND ",
     awaited!(),
     ")
-
+         UNION
+         SELECT session_id FROM agent_turns WHERE owes_turn = 1
      )
      SELECT json_quote(id) FROM candidates
      WHERE id > ?1
@@ -359,6 +361,28 @@ fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
             Ok(serde_json::from_str(&record)?)
         })
         .transpose()
+}
+
+/// Forget the work turn a busy answer run owes `id`: a turn of its own
+/// starts, or its agent no longer waits for one.
+pub(crate) fn clear_owed_turn(c: &Connection, id: SessionId) -> Result<()> {
+    if schema_available(c)? {
+        c.execute(
+            "UPDATE agent_turns SET owes_turn = 0 WHERE session_id = ?1 AND owes_turn = 1",
+            [id.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether a one-turn answer run that read `id`'s mail while its directory
+/// was busy owes it the work turn that mail would have started.
+fn owes_turn(c: &Connection, id: SessionId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_turns WHERE session_id = ?1 AND owes_turn = 1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Claim the session's next coordinated turn. `busy` says that its shared
@@ -455,45 +479,50 @@ fn claim(
 }
 
 /// Whether waking mail to `id`, whose shared directory is busy, starts a
-/// one-turn answer run in place of the work turn it would start: `id` is a
-/// root chat, or a pending or waiting agent whose parent admits its work,
-/// with no live run, no active goal and no unknown effect. A stopped run
-/// keeps its mail for the user, or for the resume that continues it.
+/// one-turn answer run in place of the work turn it would start: `id` has no
+/// active goal and no unknown effect, and is a root chat with no live run, or
+/// a pending or waiting agent whose parent admits its work. A pending agent
+/// may have a run it stopped, such as one its parent or the user resumed:
+/// the answer run resumes it and puts it back as it was, for the work turn
+/// to resume once the directory is free. A root's stopped run keeps its mail
+/// for the user, and a run a restart interrupted resumes as it began.
 fn busy_answers(
     c: &Connection,
     id: SessionId,
     agent: Option<&AgentRecord>,
     live: Option<&Run>,
 ) -> Result<bool> {
-    if live.is_some() || goals::active_id(c, id)?.is_some() || commands::session_has_unknown(c, id)?
-    {
+    if goals::active_id(c, id)?.is_some() || commands::session_has_unknown(c, id)? {
         return Ok(false);
     }
     let Some(child) = agent else {
-        return Ok(true);
+        return Ok(live.is_none());
     };
     if !matches!(child.state, AgentState::Pending | AgentState::Waiting) {
         return Ok(false);
+    }
+    if let Some(run) = live {
+        let recovering = run.state == RunState::Interrupted
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_turns WHERE run_id = ?1 AND settled = 0)",
+                [run.id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if child.state != AgentState::Pending
+            || !matches!(
+                run.state,
+                RunState::Paused | RunState::Blocked | RunState::Interrupted
+            )
+            || recovering
+        {
+            return Ok(false);
+        }
     }
     match require_agent_parent(c, child) {
         Ok(()) => Ok(true),
         Err(StoreError::Busy(_) | StoreError::Conflict(_)) => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-/// Whether the latest run of `id` was a one-turn answer run that read mail
-/// in place of a work turn while its shared directory was busy.
-fn answered_while_busy(c: &Connection, id: SessionId) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_turns t JOIN runs r ON r.id = t.run_id
-             WHERE t.session_id = ?1 AND t.mail_started = 1 AND t.kind = 'answer'
-               AND coalesce(json_extract(t.wake, '$.busy'), 0) = 1
-               AND NOT EXISTS(SELECT 1 FROM runs later WHERE later.session_id = ?1
-                              AND later.rowid > r.rowid))",
-        [id.to_string()],
-        |row| row.get(0),
-    )?)
 }
 
 fn require_model(agent: Option<&AgentRecord>, model: &str) -> Result<()> {
@@ -679,17 +708,20 @@ fn work(
             } else {
                 // A resumed agent continues its dormant run for whatever
                 // wakes it now.
-                take_agent_wake(c, limits, id)?.unwrap_or(recorded.trigger)
+                match take_agent_wake(c, limits, id)? {
+                    Some(wake) => wake,
+                    None if owes_turn(c, id)? => AgentTurnTrigger::DirectoryFree,
+                    None => recorded.trigger,
+                }
             }
         }
         Some(_) => return Ok(AgentClaim::Idle),
         None if unsettled.is_some() => return Ok(AgentClaim::Idle),
         None if pending => match take_agent_wake(c, limits, id)? {
             Some(wake) => wake,
-            // An agent that read its mail in an answer run while its
-            // directory was busy takes the turn that mail would have
-            // started.
-            None if answered_while_busy(c, id)? => AgentTurnTrigger::DirectoryFree,
+            // Mail it read in an answer run while its directory was busy
+            // owes it the turn that mail would have started.
+            None if owes_turn(c, id)? => AgentTurnTrigger::DirectoryFree,
             None => AgentTurnTrigger::Initial,
         },
         None => {
@@ -709,6 +741,10 @@ fn work(
             }
             if let Some(wake) = wake {
                 wake
+            } else if owes_turn(c, id)? {
+                // Before the reasons below: the mail the answer run read may
+                // be the very answer or report they wait for.
+                AgentTurnTrigger::DirectoryFree
             } else if waiting_for("awaiting delegated work") && !has_pending_children(c, id)? {
                 AgentTurnTrigger::ChildrenSettled
             } else if waiting_for("awaiting answer")
@@ -763,6 +799,8 @@ fn work(
         }
         None => commands::begin_run(c, RunId::new(), id, chat.active_branch, now, false)?,
     };
+    // This turn is the one a busy answer run owed.
+    clear_owed_turn(c, id)?;
     // A run reused for a new claim takes that claim's cause, kind and start.
     c.execute(
         "INSERT INTO agent_turns(run_id, session_id, cause, settled, kind, mail_started, started_at)

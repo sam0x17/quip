@@ -64,7 +64,11 @@ fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     };
     let detached = job(&fixture, lease, first);
     assert!(fixture.store.record_job(&detached, limits, 4).unwrap());
-    assert_eq!(version(&fixture), 14, "the first job takes the jobs step");
+    assert_eq!(
+        version(&fixture),
+        15,
+        "the first job takes the jobs step, with every other agent step"
+    );
     // A second job of the session is over its limit and stays in the
     // foreground, as is one over its root's limit.
     let over = job(&fixture, lease, second);
@@ -289,8 +293,9 @@ fn a_restart_settles_a_call_that_detached_as_detached() {
 #[test]
 fn a_journal_with_agents_takes_the_jobs_step_cleanly() {
     let mut fixture = Fixture::new();
+    // The first spawn takes the jobs step with the other agent steps.
     let child = fixture.spawn(fixture.root);
-    assert_eq!(version(&fixture), 13);
+    assert_eq!(version(&fixture), 15);
     let question = send(child.id, fixture.root, MailKind::Question, None, "Which?");
     let writer = AgentActor::Session {
         id: child.id,
@@ -310,7 +315,7 @@ fn a_journal_with_agents_takes_the_jobs_step_cleanly() {
             .unwrap()
     );
     fixture.reopen();
-    assert_eq!(version(&fixture), 14);
+    assert_eq!(version(&fixture), 15);
     // Agents, their mail and the job all read back.
     let agent = fixture.store.get_agent(child.id).unwrap();
     assert_eq!(agent.state, AgentState::Running);

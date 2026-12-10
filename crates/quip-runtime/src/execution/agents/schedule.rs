@@ -247,6 +247,14 @@ impl Supervisor {
     }
 
     async fn agent_wake_prompt(&self, claim: &AgentTurnClaim) -> Result<Option<String>> {
+        if claim.trigger == AgentTurnTrigger::DirectoryFree {
+            let next = if claim.agent.is_some() {
+                DIRECTORY_FREE_AGENT
+            } else {
+                DIRECTORY_FREE_ROOT
+            };
+            return Ok(Some(format!("{DIRECTORY_FREE} {next}")));
+        }
         self.coordination
             .wake_prompt(&claim.trigger)
             .await
@@ -327,7 +335,9 @@ impl Supervisor {
                     )?;
                     return store.settle_agent_turn(run_id, now);
                 }
-                // An answer run never changes its agent. A restart leaves it
+                // An answer run never changes its agent's result, and its
+                // state only when the user stopped a busy one, which pauses
+                // the agent as Esc in its work turn would. A restart leaves it
                 // interrupted to resume as it began, unless it already ended;
                 // otherwise it ends and returns its run to the state it
                 // resumed it from.
@@ -531,17 +541,17 @@ impl Coordination {
                 .await
                 .map(Some);
         }
-        if *trigger == AgentTurnTrigger::DirectoryFree {
-            return Ok(Some(DIRECTORY_FREE.into()));
-        }
         Ok(None)
     }
 }
 
-/// The instruction of an agent's turn once its shared directory is free,
-/// after it read its mail in a one-turn answer run while the directory was
-/// busy.
-const DIRECTORY_FREE: &str = "Your working directory is free again. While it was busy you read and answered your mail in a one-turn run; continue your assignment now, with what that mail said.";
+/// The instruction of a chat's turn once its shared directory is free, after
+/// a one-turn answer run read it its mail while the directory was busy,
+/// followed by what an agent or a root chat does next. The run may have
+/// failed before the model replied, so this does not say that it answered.
+const DIRECTORY_FREE: &str = "Your working directory is free again. While it was busy, Quip gave you your mail in a one-turn run that could not change files.";
+const DIRECTORY_FREE_AGENT: &str = "Continue your assignment now, with what that mail said. If you still wait for an answer, you may end your turn to go on waiting.";
+const DIRECTORY_FREE_ROOT: &str = "Act now on what that mail said if it needs more than you could do in that run; otherwise end your turn.";
 
 fn child_update(
     child: &AgentRecord,

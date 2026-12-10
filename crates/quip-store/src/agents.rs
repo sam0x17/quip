@@ -1163,6 +1163,11 @@ fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs)
             child.id.to_string()
         ],
     )?;
+    // A work turn owed after a busy answer run is owed only while the agent
+    // waits for it: its next turn takes it, and a pause or end drops it.
+    if !matches!(child.state, AgentState::Pending | AgentState::Waiting) {
+        turns::clear_owed_turn(connection, child.id)?;
+    }
     emit(
         connection,
         child.parent_id,
@@ -1495,12 +1500,12 @@ pub(super) fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentReco
     .transpose()
 }
 
-/// Agents exist only in journals that have taken the waking-mail and wait
-/// timeout steps. A journal at an earlier version that had agents takes them
-/// when it is opened; one that has agent tables but no agents yet takes them
-/// with its first spawn.
+/// Agents exist only in journals that have taken the waking-mail, wait
+/// timeout, jobs and owed-turn steps. A journal at an earlier version that had
+/// agents takes them when it is opened; one that has agent tables but no
+/// agents yet takes them with its first spawn or detached job.
 fn schema_available(c: &Connection) -> Result<bool> {
-    Ok(schema::version(c)? >= schema::AGENT_WAIT_TIMEOUT_SCHEMA_VERSION)
+    Ok(schema::version(c)? >= schema::AGENT_OWED_TURN_SCHEMA_VERSION)
 }
 
 fn receipt(c: &Connection, id: CommandId, hash: &str) -> Result<Option<AgentOutcome>> {

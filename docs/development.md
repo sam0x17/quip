@@ -1070,13 +1070,23 @@ keeps no directory busy: a paused or finished shared child still answers, and
 a shared child that writes starts while another chat answers mail in its
 directory. Mail that would start a turn for a chat whose directory is busy,
 whether a shared child that writes or its job works there, starts a one-turn
-answer run instead; this is how an idle root or an agent waiting for an answer
-reads its mail. Its transcript shows `Woken for one turn to answer mail (directory
-busy)` and `Back to waiting for the directory`. An agent then gets its work
-turn when the directory is free, with a note that it read its mail while the
-directory was busy; a root chat stays idle. What you type and your own `!`
-commands are still refused there, and a root with an active goal holds its
-mail until the directory is free.
+answer run instead; this is how an idle root, a pending agent or an agent
+waiting for an answer reads its mail. Its transcript shows `Woken for one turn
+to answer mail (directory busy)` and `Back to waiting for the directory`. Once
+the run has read its mail, the chat, root or agent, is owed the work turn that
+mail would have started, even when the run failed before the model replied: it
+starts when the directory is free, with a note that the mail came while the
+directory was busy. An agent keeps its state meanwhile, so one waiting for an
+answer still counts as waiting. Your own turn in a root takes the owed turn's
+place, and an agent's pause or end drops it. Escape in the answer run stops it
+as it would the work turn: a root owes nothing, and an agent is paused by you
+and its parent hears so. A pending agent with a run that stopped, such as one
+you resumed, answers in that run and returns it as it was, and its work turn
+continues the run. What you type and your own `!` commands are still refused
+there, including input typed during a root's answer run, which stays your
+draft. A root with an active goal, a chat with a tool call of unknown
+outcome, and an agent with a chat above it that is paused, finished or
+archived hold their mail until the directory is free.
 
 The pending area shows each of the chat's running jobs as `Background: cargo
 build (job 3c4d5e6f, 3 min)`, and a job's end as `Quip: Background job

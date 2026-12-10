@@ -130,10 +130,10 @@ fn an_answers_only_claim_leaves_work_turns_for_later() {
 /// Mail that would start a work turn while the session's shared directory is
 /// busy starts a one-turn answer run in its place, which reads and sends mail
 /// and changes no files: for an idle root, and for an agent waiting for its
-/// answer. The agent is queued for the work turn that mail would have
-/// started, which it takes once the directory is free.
+/// answer. Each is owed the work turn that mail would have started, and
+/// takes it once the directory is free; the agent keeps waiting until then.
 #[test]
-fn a_busy_directory_answers_mail_in_one_turn_and_queues_the_work_turn() {
+fn a_busy_directory_answers_mail_in_one_turn_and_owes_the_work_turn() {
     use quip_store::AgentTurnTrigger;
     let mut fixture = Fixture::new();
     fixture.store.set_mail_limits(MailLimits {
@@ -206,10 +206,10 @@ fn a_busy_directory_answers_mail_in_one_turn_and_queues_the_work_turn() {
     };
     fixture.store.settle_agent_turn(ended.id, 9).unwrap();
 
-    // It is queued for the turn the answer would have started: not while
-    // the directory is busy, but as soon as it is free.
-    let queued = fixture.store.get_agent(child.id).unwrap();
-    assert_eq!((queued.state, queued.reason), (AgentState::Pending, None));
+    // It is owed the turn the answer would have started: not while the
+    // directory is busy, but as soon as it is free. It waits as it did.
+    let owed = fixture.store.get_agent(child.id).unwrap();
+    assert_eq!(owed, waiting);
     assert!(candidates(&fixture).contains(&child.id));
     let busy = fixture
         .store
@@ -223,6 +223,17 @@ fn a_busy_directory_answers_mail_in_one_turn_and_queues_the_work_turn() {
         fixture.store.get_agent(child.id).unwrap().state,
         AgentState::Running
     );
+    assert!(!candidates(&fixture).contains(&child.id));
+
+    // So is the root, whose turn starts once the directory is free, once.
+    assert!(candidates(&fixture).contains(&root));
+    let work = claim(&mut fixture, root, 12).expect("the root's work turn");
+    assert_eq!(work.answer, None);
+    assert_eq!(work.trigger, AgentTurnTrigger::DirectoryFree);
+    run_state(&mut fixture, work.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(work.run.id, 13).unwrap();
+    assert!(!candidates(&fixture).contains(&root));
+    assert!(claim(&mut fixture, root, 14).is_none());
 }
 
 /// A busy directory turns only mail into an answer run. A root whose stopped
@@ -1832,4 +1843,645 @@ fn interrupted_root_holds_mail_with_its_action() {
         delivery(&sent)
     );
     assert!(claim(&mut fixture, root, 10).is_none());
+}
+
+/// Mail limits that let mail-started turns follow each other at once.
+fn no_spacing(fixture: &mut Fixture) {
+    fixture.store.set_mail_limits(MailLimits {
+        spacing_ms: 0,
+        ..MailLimits::default()
+    });
+}
+
+/// The root answers the question of `child`, which waits for the answer, in
+/// an ordinary turn of its own.
+fn root_answers(fixture: &mut Fixture, child: &AgentRecord, question: &AgentMailEnvelope) {
+    let (root, branch) = (fixture.root, fixture.branch);
+    let lease = fixture.run(root, branch);
+    consume(fixture, root, branch, lease, question.item.sequence);
+    fixture
+        .operation(
+            AgentActor::Session { id: root, lease },
+            &send(
+                root,
+                child.id,
+                MailKind::Answer,
+                Some(question.item.mail.id),
+                "Keep it.",
+            ),
+        )
+        .unwrap();
+    run_state(fixture, lease, RunState::Completed);
+}
+
+/// The one-turn answer run that a busy directory starts for `session`.
+fn busy_answer_run(
+    fixture: &mut Fixture,
+    session: SessionId,
+    at: u64,
+) -> quip_store::AgentTurnClaim {
+    let AgentClaim::Started(claim) = fixture
+        .store
+        .try_claim_answer_run(session, "fixture-qwen", PausedRootMail::Hold, at)
+        .unwrap()
+    else {
+        panic!("expected a busy answer run");
+    };
+    assert!(claim.answer.as_ref().is_some_and(|record| record.busy));
+    *claim
+}
+
+/// The user presses Esc in the run of `lease`, which stops there.
+fn escape(fixture: &mut Fixture, lease: RunLease) {
+    fixture
+        .store
+        .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 9)
+        .unwrap();
+    run_state(fixture, lease, RunState::Paused);
+}
+
+/// The status events of the mail `session` has not read.
+fn unread_events(fixture: &Fixture, session: SessionId) -> Vec<MailEvent> {
+    let cursor = fixture.store.mailbox_cursor(session).unwrap();
+    fixture
+        .store
+        .read_agent_inbox(session, cursor.read, 64)
+        .unwrap()
+        .into_iter()
+        .filter_map(|envelope| envelope.context.and_then(|context| context.event))
+        .collect()
+}
+
+/// Esc in a busy answer run is Esc in the work turn it took the place of:
+/// the waiting agent is paused by the user, its parent hears so, and nothing
+/// starts once the directory is free. A root's run just ends, owing nothing.
+/// The user's resume starts the agent's turn with the note that says so.
+#[test]
+fn escape_in_a_busy_answer_run_stops_the_chat() {
+    use quip_store::AgentTurnTrigger;
+    let mut fixture = Fixture::new();
+    no_spacing(&mut fixture);
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, question) = child_awaiting_answer(&mut fixture);
+
+    // The root's run reads the question, and the user stops it.
+    let answering = busy_answer_run(&mut fixture, root, 6);
+    let lease = answering.run.lease();
+    consume(&mut fixture, root, branch, lease, question.item.sequence);
+    escape(&mut fixture, lease);
+    let ended = end_stopped(&mut fixture, answering.run.id, 7);
+    assert_eq!(ended.state, RunState::Completed);
+    assert!(!candidates(&fixture).contains(&root));
+    assert!(claim(&mut fixture, root, 8).is_none());
+
+    // The user's turn answers, and the child's run reads the answer; the
+    // user stops that run too.
+    let lease = fixture.run(root, branch);
+    fixture
+        .operation(
+            AgentActor::Session { id: root, lease },
+            &send(
+                root,
+                child.id,
+                MailKind::Answer,
+                Some(question.item.mail.id),
+                "Keep it.",
+            ),
+        )
+        .unwrap();
+    run_state(&mut fixture, lease, RunState::Completed);
+    let answering = busy_answer_run(&mut fixture, child.id, 9);
+    let lease = answering.run.lease();
+    let waiting = fixture.store.get_agent(child.id).unwrap();
+    stage(&mut fixture, &waiting, lease);
+    escape(&mut fixture, lease);
+    let ended = end_stopped(&mut fixture, answering.run.id, 10);
+    assert_eq!(ended.state, RunState::Completed);
+    let stopped = fixture.store.get_agent(child.id).unwrap();
+    assert_eq!(
+        (stopped.state, stopped.paused_by()),
+        (AgentState::Paused, Some(PauseCause::User))
+    );
+    assert!(unread_events(&fixture, root).contains(&MailEvent::Paused {
+        cause: PauseCause::User
+    }));
+    assert!(!candidates(&fixture).contains(&child.id));
+    assert!(claim(&mut fixture, child.id, 20_000).is_none());
+
+    // The user resumes it: its turn reads the note about the resume, not
+    // that its directory is free.
+    fixture
+        .operation(AgentActor::User, &change(&stopped, AgentState::Pending))
+        .unwrap();
+    assert_eq!(resume_notes(&fixture, child.id).len(), 1);
+    let work = claim(&mut fixture, child.id, 20_001).expect("the resumed turn");
+    assert_eq!(work.answer, None);
+    assert_eq!(work.trigger, AgentTurnTrigger::Initial);
+}
+
+/// A busy answer run that fails before it stages its mail leaves the mail
+/// unread, and the mail starts the agent's work turn once the directory is
+/// free. One that fails after it staged the mail, which is then part of the
+/// agent's conversation, owes that turn instead. The agent keeps waiting
+/// either way.
+#[test]
+fn a_failed_busy_answer_run_owes_a_turn_only_for_mail_it_staged() {
+    use quip_store::AgentTurnTrigger;
+    for staged in [false, true] {
+        let mut fixture = Fixture::new();
+        no_spacing(&mut fixture);
+        let (child, question) = child_awaiting_answer(&mut fixture);
+        root_answers(&mut fixture, &child, &question);
+        let answering = busy_answer_run(&mut fixture, child.id, 8);
+        let lease = answering.run.lease();
+        let waiting = fixture.store.get_agent(child.id).unwrap();
+        if staged {
+            stage(&mut fixture, &waiting, lease);
+        }
+        run_state(&mut fixture, lease, RunState::Blocked);
+        end_stopped(&mut fixture, answering.run.id, 9);
+        assert_eq!(
+            fixture.store.get_agent(child.id).unwrap(),
+            waiting,
+            "{staged}"
+        );
+        let busy = fixture
+            .store
+            .try_claim_answer_run(child.id, "fixture-qwen", PausedRootMail::Hold, 10)
+            .unwrap();
+        assert!(matches!(busy, AgentClaim::Idle), "{staged}: {busy:?}");
+        let work = claim(&mut fixture, child.id, 11).expect("the child's work turn");
+        assert_eq!(work.answer, None);
+        if staged {
+            assert_eq!(work.trigger, AgentTurnTrigger::DirectoryFree);
+        } else {
+            assert!(
+                matches!(work.trigger, AgentTurnTrigger::Mailbox { .. }),
+                "{:?}",
+                work.trigger
+            );
+        }
+    }
+}
+
+/// A child its parent paused and then resumed is pending with the run it
+/// stopped. While its directory is busy it still answers mail in one turn:
+/// the answer run resumes the stopped run and puts it back, and the child's
+/// work resumes that run once the directory is free. Esc in such a run
+/// pauses the child.
+#[test]
+fn a_resumed_child_answers_while_its_directory_is_busy() {
+    use quip_store::AgentTurnTrigger;
+    for escaped in [false, true] {
+        let mut fixture = Fixture::new();
+        no_spacing(&mut fixture);
+        let root = fixture.root;
+        let (child, child_lease, _) = running(&mut fixture);
+        let parent = parent(&mut fixture);
+        fixture
+            .operation(parent, &change(&child, AgentState::Paused))
+            .unwrap();
+        let stopped = stop_at_boundary(&mut fixture, child_lease);
+        fixture
+            .operation(parent, &follow_up(child.id, None))
+            .unwrap();
+        let resumed = fixture.store.get_agent(child.id).unwrap();
+        assert_eq!(resumed.state, AgentState::Pending);
+        fixture
+            .operation(
+                parent,
+                &send(
+                    root,
+                    child.id,
+                    MailKind::Question,
+                    None,
+                    "Where did you stop?",
+                ),
+            )
+            .unwrap();
+        let answering = busy_answer_run(&mut fixture, child.id, 9);
+        assert_eq!(answering.run.id, stopped.id);
+        assert_eq!(
+            answering
+                .answer
+                .as_ref()
+                .and_then(|record| record.resumed.as_ref())
+                .map(|ret| ret.state),
+            Some(RunState::Paused)
+        );
+        let lease = answering.run.lease();
+        stage(&mut fixture, &resumed, lease);
+        if escaped {
+            escape(&mut fixture, lease);
+            let ended = end_stopped(&mut fixture, stopped.id, 10);
+            assert_eq!(ended.state, RunState::Paused);
+            let paused = fixture.store.get_agent(child.id).unwrap();
+            assert_eq!(
+                (paused.state, paused.paused_by()),
+                (AgentState::Paused, Some(PauseCause::User))
+            );
+            assert!(claim(&mut fixture, child.id, 20_000).is_none());
+            continue;
+        }
+        let through = fixture.store.mailbox_cursor(child.id).unwrap().consumed;
+        consume(&mut fixture, child.id, child.branch_id, lease, through);
+        let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 10).unwrap()
+        else {
+            panic!("expected the answer run to end");
+        };
+        assert_eq!(ended.state, RunState::Paused);
+        fixture.store.settle_agent_turn(ended.id, 10).unwrap();
+        assert_eq!(fixture.store.get_agent(child.id).unwrap(), resumed);
+        let busy = fixture
+            .store
+            .try_claim_answer_run(child.id, "fixture-qwen", PausedRootMail::Hold, 11)
+            .unwrap();
+        assert!(matches!(busy, AgentClaim::Idle), "{busy:?}");
+        let work = claim(&mut fixture, child.id, 12).expect("the child's work turn");
+        assert_eq!(work.run.id, stopped.id);
+        assert_eq!(work.answer, None);
+        assert_eq!(work.trigger, AgentTurnTrigger::DirectoryFree);
+        assert_eq!(work.run.state, RunState::Running);
+    }
+}
+
+/// Input typed while an idle root answers mail in a busy directory is
+/// refused, as a prompt there is, so it stays the user's draft instead of a
+/// queue that no turn would take.
+#[test]
+fn input_typed_in_a_busy_roots_answer_run_is_refused() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, _, actor) = running(&mut fixture);
+    fixture
+        .operation(
+            actor,
+            &send(child.id, root, MailKind::Question, None, "Which file?"),
+        )
+        .unwrap();
+    let answering = busy_answer_run(&mut fixture, root, 10);
+    let refused = fixture.store.execute(
+        &CommandRequest::new(Command::QueueInput {
+            session_id: root,
+            branch_id: branch,
+            lease: answering.run.lease(),
+            input: QueuedInput {
+                id: NodeId::new(),
+                kind: QueuedInputKind::FollowUp,
+                text: "Also check the tests.".into(),
+                expanded: None,
+                attachments: Vec::new(),
+            },
+        }),
+        11,
+    );
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(message))
+            if message == "a shared child is still working in this directory"),
+        "{refused:?}"
+    );
+    assert!(
+        fixture
+            .store
+            .queued_inputs(root, branch)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A child's completion that an idle root reads in a busy answer run owes
+/// the root the work turn it would have started: the root takes it once the
+/// directory is free, or the user's own turn takes its place.
+#[test]
+fn a_root_takes_the_turn_its_busy_answer_run_owes() {
+    use quip_store::AgentTurnTrigger;
+    for by_user in [false, true] {
+        let mut fixture = Fixture::new();
+        no_spacing(&mut fixture);
+        let (root, branch) = (fixture.root, fixture.branch);
+        let (child, child_lease, _) = running(&mut fixture);
+        run_state(&mut fixture, child_lease, RunState::Completed);
+        fixture
+            .operation(
+                AgentActor::Controller,
+                &change(&child, AgentState::Complete),
+            )
+            .unwrap();
+        fixture
+            .store
+            .settle_agent_turn(child_lease.run_id, 4)
+            .unwrap();
+        assert!(
+            matches!(
+                unread_events(&fixture, root).as_slice(),
+                [MailEvent::Completed { .. }]
+            ),
+            "{:?}",
+            unread_events(&fixture, root)
+        );
+        let answering = busy_answer_run(&mut fixture, root, 10);
+        let lease = answering.run.lease();
+        let through = fixture.store.mailbox_cursor(root).unwrap().accepted;
+        consume(&mut fixture, root, branch, lease, through);
+        let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 11).unwrap()
+        else {
+            panic!("expected the answer run to end");
+        };
+        fixture.store.settle_agent_turn(ended.id, 11).unwrap();
+        assert!(candidates(&fixture).contains(&root));
+        let busy = fixture
+            .store
+            .try_claim_answer_run(root, "fixture-qwen", PausedRootMail::Hold, 12)
+            .unwrap();
+        assert!(matches!(busy, AgentClaim::Idle), "{busy:?}");
+        if by_user {
+            let lease = fixture.run(root, branch);
+            run_state(&mut fixture, lease, RunState::Completed);
+        } else {
+            let work = claim(&mut fixture, root, 13).expect("the root's work turn");
+            assert_eq!(work.answer, None);
+            assert_eq!(work.trigger, AgentTurnTrigger::DirectoryFree);
+            run_state(&mut fixture, work.run.lease(), RunState::Completed);
+            fixture.store.settle_agent_turn(work.run.id, 14).unwrap();
+        }
+        assert!(!candidates(&fixture).contains(&root), "{by_user}");
+        assert!(claim(&mut fixture, root, 15).is_none(), "{by_user}");
+    }
+}
+
+/// An asker that reads other mail in a busy answer run, such as an update
+/// from its own child, keeps waiting for its answer: its question counts as
+/// waited on, and its turn once the directory is free says it may go on
+/// waiting. A parent's pause during the run drops that turn: the parent's
+/// resume starts the child's turn with the note that says it was resumed.
+#[test]
+fn an_asker_keeps_waiting_through_a_busy_answer_run() {
+    use quip_store::{AgentTurnTrigger, MailView};
+    for interrupted in [false, true] {
+        let mut fixture = Fixture::new();
+        no_spacing(&mut fixture);
+        let root = fixture.root;
+        let (child, _) = child_awaiting_answer(&mut fixture);
+        let view = MailView {
+            engine_available: true,
+            paused_root: PausedRootMail::Hold,
+        };
+        let waited = |fixture: &Fixture| {
+            fixture
+                .store
+                .mailbox_summary(root, view, 50)
+                .unwrap()
+                .questions
+                .iter()
+                .map(|question| question.waiting)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waited(&fixture), [true]);
+        let grandchild = fixture.spawn(child.id);
+        let lease = fixture
+            .store
+            .claim_agent_turn(grandchild.id, "fixture-qwen", 6)
+            .unwrap()
+            .expect("the grandchild's turn")
+            .run
+            .lease();
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: grandchild.id,
+                    lease,
+                },
+                &send(grandchild.id, child.id, MailKind::Update, None, "Halfway."),
+            )
+            .unwrap();
+        let answering = busy_answer_run(&mut fixture, child.id, 8);
+        let lease = answering.run.lease();
+        let waiting = fixture.store.get_agent(child.id).unwrap();
+        let parent = parent(&mut fixture);
+        if interrupted {
+            fixture
+                .operation(parent, &change(&waiting, AgentState::Paused))
+                .unwrap();
+        }
+        let through = fixture.store.mailbox_cursor(child.id).unwrap().accepted;
+        consume(&mut fixture, child.id, child.branch_id, lease, through);
+        let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 9).unwrap()
+        else {
+            panic!("expected the answer run to end");
+        };
+        fixture.store.settle_agent_turn(ended.id, 9).unwrap();
+        assert!(fixture.store.agent_awaits_answer(child.id).unwrap());
+        if interrupted {
+            let paused = fixture.store.get_agent(child.id).unwrap();
+            assert_eq!(paused.paused_by(), Some(PauseCause::Parent));
+            assert!(!candidates(&fixture).contains(&child.id));
+            fixture
+                .operation(parent, &follow_up(child.id, None))
+                .unwrap();
+            assert_eq!(resume_notes(&fixture, child.id).len(), 1);
+            let work = claim(&mut fixture, child.id, 10).expect("the resumed turn");
+            assert_eq!(work.trigger, AgentTurnTrigger::Initial);
+            continue;
+        }
+        let after = fixture.store.get_agent(child.id).unwrap();
+        assert_eq!(after, waiting);
+        assert_eq!(after.reason.as_deref(), Some("awaiting answer"));
+        assert_eq!(waited(&fixture), [true]);
+        assert!(candidates(&fixture).contains(&child.id));
+        let work = claim(&mut fixture, child.id, 10).expect("the child's work turn");
+        assert_eq!(work.trigger, AgentTurnTrigger::DirectoryFree);
+    }
+}
+
+/// A busy directory starts no answer run where a work turn would not start
+/// either, and the mail waits: for a root with an active goal, which the goal
+/// controller runs; for a waiting child whose parent failed; and for a root
+/// with an outcome the user has not reconciled.
+#[test]
+fn a_busy_directory_holds_mail_that_could_not_start_work() {
+    // A root with an active goal.
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let state = fixture
+        .blobs
+        .put(b"{}".as_slice(), GOAL_STATE_MEDIA_TYPE, 2)
+        .unwrap();
+    fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, CommandId::new(), &"create", 2, |tx| {
+            tx.create_goal(
+                GoalId::new(),
+                root,
+                GoalSlot::Active,
+                GoalCheckpoint {
+                    controller_revision: 1,
+                    status: GoalStatusKind::Waiting,
+                    wake_at: None,
+                    attempt: None,
+                    state,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (child, _, actor) = running(&mut fixture);
+    fixture
+        .operation(
+            actor,
+            &send(child.id, root, MailKind::Question, None, "Which file?"),
+        )
+        .unwrap();
+    let held = fixture
+        .store
+        .try_claim_answer_run(root, "fixture-qwen", PausedRootMail::Hold, 8)
+        .unwrap();
+    assert!(matches!(held, AgentClaim::Idle), "{held:?}");
+    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().consumed, 0);
+
+    // A waiting asker whose parent failed.
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let middle = fixture.spawn(root);
+    let middle_run = claim(&mut fixture, middle.id, 5).unwrap().run;
+    let AgentCommandResult::Agent(asker) = fixture
+        .operation(
+            AgentActor::Session {
+                id: middle.id,
+                lease: middle_run.lease(),
+            },
+            &child_request(middle.id),
+        )
+        .unwrap()
+        .outcome
+        .result
+    else {
+        panic!("expected agent receipt");
+    };
+    settle_waiting(
+        &mut fixture,
+        middle.id,
+        &middle_run,
+        "awaiting delegated work",
+    );
+    let asker_run = claim(&mut fixture, asker.id, 6).unwrap().run;
+    fixture
+        .operation(
+            AgentActor::Session {
+                id: asker.id,
+                lease: asker_run.lease(),
+            },
+            &send(asker.id, middle.id, MailKind::Question, None, "Which?"),
+        )
+        .unwrap();
+    await_answer(&mut fixture, asker.id, &asker_run);
+    let failed_run = claim(&mut fixture, middle.id, 7).unwrap().run;
+    run_state(&mut fixture, failed_run.lease(), RunState::Interrupted);
+    let failing = fixture.store.get_agent(middle.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&failing, AgentState::Failed),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(failed_run.id, 3).unwrap();
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(middle.id, asker.id, MailKind::Update, None, "Hold on."),
+        )
+        .unwrap();
+    let held = fixture
+        .store
+        .try_claim_answer_run(asker.id, "fixture-qwen", PausedRootMail::Hold, 8)
+        .unwrap();
+    assert!(matches!(held, AgentClaim::Idle), "{held:?}");
+    assert!(claim(&mut fixture, asker.id, 9).is_none());
+    assert_eq!(fixture.store.mailbox_cursor(asker.id).unwrap().consumed, 0);
+
+    // A root whose deletion was undone with an outcome still unknown.
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let lease = fixture.run(root, branch);
+    tool_call(
+        &mut fixture,
+        lease,
+        "bash",
+        serde_json::json!({"command": "cargo build"}),
+        EffectKind::Mutating,
+    );
+    run_state(&mut fixture, lease, RunState::Blocked);
+    let revision = fixture.store.get_session(root).unwrap().metadata_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: root,
+                expected_revision: revision,
+            }),
+            10,
+        )
+        .unwrap();
+    let revision = fixture.store.get_session(root).unwrap().metadata_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::UnarchiveSession {
+                session_id: root,
+                expected_revision: revision,
+            }),
+            11,
+        )
+        .unwrap();
+    assert_eq!(fixture.store.active_run(root).unwrap(), None);
+    let (child, _, actor) = running(&mut fixture);
+    fixture
+        .operation(
+            actor,
+            &send(child.id, root, MailKind::Question, None, "Which file?"),
+        )
+        .unwrap();
+    let held = fixture
+        .store
+        .try_claim_answer_run(root, "fixture-qwen", PausedRootMail::Hold, 12)
+        .unwrap();
+    assert!(matches!(held, AgentClaim::Idle), "{held:?}");
+    assert!(claim(&mut fixture, root, 13).is_none());
+    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().consumed, 0);
+}
+
+/// A restart that interrupts a busy answer run resumes it as it began,
+/// whether or not the directory is still busy, and its end still owes the
+/// work turn.
+#[test]
+fn a_busy_answer_run_owes_its_turn_across_a_restart() {
+    use quip_store::AgentTurnTrigger;
+    for still_busy in [true, false] {
+        let mut fixture = Fixture::new();
+        no_spacing(&mut fixture);
+        let (child, question) = child_awaiting_answer(&mut fixture);
+        root_answers(&mut fixture, &child, &question);
+        let answering = busy_answer_run(&mut fixture, child.id, 8);
+        let waiting = fixture.store.get_agent(child.id).unwrap();
+        stage(&mut fixture, &waiting, answering.run.lease());
+        fixture.reopen();
+        fixture.store.recover_interrupted(10).unwrap();
+        let resumed = if still_busy {
+            busy_answer_run(&mut fixture, child.id, 11)
+        } else {
+            claim(&mut fixture, child.id, 11).expect("the resumed answer run")
+        };
+        assert_eq!(resumed.run.id, answering.run.id);
+        assert!(resumed.answer.as_ref().is_some_and(|record| record.busy));
+        let lease = resumed.run.lease();
+        let through = fixture.store.mailbox_cursor(child.id).unwrap().consumed;
+        consume(&mut fixture, child.id, child.branch_id, lease, through);
+        let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 12).unwrap()
+        else {
+            panic!("expected the answer run to end");
+        };
+        fixture.store.settle_agent_turn(ended.id, 12).unwrap();
+        assert_eq!(fixture.store.get_agent(child.id).unwrap(), waiting);
+        let work = claim(&mut fixture, child.id, 13).expect("the child's work turn");
+        assert_eq!(work.trigger, AgentTurnTrigger::DirectoryFree);
+    }
 }

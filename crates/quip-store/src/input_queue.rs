@@ -176,6 +176,14 @@ pub(super) fn enqueue(
             "send user guidance to a coordinated child through its mailbox".into(),
         ));
     }
+    // A run that answers mail while a shared child keeps the directory busy
+    // takes no input, and no turn may follow it until the directory is free:
+    // input is refused there as a prompt is, and stays the user's draft.
+    if agents::answer_record(c, run.id)?.is_some_and(|record| record.busy) {
+        return Err(StoreError::Conflict(
+            "a shared child is still working in this directory".into(),
+        ));
+    }
     if std::iter::once(&input.text)
         .chain(&input.expanded)
         .any(|text| text.trim().is_empty() || text.contains('\0'))

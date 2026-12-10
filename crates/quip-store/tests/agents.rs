@@ -231,7 +231,7 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
     let actor = AgentActor::Session { id: root, lease };
     let created = fixture.operation(actor, &request).unwrap();
     assert_eq!(created.disposition, CommandDisposition::Applied);
-    assert_eq!(version(&fixture), 13);
+    assert_eq!(version(&fixture), 15);
     let child = fixture.store.get_agent(spec.id).unwrap();
     assert_eq!(child.parent_id, root);
     assert_eq!(child.root_id, root);

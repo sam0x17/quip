@@ -392,9 +392,6 @@ pub(in crate::agents) fn framing(
     Ok(cause.framing_with(tools, note.as_deref()))
 }
 
-/// End the answer run in `run`: restore the stopped run it resumed, or
-/// complete the run it began. The user's own pause during the answer run
-/// keeps the run paused and makes the agent's pause the user's.
 /// Whether the answer run in `run` ended: its executor's end, or the
 /// controller's, recorded whether it responded.
 pub(in crate::agents) fn ended(c: &Connection, run: RunId) -> Result<bool> {
@@ -406,6 +403,11 @@ pub(in crate::agents) fn ended(c: &Connection, run: RunId) -> Result<bool> {
     )?)
 }
 
+/// End the answer run in `run`: restore the stopped run it resumed, or
+/// complete the run it began. The user's own pause during the answer run
+/// keeps the run paused and makes the agent's pause the user's. A busy run
+/// that the user stopped pauses its pending or waiting agent, and one that
+/// staged its mail owes its chat a work turn.
 pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Result<Run> {
     let Some(record) = answer_record(c, run.id)? else {
         return Ok(run);
@@ -418,6 +420,8 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
         emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
         return Ok(run);
     }
+    // Esc, or the scheduler's stop of a cancelled or deleted chat.
+    let stopped = run.pause_requested;
     // An answer run that ended and was resumed again, as a restart could
     // once do, ends as it did: what it recorded then stands.
     if !ended {
@@ -482,18 +486,57 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
     put_run(c, &run)?;
     emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
     user_shell::publish_ready(c, run.branch_id, now)?;
-    // A waiting agent that read in this run the mail that would have started
-    // its work turn, while its directory was busy, is queued for that turn:
-    // it starts once the directory is free.
-    if record.busy
-        && let Some(mut agent) = find_agent(c, run.session_id)?
-        && agent.state == AgentState::Waiting
-    {
-        agent.state = AgentState::Pending;
-        agent.reason = None;
-        put_agent(c, &mut agent, now)?;
+    if record.busy {
+        end_busy(c, &run, stopped, now)?;
     }
     Ok(run)
+}
+
+/// The end of a busy answer run, which took the place of the work turn its
+/// mail would have started while the chat's directory was busy. A root, or a
+/// pending or waiting agent, keeps its state. When the user stopped the run,
+/// the stop is the one Esc makes in the work turn the run replaced: the
+/// agent is paused by the user, and the chat is owed nothing. Otherwise, when
+/// the run staged that mail, the chat is owed the work turn, which starts
+/// once the directory is free.
+fn end_busy(c: &Connection, run: &Run, stopped: bool, now: TimestampMs) -> Result<()> {
+    let agent = find_agent(c, run.session_id)?;
+    if agent
+        .as_ref()
+        .is_some_and(|agent| !matches!(agent.state, AgentState::Pending | AgentState::Waiting))
+    {
+        // Paused, finished or cancelled during the run: its own rules apply.
+        return Ok(());
+    }
+    if !stopped {
+        // Mail the run staged is the chat's to act on, even if a failure cut
+        // the run short before the model replied: no mail is left to wake it.
+        c.execute(
+            "UPDATE agent_turns SET owes_turn = 1
+             WHERE run_id = ?1
+               AND (SELECT b.consumed FROM mailbox_cursors b
+                    WHERE b.session_id = agent_turns.session_id)
+                   >= coalesce(json_extract(cause, '$.sequence'), 0)",
+            [run.id.to_string()],
+        )?;
+        return Ok(());
+    }
+    turns::clear_owed_turn(c, run.session_id)?;
+    if let Some(mut agent) = agent {
+        agent.state = AgentState::Paused;
+        agent.reason = None;
+        agent.pause_cause = Some(PauseCause::User);
+        put_agent(c, &mut agent, now)?;
+        notices::transition(
+            c,
+            &MailLimits::default(),
+            DEFAULT_PENDING_MAIL,
+            AgentActor::User,
+            &agent,
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 /// Give the call `call_id` a result without executing it, in an answer run.
