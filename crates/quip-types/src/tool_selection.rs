@@ -553,15 +553,27 @@ impl ToolFilter {
         }
         let levels = self.levels.iter().all(|level| level.enables(name));
         if name == LOAD_SKILL_TOOL {
-            // Each level derives it from its own `read` and `bash`; across
-            // levels and the settings, one of them must also remain, unless a
-            // level names `load_skill` itself.
-            return levels
-                && (self.levels.iter().any(|level| level.selects(name))
-                    || self.enables("read")
-                    || self.enables("bash"));
+            return levels && self.keeps_load_skill();
         }
         levels
+    }
+
+    /// Each level derives `load_skill` from its own `read` and `bash`. Across
+    /// levels and the settings, one of them must also remain, unless a level
+    /// names `load_skill` itself. That holds for the chat and for each of its
+    /// ancestors, whose filter covers the levels from it to the root, so a
+    /// chat that names `load_skill` cannot restore it below an ancestor that
+    /// lost it.
+    fn keeps_load_skill(&self) -> bool {
+        let mut named = false;
+        let mut read = !self.exclude.matches("read");
+        let mut bash = !self.exclude.matches("bash");
+        self.levels.iter().rev().all(|level| {
+            named |= level.selects(LOAD_SKILL_TOOL);
+            read &= level.enables("read");
+            bash &= level.enables("bash");
+            named || read || bash
+        })
     }
 
     /// False only when no name in the family can be enabled, so its servers
@@ -1005,6 +1017,26 @@ mod tests {
         assert!(!on(&ToolFilter::resolve(&none, &child_off)));
         let parent_off = [None, Some(cli(&["-xt", "load_skill"])), None];
         assert!(!on(&ToolFilter::resolve(&none, &parent_off)));
+        // Naming it cannot restore it below an ancestor that lost it, because
+        // read and bash went at different levels or in the settings.
+        let restored = [
+            Some(cli(&["--tools", "+load_skill"])),
+            Some(cli(&["-xt", "read"])),
+            Some(cli(&["--tools", "read"])),
+        ];
+        assert!(!on(&ToolFilter::resolve(&none, &restored[1..])));
+        assert!(!on(&ToolFilter::resolve(&none, &restored)));
+        for flags in [
+            cli(&["--tools", "load_skill"]),
+            cli(&["--tools", "+load_skill"]),
+        ] {
+            assert!(!on(&ToolFilter::resolve(&excluded, &[Some(flags), None])));
+        }
+        // A root that names it keeps it under the same settings.
+        assert!(on(&ToolFilter::resolve(
+            &excluded,
+            &[Some(cli(&["--tools", "+load_skill"]))]
+        )));
     }
 
     #[test]
@@ -1118,6 +1150,73 @@ mod tests {
             enabled(&ToolFilter::resolve(&ToolSettings::default(), &rooted)),
             only(EXTENSION_CLASS)
         );
+    }
+
+    /// No chat enables a tool its parent lacks, other than the channel tools
+    /// that keep a child in reach of its parent.
+    #[test]
+    fn children_never_widen_their_parents_selection() {
+        const FLAGS: &[&[&str]] = &[
+            &[],
+            &["--tools", "read"],
+            &["--tools", "bash"],
+            &["--tools", "grep"],
+            &["--tools", "load_skill"],
+            &["--tools", "load_*"],
+            &["--tools", "read,load_skill"],
+            &["--tools", "mcp__*,read"],
+            &["--tools", "agent_spawn"],
+            &["--tools", "+load_skill"],
+            &["--tools", "-read"],
+            &["--tools", "-bash"],
+            &["--tools", "-read,-bash"],
+            &["--tools", "-load_skill"],
+            &["-xt", "read"],
+            &["-xt", "bash"],
+            &["-xt", "load_skill"],
+            &["-xt", "mcp__*"],
+            &["-nbt"],
+            &["-nbt", "--tools", "+bash"],
+            &["-nt"],
+            &["-nt", "--tools", "+load_skill"],
+            &["--no-mcp"],
+        ];
+        let levels: Vec<Option<ToolFlags>> = std::iter::once(None)
+            .chain(FLAGS.iter().map(|args| Some(cli(args))))
+            .collect();
+        let all_settings = [
+            ToolSettings::default(),
+            settings(None, &["read", "bash"]),
+            settings(None, &["read"]),
+            settings(None, &["load_skill"]),
+            settings(Some(&["grep"]), &[]),
+            settings(Some(&["-read", "-bash"]), &[]),
+            settings(Some(&["read", "bash"]), &[]),
+        ];
+        let check = |child: &ToolFilter, parent: &ToolFilter| {
+            for name in UNIVERSE.iter().filter(|name| !CHANNEL.contains(name)) {
+                assert!(
+                    !child.enables(name) || parent.enables(name),
+                    "{name} enabled by {:?} but not by its parent under {:?}",
+                    child.chain(),
+                    child.settings()
+                );
+            }
+        };
+        for settings in &all_settings {
+            for root in &levels {
+                let root_filter = ToolFilter::resolve(settings, std::slice::from_ref(root));
+                for parent in &levels {
+                    let parent_chain = [parent.clone(), root.clone()];
+                    let parent_filter = ToolFilter::resolve(settings, &parent_chain);
+                    check(&parent_filter, &root_filter);
+                    for child in &levels {
+                        let chain = [child.clone(), parent.clone(), root.clone()];
+                        check(&ToolFilter::resolve(settings, &chain), &parent_filter);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
