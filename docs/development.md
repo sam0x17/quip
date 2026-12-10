@@ -526,21 +526,19 @@ controller until production is back (design sections 2.3 and 8). A client
 sends `ClientAction::Capacity` with `start`, `status` or `cancel`. A start
 carries the scope (`full`, or `context_only`, which keeps the instance
 count), the start policy, a dry-run flag, the pending wait in seconds (10
-minutes by default, at most 24 hours), whether to validate PLE SSD offload,
-and the trigger (`explicit`, `setup` or `automatic`); every field has a
-default, so `{}` is an explicit full probe at the turn boundary. Each answer
-is a `CapacityStatus`: the backend, the limits production uses, and the
-running or last run with its phase, progress, deferral reason, the limits
-before and after it, and any proposal. A second start while a probe runs
-answers with that run. A daemon without a managed engine refuses a start as
-an invalid request, and an engine stopped by `quip engine stop` refuses
-setup's and automatic probes with a conflict.
+minutes by default, at most an hour, since new turns wait as long), whether
+to validate PLE SSD offload, and the trigger (`explicit`, `setup` or
+`automatic`); every field has a default, so `{}` is an explicit full probe
+at the turn boundary. Each answer is a `CapacityStatus`: the backend, the
+limits production uses, and the running or last run with its phase,
+progress, deferral reason, the limits before and after it, and any proposal.
+A second start while a probe runs answers with that run. A daemon without a
+managed engine refuses a start as an invalid request, and an engine stopped
+by `quip engine stop` refuses setup's and automatic probes with a conflict.
 
 - Start policies. `turn_boundary`, the default, closes dispatch at once: the
-  supervisor starts no new turn, goal continuation, agent turn or summary,
-  and `StartTurn` and `ResumeTurn` answer `Busy` with "a hardware probe is
-  waiting for running work to finish; retry the same command ID", which
-  clients retry. Running turns go on, their later model requests included.
+  supervisor starts no new turn, goal continuation, agent turn or summary.
+  Running turns go on, their later model requests included.
   When no turn or summary runs and no local inference is active or queued,
   the probe takes the engine's transition lock. `idle` waits for that state
   first, then closes dispatch and checks it again. `request_boundary` takes
@@ -554,18 +552,35 @@ setup's and automatic probes with a conflict.
   goal and agent schedulers wake. While a probe holds the engine, a goal is
   not parked as if the engine were disabled, and a held continuation is not
   charged as an attempt without progress.
+- Held turns. While dispatch is closed, `StartTurn`, `ResumeTurn` and a
+  summary start answer `Busy` with what the probe is doing and "retry the
+  same command ID", such as "a hardware probe is waiting for running work to
+  finish" during the drain and "a hardware probe is measuring the engine
+  (step 2 of 5, about 4 minutes left)" while it measures; nothing is
+  accepted. `quip_types::is_probe_hold` recognizes the refusal. The TUI
+  keeps a held prompt pending, sends the same command again and shows
+  `Waiting: <what the probe is doing>; retrying…`. Print mode, `quip
+  session prompt` and `quip run resume` send it again after 1, 2 and 4
+  seconds and then every 5 seconds, printing what the probe is doing
+  whenever that changes. The design has new turns wait in the daemon's
+  queue instead; a client asks again because print mode gives each request
+  30 seconds, and a probe runs for minutes.
 - Engine and lifecycle commands. While a probe runs, `quip engine status`
   answers from the probe's progress: the engine as it was when the probe
   started, without its process once production has stopped, and the run in
-  the new `probe` field. `quip engine stop` cancels the probe, waits for it
-  to end with production left stopped, then stops and inhibits the engine.
-  Other engine commands answer `Busy` naming the run. A lifecycle stop or
+  the new `probe` field. `quip engine stop` cancels the probe and waits for
+  it to end, however long its engine takes to stop, then stops and inhibits
+  the engine. A production engine the probe stopped stays stopped and is
+  inhibited when the probe ends, so it stays stopped across a daemon
+  restart even when the daemon stops before the held command runs. Other
+  engine commands answer `Busy` naming the run. A lifecycle stop or
   restart cancels the probe first and waits up to 30 seconds for it; when
   the daemon will stop, because the stop is forced or no work can refuse
-  it, the probe skips the production relaunch, and if the stop is refused
-  after all, production starts again. Daemon shutdown cancels a probe the
-  same way, and one that does not end within 30 seconds is recovered at the
-  next start.
+  it, the probe skips the production relaunch. If the stop is refused or
+  aborted after all, production is started once more; a launch that fails
+  leaves it stopped, and the run's detail ends with "Run `quip engine start`
+  to retry". Daemon shutdown cancels a probe the same way, and one that
+  does not end within 30 seconds is recovered at the next start.
 - Applying. Production launches with the new receipt, publishes the new
   generation's capacity, so chats see the new limit without a daemon
   restart, and stages `k` aliases for a new automatic instance count. Every
@@ -594,15 +609,17 @@ setup's and automatic probes with a conflict.
   action with a decodable invalid-request error that names `quip restart`,
   and older clients ignore the new `probe` field of `EngineStatus`; a version
   bump would refuse every request between a new client and an older daemon.
+  A run phase this client does not know, from a later daemon, reads as
+  `unknown`, so engine status still decodes during that daemon's probes.
 
-`tests/capacity_probe.rs` runs the recall request and the oMLX oracle against
-an in-process fake oMLX server that applies the guard's estimate and refusal
-body, and the Mac search through the controller with that oracle and fake,
-and the llama.cpp oracle's tests use the fake router. Its `daemon` module
-checks a daemon without a managed engine and an undecodable capacity request
-over the socket. The controller's tests run whole probes against simulated
-oMLX engines and llama.cpp routers whose memory follows a script, with
-simulated samplers on a manual clock and a fake production engine. The
+`tests/capacity_probe.rs` runs the recall request and the oMLX oracle
+against an in-process fake oMLX server that applies the guard's estimate and
+refusal body, and the Mac search through the controller with that oracle and
+fake, and the llama.cpp oracle's tests use the fake router. Its `daemon`
+module checks a daemon without a managed engine and an undecodable capacity
+request over the socket. The controller's tests run whole probes against
+simulated oMLX engines and llama.cpp routers whose memory follows a script,
+with simulated samplers on a manual clock and a fake production engine. The
 samplers' tests read a fake `/proc` tree, a scripted GPU inventory and a
 scripted Mac reader on a manual clock, and also this host's own files on
 Linux and macOS. The daemon's probe tests, in
@@ -610,12 +627,22 @@ Linux and macOS. The daemon's probe tests, in
 directories with spaces in their paths runs the mock oMLX, which forwards
 chats to an in-test model server, and a scripted measurement whose probe
 engine is a real process holding the engine lease. They cover each start
-policy with running turns and goals, a deferral, cancels in every phase, an
-instance-count change and a failed launch, engine and daemon stops, a crash
-in `Measuring` and in `Applying`, and an inhibited engine. On Linux and
-macOS, the orphan stop's tests stop a process group by its leader's
-identity and leave alone a process whose start time or executable differs.
-`quip-types`' `tests/capacity_wire.rs` fixes the wire forms.
+policy with running turns and goals and the refusal a held turn gets while
+the probe drains and measures, a deferral, cancels in every phase, a failed
+and then an applied change of the instance count from one to two and a
+failed change back to one, engine and daemon stops, an engine stop that
+outlasts a slow probe end with and without a daemon stop, a daemon stop
+aborted after the probe gave way to it with every later launch failing, a
+crash in `Measuring` and in `Applying`, and an inhibited engine. On Linux,
+`engine/controller/probe/llama_tests.rs` runs a daemon on managed llama.cpp
+whose production routers are the fixture router, with a scripted
+measurement: the applied receipt's `ctx-size` reaches the relaunched
+router's preset, `applied.json` and the history record it, a failed launch
+restores the previous receipt and relaunches with it, and once the engine
+stops nothing holds the lease. On Linux and macOS, the orphan stop's tests
+stop a process group by its leader's identity and leave alone a process
+whose start time or executable differs. `quip-types`'
+`tests/capacity_wire.rs` fixes the wire forms.
 
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
