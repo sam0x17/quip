@@ -15,6 +15,7 @@ mod live;
 mod message;
 mod protocol;
 mod tool_display;
+mod tool_target;
 mod transfer;
 
 pub use agent::*;
@@ -29,6 +30,7 @@ pub use live::*;
 pub use message::*;
 pub use protocol::*;
 pub use tool_display::*;
+pub use tool_target::*;
 pub use transfer::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
