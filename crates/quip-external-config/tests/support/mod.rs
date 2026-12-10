@@ -59,6 +59,11 @@ impl FakeSpawner {
         self.answers.insert(query, Ok(stdout.as_bytes().to_vec()));
         self
     }
+
+    pub fn fail(mut self, query: CliQuery, error: SpawnError) -> Self {
+        self.answers.insert(query, Err(error));
+        self
+    }
 }
 
 impl Spawner for FakeSpawner {

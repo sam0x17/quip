@@ -5,7 +5,7 @@
 //! They are reduced here to a file label, a line, a column and a kind; their
 //! `Display`, `Debug` and `message()` are never used.
 
-use crate::guidance;
+use crate::{SpawnError, guidance};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use std::{
     fmt, io,
@@ -113,6 +113,10 @@ pub enum ConfigErrorKind {
     },
     TooLarge,
     Unreadable(io::ErrorKind),
+    /// An allowlisted command failed; `file` names the command.
+    Command(SpawnError),
+    /// A catalog parsed but held no usable model.
+    NoModels,
     /// Codex 0.175 refuses to start with a top-level `profile = "x"` key, or
     /// with a selected profile that also has a legacy `[profiles.x]` table.
     CodexLegacyProfile {
@@ -213,6 +217,8 @@ impl ConfigErrorKind {
             Self::DuplicateKey { .. } => "duplicate_key",
             Self::TooLarge => "too_large",
             Self::Unreadable(_) => "unreadable",
+            Self::Command(_) => "command_failed",
+            Self::NoModels => "no_models",
             Self::CodexLegacyProfile { .. } => "codex_legacy_profile",
         }
     }
@@ -226,6 +232,8 @@ impl ConfigErrorKind {
             Self::DuplicateKey { key_path } => format!("duplicate key `{key_path}`"),
             Self::TooLarge => "the file is too large".into(),
             Self::Unreadable(kind) => format!("unreadable ({kind})"),
+            Self::Command(error) => error.to_string(),
+            Self::NoModels => "no usable model".into(),
             Self::CodexLegacyProfile { name } => format!("legacy profile \"{name}\""),
         }
     }

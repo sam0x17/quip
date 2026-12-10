@@ -5,9 +5,15 @@
 mod support;
 
 use quip_external_config::{
-    CliQuery, EnvView, ProcessSpawner, SpawnError, Spawner,
-    codex::catalog::parse_catalog,
-    spawn::{claude_version, codex_version, find_program, parse_version},
+    CliQuery, EnvView, ProcessSpawner, RealFs, SpawnError, Spawner,
+    codex::{
+        catalog::{self, CatalogSource, parse_catalog},
+        layers::CodexConfigView,
+    },
+    spawn::{
+        MAX_CATALOG_STDOUT_BYTES, MAX_STDOUT_BYTES, claude_version, codex_version, find_program,
+        parse_version,
+    },
 };
 use std::{
     collections::HashSet,
@@ -138,6 +144,8 @@ fn every_spawn_gets_a_fresh_deleted_empty_home() {
     assert_eq!(codex_version(&spawner, &env).as_deref(), Some("0.175.0"));
     assert_eq!(codex_version(&spawner, &env).as_deref(), Some("0.175.0"));
     let catalog = spawner.run(CliQuery::CodexBundledModels, &env).unwrap();
+    // Like the real catalog, the fake's is larger than a version query may print.
+    assert!(catalog.stdout.len() > MAX_STDOUT_BYTES, "{catalog:?}");
     let catalog = parse_catalog(
         &catalog.stdout,
         &quip_external_config::label(Path::new("bundled"), &env),
@@ -233,6 +241,66 @@ fn failures_are_typed() {
             .run(CliQuery::CodexVersion, &sandbox.env()),
         Err(SpawnError::OutputTooLarge)
     );
+    // The bundled catalog has its own, larger cap.
+    std::fs::write(
+        sandbox.root.path().join("bin/codex"),
+        "#!/bin/sh\nhead -c 70000 /dev/zero\n",
+    )
+    .unwrap();
+    let catalog = sandbox
+        .spawner()
+        .run(CliQuery::CodexBundledModels, &sandbox.env())
+        .unwrap();
+    assert_eq!(catalog.stdout.len(), 70_000);
+    std::fs::write(
+        sandbox.root.path().join("bin/codex"),
+        format!(
+            "#!/bin/sh\nhead -c {} /dev/zero\n",
+            MAX_CATALOG_STDOUT_BYTES + 1
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        sandbox
+            .spawner()
+            .run(CliQuery::CodexBundledModels, &sandbox.env()),
+        Err(SpawnError::OutputTooLarge)
+    );
+    assert_eq!(std::fs::read_dir(sandbox.temp()).unwrap().count(), 0);
+}
+
+#[test]
+fn the_catalog_falls_back_to_the_bundled_query_through_the_fake_cli() {
+    let sandbox = Sandbox::new();
+    let env = sandbox.env();
+    let home = sandbox.root.path().join("home/.codex");
+    std::fs::create_dir_all(&home).unwrap();
+    // A cache written by another Codex version is ignored, as Codex ignores it.
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"client_version":"0.174.0","models":[{"slug":"stale","context_window":1}]}"#,
+    )
+    .unwrap();
+    let config = CodexConfigView {
+        home,
+        layers: Vec::new(),
+        pin: None,
+        project_root: None,
+        trusted: false,
+        notices: Vec::new(),
+        errors: Vec::new(),
+    };
+    let spawner = sandbox.spawner();
+    let version = codex_version(&spawner, &env);
+    let load = catalog::load(&config, &RealFs, &spawner, &env, version.as_deref());
+    assert_eq!(load.source, CatalogSource::Bundled, "{:?}", load.errors);
+    assert!(load.errors.is_empty());
+    let slugs: Vec<_> = load
+        .entries
+        .iter()
+        .map(|entry| entry.slug.as_str())
+        .collect();
+    assert_eq!(slugs, ["fake-large", "fake-chat-only", "fake-hidden"]);
     assert_eq!(std::fs::read_dir(sandbox.temp()).unwrap().count(), 0);
 }
 

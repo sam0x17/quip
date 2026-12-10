@@ -5,7 +5,7 @@
 mod support;
 
 use quip_external_config::{
-    CliQuery, ConfigErrorKind, EnvView, HomeError, Platform, ProfileLabel,
+    CliQuery, ConfigErrorKind, EnvView, HomeError, Platform, ProfileLabel, SpawnError,
     codex::{
         self,
         catalog::{
@@ -493,6 +493,8 @@ fn the_catalog_prefers_config_then_a_matching_cache_then_bundled() {
 
     let none = catalog::load(&config, &fs, &FakeSpawner::default(), &view, None);
     assert_eq!(none.source, CatalogSource::Unavailable);
+    // No `codex` on `PATH` is not a catalog problem.
+    assert!(none.errors.is_empty());
 
     tree.file(USER, "model_catalog_json = \"catalog.json\"\n")
         .file(
@@ -503,4 +505,48 @@ fn the_catalog_prefers_config_then_a_matching_cache_then_bundled() {
     let configured = catalog::load(&config, &fs, &spawner, &view, Some("0.175.0"));
     assert_eq!(configured.source, CatalogSource::ModelCatalogJson);
     assert_eq!(configured.entries[0].slug, "configured");
+}
+
+#[test]
+fn a_failed_bundled_catalog_is_reported_rather_than_dropped() {
+    let tree = Tree::new();
+    let (view, config) = view_in(&tree, "/work");
+    let fs = tree.fs();
+    for (spawner, expected) in [
+        (
+            FakeSpawner::default().fail(CliQuery::CodexBundledModels, SpawnError::OutputTooLarge),
+            ConfigErrorKind::Command(SpawnError::OutputTooLarge),
+        ),
+        (
+            FakeSpawner::default().fail(CliQuery::CodexBundledModels, SpawnError::TimedOut),
+            ConfigErrorKind::Command(SpawnError::TimedOut),
+        ),
+        (
+            FakeSpawner::default().answer(CliQuery::CodexBundledModels, "{\"models\":[]}"),
+            ConfigErrorKind::NoModels,
+        ),
+        (
+            FakeSpawner::default().answer(CliQuery::CodexBundledModels, "not json"),
+            ConfigErrorKind::InvalidJson,
+        ),
+    ] {
+        let load = catalog::load(&config, &fs, &spawner, &view, Some("0.175.0"));
+        assert_eq!(load.source, CatalogSource::Unavailable);
+        let kinds: Vec<_> = load.errors.iter().map(|error| &error.kind).collect();
+        assert_eq!(kinds, [&expected]);
+        assert_eq!(load.errors[0].file.as_str(), catalog::BUNDLED_COMMAND);
+    }
+    let too_large = catalog::load(
+        &config,
+        &fs,
+        &FakeSpawner::default().fail(CliQuery::CodexBundledModels, SpawnError::OutputTooLarge),
+        &view,
+        None,
+    );
+    assert_eq!(
+        too_large.errors[0].to_string(),
+        "codex debug models --bundled: command output exceeded the limit"
+    );
+    let json = serde_json::to_value(&too_large.errors[0]).unwrap();
+    assert_eq!(json["kind"], "command_failed");
 }

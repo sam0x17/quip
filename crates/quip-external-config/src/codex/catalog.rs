@@ -3,13 +3,17 @@
 
 use super::layers::CodexConfigView;
 use crate::{
-    CliQuery, ConfigError, ConfigErrorKind, EnvView, Fs, ReadError, Spawner,
+    CliQuery, ConfigError, ConfigErrorKind, EnvView, Fs, ReadError, SpawnError, Spawner,
     claude::settings::read_error, label,
 };
 use serde::Deserialize;
 
-/// Catalog files larger than this are reported and skipped.
+/// Catalog files larger than this are reported and skipped. The bundled
+/// catalog's output has the same cap.
 pub const MAX_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How errors from the bundled catalog name their source.
+pub const BUNDLED_COMMAND: &str = "codex debug models --bundled";
 
 /// Codex's default `effective_context_window_percent`.
 pub const DEFAULT_EFFECTIVE_PERCENT: u64 = 95;
@@ -134,6 +138,9 @@ pub struct CatalogLoad {
 /// sets it; else `models_cache.json` when its `client_version` equals
 /// `codex_version`; else the bundled catalog through the spawner; else
 /// nothing. Pass `codex_version` from [`crate::spawn::codex_version`].
+///
+/// Every step that was tried and failed adds to `errors`, including a failed
+/// or unparsable bundled query; only a missing `codex` adds nothing.
 pub fn load(
     view: &CodexConfigView,
     fs: &dyn Fs,
@@ -177,18 +184,22 @@ pub fn load(
             Err(error) => errors.push(read_error(file, error)),
         }
     }
-    if let Ok(output) = spawner.run(CliQuery::CodexBundledModels, env)
-        && let Ok(catalog) = parse_catalog(
-            &output.stdout,
-            &crate::PathLabel::new(std::path::Path::new("codex debug models --bundled"), None),
-        )
-        && !catalog.entries.is_empty()
-    {
-        return CatalogLoad {
-            entries: catalog.entries,
-            source: CatalogSource::Bundled,
-            errors,
-        };
+    let command = crate::PathLabel::new(std::path::Path::new(BUNDLED_COMMAND), None);
+    match spawner.run(CliQuery::CodexBundledModels, env) {
+        Ok(output) => match parse_catalog(&output.stdout, &command) {
+            Ok(catalog) if !catalog.entries.is_empty() => {
+                return CatalogLoad {
+                    entries: catalog.entries,
+                    source: CatalogSource::Bundled,
+                    errors,
+                };
+            }
+            Ok(_) => errors.push(ConfigError::new(command, ConfigErrorKind::NoModels)),
+            Err(error) => errors.push(error),
+        },
+        // No `codex` on `PATH` is not a problem with the catalog.
+        Err(SpawnError::NotFound) => {}
+        Err(error) => errors.push(ConfigError::new(command, ConfigErrorKind::Command(error))),
     }
     CatalogLoad {
         entries: Vec::new(),

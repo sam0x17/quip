@@ -34,8 +34,11 @@ use std::{
 
 /// Each command is stopped after this long.
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Output beyond this is refused.
+/// A version query's output beyond this is refused.
 pub const MAX_STDOUT_BYTES: usize = 64 * 1024;
+/// The bundled catalog's output beyond this is refused. Codex 0.175 prints
+/// about 900 KB: every model carries its base instructions and messages.
+pub const MAX_CATALOG_STDOUT_BYTES: usize = crate::codex::catalog::MAX_CATALOG_BYTES as usize;
 
 /// Variables that make a CLI think it runs inside another session. They are
 /// removed, along with every `CLAUDE_CODE_CHILD_*` variable.
@@ -72,6 +75,14 @@ impl CliQuery {
         match self {
             Self::ClaudeVersion | Self::CodexVersion => &["--version"],
             Self::CodexBundledModels => &["debug", "models", "--bundled"],
+        }
+    }
+
+    /// The most standard output the command may print.
+    pub const fn max_stdout(self) -> usize {
+        match self {
+            Self::ClaudeVersion | Self::CodexVersion => MAX_STDOUT_BYTES,
+            Self::CodexBundledModels => MAX_CATALOG_STDOUT_BYTES,
         }
     }
 
@@ -165,7 +176,8 @@ pub trait Spawner {
 ///
 /// Each run creates a fresh owner-only directory under `temp_root`, points
 /// the query's home variable at it, runs there with stdin from `/dev/null`,
-/// a timeout and capped output, and deletes the directory afterwards. The
+/// a timeout and output capped at [`CliQuery::max_stdout`], and deletes the
+/// directory afterwards. The
 /// child gets the view's variables minus the child-session ones;
 /// `claude --version` also gets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
 #[derive(Clone, Debug)]
@@ -208,7 +220,7 @@ impl Spawner for ProcessSpawner {
         if query == CliQuery::ClaudeVersion {
             command.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
-        let result = run_bounded(&mut command, self.timeout);
+        let result = run_bounded(&mut command, self.timeout, query.max_stdout());
         drop(home);
         result
     }
@@ -223,7 +235,11 @@ fn keep_variable(name: &OsStr, query: CliQuery) -> bool {
         && !name.starts_with("CLAUDE_CODE_CHILD_")
 }
 
-fn run_bounded(command: &mut Command, timeout: Duration) -> Result<SpawnOutput, SpawnError> {
+fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<SpawnOutput, SpawnError> {
     let mut child = command
         .spawn()
         .map_err(|error| SpawnError::Start(error.kind()))?;
@@ -236,7 +252,7 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> Result<SpawnOutput, 
     thread::spawn(move || {
         let mut buffer = Vec::new();
         let _ = (&mut stdout)
-            .take(MAX_STDOUT_BYTES as u64 + 1)
+            .take(max_stdout as u64 + 1)
             .read_to_end(&mut buffer);
         let _ = sender.send(buffer);
     });
@@ -261,7 +277,7 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> Result<SpawnOutput, 
     let stdout = receiver
         .recv_timeout(Duration::from_millis(500))
         .unwrap_or_default();
-    if stdout.len() > MAX_STDOUT_BYTES {
+    if stdout.len() > max_stdout {
         return Err(SpawnError::OutputTooLarge);
     }
     match status {
