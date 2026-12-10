@@ -8,6 +8,9 @@ const NO_SHELL: AgentPermissions = AgentPermissions::NO_SHELL;
 /// and a newer Quip's `[agents.child_models]`, under read-only permissions.
 const UNKNOWN: &str = "# Keep this comment\nschema_version = 1\nrevision = 4\nfuture_switch = true\n\n[execution]\nmode = \"journal_only\"\n\n[agents]\nmax_depth = 3 # deep enough\n\n[agents.permissions]\nfiles = \"read\" # chosen in /settings\nshell = false\nbrowser = true\nspawn = true\n\n[agents.child_models]\nallow = \"ask\"\n";
 
+/// What stops a daemon reading [`UNKNOWN`] whole, as it names it.
+const UNREAD: &str = "agents.child_models is unknown, future_switch is unknown";
+
 struct Saved {
     _root: tempfile::TempDir,
     store: SettingsStore,
@@ -63,7 +66,8 @@ fn writes_only_the_permissions_of_a_file_with_keys_this_build_does_not_know() {
         AgentPermissionsWrite {
             previous: Some(AgentPermissions::RESEARCH),
             changed: true,
-            unread: Some("future_switch is unknown".into()),
+            unread: Some(UNREAD.into()),
+            held: None,
         }
     );
     let text = saved.text();
@@ -86,7 +90,8 @@ fn writes_only_the_permissions_of_a_file_with_keys_this_build_does_not_know() {
         AgentPermissionsWrite {
             previous: Some(AgentPermissions::FULL),
             changed: false,
-            unread: Some("future_switch is unknown".into()),
+            unread: Some(UNREAD.into()),
+            held: None,
         }
     );
     assert_eq!(saved.text(), text);
@@ -108,7 +113,14 @@ fn names_what_keeps_a_widening_waiting() {
         .store
         .set_agent_permissions(AgentPermissions::FULL)
         .unwrap();
-    assert_eq!(written.unread.as_deref(), Some("future_switch is unknown"));
+    assert_eq!(written.unread.as_deref(), Some(UNREAD));
+    assert_eq!(saved.in_force(), AgentPermissions::RESEARCH);
+    // A change that narrows what the file itself held still names the
+    // problem: no-shell is narrower than full but wider than read-only,
+    // the most the daemon allows, which a writer cannot see.
+    let written = saved.store.set_agent_permissions(NO_SHELL).unwrap();
+    assert_eq!(written.previous, Some(AgentPermissions::FULL));
+    assert_eq!(written.unread.as_deref(), Some(UNREAD));
     assert_eq!(saved.in_force(), AgentPermissions::RESEARCH);
     let narrower = AgentPermissions {
         browser: false,
@@ -124,6 +136,55 @@ fn names_what_keeps_a_widening_waiting() {
         .unwrap();
     assert_eq!(fixed.unread, None);
     assert_eq!(saved.in_force(), AgentPermissions::FULL);
+}
+
+/// A file whose other agent settings the daemon cannot read holds agent
+/// work whatever the permissions say, and the writer names why. Setting a
+/// preset still works on it, but not on a file that is not TOML or that
+/// another Quip version wrote, and the writer says so before a write.
+#[test]
+fn names_what_holds_agent_work_and_whether_a_preset_can_be_set() {
+    let held = UNKNOWN.replace("max_depth = 3", "max_depth = 0");
+    let saved = Saved::new(&held);
+    assert_eq!(
+        saved.store.load_agents(),
+        AgentsRead::Held("agents.max_depth is invalid".into())
+    );
+    assert!(saved.store.agent_permissions_refusal().is_none());
+    let written = saved.store.set_agent_permissions(NO_SHELL).unwrap();
+    assert!(written.changed);
+    assert_eq!(written.unread, None);
+    assert_eq!(written.held.as_deref(), Some("agents.max_depth is invalid"));
+    assert_eq!(
+        saved.store.load_agents(),
+        AgentsRead::Held("agents.max_depth is invalid".into())
+    );
+    let again = saved.store.set_agent_permissions(NO_SHELL).unwrap();
+    assert!(!again.changed);
+    assert_eq!(again.held.as_deref(), Some("agents.max_depth is invalid"));
+
+    assert!(
+        Saved::new(UNKNOWN)
+            .store
+            .agent_permissions_refusal()
+            .is_none()
+    );
+    for (text, refusal) in [
+        ("schema_version = 1\n[agents\n", "syntax error"),
+        ("schema_version = 2\n", "another Quip version"),
+        (
+            "schema_version = 1\nagents = 5\n",
+            "a form Quip cannot edit",
+        ),
+    ] {
+        let saved = Saved::new(text);
+        let error = saved.store.agent_permissions_refusal().unwrap();
+        assert!(error.to_string().contains(refusal), "{text}: {error}");
+        assert_eq!(saved.text(), text);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let missing = SettingsStore::open(root.path().join("config")).unwrap();
+    assert!(missing.agent_permissions_refusal().is_none());
 }
 
 /// A file without `[agents.permissions]`, or without `[agents]`, gets the
@@ -250,6 +311,7 @@ fn a_missing_file_is_written_only_for_permissions_other_than_the_defaults() {
             previous: Some(AgentPermissions::FULL),
             changed: false,
             unread: None,
+            held: None,
         }
     );
     assert!(!config.exists());

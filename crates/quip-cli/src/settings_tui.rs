@@ -16,8 +16,8 @@ use quip_runtime::{
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, PermissionsSaved, SaveControl, SaveFuture,
-    Session, Snapshot, Source,
+    Applied, Draft, ManagedOmlxDraft, ModelSummary, PermissionsProblem, PermissionsSaved,
+    SaveControl, SaveFuture, Session, Snapshot, Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
 use std::{
@@ -40,7 +40,11 @@ impl Source for SettingsSource {
     }
 
     fn agent_permissions(&self, paths: &RuntimePaths) -> Option<quip_types::AgentPermissions> {
-        saved_agent_permissions(paths)
+        saved_agent_permissions(paths).ok()
+    }
+
+    fn agent_permissions_problem(&self, paths: &RuntimePaths) -> Option<PermissionsProblem> {
+        saved_agent_permissions(paths).err().flatten()
     }
 
     fn set_agent_permissions(
@@ -55,7 +59,7 @@ impl Source for SettingsSource {
         Ok(PermissionsSaved {
             previous: written.previous,
             changed: written.changed,
-            unread: written.unread,
+            problem: permissions_problem(written.unread, written.held),
         })
     }
 
@@ -107,12 +111,13 @@ impl Source for SettingsSource {
 }
 
 /// The agent permissions the saved settings allow, as the daemon reads them
-/// before each check, or `None` while they cannot be read whole.
+/// before each check. While they cannot be read whole, `Err` says why when
+/// the user can fix it in the file.
 pub(crate) fn saved_agent_permissions(
     paths: &RuntimePaths,
-) -> Option<quip_types::AgentPermissions> {
+) -> Result<quip_types::AgentPermissions, Option<PermissionsProblem>> {
     use quip_runtime::settings::AgentsRead;
-    let store = SettingsStore::open(&paths.config).ok()?;
+    let store = SettingsStore::open(&paths.config).map_err(|_| None)?;
     // A file read only in part, or saved by a newer Quip, is bounded by
     // tables the daemon read before, which a store opened here has not.
     match store.load_agents() {
@@ -120,10 +125,29 @@ pub(crate) fn saved_agent_permissions(
             tables,
             newer: None,
             unread: None,
-        } => Some(tables.agents.permissions),
-        AgentsRead::Missing => Some(quip_types::AgentSettings::default().permissions),
-        AgentsRead::Ready { .. } | AgentsRead::Held(_) => None,
+        } => Ok(tables.agents.permissions),
+        AgentsRead::Missing => Ok(quip_types::AgentSettings::default().permissions),
+        AgentsRead::Ready { newer: Some(_), .. } => Err(None),
+        AgentsRead::Ready { unread, .. } => Err(permissions_problem(unread, None)),
+        // A daemon keeps the tables last in force on a file another Quip
+        // version saved, which a store that read none before cannot.
+        AgentsRead::Held(_)
+            if matches!(
+                store.agent_permissions_refusal(),
+                Some(quip_runtime::settings::AgentPermissionsError::OtherVersion)
+            ) =>
+        {
+            Err(None)
+        }
+        AgentsRead::Held(keys) => Err(permissions_problem(None, Some(keys))),
     }
+}
+
+/// What keeps saved agent permissions from applying as the file says: the
+/// daemon holding on the agent settings first, then a file it reads in part.
+fn permissions_problem(unread: Option<String>, held: Option<String>) -> Option<PermissionsProblem> {
+    held.map(PermissionsProblem::Held)
+        .or(unread.map(PermissionsProblem::Unread))
 }
 
 /// The editor's view of saved settings.
@@ -584,8 +608,23 @@ mod tests {
         let unknown = format!("{saved}\n[misspelled]\nkey = true\n");
         std::fs::write(paths.config.join("settings.toml"), unknown).unwrap();
         assert_eq!(SettingsSource.agent_permissions(&paths), None);
+        assert_eq!(
+            SettingsSource.agent_permissions_problem(&paths),
+            Some(PermissionsProblem::Unread("misspelled is unknown".into()))
+        );
         std::fs::write(paths.config.join("settings.toml"), "[agents\n").unwrap();
         assert_eq!(SettingsSource.agent_permissions(&paths), None);
+        assert_eq!(
+            SettingsSource.agent_permissions_problem(&paths),
+            Some(PermissionsProblem::Held("invalid TOML at line 1".into()))
+        );
+        std::fs::write(
+            paths.config.join("settings.toml"),
+            saved.replace("schema_version = 1", "schema_version = 99"),
+        )
+        .unwrap();
+        assert_eq!(SettingsSource.agent_permissions(&paths), None);
+        assert_eq!(SettingsSource.agent_permissions_problem(&paths), None);
     }
 
     /// `/permissions` writes only the agent permissions, so it works on a
@@ -610,7 +649,7 @@ mod tests {
             PermissionsSaved {
                 previous: Some(AgentPermissions::FULL),
                 changed: true,
-                unread: Some("misspelled is unknown".into()),
+                problem: Some(PermissionsProblem::Unread("misspelled is unknown".into())),
             }
         );
         let text = std::fs::read_to_string(&file).unwrap();

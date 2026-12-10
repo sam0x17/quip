@@ -55,6 +55,12 @@ pub trait Source: Send + Sync {
         None
     }
 
+    /// Why [`Source::agent_permissions`] cannot read the saved permissions
+    /// whole, when the reason is one the user can fix in the file.
+    fn agent_permissions_problem(&self, _paths: &RuntimePaths) -> Option<PermissionsProblem> {
+        None
+    }
+
     /// Sets the agent permissions in the saved settings at once, writing
     /// only `[agents.permissions]`, so it works while other settings keep a
     /// whole save from working. It can wait for the settings lock, so the
@@ -77,9 +83,43 @@ pub struct PermissionsSaved {
     pub previous: Option<AgentPermissions>,
     /// Whether the settings file changed.
     pub changed: bool,
-    /// What stops the daemon reading the file whole, which keeps a widening
-    /// waiting until it is fixed.
-    pub unread: Option<String>,
+    /// What in the file, as written, keeps the permissions from applying as
+    /// they are.
+    pub problem: Option<PermissionsProblem>,
+}
+
+/// What keeps the saved agent permissions from applying as the file says,
+/// named by key, never by value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionsProblem {
+    /// This build cannot read the file whole, for this reason. The daemon
+    /// lets the file allow no more than the last file it read whole, which
+    /// a client cannot see, so even a narrowing may not be all of it.
+    Unread(String),
+    /// The daemon cannot read the agent settings, for this reason, so agent
+    /// work waits until they read.
+    Held(String),
+}
+
+impl PermissionsProblem {
+    /// What is wrong in the file, by key, such as `misspelled is unknown`.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Unread(reason) | Self::Held(reason) => reason,
+        }
+    }
+
+    /// What the user should know, as a sentence that says what to fix.
+    pub fn note(&self) -> String {
+        match self {
+            Self::Unread(problem) => format!(
+                "Until settings.toml is fixed ({problem}; quip doctor shows where), Quip allows no more than the last valid file did."
+            ),
+            Self::Held(problem) => format!(
+                "Agent work waits until settings.toml is fixed ({problem}; quip doctor shows where)."
+            ),
+        }
+    }
 }
 
 pub struct Snapshot {

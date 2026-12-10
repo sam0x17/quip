@@ -6,6 +6,7 @@ use quip_runtime::{
     lifecycle_status,
     settings::apply::{APPLY_CLASSES, activation, changes},
 };
+use quip_tui::settings::PermissionsProblem;
 use quip_types::{AgentPermissions, LifecycleStatus};
 use std::{
     io::{IsTerminal, Write},
@@ -347,14 +348,21 @@ fn permissions(
         None => format!("custom ({})", permissions.summary()),
     };
     let Some(preset) = preset else {
-        return match crate::settings_tui::saved_agent_permissions(paths) {
-            Some(permissions) => Ok(format!("Agent permissions: {}", name(permissions))),
-            None => Err(CliExit::new(
-                ExitCode::Blocked,
-                "the agent permissions cannot be shown while settings.toml cannot be read whole; quip doctor shows the problem, and quip settings permissions <preset> still sets them",
-            )
-            .into()),
+        let problem = match crate::settings_tui::saved_agent_permissions(paths) {
+            Ok(permissions) => return Ok(format!("Agent permissions: {}", name(permissions))),
+            Err(problem) => problem,
         };
+        // Say that a preset still works only when the writer takes the file.
+        let message = match store.agent_permissions_refusal() {
+            Some(refusal) => format!("the agent permissions cannot be shown: {refusal}"),
+            None => format!(
+                "the agent permissions cannot be shown while settings.toml cannot be read whole{}; quip doctor shows where, and quip settings permissions <preset> still sets them",
+                problem
+                    .map(|problem| format!(" ({})", problem.reason()))
+                    .unwrap_or_default()
+            ),
+        };
+        return Err(CliExit::new(ExitCode::Blocked, message).into());
     };
     let permissions = AgentPermissions::preset(preset).ok_or_else(|| {
         format!("unknown permission preset {preset:?}; use full, no-shell or read-only")
@@ -362,24 +370,24 @@ fn permissions(
     let written = store
         .set_agent_permissions(permissions)
         .map_err(|error| CliExit::new(ExitCode::Blocked, error.to_string()))?;
-    let mut line = format!("Agent permissions: {preset}.");
-    let notes = if written.changed {
-        line.push_str(" They apply at the next tool call.");
-        permissions.change_notes(written.previous)
-    } else {
-        line.push_str(" They were already set.");
-        String::new()
-    };
-    let unread = written
-        .unread
-        .and_then(|problem| permissions.unread_note(written.previous, &problem));
-    for note in [Some(notes), unread].into_iter().flatten() {
-        if !note.is_empty() {
-            line.push(' ');
-            line.push_str(&note);
-        }
+    // The daemon holding, or a file it reads in part, decides whether the
+    // permissions apply as written; a client cannot see more than that.
+    let problem = written
+        .held
+        .map(PermissionsProblem::Held)
+        .or(written.unread.map(PermissionsProblem::Unread));
+    let mut notes = vec![match (&problem, written.changed) {
+        (_, false) => "They were already set.".to_owned(),
+        (None, true) => "They apply at the next tool call.".to_owned(),
+        (Some(problem), true) => problem.note(),
+    }];
+    if written.changed {
+        notes.push(permissions.change_notes(written.previous));
+    } else if let Some(problem) = &problem {
+        notes.push(problem.note());
     }
-    Ok(line)
+    notes.retain(|note| !note.is_empty());
+    Ok(format!("Agent permissions: {preset}. {}", notes.join(" ")))
 }
 
 fn write_json(value: serde_json::Value) -> Result<()> {
@@ -531,17 +539,29 @@ mod tests {
             store.load(),
             Err(SettingsError::UnknownSetting(_))
         ));
-        assert!(blocked(None).contains("quip settings permissions <preset> still sets them"));
+        assert_eq!(
+            blocked(None),
+            "the agent permissions cannot be shown while settings.toml cannot be read whole \
+             (future_switch is unknown); quip doctor shows where, and quip settings permissions \
+             <preset> still sets them"
+        );
+        // The daemon allows no more than the last file it read whole, which
+        // the writer cannot see, so every change names what to fix.
+        let waiting = "Until settings.toml is fixed (future_switch is unknown; quip doctor shows \
+                       where), Quip allows no more than the last valid file did.";
         assert_eq!(
             line(Some("read-only")),
-            "Agent permissions: read-only. They apply at the next tool call. Commands already \
-             running are not stopped."
+            format!(
+                "Agent permissions: read-only. {waiting} Commands already running are not stopped."
+            )
         );
         assert_eq!(
             line(Some("full")),
-            "Agent permissions: full. They apply at the next tool call. Until settings.toml is \
-             fixed (future_switch is unknown; quip doctor shows where), Quip allows no more than \
-             the last valid file did."
+            format!("Agent permissions: full. {waiting}")
+        );
+        assert_eq!(
+            line(Some("full")),
+            format!("Agent permissions: full. They were already set. {waiting}")
         );
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.starts_with("future_switch = true\n"), "{text}");
@@ -551,10 +571,78 @@ mod tests {
             line(None),
             "Agent permissions: custom (no shell commands, no browser tools)"
         );
-        std::fs::write(&file, "schema_version = 1\n[agents\n").unwrap();
+        // A file the writer refuses is named, without offering a preset.
+        for (text, message) in [
+            (
+                "schema_version = 1\n[agents\n",
+                "settings.toml has a syntax error; fix it first (quip doctor shows where).",
+            ),
+            (
+                "schema_version = 9\n",
+                "settings.toml was written by another Quip version; use that version to change it.",
+            ),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(blocked(Some("full")), message);
+            assert_eq!(
+                blocked(None),
+                format!("the agent permissions cannot be shown: {message}")
+            );
+        }
+    }
+
+    /// A daemon that last read the file whole under read-only lets a file it
+    /// reads only in part allow no more. Setting no-shell after full
+    /// narrows what the file held, but not what the daemon allows, so it
+    /// still says what keeps it waiting.
+    #[test]
+    fn permissions_name_the_problem_whatever_the_file_held_before() {
+        use quip_runtime::settings::AgentsRead;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        // The daemon's store, which reads the file before each check.
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let in_force = || match store.load_agents() {
+            AgentsRead::Ready { tables, .. } => tables.agents.permissions,
+            read => panic!("unexpected read {read:?}"),
+        };
+        let line = |preset| permissions(&paths, &store, Some(preset)).unwrap();
+        line("read-only");
+        assert_eq!(in_force(), AgentPermissions::RESEARCH);
+        let file = paths.config.join("settings.toml");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("future_switch = true\n{saved}")).unwrap();
+        let waiting = "Until settings.toml is fixed (future_switch is unknown; quip doctor shows \
+                       where), Quip allows no more than the last valid file did.";
+        assert_eq!(line("full"), format!("Agent permissions: full. {waiting}"));
+        assert_eq!(in_force(), AgentPermissions::RESEARCH);
         assert_eq!(
-            blocked(Some("full")),
-            "settings.toml has a syntax error; fix it first (quip doctor shows where)."
+            line("no-shell"),
+            format!(
+                "Agent permissions: no-shell. {waiting} Commands already running are not \
+                 stopped. Goals that change files need shell commands to verify them."
+            )
+        );
+        assert_eq!(in_force(), AgentPermissions::RESEARCH);
+
+        // Another `[agents]` key the daemon cannot read holds agent work;
+        // the change is saved, and the line says what to fix.
+        let held = saved.replace("max_depth = 2", "max_depth = 0");
+        assert_ne!(held, saved);
+        std::fs::write(&file, held).unwrap();
+        assert!(matches!(store.load_agents(), AgentsRead::Held(_)));
+        assert_eq!(
+            line("full"),
+            "Agent permissions: full. Agent work waits until settings.toml is fixed \
+             (agents.max_depth is invalid; quip doctor shows where)."
+        );
+        let error = permissions(&paths, &store, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the agent permissions cannot be shown while settings.toml cannot be read whole \
+             (agents.max_depth is invalid); quip doctor shows where, and quip settings \
+             permissions <preset> still sets them"
         );
     }
 

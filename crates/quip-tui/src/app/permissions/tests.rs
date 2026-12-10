@@ -16,8 +16,8 @@ pub(in crate::app) struct Host {
     pub(in crate::app) saved: Mutex<Option<AgentPermissions>>,
     pub(in crate::app) writes: Mutex<Vec<AgentPermissions>>,
     pub(in crate::app) refusal: Mutex<Option<String>>,
-    /// What stops the daemon reading the saved file whole.
-    pub(in crate::app) unread: Mutex<Option<String>>,
+    /// What keeps the saved file from applying as it says.
+    pub(in crate::app) problem: Mutex<Option<PermissionsProblem>>,
 }
 
 impl Host {
@@ -38,6 +38,10 @@ impl Source for Host {
         *self.saved.lock().unwrap()
     }
 
+    fn agent_permissions_problem(&self, _paths: &RuntimePaths) -> Option<PermissionsProblem> {
+        self.problem.lock().unwrap().clone()
+    }
+
     fn set_agent_permissions(
         &self,
         _paths: &RuntimePaths,
@@ -51,7 +55,7 @@ impl Source for Host {
         Ok(PermissionsSaved {
             previous,
             changed: previous != Some(permissions),
-            unread: self.unread.lock().unwrap().clone(),
+            problem: self.problem.lock().unwrap().clone(),
         })
     }
 }
@@ -220,30 +224,45 @@ async fn a_preset_argument_writes_without_the_selector_and_sets_the_status() {
         ]
     );
 
-    // While the file cannot be read whole, a widening says it waits for the
-    // fix, even when the file already held it; a narrowing does not.
-    *host.unread.lock().unwrap() = Some("misspelled is unknown".into());
-    for (preset, status) in [
+    // While the file cannot be read whole, every change says what to fix,
+    // even one the file already held. The daemon allows no more than the
+    // last file it read whole, which this terminal cannot see, so a change
+    // that narrows what the file held may still wait: no-shell after full.
+    *host.problem.lock().unwrap() =
+        Some(PermissionsProblem::Unread("misspelled is unknown".into()));
+    let waiting = "Until settings.toml is fixed (misspelled is unknown; quip doctor shows where), \
+                   Quip allows no more than the last valid file did.";
+    for (preset, notes) in [
+        ("full", waiting.to_owned()),
+        ("full", waiting.to_owned()),
         (
-            "full",
-            "Agent permissions: full. Until settings.toml is fixed (misspelled is unknown; quip \
-             doctor shows where), Quip allows no more than the last valid file did.",
-        ),
-        (
-            "full",
-            "Agent permissions: full. Until settings.toml is fixed (misspelled is unknown; quip \
-             doctor shows where), Quip allows no more than the last valid file did.",
+            "no-shell",
+            format!(
+                "{waiting} Commands already running are not stopped. Goals that change files \
+                 need shell commands to verify them."
+            ),
         ),
         (
             "read-only",
-            "Agent permissions: read-only. Commands already running are not stopped.",
+            format!("{waiting} Commands already running are not stopped."),
         ),
     ] {
         app.command(&format!("/permissions {preset}"), &actions);
         settle(&mut app, &actions).await;
-        assert_eq!(app.status, status);
+        assert_eq!(app.status, format!("Agent permissions: {preset}. {notes}"));
     }
-    *host.unread.lock().unwrap() = None;
+    // While the daemon cannot read the agent settings, nothing applies.
+    *host.problem.lock().unwrap() = Some(PermissionsProblem::Held(
+        "agents.max_depth is invalid".into(),
+    ));
+    app.command("/permissions full", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(
+        app.status,
+        "Agent permissions: full. Agent work waits until settings.toml is fixed \
+         (agents.max_depth is invalid; quip doctor shows where)."
+    );
+    *host.problem.lock().unwrap() = None;
 
     // A refusal is the status line.
     *host.refusal.lock().unwrap() =

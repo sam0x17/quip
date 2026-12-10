@@ -26,9 +26,14 @@ pub struct AgentPermissionsWrite {
     /// permissions.
     pub changed: bool,
     /// What stops this build reading the file whole, by key, such as
-    /// `misspelled is unknown`. Until that is fixed, a daemon lets the file
-    /// allow no more than the last file it read whole, so a widening waits.
+    /// `misspelled is unknown`, as the daemon names it. Until that is fixed,
+    /// a daemon lets the file allow no more than the last file it read
+    /// whole, which a writer cannot see: a widening may wait.
     pub unread: Option<String>,
+    /// What keeps a daemon from reading the agent settings at all, such as
+    /// `agents.max_depth is invalid`. Until that is fixed, agent work waits
+    /// and no permission applies.
+    pub held: Option<String>,
 }
 
 /// Why [`SettingsStore::set_agent_permissions`] wrote nothing. The messages
@@ -67,6 +72,25 @@ impl SettingsStore {
         self.write_agent_permissions(permissions, || {})
     }
 
+    /// Why [`SettingsStore::set_agent_permissions`] would refuse the file as
+    /// it is now, or `None` when it would write a preset. Reads without the
+    /// lock, for a message that says whether setting a preset still works.
+    pub fn agent_permissions_refusal(&self) -> Option<AgentPermissionsError> {
+        let directory = match self.directory(false) {
+            Ok(directory) => directory,
+            Err(SettingsError::Missing) => return None,
+            Err(error) => return Some(error.into()),
+        };
+        match directory.read(SETTINGS_FILE, MAX_SETTINGS_BYTES) {
+            // Two presets, so one of them edits the table whatever it holds.
+            Ok(Some(bytes)) => [AgentPermissions::FULL, AgentPermissions::RESEARCH]
+                .into_iter()
+                .find_map(|permissions| edit(&bytes, permissions).err()),
+            Ok(None) => None,
+            Err(error) => Some(error.into()),
+        }
+    }
+
     /// [`SettingsStore::set_agent_permissions`], calling `racing` just before
     /// each attempt checks that the file is still as it read it.
     fn write_agent_permissions(
@@ -78,10 +102,21 @@ impl SettingsStore {
             return Err(AgentPermissionsError::ShellWithoutWrites);
         }
         let defaults = AgentSettings::default().permissions;
-        let written = |previous, changed, text: Option<&[u8]>| AgentPermissionsWrite {
-            previous,
-            changed,
-            unread: text.and_then(|text| super::read_whole(std::str::from_utf8(text).ok()?).err()),
+        // The file is classified as a daemon reads it before each check.
+        let written = |previous, changed, text: Option<&[u8]>| {
+            let (unread, held) = match text.map(super::parse_agents) {
+                Some(super::Parsed::Tables { unread, .. }) => (unread, None),
+                Some(super::Parsed::Unreadable(keys)) => (None, Some(keys)),
+                // The writer refuses another version's file before this.
+                Some(super::Parsed::Newer(_)) => (None, Some("saved by a newer Quip".into())),
+                None => (None, None),
+            };
+            AgentPermissionsWrite {
+                previous,
+                changed,
+                unread,
+                held,
+            }
         };
         let directory = match self.directory(false) {
             Ok(directory) => directory,

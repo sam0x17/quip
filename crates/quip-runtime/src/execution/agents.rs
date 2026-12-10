@@ -86,10 +86,9 @@ impl Coordination {
             .map(crate::SettingsStore::file_key)
     }
 
-    /// The agent settings for a tool's own check, the policies and the
-    /// user's shell. While they cannot be read, those last in force stay:
-    /// nothing is granted or taken away, and the schedulers start no turn
-    /// until they read again.
+    /// The agent settings for a tool's own check and the policies. While
+    /// they cannot be read, those last in force stay: nothing is granted or
+    /// taken away, and the schedulers start no turn until they read again.
     pub(super) fn settings(&self) -> AgentSettings {
         let Some(store) = &self.saved_settings else {
             return self.initial_settings;

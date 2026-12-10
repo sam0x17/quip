@@ -8,7 +8,10 @@
 
 use super::{App, completion::match_score, input::dialog_key};
 use crate::{
-    editor::Editor, network::Action, palette::role, settings::PermissionsSaved,
+    editor::Editor,
+    network::Action,
+    palette::role,
+    settings::{PermissionsProblem, PermissionsSaved},
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -407,10 +410,11 @@ impl App {
     }
 
     /// Reports a finished write in the status line, as Pi reports a
-    /// thinking level: `Agent permissions: full`, followed by what a
-    /// narrowing or file writes without the shell mean. Returns whether
-    /// anything changed on screen. A check or a write that changes the
-    /// permissions lists the extension commands again.
+    /// thinking level: `Agent permissions: full`, followed by what keeps
+    /// the file from applying as written, and what a narrowing or file
+    /// writes without the shell mean. Returns whether anything changed on
+    /// screen. A check or a write that changes the permissions lists the
+    /// extension commands again.
     pub(super) fn poll_permissions(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         use oneshot::error::TryRecvError;
         if self.permissions.check {
@@ -433,21 +437,16 @@ impl App {
             Ok(saved) => {
                 let permissions = AgentPermissions::preset(&name);
                 self.relist_extension_commands(actions, permissions);
-                let notes = permissions
-                    .into_iter()
-                    .flat_map(|permissions| {
-                        let changed = saved
-                            .changed
-                            .then(|| permissions.change_notes(saved.previous));
-                        let unread = saved
-                            .unread
-                            .as_deref()
-                            .and_then(|problem| permissions.unread_note(saved.previous, problem));
-                        [changed, unread]
-                    })
-                    .flatten()
-                    .filter(|note| !note.is_empty())
-                    .collect::<Vec<_>>();
+                // The daemon holding, or a file it reads in part, comes
+                // first: it decides whether the change applies as written.
+                let mut notes: Vec<_> =
+                    saved.problem.iter().map(PermissionsProblem::note).collect();
+                notes.extend(
+                    permissions
+                        .filter(|_| saved.changed)
+                        .map(|permissions| permissions.change_notes(saved.previous))
+                        .filter(|note| !note.is_empty()),
+                );
                 if notes.is_empty() {
                     format!("Agent permissions: {name}")
                 } else {
