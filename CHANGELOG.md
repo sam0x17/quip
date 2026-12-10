@@ -8,7 +8,7 @@ journal format or the library APIs.
 
 ## [Unreleased]
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-10
 
 The first release on crates.io, published to reserve the crate names. It is a
 pre-release of the current build;
