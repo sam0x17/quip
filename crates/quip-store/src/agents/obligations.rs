@@ -279,7 +279,7 @@ fn remind(
             asked_at,
             notice: number,
         };
-        if root {
+        let sent = if root {
             notices::send_quiet_notice(
                 c,
                 limits,
@@ -292,7 +292,7 @@ fn remind(
                     preview(&question.body, 200)
                 ),
                 now,
-            )?;
+            )?
         } else {
             notices::send_notice(
                 c,
@@ -306,13 +306,21 @@ fn remind(
                     mail::answer_call(asker, question.id)
                 ),
                 now,
-            )?;
+            )?
+        };
+        // A full mailbox dropped it: it is tried again a reminder interval
+        // later, not on every pass of the scheduler.
+        if sent.is_none() {
+            return Ok(Some(now.saturating_add(limits.reminder_ms.max(1))));
         }
-        // The next reminder is due at its own time. An agent's waits until
-        // it read this one; a root chat's starts no turn and follows anyway.
-        return Ok(
-            (number < 2).then(|| asked_at.saturating_add(limits.reminder_ms.saturating_mul(2)))
-        );
+        // The next reminder is due at its own time, and never before the next
+        // pass. An agent's waits until it read this one; a root chat's starts
+        // no turn and follows anyway.
+        return Ok((number < 2).then(|| {
+            asked_at
+                .saturating_add(limits.reminder_ms.saturating_mul(2))
+                .max(now.saturating_add(1))
+        }));
     }
     Ok(None)
 }

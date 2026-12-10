@@ -852,6 +852,49 @@ fn a_root_owner_is_reminded_on_the_user_surface() {
     assert_eq!(fixture.store.send_due_agent_notices(900_002).unwrap(), None);
 }
 
+/// A reminder a full mailbox drops is tried again a reminder interval later;
+/// the notice pass never asks to run again at a time already past.
+#[test]
+fn a_dropped_reminder_backs_off() {
+    let mut fixture = Fixture::new();
+    fixture.store.set_mail_limits(quip_store::MailLimits {
+        system_headroom: 0,
+        ..quip_store::MailLimits::default()
+    });
+    let root = fixture.root;
+    let (child, question) = super::child_awaiting_answer(&mut fixture);
+    let lease = fixture.run(root, fixture.branch);
+    consume_question(&mut fixture, lease, question.item.sequence);
+    run_state(&mut fixture, lease, RunState::Completed);
+    // The user's notes to the child fill the root's mailbox with quiet
+    // copies, so its reminder is dropped.
+    for number in 0..256 {
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(
+                    root,
+                    child.id,
+                    MailKind::Update,
+                    None,
+                    &format!("Note {number}."),
+                ),
+            )
+            .unwrap();
+    }
+    let accepted = fixture.store.mailbox_cursor(root).unwrap().accepted;
+    for now in [2_000_000, 2_000_001] {
+        assert_eq!(
+            fixture.store.send_due_agent_notices(now).unwrap(),
+            Some(now + 300_000)
+        );
+    }
+    assert_eq!(
+        fixture.store.mailbox_cursor(root).unwrap().accepted,
+        accepted
+    );
+}
+
 /// A final response is sent as the answer only when it follows the one
 /// question its session owes a waiting asker, and only once; a turn that
 /// sent the asker something, or did not read the question, keeps its prose.
