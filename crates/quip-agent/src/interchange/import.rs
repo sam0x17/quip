@@ -44,6 +44,15 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The version of this conversion. The import ledger records it, so a
+/// changed conversion of the same bytes is a new revision, not a repeat.
+pub const CONVERTER_VERSION: u32 = 1;
+
+/// The description of a Claude Code tool-result sidecar attached to its
+/// result.
+pub const SIDECAR_DESCRIPTION: &str =
+    "Full tool output saved by Claude Code; use read with this blob reference and offset/limit.";
+
 /// Imported tool output longer than this many bytes is bounded.
 pub const MAX_INLINE_OUTPUT_BYTES: usize = 16 * 1024;
 
@@ -82,6 +91,8 @@ pub struct ImportOptions<'a> {
     pub now: TimestampMs,
     /// The largest decoded image accepted.
     pub max_image_bytes: usize,
+    /// Claude Code tool-result sidecars already in the blob store, by id.
+    pub sidecars: BTreeMap<String, BlobRef>,
 }
 
 impl<'a> ImportOptions<'a> {
@@ -90,6 +101,7 @@ impl<'a> ImportOptions<'a> {
             secrets,
             now,
             max_image_bytes: quip_models::StreamLimits::default().image_bytes,
+            sidecars: BTreeMap::new(),
         }
     }
 }
@@ -180,6 +192,11 @@ pub struct PreparedForeign {
     pub findings: ImportFindings,
     /// Problems the native projector found; any makes the import read-only.
     pub issue_counts: BTreeMap<IssueKind, usize>,
+    /// Texts and arguments in which a known secret value or token shape was
+    /// replaced.
+    pub redactions: u32,
+    /// Sidecars attached to a result, by id.
+    pub attached_sidecars: BTreeSet<String>,
 }
 
 impl PreparedForeign {
@@ -511,6 +528,8 @@ struct Builder<'a> {
     options: &'a ImportOptions<'a>,
     drafts: Vec<(Draft, Origin)>,
     findings: ImportFindings,
+    redactions: std::cell::Cell<u32>,
+    attached: BTreeSet<String>,
 }
 
 /// A pending call of the open tool group: the source id and the Quip id.
@@ -527,6 +546,8 @@ impl<'a> Builder<'a> {
             options,
             drafts: Vec::new(),
             findings: ImportFindings::default(),
+            redactions: std::cell::Cell::new(0),
+            attached: BTreeSet::new(),
         }
     }
 
@@ -535,7 +556,21 @@ impl<'a> Builder<'a> {
     }
 
     fn redact(&self, text: &str) -> String {
-        self.options.secrets.redact(text).into_owned()
+        match self.options.secrets.redact(text) {
+            std::borrow::Cow::Borrowed(text) => text.to_owned(),
+            std::borrow::Cow::Owned(text) => {
+                self.redactions.set(self.redactions.get().saturating_add(1));
+                text
+            }
+        }
+    }
+
+    fn redact_arguments(&self, value: &Value) -> Value {
+        let redacted = redact_value(value, self.options.secrets);
+        if redacted != *value {
+            self.redactions.set(self.redactions.get().saturating_add(1));
+        }
+        redacted
     }
 
     /// Prompt or assistant text: inline up to the preview limit, else a
@@ -671,10 +706,26 @@ impl<'a> Builder<'a> {
                             }
                         }
                     }
+                    let sidecar = quip_external_session::claude::sidecars::result_ids(
+                        Some(tool_use_id),
+                        &text,
+                    )
+                    .into_iter()
+                    .find_map(|id| {
+                        let source = self.options.sidecars.get(&id)?.clone();
+                        Some((id, source))
+                    });
                     if *is_error {
                         text = format!("Tool reported an error:\n{text}");
                     }
                     let mut blocks = self.output_blocks(&text)?;
+                    if let Some((id, source)) = sidecar {
+                        self.attached.insert(id);
+                        blocks.push(ContentBlock::Resource {
+                            source,
+                            description: SIDECAR_DESCRIPTION.into(),
+                        });
+                    }
                     blocks.extend(images);
                     self.push(
                         Draft::Result {
@@ -719,10 +770,10 @@ impl<'a> Builder<'a> {
                 claude::AssistantBlock::RedactedThinking => self.findings.redacted_thinking += 1,
                 claude::AssistantBlock::ToolUse { id, name, input } => {
                     let arguments = match input {
-                        Value::Object(_) => redact_value(input, self.options.secrets),
+                        Value::Object(_) => self.redact_arguments(input),
                         other => {
                             self.findings.lossy_arguments += 1;
-                            json!({"_raw": redact_value(other, self.options.secrets)})
+                            json!({"_raw": self.redact_arguments(other)})
                         }
                     };
                     content.push(ContentBlock::ToolCall {
@@ -797,7 +848,7 @@ impl<'a> Builder<'a> {
         namespace: Option<&str>,
         origin: &Origin,
     ) {
-        let arguments = redact_value(&arguments, self.options.secrets);
+        let arguments = self.redact_arguments(&arguments);
         let block = ContentBlock::ToolCall {
             call_id: call_id.to_owned(),
             name: tool_name(name),
@@ -952,6 +1003,8 @@ impl<'a> Builder<'a> {
             indexed: finish.indexed,
             findings: self.findings,
             issue_counts,
+            redactions: self.redactions.get(),
+            attached_sidecars: self.attached,
         })
     }
 

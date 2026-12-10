@@ -8,9 +8,12 @@
 //! - [`plan`] picks which turns a destination receives and how.
 //! - [`extractive`] writes the deterministic summary block.
 //! - [`fit`] renders a plan for a Quip chat as one checkpoint.
+//! - [`ledger`] maps a prepared import to import-ledger entries and finding
+//!   counts.
 
 pub mod extractive;
 pub mod fit;
 pub mod import;
 pub mod ir;
+pub mod ledger;
 pub mod plan;

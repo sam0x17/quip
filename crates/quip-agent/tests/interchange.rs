@@ -16,8 +16,9 @@ use quip_agent::{
         fit::{fit_import, quip_capacity},
         import::{
             GOAL_CONTINUE_KIND, ImportOptions, ImportSource, MAX_INLINE_OUTPUT_BYTES,
-            PreparedForeign, UNNAMED_TOOL, prepare_claude, prepare_codex,
+            PreparedForeign, SIDECAR_DESCRIPTION, UNNAMED_TOOL, prepare_claude, prepare_codex,
         },
+        ledger::{claude_facts, finding_counts, ledger_nodes, missing_sidecars},
         plan::Plan,
     },
     secrets::KnownSecrets,
@@ -421,6 +422,129 @@ fn a_known_secret_in_imported_tool_output_is_redacted() {
     assert!(!journal.contains(sentinel));
     assert!(journal.contains("<redacted:ANTHROPIC_API_KEY>"));
     assert!(journal.contains("GH=<redacted>"));
+    // The call's arguments and the result each count once.
+    assert_eq!(prepared.redactions, 2);
+}
+
+#[test]
+fn a_collected_sidecar_is_attached_to_its_result_only() {
+    let bytes = chain(vec![
+        user("Run the long job."),
+        assistant(
+            "msg_1",
+            json!([
+                {"type": "tool_use", "id": "toolu_big", "name": "Bash", "input": {"command": "job"}},
+                {"type": "tool_use", "id": "toolu_gone", "name": "Bash", "input": {"command": "job"}}
+            ]),
+        ),
+        result(
+            "toolu_big",
+            "Output too large. Full output saved to /home/u/.claude/projects/p/s/tool-results/toolu_big.txt\nPreview: first lines",
+        ),
+        result(
+            "toolu_gone",
+            "Output too large. Full output saved to /x/tool-results/toolu_gone.txt",
+        ),
+    ]);
+    let blobs = BlobStore::in_memory();
+    let full = blobs
+        .put(&b"line\n".repeat(10_000)[..], "text/plain", 50_000)
+        .unwrap();
+    let transcript = claude::read(&bytes, &claude::ReadOptions::default()).unwrap();
+    let secrets = KnownSecrets::default();
+    let mut options = ImportOptions::new(&secrets, 1);
+    options.sidecars.insert("toolu_big".into(), full.clone());
+    let prepared = prepare_claude(
+        &transcript,
+        source(ExternalAgent::ClaudeCode),
+        &blobs,
+        &options,
+    )
+    .unwrap();
+    let results: Vec<&Message> = messages(&prepared)
+        .into_iter()
+        .filter(|message| message.role == Role::Tool)
+        .collect();
+    let resources = |message: &Message| -> Vec<(BlobRef, String)> {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Resource {
+                    source,
+                    description,
+                } => Some((source.clone(), description.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        resources(results[0]),
+        vec![(full, SIDECAR_DESCRIPTION.to_owned())]
+    );
+    assert!(text(results[0]).contains("Preview: first lines"));
+    assert!(resources(results[1]).is_empty());
+    assert_eq!(
+        prepared.attached_sidecars.iter().collect::<Vec<_>>(),
+        ["toolu_big"]
+    );
+    // The result whose saved file did not arrive is a lossy finding.
+    assert_eq!(
+        missing_sidecars(&transcript, &prepared.attached_sidecars),
+        1
+    );
+    let facts = claude_facts(&transcript);
+    assert_eq!((facts.turns, facts.materialized_from_turn), (1, 1));
+    let counts = finding_counts(&facts, &prepared, 1);
+    assert_eq!(counts.lossy, 1);
+    assert_eq!(counts.structural, 0);
+}
+
+#[test]
+fn ledger_entries_have_unique_keys_and_roles() {
+    let bytes = chain(vec![
+        user("Do it."),
+        assistant(
+            "msg_1",
+            json!([{"type": "tool_use", "id": "toolu_a", "name": "Bash", "input": {"command": "ls"}}]),
+        ),
+        // No result for toolu_a.
+        user("Next."),
+        assistant("msg_2", json!([{"type": "text", "text": "done"}])),
+    ]);
+    let (prepared, _blobs) = import_claude(&bytes, &KnownSecrets::default());
+    let ids: Vec<NodeId> = prepared.entries.iter().map(|entry| entry.id).collect();
+    let nodes = ledger_nodes(prepared.entries.clone());
+    assert_eq!(nodes.iter().map(|node| node.id).collect::<Vec<_>>(), ids);
+    let keys: std::collections::BTreeSet<&str> =
+        nodes.iter().map(|node| node.source_key.as_str()).collect();
+    assert_eq!(keys.len(), nodes.len());
+    assert_eq!(nodes[0].source_key, "notice:start");
+    assert_eq!(nodes.last().unwrap().source_key, "notice:end");
+    let synthetic = nodes
+        .iter()
+        .find(|node| node.role == quip_store::ForeignEntryRole::Synthetic)
+        .unwrap();
+    assert_eq!(synthetic.source_key, "syn:imp_toolu_a");
+    assert_eq!(synthetic.source_ordinal, 0);
+    let first_user = nodes
+        .iter()
+        .find(|node| node.role == quip_store::ForeignEntryRole::Message)
+        .unwrap();
+    assert_eq!(
+        first_user.source_key,
+        "00000000-0000-4000-8000-000000000001"
+    );
+    assert_eq!(first_user.source_ordinal, 1);
+    assert!(nodes.iter().all(|node| node.source_sha256.len() == 64));
+    // Every entry after the first source entry names its nearest source
+    // ancestor.
+    let after: Vec<&quip_store::PreparedForeignNode> = nodes
+        .iter()
+        .skip_while(|node| node.role != quip_store::ForeignEntryRole::Message)
+        .skip(1)
+        .collect();
+    assert!(after.iter().all(|node| node.source_parent_key.is_some()));
 }
 
 /// Every text field of `prepared` besides its nodes, for checking redaction.
