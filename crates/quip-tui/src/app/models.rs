@@ -1274,14 +1274,19 @@ fn clamp_level(level: ReasoningLevel, levels: &[ReasoningLevel]) -> Option<Reaso
         })
 }
 
-/// The level the daemon selects for `model` from the chat's saved
-/// preference and the daemon default, as in its own model selection.
+/// The level the daemon selects for `model`: the chat's level on its
+/// current model, or the level the daemon reports a switch to another model
+/// gives. A daemon from before `switch_thinking` keeps the chat's saved
+/// level on a model that offers it, else uses its default there, else the
+/// model's first level.
 fn resolved_level(state: &ChatModelState, model: &ChatModel) -> Option<ReasoningLevel> {
     let levels = &model.thinking_levels;
-    if model.id == state.display.model
-        && let Some(level) =
-            parse_level(&state.display.thinking).filter(|level| levels.contains(level))
-    {
+    let reported = if model.id == state.display.model {
+        parse_level(&state.display.thinking)
+    } else {
+        state.switch_thinking.get(&model.id).copied()
+    };
+    if let Some(level) = reported.filter(|level| levels.contains(level)) {
         return Some(level);
     }
     state

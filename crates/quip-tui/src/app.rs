@@ -2151,7 +2151,7 @@ mod tests {
         );
     }
 
-    fn panel_text(app: &App, width: u16) -> String {
+    pub(super) fn panel_text(app: &App, width: u16) -> String {
         app.model_rows(width, 40)
             .unwrap()
             .0
