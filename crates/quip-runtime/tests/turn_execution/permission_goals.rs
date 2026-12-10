@@ -119,6 +119,20 @@ async fn a_goal_that_needs_the_shell_waits_for_it_and_resumes_when_it_is_granted
     ));
     say(&mut call, &needs_shell()).await;
     blocked(&mut client, &session, goal, NEEDS_SHELL).await;
+    let ServerResult::SessionCard(card) = ask(
+        &mut client,
+        ClientAction::GetSessionCard {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected session card");
+    };
+    assert_eq!(
+        card.goal.unwrap().blocked_on.as_deref(),
+        Some("needs shell commands")
+    );
     assert!(
         timeout(Duration::from_millis(600), listener.accept())
             .await

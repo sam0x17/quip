@@ -506,6 +506,21 @@ pub(crate) fn get_goal(
         .transpose()
 }
 
+/// What `goal`'s work needs, for its row, while it is blocked on a
+/// permission.
+fn blocked_on(goal: &Goal) -> Option<String> {
+    match goal.status(crate::now_ms()) {
+        GoalStatus::Blocked {
+            block:
+                quip_agent::goals::GoalBlock::Work {
+                    reason: BlockReason::Permission { next_action, .. },
+                    ..
+                },
+        } => Some(permissions::label(&next_action)),
+        _ => None,
+    }
+}
+
 pub(crate) fn session_card_goal(
     store: &Store,
     blobs: &BlobStore,
@@ -521,6 +536,7 @@ pub(crate) fn session_card_goal(
             Ok(GoalCard {
                 objective: goal.objective().trim().chars().take(512).collect(),
                 status: record.checkpoint.status,
+                blocked_on: blocked_on(&goal),
             })
         })
         .transpose()

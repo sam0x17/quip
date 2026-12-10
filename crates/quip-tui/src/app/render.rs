@@ -7,7 +7,7 @@ pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
 use super::{App, Screen};
 use crate::{
     agents,
-    goal::status_label,
+    goal::{card_status, status_label},
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
@@ -463,7 +463,7 @@ impl App {
             cwd.push_str(&format!(" • {}", session.name));
         }
         if let Some(goal) = &self.goal {
-            cwd.push_str(&format!(" • goal {}", status_label(goal.status)));
+            cwd.push_str(&format!(" • goal {}", card_status(goal)));
         }
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));

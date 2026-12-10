@@ -298,6 +298,7 @@ async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
             Some(GoalCard {
                 objective: preview.clone(),
                 status: GoalStatusKind::Running,
+                blocked_on: None,
             })
         );
         say(&mut call, &completion("Checked the fixture's result.", &[])).await;
@@ -307,6 +308,7 @@ async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
             Some(GoalCard {
                 objective: preview,
                 status: GoalStatusKind::Complete,
+                blocked_on: None,
             })
         );
     }

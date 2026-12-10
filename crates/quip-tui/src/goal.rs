@@ -1,4 +1,4 @@
-use quip_types::{GoalId, GoalRecord, GoalSlot, GoalSpec, GoalStatusKind, GoalView};
+use quip_types::{GoalCard, GoalId, GoalRecord, GoalSlot, GoalSpec, GoalStatusKind, GoalView};
 use std::fmt::Write;
 
 pub(crate) const HELP: &str =
@@ -128,6 +128,16 @@ pub(crate) fn status_label(status: GoalStatusKind) -> &'static str {
     }
 }
 
+/// The goal row's status, with what blocked work needs.
+pub(crate) fn card_status(card: &GoalCard) -> String {
+    match &card.blocked_on {
+        Some(needs) if card.status == GoalStatusKind::Blocked => {
+            format!("{}: {needs}", status_label(card.status))
+        }
+        _ => status_label(card.status).to_owned(),
+    }
+}
+
 pub(crate) fn record_status(record: &GoalRecord) -> &'static str {
     if record.slot == GoalSlot::Queued {
         "queued"
@@ -165,6 +175,21 @@ pub(crate) fn details(view: &GoalView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_goal_row_says_what_blocked_work_needs() {
+        let mut card = GoalCard {
+            objective: "Ship it".into(),
+            status: GoalStatusKind::Blocked,
+            blocked_on: Some("needs shell commands".into()),
+        };
+        assert_eq!(card_status(&card), "blocked: needs shell commands");
+        card.status = GoalStatusKind::Paused;
+        assert_eq!(card_status(&card), "paused");
+        card.blocked_on = None;
+        card.status = GoalStatusKind::Blocked;
+        assert_eq!(card_status(&card), "blocked");
+    }
 
     #[test]
     fn goal_commands_keep_multiline_objectives_and_explicit_criteria() {

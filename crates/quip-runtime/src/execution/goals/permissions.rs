@@ -312,6 +312,19 @@ fn no_progress(restricted: &[AgentCapability]) -> BlockReason {
     }
 }
 
+/// What a block's `next_action` says the work needs, for the goal row:
+/// its first sentence, as in `needs shell commands`.
+pub(super) fn label(next_action: &str) -> String {
+    let sentence = next_action
+        .split_once(". ")
+        .map_or(next_action, |(first, _)| first);
+    let sentence = sentence.trim_end_matches('.');
+    let mut characters = sentence.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(characters).collect()
+    })
+}
+
 /// The settings ceiling a goal attempt's checks last read, so its
 /// settlement knows what the settings kept from the model's last request
 /// even after the user changed them.
@@ -455,6 +468,24 @@ mod tests {
                 .releases("shell,file_write")
         );
         assert!(research.releases("unknown"));
+    }
+
+    #[test]
+    fn the_goal_row_shows_what_the_work_needs() {
+        let (Some(BlockReason::Permission { next_action, .. }), no_progress) = (
+            PermissionView::new(AgentPermissions::FULL, NO_SHELL, true).unverified(),
+            no_progress(&[AgentCapability::Shell]),
+        ) else {
+            panic!("expected permission blocks");
+        };
+        assert_eq!(label(&next_action), "needs shell commands");
+        let BlockReason::Permission { next_action, .. } = no_progress else {
+            unreachable!();
+        };
+        assert_eq!(
+            label(&next_action),
+            "no progress while shell commands are off"
+        );
     }
 
     #[test]

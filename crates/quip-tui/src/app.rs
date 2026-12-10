@@ -2834,6 +2834,7 @@ mod tests {
             goal: Some(GoalCard {
                 objective: "Fix the λ parser".into(),
                 status: GoalStatusKind::Waiting,
+                blocked_on: None,
             }),
             first_prompt: None,
             message_count: 0,
