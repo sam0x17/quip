@@ -59,6 +59,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         summary: None,
         shell: None,
         unread_images: Default::default(),
+        clipboard: Default::default(),
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
@@ -2170,6 +2171,87 @@ async fn images_a_lost_connection_left_are_read_once_the_worker_reaches_the_daem
         worker.retry_image_dimensions().await;
         assert!(rx.try_recv().is_err());
         server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A clipboard that holds a write of `slow` until `release` fires, as a loaded `pbcopy` would.
+fn slow_clipboard(
+    clipboard: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    slow: &'static [&'static str],
+) -> impl Fn(String) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
+    move |text| {
+        let clipboard = clipboard.clone();
+        let release = release.clone();
+        Box::pin(async move {
+            if slow.contains(&text.as_str()) {
+                release.notified().await;
+            }
+            clipboard.lock().unwrap().push(text);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn copies_reach_the_clipboard_one_at_a_time_in_the_order_they_were_asked_for() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, _listener) = fixture();
+        let (updates, mut rx) = mpsc::channel(8);
+        let clipboard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut worker = worker(paths);
+        worker.updates = updates.clone();
+        worker.clipboard = clipboard::Queue::with_writer(
+            updates,
+            slow_clipboard(clipboard.clone(), release.clone(), &["word", "selected"]),
+        );
+        // A double click copies a word, and a triple click the line while that write hangs.
+        // Neither holds the worker.
+        worker
+            .handle(Action::CopyText("word".into()))
+            .await
+            .unwrap();
+        worker
+            .handle(Action::CopyText("the whole line".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(clipboard.lock().unwrap().is_empty());
+        release.notify_one();
+        for _ in 0..2 {
+            assert!(matches!(rx.recv().await, Some(Update::Copied(Ok(())))));
+        }
+        assert_eq!(*clipboard.lock().unwrap(), ["word", "the whole line"]);
+
+        // Chat copies, such as Ctrl+X's, wait their turn behind a selection's.
+        clipboard.lock().unwrap().clear();
+        worker.copy_selection("selected".into()).await;
+        let release_later = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(clipboard.lock().unwrap().is_empty());
+            release.notify_one();
+        };
+        tokio::join!(
+            worker.copy_text(Some("last reply".into()), "Copied", "Nothing"),
+            release_later
+        );
+        assert!(matches!(rx.recv().await, Some(Update::Copied(Ok(())))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Clipboard { message, copied: true }) if message == "Copied"
+        ));
+        assert_eq!(*clipboard.lock().unwrap(), ["selected", "last reply"]);
+
+        // Without text, the empty message comes back and the clipboard is left alone.
+        worker.copy_text(None, "Copied", "Nothing").await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Clipboard { message, copied: false }) if message == "Nothing"
+        ));
+        assert_eq!(clipboard.lock().unwrap().len(), 2);
     })
     .await
     .unwrap();

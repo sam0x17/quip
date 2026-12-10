@@ -1,6 +1,7 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+mod clipboard;
 mod extensions;
 mod goals;
 mod images;
@@ -427,6 +428,7 @@ pub(crate) async fn work(
         summary: None,
         shell: None,
         unread_images: Default::default(),
+        clipboard: Default::default(),
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
@@ -505,6 +507,7 @@ struct Worker {
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
     unread_images: images::Unread,
+    clipboard: clipboard::Queue,
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
@@ -799,14 +802,7 @@ impl Worker {
             return Ok(());
         }
         if let Action::CopyText(text) = action {
-            // A clipboard tool can take up to its timeout; daemon updates keep flowing.
-            let updates = self.updates.clone();
-            tokio::spawn(async move {
-                let result = crate::terminal::copy_to_clipboard(&text)
-                    .await
-                    .map_err(|error| error.to_string());
-                let _ = updates.send(Update::Copied(result)).await;
-            });
+            self.copy_selection(text).await;
             return Ok(());
         }
         // Extension commands use their own connections and never wait for a
