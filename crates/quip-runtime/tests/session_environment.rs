@@ -303,3 +303,177 @@ async fn forks_into_a_chosen_directory_or_snapshot_are_checked_before_they_commi
         outcome
     );
 }
+
+async fn change(
+    client: &mut Client,
+    request: &CommandRequest,
+) -> std::result::Result<CommandOutcome, ProtocolError> {
+    match bounded(client.request(ClientAction::SessionEnvironment(Box::new(request.clone())))).await
+    {
+        Ok(ServerResult::Command(outcome)) => Ok(*outcome),
+        Ok(other) => panic!("expected a command receipt, got {other:?}"),
+        Err(RuntimeError::Remote(error)) => Err(error),
+        Err(error) => panic!("request failed: {error}"),
+    }
+}
+
+fn refresh(chat: &Session, environment: EnvironmentId, cwd: Option<String>) -> CommandRequest {
+    CommandRequest::new(Command::RefreshSessionEnvironment {
+        session_id: chat.id,
+        expected_revision: chat.metadata_revision,
+        environment,
+        cwd,
+        descendants: true,
+    })
+}
+
+fn set_override(chat: &Session, cwd: Option<String>) -> CommandRequest {
+    CommandRequest::new(Command::SetSessionCwdOverride {
+        session_id: chat.id,
+        expected_revision: chat.metadata_revision,
+        cwd,
+        descendants: true,
+    })
+}
+
+fn bound(outcome: &CommandOutcome) -> (&Session, &[SessionId], bool) {
+    match &outcome.result {
+        CommandResult::EnvironmentBound {
+            session,
+            descendants,
+            live_run,
+        } => (session, descendants, *live_run),
+        other => panic!("expected a binding receipt, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_or_override_is_checked_before_it_commits_and_values_stay_out_of_replies() {
+    let fixture = Fixture::new();
+    let root = fixture.cwd();
+    let project = format!("{root}/project");
+    let moved = format!("{root}/moved");
+    for directory in [&project, &moved] {
+        fs::create_dir(directory).unwrap();
+    }
+    let link = format!("{root}/link");
+    std::os::unix::fs::symlink(&moved, &link).unwrap();
+    let file = format!("{root}/file");
+    fs::write(&file, "not a directory").unwrap();
+    let (_daemon, mut client) = fixture.start().await;
+    let snapshots = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let directory = fixture.paths.state.join("environments");
+    let path = |id: EnvironmentId| directory.join(format!("{id}.json"));
+    let marker = "quip-binding-marker-5f0e";
+    let save = |variables: &[(&str, &str)]| {
+        snapshots
+            .save(
+                variables
+                    .iter()
+                    .map(|(name, value)| ((*name).into(), (*value).into()))
+                    .collect::<Vec<(std::ffi::OsString, std::ffi::OsString)>>(),
+            )
+            .unwrap()
+    };
+    let loose = save(&[("QUIP_MARKER", marker)]);
+    fs::set_permissions(path(loose), fs::Permissions::from_mode(0o644)).unwrap();
+    let target = save(&[("QUIP_MARKER", marker)]);
+    let linked = EnvironmentId::new();
+    std::os::unix::fs::symlink(path(target), path(linked)).unwrap();
+    let damaged = EnvironmentId::new();
+    fs::write(path(damaged), format!("{{\"variables\":\"{marker}")).unwrap();
+    fs::set_permissions(path(damaged), fs::Permissions::from_mode(0o600)).unwrap();
+    let no_shell = save(&[
+        ("SHELL", "/nonexistent/quip-shell"),
+        ("QUIP_MARKER", marker),
+    ]);
+    let relative_shell = save(&[("SHELL", "sh")]);
+
+    let chat = create(&mut client, &project).await;
+    let before = last_event(&mut client).await;
+    let unusable = |environment, problem| ErrorDetail::EnvironmentUnavailable {
+        session_id: chat.id,
+        environment: Some(environment),
+        problem,
+    };
+    let absent = EnvironmentId::new();
+    for (environment, problem) in [
+        (absent, EnvironmentProblem::Missing),
+        (loose, EnvironmentProblem::Unreadable),
+        (linked, EnvironmentProblem::Unreadable),
+        (damaged, EnvironmentProblem::Invalid),
+        (no_shell, EnvironmentProblem::InvalidShell),
+        (relative_shell, EnvironmentProblem::InvalidShell),
+    ] {
+        let error = change(&mut client, &refresh(&chat, environment, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.detail, Some(unusable(environment, problem)));
+        let reply = serde_json::to_string(&error).unwrap();
+        assert!(!reply.contains(marker), "{reply}");
+        assert!(!reply.contains("QUIP_MARKER"), "{reply}");
+    }
+    let usable = save(&[("QUIP_MARKER", marker)]);
+    for cwd in [
+        link.clone(),
+        format!("{project}/missing"),
+        file.clone(),
+        "relative".to_owned(),
+    ] {
+        for request in [
+            refresh(&chat, usable, Some(cwd.clone())),
+            set_override(&chat, Some(cwd.clone())),
+        ] {
+            let error = change(&mut client, &request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            assert!(
+                error.message.contains("working directory"),
+                "{}",
+                error.message
+            );
+        }
+    }
+    let error = change(
+        &mut client,
+        &CommandRequest::new(Command::RenameSession {
+            session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            name: "renamed".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(last_event(&mut client).await, before);
+
+    // A snapshot without SHELL runs with /bin/sh, as one captured at creation does.
+    let request = refresh(&chat, usable, None);
+    let outcome = change(&mut client, &request).await.unwrap();
+    let (session, descendants, live_run) = bound(&outcome);
+    assert_eq!(session.environment, Some(usable));
+    assert_eq!(session.environment_revision(), 2);
+    assert_eq!(session.environment_source(), EnvironmentSource::Refreshed);
+    assert!(descendants.is_empty());
+    assert!(!live_run);
+    let reply = serde_json::to_string(&outcome).unwrap();
+    assert!(!reply.contains(marker), "{reply}");
+
+    // A retry of the committed refresh gets its receipt even after the
+    // snapshot is gone, without checking it again.
+    fs::remove_file(path(usable)).unwrap();
+    assert_eq!(change(&mut client, &request).await.unwrap(), outcome);
+
+    let current = session.clone();
+    let outcome = change(&mut client, &set_override(&current, Some(moved.clone())))
+        .await
+        .unwrap();
+    let (session, _, _) = bound(&outcome);
+    assert_eq!(session.cwd, project);
+    assert_eq!(session.effective_cwd(), moved);
+    let current = session.clone();
+    let outcome = change(&mut client, &set_override(&current, None))
+        .await
+        .unwrap();
+    assert_eq!(bound(&outcome).0.effective_cwd(), project);
+}

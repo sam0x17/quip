@@ -591,6 +591,7 @@ impl Supervisor {
             }
             ClientAction::UserShell(action) => self.user_shell(*action, control.ephemeral).await,
             ClientAction::Compact(action) => self.compaction(*action, control.ephemeral).await,
+            ClientAction::SessionEnvironment(request) => self.change_binding(*request).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",

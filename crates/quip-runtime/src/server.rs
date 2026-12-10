@@ -514,6 +514,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
                 | ClientAction::RunExtensionCommand(_)
+                | ClientAction::SessionEnvironment(_)
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -609,6 +610,52 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             environment::check_command(journal, &state, &request.action).await
         {
             Err(error)
+        } else if let ClientAction::SessionEnvironment(change) = request.action {
+            // The snapshot and directory are checked before the command
+            // commits, on the supervisor when there is one so it can let
+            // what the change fixed run again.
+            match environment::check_binding_change(journal, &state, &change).await {
+                Ok(Some(receipt)) => Ok(ServerResult::Command(Box::new(receipt))),
+                Err(error) => Err(error),
+                Ok(None) => {
+                    let activity = activity.as_mut().expect("admitted binding change").take();
+                    let (reply, response) = oneshot::channel();
+                    let action = ClientAction::SessionEnvironment(change);
+                    if let Some(control) = &control {
+                        match control.try_send(Control {
+                            action,
+                            ephemeral: None,
+                            reply,
+                            _activity: activity,
+                        }) {
+                            Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
+                            Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
+                                ErrorCode::Busy,
+                                "execution queue is full; retry the same command ID",
+                            )),
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                Err(protocol(ErrorCode::Busy, "daemon is shutting down"))
+                            }
+                        }
+                    } else {
+                        let blobs = blobs.clone();
+                        match journal.0.try_send(Box::new(move |store| {
+                            let _activity = activity;
+                            let _ =
+                                reply.send(dispatch(store, &blobs, action).map_err(store_error));
+                        })) {
+                            Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
+                            Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
+                                ErrorCode::Busy,
+                                "journal queue is full; retry the same command ID",
+                            )),
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(RuntimeError::WorkerStopped);
+                            }
+                        }
+                    }
+                }
+            }
         } else if let ClientAction::GetSessionResources { session_id } = request.action {
             resources
                 .query(journal, bound.as_ref(), session_id, None)
@@ -921,6 +968,11 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
+        ClientAction::SessionEnvironment(request) => match &request.command {
+            Command::RefreshSessionEnvironment { session_id, .. }
+            | Command::SetSessionCwdOverride { session_id, .. } => Some(*session_id),
+            _ => None,
+        },
         ClientAction::BranchSummary(action) => match action.as_ref() {
             BranchSummaryAction::Inspect(request)
             | BranchSummaryAction::Start(request)
@@ -940,7 +992,8 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::ReconcileEphemeralEffect { .. }
-        | ClientAction::ListUncertainEphemeralEffects { .. } => true,
+        | ClientAction::ListUncertainEphemeralEffects { .. }
+        | ClientAction::SessionEnvironment(_) => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -1028,7 +1081,7 @@ fn dispatch(
                 Command::RefreshSessionEnvironment { .. } | Command::SetSessionCwdOverride { .. }
             ) {
                 return Err(quip_store::StoreError::Invalid(
-                    "environment refreshes and directory overrides need the session environment request, which this daemon does not provide yet".into(),
+                    "environment refreshes and directory overrides use the session environment request, which checks the snapshot and directory first".into(),
                 ));
             }
             if matches!(command.command, Command::ArchiveSession { .. }) {
@@ -1036,6 +1089,11 @@ fn dispatch(
                     crate::execution::goals::archive_session(store, blobs, &command)?,
                 )));
             }
+            ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
+        }
+        // Reached on a daemon without execution, after the connection
+        // checked the snapshot and directory.
+        ClientAction::SessionEnvironment(command) => {
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
         ClientAction::OpenEphemeral { .. }

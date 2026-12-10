@@ -566,6 +566,11 @@ pub enum ClientAction {
     GetMailbox {
         session_id: SessionId,
     },
+    // env-robustness
+    /// A `RefreshSessionEnvironment` or `SetSessionCwdOverride` command. The
+    /// daemon checks the snapshot file and directory it names before the
+    /// command commits, and answers with the command's receipt.
+    SessionEnvironment(Box<CommandRequest>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

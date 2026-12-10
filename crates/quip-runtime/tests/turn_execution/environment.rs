@@ -305,3 +305,356 @@ async fn a_goal_blocks_on_its_missing_directory_or_snapshot_by_dependency() {
     );
     daemon.stop().await;
 }
+
+const NOTE: &str = "mcp__notes__write_note";
+
+// Records the label in its environment at each call and its process ID at
+// each start, in its working directory.
+const LABEL_SERVER: &str = r#"
+printf '%s\n' "$$" >> process-ids
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+      *'"method":"tools/call"'*)
+        printf '%s\n' "$QUIP_MCP_LABEL" >> notes-calls
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"noted"}]}}\n' "$id";;
+    esac
+done
+"#;
+
+fn configure_label_server(fixture: &Fixture) {
+    use quip_runtime::{Settings, SettingsStore, settings::McpServerSettings};
+    let mut settings = Settings::default();
+    settings.mcp.servers.insert(
+        "notes".into(),
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), LABEL_SERVER.into()],
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+        },
+    );
+    SettingsStore::open(&fixture.paths.config)
+        .unwrap()
+        .initialize(settings)
+        .unwrap();
+}
+
+fn labelled(label: &str) -> Vec<(OsString, OsString)> {
+    vec![
+        ("SHELL".into(), "/bin/sh".into()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("QUIP_MCP_LABEL".into(), label.into()),
+    ]
+}
+
+fn done() -> String {
+    delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"
+}
+
+async fn current(client: &mut Client, session: &Session) -> Session {
+    let ServerResult::Session(session) = ask(
+        client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat");
+    };
+    session
+}
+
+async fn context_revision(client: &mut Client, session: &Session) -> Revision {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the branch");
+    };
+    branch.context_revision
+}
+
+async fn change_binding(
+    client: &mut Client,
+    command: Command,
+) -> Result<CommandOutcome, ProtocolError> {
+    match bounded(client.request(ClientAction::SessionEnvironment(Box::new(
+        CommandRequest::new(command),
+    ))))
+    .await
+    {
+        Ok(response) => Ok(command_outcome(response)),
+        Err(RuntimeError::Remote(error)) => Err(error),
+        Err(error) => panic!("binding change failed: {error}"),
+    }
+}
+
+fn command_outcome(response: ServerResult) -> CommandOutcome {
+    command(response)
+}
+
+fn live_run(outcome: &CommandOutcome) -> bool {
+    let CommandResult::EnvironmentBound { live_run, .. } = &outcome.result else {
+        panic!("expected a binding receipt, got {:?}", outcome.result);
+    };
+    *live_run
+}
+
+async fn refresh_to(
+    fixture: &Fixture,
+    client: &mut Client,
+    chat: &Session,
+    variables: Vec<(OsString, OsString)>,
+) -> CommandOutcome {
+    let environment = EnvironmentStore::open(&fixture.paths.state)
+        .unwrap()
+        .save(variables)
+        .unwrap();
+    let chat = current(client, chat).await;
+    change_binding(
+        client,
+        Command::RefreshSessionEnvironment {
+            session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            environment,
+            cwd: None,
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn begin(session: &Session, revision: Revision) -> ClientAction {
+    ClientAction::StartTurn(Box::new(prompt(session, revision)))
+}
+
+#[tokio::test]
+async fn a_refresh_during_a_turn_applies_from_the_next_turn_and_reconnects_mcp() {
+    let fixture = Fixture::new();
+    configure_label_server(&fixture);
+    let (provider, endpoint) = listener().await;
+    let (asked, asked_ready) = oneshot::channel();
+    let (refreshed, refreshed_ready) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        // The first turn calls the server twice, with the refresh between.
+        let (mut stream, _) = request(&provider).await;
+        reply(&mut stream, &tool("first", NOTE, json!({}))).await;
+        let (mut stream, _) = request(&provider).await;
+        asked.send(()).unwrap();
+        bounded(refreshed_ready).await.unwrap();
+        reply(&mut stream, &tool("second", NOTE, json!({}))).await;
+        let (mut stream, _) = request(&provider).await;
+        reply(&mut stream, &done()).await;
+        // The next turn calls it once.
+        let (mut stream, _) = request(&provider).await;
+        reply(&mut stream, &tool("third", NOTE, json!({}))).await;
+        let (mut stream, _) = request(&provider).await;
+        reply(&mut stream, &done()).await;
+        Vec::new()
+    })));
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let chat = fixture
+        .session_with_environment(&mut client, labelled("before"))
+        .await;
+    let run = receipt_run(&command(ask(&mut client, begin(&chat, 0)).await));
+    bounded(asked_ready).await.unwrap();
+    let outcome = refresh_to(&fixture, &mut client, &chat, labelled("after")).await;
+    // The running turn keeps the snapshot it started with.
+    assert!(live_run(&outcome));
+    refreshed.send(()).unwrap();
+    let finished = finished_run(&mut client, run.id).await;
+    assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
+    let calls = || fs::read_to_string(fixture.cwd.join("notes-calls")).unwrap();
+    assert_eq!(calls(), "before\nbefore\n");
+
+    // The next turn uses the new one, and its MCP server is started again
+    // with it.
+    let revision = context_revision(&mut client, &chat).await;
+    let run = receipt_run(&command(ask(&mut client, begin(&chat, revision)).await));
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    provider.finish().await;
+    assert_eq!(calls(), "before\nbefore\nafter\n");
+    let ids = fs::read_to_string(fixture.cwd.join("process-ids")).unwrap();
+    let ids: Vec<_> = ids.lines().collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+
+    // With no turn running, nothing keeps the previous snapshot.
+    let outcome = refresh_to(&fixture, &mut client, &chat, labelled("idle")).await;
+    assert!(!live_run(&outcome));
+    assert_eq!(current(&mut client, &chat).await.environment_revision(), 3);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_override_moves_execution_while_the_stored_directory_stays() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let chat = chat_in(&fixture, &mut client, &gone).await;
+    fs::remove_dir(&gone).unwrap();
+    let elsewhere = fixture.cwd.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let elsewhere = elsewhere.to_str().unwrap().to_owned();
+
+    let outcome = change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            cwd: Some(elsewhere.clone()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!live_run(&outcome));
+    let stored = current(&mut client, &chat).await;
+    assert_eq!(stored.cwd, gone.to_str().unwrap());
+    assert_eq!(stored.effective_cwd(), elsewhere);
+    // The turn the missing directory refused now reaches the model.
+    let run = receipt_run(&command(ask(&mut client, begin(&chat, 0)).await));
+    let (mut call, _) = request(&listener).await;
+    reply(&mut call, &done()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    // Clearing the override returns the chat to its stored directory.
+    let outcome = change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision: stored.metadata_revision,
+            cwd: None,
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!live_run(&outcome));
+    let revision = context_revision(&mut client, &chat).await;
+    let error = remote_error(&mut client, begin(&chat, revision)).await;
+    assert!(
+        matches!(
+            error.detail,
+            Some(ErrorDetail::MissingWorkingDirectory { .. })
+        ),
+        "{error:?}"
+    );
+    daemon.stop().await;
+}
+
+/// Creates a goal in `chat` and waits for it to block.
+async fn blocked_goal(client: &mut Client, chat: &Session) -> GoalId {
+    let creation = create_goal(chat.id);
+    let goal = GoalId(creation.id.0);
+    ask(client, ClientAction::GoalCommand(Box::new(creation))).await;
+    goal_status(client, chat.id, goal, GoalStatusKind::Blocked).await;
+    goal
+}
+
+/// Waits for the goal's next turn to reach the model, which the user did
+/// not ask for, and returns the open model request.
+async fn admitted(
+    listener: &TcpListener,
+    client: &mut Client,
+    chat: &Session,
+    goal: GoalId,
+) -> TcpStream {
+    let (call, _) = request(listener).await;
+    let view = goal_view(client, chat.id, goal).await;
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Running);
+    assert!(view.record.checkpoint.attempt.is_some());
+    call
+}
+
+#[tokio::test]
+async fn a_directory_override_lets_a_goal_blocked_on_its_directory_run_again() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let chat = chat_in(&fixture, &mut client, &gone).await;
+    fs::remove_dir(&gone).unwrap();
+    let goal = blocked_goal(&mut client, &chat).await;
+    let expected_revision = current(&mut client, &chat).await.metadata_revision;
+    change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision,
+            cwd: Some(fixture.cwd.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    let call = admitted(&listener, &mut client, &chat, goal).await;
+    drop(call);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_refresh_lets_a_goal_blocked_on_its_snapshot_run_again() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let chat = fixture.session(&mut client).await;
+    fs::remove_file(snapshot_path(&fixture, &chat)).unwrap();
+    let goal = blocked_goal(&mut client, &chat).await;
+    refresh_to(&fixture, &mut client, &chat, labelled("fixed")).await;
+    let call = admitted(&listener, &mut client, &chat, goal).await;
+    drop(call);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_temporary_chat_has_no_binding_to_change() {
+    let (_provider, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let CommandResult::Session(temporary) =
+        command(ask(&mut client, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected a temporary chat");
+    };
+    let directory = Command::SetSessionCwdOverride {
+        session_id: temporary.id,
+        expected_revision: temporary.metadata_revision,
+        cwd: Some(fixture.cwd.to_str().unwrap().into()),
+        descendants: false,
+    };
+    let error = change_binding(&mut client, directory.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "this operation requires a persistent chat");
+    let mut other = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let error = change_binding(&mut other, directory).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "bind the ephemeral session before sending commands"
+    );
+    drop((client, other));
+    daemon.stop().await;
+}

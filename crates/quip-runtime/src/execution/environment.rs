@@ -1,14 +1,16 @@
 //! Checks the daemon makes before a command that binds an environment
-//! snapshot or a working directory reaches the journal. They only stat the
-//! snapshot file; its values are never read here.
+//! snapshot or a working directory reaches the journal, and what a changed
+//! binding lets run again. Snapshot values are read only to check that a
+//! snapshot loads and that its `SHELL` is usable; they never reach a reply.
 
 use crate::{
     EnvironmentStore, RuntimeError,
-    execution::{protocol, store_error},
+    execution::{Supervisor, protocol, store_error},
     journal::JournalHandle,
 };
+use quip_store::CommandDisposition;
 use quip_types::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A fork into a chosen directory or snapshot must name an existing directory
 /// by its canonical path and a private snapshot file of this user. A command
@@ -62,6 +64,141 @@ pub(crate) async fn check_command(
     })
     .await
     .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
+}
+
+/// Check a `SessionEnvironment` request before it commits: a refresh names
+/// a snapshot that loads, whose `SHELL`, when set, is an existing absolute
+/// file, and a new directory must exist and be named by its canonical path.
+/// A command that already committed returns its receipt without the checks,
+/// so a retry still gets it after the snapshot was purged. `Ok(None)` means
+/// the request may commit.
+pub(crate) async fn check_binding_change(
+    journal: &JournalHandle,
+    state: &Path,
+    request: &CommandRequest,
+) -> Result<Option<CommandOutcome>, ProtocolError> {
+    let (session_id, environment, cwd) = match &request.command {
+        Command::RefreshSessionEnvironment {
+            session_id,
+            environment,
+            cwd,
+            ..
+        } => (*session_id, Some(*environment), cwd.clone()),
+        Command::SetSessionCwdOverride {
+            session_id, cwd, ..
+        } => (*session_id, None, cwd.clone()),
+        _ => {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "a session environment request carries only an environment refresh or a directory override",
+            ));
+        }
+    };
+    let lookup = request.clone();
+    if let Some(outcome) = journal
+        .call(move |store| store.replay_command(&lookup))
+        .await
+        .map_err(store_error)?
+    {
+        return Ok(Some(outcome));
+    }
+    let state = state.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if let Some(environment) = environment {
+            check_snapshot(&state, session_id, environment)?;
+        }
+        if let Some(cwd) = &cwd
+            && !canonical_directory(cwd)
+        {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "the working directory must be an existing directory named by its canonical path",
+            ));
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
+}
+
+/// Load a snapshot a refresh would bind, keeping only whether it loads and
+/// whether its `SHELL` is usable. The values are dropped here.
+fn check_snapshot(
+    state: &Path,
+    session_id: SessionId,
+    environment: EnvironmentId,
+) -> Result<(), ProtocolError> {
+    let refused = |problem: EnvironmentProblem, message: &str| {
+        protocol(ErrorCode::InvalidRequest, message).with_detail(
+            ErrorDetail::EnvironmentUnavailable {
+                session_id,
+                environment: Some(environment),
+                problem,
+            },
+        )
+    };
+    let variables = EnvironmentStore::open(state)
+        .and_then(|store| store.load(environment))
+        .map_err(|error| {
+            let problem = problem(&error);
+            let state = match problem {
+                EnvironmentProblem::Missing => "is missing",
+                EnvironmentProblem::Invalid => "is not a snapshot this build can read",
+                _ => "cannot be read",
+            };
+            refused(
+                problem,
+                &format!(
+                    "the new environment snapshot {state}; capture the environment again and retry"
+                ),
+            )
+        })?;
+    let shell = variables
+        .iter()
+        .find(|(key, _)| key == "SHELL")
+        .map(|(_, value)| PathBuf::from(value));
+    drop(variables);
+    if let Some(shell) = shell
+        && (!shell.is_absolute() || !shell.is_file())
+    {
+        return Err(refused(
+            EnvironmentProblem::InvalidShell,
+            "the new environment's SHELL is not an existing absolute file; the environment was not refreshed",
+        ));
+    }
+    Ok(())
+}
+
+impl Supervisor {
+    /// Commit a checked refresh or override, then let what it fixed run
+    /// again: goals of the chat and of each descendant it changed that were
+    /// blocked on a missing directory or unusable snapshot are re-evaluated,
+    /// and the agent scheduler looks again at chats it skipped.
+    pub(super) async fn change_binding(
+        &mut self,
+        request: CommandRequest,
+    ) -> Result<ServerResult, ProtocolError> {
+        let execution = self
+            .journal
+            .call(move |store| store.execute_with_disposition(&request, crate::now_ms()))
+            .await
+            .map_err(store_error)?;
+        if execution.disposition == CommandDisposition::Applied
+            && let CommandResult::EnvironmentBound {
+                session,
+                descendants,
+                ..
+            } = &execution.outcome.result
+        {
+            let mut changed = descendants.clone();
+            changed.push(session.id);
+            self.reevaluate_binding_blocks(changed)
+                .await
+                .map_err(store_error)?;
+            self.notify_agent_scheduler();
+        }
+        Ok(ServerResult::Command(Box::new(execution.outcome)))
+    }
 }
 
 /// The refusal for a chat whose snapshot cannot be used. It names the

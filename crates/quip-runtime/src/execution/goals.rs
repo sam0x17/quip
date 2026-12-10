@@ -256,6 +256,91 @@ impl Supervisor {
         self.refresh_goal_wake().await.map_err(runtime_error)
     }
 
+    /// Make work items of `sessions`' goals that a missing directory or an
+    /// unusable snapshot blocked ready again, with the controller's
+    /// authority, after the chats' binding changed. An item that still
+    /// cannot run blocks again at its next admission.
+    pub(super) async fn reevaluate_binding_blocks(
+        &mut self,
+        sessions: Vec<SessionId>,
+    ) -> StoreResult<()> {
+        let blobs = self.blobs.clone();
+        let changed = self
+            .journal
+            .call(move |store| {
+                let mut changed = false;
+                for session in sessions {
+                    let Some(record) = store.active_goal(session)? else {
+                        continue;
+                    };
+                    if record.checkpoint.attempt.is_some() {
+                        continue;
+                    }
+                    let mut goal = read_goal(&blobs, &record)?;
+                    let blocked: Vec<_> = goal
+                        .work()
+                        .values()
+                        .filter(|item| {
+                            matches!(
+                                &item.availability,
+                                WorkAvailability::Blocked {
+                                    reason: BlockReason::Dependency { dependency, .. },
+                                } if *dependency == DependencyId::WORKING_DIRECTORY
+                                    || *dependency == DependencyId::ENVIRONMENT
+                            )
+                        })
+                        .map(|item| (item.id, item.progress.clone()))
+                        .collect();
+                    if blocked.is_empty() {
+                        continue;
+                    }
+                    let now = crate::now_ms();
+                    let result = store.execute_goal_operation(
+                        &blobs,
+                        CommandId::new(),
+                        &(record.id, record.revision, "binding_changed"),
+                        now,
+                        |tx| {
+                            let mut current = tx.get_goal(record.id)?;
+                            if current.revision != record.revision {
+                                return Err(StoreError::Conflict(
+                                    "goal changed before re-evaluation".into(),
+                                ));
+                            }
+                            for (item, progress) in blocked {
+                                current = mutate(
+                                    tx,
+                                    &blobs,
+                                    &current,
+                                    &mut goal,
+                                    Authority::Controller,
+                                    GoalCommand::Observe {
+                                        item,
+                                        progress,
+                                        availability: WorkAvailability::Ready,
+                                    },
+                                    now,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    );
+                    match result {
+                        Ok(_) => changed = true,
+                        // A goal that changed meanwhile is admitted afresh.
+                        Err(StoreError::Conflict(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(changed)
+            })
+            .await?;
+        if changed {
+            self.refresh_goal_wake().await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn refresh_goal_wake(&mut self) -> StoreResult<()> {
         self.goal_wake_at = self.journal.call(|store| store.next_goal_wake()).await?;
         Ok(())
