@@ -301,8 +301,10 @@ relative entry starts at the config directory, not at the chat's working
 directory as `prompt_paths` does, and a leading `~` names the home directory.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
 NUL. The terminal does not apply either setting yet. Neither is written at its
-default. A build from before these keys refuses a file that sets one, so remove
-them before rolling back to one.
+default, but a `theme_paths = []` written by hand stays in the file, and saving
+it reports no change. A build from before these keys refuses a file that
+contains either key, even `theme_paths = []`, so remove them before rolling
+back to one.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.

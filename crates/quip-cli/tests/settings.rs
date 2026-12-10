@@ -307,6 +307,30 @@ fn a_stdin_document_saves_an_automatic_theme_for_the_terminal() {
     assert_eq!(store.load().unwrap().toml, before);
 }
 
+#[test]
+fn an_empty_theme_paths_list_written_by_hand_stays_and_reports_no_change() {
+    // Such a file still stops a build from before the key, so the rollback
+    // notes cannot rely on defaults never being written.
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    let document = initial
+        .toml
+        .replace("revision = 0\n", "revision = 0\ntheme_paths = []\n");
+    assert_ne!(document, initial.toml);
+    let saved = receipt(&cli(root.path(), &["update", "--stdin"], Some(&document)));
+    assert_eq!(saved["activation"], "none");
+    assert_eq!(saved["changes"], serde_json::json!([]));
+    let stored = store.load().unwrap();
+    assert!(stored.settings.theme_paths.is_empty());
+    assert!(
+        stored.toml.contains("\ntheme_paths = []\n"),
+        "{}",
+        stored.toml
+    );
+}
+
 fn receipt(output: &Output) -> serde_json::Value {
     success(output);
     serde_json::from_slice(&output.stdout).unwrap()
