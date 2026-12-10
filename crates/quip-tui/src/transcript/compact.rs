@@ -64,18 +64,33 @@ pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
     let Some(first) = calls.first() else {
         return;
     };
-    let target = first.target();
-    let mut row = if first.kind() == ToolKind::Write {
-        let created = first.summary.and_then(|summary| summary.created) == Some(true);
-        let mut row = Row::target(if created { "Created" } else { "Wrote" }, target);
+    // A message near its byte limit keeps a call's path but not its target,
+    // so the path names the file then; a call without either is counted.
+    let target = first.target().or_else(|| {
+        let path = &first.preview.detail;
+        (!path.is_empty()).then(|| path.clone())
+    });
+    let verb = match first.kind() {
+        ToolKind::Write if first.summary.and_then(|summary| summary.created) == Some(true) => {
+            "Created"
+        }
+        ToolKind::Write => "Wrote",
+        _ => "Edited",
+    };
+    let mut row = Row::target(verb, target);
+    if row.phrase.is_empty() {
+        row.phrase = vec![
+            Phrase::text(&format!("{verb} ")),
+            Phrase::count(1),
+            Phrase::text(" file"),
+        ];
+    }
+    if first.kind() == ToolKind::Write {
         row.lines = first
             .summary
             .and_then(|summary| summary.lines)
             .map(|lines| plural(lines, "line", "lines"));
-        row
-    } else {
-        Row::target("Edited", target)
-    };
+    }
     if first.kind() == ToolKind::Edit {
         let stats: Option<Vec<_>> = calls
             .iter()

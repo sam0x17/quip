@@ -714,6 +714,110 @@ fn edits_of_one_path_merge_reads_count_paths_and_notices_end_runs() {
     );
 }
 
+/// A change row always has its verb and names its file: by its path when a
+/// message near its byte limit kept the path but dropped the target, and by
+/// a count when the call has no path at all.
+#[test]
+fn change_rows_without_a_target_name_the_path_or_count_the_file() {
+    let path = format!("crates/{}src/lib.rs", "nested/".repeat(14));
+    let body = "x".repeat(9 * 1024);
+    let edits: Vec<_> = (0..20)
+        .map(|index| {
+            call(
+                &format!("e{index}"),
+                "edit",
+                serde_json::json!({
+                    "path": path,
+                    "edits": [{"oldText": body, "newText": format!("{body}{index}")}],
+                }),
+            )
+        })
+        .collect();
+    let mut chat = Chat::default();
+    chat.user("Many.").assistant(edits);
+    for index in 0..20 {
+        let id = format!("e{index}");
+        chat.result(&id, "ok", false).fact(ToolSummary {
+            diff: Some(DiffStat {
+                added: 1,
+                removed: 1,
+                hunks: 1,
+            }),
+            ..summary(&id, "edit")
+        });
+    }
+    chat.assistant(vec![
+        call("n1", "edit", serde_json::json!({"edits": []})),
+        call("n2", "write", serde_json::json!({"content": "a\nb\n"})),
+    ])
+    .result("n1", "ok", false)
+    .result("n2", "ok", false)
+    .fact(ToolSummary {
+        diff: Some(DiffStat {
+            added: 2,
+            removed: 0,
+            hunks: 1,
+        }),
+        ..summary("n1", "edit")
+    })
+    .fact(ToolSummary {
+        lines: Some(2),
+        ..summary("n2", "write")
+    });
+    let mut transcript = chat.transcript(Appearance::default());
+    fn previews(transcript: &mut Transcript) -> Vec<&mut ToolPreview> {
+        transcript
+            .entries
+            .iter_mut()
+            .flat_map(|entry| entry.sections.iter_mut())
+            .filter_map(|section| match &mut section.kind {
+                Kind::Tool(preview) if section.title == "edit" => Some(preview),
+                _ => None,
+            })
+            .collect()
+    }
+    // The message's byte limit left its last calls without a path; the
+    // later edit never had one.
+    let bare = previews(&mut transcript)
+        .iter()
+        .filter(|preview| preview.target.is_none() && preview.detail.is_empty())
+        .count()
+        - 1;
+    assert!(bare > 1 && bare < 20, "{bare} calls without a path");
+    let rows = shown(&mut transcript, 200, "Many.");
+    assert!(
+        rows[1..].iter().all(|row| row.starts_with(" Edited ")
+            || row.starts_with(" Wrote ")
+            || row.contains("[Preview truncated")),
+        "{rows:#?}"
+    );
+    let counted = rows
+        .iter()
+        .filter(|row| *row == " Edited 1 file (+1 -1)")
+        .count();
+    assert_eq!(counted, bare, "{rows:#?}");
+    assert!(rows.contains(&" Edited 1 file (+2 -0)".into()), "{rows:#?}");
+    assert!(
+        rows.contains(&" Wrote 1 file (2 lines)".into()),
+        "{rows:#?}"
+    );
+
+    // The limit can also drop a call's target and keep its path, which is
+    // checked first, as for the calls before those: the path names them.
+    for preview in previews(&mut transcript) {
+        preview.target = None;
+    }
+    transcript.cached_width = None;
+    let named = 20 - bare;
+    assert!(
+        shown(&mut transcript, 200, "Many.").contains(&format!(
+            " Edited {path} (+{named} -{named}, {named} edits)"
+        )),
+        "{:#?}",
+        shown(&mut transcript, 200, "Many.")
+    );
+}
+
 /// Ctrl+O shows every call in Pi's expanded box, as it did before rows.
 #[test]
 fn ctrl_o_shows_every_call_as_a_box() {
