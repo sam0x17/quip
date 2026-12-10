@@ -5,6 +5,11 @@
 //! prepared nodes; for an export, the branch from its latest checkpoint. A
 //! genuine prompt is a `Message{User}` node; notices, goal auto-continues,
 //! branch summaries, synthetic results and mail are not.
+//!
+//! Long text stored as a `TextBlob` appears by its preview; [`Prompt`] keeps
+//! the full size so a copy can be costed and loaded in full. Thinking stays
+//! thinking whether it is inline or a blob. Agent mail, user shell commands
+//! and interrupted replies become notes.
 
 use crate::context::notices::{IMPORT_BOUNDARY_KIND, split_import_notices};
 use quip_types::*;
@@ -49,8 +54,15 @@ pub struct Turn {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
+    /// The request's text, with blob-stored parts as their previews.
     pub text: String,
     pub images: u32,
+    /// The byte length of the full text, blob bodies included.
+    pub bytes: u64,
+    /// Part of the text is stored in a blob beyond its preview.
+    pub truncated: bool,
+    /// The prompt's node in the path the conversation was built from.
+    pub node: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +153,7 @@ impl Conversation {
             match &node.payload {
                 NodePayload::Message(message) => match message.role {
                     Role::User => {
+                        let (bytes, truncated) = full_size(&message.content);
                         turn.prompt = Some(Prompt {
                             text: text_of(&message.content),
                             images: message
@@ -148,14 +161,20 @@ impl Conversation {
                                 .iter()
                                 .filter(|block| matches!(block, ContentBlock::Image { .. }))
                                 .count() as u32,
+                            bytes,
+                            truncated,
+                            node: index,
                         })
                     }
                     Role::Assistant => {
                         for block in &message.content {
                             match block {
-                                ContentBlock::Thinking { text } => {
-                                    turn.items.push(Item::Thinking { text: text.clone() })
-                                }
+                                ContentBlock::Thinking { text }
+                                | ContentBlock::TextBlob {
+                                    preview: text,
+                                    kind: TextBlobKind::Thinking,
+                                    ..
+                                } => turn.items.push(Item::Thinking { text: text.clone() }),
                                 ContentBlock::ToolCall {
                                     call_id,
                                     name,
@@ -199,6 +218,22 @@ impl Conversation {
                 NodePayload::BranchSummary { summary, .. } => turn.items.push(Item::Note {
                     text: summary.clone(),
                 }),
+                NodePayload::AgentMail { items } => {
+                    for item in items {
+                        let mail = &item.item.mail;
+                        turn.items.push(Item::Note {
+                            text: format!("[message from agent {}] {}", mail.from, mail.body),
+                        });
+                    }
+                }
+                NodePayload::UserShell(shell) if !shell.exclude_from_context => {
+                    turn.items.push(Item::Note {
+                        text: format!("[user shell command] $ {}\n{}", shell.command, shell.output),
+                    })
+                }
+                NodePayload::InterruptedAssistant { reason, .. } => turn.items.push(Item::Note {
+                    text: format!("[assistant reply interrupted: {reason}]"),
+                }),
                 _ => {}
             }
         }
@@ -237,6 +272,30 @@ fn push_assistant(items: &mut Vec<Item>, text: String) {
     }
 }
 
+/// The byte length of the text [`text_of`] would give if blob bodies were
+/// loaded, and whether any is longer than its preview.
+pub fn full_size(content: &[ContentBlock]) -> (u64, bool) {
+    let mut bytes = 0_u64;
+    let mut parts = 0_u64;
+    let mut truncated = false;
+    for block in content {
+        let length = match block {
+            ContentBlock::Text { text } => text.len() as u64,
+            ContentBlock::TextBlob {
+                source, preview, ..
+            } => {
+                truncated |= source.byte_length > preview.len() as u64;
+                source.byte_length.max(preview.len() as u64)
+            }
+            ContentBlock::Resource { description, .. } => description.len() as u64,
+            _ => continue,
+        };
+        bytes = bytes.saturating_add(length);
+        parts += 1;
+    }
+    (bytes.saturating_add(parts.saturating_sub(1)), truncated)
+}
+
 /// The text a model would read from content blocks; blobs show their
 /// preview or description.
 pub fn text_of(content: &[ContentBlock]) -> String {
@@ -250,4 +309,137 @@ pub fn text_of(content: &[ContentBlock]) -> String {
         }
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(payload: NodePayload) -> ConversationNode {
+        ConversationNode {
+            id: NodeId::new(),
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent: None,
+            payload,
+            created_at: 1,
+        }
+    }
+
+    fn blob(bytes: u64) -> BlobRef {
+        BlobRef {
+            sha256: "ab".repeat(32),
+            byte_length: bytes,
+            media_type: "text/plain".into(),
+        }
+    }
+
+    #[test]
+    fn long_thinking_stays_thinking_and_long_text_is_measured_in_full() {
+        let reply = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::TextBlob {
+                    source: blob(34_000),
+                    preview: "Private reasoning".into(),
+                    kind: TextBlobKind::Thinking,
+                },
+                ContentBlock::text("The reply."),
+            ],
+            tool_call_id: None,
+            model: None,
+            usage: None,
+        };
+        let request = Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::text("Read this:"),
+                ContentBlock::TextBlob {
+                    source: blob(30_004),
+                    preview: "head of the paste".into(),
+                    kind: TextBlobKind::Text,
+                },
+            ],
+            tool_call_id: None,
+            model: None,
+            usage: None,
+        };
+        let conversation = Conversation::from_nodes(&[
+            node(NodePayload::Message(request)),
+            node(NodePayload::Message(reply)),
+        ]);
+        let turn = &conversation.turns[0];
+        assert_eq!(
+            turn.items,
+            [
+                Item::Thinking {
+                    text: "Private reasoning".into()
+                },
+                Item::Assistant {
+                    text: "The reply.".into()
+                },
+            ]
+        );
+        assert_eq!(turn.final_text(), Some("The reply."));
+        let prompt = turn.prompt.as_ref().unwrap();
+        assert_eq!(prompt.text, "Read this:\nhead of the paste");
+        assert!(prompt.truncated);
+        assert_eq!(prompt.bytes, 10 + 1 + 30_004);
+        assert_eq!(prompt.node, 0);
+    }
+
+    #[test]
+    fn mail_shell_commands_and_interrupted_replies_become_notes() {
+        let mail = AgentInboxItem {
+            item: MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id: MailId::new(),
+                    from: SessionId::new(),
+                    to: SessionId::new(),
+                    reply_to: None,
+                    kind: MailKind::Update,
+                    body: "Tests pass on my side.".into(),
+                    attachments: Vec::new(),
+                },
+            },
+            context: None,
+        };
+        let shell = |exclude| UserShellResult {
+            command: "ls".into(),
+            output: "Cargo.toml".into(),
+            exit_code: Some(0),
+            cancelled: false,
+            exclude_from_context: exclude,
+            truncated: false,
+        };
+        let conversation = Conversation::from_nodes(&[
+            node(NodePayload::Message(Message::text(Role::User, "Go."))),
+            node(NodePayload::AgentMail { items: vec![mail] }),
+            node(NodePayload::UserShell(shell(false))),
+            node(NodePayload::UserShell(shell(true))),
+            node(NodePayload::InterruptedAssistant {
+                run_id: RunId::new(),
+                content: vec![ContentBlock::text("Partial")],
+                model: None,
+                usage: None,
+                reason: "cancelled".into(),
+                partial_response: Value::Null,
+            }),
+        ]);
+        let notes: Vec<&str> = conversation.turns[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Note { text } => text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[0].starts_with("[message from agent "));
+        assert!(notes[0].ends_with("] Tests pass on my side."));
+        assert_eq!(notes[1], "[user shell command] $ ls\nCargo.toml");
+        assert_eq!(notes[2], "[assistant reply interrupted: cancelled]");
+        assert_eq!(conversation.turns.len(), 1);
+    }
 }
