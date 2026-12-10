@@ -225,7 +225,8 @@ async fn receipt(
 /// `changes` gives each changed key's class in this build, and `activation`
 /// when the slowest change applies, or `none`. A running daemon from before
 /// live settings reads `next_turn` settings only when it starts, so the
-/// receipt asks the daemon before it says `next_turn`.
+/// receipt asks the daemon before it says `next_turn`. `notes`, present only
+/// when it has any, says what a change needs before it can take effect.
 async fn receipt_json(
     paths: &RuntimePaths,
     before: &Settings,
@@ -240,11 +241,33 @@ async fn receipt_json(
     {
         activation = ApplyClass::DaemonStart.label();
     }
-    Ok(serde_json::json!({
+    let mut receipt = serde_json::json!({
         "desired_stamp": snapshot.stamp,
         "activation": activation,
         "changes": changes,
-    }))
+    });
+    let notes = receipt_notes(before, &snapshot.settings);
+    if !notes.is_empty() {
+        receipt["notes"] = notes.into();
+    }
+    Ok(receipt)
+}
+
+/// The daemon starts a browser only from `lightpanda_executable`, so the
+/// Lightpanda switch has no tools to turn on without one. `/settings`
+/// refuses to turn it on then; a receipt says so when a save turns it on,
+/// or removes the executable while it is on.
+const LIGHTPANDA_WITHOUT_EXECUTABLE: &str = "Lightpanda is on, but no lightpanda_executable is set, so the daemon offers no browser tools. Run quip setup, which installs Lightpanda while the switch is on, or set lightpanda_executable; either takes effect when the daemon next starts.";
+
+fn receipt_notes(before: &Settings, after: &Settings) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if after.lightpanda
+        && after.lightpanda_executable.is_none()
+        && (!before.lightpanda || before.lightpanda_executable.is_some())
+    {
+        notes.push(LIGHTPANDA_WITHOUT_EXECUTABLE);
+    }
+    notes
 }
 
 /// The running daemon's lifecycle status, or `None` when no daemon answers

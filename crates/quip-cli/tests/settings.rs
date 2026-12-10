@@ -304,6 +304,40 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
     assert!(!saved.settings.lightpanda);
 
+    // The daemon starts a browser only from an executable, so turning the
+    // switch on without one says what it needs, as /settings does. Other
+    // receipts have no notes.
+    assert!(browser.get("notes").is_none(), "{browser}");
+    let on = receipt(&cli(root.path(), &["set", "lightpanda", "true"], None));
+    assert_eq!(on["activation"], "immediate");
+    let notes = on["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{on}");
+    let note = notes[0].as_str().unwrap().to_owned();
+    assert!(
+        note.contains("no lightpanda_executable") && note.contains("quip setup"),
+        "{note}"
+    );
+    success(&cli(root.path(), &["set", "lightpanda", "false"], None));
+    let executable = receipt(&cli(
+        root.path(),
+        &[
+            "set",
+            "lightpanda_executable",
+            "/opt/lightpanda/bin/lightpanda",
+        ],
+        None,
+    ));
+    assert!(executable.get("notes").is_none(), "{executable}");
+    let on = receipt(&cli(root.path(), &["set", "lightpanda", "true"], None));
+    assert!(on.get("notes").is_none(), "{on}");
+    let removed = receipt(&cli(
+        root.path(),
+        &["set", "lightpanda_executable", "--unset"],
+        None,
+    ));
+    assert_eq!(removed["activation"], "next_daemon_start");
+    assert_eq!(removed["notes"], serde_json::json!([note]), "{removed}");
+
     let unset = receipt(&cli(root.path(), &["set", "ui.tui_mode", "--unset"], None));
     assert_eq!(unset["changes"][0]["path"], "ui.tui_mode");
     assert_eq!(

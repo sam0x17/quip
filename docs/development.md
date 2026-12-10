@@ -178,7 +178,12 @@ Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
 `{path, class}` for every changed key. Turning off the shell alone, for
 example, reads `"activation": "immediate"` with the change
-`{"path": "agents.permissions.shell", "class": "immediate"}`. The classes are
+`{"path": "agents.permissions.shell", "class": "immediate"}`. A receipt also
+has `notes` when a change needs more before it takes effect: the daemon starts
+a browser only from `lightpanda_executable`, so turning `lightpanda` on, or
+removing the executable while it is on, gives no browser tools until one is
+set, which `quip setup` does while the switch is on. `/settings` refuses to
+turn it on without one. The classes are
 this build's. A running daemon from before live settings reads `next_turn`
 settings only when it starts, so with such a daemon `activation` is
 `next_daemon_start` instead of `next_turn`. `settings show --json` prints the saved
