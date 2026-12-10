@@ -9,6 +9,7 @@ mod load;
 mod placement;
 #[cfg(test)]
 mod tests;
+mod vram;
 
 pub use placement::WeightPlacement;
 
@@ -61,13 +62,35 @@ pub struct LlamaConfig {
     /// Where full GPU offload puts the weights, for the post-load placement
     /// check. The CPU-only fixture profile skips the check.
     pub placement: WeightPlacement,
+    /// The backend build, part of the key for the worker VRAM records.
+    pub backend: String,
     /// An existing, empty, owner-only directory for this generation.
     pub working_directory: PathBuf,
 }
 
 type LlamaGpuCheck = Arc<dyn Fn(u32) -> Result<(), String> + Send + Sync>;
 type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
-type GpuFree = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+/// Reads the host and GPU for a router process ID.
+type GpuRead = Arc<dyn Fn(u32) -> Result<gpu::GpuState, String> + Send + Sync>;
+
+/// The GPU that full offload uses.
+#[derive(Clone)]
+struct GpuDevice {
+    uuid: String,
+    driver: String,
+    read: GpuRead,
+}
+
+/// A staged generation, ready to start.
+struct Prepared {
+    command: Command,
+    api_key: String,
+    /// The engine lease directory, which holds the VRAM records.
+    lease_directory: PathBuf,
+    /// Identifies the launch apart from its context size, for the VRAM
+    /// records.
+    preset_digest: String,
+}
 
 /// Check the Linux CUDA profile before downloads or model setup. This performs
 /// only a bounded nvidia-smi query and never creates a CUDA context.
@@ -219,25 +242,32 @@ impl LlamaEngine {
         let gpu = tokio::task::spawn_blocking(gpu::NvidiaGpu::select)
             .await
             .map_err(|_| LlamaError::GpuUnavailable)??;
-        let device = gpu.uuid().to_owned();
         let gpu = Arc::new(gpu);
-        let admission = gpu.clone();
+        let (admission, reader) = (gpu.clone(), gpu.clone());
+        let device = GpuDevice {
+            uuid: gpu.uuid().to_owned(),
+            driver: gpu.driver().to_owned(),
+            read: Arc::new(move |pid| reader.state(pid)),
+        };
         Self::launch(
             config,
-            Some(&device),
+            Some(device),
             Arc::new(move |pid| admission.admit(pid)),
-            Some(Arc::new(move || gpu.free_memory_mib())),
         )
         .await
     }
 
     async fn launch(
         config: LlamaConfig,
-        device: Option<&str>,
+        device: Option<GpuDevice>,
         check_gpu: LlamaGpuCheck,
-        gpu_free: Option<GpuFree>,
     ) -> Result<Self, LlamaError> {
-        let (mut command, api_key) = config.prepare(device)?;
+        let Prepared {
+            mut command,
+            api_key,
+            lease_directory,
+            preset_digest,
+        } = config.prepare(device.as_ref())?;
         let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = match reservation.local_addr()? {
             std::net::SocketAddr::V4(address) => address,
@@ -264,16 +294,23 @@ impl LlamaEngine {
         };
         // Only GPU offload is checked for placement; the CPU profile holds
         // everything in host memory by design.
-        let reports = device.map(|_| placement::MemoryReports::new());
-        let placement = reports
-            .clone()
-            .map(|reports| placement::PlacementCheck::new(config.placement, reports));
+        let reports = device.as_ref().map(|_| placement::MemoryReports::new());
+        let offload = device
+            .zip(reports.clone())
+            .map(|(device, reports)| load::Offload {
+                placement: placement::PlacementCheck::new(config.placement, reports),
+                gpu: device.read,
+                expected: vram::ExpectedVram::open(
+                    &lease_directory,
+                    preset_digest,
+                    config.context_tokens,
+                ),
+            });
         let loader = load::Loader::new(
             router(),
             pid,
             config.context_tokens,
-            placement,
-            gpu_free,
+            offload,
             load::LOAD_TIMING,
         );
         let mut engine = Self {
@@ -470,7 +507,7 @@ impl Drop for LlamaEngine {
 }
 
 impl LlamaConfig {
-    fn prepare(&self, device: Option<&str>) -> Result<(Command, String), LlamaError> {
+    fn prepare(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
         if self.model_id.is_empty()
             || self.model_id.len() > 96
             || !self
@@ -530,9 +567,13 @@ impl LlamaConfig {
         let parent = weights.parent().ok_or(LlamaError::Invalid(
             "llama.cpp weights need a parent directory",
         ))?;
-        let lease = engine_lease(root.parent().ok_or(LlamaError::Invalid(
-            "llama.cpp needs a stable generation parent",
-        ))?)?;
+        let lease_directory = root
+            .parent()
+            .ok_or(LlamaError::Invalid(
+                "llama.cpp needs a stable generation parent",
+            ))?
+            .to_owned();
+        let lease = engine_lease(&lease_directory)?;
 
         symlink(parent, root.join("weights"))?;
         symlink(projector, root.join("projector.gguf"))?;
@@ -547,13 +588,27 @@ impl LlamaConfig {
         };
         // Sleep keeps the child process and its CUDA context resident. Quip's
         // idle controller unloads the model through the router instead.
-        let preset = format!(
-            "version = 1\n[{}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n\
-             ctx-size = {}\npredict = {}\nsleep-idle-seconds = -1\n\
-             lazy-mode = auto\nspec-type = none\n{compute}",
-            self.model_id, self.context_tokens, self.output_tokens,
+        let model = format!(
+            "version = 1\n[{}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n",
+            self.model_id
         );
+        let limits = format!(
+            "ctx-size = {}\npredict = {}\n",
+            self.context_tokens, self.output_tokens
+        );
+        let runtime =
+            format!("sleep-idle-seconds = -1\nlazy-mode = auto\nspec-type = none\n{compute}");
+        let preset = format!("{model}{limits}{runtime}");
         private_file(&root.join("models.ini"))?.write_all(preset.as_bytes())?;
+        let preset_digest = vram::digest(&[
+            "quip-llama-preset-v1",
+            &self.backend,
+            device.map_or("cpu", |device| &device.uuid),
+            device.map_or("", |device| &device.driver),
+            &model,
+            &runtime,
+            &ROUTER_ARGUMENTS.join(" "),
+        ]);
         let mut entropy = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
         let key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -565,22 +620,7 @@ impl LlamaConfig {
         // worker, so a request after a worker exits is refused instead of
         // loading a model whose placement nobody checked.
         command
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--models-preset",
-                "models.ini",
-                "--no-models-autoload",
-                "--models-max",
-                "1",
-                "--parallel",
-                "1",
-                "--metrics",
-                "--offline",
-                "--no-webui",
-                "--cache-ram",
-                "0",
-            ])
+            .args(ROUTER_ARGUMENTS)
             .current_dir(&root)
             .env_clear()
             .env("HOME", &root)
@@ -588,16 +628,42 @@ impl LlamaConfig {
             .env("LLAMA_CACHE", root.join("cache"))
             .env("LD_LIBRARY_PATH", libraries)
             .env("LLAMA_ARG_API_KEY_FILE", root.join("api-key"))
-            .env("CUDA_VISIBLE_DEVICES", device.unwrap_or_default())
+            .env(
+                "CUDA_VISIBLE_DEVICES",
+                device.map_or("", |device| &device.uuid),
+            )
             .stdin(Stdio::from(lease))
             // Worker errors can echo a chat payload. Ephemeral sessions share this router.
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
-        Ok((command, key))
+        Ok(Prepared {
+            command,
+            api_key: key,
+            lease_directory,
+            preset_digest,
+        })
     }
 }
+
+/// Router options before `--port`.
+const ROUTER_ARGUMENTS: [&str; 14] = [
+    "--host",
+    "127.0.0.1",
+    "--models-preset",
+    "models.ini",
+    "--no-models-autoload",
+    "--models-max",
+    "1",
+    "--parallel",
+    "1",
+    "--metrics",
+    "--offline",
+    "--no-webui",
+    "--cache-ram",
+    "0",
+];
 
 fn private_directory(path: &Path) -> Result<(), LlamaError> {
     let meta = path.metadata()?;

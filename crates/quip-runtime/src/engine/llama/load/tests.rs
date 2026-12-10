@@ -2,14 +2,18 @@ use super::*;
 use crate::engine::llama::{
     LlamaGate,
     fake_router::{
-        FakeProc, FakeRouter, LoadScript, MODEL, ProgressScript, ROUTER_PID, alive,
-        full_offload_memory, memory,
+        FREE_AFTER_MIB, FakeProc, FakeRouter, LoadScript, MODEL, ProgressScript, ROUTER_PID,
+        WORKER_MIB, alive, full_offload_memory, memory,
     },
+    gpu::ComputeApp,
     idle,
     placement::{Evidence, MemoryReports, SseTask, WeightPlacement, watch_memory_reports},
 };
 use quip_agent::executor::InferenceGate;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::{Arc, atomic::AtomicBool},
+};
 use tokio::sync::RwLock;
 
 const EXPECTED: WeightPlacement = WeightPlacement {
@@ -31,23 +35,33 @@ fn timing() -> LoadTiming {
     }
 }
 
+const PRESET: &str = "preset-digest";
+
+/// A private directory for the fake `/proc` tree and the VRAM records.
+fn private_temp() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 /// A dispatch gate over the fake router, with GPU admission always granted.
 struct Harness {
     fake: FakeRouter,
     gate: LlamaGate,
-    _proc: Option<tempfile::TempDir>,
+    _directories: Vec<tempfile::TempDir>,
     _reports: Option<SseTask>,
 }
 
 impl Harness {
     async fn cpu() -> Self {
         let fake = FakeRouter::start().await;
-        let loader = Loader::new(fake.router(true), ROUTER_PID, CONTEXT, None, None, timing());
-        Self::with_loader(fake, loader, None, None)
+        let loader = Loader::new(fake.router(true), ROUTER_PID, CONTEXT, None, timing());
+        Self::with_loader(fake, loader, Vec::new(), None)
     }
 
-    /// GPU offload with the placement check, a fake `/proc` and the event
-    /// stream reader.
+    /// GPU offload with the placement check, a fake `/proc` and GPU, and the
+    /// event stream reader.
     async fn gpu(rss_file_kib: u64, memory: Option<serde_json::Value>) -> Self {
         Self::gpu_with(rss_file_kib, memory, timing()).await
     }
@@ -57,8 +71,18 @@ impl Harness {
         memory: Option<serde_json::Value>,
         timing: LoadTiming,
     ) -> Self {
+        Self::gpu_recorded(rss_file_kib, memory, timing, private_temp()).await
+    }
+
+    /// GPU offload whose VRAM records live in `records`.
+    async fn gpu_recorded(
+        rss_file_kib: u64,
+        memory: Option<serde_json::Value>,
+        timing: LoadTiming,
+        records: tempfile::TempDir,
+    ) -> Self {
         let fake = FakeRouter::start().await;
-        let proc = tempfile::tempdir().unwrap();
+        let proc = private_temp();
         fake.with(|state| {
             state.proc = Some(FakeProc {
                 root: proc.path().to_owned(),
@@ -70,21 +94,25 @@ impl Harness {
         let task = watch_memory_reports(fake.router(true), reports.clone());
         let placement = PlacementCheck::new(EXPECTED, reports)
             .with_proc_root(proc.path().to_owned(), Duration::from_millis(500));
+        let offload = Offload {
+            placement,
+            gpu: fake.gpu_read(),
+            expected: ExpectedVram::open(records.path(), PRESET.into(), CONTEXT),
+        };
         let loader = Loader::new(
             fake.router(true),
             ROUTER_PID,
             CONTEXT,
-            Some(placement),
-            Some(Arc::new(|| Some(1_162))),
+            Some(offload),
             timing,
         );
-        Self::with_loader(fake, loader, Some(proc), Some(task))
+        Self::with_loader(fake, loader, vec![proc, records], Some(task))
     }
 
     fn with_loader(
         fake: FakeRouter,
         loader: Loader,
-        proc: Option<tempfile::TempDir>,
+        directories: Vec<tempfile::TempDir>,
         reports: Option<SseTask>,
     ) -> Self {
         let gate = LlamaGate {
@@ -99,7 +127,7 @@ impl Harness {
         Self {
             fake,
             gate,
-            _proc: proc,
+            _directories: directories,
             _reports: reports,
         }
     }
@@ -107,6 +135,11 @@ impl Harness {
     async fn dispatch(&self) -> Result<(), String> {
         let _lease = self.gate.acquire()?;
         self.gate.check_dispatch().await
+    }
+
+    /// The last full load the loader has recorded.
+    fn recorded(&self) -> Option<FullLoad> {
+        self.gate.loader.offload.as_ref()?.expected.last()
     }
 }
 
@@ -163,12 +196,15 @@ async fn a_worker_that_exits_after_dispatch_is_not_reloaded_by_a_request() {
 #[tokio::test]
 async fn a_failed_load_blocks_dispatch_with_the_exit_code() {
     let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
-    harness.fake.with(|state| state.load = LoadScript::Fail(1));
+    harness.fake.with(|state| {
+        state.load = LoadScript::Fail(1);
+        state.gpu.non_compute_mib = 2_048;
+    });
     let error = harness.dispatch().await.unwrap_err();
     assert_eq!(
         error,
         "model name=local-qwen4 failed to load: its llama.cpp worker exited with code 1; \
-         the GPU had 1,162 MiB free. The weights and the 184,320-token context must fit in \
+         the GPU had 22,018 MiB free. The weights and the 184,320-token context must fit in \
          free GPU memory; free GPU memory or lower context_tokens"
     );
     assert_eq!(harness.fake.load_requests(), 1);
@@ -211,8 +247,8 @@ async fn a_load_without_progress_is_unloaded_after_the_stall_timeout() {
         ..timing()
     };
     // Without GPU offload there is no event stream, so no progress either.
-    let loader = Loader::new(fake.router(true), ROUTER_PID, CONTEXT, None, None, timing);
-    let harness = Harness::with_loader(fake, loader, None, None);
+    let loader = Loader::new(fake.router(true), ROUTER_PID, CONTEXT, None, timing);
+    let harness = Harness::with_loader(fake, loader, Vec::new(), None);
     assert_eq!(
         harness.dispatch().await.unwrap_err(),
         "llama.cpp reported no progress loading local-qwen4 for 1 seconds"
@@ -328,14 +364,7 @@ async fn a_load_that_ends_without_a_failure_is_interrupted() {
 #[tokio::test]
 async fn an_unowned_listener_gets_no_load_request() {
     let fake = FakeRouter::start().await;
-    let loader = Loader::new(
-        fake.router(false),
-        ROUTER_PID,
-        CONTEXT,
-        None,
-        None,
-        timing(),
-    );
+    let loader = Loader::new(fake.router(false), ROUTER_PID, CONTEXT, None, timing());
     assert_eq!(
         loader.ensure_loaded().await,
         Err(LoadError::ListenerUnavailable)
@@ -460,4 +489,80 @@ async fn a_report_from_an_earlier_load_never_verifies_a_new_one() {
     });
     harness.dispatch().await.unwrap();
     assert_eq!(harness.fake.load_requests(), 2);
+}
+
+#[tokio::test]
+async fn a_full_load_records_the_workers_vram() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    assert_eq!(harness.recorded(), None);
+    harness.dispatch().await.unwrap();
+    assert_eq!(
+        harness.recorded(),
+        Some(FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: FREE_AFTER_MIB,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_full_load_beside_another_compute_job_records_nothing() {
+    let harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    harness.fake.with(|state| {
+        state.gpu.idle_free_mib += 600;
+        state.gpu.foreign = vec![ComputeApp {
+            pid: 48_213,
+            name: Some("python3".into()),
+            used_mib: Some(600),
+        }];
+    });
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.recorded(), None);
+}
+
+/// A loader whose records hold the 184,320-token full load.
+async fn recorded_harness(memory: Option<serde_json::Value>) -> Harness {
+    let records = private_temp();
+    ExpectedVram::open(records.path(), PRESET.into(), CONTEXT)
+        .record(FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: FREE_AFTER_MIB,
+        })
+        .await;
+    Harness::gpu_recorded(FULL_RSS_KIB, memory, timing(), records).await
+}
+
+#[tokio::test]
+async fn a_worker_below_the_recorded_vram_is_unloaded_as_spilled() {
+    // The file-backed RSS looks full and the router sent no memory report,
+    // but the worker sits on a plateau below the last full load.
+    for memory in [None, Some(full_offload_memory())] {
+        let harness = recorded_harness(memory).await;
+        harness
+            .fake
+            .with(|state| state.gpu.worker_mib = Some(21_300));
+        let (error, worker) = spilled(&harness).await;
+        assert_eq!(
+            error,
+            "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
+             worker holds 21,300 MiB of GPU memory; the last full load of this context held \
+             22,944 MiB, and a full load holds at least 22,256 MiB), so Quip unloaded it. The \
+             weights and the 184,320-token context must fit in free GPU memory; free GPU \
+             memory or lower context_tokens"
+        );
+        assert_unloaded(&harness, worker).await;
+        // A spilled load never replaces the record.
+        assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_within_the_recorded_vram_is_verified_and_recorded_again() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness
+        .fake
+        .with(|state| state.gpu.worker_mib = Some(WORKER_MIB - 100));
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB - 100);
 }

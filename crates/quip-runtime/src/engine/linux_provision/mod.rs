@@ -163,6 +163,11 @@ fn receipt_name() -> String {
     format!("ready-{}.json", Pins::identity())
 }
 
+/// Identifies the pinned llama.cpp and CUDA build.
+pub fn environment_identity() -> String {
+    Pins::identity()
+}
+
 /// Locate a published generation without downloading anything. Check its files'
 /// identities and timestamps against the post-verification receipt.
 pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError> {

@@ -11,8 +11,10 @@
 mod tests;
 
 use super::{
-    GpuFree, LlamaError, ModelState, Router,
-    placement::{Mark, PlacementCheck, Verdict, Worker, classify},
+    GpuRead, LlamaError, ModelState, Router,
+    gpu::GpuState,
+    placement::{Mark, PlacementCheck, Verdict, Worker, WorkerVram, classify},
+    vram::{ExpectedVram, FullLoad},
 };
 use crate::capacity::grouped;
 use std::time::Duration;
@@ -80,15 +82,23 @@ pub(super) enum LoadError {
     Placement { verdict: Verdict, message: String },
 }
 
+/// What full GPU offload checks around each load.
+pub(super) struct Offload {
+    pub placement: PlacementCheck,
+    /// Reads the host and GPU without creating a CUDA context.
+    pub gpu: GpuRead,
+    /// The last full load of this preset and context.
+    pub expected: ExpectedVram,
+}
+
 pub(super) struct Loader {
     router: Router,
     /// The router's process ID; its only child is the model's worker.
     router_pid: u32,
     context_tokens: u32,
-    /// Placement is checked only with GPU offload.
-    placement: Option<PlacementCheck>,
-    /// Reads free GPU memory for a failed load's message.
-    gpu_free: Option<GpuFree>,
+    /// Only GPU offload is checked; the CPU profile holds everything in host
+    /// memory by design.
+    offload: Option<Offload>,
     timing: LoadTiming,
     /// The worker last classified as fully offloaded. Holding the lock also
     /// serializes dispatch checks.
@@ -100,16 +110,14 @@ impl Loader {
         router: Router,
         router_pid: u32,
         context_tokens: u32,
-        placement: Option<PlacementCheck>,
-        gpu_free: Option<GpuFree>,
+        offload: Option<Offload>,
         timing: LoadTiming,
     ) -> Self {
         Self {
             router,
             router_pid,
             context_tokens,
-            placement,
-            gpu_free,
+            offload,
             timing,
             verified: Mutex::new(None),
         }
@@ -119,12 +127,25 @@ impl Loader {
         self.router.model_id.clone()
     }
 
+    fn placement(&self) -> Option<&PlacementCheck> {
+        self.offload.as_ref().map(|offload| &offload.placement)
+    }
+
     /// Loading progress reported on the router's event stream, or nothing
     /// without GPU offload.
     fn progress(&self) -> u64 {
-        self.placement
-            .as_ref()
-            .map_or(0, PlacementCheck::load_progress)
+        self.placement().map_or(0, PlacementCheck::load_progress)
+    }
+
+    /// One reading of the host and GPU, or `None` without GPU offload or
+    /// when the reading fails.
+    async fn gpu_state(&self) -> Option<GpuState> {
+        let read = self.offload.as_ref()?.gpu.clone();
+        let router = self.router_pid;
+        tokio::task::spawn_blocking(move || read(router))
+            .await
+            .ok()?
+            .ok()
     }
 
     /// Make sure the model is loaded with verified placement. A model that is
@@ -186,7 +207,7 @@ impl Loader {
                     }
                     requests += 1;
                     *verified = None;
-                    if let Some(placement) = &self.placement {
+                    if let Some(placement) = self.placement() {
                         mark = Some(placement.mark().await);
                     }
                     match self.request_load().await? {
@@ -246,9 +267,10 @@ impl Loader {
         verified: &mut Option<Worker>,
         mark: Option<Mark>,
     ) -> Result<(), LoadError> {
-        let Some(placement) = &self.placement else {
+        let Some(offload) = &self.offload else {
             return Ok(());
         };
+        let placement = &offload.placement;
         let worker = placement.worker(self.router_pid).await;
         if worker.is_some() && *verified == worker {
             return Ok(());
@@ -263,9 +285,34 @@ impl Loader {
             Some(worker) => placement.rss_file(worker).await,
             None => None,
         };
-        let verdict = classify(placement.expected(), report, resident);
+        let gpu = self.gpu_state().await;
+        let used = gpu
+            .as_ref()
+            .zip(worker)
+            .and_then(|(gpu, worker)| gpu.worker_mib(worker.pid));
+        let vram = offload
+            .expected
+            .last()
+            .zip(used)
+            .map(|(last, used_mib)| WorkerVram {
+                used_mib,
+                expected_mib: last.worker_mib,
+            });
+        let verdict = classify(placement.expected(), report, resident, vram);
         if verdict == Verdict::Full {
             *verified = worker;
+            // Another compute job could have changed what the GPU had free.
+            if let (Some(gpu), Some(worker_mib)) = (&gpu, used)
+                && gpu.foreign.is_empty()
+            {
+                offload
+                    .expected
+                    .record(FullLoad {
+                        worker_mib,
+                        free_after_mib: gpu.free_mib,
+                    })
+                    .await;
+            }
             return Ok(());
         }
         *verified = None;
@@ -296,17 +343,14 @@ impl Loader {
     }
 
     async fn gpu_facts(&self) -> String {
-        let Some(gpu_free) = self.gpu_free.clone() else {
-            return String::new();
-        };
-        match tokio::task::spawn_blocking(move || gpu_free()).await {
-            Ok(Some(free)) => format!("; the GPU had {} MiB free", grouped(free)),
-            _ => String::new(),
+        match self.gpu_state().await {
+            Some(gpu) => format!("; the GPU had {} MiB free", grouped(gpu.free_mib)),
+            None => String::new(),
         }
     }
 
     fn hint(&self) -> String {
-        if self.placement.is_none() {
+        if self.offload.is_none() {
             return String::new();
         }
         format!(

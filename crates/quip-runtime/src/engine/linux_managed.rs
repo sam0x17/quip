@@ -100,6 +100,7 @@ impl ManagedLlamaPlan {
             output_tokens: self.managed.output_tokens,
             idle_timeout_seconds: self.managed.idle_timeout_seconds,
             placement: WeightPlacement::full_offload(files.weights_bytes),
+            backend: linux_provision::environment_identity(),
             working_directory: work.clone(),
         })
         .await

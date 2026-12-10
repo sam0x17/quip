@@ -33,20 +33,23 @@ fn a_load_is_full_only_when_the_signals_say_so() {
     // CUDA0 holds 16.8 GiB of weights and the worker keeps 0.55 GiB of the
     // file resident, as measured with full offload.
     assert_eq!(
-        classify(EXPECTED, measured_full(), Some(gib(0.55))),
+        classify(EXPECTED, measured_full(), Some(gib(0.55)), None),
         Verdict::Full
     );
     // An older router without the memory report: signal 2 alone decides.
-    assert_eq!(classify(EXPECTED, None, Some(gib(0.55))), Verdict::Full);
+    assert_eq!(
+        classify(EXPECTED, None, Some(gib(0.55)), None),
+        Verdict::Full
+    );
 
     // A spilled load kept 15.7 GiB of model file pages.
     assert!(matches!(
-        classify(EXPECTED, measured_full(), Some(gib(15.7))),
+        classify(EXPECTED, measured_full(), Some(gib(15.7)), None),
         Verdict::Spilled(Evidence::FileResident { .. })
     ));
     // A missing report never turns a spill into a full load.
     assert!(matches!(
-        classify(EXPECTED, None, Some(gib(15.7))),
+        classify(EXPECTED, None, Some(gib(15.7)), None),
         Verdict::Spilled(Evidence::FileResident { .. })
     ));
     // Expert tensors moved from CUDA0 to Host.
@@ -55,7 +58,8 @@ fn a_load_is_full_only_when_the_signals_say_so() {
         classify(
             EXPECTED,
             report(minimum - 1, 12_060_602_368),
-            Some(gib(0.55))
+            Some(gib(0.55)),
+            None
         ),
         Verdict::Spilled(Evidence::GpuShort { .. })
     ));
@@ -63,30 +67,36 @@ fn a_load_is_full_only_when_the_signals_say_so() {
         classify(
             EXPECTED,
             report(minimum + 1, 12_060_602_368),
-            Some(gib(0.55))
+            Some(gib(0.55)),
+            None
         ),
         Verdict::Full
     );
     assert!(matches!(
-        classify(EXPECTED, report(gib(15.5), gib(12.0)), None),
+        classify(EXPECTED, report(gib(15.5), gib(12.0)), None, None),
         Verdict::Spilled(Evidence::GpuShort { .. })
     ));
     assert!(matches!(
-        classify(EXPECTED, report(17_157_376_512, gib(13.0)), Some(gib(0.55))),
+        classify(
+            EXPECTED,
+            report(17_157_376_512, gib(13.0)),
+            Some(gib(0.55)),
+            None
+        ),
         Verdict::Spilled(Evidence::HostOver { .. })
     ));
     // A report without a CUDA0 row placed nothing on the GPU.
     assert!(matches!(
-        classify(EXPECTED, report(0, 0), Some(gib(0.55))),
+        classify(EXPECTED, report(0, 0), Some(gib(0.55)), None),
         Verdict::Spilled(Evidence::GpuShort { .. })
     ));
 
     assert_eq!(
-        classify(EXPECTED, measured_full(), None),
+        classify(EXPECTED, measured_full(), None, None),
         Verdict::Unknown(Evidence::WorkerUnreadable)
     );
     assert_eq!(
-        classify(EXPECTED, None, None),
+        classify(EXPECTED, None, None, None),
         Verdict::Unknown(Evidence::NoSignals)
     );
 }
@@ -111,7 +121,7 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
         assert_eq!(placement.host_bytes, bytes.size - bytes.gpu_resident);
         // The measured load is full, with 163 MiB to spare.
         assert_eq!(
-            classify(placement, measured_full(), Some(gib(0.55))),
+            classify(placement, measured_full(), Some(gib(0.55)), None),
             Verdict::Full
         );
         let spare = 17_157_376_512 - placement.minimum_gpu();
@@ -122,7 +132,8 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
             classify(
                 placement,
                 report(17_157_376_512 - 346_030_080, 12_060_602_368 + 346_030_080),
-                Some(gib(0.55))
+                Some(gib(0.55)),
+                None
             ),
             Verdict::Spilled(Evidence::GpuShort { .. })
         ));
@@ -131,7 +142,8 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
             classify(
                 placement,
                 report(17_157_376_512 + bytes.mtp, 12_060_602_368),
-                Some(gib(0.55))
+                Some(gib(0.55)),
+                None
             ),
             Verdict::Full
         );
@@ -140,20 +152,131 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
 
 #[test]
 fn evidence_names_the_measured_and_limit_sizes() {
-    let Verdict::Spilled(evidence) = classify(EXPECTED, measured_full(), Some(gib(15.7))) else {
+    let Verdict::Spilled(evidence) = classify(EXPECTED, measured_full(), Some(gib(15.7)), None)
+    else {
         panic!("a 15.7 GiB file-backed RSS is a spill");
     };
     assert_eq!(
         evidence.to_string(),
         "the worker holds 16,076 MiB of the model file in memory; full offload stays under 4,090 MiB"
     );
-    let Verdict::Spilled(evidence) = classify(EXPECTED, report(gib(15.5), gib(12.0)), None) else {
+    let Verdict::Spilled(evidence) = classify(EXPECTED, report(gib(15.5), gib(12.0)), None, None)
+    else {
         panic!("15.5 GiB on CUDA0 is a spill");
     };
     assert_eq!(
         evidence.to_string(),
         "the router reports 15,872 MiB of weights on the GPU; full offload puts at least 16,198 MiB there"
     );
+}
+
+/// The worker VRAM of the 184,320-token full load on the RTX 4090.
+const RECORDED_MIB: u64 = 22_944;
+
+fn vram(used_mib: u64) -> Option<WorkerVram> {
+    Some(WorkerVram {
+        used_mib,
+        expected_mib: RECORDED_MIB,
+    })
+}
+
+#[test]
+fn worker_vram_below_the_last_full_load_is_a_spill() {
+    // The tolerance is 3% of 22,944 MiB, 688 MiB.
+    let minimum = RECORDED_MIB - 688;
+    // A plateau below the band is a spill even when the file-backed RSS
+    // looks full or cannot be read, and with or without a memory report.
+    for (report, rss_file) in [
+        (None, None),
+        (None, Some(gib(0.55))),
+        (measured_full(), None),
+        (measured_full(), Some(gib(0.55))),
+    ] {
+        assert_eq!(
+            classify(EXPECTED, report, rss_file, vram(minimum - 1)),
+            Verdict::Spilled(Evidence::VramShort {
+                used: minimum - 1,
+                expected: RECORDED_MIB,
+                minimum,
+            }),
+            "{report:?} {rss_file:?}"
+        );
+    }
+    let Verdict::Spilled(evidence) = classify(EXPECTED, None, None, vram(21_300)) else {
+        panic!("21,300 MiB is below the band");
+    };
+    assert_eq!(
+        evidence.to_string(),
+        "the worker holds 21,300 MiB of GPU memory; the last full load of this context held \
+         22,944 MiB, and a full load holds at least 22,256 MiB"
+    );
+}
+
+#[test]
+fn worker_vram_within_the_band_joins_the_vote() {
+    let minimum = RECORDED_MIB - 688;
+    // With an unreadable worker the report and the VRAM make two signals.
+    assert_eq!(
+        classify(EXPECTED, measured_full(), None, vram(minimum)),
+        Verdict::Full
+    );
+    assert_eq!(
+        classify(EXPECTED, measured_full(), None, vram(RECORDED_MIB + 688)),
+        Verdict::Full
+    );
+    assert_eq!(
+        classify(EXPECTED, None, Some(gib(0.55)), vram(RECORDED_MIB)),
+        Verdict::Full
+    );
+    // VRAM alone is not enough.
+    assert_eq!(
+        classify(EXPECTED, None, None, vram(RECORDED_MIB)),
+        Verdict::Unknown(Evidence::NoSignals)
+    );
+    // Within the band never hides another signal's spill.
+    assert!(matches!(
+        classify(
+            EXPECTED,
+            measured_full(),
+            Some(gib(15.7)),
+            vram(RECORDED_MIB)
+        ),
+        Verdict::Spilled(Evidence::FileResident { .. })
+    ));
+}
+
+#[test]
+fn worker_vram_above_the_band_abstains() {
+    // More VRAM than the last full load is not a spill, and not evidence of
+    // a full load either.
+    assert_eq!(
+        classify(EXPECTED, measured_full(), None, vram(RECORDED_MIB + 689)),
+        Verdict::Unknown(Evidence::WorkerUnreadable)
+    );
+    assert_eq!(
+        classify(EXPECTED, measured_full(), Some(gib(0.55)), vram(30_000)),
+        Verdict::Full
+    );
+}
+
+#[test]
+fn small_records_use_the_256_mib_floor() {
+    let small = |used_mib| {
+        classify(
+            EXPECTED,
+            measured_full(),
+            None,
+            Some(WorkerVram {
+                used_mib,
+                expected_mib: 4_000,
+            }),
+        )
+    };
+    assert_eq!(small(4_000 - 256), Verdict::Full);
+    assert!(matches!(
+        small(4_000 - 257),
+        Verdict::Spilled(Evidence::VramShort { minimum: 3_744, .. })
+    ));
 }
 
 fn status_change(model: &str, data: serde_json::Value) -> Vec<u8> {

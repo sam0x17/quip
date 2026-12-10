@@ -2,7 +2,7 @@
 //!
 //! The preset asks llama.cpp for every layer on the GPU with its fit logic
 //! off, so a model that does not fit fails to load instead of moving tensors
-//! to the CPU. Each load is still checked, from two signals that carry no
+//! to the CPU. Each load is still checked, from three signals that carry no
 //! payload data:
 //!
 //! 1. The per-device memory report the worker sends the router when it is
@@ -13,12 +13,16 @@
 //! 2. The worker's file-backed RSS right after load. Full offload keeps
 //!    0.2-0.8 GiB of the mmapped model file resident; a load with tensors on
 //!    the CPU kept 15.7 GiB. The limit is 25% of the GPU bytes.
+//! 3. The worker's VRAM, once an earlier full load of the same preset and
+//!    context recorded it. A load within the larger of 3% and 256 MiB of that
+//!    record is full; one below the band is spilled. A worker above the band
+//!    holds more than any spill leaves, so the signal abstains.
 //!
 //! The thresholds hold only for the llama.cpp revision they were measured on,
 //! `b13085` (`aa16847d7`); a test fails when the backend pin changes.
 //!
-//! A load is full when every available signal says so and both are available,
-//! or when the memory report is missing and the RSS signal says so. Any spill
+//! A load is full when every available signal says so and at least two are
+//! available, or when only the RSS signal is available and says so. Any spill
 //! signal makes it spilled; everything else is unknown.
 
 #[cfg(test)]
@@ -113,11 +117,48 @@ pub(super) enum Verdict {
     Unknown(Evidence),
 }
 
+/// The worker's VRAM after a load and the last full load's, in MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WorkerVram {
+    pub used_mib: u64,
+    pub expected_mib: u64,
+}
+
+impl WorkerVram {
+    /// The larger of 3% of the expected size and 256 MiB.
+    fn tolerance_mib(self) -> u64 {
+        (self.expected_mib * 3 / 100).max(256)
+    }
+
+    fn minimum_mib(self) -> u64 {
+        self.expected_mib.saturating_sub(self.tolerance_mib())
+    }
+
+    fn maximum_mib(self) -> u64 {
+        self.expected_mib.saturating_add(self.tolerance_mib())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Evidence {
-    GpuShort { reported: u64, minimum: u64 },
-    HostOver { reported: u64, maximum: u64 },
-    FileResident { resident: u64, maximum: u64 },
+    GpuShort {
+        reported: u64,
+        minimum: u64,
+    },
+    HostOver {
+        reported: u64,
+        maximum: u64,
+    },
+    FileResident {
+        resident: u64,
+        maximum: u64,
+    },
+    /// In MiB, as the driver reports it.
+    VramShort {
+        used: u64,
+        expected: u64,
+        minimum: u64,
+    },
     NoSignals,
     WorkerUnreadable,
 }
@@ -144,6 +185,18 @@ impl fmt::Display for Evidence {
                 mib(resident),
                 mib(maximum)
             ),
+            Self::VramShort {
+                used,
+                expected,
+                minimum,
+            } => write!(
+                f,
+                "the worker holds {} MiB of GPU memory; the last full load of this context held {} \
+                 MiB, and a full load holds at least {} MiB",
+                grouped(used),
+                grouped(expected),
+                grouped(minimum)
+            ),
             Self::NoSignals => f.write_str(
                 "the router sent no memory report and the worker's memory could not be read",
             ),
@@ -152,12 +205,13 @@ impl fmt::Display for Evidence {
     }
 }
 
-/// Classify one load from the router's memory report and the worker's
-/// file-backed RSS in bytes.
+/// Classify one load from the router's memory report, the worker's
+/// file-backed RSS in bytes and the worker's VRAM against the last full load.
 pub(super) fn classify(
     expected: WeightPlacement,
     report: Option<MemoryReport>,
     rss_file: Option<u64>,
+    vram: Option<WorkerVram>,
 ) -> Verdict {
     let reported = report.map(|report| {
         if report.gpu_model < expected.minimum_gpu() {
@@ -184,11 +238,29 @@ pub(super) fn classify(
             })
         }
     });
-    match (reported, resident) {
-        (Some(Err(evidence)), _) | (_, Some(Err(evidence))) => Verdict::Spilled(evidence),
-        (Some(Ok(())) | None, Some(Ok(()))) => Verdict::Full,
-        (Some(Ok(())), None) => Verdict::Unknown(Evidence::WorkerUnreadable),
-        (None, None) => Verdict::Unknown(Evidence::NoSignals),
+    let held = vram.and_then(|vram| {
+        if vram.used_mib < vram.minimum_mib() {
+            Some(Err(Evidence::VramShort {
+                used: vram.used_mib,
+                expected: vram.expected_mib,
+                minimum: vram.minimum_mib(),
+            }))
+        } else {
+            (vram.used_mib <= vram.maximum_mib()).then_some(Ok(()))
+        }
+    });
+    let signals = [reported, resident, held];
+    if let Some(evidence) = signals.iter().flatten().find_map(|signal| signal.err()) {
+        return Verdict::Spilled(evidence);
+    }
+    match signals.iter().flatten().count() {
+        2.. => Verdict::Full,
+        // An older router without the memory report, and no earlier full load.
+        1 if resident.is_some() => Verdict::Full,
+        _ if reported.is_some() && resident.is_none() => {
+            Verdict::Unknown(Evidence::WorkerUnreadable)
+        }
+        _ => Verdict::Unknown(Evidence::NoSignals),
     }
 }
 

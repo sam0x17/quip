@@ -1,5 +1,6 @@
 use super::*;
 use std::{
+    ffi::OsStr,
     fs::Permissions,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
 };
@@ -33,8 +34,21 @@ fn fixture(root: &Path) -> LlamaConfig {
             gpu_bytes: 17_157_345_792,
             host_bytes: 12_071_609_728,
         },
+        backend: "fixture-backend".into(),
         working_directory: directory(&state.join("generation-1")),
     }
+}
+
+fn device(read: GpuRead) -> GpuDevice {
+    GpuDevice {
+        uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+        driver: "580.95.05".into(),
+        read,
+    }
+}
+
+fn unreadable_gpu() -> GpuRead {
+    Arc::new(|_| Err("no GPU in this test".into()))
 }
 
 fn private_temp() -> tempfile::TempDir {
@@ -50,10 +64,24 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
     let config = fixture(root.path());
     fs::write(&config.executable, []).unwrap();
     assert_eq!(config.idle_timeout_seconds, 60);
-    let device = "GPU-00000001-2345-6789-abcd-ef0123456789";
-    let (command, key) = config.prepare(Some(device)).unwrap();
+    let Prepared {
+        command,
+        api_key: key,
+        lease_directory,
+        preset_digest,
+    } = config.prepare(Some(&device(unreadable_gpu()))).unwrap();
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;
+    assert_eq!(
+        lease_directory,
+        root.parent().unwrap().canonicalize().unwrap()
+    );
+    assert_eq!(preset_digest.len(), 64);
+    assert!(command.as_std().get_envs().any(|variable| variable
+        == (
+            OsStr::new("CUDA_VISIBLE_DEVICES"),
+            Some(OsStr::new("GPU-00000001-2345-6789-abcd-ef0123456789"))
+        )));
     let preset = fs::read_to_string(root.join("models.ini")).unwrap();
     assert!(preset.contains("[local-qwen4]\nmodel = weights/model.Q3_K_M.gguf\n"));
     // Quip's idle controller unloads the model. llama.cpp sleep would keep
@@ -99,12 +127,46 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
     }
 }
 
+/// The preset digest of the fixture, changed by `change`, staged in a fresh
+/// state directory.
+fn preset_digest(change: impl FnOnce(&mut LlamaConfig, &mut GpuDevice)) -> String {
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    let mut gpu = device(unreadable_gpu());
+    change(&mut config, &mut gpu);
+    config.prepare(Some(&gpu)).unwrap().preset_digest
+}
+
+#[test]
+fn the_vram_records_key_ignores_only_the_context_and_output_sizes() {
+    let base = preset_digest(|_, _| {});
+    assert_eq!(base, preset_digest(|_, _| {}));
+    // The context size is the record's second key; the output limit does
+    // not change what the worker allocates.
+    assert_eq!(
+        base,
+        preset_digest(|config, _| {
+            config.context_tokens = 8192;
+            config.output_tokens = 512;
+        })
+    );
+    for changed in [
+        preset_digest(|config, _| config.backend = "other-backend".into()),
+        preset_digest(|_, gpu| gpu.uuid = "GPU-other".into()),
+        preset_digest(|_, gpu| gpu.driver = "590.1".into()),
+        preset_digest(|config, _| config.model_id = "other-model".into()),
+    ] {
+        assert_ne!(base, changed);
+    }
+}
+
 #[test]
 fn the_cpu_fixture_profile_keeps_every_layer_off_the_gpu() {
     let root = private_temp();
     let config = fixture(root.path());
     fs::write(&config.executable, []).unwrap();
-    let (command, _) = config.prepare(None).unwrap();
+    let Prepared { command, .. } = config.prepare(None).unwrap();
     let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
     assert!(preset.contains("device = none\nngl = 0\n"));
     assert!(preset.contains("sleep-idle-seconds = -1\n"));
@@ -374,14 +436,13 @@ mod linux {
     }
 
     async fn launch_router(config: LlamaConfig, check_gpu: LlamaGpuCheck) -> LlamaEngine {
-        launch_router_on(config, None, check_gpu, None).await
+        launch_router_on(config, None, check_gpu).await
     }
 
     async fn launch_router_on(
         config: LlamaConfig,
-        device: Option<&str>,
+        device: Option<GpuDevice>,
         check_gpu: LlamaGpuCheck,
-        gpu_free: Option<GpuFree>,
     ) -> LlamaEngine {
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(
@@ -393,7 +454,7 @@ mod linux {
         fs::write(&config.executable, wrapper).unwrap();
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
 
-        LlamaEngine::launch(config, device, check_gpu, gpu_free)
+        LlamaEngine::launch(config, device, check_gpu)
             .await
             .unwrap()
     }
@@ -633,14 +694,16 @@ mod linux {
         let config = fixture(root.path());
         let generation = config.working_directory.clone();
         // Production wiring: a GPU device turns on the placement check, the
-        // event stream reader and the free-memory reading.
-        let mut engine = launch_router_on(
-            config,
-            Some("GPU-00000001-2345-6789-abcd-ef0123456789"),
-            Arc::new(|_| Ok(())),
-            Some(Arc::new(|| Some(1_162))),
-        )
-        .await;
+        // event stream reader and the GPU reading. The driver reports no
+        // per-process VRAM here, so nothing is recorded.
+        let gpu = device(Arc::new(|_| {
+            Ok(gpu::GpuState {
+                available_ram_kib: 64 * 1024 * 1024,
+                free_mib: 1_162,
+                ..Default::default()
+            })
+        }));
+        let mut engine = launch_router_on(config, Some(gpu), Arc::new(|_| Ok(()))).await;
         let gate = engine.gate();
         // The worker's memory report puts the expert tensors of one layer
         // (330 MiB) on the host instead of CUDA0.
@@ -707,7 +770,7 @@ mod linux {
             }
         }
         let generation = config.working_directory.clone();
-        let mut engine = LlamaEngine::launch(config, None, Arc::new(|_| Ok(())), None)
+        let mut engine = LlamaEngine::launch(config, None, Arc::new(|_| Ok(())))
             .await
             .unwrap();
         let address = engine.control.address;

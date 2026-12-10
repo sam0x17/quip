@@ -6,7 +6,10 @@
 //! the RTX 4090 qualification host. Like the managed router, it runs without
 //! autoload: only `/models/load` starts a worker.
 
-use super::{Control, Router};
+use super::{
+    Control, GpuRead, Router,
+    gpu::{ComputeApp, GpuState},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -74,6 +77,42 @@ pub(super) struct FakeProc {
     pub rss_file_kib: u64,
 }
 
+/// What `nvidia-smi` and `/proc/meminfo` report on the fake host. The worker
+/// holds its VRAM from the start of a load until it exits.
+#[derive(Clone, Debug)]
+pub(super) struct FakeGpu {
+    /// Free GPU memory with no worker and no other user.
+    pub idle_free_mib: u64,
+    /// The VRAM of every worker, or `None` when the driver does not report
+    /// it.
+    pub worker_mib: Option<u64>,
+    /// Compute processes outside the router's process group.
+    pub foreign: Vec<ComputeApp>,
+    /// Memory held outside any compute process, such as a display.
+    pub non_compute_mib: u64,
+    pub available_ram_kib: u64,
+    /// Fail every reading, as when `nvidia-smi` is missing.
+    pub unreadable: bool,
+}
+
+/// The 184,320-token full load on the RTX 4090: the worker held 22,944 MiB
+/// and left 1,122 MiB free.
+pub(super) const WORKER_MIB: u64 = 22_944;
+pub(super) const FREE_AFTER_MIB: u64 = 1_122;
+
+impl Default for FakeGpu {
+    fn default() -> Self {
+        Self {
+            idle_free_mib: WORKER_MIB + FREE_AFTER_MIB,
+            worker_mib: Some(WORKER_MIB),
+            foreign: Vec::new(),
+            non_compute_mib: 0,
+            available_ram_kib: 64 * 1024 * 1024,
+            unreadable: false,
+        }
+    }
+}
+
 pub(super) struct RouterState {
     pub status: &'static str,
     pub failed_exit: Option<i32>,
@@ -99,6 +138,39 @@ pub(super) struct RouterState {
     pub workers: Vec<u32>,
     pub proc: Option<FakeProc>,
     pub sse_connections: usize,
+    pub gpu: FakeGpu,
+}
+
+impl RouterState {
+    fn gpu_state(&self) -> Result<GpuState, String> {
+        let gpu = &self.gpu;
+        if gpu.unreadable {
+            return Err("nvidia-smi is unavailable".into());
+        }
+        let owned: Vec<_> = self
+            .model
+            .as_ref()
+            .and_then(Child::id)
+            .map(|pid| ComputeApp {
+                pid,
+                name: Some("llama-server".into()),
+                used_mib: gpu.worker_mib,
+            })
+            .into_iter()
+            .collect();
+        let held = owned
+            .iter()
+            .chain(&gpu.foreign)
+            .filter_map(|app| app.used_mib)
+            .sum::<u64>()
+            + gpu.non_compute_mib;
+        Ok(GpuState {
+            available_ram_kib: gpu.available_ram_kib,
+            free_mib: gpu.idle_free_mib.saturating_sub(held),
+            owned,
+            foreign: gpu.foreign.clone(),
+        })
+    }
 }
 
 impl Default for RouterState {
@@ -123,6 +195,7 @@ impl Default for RouterState {
             workers: Vec::new(),
             proc: None,
             sse_connections: 0,
+            gpu: FakeGpu::default(),
         }
     }
 }
@@ -211,6 +284,12 @@ impl FakeRouter {
 
     pub fn model_pid(&self) -> Option<u32> {
         self.with(|state| state.model.as_ref().and_then(Child::id))
+    }
+
+    /// Reads the fake GPU for any router process ID.
+    pub fn gpu_read(&self) -> GpuRead {
+        let router = self.clone();
+        Arc::new(move |_| router.with(|state| state.gpu_state()))
     }
 
     /// Send a `/models/sse` event to every open stream.
