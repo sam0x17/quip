@@ -1,6 +1,6 @@
 //! Pure checks behind Quip's prompt-injection notices.
 //!
-//! [`scan`] flags text in data that is addressed to the agent (role markers,
+//! [`scan()`] flags text in data that is addressed to the agent (role markers,
 //! override phrases, imitated Quip notices, requests to conceal, invisible
 //! Unicode). [`risk`] classifies a tool call into high-risk action classes
 //! (credential reads, uploads, persistence and so on). Both are heuristics:
