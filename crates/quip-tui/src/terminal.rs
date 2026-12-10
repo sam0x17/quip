@@ -17,6 +17,9 @@ use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text:
 use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthStr;
 
+#[cfg(test)]
+pub(crate) mod model;
+
 pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
     use std::{env, process::Stdio, time::Duration};
     use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
@@ -76,10 +79,107 @@ pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
 pub(crate) struct TerminalGuard {
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
     mode: TerminalMode,
-    previous_inline: Vec<Line<'static>>,
-    inline_width: u16,
+    inline: Inline,
     keyboard: bool,
     active: bool,
+}
+
+/// How regular mode brings the terminal from the last document it printed to
+/// the next one. The cursor rests at the start of the row after the document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InlinePlan {
+    /// The document and width are unchanged.
+    Unchanged,
+    /// Same width and row count: repaint these rows where they stand.
+    InPlace(Vec<usize>),
+    /// Move up `rewind` rows, clear to the end of the screen and print the
+    /// document from row `from`.
+    From { rewind: usize, from: usize },
+}
+
+/// The document regular mode last printed, and the width it printed it at.
+#[derive(Default)]
+pub(crate) struct Inline {
+    previous: Vec<Line<'static>>,
+    width: u16,
+}
+
+impl Inline {
+    /// Plan the update to `lines` on a `width` x `height` terminal. The cursor
+    /// can rewind at most `height - 1` rows; rows above that are scrollback.
+    pub(crate) fn plan(&self, width: u16, height: u16, lines: &[Line<'static>]) -> InlinePlan {
+        let same_width = width == self.width;
+        if same_width && lines == self.previous.as_slice() {
+            return InlinePlan::Unchanged;
+        }
+        let prefix = if same_width {
+            self.previous
+                .iter()
+                .zip(lines)
+                .take_while(|(old, new)| old == new)
+                .count()
+        } else {
+            0
+        };
+        let maximum_rewind = usize::from(height.saturating_sub(1));
+        // For in-place changes (including header animation), repaint only
+        // changed visible rows. Leave the shell cursor below the document.
+        if same_width && self.previous.len() == lines.len() {
+            let start = prefix.max(lines.len().saturating_sub(maximum_rewind));
+            return InlinePlan::InPlace(
+                (start..lines.len())
+                    .filter(|&index| self.previous[index] != lines[index])
+                    .collect(),
+            );
+        }
+        let rewind = (self.previous.len() - prefix).min(maximum_rewind);
+        let from = (self.previous.len() - rewind).min(lines.len());
+        InlinePlan::From { rewind, from }
+    }
+
+    /// Plan and write the update to `lines`, then remember them.
+    pub(crate) fn draw(
+        &mut self,
+        output: &mut impl Write,
+        width: u16,
+        height: u16,
+        lines: Vec<Line<'static>>,
+    ) -> io::Result<InlinePlan> {
+        let plan = self.plan(width, height, &lines);
+        write_plan(output, &plan, width, &lines)?;
+        if plan != InlinePlan::Unchanged {
+            self.previous = lines;
+            self.width = width;
+        }
+        Ok(plan)
+    }
+}
+
+fn write_plan(
+    output: &mut impl Write,
+    plan: &InlinePlan,
+    width: u16,
+    lines: &[Line<'static>],
+) -> io::Result<()> {
+    match plan {
+        InlinePlan::Unchanged => Ok(()),
+        InlinePlan::InPlace(rows) => {
+            for &index in rows {
+                let distance = (lines.len() - index) as u16;
+                queue!(output, MoveUp(distance), MoveToColumn(0))?;
+                write_row(output, width, &lines[index])?;
+                queue!(output, MoveToColumn(0), MoveDown(distance))?;
+            }
+            output.flush()
+        }
+        &InlinePlan::From { rewind, from } => {
+            if rewind > 0 {
+                queue!(output, MoveUp(rewind as u16))?;
+            }
+            queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+            write_rows(output, width, &lines[from..])
+        }
+    }
 }
 
 impl TerminalGuard {
@@ -112,8 +212,7 @@ impl TerminalGuard {
             Ok(terminal) => Ok(Self {
                 terminal,
                 mode,
-                previous_inline: Vec::new(),
-                inline_width: 0,
+                inline: Inline::default(),
                 keyboard,
                 active: true,
             }),
@@ -146,47 +245,8 @@ impl TerminalGuard {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> Result<(), TuiError> {
-        let same_width = width == self.inline_width;
-        if same_width && lines == self.previous_inline {
-            return Ok(());
-        }
-        let prefix = if same_width {
-            self.previous_inline
-                .iter()
-                .zip(&lines)
-                .take_while(|(old, new)| old == new)
-                .count()
-        } else {
-            0
-        };
-        let maximum_rewind = usize::from(height.saturating_sub(1));
-        // For in-place changes (including header animation), repaint only
-        // changed visible rows. Leave the shell cursor below the document.
-        if same_width && self.previous_inline.len() == lines.len() {
-            let mut output = io::stdout().lock();
-            let start = prefix.max(lines.len().saturating_sub(maximum_rewind));
-            for (index, line) in lines.iter().enumerate().skip(start) {
-                if self.previous_inline[index] != *line {
-                    let distance = (lines.len() - index) as u16;
-                    queue!(output, MoveUp(distance), MoveToColumn(0))?;
-                    write_row(&mut output, width, line)?;
-                    queue!(output, MoveToColumn(0), MoveDown(distance))?;
-                }
-            }
-            output.flush()?;
-            self.previous_inline = lines;
-            return Ok(());
-        }
-        let rewind = (self.previous_inline.len() - prefix).min(maximum_rewind);
-        let from = (self.previous_inline.len() - rewind).min(lines.len());
-        let mut output = io::stdout().lock();
-        if rewind > 0 {
-            queue!(output, MoveUp(rewind as u16))?;
-        }
-        queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-        write_rows(&mut output, width, &lines[from..])?;
-        self.previous_inline = lines;
-        self.inline_width = width;
+        self.inline
+            .draw(&mut io::stdout().lock(), width, height, lines)?;
         Ok(())
     }
 
