@@ -753,6 +753,97 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
     assert_eq!(title.style, error);
 }
 
+/// Pi draws a failed call's result with its tool's own renderer, so a
+/// collapsed error box takes that tool's cap: the last 5 lines of a
+/// command, the first 15 of grep, 20 of find and ls and 10 of read, all of
+/// an edit's or a write's error, and Pi's ten-line fallback for a tool
+/// without a renderer.
+#[test]
+fn failed_calls_take_their_tools_pi_cap_when_collapsed() {
+    let lines = |name: &str| -> String {
+        (1..=30)
+            .map(|line| format!("{name} line {line}\n"))
+            .collect()
+    };
+    let calls = [
+        ("c1", "bash", serde_json::json!({ "command": "make check" })),
+        ("g1", "grep", serde_json::json!({ "pattern": "x" })),
+        ("f1", "find", serde_json::json!({ "pattern": "*.py" })),
+        ("l1", "ls", serde_json::json!({ "path": "src" })),
+        ("r1", "read", serde_json::json!({ "path": "missing.txt" })),
+        (
+            "e1",
+            "edit",
+            serde_json::json!({ "path": "a.txt", "edits": [] }),
+        ),
+        (
+            "w1",
+            "write",
+            serde_json::json!({ "path": "b.txt", "content": "x" }),
+        ),
+        (
+            "m1",
+            "web_fetch",
+            serde_json::json!({ "url": "https://example.com/a" }),
+        ),
+    ];
+    let mut chat = Chat::default();
+    chat.user("Go.");
+    for (id, name, arguments) in &calls {
+        chat.assistant(vec![call(id, name, arguments.clone())])
+            .result(id, &lines(name), true)
+            .fact(ToolSummary {
+                is_error: Some(true),
+                exit_code: (*name == "bash").then_some(2),
+                ..summary(id, name)
+            });
+    }
+    chat.assistant(vec![said("Done.")]);
+    let mut transcript = chat.transcript(Appearance::pi());
+    let rows = shown(&mut transcript, 120, "Go.");
+    let body = |title: &str| -> Vec<String> {
+        let at = rows
+            .iter()
+            .position(|row| row.starts_with(title))
+            .unwrap_or_else(|| panic!("no {title:?} box:\n{}", rows.join("\n")));
+        let output = |row: &&String| row.contains(" line ") || row.contains("lines, ctrl+o");
+        // A write's box shows its content first.
+        rows[at + 1..]
+            .iter()
+            .skip_while(|row| !output(row))
+            .take_while(output)
+            .cloned()
+            .collect()
+    };
+    let first = |name: &str, shown: usize| -> Vec<String> {
+        let mut expected: Vec<String> = (1..=shown)
+            .map(|line| format!(" {name} line {line}"))
+            .collect();
+        if shown < 30 {
+            expected.push(format!(
+                " ... ({} more lines, ctrl+o to expand)",
+                30 - shown
+            ));
+        }
+        expected
+    };
+    let last: Vec<String> = [" ... (25 earlier lines, ctrl+o to expand)".to_owned()]
+        .into_iter()
+        .chain((26..=30).map(|line| format!(" bash line {line}")))
+        .collect();
+    assert_eq!(body(" $ make check"), last);
+    assert_eq!(body(" grep /x/"), first("grep", 15));
+    assert_eq!(body(" find *.py"), first("find", 20));
+    assert_eq!(body(" ls src"), first("ls", 20));
+    assert_eq!(body(" read missing.txt"), first("read", 10));
+    assert_eq!(body(" edit a.txt"), first("edit", 30));
+    assert_eq!(body(" write b.txt"), first("write", 30));
+    assert_eq!(
+        body(" web_fetch https://example.com/a"),
+        first("web_fetch", 10)
+    );
+}
+
 /// With every switch off the boxes are Pi 1.8's, which has no unknown
 /// outcome: the facts change nothing, so a call without a result is Pi's
 /// pending box and no line follows a box.

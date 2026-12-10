@@ -840,9 +840,14 @@ out. A row never wraps. When it is too wide, the target is cut with `…` first,
 then the time and the line count are dropped, then the verb phrase is cut, and
 the diff counts and failure marks go last. These stay in Pi's boxes whatever
 the switches say: failed calls other than a shell command's exit, including
-refusals and cancellations, and a command whose exit is not known. A call whose outcome is unknown
-is an error box followed by a dim line. In an ephemeral chat whose call is
-still unknown, that line names the command that settles it, `quip run
+refusals and cancellations, and a command whose exit is not known. A failed
+call's box, as Pi draws a failure with its tool's own renderer, shows the cap
+of that tool while collapsed: a command's last five lines, grep's first
+fifteen, find's and ls's first twenty, read's first ten, an edit's or a
+write's whole error, and the first ten of a tool without a renderer. A call
+whose outcome is unknown is an error box followed by a dim line. In an
+ephemeral chat whose call is still unknown, that line names the command that
+settles it, `quip run
 reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
 ephemeral chats' effects. A saved chat's call has no such command yet, and a
 call recorded as settled whose result still reports an unknown effect has

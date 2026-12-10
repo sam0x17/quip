@@ -138,13 +138,18 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             }
         }
     } else if let Some(result) = result {
+        // Pi draws a failed call's result with its tool's renderer too, so
+        // a failure takes its tool's cap: the last 5 lines of a command,
+        // the first 15 of grep and 20 of find or ls, 10 of read, and the
+        // whole error of an edit or a write.
         let limit = match (expanded, failed, name) {
             (true, false, "write") => 0,
             (true, _, _) => usize::MAX,
-            (_, true, _) => 10,
+            (_, true, "edit" | "write") => usize::MAX,
             (_, _, "bash" | "shell") => 5,
             (_, _, "grep") => 15,
             (_, _, "find" | "ls") => 20,
+            (_, true, "read") => 10,
             (_, _, "read" | "write") => 0,
             // Pi's fallback for a tool without a renderer of its own, such
             // as web_fetch or an MCP tool (`FALLBACK_PREVIEW_LINES`).
