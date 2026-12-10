@@ -1243,8 +1243,14 @@ private daemon whose model endpoint is unreachable, and the fake CLIs first on
 help, `foreign_import.rs` imports and `external_export.rs` exports.
 `skill_transfer.rs` takes the `quip` commands out of the `SKILL.md` the
 daemon wrote, runs them through `sh` as written, and checks the JSON fields
-the skill reports and exit codes 0, 3, 6 and 7. `chat_environment.rs` checks
-`QUIP_SESSION_ID` in a `bash` tool call and a user shell command.
+the skill reports and exit codes 0, 3, 6 and 7. It then has a fake
+chat-completions endpoint play a model that follows the skill: a chat whose
+daemon was started with `--state-dir` and `--config-dir`, beside another
+daemon at the default directories, imports a session and exports itself
+through its `bash` tool. The import must reach the chat's own daemon, and the
+written export must end with the reply that says the export was made there.
+`chat_environment.rs` checks `QUIP_SESSION_ID` in a `bash` tool call and a
+user shell command.
 
 #### Exit codes
 

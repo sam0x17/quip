@@ -1,14 +1,21 @@
 //! The built-in `conversation-transfer` skill, followed as written: the
 //! commands are taken from the SKILL.md the daemon materialized and run
-//! through `sh` with `quip` and the fake `claude` and `codex` first on PATH.
-//! Synthetic stores in temporary homes; the daemon's endpoint is unreachable
-//! and no model is called.
+//! through `sh` with `quip` and the fake `claude` and `codex` first on PATH,
+//! then through the `bash` tool of a chat, as a model following the skill
+//! runs them. Synthetic stores in temporary homes; no model is called, only
+//! an in-test fake chat-completions endpoint on loopback.
 
 use serde_json::{Value, json};
 use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -83,16 +90,46 @@ impl Fixture {
     }
 
     fn daemon(&self) -> Daemon {
+        self.spawn_daemon(
+            self.shell("exec quip daemon run --endpoint http://127.0.0.1:1/v1/chat/completions"),
+            &self.root.path().join("state/daemon.sock"),
+        )
+    }
+
+    /// The same shell without `QUIP_HOME` and `QUIP_CONFIG_HOME`: a `quip`
+    /// run there uses its flags, or the default directories under `HOME`.
+    fn plain_shell(&self, script: &str) -> Command {
+        let mut command = self.shell(script);
+        command
+            .env_remove("QUIP_HOME")
+            .env_remove("QUIP_CONFIG_HOME");
+        command
+    }
+
+    /// `quip` with `--state-dir` and `--config-dir`, as a development
+    /// checkout runs its own daemon beside an installed one.
+    fn flagged(&self, arguments: &[&str]) -> Command {
+        let mut command = self.plain_shell(r#"exec quip "$@""#);
+        command
+            .arg("quip")
+            .arg("--state-dir")
+            .arg(self.root.path().join("state"))
+            .arg("--config-dir")
+            .arg(self.root.path().join("config"))
+            .args(arguments);
+        command
+    }
+
+    fn spawn_daemon(&self, mut command: Command, socket: &Path) -> Daemon {
         let mut daemon = Daemon(
-            self.shell("exec quip daemon run --endpoint http://127.0.0.1:1/v1/chat/completions")
+            command
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
-        let socket = self.root.path().join("state/daemon.sock");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while UnixStream::connect(&socket).is_err() {
+        while UnixStream::connect(socket).is_err() {
             assert!(
                 daemon.0.try_wait().unwrap().is_none(),
                 "daemon exited before binding"
@@ -375,4 +412,298 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
             "{run}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The skill run by a chat's own `bash` tool
+
+/// A fake chat-completions endpoint that plays a model following the skill:
+/// a request ending in a user prompt gets the bash call `script` picks for
+/// it, a request ending in a tool result gets a short reply. It keeps every
+/// request body.
+struct FakeModel {
+    endpoint: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl FakeModel {
+    fn start(script: fn(&str) -> Option<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, stopping) = (requests.clone(), stop.clone());
+        let thread = thread::spawn(move || {
+            let mut calls = 0;
+            while !stopping.load(Ordering::SeqCst) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let request = read_request(&stream);
+                let last = request["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .cloned()
+                    .unwrap_or_default();
+                let command = (last["role"] == "user")
+                    .then(|| script(&message_text(&last)))
+                    .flatten();
+                seen.lock().unwrap().push(request);
+                match command {
+                    Some(command) => {
+                        calls += 1;
+                        let call = json!({"tool_calls": [{"index": 0, "id": format!("call_{calls}"),
+                            "type": "function", "function": {"name": "bash",
+                            "arguments": json!({"command": command}).to_string()}}]});
+                        respond(stream, &chunk(call, json!("tool_calls")));
+                    }
+                    None => respond(stream, &chunk(json!({"content": "Done."}), json!("stop"))),
+                }
+            }
+        });
+        Self {
+            endpoint,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The text of every tool result the model was sent, oldest first, each
+    /// once.
+    fn tool_outputs(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        let mut outputs: Vec<String> = Vec::new();
+        for request in requests.iter() {
+            for message in request["messages"].as_array().into_iter().flatten() {
+                if message["role"] == "tool" {
+                    let text = message_text(message);
+                    if !outputs.contains(&text) {
+                        outputs.push(text);
+                    }
+                }
+            }
+        }
+        outputs
+    }
+}
+
+impl Drop for FakeModel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn message_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        other => other.to_string(),
+    }
+}
+
+fn read_request(stream: &TcpStream) -> Value {
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "headers ended");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn chunk(delta: Value, finish: Value) -> Value {
+    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+}
+
+fn respond(mut stream: TcpStream, event: &Value) {
+    let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+}
+
+/// The skill's commands as a model following it runs them, keyed by the
+/// user's request.
+fn follow_the_skill(prompt: &str) -> Option<String> {
+    let markdown = quip_tools::skills::BUILTIN_SKILLS[0].markdown;
+    let commands = skill_commands(markdown);
+    if prompt.contains("Import the Claude Code session") {
+        let import = commands[1]
+            .replace("<ID>", SESSION)
+            .replace("--dry-run", "--yes");
+        Some(format!(
+            "printf 'QUIP_HOME=[%s] QUIP_CONFIG_HOME=[%s]\\n' \"$QUIP_HOME\" \"$QUIP_CONFIG_HOME\"; {import}"
+        ))
+    } else if prompt.contains("Hand this chat over to Claude Code") {
+        Some(commands[2].replace("--dry-run", "--yes"))
+    } else {
+        None
+    }
+}
+
+fn chat_ids(listing: &Output) -> String {
+    String::from_utf8_lossy(&listing.stdout).into_owned()
+}
+
+/// A chat whose daemon was started with `--state-dir` and `--config-dir`
+/// runs the skill's commands through its `bash` tool. They reach that daemon,
+/// not the one the default directories name, and an export the chat makes
+/// of itself ends by saying the request for it was answered.
+#[test]
+fn a_chat_following_the_skill_imports_into_and_exports_from_its_own_daemon() {
+    let fixture = Fixture::new();
+    let work = fixture.path("work");
+    fixture.claude_session(SESSION, &work, &work);
+    // The daemon at the default directories under HOME, standing in for an
+    // installed Quip.
+    let default_state = fixture.path("home").join(".local/share/quip");
+    let _default = fixture.spawn_daemon(
+        fixture
+            .plain_shell("exec quip daemon run --endpoint http://127.0.0.1:1/v1/chat/completions"),
+        &default_state.join("daemon.sock"),
+    );
+    let model = FakeModel::start(follow_the_skill);
+    let _daemon = fixture.spawn_daemon(
+        {
+            let mut command = fixture.flagged(&["daemon", "run", "--endpoint", &model.endpoint]);
+            command.stdout(Stdio::null());
+            command
+        },
+        &fixture.root.path().join("state/daemon.sock"),
+    );
+    let created = json_of(&expect(
+        &mut fixture.flagged(&["session", "new", "--cwd", work.to_str().unwrap()]),
+        0,
+    ));
+    let chat = created["data"]["result"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Import, through the chat's bash tool.
+    expect(
+        &mut fixture.flagged(&[
+            "--print",
+            "--session",
+            &chat,
+            &format!("Import the Claude Code session {SESSION}."),
+        ]),
+        0,
+    );
+    let outputs = model.tool_outputs();
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    let (variables, report) = outputs[0].split_once('\n').unwrap();
+    assert_eq!(
+        variables,
+        format!(
+            "QUIP_HOME=[{}] QUIP_CONFIG_HOME=[{}]",
+            fixture.path("state").display(),
+            fixture.path("config").display()
+        )
+    );
+    let imported: Value =
+        serde_json::from_str(report.trim()).unwrap_or_else(|error| panic!("{error}: {report}"));
+    assert_eq!(imported["applied"], true, "{imported}");
+    let imported = imported["chat_id"].as_str().unwrap();
+    let here = chat_ids(&expect(&mut fixture.flagged(&["session", "list"]), 0));
+    assert!(here.contains(imported) && here.contains(&chat), "{here}");
+    let default = chat_ids(&expect(
+        &mut fixture.plain_shell("exec quip session list"),
+        0,
+    ));
+    assert!(
+        !default.contains(imported) && !default.contains(&chat),
+        "the default daemon got the import: {default}"
+    );
+
+    // Export this chat, through its bash tool: the step running the export
+    // is left out, and a closing reply answers the request.
+    expect(
+        &mut fixture.flagged(&[
+            "--print",
+            "--session",
+            &chat,
+            "Hand this chat over to Claude Code.",
+        ]),
+        0,
+    );
+    let outputs = model.tool_outputs();
+    assert_eq!(outputs.len(), 2, "{outputs:?}");
+    let written: Value = serde_json::from_str(outputs[1].trim())
+        .unwrap_or_else(|error| panic!("{error}: {}", outputs[1]));
+    assert_eq!(written["written"], true, "{written}");
+    assert_eq!(written["chat_id"], chat.as_str());
+    assert_eq!(written["in_flight_excluded"], true);
+    assert!(
+        written["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|notice| notice
+                .as_str()
+                .unwrap()
+                .starts_with("The step making this export")),
+        "{written}"
+    );
+    let path = PathBuf::from(written["path"].as_str().unwrap());
+    assert!(path.starts_with(fixture.path("claude").join("projects")));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("--to claude --yes"),
+        "the running export step was written"
+    );
+    let messages: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| matches!(line["type"].as_str(), Some("user" | "assistant")))
+        .collect();
+    let [.., request, closing] = messages.as_slice() else {
+        panic!("too few messages: {text}");
+    };
+    assert_eq!(request["type"], "user");
+    assert!(
+        request
+            .to_string()
+            .contains("Hand this chat over to Claude Code."),
+        "{request}"
+    );
+    assert_eq!(closing["type"], "assistant");
+    let reply = closing["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        reply.starts_with("[Quip] The Quip chat was exported to Claude Code here")
+            && reply.contains("do not export the chat again"),
+        "{reply}"
+    );
 }
