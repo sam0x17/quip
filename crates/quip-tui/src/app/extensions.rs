@@ -42,7 +42,11 @@ impl App {
         if menu_open {
             self.refresh_completion();
         }
-        self.extension_issues = diagnostics.iter().map(|issue| safe_text(issue)).collect();
+        // A tab becomes three spaces, as Pi's listing draws it.
+        self.extension_issues = diagnostics
+            .iter()
+            .map(|issue| safe_text(&issue.replace('\t', "   ")))
+            .collect();
         if !quiet && let Some(issue) = self.extension_issues.first() {
             self.status = match self.extension_issues.len() {
                 1 => issue.clone(),

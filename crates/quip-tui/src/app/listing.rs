@@ -374,13 +374,13 @@ impl Sources<'_> {
             lines.push(vec![
                 Span::styled("    ", role("dim")),
                 Span::styled("✓", role("success")),
-                Span::raw(safe_text(&format!(" {}", self.path(&group[0].winner_path)))),
+                Span::raw(safe(&format!(" {}", self.path(&group[0].winner_path)))),
             ]);
             for collision in group {
                 lines.push(vec![
                     Span::styled("    ", role("dim")),
                     Span::styled("✗", role("warning")),
-                    Span::raw(safe_text(&format!(
+                    Span::raw(safe(&format!(
                         " {} (skipped)",
                         self.path(&collision.loser_path)
                     ))),
@@ -414,7 +414,13 @@ fn plain(diagnostics: &[String]) -> Vec<Spans> {
 }
 
 fn styled(text: String, style: Style) -> Span<'static> {
-    Span::styled(safe_text(&text), style)
+    Span::styled(safe(&text), style)
+}
+
+/// Terminal-safe text with each tab as three spaces, as Pi's `Text` draws a
+/// tab.
+fn safe(text: &str) -> String {
+    safe_text(&text.replace('\t', "   "))
 }
 
 fn dim(text: String) -> Spans {
@@ -432,7 +438,7 @@ fn compact(labels: impl Iterator<Item = String>, sort: bool) -> Spans {
         labels.sort_by(|left, right| locale_compare(left, right));
     }
     // Each label is made safe on its own, so a long list is never cut.
-    let labels: Vec<String> = labels.iter().map(|label| safe_text(label)).collect();
+    let labels: Vec<String> = labels.iter().map(|label| safe(label)).collect();
     vec![Span::styled(
         format!("  {}", labels.join(", ")),
         role("dim"),

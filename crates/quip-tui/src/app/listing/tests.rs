@@ -534,6 +534,42 @@ fn listing_text_is_terminal_safe() {
 }
 
 #[test]
+fn tabs_are_three_spaces_as_in_pi() {
+    let inventory = ResourceInventory {
+        instructions: vec!["/home/u/proj/a\tb.md".into()],
+        skill_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/opt/x\ty.md"),
+            "bad\tname",
+        )],
+        ..Default::default()
+    };
+    // Extension diagnostics are made safe as they arrive.
+    let mut app = attached();
+    app.set_extension_commands(Err("x\ty".into()));
+    assert_eq!(
+        app.extension_issues,
+        ["Extension commands are unavailable: x   y"]
+    );
+    assert_eq!(
+        text(&listing(&inventory, &["x\ty".to_owned()], &[]).rows(60, false)),
+        [
+            "",
+            "[Context]",
+            "  a   b.md",
+            "",
+            "[Skill warnings]",
+            "  /opt/x   y.md",
+            "    bad   name",
+            "",
+            "[Extension issues]",
+            "  x   y",
+            "",
+        ]
+    );
+}
+
+#[test]
 fn listing_follows_the_header_and_ctrl_o() {
     let mut app = attached();
     let session_id = app.session.as_ref().unwrap().id;
