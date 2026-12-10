@@ -501,14 +501,14 @@ async fn http_fake_discovers_pages_and_answers_calls_without_sessions() {
         ]
     );
     assert_eq!(server.calls()[0]["arguments"], json!({"input": "x"}));
-    let tokens = server.bearer_tokens();
-    assert_eq!(tokens.len(), 8);
+    let headers = server.authorizations();
+    assert_eq!(headers.len(), 8);
     assert!(
-        tokens[..7]
+        headers[..7]
             .iter()
-            .all(|token| token.as_deref() == Some("token"))
+            .all(|header| header.as_deref() == Some("Bearer token"))
     );
-    assert_eq!(tokens[7], None);
+    assert_eq!(headers[7], None);
     assert_eq!(server.finish().await.len(), 8);
 
     // A request without the per-request headers fails finish.
@@ -526,6 +526,52 @@ async fn http_fake_discovers_pages_and_answers_calls_without_sessions() {
         error.contains("tools/list carries Mcp-Method \"\""),
         "{error}"
     );
+}
+
+/// Only `Authorization: Bearer <token>` passes `require_bearer`: a bare
+/// token, another scheme, an empty bearer or another token gets the `401`,
+/// and each header is recorded as sent.
+#[tokio::test]
+async fn http_fake_requires_the_bearer_scheme_and_records_headers_verbatim() {
+    let server = FakeMcpHttp::start(HttpScript::new("fixture").require_bearer("token")).await;
+    let address = server.http().address();
+    let discover = request(1, "server/discover", json!({}));
+    let refused = [
+        "token",
+        "Basic token",
+        "Bearer ",
+        "Bearer other",
+        "Bearer token extra",
+    ];
+    for value in refused {
+        let reply = exchange(
+            address,
+            "POST",
+            &[ACCEPT, ("Authorization", value)],
+            &discover,
+        )
+        .await;
+        assert_eq!(reply.status, 401, "{value:?}");
+        assert_eq!(reply.body, UNAUTHORIZED_BODY.as_bytes());
+    }
+    let accepted = exchange(
+        address,
+        "POST",
+        &[ACCEPT, ("Authorization", "Bearer token")],
+        &discover,
+    )
+    .await;
+    assert_eq!(accepted.status, 200);
+    let headers = server.authorizations();
+    let sent: Vec<_> = refused.iter().chain(["Bearer token"].iter()).collect();
+    assert_eq!(headers.len(), sent.len());
+    for (header, value) in headers.iter().zip(sent) {
+        // A header value's surrounding whitespace is not part of it.
+        assert_eq!(header.as_deref(), Some(value.trim_end()));
+    }
+    // Only the accepted request reached the protocol.
+    assert_eq!(server.methods(), ["server/discover"]);
+    server.finish().await;
 }
 
 #[tokio::test]

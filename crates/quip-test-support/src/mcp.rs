@@ -6,7 +6,8 @@
 //! never dispatched and that a lost result was not repeated: the stdio server
 //! appends each `tools/call` to an
 //! [`EffectLedger`](crate::ledger::EffectLedger) file, and the HTTP server
-//! keeps the methods, call parameters and bearer tokens it received.
+//! keeps the methods, call parameters and `Authorization` headers it
+//! received.
 
 use crate::{
     http::{Body, CapturedRequest, FakeHttp, Reply},
@@ -361,7 +362,8 @@ pub struct HttpScript {
     sessions: bool,
     tools: Vec<HttpTool>,
     page_size: usize,
-    bearer: Option<String>,
+    /// The exact `Authorization` header every request must carry.
+    authorization: Option<String>,
 }
 
 impl HttpScript {
@@ -374,7 +376,7 @@ impl HttpScript {
             sessions: false,
             tools: Vec::new(),
             page_size: usize::MAX,
-            bearer: None,
+            authorization: None,
         }
     }
 
@@ -422,10 +424,15 @@ impl HttpScript {
         self
     }
 
-    /// Answers every request without `Authorization: Bearer <token>` with
-    /// `401` and [`UNAUTHORIZED_BODY`].
+    /// Answers every request whose `Authorization` header is not exactly
+    /// `Bearer <token>` with `401` and [`UNAUTHORIZED_BODY`]: a missing
+    /// header, a bare token, another scheme or another token.
     pub fn require_bearer(mut self, token: &str) -> Self {
-        self.bearer = Some(token.into());
+        assert!(
+            !token.is_empty() && !token.contains(char::is_whitespace),
+            "a bearer token is one non-empty word: {token:?}"
+        );
+        self.authorization = Some(format!("Bearer {token}"));
         self
     }
 }
@@ -439,7 +446,7 @@ struct Server {
     expired: BTreeSet<String>,
     methods: Vec<String>,
     calls: Vec<Value>,
-    bearer_tokens: Vec<Option<String>>,
+    authorizations: Vec<Option<String>>,
 }
 
 /// A JSON-RPC result reply.
@@ -461,12 +468,10 @@ fn empty(status: u16) -> Reply {
 
 impl Server {
     fn respond(&mut self, request: &CapturedRequest) -> Result<Reply, String> {
-        let bearer = request
-            .header("authorization")
-            .map(|value| value.strip_prefix("Bearer ").unwrap_or(value).to_owned());
-        self.bearer_tokens.push(bearer.clone());
-        if let Some(expected) = &self.script.bearer
-            && bearer.as_ref() != Some(expected)
+        let authorization = request.header("authorization");
+        self.authorizations.push(authorization.map(str::to_owned));
+        if let Some(expected) = &self.script.authorization
+            && authorization != Some(expected.as_str())
         {
             return Ok(Reply::new(401, Body::Raw(UNAUTHORIZED_BODY.into()))
                 .with_header("Content-Type", "text/plain"));
@@ -687,7 +692,7 @@ impl FakeMcpHttp {
             expired: BTreeSet::new(),
             methods: Vec::new(),
             calls: Vec::new(),
-            bearer_tokens: Vec::new(),
+            authorizations: Vec::new(),
         }));
         let shared = server.clone();
         let http = FakeHttp::respond_with(move |request| {
@@ -722,10 +727,11 @@ impl FakeMcpHttp {
         self.server().calls.clone()
     }
 
-    /// The bearer token of each request, `None` when it had no
-    /// `Authorization` header, in arrival order.
-    pub fn bearer_tokens(&self) -> Vec<Option<String>> {
-        self.server().bearer_tokens.clone()
+    /// The `Authorization` header of each request as it arrived, such as
+    /// `Bearer <token>`, or `None` when it had none, in arrival order. It
+    /// includes requests answered with `401`.
+    pub fn authorizations(&self) -> Vec<Option<String>> {
+        self.server().authorizations.clone()
     }
 
     /// The underlying HTTP server, for its raw requests and waits.

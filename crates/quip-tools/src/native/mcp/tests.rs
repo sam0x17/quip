@@ -329,9 +329,9 @@ async fn standard_http_discovers_pages_and_receives_sse() {
     assert_eq!(server.calls()[0]["arguments"], json!({"input":"x"}));
     assert!(
         server
-            .bearer_tokens()
+            .authorizations()
             .iter()
-            .all(|bearer| bearer.as_deref() == Some("test-only"))
+            .all(|header| header.as_deref() == Some("Bearer test-only"))
     );
     server.finish().await;
 }
@@ -406,8 +406,11 @@ async fn http_auth_failure_is_actionable_and_redacted() {
     assert!(matches!(error, McpError::Authentication), "{error:?}");
     assert!(!format!("{error:?}").contains("SECRET_RESPONSE_FROM_FIXTURE"));
     assert!(UNAUTHORIZED_BODY.contains("SECRET_RESPONSE_FROM_FIXTURE"));
-    // The refusal reached the client from the server.
-    assert!(!server.bearer_tokens().is_empty());
+    // The refusal reached the client from the server, and the client sent
+    // no credentials it was not given.
+    let headers = server.authorizations();
+    assert!(!headers.is_empty());
+    assert!(headers.iter().all(Option::is_none), "{headers:?}");
     server.finish().await;
 }
 

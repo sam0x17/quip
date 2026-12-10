@@ -63,9 +63,9 @@ Base modules:
   protocol 2026-07-28 through `server/discover` or, with `legacy_sessions`,
   2025-11-25 through `initialize` and `Mcp-Session-Id`. It pages tool lists,
   answers calls with JSON, an event stream or a bare status, expires a
-  session on cue, and can require a bearer token. It records the methods,
-  call parameters and bearer tokens it received, and a request that breaks
-  the protocol's headers fails `finish`.
+  session on cue, and can require an exact `Bearer` header. It records the
+  methods, call parameters and `Authorization` headers it received, and a
+  request that breaks the protocol's headers fails `finish`.
 - `extension`: `ExtensionScript`, a native extension generated the same
   way. It speaks the newline-delimited JSON extension protocol as literal
   frames, which the self-tests decode with `quip_tools::extension`, so
