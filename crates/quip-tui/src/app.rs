@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod agent_mail_tests;
 mod attachments;
+#[cfg(feature = "bench")]
+pub mod bench;
 mod compaction;
 pub(crate) mod completion;
 mod delete;

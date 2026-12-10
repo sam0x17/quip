@@ -41,3 +41,8 @@ rustix = { workspace = true, features = ["termios"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL"] }
 image = { version = "=0.25.10", default-features = false, features = ["tiff", "png"] }
+
+[features]
+# The hidden `bench` module: a headless client over ratatui's test backend
+# that the performance harness drives. It adds no dependency.
+bench = []
