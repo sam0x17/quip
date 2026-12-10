@@ -254,6 +254,56 @@ pub(in crate::agents) fn broken(c: &Connection, id: SessionId) -> Result<Option<
     .transpose()
 }
 
+/// Whether waking mail to `id` starts a one-turn answer run rather than a
+/// work turn: `id` is a finished or paused child, a child below a paused
+/// chat, a root the user paused with one-turn answers on, or a root whose
+/// goal is paused with one-turn answers on or blocked other than by an
+/// unknown effect.
+pub(in crate::agents) fn answers_mail(
+    c: &Connection,
+    id: SessionId,
+    agent: Option<&AgentRecord>,
+    live: Option<&Run>,
+    paused_root: PausedRootMail,
+) -> Result<bool> {
+    Ok(match agent {
+        None => match goals::active(c, id)? {
+            Some(goal) => match goal.checkpoint.status {
+                GoalStatusKind::Paused => paused_root == PausedRootMail::OneTurn,
+                GoalStatusKind::Blocked => !commands::session_has_unknown(c, id)?,
+                _ => false,
+            },
+            None => {
+                paused_root == PausedRootMail::OneTurn
+                    && live.is_some_and(|run| run.pause_requested || run.state == RunState::Paused)
+            }
+        },
+        Some(child) => match child.state {
+            AgentState::Complete | AgentState::Failed => true,
+            AgentState::Paused => {
+                child.paused_by() != Some(PauseCause::Ancestor)
+                    || paused_ancestor(c, id)?.is_some()
+            }
+            AgentState::Pending | AgentState::Waiting => paused_ancestor(c, id)?.is_some(),
+            _ => false,
+        },
+    })
+}
+
+/// Forget that the turn in `run` could not take its turn: the user resumed
+/// the run it stopped in.
+pub(crate) fn run_resumed(c: &Connection, run: RunId) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE agent_turns SET responded = NULL
+         WHERE run_id = ?1 AND settled = 1 AND responded = 0",
+        [run.to_string()],
+    )?;
+    Ok(())
+}
+
 /// Record whether the session's mail-started turn in `run` responded: it
 /// ended as its executor meant to, or it read the mail that started it
 /// before it `failed`. A turn already recorded keeps its record.
@@ -586,6 +636,11 @@ pub(in crate::agents) fn hold_reason(
                 _ => HoldReason::Interrupted,
             }));
         }
+    }
+    // A turn that could not read its mail holds later mail only where an
+    // answer run would read it; a work turn starts regardless.
+    if !answers_mail(c, id, agent.as_ref(), live.as_ref(), paused_root)? {
+        return Ok(None);
     }
     Ok(broken(c, id)?.map(|reason| HoldReason::RecipientBroken { reason }))
 }

@@ -549,7 +549,11 @@ pub(in crate::agents) fn decide(
             "{exchanged}; it reads this at its next turn. Send a question if you need a reply."
         )));
     }
-    if let Some(reason) = answers::broken(c, mail.to)? {
+    // Row 15 holds mail that an answer run would read; a work turn starts
+    // regardless of the turn that could not read its mail.
+    if answers.is_some()
+        && let Some(reason) = answers::broken(c, mail.to)?
+    {
         return Ok(held(
             HoldReason::RecipientBroken {
                 reason: reason.clone(),

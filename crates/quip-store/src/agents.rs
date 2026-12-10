@@ -210,7 +210,9 @@ pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
 
 pub use answers::RunFence;
-pub(crate) use answers::{answer_record, end_answer, request_boundary_pause, settle_unrun};
+pub(crate) use answers::{
+    answer_record, end_answer, request_boundary_pause, run_resumed, settle_unrun,
+};
 
 use crate::*;
 use delivery::MailLimits;

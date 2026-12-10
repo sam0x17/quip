@@ -1192,3 +1192,67 @@ fn a_one_turn_root_sends_no_held_notices() {
         );
     }
 }
+
+/// A root whose mail-started turn failed before reading its mail recovers
+/// when the user resumes that turn, and a work turn is never held as
+/// broken: the receipt says what the scheduler does.
+#[test]
+fn a_root_recovers_from_a_failed_mail_turn() {
+    for resumes in [true, false] {
+        let mut fixture = Fixture::new();
+        let (root, branch) = (fixture.root, fixture.branch);
+        let (child, _, actor) = running(&mut fixture);
+        let first = accepted(
+            fixture
+                .operation(
+                    actor,
+                    &send(child.id, root, MailKind::Question, None, "Which file?"),
+                )
+                .unwrap(),
+        );
+        let turn = claim(&mut fixture, root, 10).expect("the mail starts a root turn");
+        run_state(&mut fixture, turn.run.lease(), RunState::Blocked);
+        fixture.store.settle_agent_turn(turn.run.id, 11).unwrap();
+        let blocked = fixture.store.get_run(turn.run.id).unwrap();
+        if resumes {
+            let receipt = fixture
+                .store
+                .execute(
+                    &CommandRequest::new(Command::ResumeRun {
+                        run_id: blocked.id,
+                        expected_epoch: blocked.epoch,
+                    }),
+                    12,
+                )
+                .unwrap();
+            let CommandResult::Run(resumed) = receipt.result else {
+                panic!("expected the resumed run");
+            };
+            consume(&mut fixture, root, branch, resumed.lease(), first.item.sequence);
+            run_state(&mut fixture, resumed.lease(), RunState::Completed);
+        } else {
+            run_state(&mut fixture, blocked.lease(), RunState::Cancelled);
+        }
+        let next = accepted(
+            fixture
+                .operation(
+                    actor,
+                    &send(child.id, root, MailKind::Question, None, "And the other?"),
+                )
+                .unwrap(),
+        );
+        // Spaced after the failed turn, but not held.
+        assert!(
+            matches!(
+                delivery(&next).decision,
+                DeliveryDecision::Deferred { .. }
+            ),
+            "resumes: {resumes}: {:?}",
+            delivery(&next)
+        );
+        assert!(
+            claim(&mut fixture, root, 20_000).is_some(),
+            "resumes: {resumes}"
+        );
+    }
+}

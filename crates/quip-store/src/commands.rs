@@ -517,6 +517,7 @@ fn apply_with_waiting(
             run.pause_requested = false;
             run.pause_reason = None;
             put_run(c, &run)?;
+            agents::run_resumed(c, run.id)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
         }

@@ -409,35 +409,20 @@ fn claim(
     {
         return Ok(AgentClaim::Idle);
     }
-    let answers = match &agent {
-        None => match goals::active(c, id)? {
-            Some(goal) => match goal.checkpoint.status {
-                GoalStatusKind::Paused => paused_root == PausedRootMail::OneTurn,
-                GoalStatusKind::Blocked => !commands::session_has_unknown(c, id)?,
-                _ => false,
-            },
-            None => {
-                let paused = live
-                    .as_ref()
-                    .is_some_and(|run| run.pause_requested || run.state == RunState::Paused);
-                if paused && paused_root == PausedRootMail::Hold {
-                    return Ok(AgentClaim::Idle);
-                }
-                paused
-            }
-        },
+    match &agent {
+        // A root the user paused holds its mail unless it answers in one turn.
+        None if paused_root == PausedRootMail::Hold
+            && live
+                .as_ref()
+                .is_some_and(|run| run.pause_requested || run.state == RunState::Paused)
+            && goals::active_id(c, id)?.is_none() =>
+        {
+            return Ok(AgentClaim::Idle);
+        }
         Some(child) if child.branch_id != chat.active_branch => return Ok(AgentClaim::Idle),
-        Some(child) => match child.state {
-            AgentState::Complete | AgentState::Failed => true,
-            AgentState::Paused => {
-                child.paused_by() != Some(PauseCause::Ancestor)
-                    || answers::paused_ancestor(c, id)?.is_some()
-            }
-            AgentState::Pending | AgentState::Waiting => answers::paused_ancestor(c, id)?.is_some(),
-            _ => false,
-        },
-    };
-    if answers {
+        _ => {}
+    }
+    if answers::answers_mail(c, id, agent.as_ref(), live.as_ref(), paused_root)? {
         answer(c, limits, &chat, agent, live, model, now)
     } else {
         work(c, limits, &chat, agent, model, now)

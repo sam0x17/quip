@@ -754,8 +754,12 @@ returns to where it was: a paused agent stays paused, and a finished agent
 keeps its recorded result. A finished child whose worktree was removed answers
 with mail tools only. Three answering turns started by each other's mail are
 the limit; later mail in that exchange is held. When a turn that mail started
-fails before reading it, later mail is held, and each agent whose mail it left
-unread gets one notice.
+fails before reading it, later mail that would start an answering turn is held
+until `/agents wake`, and each agent whose mail it left unread gets one notice.
+A root whose failed turn the user resumes takes mail again. Escape ends an
+answering turn: the mail it had already taken in starts no other answering turn
+until `/agents wake AGENT_ID`, and a turn that began its own run, for a finished
+child or a blocked goal, completes that run.
 
 A pause records its cause: the user, the parent, Quip after a tool call with
 an unknown outcome, or a paused chat above. The user's cause outranks the
