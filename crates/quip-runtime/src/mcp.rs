@@ -304,8 +304,9 @@ impl McpServers {
 
     /// Closes sessions whose settings changed or that are disabled, and
     /// sessions unused for the idle timeout while no turn holds their chat.
-    /// A session answering a request is checked again later. A chat's status
-    /// for a server is kept while a turn holds the chat or the server's slot
+    /// A session answering a request is checked again later. A kept session
+    /// whose connection has ended counts as disconnected. A chat's status for
+    /// a server is kept while a turn holds the chat or the server's slot
     /// exists, and for the idle timeout after it was last observed, unless
     /// the server's settings changed. A failure recorded before any session
     /// opened is kept the same way.
@@ -329,17 +330,23 @@ impl McpServers {
                 let Ok(mut open) = slot.open.try_lock() else {
                     return true;
                 };
-                if open.as_ref().is_some_and(|entry| {
-                    settings.get(name) != Some(&entry.settings)
-                        || (!turn_running && idle(entry.last_used))
-                }) {
+                let Some(entry) = open.as_ref() else {
+                    return Arc::strong_count(slot) > 1;
+                };
+                let close = settings.get(name) != Some(&entry.settings)
+                    || (!turn_running && idle(entry.last_used));
+                // A kept session counts as connected only while its
+                // connection lasts.
+                let connected = !close && entry.session.is_connected();
+                if let Some(status) = health.get_mut(name) {
+                    status.connected = connected;
+                }
+                if close {
                     closed.extend(open.take());
                     slot.clear();
-                    if let Some(status) = health.get_mut(name) {
-                        status.connected = false;
-                    }
+                    return Arc::strong_count(slot) > 1;
                 }
-                open.is_some() || Arc::strong_count(slot) > 1
+                true
             });
             health.retain(|name, status| {
                 settings.get(name) == Some(&status.settings)

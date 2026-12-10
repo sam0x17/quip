@@ -55,6 +55,22 @@ const HUNG: &str = r#"
 while IFS= read -r line; do :; done
 "#;
 
+/// A server with one tool that exits once `stop` exists in its working
+/// directory.
+const DROPS: &str = r#"
+( while ! test -f stop; do /bin/sleep 0.02; done; kill $$ ) &
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"drops","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+
 struct Processes;
 
 impl ProcessObserver for Processes {
@@ -401,6 +417,41 @@ async fn a_connect_refused_before_a_session_opens_stays_while_a_turn_holds_the_c
     fixture.advance(Duration::from_secs(1));
     fixture.servers.reap();
     assert_eq!(fixture.status("remote").last_error, None);
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_that_drops_during_a_turn_stops_counting_as_connected() {
+    let mut fixture = Fixture::new(&[("drops", DROPS)]);
+    let cancellation = Cancellation::new();
+    let turn = fixture.turn(SessionId::new());
+    assert_eq!(turn.definitions(&cancellation).await.len(), 1);
+    fixture.advance(IDLE_TIMEOUT * 2);
+    fixture.servers.reap();
+    assert_eq!(fixture.status("drops").connected_sessions, 1);
+
+    fs::write(fixture.marker("stop"), "").unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            fixture.servers.reap();
+            if fixture.status("drops").connected_sessions == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reap kept counting a closed session as connected");
+    // The turn keeps the session, which is no failure until a request finds
+    // it closed.
+    assert!(turn.existing_slot("drops").is_some_and(|slot| {
+        slot.open.try_lock().is_ok_and(|open| {
+            open.as_ref()
+                .is_some_and(|entry| !entry.session.is_connected())
+        })
+    }));
+    assert_eq!(fixture.status("drops").last_error, None);
+    drop(turn);
     fixture.servers.shutdown().await.unwrap();
 }
 
