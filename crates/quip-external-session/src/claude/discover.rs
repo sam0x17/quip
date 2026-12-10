@@ -232,7 +232,7 @@ pub fn list(
 pub struct CwdFilter {
     /// The folder, canonical.
     pub canonical: PathBuf,
-    /// A long slug's prefix-shared directory ([`ProjectsDir::shared`]).
+    /// A long slug's prefix-shared directory ([`super::ProjectsDir::shared`]).
     pub shared: bool,
 }
 
