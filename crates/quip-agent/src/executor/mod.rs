@@ -19,7 +19,7 @@ pub use coordinated::{
     AgentFollowUpArgs, AgentListArgs, AgentTargetArgs, CoordinatedCall, CoordinatedFuture,
     CoordinatedResult, CoordinatedTools, coordinated_tool_definitions,
 };
-pub use journal::load_context;
+pub use journal::{load_context, load_context_with_times};
 pub use model::{ImageSizes, context_costs};
 use model::{has_partial, is_capacity};
 use preview::Progress;

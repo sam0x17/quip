@@ -1016,9 +1016,15 @@ preview, of a new stream or of a later phase such as a running tool, is taken
 before the journal read, and any preview is withheld while the page stops short
 of the chat's newest event, so a client that applies events before previews
 never sees a preview before what the executor committed ahead of it.
-`limit: 0` reads only the heads. The action is additive, so the local protocol
-version is unchanged; a daemon from before it answers with a `quip restart`
-hint. The TUI, print mode and `quip rpc` still poll.
+`limit: 0` reads only the heads. `ReadContext` pages a chat's model context as
+the next turn's executor projects it, without the system prompt: the messages
+from an offset, oldest first, each with the node it comes from and that node's
+time, plus the branch and context revision projected and the total count, which
+`limit: 0` reads alone. Each read projects the whole context within the
+executor's limits, so a client caches the total by branch and context revision.
+These actions are additive, so the local protocol version is unchanged; a daemon
+from before them answers with a `quip restart` hint. The TUI, print mode and
+`quip rpc` still poll.
 
 | Print exit code | Meaning |
 | --- | --- |

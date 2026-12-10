@@ -1,5 +1,6 @@
 use crate::{
     ExecutionConfig,
+    context_page::read_context,
     engine::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
@@ -649,6 +650,20 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
                 () = hung_up(&mut stream) => return Ok(()),
             }
+        } else if let ClientAction::ReadContext {
+            session_id,
+            offset,
+            limit,
+        } = request.action
+        {
+            // A projection reads the journal in several jobs, so it runs here,
+            // between other clients' jobs, and a client that hangs up ends it.
+            tokio::select! {
+                result = read_context(journal, session_id, offset, limit) => {
+                    result.map(|page| ServerResult::Context(Box::new(page)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
         } else if let ClientAction::ReadBlob {
             reference,
             offset,
@@ -1160,6 +1175,7 @@ fn dispatch(
         }
         ClientAction::GetTurnPreview { .. }
         | ClientAction::WaitEvents { .. }
+        | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {

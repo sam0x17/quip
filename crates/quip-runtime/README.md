@@ -43,9 +43,11 @@ authoritative. After every journal job, the daemon tells in-process watchers
 which chats the job committed events for; each ephemeral chat's journal does
 the same for its own events. `WaitEvents` long-polls one chat's events and a
 run's preview on those watches and on stored snapshots, for up to 25 s, without
-holding a journal job while it waits. Full text and tool artifacts use
-content-addressed blob storage. The client protocol supports UTF-8 text uploads
-up to 4 MiB and verified blob reads in chunks up to 64 KiB.
+holding a journal job while it waits. `ReadContext` pages a chat's model
+context as the executor projects it, reading the journal between other
+clients' jobs. Full text and tool artifacts use content-addressed blob
+storage. The client protocol supports UTF-8 text uploads up to 4 MiB and
+verified blob reads in chunks up to 64 KiB.
 
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,

@@ -97,6 +97,18 @@ pub async fn load_context(
     branch_id: BranchId,
     options: &RequestOptions,
 ) -> Result<LoadedContext, ExecutorError> {
+    Ok(load_context_with_times(journal, branch_id, options)
+        .await?
+        .0)
+}
+
+/// As [`load_context`], also giving when each node the projection selected
+/// was appended, by node ID.
+pub async fn load_context_with_times(
+    journal: &dyn Journal,
+    branch_id: BranchId,
+    options: &RequestOptions,
+) -> Result<(LoadedContext, BTreeMap<NodeId, TimestampMs>), ExecutorError> {
     let branch = journal.get_branch(branch_id).await?;
     let mut before = None;
     let mut tail = Vec::new();
@@ -177,11 +189,14 @@ pub async fn load_context(
         }
     }
     let mut builder = ProjectionBuilder::new();
-    if let Some(checkpoint) = checkpoint {
-        builder.push_selected(&checkpoint);
-    }
-    for node in retained.iter().rev().chain(tail.iter().rev()) {
+    let mut times = BTreeMap::new();
+    for node in checkpoint
+        .iter()
+        .chain(retained.iter().rev())
+        .chain(tail.iter().rev())
+    {
         builder.push_selected(node);
+        times.insert(node.id, node.created_at);
     }
     let projection = builder
         .finish_unchecked()
@@ -190,9 +205,12 @@ pub async fn load_context(
     if current.context_revision != branch.context_revision {
         return Err(StoreError::Conflict("branch changed while projecting context".into()).into());
     }
-    Ok(LoadedContext {
-        branch,
-        projection,
-        initialized,
-    })
+    Ok((
+        LoadedContext {
+            branch,
+            projection,
+            initialized,
+        },
+        times,
+    ))
 }

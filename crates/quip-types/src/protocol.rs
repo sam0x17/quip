@@ -580,6 +580,18 @@ pub enum ClientAction {
         preview: Option<PreviewWatch>,
         wait_ms: u32,
     },
+    // jsonl-rpc: the session RPC's page reads, additive as `WaitEvents` is.
+    /// The model context of this chat's active branch, as the next turn's
+    /// executor projects it but without the system prompt: messages
+    /// `offset..offset + limit`, oldest first, in a page bounded as
+    /// [`ClientAction::ReadEvents`] pages are. `limit` 0 reads only the total.
+    /// Each read projects the whole context, so cache the total by branch and
+    /// context revision rather than polling it.
+    ReadContext {
+        session_id: SessionId,
+        offset: u32,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -658,6 +670,7 @@ pub enum ServerResult {
     Mailbox(MailboxCursor),
     // jsonl-rpc.
     EventWait(Box<EventWait>),
+    Context(Box<ContextPage>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -716,4 +729,33 @@ pub struct EventWait {
     pub preview: Option<TurnPreview>,
     /// The wait ran out with nothing new.
     pub timed_out: bool,
+}
+
+// jsonl-rpc: `ClientAction::ReadContext`.
+
+/// An answer to [`ClientAction::ReadContext`], from one projection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextPage {
+    /// The branch projected: the chat's active branch at the read.
+    pub branch_id: BranchId,
+    /// That branch's context revision, which the whole context is of.
+    pub context_revision: Revision,
+    /// The number of messages in the whole context.
+    pub total: u32,
+    /// The requested messages, oldest first. A byte limit can end the page
+    /// before `limit`; continue from the offset after its last message.
+    pub messages: Vec<ContextMessage>,
+}
+
+/// One message of a chat's model context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextMessage {
+    /// The node the message comes from. A compaction's summary comes from its
+    /// compaction node, and one node can give several messages, as received
+    /// agent mail gives a call and its result.
+    pub node_id: NodeId,
+    /// When that node was appended.
+    pub created_at: TimestampMs,
+    /// The message as the model reads it, after context edits.
+    pub message: Message,
 }
