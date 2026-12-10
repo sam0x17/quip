@@ -323,6 +323,186 @@ fn per_chat_ceilings_only_lower_the_configured_window() {
     assert!(mac.with_ceiling(Some(1)).is_err());
 }
 
+fn overrides(reserve: Option<u64>, keep_recent: Option<u64>) -> ContextOverrides {
+    ContextOverrides {
+        automatic: true,
+        reserve,
+        keep_recent,
+    }
+}
+
+fn budgets(policy: CompactionPolicy) -> (u64, Option<ContextClamp>, u64, Option<ContextClamp>) {
+    (
+        policy.reserve_tokens,
+        policy.reserve_clamp,
+        policy.keep_recent_tokens,
+        policy.keep_recent_clamp,
+    )
+}
+
+#[test]
+fn context_overrides_default_to_the_automatic_policy() {
+    let defaults = ContextOverrides::default();
+    assert!(defaults.automatic);
+    assert_eq!((defaults.reserve, defaults.keep_recent), (None, None));
+    let policy = CompactionPolicy::for_capacity_with(1_048_576, 32_768, defaults).unwrap();
+    assert_eq!(policy, CompactionPolicy::mac_qwen());
+    assert_eq!(policy.trigger_tokens(), 983_040);
+    assert_eq!(budgets(policy), (65_536, None, 16_384, None));
+    assert!(policy.automatic());
+    for capacity in [2, 16, 4_096, 32_768, 184_320] {
+        assert_eq!(
+            CompactionPolicy::for_capacity_with(capacity, 32_768, defaults),
+            CompactionPolicy::for_capacity(capacity, 32_768)
+        );
+    }
+    let off = ContextOverrides {
+        automatic: false,
+        ..defaults
+    };
+    let policy = CompactionPolicy::for_capacity_with(1_048_576, 32_768, off).unwrap();
+    assert!(!policy.automatic());
+    assert_eq!(policy.trigger_tokens(), 983_040, "only the switch changes");
+}
+
+#[test]
+fn configured_budgets_are_clamped_to_the_window_and_say_so() {
+    let at = |window, reserve, keep_recent| {
+        CompactionPolicy::for_capacity_with(window, 32_768, overrides(reserve, keep_recent))
+            .unwrap()
+    };
+    let backend = Some(ContextClamp::Backend);
+    // Values inside the bounds apply as configured, smaller or larger than
+    // the automatic ones.
+    let policy = at(1_048_576, Some(32_768), Some(8_000));
+    assert_eq!(budgets(policy), (32_768, None, 8_000, None));
+    assert_eq!(policy.trigger_tokens(), 1_015_808);
+    assert_eq!(
+        budgets(at(1_048_576, Some(131_072), Some(40_000))),
+        (131_072, None, 40_000, None)
+    );
+    // A reserve stays between the output limit and a quarter of the window,
+    // so the trigger never falls below three quarters of it.
+    assert_eq!(budgets(at(1_048_576, Some(1_000), None)).0, 32_768);
+    assert_eq!(at(1_048_576, Some(1_000), None).reserve_clamp, backend);
+    let largest = at(1_048_576, Some(1 << 24), None);
+    assert_eq!(budgets(largest), (262_144, backend, 16_384, None));
+    assert_eq!(largest.trigger_tokens(), 786_432);
+    // A recent tail stays between one token and a sixteenth of the window.
+    assert_eq!(
+        budgets(at(1_048_576, None, Some(1 << 24))),
+        (65_536, None, 65_536, backend)
+    );
+    assert_eq!(
+        budgets(at(1_048_576, None, Some(0))),
+        (65_536, None, 1, backend)
+    );
+    // The default reserve on the 32,768-token llama.cpp profile and at a
+    // 16,384-token chat ceiling still leaves a policy that runs a turn.
+    for (window, reserve, tail) in [(32_768, 8_192, 2_048), (16_384, 4_096, 1_024)] {
+        let policy = at(window, Some(65_536), Some(16_384));
+        assert_eq!(budgets(policy), (reserve, backend, tail, backend));
+        assert!(policy.output_tokens <= policy.reserve_tokens);
+        assert!(policy.summary_retry_output_tokens < policy.trigger_tokens());
+        let history = projection(vec![
+            Message::text(Role::User, "first request"),
+            Message::text(Role::Assistant, "first answer"),
+            Message::text(Role::User, "second request"),
+        ]);
+        assert!(manual(&history, policy).messages_to_summarize().len() >= 2);
+    }
+}
+
+#[test]
+fn overrides_survive_a_lower_ceiling_or_backend_window() {
+    let configured = ContextOverrides {
+        automatic: false,
+        reserve: Some(65_536),
+        keep_recent: Some(16_384),
+    };
+    let mut maximum = CompactionPolicy::for_capacity_with(1_048_576, 32_768, configured).unwrap();
+    maximum.replay_thinking = false;
+    assert_eq!(budgets(maximum), (65_536, None, 16_384, None));
+    assert_eq!(maximum.with_ceiling(Some(4_194_304)).unwrap(), maximum);
+    let backend = Some(ContextClamp::Backend);
+    for (ceiling, reserve, tail) in [
+        (262_144, 65_536, 16_384),
+        (32_768, 8_192, 2_048),
+        (16_384, 4_096, 1_024),
+    ] {
+        let chat = maximum.with_ceiling(Some(ceiling)).unwrap();
+        assert_eq!(chat.overrides, configured);
+        assert!(!chat.automatic());
+        assert!(!chat.replay_thinking);
+        let clamp = (ceiling < 262_144).then_some(ContextClamp::Backend);
+        assert_eq!(budgets(chat), (reserve, clamp, tail, clamp));
+        // Lowering further rebuilds from the configured values, not from the
+        // clamped ones.
+        let again = chat.with_ceiling(Some(16_384)).unwrap();
+        assert_eq!(budgets(again), (4_096, backend, 1_024, backend));
+        assert_eq!(again.overrides, configured);
+    }
+}
+
+#[test]
+fn a_reserve_that_crowds_out_the_system_prompt_gives_way_to_the_automatic_one() {
+    let fixed = |system_prompt| FixedContextCosts {
+        system_prompt,
+        tool_schemas: 10_000,
+        images: 0,
+        other: 0,
+    };
+    let configured =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
+            .unwrap();
+    assert_eq!(configured.trigger_tokens(), 786_432);
+    // Room below the configured trigger for the fixed costs and a retried
+    // summary: the configured reserve stays.
+    assert_eq!(configured.with_fixed_costs(fixed(760_000)), configured);
+    // No room below it, but room below the automatic trigger.
+    let fitted = configured.with_fixed_costs(fixed(800_000));
+    assert_eq!(fitted.reserve_tokens, 65_536);
+    assert_eq!(fitted.reserve_clamp, Some(ContextClamp::SystemPrompt));
+    assert_eq!(fitted.trigger_tokens(), 983_040);
+    assert_eq!(fitted.overrides, configured.overrides);
+    assert_eq!(fitted.with_fixed_costs(fixed(800_000)), fitted);
+    // The automatic reserve leaves no room either: nothing changes, and the
+    // run reports the costs as it would without an override.
+    assert_eq!(configured.with_fixed_costs(fixed(970_000)), configured);
+    // A reserve smaller than the automatic one cannot be helped by it.
+    let small =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(32_768), None))
+            .unwrap();
+    assert_eq!(small.with_fixed_costs(fixed(1_000_000)), small);
+    // Without an override there is nothing to fall back from.
+    let automatic = CompactionPolicy::mac_qwen();
+    assert_eq!(automatic.with_fixed_costs(fixed(980_000)), automatic);
+    // A rebuilt policy starts from the configured reserve again, not from
+    // the automatic one this request fell back to.
+    let rebuilt = fitted.with_ceiling(Some(524_288)).unwrap();
+    assert_eq!(
+        budgets(rebuilt),
+        (131_072, Some(ContextClamp::Backend), 16_384, None)
+    );
+}
+
+#[test]
+fn manual_compaction_plans_with_automatic_compaction_off() {
+    let off = ContextOverrides {
+        automatic: false,
+        ..ContextOverrides::default()
+    };
+    let policy = CompactionPolicy::for_capacity_with(1_048_576, 32_768, off).unwrap();
+    let history = projection(vec![
+        Message::text(Role::User, "first request"),
+        Message::text(Role::Assistant, "first answer"),
+        Message::text(Role::User, "second request"),
+    ]);
+    let plan = manual(&history, policy);
+    assert_eq!(plan.policy, policy);
+    assert!(!plan.messages_to_summarize().is_empty());
+}
+
 #[test]
 fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     use quip_agent::compaction::{FixedContextCosts, MINIMUM_CONTEXT_CEILING, smallest_ceiling};

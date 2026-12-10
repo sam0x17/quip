@@ -149,6 +149,42 @@ impl From<FixedContextCosts> for ContextCosts {
     }
 }
 
+/// The user's `[context]` settings, applied to the automatic policy. The
+/// default is automatic compaction with automatic budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextOverrides {
+    /// Compact at the threshold and to recover from a capacity error. When
+    /// it is off the executor never compacts on its own; manual compaction
+    /// still works.
+    pub automatic: bool,
+    /// Tokens kept free for the reply and compaction. `None` is automatic.
+    pub reserve: Option<u64>,
+    /// Recent tokens kept verbatim when compacting. `None` is automatic.
+    pub keep_recent: Option<u64>,
+}
+
+impl Default for ContextOverrides {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            reserve: None,
+            keep_recent: None,
+        }
+    }
+}
+
+/// Why an effective budget differs from its configured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextClamp {
+    /// The context window bounds it: a reserve stays between the output
+    /// limit and a quarter of the window, a recent tail between one token
+    /// and a sixteenth of the window.
+    Backend,
+    /// The configured reserve leaves no room for the system prompt and tool
+    /// schemas, so the request uses the automatic reserve.
+    SystemPrompt,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionPolicy {
     pub replay_thinking: bool,
@@ -161,6 +197,13 @@ pub struct CompactionPolicy {
     pub summary_retry_output_tokens: u64,
     pub chunk_bytes: usize,
     pub minimum_chunk_bytes: usize,
+    /// The settings this policy was built with. Rebuilding it for a smaller
+    /// window keeps them.
+    pub overrides: ContextOverrides,
+    /// Set when `reserve_tokens` differs from the configured reserve.
+    pub reserve_clamp: Option<ContextClamp>,
+    /// Set when `keep_recent_tokens` differs from the configured tail.
+    pub keep_recent_clamp: Option<ContextClamp>,
 }
 
 /// The smallest per-chat context ceiling Quip offers. Smaller windows cannot
@@ -182,10 +225,37 @@ pub fn smallest_ceiling(fixed_tokens: u64, maximum: u64, provider_max_output_tok
     .unwrap_or(maximum)
 }
 
+/// The reserve without an override: at most 65,536 tokens and a quarter of
+/// the window, never below the output limit.
+fn automatic_reserve(context_window: u64, output: u64) -> u64 {
+    65_536
+        .min(context_window / 4)
+        .max(output)
+        .min(context_window.saturating_sub(1))
+}
+
 impl CompactionPolicy {
     pub fn for_capacity(
         context_window: u64,
         provider_max_output_tokens: u64,
+    ) -> Result<Self, CompactionError> {
+        Self::for_capacity_with(
+            context_window,
+            provider_max_output_tokens,
+            ContextOverrides::default(),
+        )
+    }
+
+    /// The automatic policy for a window with the user's overrides applied.
+    /// A configured reserve is clamped between the output limit and a
+    /// quarter of the window, so the trigger never falls below three
+    /// quarters of it; a configured recent tail between one token and a
+    /// sixteenth of the window. A clamped value reports
+    /// [`ContextClamp::Backend`].
+    pub fn for_capacity_with(
+        context_window: u64,
+        provider_max_output_tokens: u64,
+        overrides: ContextOverrides,
     ) -> Result<Self, CompactionError> {
         if context_window < 2 || provider_max_output_tokens == 0 {
             return Err(CompactionError::InvalidPolicy(
@@ -195,23 +265,36 @@ impl CompactionPolicy {
         let output = 32_768
             .min(provider_max_output_tokens)
             .min((context_window / 8).max(1));
-        let reserve = 65_536
-            .min(context_window / 4)
-            .max(output)
-            .min(context_window - 1);
+        let reserve = overrides.reserve.map_or_else(
+            || automatic_reserve(context_window, output),
+            |tokens| tokens.clamp(output, (context_window / 4).max(output)),
+        );
+        let keep_recent = overrides
+            .keep_recent
+            .map_or(16_384.min(context_window / 16), |tokens| {
+                tokens.clamp(1, (context_window / 16).max(1))
+            });
+        let clamp = |configured: Option<u64>, tokens: u64| {
+            configured
+                .filter(|configured| *configured != tokens)
+                .map(|_| ContextClamp::Backend)
+        };
         let summary_ceiling = provider_max_output_tokens.min((context_window / 4).max(1));
         Ok(Self {
             replay_thinking: true,
             context_window,
             provider_max_output_tokens,
             reserve_tokens: reserve,
-            keep_recent_tokens: 16_384.min(context_window / 16),
+            keep_recent_tokens: keep_recent,
             output_tokens: output,
             summary_initial_output_tokens: 4_096.min(summary_ceiling),
             summary_retry_output_tokens: 8_192.min(summary_ceiling),
             chunk_bytes: MAX_CHUNK_BYTES,
             minimum_chunk_bytes: usize::try_from((context_window / 256).clamp(1, 4_096))
                 .unwrap_or(4_096),
+            overrides,
+            reserve_clamp: clamp(overrides.reserve, reserve),
+            keep_recent_clamp: clamp(overrides.keep_recent, keep_recent),
         })
     }
 
@@ -219,17 +302,50 @@ impl CompactionPolicy {
         Self::for_capacity(1_048_576, 32_768).expect("valid built-in policy")
     }
 
-    /// Rebuild the policy for a smaller per-chat context ceiling. A ceiling at
-    /// or above this policy's window leaves it unchanged; the configured
-    /// window is never raised.
+    /// Whether the executor compacts on its own, at the threshold and to
+    /// recover from a capacity error.
+    pub fn automatic(self) -> bool {
+        self.overrides.automatic
+    }
+
+    /// Rebuild the policy for a smaller per-chat context ceiling or backend
+    /// window, keeping its overrides. A ceiling at or above this policy's
+    /// window leaves it unchanged; the configured window is never raised.
     pub fn with_ceiling(self, ceiling: Option<u64>) -> Result<Self, CompactionError> {
         match ceiling {
             Some(ceiling) if ceiling < self.context_window => {
-                let mut policy = Self::for_capacity(ceiling, self.provider_max_output_tokens)?;
+                let mut policy = Self::for_capacity_with(
+                    ceiling,
+                    self.provider_max_output_tokens,
+                    self.overrides,
+                )?;
                 policy.replay_thinking = self.replay_thinking;
                 Ok(policy)
             }
             _ => Ok(self),
+        }
+    }
+
+    /// The policy for one request with these fixed costs. When a configured
+    /// reserve leaves no room below the trigger for the fixed costs and a
+    /// retried summary, but the automatic reserve would, the request uses
+    /// the automatic reserve and reports [`ContextClamp::SystemPrompt`].
+    pub fn with_fixed_costs(self, fixed: FixedContextCosts) -> Self {
+        let needed = fixed
+            .total()
+            .saturating_add(self.summary_retry_output_tokens);
+        let automatic = automatic_reserve(self.context_window, self.output_tokens);
+        if self.overrides.reserve.is_none()
+            || needed <= self.trigger_tokens()
+            || automatic >= self.reserve_tokens
+            || needed > self.context_window.saturating_sub(automatic)
+        {
+            return self;
+        }
+        Self {
+            reserve_tokens: automatic,
+            reserve_clamp: Some(ContextClamp::SystemPrompt),
+            ..self
         }
     }
 

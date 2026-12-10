@@ -525,6 +525,7 @@ impl Executor {
                     provider.profile().image_tokens,
                     &mut image_sizes,
                 );
+                policy = policy.with_fixed_costs(costs.fixed);
                 if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
                     drop(permit);
                     return self.block(lease, reason).await;
@@ -626,22 +627,14 @@ impl Executor {
                     match count {
                         Ok(count) => {
                             input_tokens = count.input_tokens;
-                            if let Some(capacity) = count
-                                .backend_max_model_len
-                                .filter(|limit| *limit < policy.context_window)
-                            {
-                                policy = match CompactionPolicy::for_capacity(
-                                    capacity,
-                                    policy.provider_max_output_tokens,
-                                ) {
-                                    Ok(policy) => policy,
-                                    Err(error) => {
-                                        drop(permit);
-                                        return self.block(lease, error.to_string()).await;
-                                    }
-                                };
-                                policy.replay_thinking = self.request_options.replay_thinking;
-                            }
+                            // A smaller real window keeps the overrides.
+                            policy = match policy.with_ceiling(count.backend_max_model_len) {
+                                Ok(policy) => policy.with_fixed_costs(costs.fixed),
+                                Err(error) => {
+                                    drop(permit);
+                                    return self.block(lease, error.to_string()).await;
+                                }
+                            };
                         }
                         Err(error) if error.kind == ErrorKind::Unsupported => {}
                         Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
