@@ -143,7 +143,6 @@ impl Client {
     }
 }
 
-/// Proxies bounded newline-framed requests without mixing diagnostics into stdout.
 /// The result the user's reconciliation records for a tool call whose
 /// outcome was unknown.
 pub fn reconciliation(succeeded: bool) -> ToolOutcome {
@@ -160,6 +159,7 @@ pub fn reconciliation(succeeded: bool) -> ToolOutcome {
     }
 }
 
+/// Proxies bounded newline-framed requests without mixing diagnostics into stdout.
 pub async fn proxy_rpc(
     client: &mut Client,
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
