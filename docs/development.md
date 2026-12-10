@@ -1115,7 +1115,7 @@ holds:
 
 - 90 colors in hex, 256-color and truecolor form;
 - Pi's built-in `dark` and `light` themes per token;
-- the result or exact error for 80 theme documents loaded through Pi's own file
+- the result or exact error for 85 theme documents loaded through Pi's own file
   loader;
 - 21 theme settings and 28 `COLORFGBG` values;
 - the SHA-256 of every Pi module that ran.

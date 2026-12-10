@@ -469,12 +469,34 @@ fn resolve_reference<'a>(
         if visited.contains(name) {
             return Err(format!("Circular variable reference detected: {name}"));
         }
-        value = vars
-            .get(name)
-            .ok_or_else(|| format!("Variable reference not found: {name}"))?;
+        let Some(next) = vars.get(name) else {
+            // Pi's `name in vars` also finds the members every object inherits, and then fails
+            // on the function or object it reads instead of a color.
+            if OBJECT_PROTOTYPE.contains(&name) {
+                return Err("value.startsWith is not a function".into());
+            }
+            return Err(format!("Variable reference not found: {name}"));
+        };
+        value = next;
         visited.insert(name);
     }
 }
+
+/// The own properties of JavaScript's `Object.prototype` (Node 26), which a JSON object inherits.
+const OBJECT_PROTOTYPE: [&str; 12] = [
+    "constructor",
+    "__defineGetter__",
+    "__defineSetter__",
+    "hasOwnProperty",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toString",
+    "valueOf",
+    "__proto__",
+    "toLocaleString",
+];
 
 fn is_literal(text: &str) -> bool {
     let function = |name: &str| {

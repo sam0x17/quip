@@ -205,6 +205,12 @@ const documents = [
   ["var-self", json(withColors({ accent: "a" }, { vars: { a: "a" } }))],
   ["var-first-error", json(withColors({ border: "first", accent: "second" }))],
   ["var-before-color", json(withColors({ accent: "#xyz", border: "nope" }))],
+  // `name in vars` also finds Object.prototype's members, unless the theme defines its own.
+  ["proto-constructor", json(withColors({ accent: "constructor" }))],
+  ["proto-to-string", json(withColors({ accent: "toString" }, { vars: { a: "#123" } }))],
+  ["proto-proto", json(withColors({ border: "__proto__" }))],
+  ["proto-chain", json(withColors({ accent: "a" }, { vars: { a: "hasOwnProperty" } }))],
+  ["proto-own", `{"name":"x","vars":{"__proto__":"#123","valueOf":7},"colors":${json({ ...base.colors, accent: "__proto__", border: "valueOf" })}}`],
   ["color-invalid-hex", json(withColors({ accent: "#xyz" }))],
   ["color-invalid-word", json(withColors({ accent: "oklch(bad" }))],
   ["color-oklch-range", json(withColors({ accent: "oklch(1.5 0 0)" }))],
