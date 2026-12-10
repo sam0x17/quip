@@ -285,6 +285,8 @@ pub(crate) struct Replay {
     /// Shell rows printed before the document, as when Quip starts below a
     /// prompt.
     prompt: usize,
+    /// The first row the last draw changed, if it changed any.
+    changed: Option<usize>,
 }
 
 impl Replay {
@@ -295,6 +297,7 @@ impl Replay {
             inline: Inline::default(),
             screen: Screen::new(width, height),
             prompt: 0,
+            changed: None,
         }
     }
 
@@ -324,6 +327,7 @@ impl Replay {
 
     /// Draw `lines` as `TerminalGuard::draw_inline` would and return its plan.
     pub(crate) fn draw(&mut self, lines: Vec<Line<'static>>) -> InlinePlan {
+        self.changed = first_change(&self.inline.previous, &lines);
         let mut output = Vec::new();
         let plan = self
             .inline
@@ -370,11 +374,22 @@ impl Replay {
 
     /// Whether the document rows on the screen above the cursor, at most
     /// `height - 1`, are the last rows of `lines`, with nothing below the
-    /// cursor. This holds even after a change above the window left stale
-    /// rows in scrollback: the cursor never drifts from the document's end.
+    /// cursor, and include every row from the last draw's first change on,
+    /// as many as fit. This holds even after a change above the window left
+    /// stale rows in scrollback: the cursor never drifts from the
+    /// document's end, and a change never stays off a screen with room.
     pub(crate) fn check_screen(&self, lines: &[Line<'static>]) -> Result<(), String> {
         let on_screen = self.rows_on_screen();
         let fits = lines.len().min(usize::from(self.height.saturating_sub(1)));
+        if let Some(first) = self.changed {
+            let changed = (lines.len() - first).min(fits);
+            if on_screen < changed {
+                return Err(format!(
+                    "the change from row {first} is off the screen: {on_screen} rows shown, \
+                     {changed} changed rows fit"
+                ));
+            }
+        }
         // Rows print independently, so the tail prints as the whole would.
         let expected = printed(self.width, &lines[lines.len().saturating_sub(on_screen)..]);
         let shown = &self.screen.rows[self.screen.row - on_screen..self.screen.row];
@@ -403,6 +418,16 @@ fn printed(width: u16, lines: &[Line<'static>]) -> Vec<Row> {
     let mut screen = Screen::new(width, height);
     screen.feed(&output);
     screen.document()
+}
+
+/// The first row where `new` differs from `old`, if it does.
+fn first_change(old: &[Line<'static>], new: &[Line<'static>]) -> Option<usize> {
+    (old != new).then(|| {
+        old.iter()
+            .zip(new)
+            .take_while(|(old, new)| old == new)
+            .count()
+    })
 }
 
 fn blank_row(width: usize, pen: &Pen) -> Row {
@@ -630,33 +655,68 @@ mod tests {
         replay.assert_shows(&document);
 
         // Row 11 is within `height - 1` of the end but already in
-        // scrollback: it is not drawn, and the cursor stays put.
+        // scrollback, where it stays (P5). The screen has room, so the
+        // document is printed again from row 11 below the rows in
+        // scrollback, and the edit shows; the cursor stays at the end.
         let (mut replay, mut document) = shrunken();
         document[11] = Line::raw("line 011 edited");
         assert_eq!(
             replay.draw(document.clone()),
-            InlinePlan::InPlace(Vec::new())
+            InlinePlan::From {
+                rewind: 4,
+                from: 11
+            }
         );
+        replay.check_screen(&document).unwrap();
+        assert_eq!(replay.rows_on_screen(), 6);
+        let mut shown: Vec<String> = vec!["line 011".into(), "line 012".into()];
+        shown.extend(document[11..].iter().map(ToString::to_string));
+        assert_eq!(replay.screen.text()[11..], shown);
+        // Later changes inside the window are drawn where they stand.
+        document[16] = Line::raw("line 016 edited");
+        assert_eq!(replay.draw(document.clone()), InlinePlan::InPlace(vec![16]));
         replay.check_screen(&document).unwrap();
         document.extend(numbered(3, "tail"));
         replay.draw(document.clone());
         replay.check_screen(&document).unwrap();
-        let mut stale = document.clone();
-        stale[11] = Line::raw("line 011");
-        replay.assert_shows(&stale);
 
-        // An insertion there reprints only the rows on screen.
+        // An insertion there is printed the same way.
         let (mut replay, mut document) = shrunken();
         document.insert(12, Line::raw("inserted"));
         assert_eq!(
             replay.draw(document.clone()),
             InlinePlan::From {
                 rewind: 4,
+                from: 12
+            }
+        );
+        replay.check_screen(&document).unwrap();
+        assert_eq!(replay.rows_on_screen(), 6);
+    }
+
+    /// When a shrink removes the rows on screen and more, nothing of the new
+    /// document would be left on screen; the planner prints its last
+    /// screenful instead of leaving the screen blank, and later edits to it
+    /// are drawn.
+    #[test]
+    fn a_shrink_above_the_window_leaves_the_end_on_screen() {
+        let mut replay = Replay::new(30, 8);
+        let mut document = numbered(40, "line");
+        replay.draw(document.clone());
+        document.truncate(20);
+        document[5] = Line::raw("line 005 edited");
+        assert_eq!(
+            replay.draw(document.clone()),
+            InlinePlan::From {
+                rewind: 7,
                 from: 13
             }
         );
         replay.check_screen(&document).unwrap();
-        assert_eq!(replay.shown_rows(), document.len());
+        assert_eq!(replay.rows_on_screen(), 7);
+        document[18] = Line::raw("line 018 edited");
+        assert_eq!(replay.draw(document.clone()), InlinePlan::InPlace(vec![18]));
+        replay.check_screen(&document).unwrap();
     }
 
     /// A lower terminal keeps fewer rows on screen, so the window shrinks
@@ -718,21 +778,12 @@ mod tests {
         }
     }
 
-    fn first_change(old: &[Line<'static>], new: &[Line<'static>]) -> Option<usize> {
-        (old != new).then(|| {
-            old.iter()
-                .zip(new)
-                .take_while(|(old, new)| old == new)
-                .count()
-        })
-    }
-
     /// Random appends, edits, insertions, removals and truncations, mostly
     /// inside the window and sometimes above it, below a shell prompt of
     /// random height. After every draw the screen ends with the document and
-    /// the planner's count of rows on screen matches the terminal's. Until a
-    /// change lands above the window the terminal shows exactly the
-    /// document, and until rows above it are removed, as many rows.
+    /// shows its changed rows, as many as fit, and the planner's count of
+    /// rows on screen matches the terminal's. Until a change lands above the
+    /// window the terminal shows exactly the document.
     #[test]
     fn random_updates_keep_the_screen_on_the_document() {
         const WIDTH: u16 = 24;
@@ -743,7 +794,7 @@ mod tests {
             let mut replay = Replay::below_prompt(WIDTH, height, prompt);
             let mut document: Vec<Line<'static>> = Vec::new();
             let mut label = 0;
-            let (mut exact, mut counted) = (true, true);
+            let mut exact = true;
             for step in 0..40 {
                 let before = document.clone();
                 let length = document.len();
@@ -798,14 +849,6 @@ mod tests {
                 );
                 exact &= first_change(&before, &document)
                     .is_none_or(|first| first >= length.saturating_sub(window));
-                // Only removing rows above the window leaves extra rows.
-                counted &= document.len() >= length.saturating_sub(window);
-                assert!(
-                    !counted || replay.shown_rows() == document.len(),
-                    "{context}: {} rows shown for {}",
-                    replay.shown_rows(),
-                    document.len()
-                );
                 if exact && let Err(problem) = replay.check(&document) {
                     panic!("{context}: {problem}");
                 }

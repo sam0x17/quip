@@ -1139,10 +1139,14 @@ bytes to a small terminal with scrollback and check that it shows exactly the
 document after each update. The cursor can climb only over the document rows
 still on the screen: at most one row less than the terminal's height, and fewer
 after the document shrinks, because the rows above it have scrolled into
-scrollback. A change above that window, such as Ctrl+O on a long chat, is not
-reprinted. The tests record that gap and check that the screen still ends with
-the document. A randomized test applies appends, edits, insertions, removals
-and truncations to a document printed below a shell prompt.
+scrollback. A change above that window, such as Ctrl+O on a long chat, cannot
+be redrawn where it stands, so scrollback keeps the old rows. When the screen
+would then show less of the document than fits, the document is printed again
+below them, from the change or from its last screenful. The tests record that
+gap and check that after every update the screen ends with the document and
+shows the changed rows, as many as fit. A randomized test applies appends,
+edits, insertions, removals and truncations to a document printed below a shell
+prompt.
 
 The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
 model and are kept out of Git in `.local/verification/transcript-ui/`. The

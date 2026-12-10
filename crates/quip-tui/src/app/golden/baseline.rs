@@ -425,8 +425,9 @@ fn baseline_screens_match_their_goldens() {
 /// window, the terminal shows exactly the document. On `main`, Ctrl+O
 /// changes rows above that window and they stay as they were (P5); the test
 /// names the first screen at or after the first draw that differs. Every
-/// draw, before and after that, leaves the screen ending with the document.
-/// On a terminal tall enough for the whole chat, every draw matches.
+/// draw, before and after that, leaves the screen ending with the document
+/// and showing its changes. On a terminal tall enough for the whole chat,
+/// every draw matches.
 #[test]
 fn regular_mode_shows_the_document_until_a_change_above_the_window() {
     for (width, height, diverges) in [
@@ -458,9 +459,10 @@ fn regular_mode_shows_the_document_until_a_change_above_the_window() {
 }
 
 /// Closing a long picker shrinks the document, so fewer than `height - 1`
-/// of its rows stay on screen. Typing then changes rows near the end, and
-/// each draw must reach only the rows still on screen: rewinding further
-/// would print rows that are already in scrollback a second time.
+/// of its rows stay on screen. Typing then changes rows inside that smaller
+/// window and is drawn exactly. Ctrl+T then changes rows in scrollback (P5):
+/// the document is printed again from the first of them, so the screen
+/// shows the change, and typing after it is drawn in place.
 #[test]
 fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     let (width, height) = (80, 24);
@@ -476,7 +478,6 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
         if let Err(problem) = replay.check_screen(&lines) {
             panic!("{plan:?}: {problem}");
         }
-        assert_eq!(replay.shown_rows(), lines.len(), "{plan:?}");
         if exact.get()
             && let Err(problem) = replay.check(&lines)
         {
@@ -503,8 +504,14 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     assert_eq!(walk.app.editor.text(), "hello");
     let window = replay.borrow().rows_on_screen();
     assert!(window < usize::from(height) - 1, "{window} rows on screen");
-    // Ctrl+T reaches rows in scrollback, which only Pi's full reprint can
-    // redraw (P5); the screen must still end with the document.
+    // Ctrl+T changes rows in scrollback, which only Pi's full reprint can
+    // redraw (P5). The document is printed again from the first of them, so
+    // the screen ends with the document and shows the change.
     exact.set(false);
     walk.control('t');
+    let length = walk.app.inline_document(width, height).len();
+    let shown = replay.borrow().shown_rows();
+    assert!(shown > length, "{shown} rows shown for {length}");
+    // Typing is drawn where it stands again.
+    walk.type_text("!");
 }
