@@ -815,11 +815,28 @@ impl ChatScope {
             open = slot.open.lock() => open,
         };
         let Some(entry) = open
-            .as_mut()
+            .as_ref()
             .filter(|entry| entry.extension == extension && slot.advertised_to(lease, &extension))
         else {
             return refusal(NOT_ADVERTISED);
         };
+        // A process started with another placement, such as one a command
+        // held while this turn listed its tools, starts again with this
+        // turn's before the call reaches it.
+        if entry.session.launch() != &self.launch(&extension.settings) {
+            open = match self.start(&slot, open, &extension, cancellation).await {
+                Ok(open) => open,
+                Err(error) => return refusal(error),
+            };
+            if !slot
+                .advertise(&extension, lease)
+                .iter()
+                .any(|tool| tool.name == name)
+            {
+                return refusal(NOT_ADVERTISED);
+            }
+        }
+        let entry = open.as_mut().expect("advertised extension session");
         entry.last_used = Instant::now();
         let result = entry
             .session

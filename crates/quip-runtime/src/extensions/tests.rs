@@ -344,3 +344,43 @@ async fn requests_outside_a_turn_use_its_process_until_the_turn_ends() {
     assert_ne!(pid(&after.output), pid(&first));
     fixture.extensions.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_turn_restarts_a_process_another_binding_started_before_calling_it() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, REPORTER);
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let before = fixture.labelled(session, "before");
+    let first = before
+        .run_command("fake", "report", "", &cancellation)
+        .await
+        .output;
+    assert!(first.starts_with("label=before pid="), "{first}");
+
+    // A command still holds that process when a turn with a refreshed
+    // binding lists its tools, so the turn gets its last manifest.
+    let slot = before.existing_slot("fake").unwrap();
+    let busy = slot.open.lock().await;
+    let lease = lease();
+    let turn = TurnExtensions::new(fixture.labelled(session, "after"), lease);
+    assert_eq!(turn.scope.definitions(lease, &cancellation).await.len(), 1);
+    drop(busy);
+
+    // The call starts the process again with the turn's binding first.
+    let answered = turn
+        .scope
+        .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+        .await
+        .unwrap();
+    assert!(!answered.is_error, "{}", text(&answered));
+    let answered = text(&answered);
+    assert!(answered.starts_with("label=after pid="), "{answered}");
+    assert_ne!(pid(&answered), pid(&first));
+    // Later requests reach that process.
+    let command = before
+        .run_command("fake", "report", "", &cancellation)
+        .await;
+    assert_eq!(command.output, answered);
+    drop(turn);
+    fixture.extensions.shutdown().await.unwrap();
+}
