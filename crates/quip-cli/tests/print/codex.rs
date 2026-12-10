@@ -408,6 +408,57 @@ fn codex_login_status_narrows_the_reason_and_codex_api_key_reaches_openai_base_u
 }
 
 #[test]
+fn provider_list_runs_no_codex_while_codex_is_off() {
+    let fixture = codex_fixture(ProviderEnabled::Off, false);
+    // Without model_catalog_json, reading the catalog runs `codex --version`
+    // and `codex debug models --bundled`.
+    std::fs::write(
+        fixture.home.join(".codex/config.toml"),
+        format!(
+            "model_provider = \"gateway\"\n[model_providers.gateway]\nname = \"OpenAI\"\n\
+             base_url = \"https://gateway.example.test/backend-api/codex\"\n\
+             experimental_bearer_token = {BEARER:?}\n"
+        ),
+    )
+    .unwrap();
+    let (log, invocations) = cli_log(&fixture);
+    let env = [("FAKE_CLI_LOG", log.as_str())];
+    let list = fixture.run(&["provider", "list"], &env);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    assert_clean(&list);
+    assert_eq!(
+        stdout(&list),
+        "provider  enabled  status    detail\n\
+         claude    off      disabled  off in settings ([providers.claude] enabled)\n\
+         codex     off      disabled  Bearer token (experimental_bearer_token, ~/.codex/config.toml) via gateway.example.test\n"
+    );
+    let json = fixture.run(&["provider", "list", "--json"], &env);
+    assert_clean(&json);
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["providers"][1]["status"], "disabled");
+    assert_eq!(value["providers"][1]["verdict"], "ready");
+    assert_eq!(value["providers"][1]["endpoint"], "gateway.example.test");
+    assert_eq!(invocations(), "", "no codex runs for an off provider");
+
+    // Enabled, the list reads the catalog as a chat would.
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..ClaudeProviderSettings::default()
+        },
+        codex: CodexProviderSettings {
+            enabled: ProviderEnabled::Auto,
+            ..CodexProviderSettings::default()
+        },
+    });
+    let list = fixture.run(&["provider", "list"], &env);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    let lines = invocations();
+    assert!(lines.contains("--version"), "{lines}");
+    assert!(lines.contains("debug models --bundled"), "{lines}");
+}
+
+#[test]
 fn doctor_reports_codex_as_notices_unless_it_is_on() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let fake = runtime.block_on(FakeResponses::start());

@@ -168,6 +168,20 @@ pub fn resolve_codex(
     ))
 }
 
+/// [`resolve_codex`] without the catalog, so nothing runs: for `quip
+/// provider list` while Codex is off.
+fn resolve_codex_without_catalog(
+    settings: &ProvidersSettings,
+    cwd: Option<PathBuf>,
+) -> std::result::Result<CodexReport, Box<dyn Error>> {
+    let cwd = directory(cwd)?;
+    Ok(CodexReport::resolve_without_catalog(
+        EnvView::from_vars(std::env::vars_os()),
+        &cwd,
+        settings,
+    ))
+}
+
 /// Claude as the model flags and `--list-models` see it: what a chat
 /// started here would list. `None` when Claude is off or the settings can't
 /// be read, which the caller reports on its own.
@@ -340,7 +354,13 @@ fn codex_credential(report: &CodexReport) -> String {
 fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
     let report = resolve(&settings, None)?;
-    let codex = resolve_codex(&settings, None, &ProcessSpawner::new(std::env::temp_dir()))?;
+    // Off hides Codex everywhere, so its catalog, which may run `codex`, is
+    // not read for it.
+    let codex = if settings.codex.enabled == ProviderEnabled::Off {
+        resolve_codex_without_catalog(&settings, None)?
+    } else {
+        resolve_codex(&settings, None, &ProcessSpawner::new(std::env::temp_dir()))?
+    };
     let host = report
         .endpoint
         .as_ref()

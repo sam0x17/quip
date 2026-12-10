@@ -150,6 +150,22 @@ impl CodexReport {
         settings: &ProvidersSettings,
         spawner: &dyn Spawner,
     ) -> Self {
+        Self::resolve_with(env, cwd, settings, Some(spawner))
+    }
+
+    /// [`Self::resolve`] without the catalog: it reads files and runs
+    /// nothing, and lists no model. `quip provider list` uses it while Codex
+    /// is off, which hides it everywhere (EP §4.1.5).
+    pub fn resolve_without_catalog(env: EnvView, cwd: &Path, settings: &ProvidersSettings) -> Self {
+        Self::resolve_with(env, cwd, settings, None)
+    }
+
+    fn resolve_with(
+        env: EnvView,
+        cwd: &Path,
+        settings: &ProvidersSettings,
+        spawner: Option<&dyn Spawner>,
+    ) -> Self {
         let settings = &settings.codex;
         let mut report = Self {
             enabled: settings.enabled,
@@ -263,6 +279,10 @@ impl CodexReport {
             source: endpoint.base_url_source.clone(),
         });
         report.billing = Some(endpoint.billing);
+        let Some(spawner) = spawner else {
+            report.config = Some(config);
+            return report;
+        };
         let caching = CachingSpawner::new(spawner, &report.statics);
         let (catalog, _) = load_catalog(&config, &report.env, &caching);
         report.catalog = Some(catalog.source);
