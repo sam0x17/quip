@@ -324,7 +324,8 @@ async fn setup_offers_unpin_at_a_terminal_and_prints_the_command_otherwise() {
             "Your settings keep values an earlier setup wrote, so the measurement cannot choose \
              them:",
             "  context_tokens = 32768 (an earlier setup's default)",
-            "Run `quip probe --unpin` to remove them.",
+            "Run `quip probe --unpin` at a terminal, or `quip probe --unpin --yes`, to remove \
+             them.",
         ]
     );
     let (out, applied) = offer(true, false).await;

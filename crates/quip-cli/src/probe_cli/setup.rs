@@ -179,7 +179,7 @@ where
         writeln!(out, "  {} ({})", pin.line, pin.why)?;
     }
     if !terminal {
-        writeln!(out, "Run `quip probe --unpin` to remove them.")?;
+        writeln!(out, "Run {} to remove them.", unpin_command(false))?;
         return Ok(());
     }
     let answer = ask_unless_interrupted(ask, "Remove them now?", interrupts).await?;

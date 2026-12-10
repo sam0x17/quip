@@ -288,7 +288,10 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
             )
             .await?;
         } else {
-            output.line("Run `quip probe --unpin` to let the probe choose.")?;
+            output.line(&format!(
+                "Run {} to let the probe choose.",
+                unpin_command(terminal)
+            ))?;
         }
     }
     finish(code)
@@ -1159,6 +1162,17 @@ async fn confirm_unless_interrupted(
             eprintln!();
             Ok(false)
         }
+    }
+}
+
+/// The command that removes historical pins, as advice. Without a terminal
+/// `--unpin` changes nothing unless `--yes` gives consent, so both forms are
+/// named there.
+fn unpin_command(terminal: bool) -> &'static str {
+    if terminal {
+        "`quip probe --unpin`"
+    } else {
+        "`quip probe --unpin` at a terminal, or `quip probe --unpin --yes`,"
     }
 }
 
