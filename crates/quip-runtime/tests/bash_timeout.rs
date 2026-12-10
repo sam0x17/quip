@@ -28,14 +28,14 @@ fn main() {
         Some("__shell-guard") => return helper(quip_tools::run_shell_guard()),
         _ => {}
     }
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.iter().any(|arg| arg == "--list") {
-        println!("{NAME}: test");
+    let (list, selected) = selection(std::env::args().skip(1));
+    if list {
+        if selected {
+            println!("{NAME}: test");
+        }
         return;
     }
-    if let Some(filter) = args.iter().find(|arg| !arg.starts_with('-'))
-        && !NAME.contains(filter.as_str())
-    {
+    if !selected {
         println!("test result: ok. 0 passed; 0 failed; 1 filtered out");
         return;
     }
@@ -45,6 +45,53 @@ fn main() {
         .unwrap()
         .block_on(root_continues_after_a_bash_timeout());
     println!("test {NAME} ... ok");
+}
+
+/// The libtest options whose value follows as a separate argument.
+const VALUED: [&str; 6] = [
+    "--test-threads",
+    "--format",
+    "--color",
+    "--logfile",
+    "--shuffle-seed",
+    "-Z",
+];
+
+/// Read libtest arguments as the harness would: whether to list, and whether
+/// this one test is selected by the filters, `--skip`, `--exact` and
+/// `--ignored`. Option values are not filters.
+fn selection(args: impl IntoIterator<Item = String>) -> (bool, bool) {
+    let (mut list, mut exact, mut ignored) = (false, false, false);
+    let (mut filters, mut skips) = (Vec::new(), Vec::new());
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--exact" => exact = true,
+            "--ignored" => ignored = true,
+            "--skip" => skips.extend(args.next()),
+            option if VALUED.contains(&option) => {
+                args.next();
+            }
+            option if option.starts_with('-') => {
+                if let Some(skip) = option.strip_prefix("--skip=") {
+                    skips.push(skip.to_owned());
+                }
+            }
+            _ => filters.push(arg),
+        }
+    }
+    let matches = |pattern: &String| {
+        if exact {
+            NAME == pattern
+        } else {
+            NAME.contains(pattern.as_str())
+        }
+    };
+    let selected = !ignored
+        && (filters.is_empty() || filters.iter().any(matches))
+        && !skips.iter().any(matches);
+    (list, selected)
 }
 
 fn helper(result: std::io::Result<()>) {
