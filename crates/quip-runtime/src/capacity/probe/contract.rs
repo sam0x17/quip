@@ -1,8 +1,8 @@
 //! The probe's resource contract: when a probe may start, when a step must
 //! stop, and how.
 //!
-//! Every rule is a pure function of samples, so the same samples always get
-//! the same verdict:
+//! Every rule judges samples alone, so the same samples always get the same
+//! verdict:
 //!
 //! - [`mac_start_gate`] and [`linux_start_gate`] judge samples taken over at
 //!   least [`GATE_WINDOW`] before a probe stops the production engine, and
@@ -10,18 +10,20 @@
 //! - [`mac_abort`] and [`linux_abort`] judge each new sample during a step
 //!   against the step's recent samples. [`MacWatch`] and [`LinuxWatch`] keep
 //!   those samples and the step's summary for the report.
-//! - [`Abort::action`] and [`keeps_rising`] decide what stopping means:
-//!   cancel the request, and stop the probe engine when memory keeps rising
-//!   for [`ESCALATION_WINDOW`] after the cancel, or at once for another
-//!   compute job.
+//! - [`Abort::action`] and the watches' `must_stop_engine` decide what
+//!   stopping means: cancel the request, and stop the probe engine when,
+//!   [`ESCALATION_WINDOW`] after the cancel, a memory limit still holds or
+//!   the probe's memory rose past what it reached by then; or stop it at
+//!   once for another compute job. Whether a backend abandons a cancelled
+//!   prefill is unverified, so the engine's memory decides, not the cancel.
 //!
 //! The Mac budget `B` the footprint must stay under is
 //! [`mac_probe_budget`]. The constants are probe v1's.
 
 use super::cost::LoadPrediction;
 use super::sample::{
-    GpuProcess, LinuxSample, MacSample, Neighbor, Peak, PeakSource, Recent, StepPeak, Summary,
-    Timed, keeps_rising,
+    GpuProcess, GpuSample, LinuxSample, MacSample, Neighbor, Peak, PeakSource, Recent, StepPeak,
+    Summary, Timed,
 };
 use crate::capacity::{
     ProbeStep, ProbeStepOutcome, grouped,
@@ -67,9 +69,13 @@ pub const AUTOMATIC_RESIDENT_PERCENT: u8 = 90;
 /// many samples in a row. One failed read, such as an `nvidia-smi` timeout,
 /// is tolerated.
 pub const UNREADABLE_SAMPLES: usize = 2;
-/// After a cancel, a probe engine whose memory keeps rising this long is
-/// stopped.
+/// After a cancel, the probe engine is stopped when a memory limit still
+/// holds this long after it, or later, or when its memory rises past what
+/// it reached in this time. The time lets a prefill stop at the end of its
+/// chunk.
 pub const ESCALATION_WINDOW: Duration = Duration::from_secs(2);
+/// ... by more than this, so allocator noise never stops it.
+pub const ESCALATION_GROWTH_BYTES: u64 = 64 * MIB;
 
 /// Who asked for a probe. Explicit and setup probes say what a cold load
 /// costs and proceed; automatic probes never cause one.
@@ -434,8 +440,9 @@ pub enum Abort {
 /// What stopping a step does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbortAction {
-    /// Cancel the request, then stop the probe engine if its memory keeps
-    /// rising for [`ESCALATION_WINDOW`].
+    /// Cancel the request, then stop the probe engine if, from
+    /// [`ESCALATION_WINDOW`] after the cancel, a memory limit still holds or
+    /// its memory rises past what it reached in that time.
     CancelRequest,
     /// Stop the probe engine now: Quip never computes beside another job.
     StopEngine,
@@ -606,7 +613,7 @@ pub fn mac_abort(
         return Some(Abort::SwapGrowth { bytes: now - start });
     }
     unreadable(
-        recent,
+        recent.iter(),
         [
             (Reading::FreeLevel, |sample| sample.free_percent.is_none()),
             (Reading::Swap, |sample| sample.swap_used_bytes.is_none()),
@@ -624,16 +631,66 @@ pub fn mac_abort(
 type Needed<T> = (Reading, fn(&T) -> bool);
 
 /// The first of `needed` that each of the last [`UNREADABLE_SAMPLES`] of
-/// `recent` lacks.
-fn unreadable<T, const N: usize>(recent: &[T], needed: [Needed<T>; N]) -> Option<Abort> {
-    let tail = &recent[recent.len().saturating_sub(UNREADABLE_SAMPLES)..];
+/// `recent`, oldest first, lacks.
+fn unreadable<'a, T: 'a, const N: usize>(
+    recent: impl DoubleEndedIterator<Item = &'a T>,
+    needed: [Needed<T>; N],
+) -> Option<Abort> {
+    let tail: Vec<&T> = recent.rev().take(UNREADABLE_SAMPLES).collect();
     if tail.len() < UNREADABLE_SAMPLES {
         return None;
     }
     needed
         .into_iter()
-        .find(|(_, missing)| tail.iter().all(missing))
+        .find(|(_, missing)| tail.iter().all(|sample| missing(sample)))
         .map(|(reading, _)| Abort::Unreadable(reading))
+}
+
+/// What a watch follows after its step's request was cancelled: for each
+/// quantity of the probe's memory, the most it reached within
+/// [`ESCALATION_WINDOW`] of the cancel, and whether it later rose past that
+/// by more than [`ESCALATION_GROWTH_BYTES`].
+///
+/// The most within the window, not the trend, is the bar: a prefill that
+/// frees buffers after each chunk grows in a sawtooth, and one dip must not
+/// hide it. A quantity first read after the window starts its bar there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AfterCancel<const N: usize> {
+    since: Duration,
+    reached: [Option<u64>; N],
+    rose: bool,
+}
+
+impl<const N: usize> AfterCancel<N> {
+    fn new(since: Duration) -> Self {
+        Self {
+            since,
+            reached: [None; N],
+            rose: false,
+        }
+    }
+
+    /// Account for the quantities of a sample taken at `at`, each in bytes
+    /// and larger when the probe holds more memory.
+    fn observe(&mut self, at: Duration, quantities: [Option<u64>; N]) {
+        if at < self.since {
+            return;
+        }
+        let late = self.window_over(at);
+        for (reached, value) in self.reached.iter_mut().zip(quantities) {
+            let Some(value) = value else { continue };
+            match *reached {
+                Some(most) if late => {
+                    self.rose |= value > most.saturating_add(ESCALATION_GROWTH_BYTES);
+                }
+                _ => *reached = (*reached).max(Some(value)),
+            }
+        }
+    }
+
+    fn window_over(&self, at: Duration) -> bool {
+        at >= self.since.saturating_add(ESCALATION_WINDOW)
+    }
 }
 
 /// The Linux contract during a step.
@@ -687,7 +744,7 @@ pub fn linux_abort(contract: &LinuxContract, recent: &[LinuxSample]) -> Option<A
         return Some(Abort::SwapIn { pages_per_second });
     }
     unreadable(
-        recent,
+        recent.iter(),
         [
             (Reading::GpuProcesses, |sample| sample.gpu.is_none()),
             // A sample without the GPU lacks its free memory too, so queries
@@ -742,6 +799,8 @@ pub struct MacWatch {
     free_percent: Option<Summary>,
     footprint: Option<Summary>,
     swap_used: Option<Summary>,
+    /// The engine's footprint since the request was cancelled.
+    cancelled: Option<AfterCancel<1>>,
 }
 
 /// One Mac step, as the report keeps it.
@@ -774,6 +833,7 @@ impl MacWatch {
             free_percent: None,
             footprint: None,
             swap_used: None,
+            cancelled: None,
         };
         watch.record(baseline);
         watch
@@ -798,7 +858,15 @@ impl MacWatch {
             sample.footprint.map(|footprint| footprint.current_bytes),
         );
         Summary::track(&mut self.swap_used, sample.swap_used_bytes);
+        if let Some(cancelled) = &mut self.cancelled {
+            cancelled.observe(sample.at, Self::quantities(&sample));
+        }
         self.recent.push(sample);
+    }
+
+    /// The memory a cancel watches: the engine's current footprint.
+    fn quantities(sample: &MacSample) -> [Option<u64>; 1] {
+        [sample.footprint.map(|footprint| footprint.current_bytes)]
     }
 
     pub fn peak(&self) -> Option<Peak> {
@@ -814,16 +882,51 @@ impl MacWatch {
         }
     }
 
-    /// After a cancel at `since`, whether the probe engine's footprint kept
-    /// rising for [`ESCALATION_WINDOW`], so the engine must be stopped.
-    pub fn keeps_rising(&self, since: Duration) -> bool {
-        let readings: Vec<_> = self
-            .recent
-            .iter()
-            .filter(|sample| sample.at >= since)
-            .filter_map(|sample| Some((sample.at, sample.footprint?.current_bytes)))
-            .collect();
-        keeps_rising(&readings, ESCALATION_WINDOW)
+    /// Note that the step's request was cancelled at `at`, the time of the
+    /// sample whose abort cancelled it. Samples from `at` on count,
+    /// including those the watch already has.
+    pub fn cancelled(&mut self, at: Duration) {
+        let mut cancelled = AfterCancel::new(at);
+        for sample in self.recent.iter() {
+            cancelled.observe(sample.at, Self::quantities(sample));
+        }
+        self.cancelled = Some(cancelled);
+    }
+
+    /// After [`cancelled`](Self::cancelled), whether the probe engine must
+    /// be stopped now. From [`ESCALATION_WINDOW`] after the cancel on, it
+    /// must when the latest sample has under 12% of memory free or a
+    /// footprint over `B`, when either value stayed unreadable for
+    /// [`UNREADABLE_SAMPLES`] samples, or once the footprint rose more than
+    /// [`ESCALATION_GROWTH_BYTES`] past the most it reached within the
+    /// window. The current footprint decides, not the step's peak, which
+    /// never falls.
+    pub fn must_stop_engine(&self) -> bool {
+        let (Some(cancelled), Some(latest)) = (self.cancelled, self.recent.latest()) else {
+            return false;
+        };
+        if !cancelled.window_over(latest.at) {
+            return false;
+        }
+        cancelled.rose
+            || latest
+                .free_percent
+                .is_some_and(|percent| percent < MAC_ABORT_FREE_PERCENT)
+            || latest
+                .footprint
+                .is_some_and(|footprint| footprint.current_bytes > self.contract.budget_bytes)
+            || unreadable(
+                self.recent.iter(),
+                [
+                    (Reading::FreeLevel, |sample: &MacSample| {
+                        sample.free_percent.is_none()
+                    }),
+                    (Reading::Footprint, |sample: &MacSample| {
+                        sample.engine.is_some() && sample.footprint.is_none()
+                    }),
+                ],
+            )
+            .is_some()
     }
 }
 
@@ -839,6 +942,9 @@ pub struct LinuxWatch {
     last_vmstat: Option<crate::capacity::host::linux::VmStat>,
     worker_rss_file: Option<Summary>,
     worker_read_bytes: Option<u64>,
+    /// The probe's GPU memory, the GPU memory in use and the worker's
+    /// resident memory since the request was cancelled.
+    cancelled: Option<AfterCancel<3>>,
 }
 
 /// One Linux step, as the report keeps it.
@@ -872,6 +978,7 @@ impl LinuxWatch {
             last_vmstat: None,
             worker_rss_file: None,
             worker_read_bytes: None,
+            cancelled: None,
         };
         watch.record(baseline);
         watch
@@ -904,7 +1011,29 @@ impl LinuxWatch {
             Summary::track(&mut self.worker_rss_file, worker.rss_file_bytes);
             self.worker_read_bytes = worker.read_bytes.or(self.worker_read_bytes);
         }
+        if let Some(mut cancelled) = self.cancelled {
+            cancelled.observe(sample.at, self.quantities(&sample));
+            self.cancelled = Some(cancelled);
+        }
         self.recent.push(sample);
+    }
+
+    /// The memory a cancel watches: GPU memory the probe's processes hold,
+    /// GPU memory in use, counted down from the step's first free reading so
+    /// a GPU that attributes no memory to processes still shows growth, and
+    /// the worker's resident memory, which rises while a load reads its
+    /// weights.
+    fn quantities(&self, sample: &LinuxSample) -> [Option<u64>; 3] {
+        let gpu = sample.gpu.as_ref();
+        let first_free = self.gpu_free_mib.map(|free| free.start);
+        [
+            gpu.and_then(GpuSample::owned_mib)
+                .map(|mib| mib.saturating_mul(MIB)),
+            gpu.and_then(|gpu| gpu.free_mib)
+                .zip(first_free)
+                .map(|(free, first)| first.saturating_sub(free).saturating_mul(MIB)),
+            sample.worker.and_then(|worker| worker.resident_bytes()),
+        ]
     }
 
     pub fn summary(&self) -> LinuxSummary {
@@ -923,17 +1052,56 @@ impl LinuxWatch {
         }
     }
 
-    /// After a cancel at `since`, whether the probe worker's resident memory
-    /// kept rising for [`ESCALATION_WINDOW`], such as a load still reading
-    /// its weights, so the router's process group must be stopped.
-    pub fn keeps_rising(&self, since: Duration) -> bool {
-        let readings: Vec<_> = self
-            .recent
-            .iter()
-            .filter(|sample| sample.at >= since)
-            .filter_map(|sample| Some((sample.at, sample.worker?.resident_bytes()?)))
-            .collect();
-        keeps_rising(&readings, ESCALATION_WINDOW)
+    /// Note that the step's request or load was cancelled at `at`, the time
+    /// of the sample whose abort cancelled it. Samples from `at` on count,
+    /// including those the watch already has.
+    pub fn cancelled(&mut self, at: Duration) {
+        let mut cancelled = AfterCancel::new(at);
+        for sample in self.recent.iter() {
+            cancelled.observe(sample.at, self.quantities(sample));
+        }
+        self.cancelled = Some(cancelled);
+    }
+
+    /// After [`cancelled`](Self::cancelled), whether the probe router's
+    /// process group must be stopped now. From [`ESCALATION_WINDOW`] after
+    /// the cancel on, it must when the latest sample has `memory.free` under
+    /// the reserve or `MemAvailable` under 8 GiB, when either value stayed
+    /// unreadable for [`UNREADABLE_SAMPLES`] samples, or once the probe's
+    /// GPU memory, the GPU memory in use or the worker's resident memory
+    /// rose more than [`ESCALATION_GROWTH_BYTES`] past the most it reached
+    /// within the window. The limits need no worker, so they hold before
+    /// the sampler knows one. Memory pressure and swap-in are averages and
+    /// rates that stay high for a while after the cause stops, so they
+    /// never stop the engine on their own.
+    pub fn must_stop_engine(&self) -> bool {
+        let (Some(cancelled), Some(latest)) = (self.cancelled, self.recent.latest()) else {
+            return false;
+        };
+        if !cancelled.window_over(latest.at) {
+            return false;
+        }
+        cancelled.rose
+            || latest
+                .gpu
+                .as_ref()
+                .and_then(|gpu| gpu.free_mib)
+                .is_some_and(|free| free < self.contract.reserve_mib)
+            || latest
+                .available_kib()
+                .is_some_and(|available| available < LINUX_ABORT_AVAILABLE_KIB)
+            || unreadable(
+                self.recent.iter(),
+                [
+                    (Reading::GpuMemory, |sample: &LinuxSample| {
+                        sample.gpu.as_ref().is_none_or(|gpu| gpu.free_mib.is_none())
+                    }),
+                    (Reading::SystemMemory, |sample: &LinuxSample| {
+                        sample.available_kib().is_none()
+                    }),
+                ],
+            )
+            .is_some()
     }
 }
 

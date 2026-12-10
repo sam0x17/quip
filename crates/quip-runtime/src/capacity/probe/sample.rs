@@ -140,21 +140,3 @@ impl Summary {
         }
     }
 }
-
-/// Whether `readings`, taken after an abort and in time order, kept rising
-/// through the last `window`: they span at least `window`, no reading in the
-/// last `window` is below the one before it, and the last is above the
-/// first reading of that window. A plateau that lasts the whole window has
-/// stopped rising.
-pub fn keeps_rising(readings: &[(Duration, u64)], window: Duration) -> bool {
-    let (Some(first), Some(last)) = (readings.first(), readings.last()) else {
-        return false;
-    };
-    if last.0.saturating_sub(first.0) < window {
-        return false;
-    }
-    let start = last.0.saturating_sub(window);
-    let recent: Vec<_> = readings.iter().skip_while(|(at, _)| *at < start).collect();
-    recent.windows(2).all(|pair| pair[1].1 >= pair[0].1)
-        && recent.first().is_some_and(|first| first.1 < last.1)
-}

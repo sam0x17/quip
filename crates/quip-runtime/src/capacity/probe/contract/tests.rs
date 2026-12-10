@@ -841,58 +841,291 @@ fn a_value_unreadable_in_two_samples_in_a_row_aborts_and_one_miss_does_not() {
     );
 }
 
-#[test]
-fn after_a_cancel_the_engine_is_stopped_only_while_its_memory_keeps_rising() {
-    let contract = MacContract {
-        budget_bytes: 88 * GIB,
-    };
+/// A Mac step from `start` that aborts at its next sample, showing `abort`,
+/// and cancels its request; then `after(step)` at each of `steps` samples
+/// 250 ms apart. Returns the abort and the steps at which the engine had to
+/// be stopped: step 8 is 2 seconds after the cancel.
+fn mac_after_cancel(
+    budget_bytes: u64,
+    start: MacFrame,
+    abort: MacFrame,
+    after: impl Fn(u64) -> MacFrame,
+    steps: u64,
+) -> (Abort, Vec<u64>) {
     let clock = Arc::new(ManualClock::default());
-    let (mut sampler, mac) = mac_sampler(
-        &clock,
-        MacFrame::new(13, 2 * GIB).with_footprint(80 * GIB, 80 * GIB),
-    );
-    let mut watch = MacWatch::new(contract, sampler.sample());
+    let (mut sampler, mac) = mac_sampler(&clock, start);
+    let mut watch = MacWatch::new(MacContract { budget_bytes }, sampler.sample());
+    assert!(!watch.must_stop_engine(), "no cancel yet");
     clock.advance(sampler.interval());
-    mac.0.change(|frame| frame.free_level = Some("11".into()));
-    assert_eq!(
-        watch.observe(sampler.sample()).map(|abort| abort.action()),
-        Some(AbortAction::CancelRequest)
-    );
-    let cancelled = clock.now();
-    // The prefill goes on after the cancel for 2 seconds.
-    for step in 1..=8_u64 {
+    mac.0.change(|frame| *frame = abort.clone());
+    let aborted = watch.observe(sampler.sample()).expect("an abort");
+    assert_eq!(aborted.action(), AbortAction::CancelRequest);
+    watch.cancelled(clock.now());
+    assert!(!watch.must_stop_engine());
+    let mut stops = Vec::new();
+    for step in 1..=steps {
         clock.advance(sampler.interval());
-        mac.0.change(|frame| {
-            *frame = frame
-                .clone()
-                .with_footprint((80 + step) * GIB, (80 + step) * GIB)
-        });
+        mac.0.change(|frame| *frame = after(step));
         watch.observe(sampler.sample());
-        assert_eq!(watch.keeps_rising(cancelled), step == 8, "step {step}");
+        if watch.must_stop_engine() {
+            stops.push(step);
+        }
     }
-    // Once the footprint holds still for 2 seconds, it no longer rises.
-    for _ in 0..8 {
-        clock.advance(sampler.interval());
-        watch.observe(sampler.sample());
-    }
-    assert!(!watch.keeps_rising(cancelled));
+    (aborted, stops)
+}
 
-    // On Linux, the worker's resident memory decides.
+/// A footprint that climbs 1.5 GiB and falls 0.5 GiB in turn every 250 ms
+/// from `start`, as a prefill that frees its buffers after each chunk
+/// grows: 20 GiB in 10 seconds.
+fn sawtooth(start: u64, step: u64) -> u64 {
+    start + step.div_ceil(2) * 1_536 * MIB - step / 2 * 512 * MIB
+}
+
+#[test]
+fn a_cancelled_mac_prefill_that_keeps_growing_in_a_sawtooth_stops_the_engine() {
+    let start = MacFrame::new(13, 2 * GIB).with_footprint(80 * GIB, 80 * GIB);
+    let abort = MacFrame::new(11, 2 * GIB).with_footprint(80 * GIB, 80 * GIB);
+    assert_eq!(sawtooth(80 * GIB, 40), 100 * GIB);
+    // The prefill goes on after the cancel, and free memory falls from 11%
+    // to 6%. The engine is stopped 2 seconds after the cancel, though the
+    // footprint dips every other sample.
+    let (aborted, stops) = mac_after_cancel(
+        120 * GIB,
+        start.clone(),
+        abort.clone(),
+        |step| {
+            let free = 11 - u8::try_from(step * 5 / 40).unwrap();
+            let current = sawtooth(80 * GIB, step);
+            MacFrame::new(free, 2 * GIB).with_footprint(current, current)
+        },
+        40,
+    );
+    assert_eq!(aborted, Abort::FreeMemory { percent: 11 });
+    assert_eq!(stops, (8..=40).collect::<Vec<_>>());
+
+    // With free memory back above 12%, the growth alone stops it: the
+    // highest footprint within 2 seconds of the cancel was 84.5 GiB, the
+    // sample at 2 seconds dipped to 84 GiB, and the next reached 85.5 GiB.
+    let (_, stops) = mac_after_cancel(
+        120 * GIB,
+        start,
+        abort,
+        |step| {
+            let current = sawtooth(80 * GIB, step);
+            MacFrame::new(30, 2 * GIB).with_footprint(current, current)
+        },
+        40,
+    );
+    assert_eq!(stops.first(), Some(&9));
+    assert_eq!(stops, (9..=40).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_cancelled_mac_prefill_that_stops_within_two_seconds_keeps_its_engine() {
+    // The prefill finishes its chunk 1 second after the cancel, 4 GiB
+    // later, and frees nothing; free memory is back at 12%. Afterwards the
+    // footprint moves by up to 32 MiB either way, under the 64 MiB that
+    // counts as growth.
+    let (_, stops) = mac_after_cancel(
+        120 * GIB,
+        MacFrame::new(13, 2 * GIB).with_footprint(80 * GIB, 80 * GIB),
+        MacFrame::new(11, 2 * GIB).with_footprint(80 * GIB, 80 * GIB),
+        |step| {
+            let current = match step {
+                1..=4 => (80 + step) * GIB,
+                _ if step % 2 == 0 => 84 * GIB + 32 * MIB,
+                _ => 84 * GIB - 32 * MIB,
+            };
+            MacFrame::new(12, 2 * GIB).with_footprint(current, 84 * GIB + 32 * MIB)
+        },
+        40,
+    );
+    assert_eq!(stops, Vec::<u64>::new());
+}
+
+#[test]
+fn after_a_footprint_abort_the_current_footprint_not_the_peak_decides() {
+    let budget = 88 * GIB;
+    let start = MacFrame::new(40, 2 * GIB).with_footprint(80 * GIB, 80 * GIB);
+    // Between two samples the footprint spiked 1 GiB over `B`.
+    let spike = MacFrame::new(30, 2 * GIB).with_footprint(85 * GIB, 89 * GIB);
+    // The cancel freed the prefill's memory: the step's peak stays over
+    // `B`, but the engine keeps running.
+    let (aborted, stops) = mac_after_cancel(
+        budget,
+        start.clone(),
+        spike.clone(),
+        |_| MacFrame::new(45, 2 * GIB).with_footprint(70 * GIB, 89 * GIB),
+        20,
+    );
+    assert!(matches!(
+        aborted,
+        Abort::Footprint {
+            source: PeakSource::LifetimeMaximum,
+            ..
+        }
+    ));
+    assert_eq!(stops, Vec::<u64>::new());
+    // The footprint stays over `B` without growing: stopped at 2 seconds.
+    let (_, stops) = mac_after_cancel(
+        budget,
+        start.clone(),
+        spike.clone(),
+        |_| MacFrame::new(30, 2 * GIB).with_footprint(budget + 1, 89 * GIB),
+        20,
+    );
+    assert_eq!(stops.first(), Some(&8));
+    // The footprint can no longer be read: stopped at 2 seconds too.
+    let (_, stops) = mac_after_cancel(budget, start, spike, |_| MacFrame::new(30, 2 * GIB), 20);
+    assert_eq!(stops.first(), Some(&8));
+}
+
+/// A Linux step with the probe router and its worker, whose sample at each
+/// second shows `at(second)`: the GPU, `MemAvailable` in KiB and the
+/// worker's `RssFile` in KiB. The worker is watched only if `worker`. The
+/// step cancels at its first abort. Returns that abort with its second and
+/// the seconds at which the router's group had to be stopped.
+fn linux_after_cancel(
+    worker: bool,
+    seconds: u64,
+    at: impl Fn(u64) -> (GpuFrame, u64, u64),
+) -> (Option<(u64, Abort)>, Vec<u64>) {
     let clock = Arc::new(ManualClock::default());
-    let (mut sampler, _gpus, proc) = linux_sampler(&clock, GpuFrame::idle());
+    let (frame, available_kib, rss_file_kib) = at(0);
+    let (mut sampler, gpus, proc) = linux_sampler(&clock, frame);
+    proc.process(ROUTER, ROUTER, 900, "llama-server");
     proc.process(WORKER, ROUTER, 1_000, "llama-server");
-    proc.worker(WORKER, 1_000_000, 400_000, 0);
+    proc.meminfo(available_kib);
+    proc.worker(WORKER, rss_file_kib, 390_484, 0);
     sampler.own_group(Some(ROUTER));
-    sampler.watch_worker(Some(WORKER));
-    let mut watch = LinuxWatch::new(LinuxContract::V1, sampler.sample());
-    let cancelled = clock.now();
-    for second in 1..=2_u64 {
-        clock.advance(sampler.interval());
-        proc.worker(WORKER, 1_000_000 + second * 500_000, 400_000, second * GIB);
-        watch.observe(sampler.sample());
+    if worker {
+        sampler.watch_worker(Some(WORKER));
     }
-    assert!(watch.keeps_rising(cancelled));
-    assert!(!watch.keeps_rising(clock.now()));
+    let mut watch = LinuxWatch::new(LinuxContract::V1, sampler.sample());
+    let mut aborted = None;
+    let mut stops = Vec::new();
+    for second in 1..=seconds {
+        clock.advance(sampler.interval());
+        let (frame, available_kib, rss_file_kib) = at(second);
+        gpus.script.change(|current| *current = frame.clone());
+        proc.meminfo(available_kib);
+        proc.worker(WORKER, rss_file_kib, 390_484, 0);
+        let abort = watch.observe(sampler.sample());
+        if aborted.is_none()
+            && let Some(abort) = abort
+        {
+            assert_eq!(abort.action(), AbortAction::CancelRequest);
+            watch.cancelled(clock.now());
+            aborted = Some((second, abort));
+        }
+        if watch.must_stop_engine() {
+            stops.push(second);
+        }
+    }
+    (aborted, stops)
+}
+
+/// The probe worker holding `owned` MiB of a GPU with `free` MiB free.
+fn worker_on_gpu(owned: Option<u64>, free: u64) -> GpuFrame {
+    GpuFrame {
+        free_mib: Some(free),
+        utilization_percent: Some(95),
+        ..GpuFrame::idle()
+    }
+    .with_app(SELECTED, WORKER, owned)
+}
+
+#[test]
+fn a_cancelled_linux_step_whose_vram_keeps_growing_stops_the_router_while_rss_holds_still() {
+    const AVAILABLE: u64 = 41 * KIB_PER_GIB;
+    const RSS: u64 = 576_716;
+    // The worker's VRAM grows 300 MiB a second and `memory.free` falls
+    // under the reserve at 4 seconds. Its resident memory holds still, as
+    // llama.cpp keeps the KV cache on the GPU. With or without a watched
+    // worker, the group is stopped 2 seconds after the cancel.
+    for worker in [true, false] {
+        let (aborted, stops) = linux_after_cancel(worker, 6, |second| {
+            (
+                worker_on_gpu(Some(22_000 + 300 * second), 2_066 - 300 * second),
+                AVAILABLE,
+                RSS,
+            )
+        });
+        assert_eq!(
+            aborted,
+            Some((
+                4,
+                Abort::GpuReserve {
+                    free_mib: 866,
+                    reserve_mib: 1_024
+                }
+            ))
+        );
+        assert_eq!(stops, [6], "worker watched: {worker}");
+    }
+
+    // Above the reserve, after an abort on available memory that then
+    // recovered, the probe's growing VRAM alone stops it.
+    let (aborted, stops) = linux_after_cancel(true, 8, |second| {
+        let available = if second == 2 {
+            7 * KIB_PER_GIB
+        } else {
+            AVAILABLE
+        };
+        (
+            worker_on_gpu(Some(16_000 + 300 * second), 8_000 - 300 * second),
+            available,
+            RSS,
+        )
+    });
+    assert!(matches!(aborted, Some((2, Abort::HostMemory { .. }))));
+    assert_eq!(stops, [4, 5, 6, 7, 8]);
+    // So does falling `memory.free` when the driver attributes no memory to
+    // processes and no worker is watched.
+    let (_, stops) = linux_after_cancel(false, 8, |second| {
+        let available = if second == 2 {
+            7 * KIB_PER_GIB
+        } else {
+            AVAILABLE
+        };
+        (worker_on_gpu(None, 8_000 - 300 * second), available, RSS)
+    });
+    assert_eq!(stops, [4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn a_cancelled_linux_load_that_keeps_reading_weights_stops_the_router_and_a_quiet_one_does_not() {
+    // Available memory fell under 8 GiB during a load and recovered once
+    // the page cache gave way, but the load goes on: the worker's `RssFile`
+    // climbs 1 GiB and drops 256 MiB in turn each second as mappings are
+    // released. It dips 2 seconds after the cancel and passes its highest
+    // reading of those 2 seconds a second later.
+    let gib_kib = KIB_PER_GIB;
+    let (aborted, stops) = linux_after_cancel(true, 10, |second| {
+        let available = if second == 1 {
+            7 * gib_kib
+        } else {
+            20 * gib_kib
+        };
+        // The k-th second after the cancel.
+        let k = second.saturating_sub(1);
+        let rss = 4 * gib_kib + k.div_ceil(2) * gib_kib - k / 2 * gib_kib / 4;
+        (worker_on_gpu(Some(20_000), 3_000), available, rss)
+    });
+    assert!(matches!(aborted, Some((1, Abort::HostMemory { .. }))));
+    assert_eq!(stops, (4..=10).collect::<Vec<_>>());
+
+    // The cancel worked: nothing grows and memory recovered.
+    let (aborted, stops) = linux_after_cancel(true, 10, |second| {
+        let available = if second == 1 {
+            7 * gib_kib
+        } else {
+            20 * gib_kib
+        };
+        (worker_on_gpu(Some(20_000), 3_000), available, 4 * gib_kib)
+    });
+    assert!(aborted.is_some());
+    assert_eq!(stops, Vec::<u64>::new());
 }
 
 #[test]
