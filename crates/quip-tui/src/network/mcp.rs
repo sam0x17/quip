@@ -8,7 +8,14 @@
 //! it is open, so it stops the polling by dropping it, without a message that
 //! a full action queue could lose. Leaving the chat ends the task and closes
 //! its connection.
+//!
+//! The manager's Enable and Disable save the global settings off the UI
+//! thread, one after another in the order the user chose them, and then ask
+//! the watch to apply each saved flag to the chat. A save outlives the
+//! manager and the watch, so a closed manager or a left chat never undoes a
+//! switch the user made.
 use super::*;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 /// Poll cadence while a server of the chat is connecting.
@@ -21,9 +28,32 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The manager's error line while requests fail for want of a daemon.
 pub(crate) const LOST: &str = "Lost connection to the Quip daemon; retrying…";
 
+/// An Enable or Disable from the `/mcp` manager.
+pub(crate) struct McpSwitch {
+    pub(crate) session_id: SessionId,
+    pub(crate) server: McpServerRef,
+    /// The server's name, whose menu shows a failure.
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    /// The global settings file, which a failure names.
+    pub(crate) settings_path: String,
+    pub(crate) source: Arc<dyn crate::settings::Source>,
+}
+
+/// What the `/mcp` manager learns about its chat.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum McpUpdate {
+    /// The chat's view, or why the request for it failed.
+    View(Result<Box<McpSessionView>, String>),
+    /// A switch that was not saved, with Pi's message for the server's menu.
+    SwitchFailed { name: String, message: String },
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
     task: Option<Task>,
+    /// The newest switch's save, which the next one waits for.
+    saving: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[cfg(test)]
@@ -98,6 +128,54 @@ impl Worker {
         }
     }
 
+    /// Saves a switch after the switches before it, on a task that neither
+    /// the manager nor the watch ends. A saved flag is applied to the chat
+    /// with `Sync` while its watch runs; a failed save is reported to the
+    /// manager, also when it has closed.
+    pub(super) fn mcp_switch(&mut self, switch: McpSwitch) {
+        let watch = self
+            .mcp_task(switch.session_id)
+            .map(|task| task.commands.clone());
+        let previous = self.mcp.saving.take();
+        let updates = self.updates.clone();
+        let paths = self.paths.clone();
+        self.mcp.saving = Some(tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let McpSwitch {
+                session_id,
+                server,
+                name,
+                enabled,
+                settings_path,
+                source,
+            } = switch;
+            let target = server.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                source.set_mcp_enabled(&paths, &target, enabled)
+            })
+            .await
+            .unwrap_or_else(|_| Err("the settings write stopped".into()));
+            match saved {
+                Ok(_) => {
+                    if let Some(watch) = watch {
+                        let _ = watch.send(Command::Control(McpSessionAction::Sync { server }));
+                    }
+                }
+                Err(error) => {
+                    let update = McpUpdate::SwitchFailed {
+                        name,
+                        message: format!("Could not update {settings_path}: {error}"),
+                    };
+                    let _ = updates
+                        .send(Update::McpSession { session_id, update })
+                        .await;
+                }
+            }
+        }));
+    }
+
     /// Ends the task unless it serves `next`, the chat the worker is about
     /// to show.
     pub(super) fn leave_mcp(&mut self, next: Option<SessionId>) {
@@ -155,7 +233,10 @@ async fn watch(
                 }
         });
         if updates
-            .send(Update::McpSession { session_id, view })
+            .send(Update::McpSession {
+                session_id,
+                update: McpUpdate::View(view),
+            })
             .await
             .is_err()
         {

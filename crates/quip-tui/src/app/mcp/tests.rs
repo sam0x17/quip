@@ -13,7 +13,7 @@ use crate::{
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use quip_runtime::RuntimePaths;
 use quip_types::{McpToolView, McpTransport, RunState};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const PATH: &str = "/cfg/settings.toml";
 
@@ -509,137 +509,148 @@ fn without_a_settings_host_enable_and_disable_are_hidden() {
     assert_eq!(screen(&panel, 100)[9], "");
 }
 
-/// A settings host that records each switch and answers with `result`.
-struct Host {
-    calls: Mutex<Vec<(McpServerRef, bool)>>,
-    result: Result<Revision, String>,
-}
+/// A settings host; the terminal worker calls it, so this one never runs.
+struct Host;
 
 impl Source for Host {
     fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
         Err("not opened in this test".into())
     }
-
-    fn set_mcp_enabled(
-        &self,
-        _paths: &RuntimePaths,
-        server: &McpServerRef,
-        enabled: bool,
-    ) -> Result<Revision, String> {
-        self.calls.lock().unwrap().push((server.clone(), enabled));
-        self.result.clone()
-    }
 }
 
-fn hosted(result: Result<Revision, String>) -> (App, Arc<Host>, tempfile::TempDir) {
+fn hosted() -> (App, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host {
-        calls: Mutex::new(Vec::new()),
-        result,
-    });
     let mut app = attached();
     app.paths =
         Some(RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap());
-    app.settings_source = Some(host.clone() as Arc<dyn Source>);
-    (app, host, root)
+    app.settings_source = Some(Arc::new(Host) as Arc<dyn Source>);
+    (app, root)
 }
 
-async fn finish_write(app: &mut App, actions: &mpsc::Sender<Action>) {
-    for _ in 0..200 {
-        if app.poll_mcp(actions) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+/// The view update for the test view of `session_id`.
+fn viewed(session_id: SessionId) -> Update {
+    Update::McpSession {
+        session_id,
+        update: McpUpdate::View(Ok(Box::new(view(session_id)))),
     }
-    panic!("the settings write did not finish");
 }
 
-fn opened(app: &mut App, messages: &mut mpsc::Receiver<Action>, actions: &mpsc::Sender<Action>) {
+/// The `/mcp` manager opened over the test view, and the guard the worker
+/// would watch.
+fn opened(
+    app: &mut App,
+    messages: &mut mpsc::Receiver<Action>,
+    actions: &mpsc::Sender<Action>,
+) -> oneshot::Receiver<()> {
     assert!(!app.command("/mcp", actions));
     let session_id = app.session.as_ref().unwrap().id;
-    assert!(matches!(
-        messages.try_recv(),
-        Ok(Action::McpPanel { session_id: id, .. }) if id == session_id
-    ));
-    app.update(Update::McpSession {
-        session_id,
-        view: Ok(Box::new(view(session_id))),
-    });
+    let Ok(Action::McpPanel {
+        session_id: id,
+        closed,
+    }) = messages.try_recv()
+    else {
+        panic!("the manager did not open");
+    };
+    assert_eq!(id, session_id);
+    app.update(viewed(session_id));
+    closed
 }
 
-#[tokio::test]
-async fn enable_saves_the_flag_off_the_ui_thread_then_applies_it() {
-    let (mut app, host, _root) = hosted(Ok(9));
+/// The switch the manager asked the worker for.
+fn switch(messages: &mut mpsc::Receiver<Action>) -> (McpServerRef, String, bool, String) {
+    match messages.try_recv() {
+        Ok(Action::McpSwitch(switch)) => (
+            switch.server,
+            switch.name,
+            switch.enabled,
+            switch.settings_path,
+        ),
+        _ => panic!("expected a switch"),
+    }
+}
+
+#[test]
+fn enable_and_disable_go_to_the_worker_and_a_second_switch_is_not_dropped() {
+    let (mut app, _root) = hosted();
     let (actions, mut messages) = mpsc::channel(8);
-    opened(&mut app, &mut messages, &actions);
+    let closed = opened(&mut app, &mut messages, &actions);
     let panel = app.mcp.panel.as_mut().unwrap();
     open(panel, "off");
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    assert!(app.mcp_saving());
-    // A second switch waits for the first.
-    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    finish_write(&mut app, &actions).await;
-    assert!(!app.mcp_saving());
     assert_eq!(
-        *host.calls.lock().unwrap(),
-        [(McpServerRef::Configured("off".into()), true)]
+        switch(&mut messages),
+        (
+            McpServerRef::Configured("off".into()),
+            "off".into(),
+            true,
+            PATH.into()
+        )
     );
-    let session_id = app.session.as_ref().unwrap().id;
-    assert!(matches!(
-        messages.try_recv(),
-        Ok(Action::McpControl(McpSessionRequest {
-            session_id: id,
-            action: McpSessionAction::Sync { server },
-        })) if id == session_id && server == McpServerRef::Configured("off".into())
-    ));
-    // Closing the manager does not drop a write in flight; its flag is
-    // still applied.
+    // A second switch goes to the worker at once, which saves it after the
+    // first; the menu opens on its first item again.
     let panel = app.mcp.panel.as_mut().unwrap();
+    assert_eq!(panel.list.selected_item().unwrap().value, "enable");
     press(panel, KeyCode::Esc);
     open(panel, "notes");
     for _ in 0..3 {
         press(panel, KeyCode::Down);
     }
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        switch(&mut messages),
+        (
+            McpServerRef::Configured("notes".into()),
+            "notes".into(),
+            false,
+            PATH.into()
+        )
+    );
+    let panel = app.mcp.panel.as_ref().unwrap();
+    assert_eq!(panel.list.selected_item().unwrap().value, "tools");
+    // The switch is the worker's now: closing the manager sends nothing
+    // that could undo it.
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     assert!(app.mcp.panel.is_none());
-    finish_write(&mut app, &actions).await;
-    assert_eq!(
-        host.calls.lock().unwrap()[1],
-        (McpServerRef::Configured("notes".into()), false)
-    );
-    assert!(matches!(
-        messages.try_recv(),
-        Ok(Action::McpControl(McpSessionRequest {
-            action: McpSessionAction::Sync { .. },
-            ..
-        }))
-    ));
+    assert!(messages.try_recv().is_err());
+    drop(closed);
 }
 
-#[tokio::test]
-async fn a_failed_write_shows_on_the_servers_menu_until_its_next_action() {
-    let (mut app, _host, _root) = hosted(Err("conflict: another client saved first".into()));
+#[test]
+fn a_failed_switch_shows_on_the_servers_menu_until_its_next_action() {
+    let (mut app, _root) = hosted();
     let (actions, mut messages) = mpsc::channel(8);
-    opened(&mut app, &mut messages, &actions);
+    let _closed = opened(&mut app, &mut messages, &actions);
     open(app.mcp.panel.as_mut().unwrap(), "off");
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    finish_write(&mut app, &actions).await;
-    assert!(messages.try_recv().is_err(), "nothing to apply");
+    switch(&mut messages);
+    let session_id = app.session.as_ref().unwrap().id;
+    let failed = |name: &str| Update::McpSession {
+        session_id,
+        update: McpUpdate::SwitchFailed {
+            name: name.into(),
+            message: format!("Could not update {PATH}: conflict: another client saved first"),
+        },
+    };
+    app.update(failed("off"));
     let rows = screen(app.mcp.panel.as_ref().unwrap(), 100);
     assert_eq!(
         rows[5],
         " Could not update /cfg/settings.toml: conflict: another client saved first"
     );
     // The message stays while views arrive and goes with the next action.
-    let session_id = app.session.as_ref().unwrap().id;
-    app.update(Update::McpSession {
-        session_id,
-        view: Ok(Box::new(view(session_id))),
-    });
+    app.update(viewed(session_id));
     assert_eq!(screen(app.mcp.panel.as_ref().unwrap(), 100)[5], rows[5]);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(screen(app.mcp.panel.as_ref().unwrap(), 100)[5], "");
+    // Another chat's failure is not this chat's.
+    app.update(Update::McpSession {
+        session_id: SessionId::new(),
+        update: McpUpdate::SwitchFailed {
+            name: "off".into(),
+            message: "Could not update elsewhere".into(),
+        },
+    });
     assert_eq!(screen(app.mcp.panel.as_ref().unwrap(), 100)[5], "");
 }
 
@@ -708,10 +719,7 @@ fn the_dock_leaves_the_transcript_five_rows_and_the_wheel_scrolls_the_transcript
     let (actions, _messages) = mpsc::channel(8);
     app.command("/mcp", &actions);
     let session_id = app.session.as_ref().unwrap().id;
-    app.update(Update::McpSession {
-        session_id,
-        view: Ok(Box::new(view(session_id))),
-    });
+    app.update(viewed(session_id));
     let dock: Vec<_> = app
         .inline_document(40, 18)
         .iter()
@@ -796,10 +804,7 @@ fn views_for_another_chat_are_dropped_and_attaching_another_chat_closes_the_mana
     let (actions, _messages) = mpsc::channel(8);
     app.command("/mcp", &actions);
     let other = SessionId::new();
-    app.update(Update::McpSession {
-        session_id: other,
-        view: Ok(Box::new(view(other))),
-    });
+    app.update(viewed(other));
     assert!(app.mcp.panel.as_ref().unwrap().view.is_none());
     // Attaching the same chat again keeps it.
     let session = app.session.clone().unwrap();

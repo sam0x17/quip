@@ -2011,7 +2011,10 @@ async fn mcp_update(
     id: SessionId,
 ) -> Result<McpSessionView, String> {
     match rx.recv().await {
-        Some(Update::McpSession { session_id, view }) if session_id == id => view.map(|view| *view),
+        Some(Update::McpSession {
+            session_id,
+            update: McpUpdate::View(view),
+        }) if session_id == id => view.map(|view| *view),
         _ => panic!("expected an MCP view update"),
     }
 }
@@ -2165,6 +2168,174 @@ async fn the_mcp_manager_reports_a_lost_daemon_and_reconnects_at_its_next_poll()
         worker.leave_mcp(Some(SessionId::new()));
         closed.await.unwrap();
         server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A settings host that records each switch, taking `delay` over the first,
+/// and refuses the servers named in `refuse`.
+struct SwitchHost {
+    calls: std::sync::Mutex<Vec<(McpServerRef, bool)>>,
+    delay: Duration,
+    refuse: &'static [&'static str],
+}
+
+impl crate::settings::Source for SwitchHost {
+    fn open(&self, _paths: &RuntimePaths) -> Result<crate::settings::Snapshot, String> {
+        Err("not opened in this test".into())
+    }
+
+    fn set_mcp_enabled(
+        &self,
+        _paths: &RuntimePaths,
+        server: &McpServerRef,
+        enabled: bool,
+    ) -> Result<Revision, String> {
+        if self.calls.lock().unwrap().is_empty() {
+            std::thread::sleep(self.delay);
+        }
+        self.calls.lock().unwrap().push((server.clone(), enabled));
+        match server {
+            McpServerRef::Configured(name) if self.refuse.contains(&name.as_str()) => {
+                Err("conflict: another client saved first".into())
+            }
+            _ => Ok(5),
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_switches_save_in_order_then_apply_and_a_failure_reaches_a_closed_manager() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                let ClientAction::Mcp(mcp) = &request.action else {
+                    panic!("unexpected request {:?}", request.action);
+                };
+                seen_tx.send(mcp.action.clone()).unwrap();
+                reply(
+                    &mut stream,
+                    &request,
+                    ServerResult::McpSession(mcp_view(id, McpConnectionState::Connected)),
+                )
+                .await;
+            }
+        });
+        let host = std::sync::Arc::new(SwitchHost {
+            calls: Default::default(),
+            delay: Duration::from_millis(300),
+            refuse: &["broken"],
+        });
+        let switch = |name: &str, enabled| {
+            Action::McpSwitch(McpSwitch {
+                session_id: id,
+                server: McpServerRef::Configured(name.into()),
+                name: name.into(),
+                enabled,
+                settings_path: "/cfg/settings.toml".into(),
+                source: host.clone(),
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        let (open, closed) = oneshot::channel::<()>();
+        worker
+            .handle(Action::McpPanel {
+                session_id: id,
+                closed,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.recv().await.unwrap(),
+            McpSessionAction::View {
+                connect: true,
+                keepalive: true
+            }
+        );
+        mcp_update(&mut rx, id).await.unwrap();
+        // The second switch arrives while the first is still saving, and the
+        // manager closes before either finishes.
+        worker.handle(switch("off", true)).await.unwrap();
+        worker.handle(switch("notes", false)).await.unwrap();
+        worker.handle(switch("broken", true)).await.unwrap();
+        drop(open);
+        // Each saved switch is applied to the chat, in order.
+        for name in ["off", "notes"] {
+            assert_eq!(
+                seen.recv().await.unwrap(),
+                McpSessionAction::Sync {
+                    server: McpServerRef::Configured(name.into())
+                }
+            );
+        }
+        // The refused switch is reported, with nothing to apply; the views
+        // after the two applied ones may arrive before or after it.
+        let mut views = 0;
+        let mut failures = Vec::new();
+        while views + failures.len() < 3 {
+            match rx.recv().await {
+                Some(Update::McpSession { session_id, update }) if session_id == id => match update
+                {
+                    McpUpdate::View(view) => {
+                        view.unwrap();
+                        views += 1;
+                    }
+                    failed => failures.push(failed),
+                },
+                _ => panic!("expected an MCP update"),
+            }
+        }
+        assert_eq!(
+            failures,
+            [McpUpdate::SwitchFailed {
+                name: "broken".into(),
+                message:
+                    "Could not update /cfg/settings.toml: conflict: another client saved first"
+                        .into(),
+            }]
+        );
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                (McpServerRef::Configured("off".into()), true),
+                (McpServerRef::Configured("notes".into()), false),
+                (McpServerRef::Configured("broken".into()), true),
+            ]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), seen.recv())
+                .await
+                .is_err()
+        );
+        // A switch outlives the chat's watch: leaving the chat still saves
+        // it, with no chat to apply it to.
+        let last = switch("later", true);
+        worker.handle(last).await.unwrap();
+        worker.forget_attached();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.calls.lock().unwrap().len() < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
     })
     .await
     .unwrap();

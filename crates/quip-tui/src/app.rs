@@ -204,7 +204,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.mcp_saving() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -217,7 +217,6 @@ pub(crate) async fn run(
                     dirty = true;
                 }
                 dirty |= app.poll_settings(&actions);
-                dirty |= app.poll_mcp(&actions);
                 dirty |= app.poll_flash();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
@@ -373,7 +372,7 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
-    /// The `/mcp` manager and its settings write.
+    /// The `/mcp` manager.
     mcp: mcp::Manager,
     models: models::Controls,
     tree: Option<tree::Picker>,
@@ -1016,9 +1015,7 @@ impl App {
                     self.resources = inventory;
                 }
             }
-            Update::McpSession { session_id, view } => {
-                self.mcp_view(session_id, view.map(|view| *view));
-            }
+            Update::McpSession { session_id, update } => self.mcp_update(session_id, update),
             Update::ExtensionCommands { session_id, result } => {
                 if self
                     .session

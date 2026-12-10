@@ -8,11 +8,11 @@ use super::{
     App,
     dialog::{Frame, ListKey, SelectItem, SelectList},
 };
-use crate::network::Action;
+use crate::network::{Action, McpSwitch, McpUpdate};
 use crossterm::event::KeyEvent;
 use quip_types::{
     McpConnectionState, McpServerRef, McpServerScope, McpServerView, McpSessionAction,
-    McpSessionRequest, McpSessionView, Revision, SessionId,
+    McpSessionRequest, McpSessionView, SessionId,
 };
 use ratatui::text::Line;
 use std::{cmp::Ordering, collections::BTreeMap};
@@ -408,16 +408,6 @@ impl Panel {
         Effect::Stay
     }
 
-    /// Records a failed settings write for the server's menu.
-    fn write_failed(&mut self, name: String, error: &str) {
-        let path = self
-            .view
-            .as_ref()
-            .map_or("the settings file", |view| view.settings_path.as_str());
-        self.messages
-            .insert(name, format!("Could not update {path}: {error}"));
-    }
-
     /// The frame in at most `rows` lines, shrinking only the list.
     pub(super) fn rows(&self, width: u16, rows: usize) -> Vec<Line<'static>> {
         let Some(view) = &self.view else {
@@ -526,20 +516,10 @@ impl Panel {
     }
 }
 
-/// A settings write started from the manager. It outlives the manager, so
-/// closing it still applies the saved flag.
-struct Write {
-    session_id: SessionId,
-    server: McpServerRef,
-    name: String,
-    result: oneshot::Receiver<Result<Revision, String>>,
-}
-
 /// The app's `/mcp` state.
 #[derive(Default)]
 pub(super) struct Manager {
     pub(super) panel: Option<Panel>,
-    write: Option<Write>,
 }
 
 impl App {
@@ -596,14 +576,22 @@ impl App {
         self.mcp.panel = None;
     }
 
-    pub(super) fn mcp_view(&mut self, session_id: SessionId, view: Result<McpSessionView, String>) {
-        if let Some(panel) = self
+    /// A view for the manager, or a switch that was not saved, which shows
+    /// on the server's menu.
+    pub(super) fn mcp_update(&mut self, session_id: SessionId, update: McpUpdate) {
+        let Some(panel) = self
             .mcp
             .panel
             .as_mut()
             .filter(|panel| panel.session_id == session_id)
-        {
-            panel.update(view);
+        else {
+            return;
+        };
+        match update {
+            McpUpdate::View(view) => panel.update(view.map(|view| *view)),
+            McpUpdate::SwitchFailed { name, message } => {
+                panel.messages.insert(name, message);
+            }
         }
     }
 
@@ -625,78 +613,42 @@ impl App {
                 server,
                 name,
                 enabled,
-            } => self.save_mcp(session_id, server, name, enabled),
+            } => self.save_mcp(session_id, server, name, enabled, actions),
         }
     }
 
-    /// Writes the flag off the UI thread, one write at a time.
+    /// Asks the worker to save the flag off the UI thread, after the
+    /// switches before it, and then to apply it to the chat.
     fn save_mcp(
         &mut self,
         session_id: SessionId,
         server: McpServerRef,
         name: String,
         enabled: bool,
+        actions: &mpsc::Sender<Action>,
     ) {
-        let (Some(source), Some(paths)) = (self.settings_source.clone(), self.paths.clone()) else {
+        let Some(source) = self.settings_source.clone() else {
             return;
         };
-        if self.mcp.write.is_some() {
-            return;
-        }
-        let (sender, result) = oneshot::channel();
-        let target = server.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = sender.send(source.set_mcp_enabled(&paths, &target, enabled));
-        });
-        self.mcp.write = Some(Write {
-            session_id,
-            server,
-            name,
-            result,
-        });
-    }
-
-    /// Whether a settings write from the manager is still running.
-    pub(super) fn mcp_saving(&self) -> bool {
-        self.mcp.write.is_some()
-    }
-
-    /// Applies a finished write with `Sync`, or shows why it failed. Returns
-    /// whether the screen changed.
-    pub(super) fn poll_mcp(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        use oneshot::error::TryRecvError;
-        let Some(write) = self.mcp.write.as_mut() else {
-            return false;
-        };
-        let result = match write.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Closed) => Err("the settings write stopped".into()),
-        };
-        let write = self.mcp.write.take().expect("finished write");
-        match result {
-            Ok(_) => {
-                self.send(
-                    actions,
-                    Action::McpControl(McpSessionRequest {
-                        session_id: write.session_id,
-                        action: McpSessionAction::Sync {
-                            server: write.server,
-                        },
-                    }),
-                );
-            }
-            Err(error) => {
-                if let Some(panel) = self
-                    .mcp
-                    .panel
-                    .as_mut()
-                    .filter(|panel| panel.session_id == write.session_id)
-                {
-                    panel.write_failed(write.name, &error);
-                }
-            }
-        }
-        true
+        let settings_path = self
+            .mcp
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.view.as_ref())
+            .map_or_else(
+                || "the settings file".to_owned(),
+                |view| view.settings_path.clone(),
+            );
+        self.send(
+            actions,
+            Action::McpSwitch(McpSwitch {
+                session_id,
+                server,
+                name,
+                enabled,
+                settings_path,
+                source,
+            }),
+        );
     }
 }
