@@ -1134,3 +1134,91 @@ async fn boundary_pause_while_queued_for_a_slot_stages_no_mail() {
     );
     drop(slot);
 }
+
+#[tokio::test]
+async fn answer_run_frames_mail_the_stopped_turn_staged() {
+    // The chat's turn staged a child's question, and the user's pause stopped
+    // it before the model replied. The answer run answers the staged
+    // question, with its framing after it, and returns the run to paused.
+    const QUESTION: &str = "Which file holds the fixture value?";
+    let server = FakeServer::start(vec![answer("It is in fixture.txt.")]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    let lease = fixture.run.lease();
+    let framing = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        send_mail(
+            &mut store,
+            &fixture.executor.blobs,
+            (child, root),
+            MailKind::Question,
+            QUESTION,
+        );
+        let (cursor, items) = store.pending_agent_context(root, 64).unwrap();
+        let branch = store.get_branch(fixture.run.branch_id).unwrap();
+        for command in [
+            Command::MarkMailDelivered {
+                session_id: root,
+                through: 1,
+            },
+            Command::AppendNode {
+                session_id: root,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::AgentMail {
+                    items,
+                    framing: None,
+                },
+                lease: Some(lease),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed: cursor.consumed,
+                    through: 1,
+                }),
+            },
+            Command::RequestRunPause { lease },
+        ] {
+            store
+                .execute(&CommandRequest::new(command), 1_500)
+                .unwrap();
+        }
+        paused(&mut store, lease);
+        let quip_store::AgentClaim::Started(claim) = store
+            .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 2_000)
+            .unwrap()
+        else {
+            panic!("the paused chat answers the staged question in one turn");
+        };
+        fixture.run = claim.run;
+        store.answer_framing(fixture.run.id).unwrap().unwrap()
+    };
+    let mode = AnswerMode {
+        tools: AnswerTools::ReadAndMail,
+        framing: framing.clone(),
+    };
+    assert!(matches!(
+        execute_answer(&fixture, mode).await,
+        TurnOutcome::Paused { .. }
+    ));
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    let question = position(&requests[0], QUESTION).unwrap();
+    let framed = position(&requests[0], &framing).unwrap();
+    assert!(question < framed, "{:?}", requests[0]["messages"]);
+    assert_eq!(
+        requests[0]["messages"]
+            .to_string()
+            .matches(framing.as_str())
+            .count(),
+        1
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.consumed, cursor.read), (1, 1));
+}

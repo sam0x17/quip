@@ -608,6 +608,31 @@ impl Executor {
                 // Nothing is left to answer: the mail was read already.
                 drop(permit);
                 return self.end_answer(lease).await;
+            } else if let Some(mode) = answer.filter(|_| !framed) {
+                // The turn that was stopped staged the mail before its model
+                // replied. The answer run answers it with its framing after
+                // it, unless the context already carries that framing.
+                framed = true;
+                if !framed_since_reply(&loaded.projection, &mode.framing) {
+                    self.append(
+                        lease,
+                        &loaded.branch,
+                        NodePayload::CustomMessage {
+                            kind: ANSWER_FRAMING.into(),
+                            content: vec![ContentBlock::text(mode.framing.clone())],
+                            display: false,
+                        },
+                    )
+                    .await?;
+                    loaded = match self.load_context(run.branch_id).await {
+                        Ok(context) => context,
+                        Err(ExecutorError::Invariant(reason)) => {
+                            drop(permit);
+                            return self.block(lease, reason).await;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                }
             } else if continuing {
                 // Only this run consumes its mail, so the mail that continued
                 // it is still unread. A request without it would end in the
@@ -1026,6 +1051,32 @@ impl Executor {
                 .push(("custom_prompt".into(), desired.cloned()));
         }
     }
+}
+
+/// The custom message kind that frames an answer run whose mail an earlier
+/// turn staged.
+pub const ANSWER_FRAMING: &str = "answer_framing";
+
+/// Whether the context after its last final response already carries an
+/// answer run's framing, as a restarted answer run finds it.
+fn framed_since_reply(projection: &NativeProjection, framing: &str) -> bool {
+    for message in projection.messages.iter().rev() {
+        let calls = message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
+        if message.role == Role::Assistant && !calls {
+            return false;
+        }
+        if message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(framing)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn wait_for_engine_revoke(revoked: Option<&Cancellation>) {

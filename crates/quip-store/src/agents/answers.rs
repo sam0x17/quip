@@ -198,9 +198,9 @@ pub(in crate::agents) fn resume_stopped(
     Ok(run)
 }
 
-/// How many answer runs lead to the one unread waking mail would start:
-/// one more than the shortest chain that sent it. Mail from a work run, the
-/// user or Quip starts a chain of one.
+/// How many answer runs lead to the one the waking mail still to be
+/// answered would start: one more than the shortest chain that sent it.
+/// Mail from a work run, the user or Quip starts a chain of one.
 pub(in crate::agents) fn answer_chain(
     c: &Connection,
     limits: &MailLimits,
@@ -210,8 +210,10 @@ pub(in crate::agents) fn answer_chain(
         concat!(
             "SELECT min(coalesce(json_extract(a.record, '$.sent_from.chain'), 0))
              FROM mail m JOIN agent_mail a ON a.id = m.id
-                 JOIN mailbox_cursors c ON c.session_id = m.recipient
-             WHERE m.recipient = ?1 AND m.sequence > c.consumed AND ",
+                 JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE m.recipient = ?1 AND ",
+            answer_wanted!(),
+            " AND ",
             wakes!("?2")
         ),
         params![id.to_string(), limits.chatter_limit],

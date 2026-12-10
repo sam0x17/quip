@@ -126,6 +126,23 @@ macro_rules! wakes {
     };
 }
 
+/// Mail `m`, in its recipient's mailbox `b`, is still to be answered: it is
+/// not consumed yet, or a turn staged it and stopped before its model
+/// replied. Staged mail that an answer run the user stopped already showed
+/// waits for new mail or the user's resume, so Escape ends that answer run.
+macro_rules! answer_wanted {
+    () => {
+        "m.sequence > b.read
+         AND (m.sequence > b.consumed
+              OR NOT EXISTS(SELECT 1 FROM agent_turns st
+                            WHERE st.session_id = m.recipient AND st.mail_started = 1
+                              AND st.kind = 'answer' AND st.settled = 1 AND st.responded = 1
+                              AND st.started_at = (SELECT max(sn.started_at) FROM agent_turns sn
+                                                   WHERE sn.session_id = m.recipient
+                                                     AND sn.mail_started = 1)))"
+    };
+}
+
 /// The recipient of `q` read it but has not answered, while the asker waits
 /// for it and the recipient waits on the asker, so neither would run again.
 /// The asker waits through a registered answer wait or its implicit one. The
@@ -938,9 +955,11 @@ fn wake(c: &Connection, actor: AgentActor, id: AgentId, now: TimestampMs) -> Res
     let agent = find_agent(c, id)?.ok_or_else(|| missing_agent(id))?;
     delivery::reset_chatter(c, agent.parent_id, agent.id)?;
     // The user asks mail to try the agent again after a turn it could not
-    // take.
+    // take, or an answer run the user stopped.
     c.execute(
-        "UPDATE agent_turns SET responded = NULL WHERE session_id = ?1 AND responded = 0",
+        "UPDATE agent_turns SET responded = NULL
+         WHERE session_id = ?1 AND settled = 1
+           AND (responded = 0 OR (kind = 'answer' AND responded = 1))",
         [agent.id.to_string()],
     )?;
     emit(

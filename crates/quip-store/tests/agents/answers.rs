@@ -664,3 +664,166 @@ fn reconcile_tells_the_session_quietly_and_resumes_nothing() {
         RunState::Interrupted
     );
 }
+
+/// The child's turn stages all of its unread mail, as its executor does
+/// before a model request.
+fn stage(fixture: &mut Fixture, child: &AgentRecord, lease: RunLease) {
+    let (cursor, items) = fixture.store.pending_agent_context(child.id, 64).unwrap();
+    let through = items.last().expect("mail to stage").item.sequence;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: child.id,
+                through,
+            }),
+            8,
+        )
+        .unwrap();
+    let revision = fixture
+        .store
+        .get_branch(child.branch_id)
+        .unwrap()
+        .context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: child.id,
+                branch_id: child.branch_id,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::AgentMail {
+                    items,
+                    framing: None,
+                },
+                lease: Some(lease),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed: cursor.consumed,
+                    through,
+                }),
+            }),
+            8,
+        )
+        .unwrap();
+}
+
+/// End a stopped answer run as the controller does, and settle its turn.
+fn end_stopped(fixture: &mut Fixture, run: RunId, at: u64) -> Run {
+    let ended = fixture.store.end_stopped_answer_run(run, at).unwrap();
+    fixture.store.settle_agent_turn(run, at).unwrap();
+    ended
+}
+
+fn wake(fixture: &mut Fixture, child: AgentId) {
+    fixture
+        .operation(
+            AgentActor::User,
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Wake { id: child },
+            },
+        )
+        .unwrap();
+}
+
+/// A question the child's turn staged just before a pause stopped it is
+/// consumed but unread. The paused child still answers it in one turn; an
+/// answer run the user stops, or one that fails, waits for the user's wake.
+#[test]
+fn question_staged_before_a_pause_gets_an_answer_run() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, child_lease, _) = running(&mut fixture);
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    stage(&mut fixture, &child, child_lease);
+    // The user pauses the child while its request is open.
+    fixture
+        .operation(AgentActor::User, &change(&child, AgentState::Paused))
+        .unwrap();
+    stop_at_boundary(&mut fixture, child_lease);
+    fixture
+        .store
+        .settle_agent_turn(child_lease.run_id, 9)
+        .unwrap();
+    let cursor = fixture.store.mailbox_cursor(child.id).unwrap();
+    assert_eq!((cursor.consumed, cursor.read), (1, 0));
+    assert!(fixture.store.agent_candidates(None, 32).unwrap().contains(&child.id));
+    let answer = claim(&mut fixture, child.id, 10).expect("an answer run for the staged question");
+    assert_eq!(answer.run.id, child_lease.run_id);
+    assert_eq!(
+        answer.trigger,
+        AgentTurnTrigger::Mailbox {
+            sequence: question.item.sequence,
+            mail: Some(question.item.mail.id),
+        }
+    );
+
+    // The user's Escape ends that answer run; it does not start again for
+    // the same mail.
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause {
+                lease: answer.run.lease(),
+            }),
+            11,
+        )
+        .unwrap();
+    run_state(&mut fixture, answer.run.lease(), RunState::Paused);
+    let ended = end_stopped(&mut fixture, answer.run.id, 11);
+    assert_eq!(ended.state, RunState::Paused);
+    assert_eq!(
+        fixture
+            .store
+            .try_claim_agent_turn(child.id, "fixture-qwen", 20_000)
+            .unwrap(),
+        AgentClaim::Idle
+    );
+    // The user's wake lets it try again.
+    wake(&mut fixture, child.id);
+    let answer = claim(&mut fixture, child.id, 30_000).expect("an answer run after the wake");
+
+    // An answer run whose provider request failed leaves the question
+    // unread, and the child cannot take a turn until the user wakes it.
+    let failed = fixture.store.get_run(answer.run.id).unwrap();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease: failed.lease(),
+                state: RunState::Blocked,
+                reason: Some("the provider refused the request".into()),
+            }),
+            31_000,
+        )
+        .unwrap();
+    end_stopped(&mut fixture, answer.run.id, 31_000);
+    assert_eq!(
+        fixture
+            .store
+            .try_claim_agent_turn(child.id, "fixture-qwen", 40_000)
+            .unwrap(),
+        AgentClaim::Idle
+    );
+    wake(&mut fixture, child.id);
+    let answer = claim(&mut fixture, child.id, 50_000).expect("an answer run after the wake");
+    assert_eq!(
+        answer.trigger,
+        AgentTurnTrigger::Mailbox {
+            sequence: question.item.sequence,
+            mail: Some(question.item.mail.id),
+        }
+    );
+    assert_eq!(
+        fixture.store.get_agent(child.id).unwrap().paused_by(),
+        Some(PauseCause::User)
+    );
+}

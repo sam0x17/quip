@@ -862,6 +862,46 @@ async fn answers_while_user_paused(
     assert_eq!(cursor.consumed, cursor.accepted);
 }
 
+/// U3: a question the child's turn staged just before the user's stop cut
+/// its request still gets an answer run, under the shipped limits and with
+/// one active run.
+#[tokio::test]
+async fn question_staged_before_a_stop_gets_an_answer_run() {
+    for configuration in [(64, 1), (1, 1)] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture
+            .start_config(Some(s6_config(&endpoint, configuration)))
+            .await;
+        let root = fixture.session(&mut client).await;
+        let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+        let (mut call, body) = request(&listener).await;
+        assert!(from_child(&body));
+        user_mail(
+            &mut client,
+            (root.id, child.id),
+            MailKind::Question,
+            QUESTION,
+        )
+        .await;
+        reply(&mut call, &tool("look", "ls", json!({}))).await;
+        // The child's next request stages the question; the user stops it.
+        let (_call, body) = request(&listener).await;
+        assert!(from_child(&body));
+        assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+        user_pause_with(&mut client, root.id, child.id, true).await;
+        let stopped = stopped_run(&mut client, child.id).await;
+        assert_eq!(stopped.state, RunState::Paused, "{configuration:?}");
+        let cursor = mailbox(&mut client, child.id).await;
+        assert_eq!((cursor.consumed, cursor.read), (1, 0), "{configuration:?}");
+
+        answers_while_user_paused(&mut client, &listener, child.id, stopped.id).await;
+        settle_root(&mut client, &listener, root.id).await;
+        quiet(&listener).await;
+        daemon.stop().await;
+    }
+}
+
 /// U3 under the shipped single inference slot: a pause that reaches a child
 /// while its request waits for the slot stops it there, before it stages
 /// its mail, and the paused child then answers in one turn.
@@ -919,6 +959,62 @@ async fn pause_while_queued_for_the_slot_stages_nothing_and_the_child_answers() 
     say(&mut root_call, "Noted.").await;
     answers_while_user_paused(&mut client, &listener, child.id, child_run.id).await;
     settle_root(&mut client, &listener, root.id).await;
+    quiet(&listener).await;
+    daemon.stop().await;
+}
+
+/// An answer run whose provider request fails leaves its question unread
+/// and the child unable to take a turn; the user's wake starts one that
+/// answers it.
+#[tokio::test]
+async fn wake_after_a_failed_answer_run_answers_the_staged_question() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(s6_config(&endpoint, (64, 1))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (_child_call, _) = request(&listener).await;
+    user_pause(&mut client, root.id, child.id).await;
+    child_at(&mut client, child.id, AgentState::Paused).await;
+    let stopped = stopped_run(&mut client, child.id).await;
+    settle_root(&mut client, &listener, root.id).await;
+
+    user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+    let refusal = r#"{"error":{"message":"the fixture refuses this request"}}"#;
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+        refusal.len()
+    );
+    call.write_all(response.as_bytes()).await.unwrap();
+    call.shutdown().await.unwrap();
+    let returned = stopped_run(&mut client, child.id).await;
+    assert_eq!((returned.id, returned.state), (stopped.id, RunState::Paused));
+    let cursor = mailbox(&mut client, child.id).await;
+    assert_eq!((cursor.consumed, cursor.read), (1, 0));
+    quiet(&listener).await;
+
+    let paused = agent(&mut client, child.id).await;
+    control(
+        &mut client,
+        &AgentControlRequest {
+            id: CommandId::new(),
+            session_id: root.id,
+            command: AgentUserCommand::Wake { agent_id: child.id },
+        },
+    )
+    .await;
+    assert_eq!(paused.paused_by(), Some(PauseCause::User));
+    answers_while_user_paused(&mut client, &listener, child.id, stopped.id).await;
     quiet(&listener).await;
     daemon.stop().await;
 }

@@ -430,6 +430,40 @@ pub(super) fn wake_mail(
     .transpose()
 }
 
+/// The first message an answer run answers, and its ID: unread waking mail,
+/// or waking mail a turn staged and stopped before its model replied. See
+/// `answer_wanted!`.
+pub(super) fn answer_mail(
+    c: &Connection,
+    limits: &MailLimits,
+    id: SessionId,
+) -> Result<Option<(MailSequence, MailId)>> {
+    c.query_row(
+        ANSWER_MAIL,
+        params![id.to_string(), limits.chatter_limit],
+        |row| Ok((read_u64(row, 0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()?
+    .map(|(sequence, mail)| {
+        Ok((
+            sequence,
+            mail.parse()
+                .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?,
+        ))
+    })
+    .transpose()
+}
+
+pub(super) const ANSWER_MAIL: &str = concat!(
+    "SELECT m.sequence, m.id FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+        JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND ",
+    answer_wanted!(),
+    " AND ",
+    wakes!("?2"),
+    " ORDER BY m.sequence LIMIT 1"
+);
+
 pub(super) const WAKE_MAIL: &str = concat!(
     "SELECT m.sequence, m.id FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
         JOIN agent_mail a ON a.id = m.id

@@ -262,8 +262,10 @@ const CANDIDATES: &str = concat!(
          UNION
          SELECT m.recipient FROM mail m
              JOIN agent_mail a ON a.id = m.id
-             JOIN mailbox_cursors c ON c.session_id = m.recipient
-             WHERE m.sequence > c.consumed AND ",
+             JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE ",
+    answer_wanted!(),
+    " AND ",
     wakes!("?3"),
     "
          UNION
@@ -464,7 +466,7 @@ fn answer(
     now: TimestampMs,
 ) -> Result<AgentClaim> {
     let id = chat.id;
-    let Some((sequence, mail)) = waits::wake_mail(c, limits, id)? else {
+    let Some((sequence, mail)) = waits::answer_mail(c, limits, id)? else {
         return Ok(AgentClaim::Idle);
     };
     if answers::broken(c, id)?.is_some() {
@@ -837,6 +839,7 @@ mod tests {
             ("ended questions", ENDED_QUESTIONS, true),
             ("awaited questions", mail::AWAITED_QUESTIONS, true),
             ("wake mail", waits::WAKE_MAIL, false),
+            ("answer mail", waits::ANSWER_MAIL, false),
             ("child wait admission", waits::ADMIT_CHILD_WAIT, true),
             ("latest mail turn", delivery::LATEST_MAIL_TURN, false),
             ("hourly mail turns", delivery::HOURLY_MAIL_TURNS, false),
