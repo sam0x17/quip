@@ -1296,14 +1296,28 @@ async fn activate_without_pins(
     stamp: &SettingsStamp,
     desired: Settings,
 ) -> Result<Removed> {
-    let daemon = match Client::connect(paths).await {
-        Ok(mut client) => quip_runtime::lifecycle_status(&mut client).await.ok(),
-        Err(_) => None,
+    let mut client = Client::connect(paths).await.ok();
+    let daemon = match &mut client {
+        Some(client) => quip_runtime::lifecycle_status(client).await.ok(),
+        None => None,
     };
     let Some(status) = daemon.filter(|status| status.identity.service_id.is_some()) else {
         SettingsStore::open(&paths.config)?.update(stamp, desired)?;
         return Ok(Removed::File);
     };
+    // The transaction's stop would cancel a running probe, including one
+    // that waits for the same work that keeps the daemon busy, so wait for
+    // it as for that work. One that starts after this check is cancelled.
+    if let Some(client) = client
+        && let Some(run) = running_probe(DaemonCapacity(client)).await
+    {
+        return Err(ServiceError::Busy(format!(
+            "capacity probe run {} is {}",
+            run.run_id,
+            phase_label(run.phase)
+        ))
+        .into());
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is unset; a user service needs its home directory")?;
@@ -1314,6 +1328,13 @@ async fn activate_without_pins(
         .activate_settings(stamp, desired, &status.identity)
         .await?;
     Ok(Removed::Daemon)
+}
+
+/// The probe run `client`'s daemon is running, if any. A daemon that cannot
+/// say runs none this client knows of.
+async fn running_probe(mut client: impl CapacityClient) -> Option<CapacityRun> {
+    let status = client.request(CapacityCommand::Status).await.ok()?;
+    status.run.filter(active)
 }
 
 /// Whether `--unpin` may remove the pins it names.

@@ -14,6 +14,8 @@ mod daemon_cli;
 mod doctor_cli;
 mod engine_cli;
 mod extension_cli;
+#[cfg(test)]
+mod fake_daemon;
 mod goal_cli;
 mod mcp_cli;
 mod migration_cli;

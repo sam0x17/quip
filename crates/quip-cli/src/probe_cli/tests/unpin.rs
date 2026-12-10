@@ -204,3 +204,50 @@ async fn ctrl_c_stops_the_busy_retry_with_nothing_changed() {
     let saved = SettingsStore::open(&paths.config).unwrap().load().unwrap();
     assert_eq!(context_pin(&saved.settings), Some(32_768));
 }
+
+/// A running probe keeps `--unpin` waiting as running work does. The
+/// settings transaction is not tried, since its stop would cancel the
+/// probe, so the daemon is asked only for its lifecycle and the run.
+#[tokio::test]
+async fn a_running_probe_keeps_the_daemon_busy_without_a_lifecycle_stop() {
+    use crate::fake_daemon;
+    use quip_types::LifecycleCommand;
+    let (_root, paths) = fake_daemon::paths();
+    let snapshot = SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(llama(Some(32_768)))
+        .unwrap();
+    let identity = fake_daemon::identity(&paths, true);
+    let daemon = fake_daemon::serve(&paths, move |action| match action {
+        ClientAction::Lifecycle(LifecycleCommand::Inspect) => {
+            Ok(fake_daemon::lifecycle(identity.clone()))
+        }
+        ClientAction::Capacity(command) if **command == CapacityCommand::Status => Ok(
+            ServerResult::Capacity(Box::new(status(Some(run(CapacityPhase::Pending, None))))),
+        ),
+        other => panic!("unexpected request {other:?}"),
+    });
+    let removed = SettingsTransaction(paths.clone())
+        .apply(&snapshot.stamp, llama(None))
+        .await;
+    let Err(RemovalError::Busy(why)) = removed else {
+        panic!("expected busy");
+    };
+    assert_eq!(
+        why,
+        "capacity probe run r1 is waiting for running work to finish"
+    );
+    let asked = daemon.await.unwrap();
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [
+                ClientAction::Lifecycle(LifecycleCommand::Inspect),
+                ClientAction::Capacity(_)
+            ]
+        ),
+        "{asked:?}"
+    );
+    let saved = SettingsStore::open(&paths.config).unwrap().load().unwrap();
+    assert_eq!(context_pin(&saved.settings), Some(32_768));
+}
