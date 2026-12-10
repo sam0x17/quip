@@ -224,7 +224,10 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
             "The user settled the outcome of {tool}: it {}.",
             if *succeeded { "succeeded" } else { "failed" }
         ),
-        MailEvent::UserActed { .. } | MailEvent::WaitTimedOut { .. } | MailEvent::Cycle { .. } => {
+        MailEvent::UserActed { .. }
+        | MailEvent::WaitTimedOut { .. }
+        | MailEvent::Cycle { .. }
+        | MailEvent::Reminder { .. } => {
             return Err(StoreError::Invalid(
                 "this notice carries its own text".into(),
             ));

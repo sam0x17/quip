@@ -102,8 +102,8 @@ macro_rules! replies_to_awaited {
 /// edge: an update, or a status that reports neither an outcome nor a stop,
 /// that the user did not write. A child's completion, failure or
 /// cancellation, a pause by Quip, mail that will not be read, a wait that
-/// timed out and a question nobody would answer need their recipient's
-/// attention. See `delivery::chatter_kind`, which must agree.
+/// timed out, a question nobody would answer and a reminder of one need their
+/// recipient's attention. See `delivery::chatter_kind`, which must agree.
 macro_rules! chatter_mail {
     () => {
         "json_extract(a.record, '$.origin') != 'user'
@@ -111,7 +111,7 @@ macro_rules! chatter_mail {
               OR (json_extract(m.record, '$.mail.kind') = 'status'
                   AND coalesce(json_extract(a.record, '$.event.kind'), '')
                       NOT IN ('completed','failed','cancelled','undelivered','held',
-                              'wait_timed_out','cycle')
+                              'wait_timed_out','cycle','reminder')
                   AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
                            AND coalesce(json_extract(a.record, '$.event.cause'), '') = 'system')))"
     };
@@ -433,8 +433,10 @@ impl Store {
     }
 
     /// Send the notices due at `now`: each live wait whose timeout passed
-    /// ends with a notice that wakes its waiter. Returns when the next notice
-    /// is due, for the scheduler's timer. A retry sends nothing twice.
+    /// ends with a notice that wakes its waiter; the idle recipient of a
+    /// question whose asker waits gets cycle notices when each waits for the
+    /// other, and reminders otherwise. Returns when the next notice is due,
+    /// for the scheduler's timer. A retry sends nothing twice.
     pub fn send_due_agent_notices(&mut self, now: TimestampMs) -> Result<Option<TimestampMs>> {
         sql_integer(now)?;
         if !schema_available(&self.connection)? {

@@ -196,33 +196,124 @@ pub(super) fn send_due(
     limits: &MailLimits,
     now: TimestampMs,
 ) -> Result<Option<TimestampMs>> {
-    let next = turns::time_out_waits(c, limits, now)?;
+    let mut next = turns::time_out_waits(c, limits, now)?;
     let waited: Vec<OpenQuestion> = page_records(c, WAITED_QUESTIONS, [NOTICE_QUESTIONS])?;
     for question in waited {
-        if !settled_idle(c, limits, question.owner)? || relayed(c, &question)? {
+        let Some(state) = settled_idle(c, limits, question.owner)? else {
+            continue;
+        };
+        if relayed(c, &question)? {
             continue;
         }
-        if depends_on(c, question.owner, question.asker)? {
+        // A finished agent waits on nobody.
+        if matches!(state, None | Some(AgentState::Waiting))
+            && depends_on(c, question.owner, question.asker)?
+        {
             cycle(c, limits, &question, now)?;
+        } else if let Some(due) = remind(c, limits, &question, now)? {
+            next = Some(next.map_or(due, |next| next.min(due)));
         }
     }
     Ok(next)
 }
 
 /// Whether `owner` settled with nothing left to run: no live run or
-/// unsettled turn, waiting if it is an agent, and nothing that would wake it.
-fn settled_idle(c: &Connection, limits: &MailLimits, owner: SessionId) -> Result<bool> {
+/// unsettled turn, and nothing that would wake it. An agent must be waiting
+/// or finished. Returns the agent's state, `None` inside for a root chat.
+fn settled_idle(
+    c: &Connection,
+    limits: &MailLimits,
+    owner: SessionId,
+) -> Result<Option<Option<AgentState>>> {
+    let state = find_agent(c, owner)?.map(|agent| agent.state);
     if commands::live_run(c, owner)?.is_some()
         || c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_turns WHERE session_id = ?1 AND settled = 0)",
             [owner.to_string()],
             |row| row.get::<_, bool>(0),
         )?
-        || find_agent(c, owner)?.is_some_and(|agent| agent.state != AgentState::Waiting)
+        || state.is_some_and(|state| {
+            !matches!(
+                state,
+                AgentState::Waiting | AgentState::Complete | AgentState::Failed
+            )
+        })
+        || turns::wake_pending(c, limits, owner)?
     {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(!turns::wake_pending(c, limits, owner)?)
+    Ok(Some(state))
+}
+
+/// The reminders of a question whose asker waits on its idle recipient: at
+/// `reminder_ms` after it arrived and as long again later, and no third. An
+/// agent's reminder wakes it; a root chat's is shown to the user, who has
+/// usually been asked already, and starts no turn. Returns when the next
+/// reminder is due.
+fn remind(
+    c: &Connection,
+    limits: &MailLimits,
+    question: &OpenQuestion,
+    now: TimestampMs,
+) -> Result<Option<TimestampMs>> {
+    let Some(asked_at) = question.asked_at else {
+        return Ok(None);
+    };
+    let (asker, owner) = (question.asker, question.owner);
+    let root = find_agent(c, owner)?.is_none();
+    for number in 1..=2u8 {
+        let key = format!("reminder:{}:{number}", question.id);
+        if !matches!(notice(c, (asker, owner), &key)?, Notice::Unsent) {
+            continue;
+        }
+        let due = asked_at.saturating_add(limits.reminder_ms.saturating_mul(u64::from(number)));
+        if due > now {
+            return Ok(Some(due));
+        }
+        let name = session_label(c, asker)?;
+        let short = short_id(question.id);
+        let minutes = now.saturating_sub(asked_at) / 60_000;
+        let event = MailEvent::Reminder {
+            question: question.id,
+            asked_at,
+            notice: number,
+        };
+        if root {
+            notices::send_quiet_notice(
+                c,
+                limits,
+                DEFAULT_PENDING_MAIL,
+                (asker, owner),
+                event,
+                &key,
+                format!(
+                    "{name} has waited {minutes} min for an answer to question {short}: '{}'. Answer it as this chat with kind answer.",
+                    preview(&question.body, 200)
+                ),
+                now,
+            )?;
+        } else {
+            notices::send_notice(
+                c,
+                limits,
+                DEFAULT_PENDING_MAIL,
+                (asker, owner),
+                event,
+                &key,
+                format!(
+                    "Reminder: {name} has waited {minutes} min for your answer to question {short}. Reply with agent_send {}.",
+                    mail::answer_call(asker, question.id)
+                ),
+                now,
+            )?;
+        }
+        // The next reminder is due at its own time. An agent's waits until
+        // it read this one; a root chat's starts no turn and follows anyway.
+        return Ok(
+            (number < 2).then(|| asked_at.saturating_add(limits.reminder_ms.saturating_mul(2)))
+        );
+    }
+    Ok(None)
 }
 
 /// Whether the owner passed the question on: since it arrived the owner sent

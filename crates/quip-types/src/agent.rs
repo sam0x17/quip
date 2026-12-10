@@ -338,6 +338,13 @@ pub enum MailEvent {
         path: Vec<SessionId>,
         notice: u8,
     },
+    /// `question`, asked at `asked_at`, is still unanswered while its asker
+    /// waits. There are two reminders.
+    Reminder {
+        question: MailId,
+        asked_at: TimestampMs,
+        notice: u8,
+    },
     /// An event this build does not know.
     #[serde(other)]
     Unknown,

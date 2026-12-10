@@ -620,3 +620,198 @@ fn relay_does_not_trigger_cycle_notices() {
         })
     );
 }
+
+#[test]
+fn reminders_are_due_twice_then_stop() {
+    let mut fixture = Fixture::new();
+    fixture.store.set_mail_limits(quip_store::MailLimits {
+        spacing_ms: 0,
+        ..quip_store::MailLimits::default()
+    });
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    // The root asks its child and waits for the answer with agent_wait; the
+    // child reads the question and settles waiting for nothing in return.
+    let lease = fixture.run(root, fixture.branch);
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session { id: root, lease },
+                &send(root, child.id, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+        timeout_seconds: None,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, lease, invocation);
+    let child_lease = fixture.run_agent(&child);
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        child_lease,
+        question.item.sequence,
+    );
+    run_state(&mut fixture, child_lease, RunState::Completed);
+    let current = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&current, AgentState::Waiting),
+        )
+        .unwrap();
+
+    // The question was accepted at 2; reminders are due 300 s and 600 s later.
+    assert_eq!(
+        fixture.store.send_due_agent_notices(1_000).unwrap(),
+        Some(300_002)
+    );
+    let accepted = fixture.store.mailbox_cursor(child.id).unwrap().accepted;
+    // The second is due 300 s after the first.
+    assert_eq!(
+        fixture.store.send_due_agent_notices(300_002).unwrap(),
+        Some(600_002)
+    );
+    let first = newest(&fixture, child.id);
+    assert_eq!((first.item.mail.from, first.item.mail.to), (root, child.id));
+    let context = first.context.as_ref().unwrap();
+    assert!(!context.quiet);
+    assert_eq!(
+        context.event,
+        Some(MailEvent::Reminder {
+            question: question.context.id,
+            asked_at: 2,
+            notice: 1,
+        })
+    );
+    let short: String = question.context.id.to_string().chars().take(8).collect();
+    assert!(
+        first.item.mail.body.starts_with(&format!(
+            "Reminder: Parent chat has waited 5 min for your answer to question {short}."
+        )),
+        "{first:?}"
+    );
+    assert!(candidates(&fixture).contains(&child.id));
+    // While it is unread nothing more is due.
+    assert_eq!(fixture.store.send_due_agent_notices(700_000).unwrap(), None);
+    assert_eq!(
+        fixture.store.mailbox_cursor(child.id).unwrap().accepted,
+        accepted + 1
+    );
+    let read = |fixture: &mut Fixture| {
+        let through = fixture.store.mailbox_cursor(child.id).unwrap().accepted;
+        let current = fixture.store.get_agent(child.id).unwrap();
+        let lease = fixture.run_agent(&current);
+        consume(fixture, child.id, child.branch_id, lease, through);
+        run_state(fixture, lease, RunState::Completed);
+        let current = fixture.store.get_agent(child.id).unwrap();
+        fixture
+            .operation(
+                AgentActor::Controller,
+                &change(&current, AgentState::Waiting),
+            )
+            .unwrap();
+    };
+    read(&mut fixture);
+    // The second is already due; there is no third.
+    assert_eq!(fixture.store.send_due_agent_notices(700_000).unwrap(), None);
+    assert!(matches!(
+        newest(&fixture, child.id).context.unwrap().event,
+        Some(MailEvent::Reminder { notice: 2, .. })
+    ));
+    read(&mut fixture);
+    let accepted = fixture.store.mailbox_cursor(child.id).unwrap().accepted;
+    assert_eq!(
+        fixture.store.send_due_agent_notices(10_000_000).unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture.store.mailbox_cursor(child.id).unwrap().accepted,
+        accepted
+    );
+}
+
+#[test]
+fn a_root_owner_is_reminded_on_the_user_surface() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture, root);
+    let AgentActor::Session { lease, .. } = actor else {
+        unreachable!()
+    };
+    let question = accepted(
+        fixture
+            .operation(
+                actor,
+                &send(child.id, root, MailKind::Question, None, "Ship it?"),
+            )
+            .unwrap(),
+    );
+    run_state(&mut fixture, lease, RunState::Completed);
+    let current = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Update {
+                    id: child.id,
+                    expected_revision: current.revision,
+                    state: AgentState::Waiting,
+                    reason: Some("awaiting answer".into()),
+                    result: None,
+                },
+            },
+        )
+        .unwrap();
+    let root_lease = fixture.run(root, fixture.branch);
+    consume_question(&mut fixture, root_lease, question.item.sequence);
+    run_state(&mut fixture, root_lease, RunState::Completed);
+    assert_eq!(
+        fixture.store.send_due_agent_notices(10_000).unwrap(),
+        Some(300_002)
+    );
+    fixture.store.send_due_agent_notices(300_002).unwrap();
+    let reminder = newest(&fixture, root);
+    let context = reminder.context.as_ref().unwrap();
+    assert!(context.quiet, "the root's reminder starts no turn");
+    assert!(matches!(
+        context.event,
+        Some(MailEvent::Reminder { notice: 1, .. })
+    ));
+    assert!(
+        reminder
+            .item
+            .mail
+            .body
+            .ends_with("'Ship it?'. Answer it as this chat with kind answer."),
+        "{reminder:?}"
+    );
+    assert!(!candidates(&fixture).contains(&root));
+    // Quiet reminders do not keep the root busy: the second follows.
+    assert_eq!(
+        fixture.store.send_due_agent_notices(300_003).unwrap(),
+        Some(600_002)
+    );
+    fixture.store.send_due_agent_notices(600_002).unwrap();
+    assert!(matches!(
+        newest(&fixture, root).context.unwrap().event,
+        Some(MailEvent::Reminder { notice: 2, .. })
+    ));
+    assert_eq!(fixture.store.send_due_agent_notices(900_002).unwrap(), None);
+}

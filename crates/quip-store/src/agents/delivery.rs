@@ -21,6 +21,10 @@ pub struct MailLimits {
     /// How far Quip's own status mail may exceed a recipient's limit on
     /// unread messages.
     pub system_headroom: u16,
+    /// How long after a waited-for question arrived its idle recipient gets
+    /// the first reminder, in milliseconds. The second and last follows as
+    /// long again later.
+    pub reminder_ms: u64,
 }
 
 impl Default for MailLimits {
@@ -30,6 +34,7 @@ impl Default for MailLimits {
             hourly_cap: 240,
             chatter_limit: 4,
             system_headroom: 64,
+            reminder_ms: 300_000,
         }
     }
 }
@@ -172,6 +177,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 }
                 | MailEvent::WaitTimedOut { .. }
                 | MailEvent::Cycle { .. }
+                | MailEvent::Reminder { .. }
         )
     );
     match mail.kind {
@@ -661,6 +667,11 @@ mod tests {
                 path: vec![session, session],
                 notice: 1,
             }),
+            Some(MailEvent::Reminder {
+                question: id,
+                asked_at: 1,
+                notice: 1,
+            }),
         ]
         .into_iter()
         .chain(
@@ -721,6 +732,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 15 * 6 * 3);
+        assert_eq!(checked, 16 * 6 * 3);
     }
 }

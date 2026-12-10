@@ -395,3 +395,218 @@ async fn grandchild_question_relays_one_boundary_per_hop() {
     }
     daemon.stop().await;
 }
+
+/// The reminders in a session's mailbox, oldest first.
+async fn reminders(client: &mut Client, session: SessionId) -> Vec<AgentInboxItem> {
+    inbox(client, session)
+        .await
+        .into_iter()
+        .filter(|item| {
+            matches!(
+                item.context
+                    .as_ref()
+                    .and_then(|context| context.event.as_ref()),
+                Some(MailEvent::Reminder { .. })
+            )
+        })
+        .collect()
+}
+
+/// A middle agent that reads its parent's question and goes back to waiting
+/// for its own child is reminded twice, each reminder a turn of its own,
+/// and then left alone.
+#[tokio::test]
+async fn reminders_fire_twice_then_stop() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = wide_config(&endpoint);
+    config.mail_limits.reminder_ms = 300;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let (middle, grandchild, mut grandchild_call) =
+        three_levels(&mut client, &listener, root.id).await;
+
+    // The root asks the middle agent and waits for the answer.
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let ask = json!({"recipient": middle.id, "kind": "question", "body": QUESTION});
+    reply(&mut call, &tool("ask", "agent_send", ask)).await;
+    let mut turns = turns_of(&listener, &[middle.id, root.id]).await.into_iter();
+    let (mut middle_call, body) = turns.next().unwrap();
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let question = inbox(&mut client, middle.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+    let (mut call, _) = turns.next().unwrap();
+    wait_for_answer(&mut call, question).await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+    // The middle agent does not answer: it waits for its own child.
+    wait_for_child(&mut middle_call, grandchild.id, "wait-inspector").await;
+    child_at(&mut client, middle.id, AgentState::Waiting).await;
+
+    for notice in 1..=2u8 {
+        let (mut call, body) = request(&listener).await;
+        assert!(turn_of(&body, middle.id), "reminder {notice}");
+        let text = texts(&body);
+        assert!(
+            text.contains("Reminder:") && text.contains("has waited"),
+            "{text}"
+        );
+        assert!(text.contains(&question.to_string()), "{text}");
+        let run = active_run(&mut client, middle.id).await;
+        let reminder = newest_mail(&mut client, middle.id).await;
+        assert!(matches!(
+            reminder.context.unwrap().event,
+            Some(MailEvent::Reminder { notice: n, .. }) if n == notice
+        ));
+        say(&mut call, "Still waiting for Inspector.").await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+    }
+    // A third would be due by now; there is none.
+    assert!(
+        timeout(Duration::from_millis(700), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(reminders(&mut client, middle.id).await.len(), 2);
+    child_at(&mut client, middle.id, AgentState::Waiting).await;
+
+    // The grandchild finishes and the middle agent answers at last.
+    say(&mut grandchild_call, RESULT).await;
+    child_at(&mut client, grandchild.id, AgentState::Complete).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, middle.id));
+    let answer = json!({"kind": "answer", "body": ANSWER});
+    reply(&mut call, &tool("answer", "agent_send", answer)).await;
+    let mut turns = turns_of(&listener, &[middle.id, root.id]).await.into_iter();
+    let (mut call, _) = turns.next().unwrap();
+    say(&mut call, RESULT).await;
+    let (mut call, body) = turns.next().unwrap();
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    say(&mut call, "Noted.").await;
+    child_at(&mut client, middle.id, AgentState::Complete).await;
+    let (call, _) = request(&listener).await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    assert_eq!(reminders(&mut client, middle.id).await.len(), 2);
+    daemon.stop().await;
+}
+
+/// A root chat that read a child's question and ended its turn without an
+/// answer is not woken to answer it: the reminders are shown to the user as
+/// quiet notes in the chat, and the user answers as the chat.
+#[tokio::test]
+async fn root_owner_reminder_goes_to_the_user_surface() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = wide_config(&endpoint);
+    config.mail_limits.reminder_ms = 200;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Ask for the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    ask_parent(&mut call, root.id).await;
+    let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
+    let (mut call, _) = turns.next().unwrap();
+    say(&mut call, "Waiting for the answer.").await;
+    child_at(&mut client, child.id, AgentState::Waiting).await;
+    let (mut call, body) = turns.next().unwrap();
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let run = active_run(&mut client, root.id).await;
+    say(
+        &mut call,
+        "Inspector asks which value to report. Which one?",
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let question = inbox(&mut client, root.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+
+    // Both reminders reach the chat without starting a turn.
+    let both = bounded(async {
+        loop {
+            let found = reminders(&mut client, root.id).await;
+            if found.len() == 2 {
+                break found;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    for (number, reminder) in (1..).zip(&both) {
+        let context = reminder.context.as_ref().unwrap();
+        assert!(context.quiet, "{reminder:?}");
+        assert_eq!(
+            context.event,
+            Some(MailEvent::Reminder {
+                question,
+                asked_at: match context.event {
+                    Some(MailEvent::Reminder { asked_at, .. }) => asked_at,
+                    _ => unreachable!(),
+                },
+                notice: number,
+            })
+        );
+        assert_eq!(
+            (reminder.item.mail.from, reminder.item.mail.to),
+            (child.id, root.id)
+        );
+        assert!(
+            reminder.item.mail.body.ends_with(&format!(
+                "'{QUESTION}'. Answer it as this chat with kind answer."
+            )),
+            "{reminder:?}"
+        );
+    }
+    root_is_idle(&mut client, &listener, root.id).await;
+    assert!(
+        timeout(Duration::from_millis(400), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(reminders(&mut client, root.id).await.len(), 2);
+
+    // The user answers as the chat; the child reads it and finishes.
+    user_reply(
+        &mut client,
+        (root.id, child.id),
+        (MailKind::Answer, Some(question)),
+        ANSWER,
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, child.id));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::User);
+    say(&mut call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    // The root's next turn reads the reminders with the child's completion.
+    let text = texts(&body);
+    assert!(text.contains("Answer it as this chat"), "{text}");
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
