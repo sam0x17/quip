@@ -171,6 +171,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                     cause: PauseCause::System
                 }
                 | MailEvent::WaitTimedOut { .. }
+                | MailEvent::Cycle { .. }
         )
     );
     match mail.kind {
@@ -655,6 +656,11 @@ mod tests {
                     timeout_seconds: Some(60),
                 },
             }),
+            Some(MailEvent::Cycle {
+                question: id,
+                path: vec![session, session],
+                notice: 1,
+            }),
         ]
         .into_iter()
         .chain(
@@ -715,6 +721,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 14 * 6 * 3);
+        assert_eq!(checked, 15 * 6 * 3);
     }
 }

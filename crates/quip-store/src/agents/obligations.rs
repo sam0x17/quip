@@ -170,11 +170,223 @@ pub(super) fn envelope(
     }))
 }
 
+/// The most waited-for questions one notice pass considers.
+const NOTICE_QUESTIONS: u32 = 256;
+
+/// Questions whose asker waits for the answer and whose recipient has read
+/// them, oldest first. Waiting askers are bounded by the agents a user has
+/// started, so the search starts from them.
+pub(super) const WAITED_QUESTIONS: &str = concat!(
+    open_question!(),
+    " AND q.sender IN (SELECT session_id FROM agent_waits WHERE retired = 0
+                         AND json_extract(wait, '$.kind') = 'answer'
+                       UNION SELECT id FROM agents WHERE state = 'waiting'
+                         AND json_extract(record, '$.reason') = 'awaiting answer')
+       AND ",
+    asker_waiting!(),
+    " AND ",
+    answerable!(),
+    " AND q.sequence <= (SELECT consumed FROM mailbox_cursors WHERE session_id = q.recipient)
+     ORDER BY qa.first_event LIMIT ?1"
+);
+
 /// Send every notice due at `now`, and return when the next one is due.
 pub(super) fn send_due(
     c: &Connection,
     limits: &MailLimits,
     now: TimestampMs,
 ) -> Result<Option<TimestampMs>> {
-    turns::time_out_waits(c, limits, now)
+    let next = turns::time_out_waits(c, limits, now)?;
+    let waited: Vec<OpenQuestion> = page_records(c, WAITED_QUESTIONS, [NOTICE_QUESTIONS])?;
+    for question in waited {
+        if !settled_idle(c, limits, question.owner)? || relayed(c, &question)? {
+            continue;
+        }
+        if depends_on(c, question.owner, question.asker)? {
+            cycle(c, limits, &question, now)?;
+        }
+    }
+    Ok(next)
+}
+
+/// Whether `owner` settled with nothing left to run: no live run or
+/// unsettled turn, waiting if it is an agent, and nothing that would wake it.
+fn settled_idle(c: &Connection, limits: &MailLimits, owner: SessionId) -> Result<bool> {
+    if commands::live_run(c, owner)?.is_some()
+        || c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_turns WHERE session_id = ?1 AND settled = 0)",
+            [owner.to_string()],
+            |row| row.get::<_, bool>(0),
+        )?
+        || find_agent(c, owner)?.is_some_and(|agent| agent.state != AgentState::Waiting)
+    {
+        return Ok(false);
+    }
+    Ok(!turns::wake_pending(c, limits, owner)?)
+}
+
+/// Whether the owner passed the question on: since it arrived the owner sent
+/// mail on its correlation, or it has an open question of its own to someone
+/// other than the asker, whose answer will wake it.
+fn relayed(c: &Connection, question: &OpenQuestion) -> Result<bool> {
+    let followed: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_mail q JOIN agent_mail a ON a.correlation_id = q.correlation_id
+                 JOIN mail m ON m.id = a.id
+             WHERE q.id = ?1 AND m.sender = ?2 AND a.first_event > q.first_event)",
+        params![question.id.to_string(), question.owner.to_string()],
+        |row| row.get(0),
+    )?;
+    Ok(followed
+        || asked_questions(c, question.owner, NOTICE_QUESTIONS)?
+            .iter()
+            .any(|own| own.owner != question.asker))
+}
+
+/// Whether `owner` waits on `asker`: the asker is its child and it awaits
+/// delegated work or waits on that child, or it awaits an answer from the
+/// asker.
+fn depends_on(c: &Connection, owner: SessionId, asker: SessionId) -> Result<bool> {
+    if find_agent(c, asker)?.is_some_and(|agent| agent.parent_id == owner) {
+        let delegated = find_agent(c, owner)?.is_some_and(|agent| {
+            agent.state == AgentState::Waiting
+                && agent.reason.as_deref() == Some("awaiting delegated work")
+        });
+        let child_wait = matches!(
+            turns::wait_condition(c, owner)?,
+            Some(AgentWait::Child { agent_id, .. }) if agent_id == asker
+        );
+        if delegated || child_wait {
+            return Ok(true);
+        }
+    }
+    Ok(asked_questions(c, owner, NOTICE_QUESTIONS)?
+        .iter()
+        .any(|own| own.owner == asker && own.waiting))
+}
+
+enum Notice {
+    Unsent,
+    Unread,
+    Read,
+}
+
+fn notice(c: &Connection, (from, to): (SessionId, SessionId), key: &str) -> Result<Notice> {
+    let id = notices::derived_id(from, to, key);
+    let read: Option<bool> = c
+        .query_row(
+            "SELECT m.sequence <= b.consumed FROM mail m
+             JOIN mailbox_cursors b ON b.session_id = m.recipient WHERE m.id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match read {
+        None => Notice::Unsent,
+        Some(false) => Notice::Unread,
+        Some(true) => Notice::Read,
+    })
+}
+
+/// The cycle notices for a question nobody would answer: two to its owner,
+/// each sent once the owner read the one before and settled again without
+/// answering, then one to the owner's parent, or to the user when the owner
+/// is a root chat. Their IDs derive from the question and the notice number,
+/// so a retry sends nothing twice.
+fn cycle(
+    c: &Connection,
+    limits: &MailLimits,
+    question: &OpenQuestion,
+    now: TimestampMs,
+) -> Result<()> {
+    let (asker, owner) = (question.asker, question.owner);
+    let short = short_id(question.id);
+    let name = session_label(c, asker)?;
+    let call = mail::answer_call(asker, question.id);
+    let event = |notice| MailEvent::Cycle {
+        question: question.id,
+        path: vec![asker, owner],
+        notice,
+    };
+    let key = |notice| format!("cycle:{}:{notice}", question.id);
+    let parent = find_agent(c, owner)?.map(|agent| agent.parent_id);
+    for number in 1..=2 {
+        match notice(c, (asker, owner), &key(number))? {
+            Notice::Read => continue,
+            Notice::Unread => return Ok(()),
+            Notice::Unsent => {}
+        }
+        let text = if number == 1 {
+            format!(
+                "Question {short} from {name} is still unanswered. {name} is waiting for your answer, and you are waiting for {name}, so neither of you would run again. Reply with agent_send {call}."
+            )
+        } else {
+            format!(
+                "Second notice: question {short} from {name} is still unanswered, and {name} and you are each waiting for the other. Answer it with agent_send {call}; if you cannot, say why in the answer. Otherwise {} is told next.",
+                if parent.is_some() {
+                    "your parent"
+                } else {
+                    "the user"
+                }
+            )
+        };
+        notices::send_notice(
+            c,
+            limits,
+            DEFAULT_PENDING_MAIL,
+            (asker, owner),
+            event(number),
+            &key(number),
+            text,
+            now,
+        )?;
+        return Ok(());
+    }
+    let owner_name = session_label(c, owner)?;
+    let asked = preview(&question.body, 200);
+    match parent {
+        Some(parent) => {
+            notices::send_notice(
+                c,
+                limits,
+                DEFAULT_PENDING_MAIL,
+                (owner, parent),
+                event(3),
+                &key(3),
+                format!(
+                    "{owner_name} has not answered question {short} from {name} after two notices, and each of them is waiting for the other. {name} asked: '{asked}'. Help settle it: send {owner_name} what to answer, or redirect one of them."
+                ),
+                now,
+            )?;
+            let root = session(c, owner)?.root_id;
+            if root != parent {
+                notices::send_quiet_notice(
+                    c,
+                    limits,
+                    DEFAULT_PENDING_MAIL,
+                    (owner, root),
+                    event(3),
+                    &format!("cycle:{}:root", question.id),
+                    format!(
+                        "{owner_name} has not answered question {short} from {name} after two notices, and each of them is waiting for the other. {name} asked: '{asked}'. Its parent was told."
+                    ),
+                    now,
+                )?;
+            }
+        }
+        None => {
+            notices::send_quiet_notice(
+                c,
+                limits,
+                DEFAULT_PENDING_MAIL,
+                (owner, owner),
+                event(3),
+                &key(3),
+                format!(
+                    "Question {short} from {name} is still unanswered after two notices, and {name} and this chat are each waiting for the other. {name} asked: '{asked}'. The user can answer it as this chat."
+                ),
+                now,
+            )?;
+        }
+    }
+    Ok(())
 }

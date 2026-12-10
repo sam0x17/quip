@@ -23,7 +23,7 @@ pub(in crate::agents) fn send_status(
     key: &str,
     now: TimestampMs,
 ) -> Result<Option<MailId>> {
-    send_with_body(c, limits, cap, (from, to), event, key, None, now)
+    send_with_body(c, limits, cap, (from, to), event, key, None, false, now)
 }
 
 /// Like `send_status`, with `body` in place of the event's usual text.
@@ -38,7 +38,23 @@ pub(in crate::agents) fn send_notice(
     body: String,
     now: TimestampMs,
 ) -> Result<Option<MailId>> {
-    send_with_body(c, limits, cap, parties, event, key, Some(body), now)
+    send_with_body(c, limits, cap, parties, event, key, Some(body), false, now)
+}
+
+/// Like `send_notice`, for a report its recipient reads at its next turn
+/// for another reason, or the user reads in the chat.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::agents) fn send_quiet_notice(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    parties: (SessionId, SessionId),
+    event: MailEvent,
+    key: &str,
+    body: String,
+    now: TimestampMs,
+) -> Result<Option<MailId>> {
+    send_with_body(c, limits, cap, parties, event, key, Some(body), true, now)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -50,6 +66,7 @@ fn send_with_body(
     event: MailEvent,
     key: &str,
     body_text: Option<String>,
+    quiet: bool,
     now: TimestampMs,
 ) -> Result<Option<MailId>> {
     let id = derived_id(from, to, key);
@@ -86,7 +103,7 @@ fn send_with_body(
     let mut context = AgentMailContext::new(id, id, AgentMailOrigin::System);
     // A session's notes to itself are read at its next turn for another
     // reason, such as the resume they report, unless they are that reason.
-    context.quiet = event.quiet() || (from == to && !event.wakes_its_subject());
+    context.quiet = quiet || event.quiet() || (from == to && !event.wakes_its_subject());
     // A report that needs attention ends update-only exchanges on its edge,
     // as any other kind of message does.
     if delivery::ends_chatter(&mail, context.origin, Some(&event)) {
@@ -207,7 +224,7 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
             "The user settled the outcome of {tool}: it {}.",
             if *succeeded { "succeeded" } else { "failed" }
         ),
-        MailEvent::UserActed { .. } | MailEvent::WaitTimedOut { .. } => {
+        MailEvent::UserActed { .. } | MailEvent::WaitTimedOut { .. } | MailEvent::Cycle { .. } => {
             return Err(StoreError::Invalid(
                 "this notice carries its own text".into(),
             ));
@@ -251,6 +268,7 @@ pub(in crate::agents) fn user_acted(
         },
         &format!("user-acted:{}", mail.id),
         Some(text),
+        false,
         now,
     )
 }
@@ -378,6 +396,7 @@ pub(in crate::agents) fn resumed(
         },
         &format!("resumed:{}", agent.revision),
         Some(text.into()),
+        false,
         now,
     )
     .map(drop)

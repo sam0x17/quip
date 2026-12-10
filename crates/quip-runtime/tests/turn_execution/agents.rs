@@ -1739,10 +1739,10 @@ async fn assert_no_unknown_effects(client: &mut Client, sessions: &[SessionId]) 
 
 /// A parent that waits on its child before the child asks, then reads the
 /// question without answering, would wait forever with the child waiting for
-/// the answer. It is woken once with the exact call that answers, and both
-/// sides then finish.
+/// the answer. A cycle notice wakes it with the exact call that answers, and
+/// both sides then finish.
 #[tokio::test]
-async fn parent_waiting_on_a_child_is_woken_once_to_answer_its_question() {
+async fn parent_waiting_on_a_child_is_notified_to_answer_its_question() {
     for configuration in S6_CONFIGS {
         parent_woken_to_answer(configuration).await;
     }
@@ -1803,7 +1803,11 @@ async fn parent_woken_to_answer(configuration: (usize, usize)) {
         } else if text.contains("is still unanswered") {
             parent_turns.push("answer");
             answered = true;
-            let question = inbox(&mut client, parent.id).await.pop().unwrap();
+            let question = inbox(&mut client, parent.id)
+                .await
+                .into_iter()
+                .find(|item| item.item.mail.kind == MailKind::Question)
+                .unwrap();
             let question = question.context.unwrap().id;
             notice = Some((question, body.clone()));
             answer_child(&mut stream, child_id, question).await;

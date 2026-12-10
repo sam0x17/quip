@@ -2450,21 +2450,65 @@ fn settle_waiting(fixture: &mut Fixture, agent: SessionId, run: &Run, reason: &s
     fixture.store.settle_agent_turn(run.id, 3).unwrap();
 }
 
-fn owed_notice(fixture: &Fixture, asker: &str, asker_id: SessionId, question: MailId) -> String {
+/// The newest message in `session`'s mailbox: Quip's cycle notice about
+/// `question`, numbered `notice`.
+fn cycle_notice(
+    fixture: &Fixture,
+    session: SessionId,
+    question: MailId,
+    notice: u8,
+) -> AgentInboxItem {
+    let accepted = fixture.store.mailbox_cursor(session).unwrap().accepted;
+    let item = fixture
+        .store
+        .read_agent_inbox(session, accepted - 1, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    match &item.context.as_ref().unwrap().event {
+        Some(MailEvent::Cycle {
+            question: about,
+            notice: number,
+            ..
+        }) => assert_eq!((*about, *number), (question, notice), "{item:?}"),
+        other => panic!("expected a cycle notice, got {other:?}"),
+    }
+    item
+}
+
+/// The first cycle notice's text: what the recipient owes, why nothing else
+/// would wake either side, and the call that answers.
+fn first_notice(asker: &str, asker_id: SessionId, question: MailId) -> String {
     let short: String = question.to_string().chars().take(8).collect();
-    let text = fixture.store.owed_answer_notice(question).unwrap();
-    assert_eq!(
-        text,
-        format!(
-            "Question {short} from {asker} is still unanswered. {asker} is waiting for your answer, and you are waiting for {asker}, so neither of you would run again. Reply with agent_send {{\"recipient\": \"{asker_id}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}."
-        )
-    );
-    text
+    format!(
+        "Question {short} from {asker} is still unanswered. {asker} is waiting for your answer, and you are waiting for {asker}, so neither of you would run again. Reply with agent_send {{\"recipient\": \"{asker_id}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}."
+    )
+}
+
+/// Claim `session`'s turn for its newest mail, read everything, and settle
+/// the turn as finished.
+fn read_and_finish(fixture: &mut Fixture, session: SessionId, branch: BranchId, now: u64) {
+    let claim = fixture
+        .store
+        .claim_agent_turn(session, "fixture-qwen", now)
+        .unwrap()
+        .unwrap();
+    let accepted = fixture.store.mailbox_cursor(session).unwrap().accepted;
+    assert!(matches!(
+        claim.trigger,
+        quip_store::AgentTurnTrigger::Mailbox { sequence, .. } if sequence == accepted
+    ));
+    consume(fixture, session, branch, claim.run.lease(), accepted);
+    if fixture.store.get_agent(session).is_ok() {
+        settle_waiting(fixture, session, &claim.run, "awaiting delegated work");
+    } else {
+        run_state(fixture, claim.run.lease(), RunState::Completed);
+        fixture.store.settle_agent_turn(claim.run.id, now).unwrap();
+    }
 }
 
 #[test]
-fn a_parent_waiting_on_a_child_whose_question_it_read_is_woken_once_to_answer() {
-    use quip_store::AgentTurnTrigger;
+fn a_parent_waiting_on_a_child_whose_question_it_read_gets_two_notices_then_the_user() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let child = fixture.spawn(root);
@@ -2523,39 +2567,58 @@ fn a_parent_waiting_on_a_child_whose_question_it_read_is_woken_once_to_answer() 
     fixture.store.settle_agent_turn(read.run.id, 3).unwrap();
     assert!(!candidates(&fixture).contains(&root));
 
-    // Once the child settles waiting for the answer, neither side would run.
+    // Once the child settles waiting for the answer, neither side would run,
+    // so the parent gets a notice that wakes it.
     await_answer(&mut fixture, child.id, &child_run);
+    assert!(!candidates(&fixture).contains(&root));
+    assert_eq!(fixture.store.send_due_agent_notices(20_000).unwrap(), None);
     assert!(candidates(&fixture).contains(&root));
     assert!(!candidates(&fixture).contains(&child.id));
-    let woken = fixture
-        .store
-        .claim_agent_turn(root, "fixture-qwen", 12)
-        .unwrap()
-        .unwrap();
+    let notice = cycle_notice(&fixture, root, question.context.id, 1);
     assert_eq!(
-        woken.trigger,
-        AgentTurnTrigger::AnswerOwed {
-            question: question.context.id
-        }
+        notice.item.mail.body,
+        first_notice("Research child", child.id, question.context.id)
     );
-    owed_notice(&fixture, "Research child", child.id, question.context.id);
-    // The wait on the child still holds, and the notice is sent only once.
+    assert_eq!(
+        (notice.item.mail.from, notice.item.mail.to),
+        (child.id, root)
+    );
+    // The wait on the child still holds. A second notice follows only once
+    // the parent read the first and settled again without answering.
     assert_eq!(fixture.store.agent_wait(root).unwrap(), Some(wait));
-    run_state(&mut fixture, woken.run.lease(), RunState::Completed);
-    fixture.store.settle_agent_turn(woken.run.id, 3).unwrap();
+    assert_eq!(fixture.store.send_due_agent_notices(21_000).unwrap(), None);
+    let branch = fixture.branch;
+    read_and_finish(&mut fixture, root, branch, 22_000);
     assert!(!candidates(&fixture).contains(&root));
+    fixture.store.send_due_agent_notices(23_000).unwrap();
+    let second = cycle_notice(&fixture, root, question.context.id, 2);
     assert!(
-        fixture
-            .store
-            .claim_agent_turn(root, "fixture-qwen", 13)
-            .unwrap()
-            .is_none()
+        second
+            .item
+            .mail
+            .body
+            .ends_with("Otherwise the user is told next."),
+        "{second:?}"
+    );
+    read_and_finish(&mut fixture, root, branch, 24_000);
+    // After two notices the user is told, without another turn.
+    fixture.store.send_due_agent_notices(25_000).unwrap();
+    let told = cycle_notice(&fixture, root, question.context.id, 3);
+    assert!(told.context.as_ref().unwrap().quiet);
+    assert_eq!((told.item.mail.from, told.item.mail.to), (root, root));
+    assert!(!candidates(&fixture).contains(&root));
+    let accepted = fixture.store.mailbox_cursor(root).unwrap().accepted;
+    fixture.store.send_due_agent_notices(26_000).unwrap();
+    fixture.reopen();
+    fixture.store.send_due_agent_notices(27_000).unwrap();
+    assert_eq!(
+        fixture.store.mailbox_cursor(root).unwrap().accepted,
+        accepted
     );
 }
 
 #[test]
-fn a_middle_agent_awaiting_delegated_work_is_woken_once_to_answer_its_child() {
-    use quip_store::AgentTurnTrigger;
+fn a_middle_agent_that_does_not_answer_its_child_is_reported_to_its_parent() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let middle = fixture.spawn(root);
@@ -2628,29 +2691,28 @@ fn a_middle_agent_awaiting_delegated_work_is_woken_once_to_answer_its_child() {
         &read.run,
         "awaiting delegated work",
     );
-    let woken = fixture
-        .store
-        .claim_agent_turn(middle.id, "fixture-qwen", 8)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        woken.trigger,
-        AgentTurnTrigger::AnswerOwed {
-            question: question.context.id
-        }
+    for (notice, now) in [(1, 10_000), (2, 20_000)] {
+        fixture.store.send_due_agent_notices(now).unwrap();
+        cycle_notice(&fixture, middle.id, question.context.id, notice);
+        assert!(candidates(&fixture).contains(&middle.id));
+        read_and_finish(&mut fixture, middle.id, middle.branch_id, now + 1_000);
+    }
+    // The third notice goes to the middle agent's parent, from the middle
+    // agent, and wakes it.
+    fixture.store.send_due_agent_notices(30_000).unwrap();
+    let told = cycle_notice(&fixture, root, question.context.id, 3);
+    assert_eq!((told.item.mail.from, told.item.mail.to), (middle.id, root));
+    assert!(!told.context.as_ref().unwrap().quiet);
+    assert!(
+        told.item.mail.body.contains("after two notices"),
+        "{told:?}"
     );
-    settle_waiting(
-        &mut fixture,
-        middle.id,
-        &woken.run,
-        "awaiting delegated work",
-    );
+    assert!(candidates(&fixture).contains(&root));
     assert!(!candidates(&fixture).contains(&middle.id));
 }
 
 #[test]
-fn agents_waiting_for_each_others_answers_are_each_woken_once() {
-    use quip_store::AgentTurnTrigger;
+fn agents_waiting_for_each_others_answers_each_get_a_notice() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let child = fixture.spawn(root);
@@ -2721,30 +2783,15 @@ fn agents_waiting_for_each_others_answers_are_each_woken_once() {
     run_state(&mut fixture, read.run.lease(), RunState::Completed);
     fixture.store.settle_agent_turn(read.run.id, 3).unwrap();
 
+    assert!(!candidates(&fixture).contains(&root));
+    fixture.store.send_due_agent_notices(12).unwrap();
     let both = candidates(&fixture);
     assert!(both.contains(&root) && both.contains(&child.id), "{both:?}");
-    for (session, owed) in [(root, counter.context.id), (child.id, question.context.id)] {
-        let woken = fixture
-            .store
-            .claim_agent_turn(session, "fixture-qwen", 12)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            woken.trigger,
-            AgentTurnTrigger::AnswerOwed { question: owed }
-        );
-        if session == root {
-            run_state(&mut fixture, woken.run.lease(), RunState::Completed);
-            fixture.store.settle_agent_turn(woken.run.id, 3).unwrap();
-        } else {
-            await_answer(&mut fixture, child.id, &woken.run);
-        }
-    }
-    owed_notice(&fixture, "Parent chat", root, question.context.id);
-    let after = candidates(&fixture);
-    assert!(
-        !after.contains(&root) && !after.contains(&child.id),
-        "{after:?}"
+    cycle_notice(&fixture, root, counter.context.id, 1);
+    let notice = cycle_notice(&fixture, child.id, question.context.id, 1);
+    assert_eq!(
+        notice.item.mail.body,
+        first_notice("Parent chat", root, question.context.id)
     );
 }
 

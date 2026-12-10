@@ -329,6 +329,15 @@ pub enum MailEvent {
     WaitTimedOut {
         wait: AgentWait,
     },
+    /// `question` is unanswered while its asker and its recipient each wait
+    /// for the other. `path` runs from the asker to the recipient. Notices 1
+    /// and 2 go to the recipient; notice 3 tells the recipient's parent, or
+    /// the user when the recipient is a root chat.
+    Cycle {
+        question: MailId,
+        path: Vec<SessionId>,
+        notice: u8,
+    },
     /// An event this build does not know.
     #[serde(other)]
     Unknown,

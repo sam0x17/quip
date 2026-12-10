@@ -416,3 +416,207 @@ fn wait_timeout_is_due_at_its_deadline() {
     assert_eq!(fixture.store.send_due_agent_notices(200_000).unwrap(), None);
     assert!(!candidates(&fixture).contains(&root));
 }
+
+/// A middle agent `a` with a child `b` that asks it a question, waits for
+/// the answer with agent_wait, and settles. `a` reads the question and ends
+/// its turn awaiting delegated work without answering.
+fn middle_reads_and_awaits(fixture: &mut Fixture) -> (AgentRecord, AgentRecord, MailId) {
+    middle_reads(fixture, None)
+}
+
+/// Like `middle_reads_and_awaits`; the turn of `a` that reads the question
+/// also sends `relay` to the root as a question of its own.
+fn middle_reads(fixture: &mut Fixture, relay: Option<&str>) -> (AgentRecord, AgentRecord, MailId) {
+    let root = fixture.root;
+    let (a, a_actor) = running_child(fixture, root);
+    let AgentActor::Session { lease: a_lease, .. } = a_actor else {
+        unreachable!()
+    };
+    let (b, b_actor) = running_child(fixture, a.id);
+    let AgentActor::Session { lease: b_lease, .. } = b_actor else {
+        unreachable!()
+    };
+    let question = accepted(
+        fixture
+            .operation(
+                b_actor,
+                &send(b.id, a.id, MailKind::Question, None, "Which API?"),
+            )
+            .unwrap(),
+    );
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+        timeout_seconds: None,
+    };
+    let invocation = tool_call(
+        fixture,
+        b_lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(b_lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait(fixture, b_lease, invocation);
+    let b_now = fixture.store.get_agent(b.id).unwrap();
+    fixture
+        .operation(AgentActor::Controller, &change(&b_now, AgentState::Waiting))
+        .unwrap();
+    consume(fixture, a.id, a.branch_id, a_lease, question.item.sequence);
+    if let Some(body) = relay {
+        fixture
+            .operation(a_actor, &send(a.id, root, MailKind::Question, None, body))
+            .unwrap();
+    }
+    run_state(fixture, a_lease, RunState::Completed);
+    await_delegated_work(fixture, a.id);
+    (a, b, question.context.id)
+}
+
+/// Settle the agent waiting for its children, as the scheduler does.
+fn await_delegated_work(fixture: &mut Fixture, agent: SessionId) {
+    let current = fixture.store.get_agent(agent).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Update {
+                    id: agent,
+                    expected_revision: current.revision,
+                    state: AgentState::Waiting,
+                    reason: Some("awaiting delegated work".into()),
+                    result: None,
+                },
+            },
+        )
+        .unwrap();
+}
+
+/// The newest message in `session`'s mailbox.
+fn newest(fixture: &Fixture, session: SessionId) -> AgentInboxItem {
+    let accepted = fixture.store.mailbox_cursor(session).unwrap().accepted;
+    fixture
+        .store
+        .read_agent_inbox(session, accepted.saturating_sub(1), 1)
+        .unwrap()
+        .pop()
+        .unwrap()
+}
+
+/// The audit found that a parent awaiting delegated work that read its
+/// child's question, while the child waited for the answer, left both idle
+/// for ever. The parent now gets a cycle notice that wakes it.
+#[test]
+fn unanswered_question_to_a_parent_awaiting_delegated_work_notifies_it() {
+    let mut fixture = Fixture::new();
+    let (a, b, question) = middle_reads_and_awaits(&mut fixture);
+    let candidates = fixture.store.agent_candidates(None, 32).unwrap();
+    assert!(!candidates.contains(&a.id) && !candidates.contains(&b.id));
+    assert_eq!(fixture.store.send_due_agent_notices(20_000).unwrap(), None);
+    let candidates = fixture.store.agent_candidates(None, 32).unwrap();
+    assert!(candidates.contains(&a.id), "{candidates:?}");
+    assert!(!candidates.contains(&b.id), "{candidates:?}");
+    assert!(fixture.store.agent_wake_pending(a.id).unwrap());
+    let notice = newest(&fixture, a.id);
+    assert_eq!((notice.item.mail.from, notice.item.mail.to), (b.id, a.id));
+    let context = notice.context.unwrap();
+    assert!(!context.quiet);
+    assert_eq!(
+        context.event,
+        Some(MailEvent::Cycle {
+            question,
+            path: vec![b.id, a.id],
+            notice: 1,
+        })
+    );
+    let claim = fixture
+        .store
+        .claim_agent_turn(a.id, "fixture-qwen", 20_000)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        claim.trigger,
+        quip_store::AgentTurnTrigger::Mailbox { mail: Some(id), .. } if id == context.id
+    ));
+}
+
+#[test]
+fn cycle_notices_are_not_duplicated_by_retries() {
+    let mut fixture = Fixture::new();
+    let (a, _, question) = middle_reads_and_awaits(&mut fixture);
+    fixture.store.send_due_agent_notices(20_000).unwrap();
+    let accepted = fixture.store.mailbox_cursor(a.id).unwrap().accepted;
+    let first = newest(&fixture, a.id).item.mail.id;
+    // A retry, a later pass and a restart send nothing new while the notice
+    // is unread.
+    fixture.store.send_due_agent_notices(20_000).unwrap();
+    fixture.store.send_due_agent_notices(90_000).unwrap();
+    fixture.reopen();
+    fixture.store.send_due_agent_notices(95_000).unwrap();
+    assert_eq!(
+        fixture.store.mailbox_cursor(a.id).unwrap().accepted,
+        accepted
+    );
+    assert_eq!(newest(&fixture, a.id).item.mail.id, first);
+    assert!(matches!(
+        newest(&fixture, a.id).context.unwrap().event,
+        Some(MailEvent::Cycle { question: about, notice: 1, .. }) if about == question
+    ));
+}
+
+/// A middle agent that passed its child's question up to its own parent
+/// waits for that answer, so it gets no cycle notice while it does.
+#[test]
+fn relay_does_not_trigger_cycle_notices() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    // `a` relays the question to the root in the turn that reads it.
+    let (a, b, question) = middle_reads(&mut fixture, Some("Which API should b use?"));
+    let accepted = fixture.store.mailbox_cursor(a.id).unwrap().accepted;
+    assert_eq!(fixture.store.send_due_agent_notices(20_000).unwrap(), None);
+    assert_eq!(
+        fixture.store.mailbox_cursor(a.id).unwrap().accepted,
+        accepted
+    );
+    assert!(!candidates(&fixture).contains(&a.id));
+
+    // Once the root answers and `a` has read the answer, the relay is over:
+    // a cycle remains only if `a` still does not answer.
+    let relayed = fixture
+        .store
+        .read_agent_inbox(root, 0, 8)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, a.id, MailKind::Answer, Some(relayed), "Use v2."),
+        )
+        .unwrap();
+    let through = fixture.store.mailbox_cursor(a.id).unwrap().accepted;
+    let current = fixture.store.get_agent(a.id).unwrap();
+    let lease = fixture.run_agent(&current);
+    consume(&mut fixture, a.id, a.branch_id, lease, through);
+    run_state(&mut fixture, lease, RunState::Completed);
+    await_delegated_work(&mut fixture, a.id);
+    fixture.store.send_due_agent_notices(30_000).unwrap();
+    let notice = newest(&fixture, a.id);
+    assert_eq!(
+        notice.context.unwrap().event,
+        Some(MailEvent::Cycle {
+            question,
+            path: vec![b.id, a.id],
+            notice: 1,
+        })
+    );
+}

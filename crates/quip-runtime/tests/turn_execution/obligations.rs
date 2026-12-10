@@ -243,3 +243,155 @@ async fn wait_timeout_resolves_and_wakes() {
     root_is_idle(&mut client, &listener, root.id).await;
     daemon.stop().await;
 }
+
+/// Whether any message in the session's mailbox is a cycle notice.
+async fn has_cycle_notice(client: &mut Client, session: SessionId) -> bool {
+    inbox(client, session).await.iter().any(|item| {
+        matches!(
+            item.context
+                .as_ref()
+                .and_then(|context| context.event.as_ref()),
+            Some(MailEvent::Cycle { .. })
+        )
+    })
+}
+
+/// A middle agent that reads its child's question and keeps waiting for
+/// that child gets two cycle notices, each a turn of its own. When it still
+/// does not answer, its parent is told and woken.
+#[tokio::test]
+async fn settlement_cycle_notifies_the_owner_then_escalates() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let (middle, grandchild, mut call) = three_levels(&mut client, &listener, root.id).await;
+    ask_parent(&mut call, middle.id).await;
+    let mut turns = turns_of(&listener, &[middle.id, grandchild.id])
+        .await
+        .into_iter();
+    let (mut middle_call, body) = turns.next().unwrap();
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let (mut call, _) = turns.next().unwrap();
+    say(&mut call, "Waiting for the answer.").await;
+    child_at(&mut client, grandchild.id, AgentState::Waiting).await;
+    say(&mut middle_call, "Not now.").await;
+
+    for (notice, expected) in [(1, "is still unanswered"), (2, "Second notice")] {
+        let (mut call, body) = request(&listener).await;
+        assert!(turn_of(&body, middle.id), "notice {notice}");
+        let text = texts(&body);
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("Expects an answer") || notice == 2, "{text}");
+        say(&mut call, "Still not now.").await;
+    }
+
+    // The root is told, from the middle agent, and woken.
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let text = texts(&body);
+    assert!(
+        text.contains("Agent has not answered question") && text.contains("after two notices"),
+        "{text}"
+    );
+    let told = newest_mail(&mut client, root.id).await;
+    assert_eq!(told.item.mail.from, middle.id);
+    assert!(matches!(
+        told.context.unwrap().event,
+        Some(MailEvent::Cycle { notice: 3, .. })
+    ));
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    // Nothing else runs: there is no fourth notice.
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
+/// A grandchild's question goes up one level per turn and its answer comes
+/// back the same way. The middle agent that passed it on gets no cycle
+/// notice, and its answer names no question: it binds to the one it owes.
+#[tokio::test]
+async fn grandchild_question_relays_one_boundary_per_hop() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let (middle, grandchild, mut call) = three_levels(&mut client, &listener, root.id).await;
+    ask_parent(&mut call, middle.id).await;
+    let mut turns = turns_of(&listener, &[middle.id, grandchild.id])
+        .await
+        .into_iter();
+    // Hop 1: the middle agent reads the question and asks the root.
+    let (mut middle_call, body) = turns.next().unwrap();
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let (mut call, _) = turns.next().unwrap();
+    say(&mut call, "Waiting for the answer.").await;
+    let relay = json!({"recipient": root.id, "kind": "question", "body": "Inspector asks which fixture value to report."});
+    reply(&mut middle_call, &tool("relay", "agent_send", relay)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, middle.id));
+    say(&mut call, "Asked the root.").await;
+    child_at(&mut client, middle.id, AgentState::Waiting).await;
+
+    // Hop 2: the root reads it and answers.
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(texts(&body).contains("Inspector asks which fixture value to report."));
+    let relayed = inbox(&mut client, root.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+    let answer = json!({"kind": "answer", "reply_to": relayed, "body": ANSWER});
+    reply(&mut call, &tool("answer", "agent_send", answer)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    say(&mut call, "Answered.").await;
+
+    // Hop 3: the middle agent reads the answer and passes it down.
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, middle.id));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    let down = json!({"kind": "answer", "body": ANSWER});
+    reply(&mut call, &tool("down", "agent_send", down)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, middle.id));
+    say(&mut call, "Passed it on.").await;
+
+    // Hop 4: the grandchild reads it and reports.
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, grandchild.id));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    let answered = inbox(&mut client, grandchild.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Answer)
+        .unwrap();
+    let question = inbox(&mut client, middle.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+    assert_eq!(answered.item.mail.reply_to, Some(question));
+    say(&mut call, RESULT).await;
+    child_at(&mut client, grandchild.id, AgentState::Complete).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, middle.id));
+    say(&mut call, RESULT).await;
+    child_at(&mut client, middle.id, AgentState::Complete).await;
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    for session in [root.id, middle.id, grandchild.id] {
+        assert!(!has_cycle_notice(&mut client, session).await);
+    }
+    daemon.stop().await;
+}

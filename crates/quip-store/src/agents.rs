@@ -101,9 +101,9 @@ macro_rules! replies_to_awaited {
 /// Mail `m` (with context `a`) counts toward update-only exchanges on its
 /// edge: an update, or a status that reports neither an outcome nor a stop,
 /// that the user did not write. A child's completion, failure or
-/// cancellation, a pause by Quip, mail that will not be read and a wait that
-/// timed out need their recipient's attention. See `delivery::chatter_kind`,
-/// which must agree.
+/// cancellation, a pause by Quip, mail that will not be read, a wait that
+/// timed out and a question nobody would answer need their recipient's
+/// attention. See `delivery::chatter_kind`, which must agree.
 macro_rules! chatter_mail {
     () => {
         "json_extract(a.record, '$.origin') != 'user'
@@ -111,7 +111,7 @@ macro_rules! chatter_mail {
               OR (json_extract(m.record, '$.mail.kind') = 'status'
                   AND coalesce(json_extract(a.record, '$.event.kind'), '')
                       NOT IN ('completed','failed','cancelled','undelivered','held',
-                              'wait_timed_out')
+                              'wait_timed_out','cycle')
                   AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
                            AND coalesce(json_extract(a.record, '$.event.cause'), '') = 'system')))"
     };
@@ -163,64 +163,6 @@ macro_rules! answer_wanted {
                               AND st.started_at = (SELECT max(sn.started_at) FROM agent_turns sn
                                                    WHERE sn.session_id = m.recipient
                                                      AND sn.mail_started = 1)))"
-    };
-}
-
-/// The recipient of `q` read it but has not answered, while the asker waits
-/// for it and the recipient waits on the asker, so neither would run again.
-/// The asker waits through a registered answer wait or its implicit one. The
-/// recipient waits through a registered wait on the asker, as a parent
-/// awaiting delegated work from it, or for its own answer from the asker.
-/// The recipient is woken for this once per question.
-macro_rules! owed {
-    () => {
-        concat!(
-            agent_question!(),
-            " AND ",
-            unanswered!(),
-            " AND q.sequence <= (SELECT consumed FROM mailbox_cursors WHERE session_id = q.recipient)
-             AND (EXISTS(SELECT 1 FROM agent_waits qw WHERE qw.session_id = q.sender
-                         AND qw.retired = 0 AND json_extract(qw.wait, '$.kind') = 'answer'
-                         AND json_extract(qw.wait, '$.correlation_id') = q.id)
-                  OR (EXISTS(SELECT 1 FROM agents qx WHERE qx.id = q.sender
-                             AND qx.state = 'waiting'
-                             AND json_extract(qx.record, '$.reason') = 'awaiting answer')
-                      AND ",
-            answerable!(),
-            " AND ",
-            unreplied!(),
-            "))
-             AND (EXISTS(SELECT 1 FROM agent_waits ow WHERE ow.session_id = q.recipient
-                         AND ow.retired = 0 AND ow.dependency_id = q.sender)
-                  OR EXISTS(SELECT 1 FROM agents o JOIN agents ox ON ox.id = q.sender
-                            WHERE o.id = q.recipient AND o.state = 'waiting'
-                              AND json_extract(o.record, '$.reason') = 'awaiting delegated work'
-                              AND ox.parent_id = o.id)
-                  OR EXISTS(SELECT 1 FROM agents o
-                                JOIN mail own ON own.sender = o.id AND own.recipient = q.sender
-                                JOIN agent_mail owna ON owna.id = own.id
-                            WHERE o.id = q.recipient AND o.state = 'waiting'
-                              AND json_extract(o.record, '$.reason') = 'awaiting answer'
-                              AND json_extract(own.record, '$.mail.kind') = 'question'
-                              AND json_extract(owna.record, '$.origin') = 'agent'
-                              AND NOT EXISTS(SELECT 1 FROM mail ownanswer
-                                             WHERE ownanswer.reply_to = own.id
-                                               AND json_extract(ownanswer.record, '$.mail.kind') = 'answer')
-                              AND NOT EXISTS(SELECT 1 FROM mail ownreply
-                                                 JOIN agent_mail ownreplya ON ownreplya.id = ownreply.id
-                                                 JOIN mailbox_cursors ownread
-                                                     ON ownread.session_id = ownreply.recipient
-                                             WHERE ownreply.sender = q.sender
-                                               AND ownreply.recipient = o.id
-                                               AND ownreply.sequence <= ownread.consumed
-                                               AND ownreplya.first_event > owna.first_event
-                                               AND json_extract(ownreply.record, '$.mail.kind')
-                                                   NOT IN ('question','status'))))
-             AND NOT EXISTS(SELECT 1 FROM runs orun JOIN agent_turns ot ON ot.run_id = orun.id
-                            WHERE orun.session_id = q.recipient
-                              AND json_extract(ot.cause, '$.kind') = 'answer_owed'
-                              AND json_extract(ot.cause, '$.question') = q.id)"
-        )
     };
 }
 

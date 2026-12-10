@@ -48,8 +48,9 @@ impl Store {
         Ok(!mail::awaited_questions(&self.connection, session_id, 1)?.is_empty())
     }
 
-    /// The text that wakes the recipient of an owed question: what it owes,
-    /// why nothing else would wake either side, and the call that answers.
+    /// The text of a turn that an `AnswerOwed` trigger started before cycle
+    /// notices replaced it: what the recipient owes, why nothing else would
+    /// wake either side, and the call that answers.
     pub fn owed_answer_notice(&self, question: MailId) -> Result<String> {
         let (asker, _) = question_parties(&self.connection, question)?;
         let name = session_label(&self.connection, asker)?;
@@ -276,28 +277,12 @@ const CANDIDATES: &str = concat!(
                               WHERE q.sender = a.id AND ",
     awaited!(),
     ")
-         UNION
-         SELECT q.recipient FROM mail q JOIN agent_mail qa ON qa.id = q.id
-             WHERE q.sender IN (SELECT id FROM agents WHERE state = 'waiting'
-                                UNION SELECT session_id FROM agent_waits WHERE retired = 0
-                                    AND json_extract(wait, '$.kind') = 'answer')
-               AND ",
-    owed!(),
-    "
+
      )
      SELECT json_quote(id) FROM candidates
      WHERE id > ?1
        AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = candidates.id AND s.archived = 1)
      ORDER BY id LIMIT ?2"
-);
-
-/// The oldest question the owner must answer before anything else can wake it
-/// or its asker. See `owed!`.
-const OWED_QUESTION: &str = concat!(
-    "SELECT json_quote(q.id) FROM mail q JOIN agent_mail qa ON qa.id = q.id
-     WHERE q.recipient = ?1 AND ",
-    owed!(),
-    " ORDER BY qa.first_event LIMIT 1"
 );
 
 /// The agent's unanswered questions whose recipients were cancelled, finished
@@ -644,8 +629,6 @@ fn work(
                 AgentTurnTrigger::AnswerWaitEnded {
                     questions: ended_questions(c, id)?,
                 }
-            } else if let Some(question) = owed_question(c, id)? {
-                AgentTurnTrigger::AnswerOwed { question }
             } else {
                 return Ok(AgentClaim::Idle);
             }
@@ -722,12 +705,6 @@ fn ended_questions(c: &Connection, asker: SessionId) -> Result<Vec<MailId>> {
     page_records(c, ENDED_QUESTIONS, [asker.to_string()])
 }
 
-fn owed_question(c: &Connection, owner: SessionId) -> Result<Option<MailId>> {
-    Ok(page_records(c, OWED_QUESTION, [owner.to_string()])?
-        .into_iter()
-        .next())
-}
-
 /// The asker and recipient of an agent question, by its mail ID.
 fn question_parties(c: &Connection, question: MailId) -> Result<(SessionId, SessionId)> {
     let record = c
@@ -750,6 +727,16 @@ fn question_parties(c: &Connection, question: MailId) -> Result<(SessionId, Sess
 fn parse_run_id(raw: &str) -> Result<RunId> {
     raw.parse()
         .map_err(|_| StoreError::Corrupt("invalid coordinated run ID".into()))
+}
+
+/// Whether the session has a satisfied wait or unread mail that wakes it.
+pub(super) fn wake_pending(c: &Connection, limits: &MailLimits, id: SessionId) -> Result<bool> {
+    if let Some(wait) = waits::stored(c, id)?
+        && waits::resolved(c, &wait)?
+    {
+        return Ok(true);
+    }
+    Ok(waits::wake_mail(c, limits, id)?.is_some())
 }
 
 pub(crate) fn take_agent_wake(
@@ -838,7 +825,9 @@ mod tests {
         // reply to.
         for (name, sql, replies) in [
             ("candidates", CANDIDATES, true),
-            ("owed question", OWED_QUESTION, true),
+            ("owed questions", obligations::OWED_QUESTIONS, true),
+            ("asked questions", obligations::ASKED_QUESTIONS, true),
+            ("waited questions", obligations::WAITED_QUESTIONS, true),
             ("ended questions", ENDED_QUESTIONS, true),
             ("awaited questions", mail::AWAITED_QUESTIONS, true),
             ("wake mail", waits::WAKE_MAIL, false),
