@@ -1,7 +1,8 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search};
+use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search, tree};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use quip_types::DoubleEscapeAction;
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -18,6 +19,9 @@ pub(super) struct Input {
     pub(super) suspend: bool,
     pub(super) close_hint_until: Option<Instant>,
     jump_forward: Option<bool>,
+    /// The idle Escape on an empty editor that a second one within
+    /// [`DOUBLE_INTERRUPT`] completes. Pi's `lastEscapeTime`.
+    last_escape: Option<Instant>,
 }
 
 impl Input {
@@ -228,7 +232,14 @@ impl App {
                 self.cancel_extension_command(actions);
             }
             KeyCode::Esc if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
-            KeyCode::Esc => self.pause(actions),
+            // A command still waiting for its receipt keeps the pause
+            // status, and the tree must not replace its pending request.
+            KeyCode::Esc if self.pending || self.switching => self.pause(actions),
+            KeyCode::Esc if self.editor.text().trim().is_empty() => {
+                self.double_escape(Instant::now(), actions);
+            }
+            // As in Pi, Escape does nothing in an idle editor with a draft.
+            KeyCode::Esc => {}
             KeyCode::BackTab if !control && !alt => {
                 self.request_chat_model(actions, super::models::Request::CycleThinking);
             }
@@ -342,6 +353,24 @@ impl App {
             self.refresh_completion();
         }
         false
+    }
+
+    /// Pi's double Escape: on an idle, empty editor, a second Escape within
+    /// [`DOUBLE_INTERRUPT`] of the first runs `[ui].double_escape_action`,
+    /// `/tree` or `/fork`, and starts the count again. Other keys leave the
+    /// first Escape's time alone, as in Pi.
+    fn double_escape(&mut self, now: Instant, actions: &mpsc::Sender<Action>) {
+        let mode = match self.preferences.ui.double_escape_action {
+            DoubleEscapeAction::None => return,
+            DoubleEscapeAction::Tree => tree::Mode::Tree,
+            DoubleEscapeAction::Fork => tree::Mode::Fork,
+        };
+        match self.input.last_escape.take() {
+            Some(first) if now.saturating_duration_since(first) < DOUBLE_INTERRUPT => {
+                self.open_tree(mode, actions);
+            }
+            _ => self.input.last_escape = Some(now),
+        }
     }
 
     /// The transcript is on screen unless the standalone picker owns it.
@@ -499,5 +528,134 @@ mod close_hint_tests {
         assert_eq!(input.close_hint_until, Some(end + DOUBLE_INTERRUPT));
         assert!(input.press_ctrl_c(end + DOUBLE_INTERRUPT - Duration::from_millis(1)));
         assert!(input.close_hint_until.is_none());
+    }
+}
+
+#[cfg(test)]
+mod double_escape_tests {
+    use super::*;
+    use crate::app::tests::{attached, key, running};
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn escape(app: &mut App, actions: &mpsc::Sender<Action>) {
+        assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), actions));
+    }
+
+    fn opened(app: &App, receiver: &mut mpsc::Receiver<Action>) -> Option<tree::Mode> {
+        let tree = app.tree.as_ref()?;
+        assert!(app.pending);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Action::ReadTree { after: None, .. })
+        ));
+        Some(tree.mode)
+    }
+
+    #[test]
+    fn a_second_idle_escape_within_500_ms_opens_the_tree() {
+        let mut app = attached();
+        let (actions, mut receiver) = mpsc::channel(4);
+        let first = Instant::now();
+        app.double_escape(first, &actions);
+        assert!(app.tree.is_none());
+        app.double_escape(first + 499 * MS, &actions);
+        assert!(opened(&app, &mut receiver) == Some(tree::Mode::Tree));
+        // The action starts the count again.
+        assert!(app.input.last_escape.is_none());
+
+        let mut app = attached();
+        app.double_escape(first, &actions);
+        app.double_escape(first + 501 * MS, &actions);
+        assert!(app.tree.is_none());
+        assert!(receiver.try_recv().is_err());
+        // The late Escape is a first Escape of its own.
+        app.double_escape(first + 900 * MS, &actions);
+        assert!(opened(&app, &mut receiver) == Some(tree::Mode::Tree));
+
+        // Pi compares `now - lastEscapeTime < 500`.
+        let mut app = attached();
+        app.double_escape(first, &actions);
+        app.double_escape(first + 500 * MS, &actions);
+        assert!(app.tree.is_none());
+    }
+
+    #[test]
+    fn the_saved_action_picks_fork_or_nothing() {
+        let (actions, mut receiver) = mpsc::channel(4);
+        let first = Instant::now();
+        let mut app = attached();
+        app.preferences.ui.double_escape_action = DoubleEscapeAction::Fork;
+        app.double_escape(first, &actions);
+        app.double_escape(first + 100 * MS, &actions);
+        assert!(opened(&app, &mut receiver) == Some(tree::Mode::Fork));
+
+        let mut app = attached();
+        app.preferences.ui.double_escape_action = DoubleEscapeAction::None;
+        for offset in [0, 100, 200] {
+            app.double_escape(first + offset * MS, &actions);
+        }
+        assert!(app.tree.is_none());
+        assert!(app.input.last_escape.is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn two_escapes_from_the_keyboard_open_the_tree_only_on_an_idle_empty_editor() {
+        let (actions, mut receiver) = mpsc::channel(4);
+        let mut app = attached();
+        escape(&mut app, &actions);
+        // Other keys leave the first Escape armed, as in Pi.
+        assert!(!app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions));
+        escape(&mut app, &actions);
+        assert!(opened(&app, &mut receiver) == Some(tree::Mode::Tree));
+
+        // Whitespace counts as empty; a draft does not.
+        let mut app = attached();
+        app.editor.set_text("  \n").unwrap();
+        escape(&mut app, &actions);
+        escape(&mut app, &actions);
+        assert!(opened(&app, &mut receiver) == Some(tree::Mode::Tree));
+        let mut app = attached();
+        app.editor.set_text("draft").unwrap();
+        escape(&mut app, &actions);
+        escape(&mut app, &actions);
+        assert!(app.tree.is_none());
+        assert_eq!(app.editor.text(), "draft");
+        assert!(app.input.last_escape.is_none());
+
+        // A running turn pauses instead, and never arms the tree.
+        let mut app = attached();
+        app.run = Some(running(&app));
+        escape(&mut app, &actions);
+        assert!(matches!(receiver.try_recv(), Ok(Action::Pause(_))));
+        assert_eq!(app.status, "Requesting pause; waiting for tool cleanup.");
+        escape(&mut app, &actions);
+        assert!(app.tree.is_none());
+        assert!(app.input.last_escape.is_none());
+        assert_eq!(app.status, "Waiting for the command receipt.");
+
+        // A pending command keeps its status, and bash mode clears the draft.
+        let mut app = attached();
+        app.pending = true;
+        escape(&mut app, &actions);
+        escape(&mut app, &actions);
+        assert!(app.tree.is_none());
+        assert_eq!(app.status, "Waiting for the command receipt.");
+        let mut app = attached();
+        app.editor.set_text("!ls").unwrap();
+        escape(&mut app, &actions);
+        assert!(app.editor.is_empty());
+        assert!(app.input.last_escape.is_none());
+
+        // An Escape that closes the completion menu does not count.
+        let mut app = attached();
+        app.editor.set_text("/tr").unwrap();
+        app.refresh_completion();
+        assert!(app.input.menu.open());
+        escape(&mut app, &actions);
+        assert!(!app.input.menu.open());
+        assert!(app.input.last_escape.is_none());
+        assert!(receiver.try_recv().is_err());
     }
 }
