@@ -88,12 +88,13 @@ pub struct SettingsChange {
     pub class: ApplyClass,
 }
 
-/// Every leaf that differs between two settings, in document order. A value
-/// equal to its default counts as set, so writing a default explicitly is not
-/// a change. `schema_version` and `revision` are never changes.
+/// Every leaf that differs between two settings, in document order. Settings
+/// are compared after defaults are filled in, so writing a default explicitly
+/// is not a change. `schema_version` and `revision` are never changes.
 pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<SettingsChange>> {
-    // A new settings field fails to compile here until it has an entry in
-    // `APPLY_CLASSES`. A test checks that every entry names a field.
+    // A new settings field fails to compile here, as a reminder to give it a
+    // row in `APPLY_CLASSES`. A test fails until it has a row, a documented
+    // class, and a value in the test's populated settings.
     let Settings {
         schema_version: _,
         revision: _,
@@ -375,32 +376,96 @@ command = "/bin/true"
         settings
     }
 
-    #[test]
-    fn every_settings_field_has_exactly_the_class_its_entry_names() {
-        let settings = populated();
-        let changes = changes(&Settings::default(), &settings).unwrap();
-        let mut fields: Vec<&str> = changes
-            .iter()
-            .map(|change| change.path.split('.').next().unwrap())
-            .collect();
-        fields.dedup();
-        for change in &changes {
-            let keys: Vec<String> = toml_edit::Key::parse(&change.path)
-                .unwrap()
-                .into_iter()
-                .map(|key| key.get().to_owned())
-                .collect();
-            assert!(
-                explicit_class(&keys).is_some(),
-                "{} has no apply class",
-                change.path
-            );
+    /// The fields serde's derive lists for `Settings`, so the test below sees
+    /// a new field even when nothing else names it.
+    fn settings_fields() -> &'static [&'static str] {
+        use serde::de::{Deserialize, Error, Visitor, value::Error as Failure};
+        struct Fields(std::cell::Cell<&'static [&'static str]>);
+        impl<'de> serde::Deserializer<'de> for &Fields {
+            type Error = Failure;
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Failure> {
+                Err(Failure::custom("only the settings struct is read"))
+            }
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Failure> {
+                self.0.set(fields);
+                Err(Failure::custom("fields recorded"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
         }
-        let mut entries: Vec<&str> = APPLY_CLASSES.iter().map(|(path, _)| *path).collect();
-        entries.sort_unstable();
+        let fields = Fields(std::cell::Cell::new(&[]));
+        assert!(Settings::deserialize(&fields).is_err());
+        fields.0.get()
+    }
+
+    /// The class docs/development.md gives each settings field. Swapping a
+    /// class in `APPLY_CLASSES` must fail a test, so this list repeats it.
+    const DOCUMENTED: &[(&str, ApplyClass)] = &[
+        ("auto_update", ApplyClass::Client),
+        ("external_editor", ApplyClass::Client),
+        ("appearance", ApplyClass::Client),
+        ("lightpanda", ApplyClass::NextUse),
+        ("agents", ApplyClass::NextUse),
+        ("mcp", ApplyClass::NextUse),
+        ("extensions", ApplyClass::NextUse),
+        ("prompt_paths", ApplyClass::NextUse),
+        ("system_prompt", ApplyClass::NextTurn),
+        ("skills", ApplyClass::NextTurn),
+        ("execution", ApplyClass::DaemonStart),
+        ("model_storage", ApplyClass::DaemonStart),
+        ("lightpanda_executable", ApplyClass::DaemonStart),
+        ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
+        ("context", ApplyClass::Unused),
+        ("thinking", ApplyClass::Unused),
+        ("goals", ApplyClass::Unused),
+        ("ui", ApplyClass::Unused),
+        ("images", ApplyClass::Unused),
+    ];
+
+    #[test]
+    fn every_settings_field_has_a_row_with_its_documented_class() {
+        let mut fields: Vec<&str> = settings_fields()
+            .iter()
+            .copied()
+            .filter(|field| !matches!(*field, "schema_version" | "revision"))
+            .collect();
         fields.sort_unstable();
-        fields.dedup();
-        assert_eq!(fields, entries, "every entry must name a settings field");
+        let mut rows: Vec<&str> = APPLY_CLASSES.iter().map(|(path, _)| *path).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, fields, "every field needs exactly one row");
+        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(field, _)| *field).collect();
+        documented.sort_unstable();
+        assert_eq!(documented, fields, "every field needs a documented class");
+        for (field, class) in DOCUMENTED {
+            assert_eq!(class_of(&[(*field).to_owned()]), *class, "{field}");
+        }
+
+        // `populated` changes every field, and each change has its field's
+        // class. No entry is nested yet, so a nested path has it too.
+        let changes = changes(&Settings::default(), &populated()).unwrap();
+        let mut changed = Vec::new();
+        for change in &changes {
+            let keys = toml_edit::Key::parse(&change.path).unwrap();
+            let field = keys[0].get();
+            let class = DOCUMENTED
+                .iter()
+                .find(|(name, _)| *name == field)
+                .unwrap()
+                .1;
+            assert_eq!(change.class, class, "{}", change.path);
+            changed.push(field.to_owned());
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        assert_eq!(changed, fields, "populated() must set every field");
     }
 
     #[test]
@@ -496,11 +561,36 @@ command = "/bin/true"
 
     #[test]
     fn writing_a_default_explicitly_is_not_a_change() {
-        let before = Settings::default();
-        let mut after = before.clone();
-        after.ui.autocomplete_max_visible = 5;
-        after.context.auto_compaction = true;
-        assert!(changes(&before, &after).unwrap().is_empty());
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::open(root.path().join("config")).unwrap();
+        let before = store.initialize(Settings::default()).unwrap();
+        let explicit = before.toml.replace(
+            "revision = 0\n",
+            "revision = 0\nauto_update = true\nlightpanda = true\nlightpanda_idle_timeout_seconds = 60\n",
+        ) + "\n[ui]\nautocomplete_max_visible = 5\n\n[context]\nauto_compaction = true\n\n[agents]\n";
+        let after = store.update_document(&before.stamp, &explicit).unwrap();
+        assert!(after.toml.contains("autocomplete_max_visible = 5"));
+        assert!(after.toml.contains("lightpanda = true"));
+        assert!(
+            changes(&before.settings, &after.settings)
+                .unwrap()
+                .is_empty()
+        );
+
+        // The same document with one value away from its default changes it.
+        let moved = store
+            .update_document(
+                &after.stamp,
+                &explicit.replace(
+                    "autocomplete_max_visible = 5",
+                    "autocomplete_max_visible = 6",
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            paths(&changes(&after.settings, &moved.settings).unwrap()),
+            [("ui.autocomplete_max_visible", ApplyClass::Unused)]
+        );
     }
 
     fn status(settings: Option<quip_types::LiveSettingsStatus>) -> LifecycleStatus {
