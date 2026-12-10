@@ -249,6 +249,29 @@ pub struct ReadStats {
     pub thread_id_mismatch: bool,
 }
 
+/// What [`read`] reports as [`Meta::thread_id`] and [`Meta::cwd`], from
+/// the first `session_meta` line, without reading further.
+pub fn recorded_head(bytes: &[u8], limits: LineLimits) -> (Option<String>, Option<String>) {
+    for line in lines::split(bytes).take(limits.max_lines) {
+        if line.is_blank() || line.bytes.len() > limits.max_line_bytes {
+            continue;
+        }
+        let parsed = line
+            .bytes
+            .iter()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .filter(|byte| **byte == b'{')
+            .and_then(|_| serde_json::from_slice::<Envelope>(line.bytes).ok());
+        if let Some(envelope) = parsed
+            && envelope.kind.as_deref() == Some("session_meta")
+        {
+            let payload = envelope.payload.unwrap_or_default();
+            return (payload.id, payload.cwd);
+        }
+    }
+    (None, None)
+}
+
 /// Reads a rollout's bytes.
 pub fn read(bytes: &[u8], options: &ReadOptions) -> Result<Rollout, ReadError> {
     let mut scan = Scan::default();

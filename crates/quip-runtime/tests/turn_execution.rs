@@ -32,6 +32,8 @@ mod chat_models;
 mod extensions;
 #[path = "turn_execution/goals.rs"]
 mod goals;
+#[path = "turn_execution/imports.rs"]
+mod imports;
 #[path = "turn_execution/live.rs"]
 mod live;
 #[path = "turn_execution/mcp.rs"]

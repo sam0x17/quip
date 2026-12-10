@@ -3,7 +3,9 @@
 //! expected files after a deliberate change, then review the diff.
 
 use quip_external_session::{
-    codex::read::{Confirmation, Item, ItemKind, OutputPart, ReadOptions, Rollout, read},
+    codex::read::{
+        Confirmation, Item, ItemKind, OutputPart, ReadOptions, Rollout, read, recorded_head,
+    },
     lines::{LineLimits, ReadError, WindowLimits, sha256_hex},
 };
 use serde_json::{Value, json};
@@ -617,4 +619,25 @@ fn inter_agent_mail_reads_as_an_agent_message() {
             ("/root/tester", "Tests pass on the branch."),
         ]
     );
+}
+
+#[test]
+fn the_head_scan_reports_the_thread_and_folder_the_reader_parses() {
+    let mut checked = 0;
+    for entry in std::fs::read_dir(fixture_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.to_string_lossy().ends_with(".input.jsonl") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let rollout = read(&bytes, &options()).unwrap();
+        assert_eq!(
+            recorded_head(&bytes, LineLimits::default()),
+            (rollout.meta.thread_id.clone(), rollout.meta.cwd.clone()),
+            "{}",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 5);
 }

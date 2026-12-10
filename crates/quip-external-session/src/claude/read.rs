@@ -197,6 +197,37 @@ pub struct ReadStats {
     pub agent_calls: u32,
 }
 
+/// What [`read`] reports as [`Transcript::cwd`]: the first chain line's
+/// folder. Stops at that line, so a client can report the folder without
+/// reading the whole file.
+pub fn recorded_cwd(bytes: &[u8], limits: LineLimits) -> Option<String> {
+    for line in lines::split(bytes).take(limits.max_lines) {
+        if line.is_blank() || line.bytes.len() > limits.max_line_bytes {
+            continue;
+        }
+        let object = line.bytes.trim_ascii_start().first() == Some(&b'{');
+        let Some(envelope) = object
+            .then(|| serde_json::from_slice::<Envelope>(line.bytes).ok())
+            .flatten()
+        else {
+            continue;
+        };
+        let chain = matches!(
+            envelope.kind.as_deref(),
+            Some("user" | "assistant" | "system" | "attachment" | "progress")
+        );
+        if chain
+            && envelope
+                .uuid
+                .as_deref()
+                .is_some_and(|uuid| !uuid.is_empty())
+        {
+            return envelope.cwd;
+        }
+    }
+    None
+}
+
 /// Reads a session file's bytes.
 pub fn read(bytes: &[u8], options: &ReadOptions) -> Result<Transcript, ReadError> {
     let mut scan = Scan::default();

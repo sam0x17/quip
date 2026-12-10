@@ -16,21 +16,13 @@ use serde::Serialize;
 use std::{fmt, io, path::PathBuf};
 
 /// The external agents Quip can read and write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExternalAgent {
-    ClaudeCode,
-    Codex,
-}
+pub use quip_types::ExternalAgent;
 
-impl ExternalAgent {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "Claude Code",
-            Self::Codex => "Codex",
-        }
-    }
-}
+pub use crate::interchange_import::{
+    ForeignImportError, ForeignImportOptions, ForeignSource, ForeignUpload,
+    capture_import_environment, close_foreign_import, commit_foreign_import,
+    discard_import_environment, import_report, prepare_foreign_import, stage_foreign_import,
+};
 
 /// Which sessions to list.
 #[derive(Clone, Debug, PartialEq, Eq)]

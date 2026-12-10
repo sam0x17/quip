@@ -234,6 +234,19 @@ impl EnvironmentStore {
         Ok(id)
     }
 
+    /// Removes a snapshot nothing was bound to, such as one captured for an
+    /// import the user declined. A missing snapshot is not an error.
+    pub fn discard(&self, id: EnvironmentId) -> Result<()> {
+        match fs::remove_file(self.directory.join(format!("{id}.json"))) {
+            Ok(()) => {
+                File::open(&self.directory)?.sync_all()?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Values are for process launch only; never put them into logs or protocol results.
     pub fn load(&self, id: EnvironmentId) -> Result<Vec<(OsString, OsString)>> {
         let path = self.directory.join(format!("{id}.json"));

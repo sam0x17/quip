@@ -5,7 +5,7 @@
 use quip_external_session::{
     claude::read::{
         AssistantBlock, Body, Entry, ImageSource, ReadOptions, ResultBlock, Transcript, UserBlock,
-        read,
+        read, recorded_cwd,
     },
     lines::{LineLimits, ReadError, WindowLimits},
 };
@@ -411,4 +411,41 @@ fn hostile_lines_never_panic() {
     huge.push(b'\n');
     let transcript = read(&huge, &ReadOptions::default()).unwrap();
     assert_eq!(transcript.stats.oversized_lines, 1);
+}
+
+#[test]
+fn the_head_scan_reports_the_folder_the_reader_parses() {
+    let mut checked = 0;
+    for entry in std::fs::read_dir(fixture_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.to_string_lossy().ends_with(".input.jsonl") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let options = ReadOptions {
+            lines: LineLimits::default(),
+            window: WindowLimits::default(),
+        };
+        let transcript = read(&bytes, &options).unwrap();
+        assert_eq!(
+            recorded_cwd(&bytes, LineLimits::default()),
+            transcript.cwd,
+            "{}",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 5);
+    // Metadata and lines without a uuid come before the first chain line.
+    let bytes = concat!(
+        "{\"type\":\"summary\",\"cwd\":\"/not/this\"}\n",
+        "{\"type\":\"user\",\"cwd\":\"/nor/this\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n",
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/work/a\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n",
+        "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"u1\",\"cwd\":\"/work/b\",\"message\":{\"role\":\"user\",\"content\":\"y\"}}\n",
+    )
+    .as_bytes();
+    assert_eq!(
+        recorded_cwd(bytes, LineLimits::default()).as_deref(),
+        Some("/work/a")
+    );
 }

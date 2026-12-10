@@ -27,6 +27,8 @@ mod extensions;
 mod interchange;
 #[cfg(feature = "client")]
 pub mod interchange_client;
+#[cfg(feature = "client")]
+mod interchange_import;
 #[cfg(feature = "server")]
 mod journal;
 #[cfg(feature = "server")]
