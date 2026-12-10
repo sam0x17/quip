@@ -352,8 +352,9 @@ impl LlamaEngine {
     }
 
     async fn wait_for_ready(&mut self) -> Result<(), LlamaError> {
+        let child = &mut self.child;
         wait_for_router(
-            &mut self.child,
+            || Ok(child.try_wait()?.is_some()),
             &self.control,
             self.gate.pid,
             &self.model_id,
@@ -547,16 +548,16 @@ impl Spawned {
     }
 }
 
-/// Wait until the router `child` with process ID `pid` owns its listener and
-/// reports `model_id` unloaded.
+/// Wait until the router with process ID `pid` owns its listener and
+/// reports `model_id` unloaded. `exited` says whether the router has exited.
 async fn wait_for_router(
-    child: &mut Child,
+    mut exited: impl FnMut() -> io::Result<bool>,
     control: &Control,
     pid: u32,
     model_id: &str,
 ) -> Result<(), LlamaError> {
     loop {
-        if child.try_wait()?.is_some() {
+        if exited()? {
             return Err(LlamaError::StartupExit);
         }
         if control.owns_listener(pid)? {

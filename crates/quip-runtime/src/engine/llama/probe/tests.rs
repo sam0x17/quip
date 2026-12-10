@@ -193,6 +193,109 @@ fn the_probe_router_s_process_group_runs_at_nice_19() {
     router.wait().unwrap();
 }
 
+/// A child that has exited stays unreaped while the stop checks it, so its
+/// process ID, and its group's, stay reserved.
+#[tokio::test]
+async fn an_exited_router_stays_unreaped_until_the_stop_reaps_it() {
+    use std::process::Stdio;
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "exit 3"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !exited(pid).unwrap() {
+        assert!(Instant::now() < deadline, "the child did not exit");
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(exited(pid).unwrap(), "checking does not reap");
+    assert!(child.id().is_some());
+    assert_eq!(child.wait().await.unwrap().code(), Some(3));
+    assert!(child.id().is_none());
+}
+
+#[test]
+fn process_state_reads_the_state_and_group_after_the_command_name() {
+    assert_eq!(
+        process_state("4242 (llama (server) x) S 1 4200 4200 0 -1 4194560 0 0"),
+        Some(('S', 4200))
+    );
+    assert_eq!(
+        process_state("17 (sleep) Z 4242 4200 4200 0"),
+        Some(('Z', 4200))
+    );
+    assert_eq!(process_state("17 (sleep"), None);
+    assert_eq!(process_state("17 (sleep) R 1 x"), None);
+}
+
+/// A probe router that crashed leaves its worker running in its process
+/// group. Stopping it kills the worker before the router is reaped, and
+/// dropping a crashed router does the same.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stopping_or_dropping_a_crashed_probe_router_kills_the_worker_it_left() {
+    use crate::engine::llama::tests::{directory, linux::launch_fixture_probe_router};
+
+    /// Whether `pid` runs: it has a `/proc` entry and is not a zombie.
+    fn running(pid: u32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| process_state(&stat))
+            .is_some_and(|(state, _)| !matches!(state, 'Z' | 'X'))
+    }
+
+    for (case, stop) in [("stopped", true), ("dropped", false)] {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        let state = config.working_directory.parent().unwrap().to_owned();
+        let probe = probe_generations(&state, case);
+        config.working_directory = generation(&probe);
+        let work = config.working_directory.clone();
+        let runtime = directory(&root.path().join("router runtime"));
+        let mut router =
+            launch_fixture_probe_router(config, ProbePreset::new(&probe).unwrap(), runtime)
+                .await
+                .unwrap();
+        // The fixture router starts a worker in its process group.
+        router.control.load(&router.model_id).await.unwrap();
+        let worker: u32 = fs::read_to_string(work.join("model-pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(running(worker));
+        assert_eq!(
+            rustix::process::getpgid(Pid::from_raw(worker as i32)).unwrap(),
+            router.process_id().unwrap()
+        );
+
+        // The router crashes; its worker keeps running.
+        kill_process(router.process_id().unwrap(), Signal::KILL).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !exited(router.process_id().unwrap()).unwrap() {
+            assert!(Instant::now() < deadline, "the router did not exit");
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(running(worker), "{case}: the worker outlived the router");
+        assert!(group_running(router.pid()).unwrap());
+
+        if stop {
+            router.stop().await.unwrap();
+            assert!(!running(worker), "{case}: the stop killed the worker");
+        } else {
+            drop(router);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while running(worker) {
+                assert!(Instant::now() < deadline, "{case}: the worker survived");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        // The probe's engine claim is back.
+        drop(ProbePreset::new(&probe).unwrap());
+        probe.finish().unwrap();
+    }
+}
+
 struct Harness {
     fake: FakeRouter,
     _proc: tempfile::TempDir,

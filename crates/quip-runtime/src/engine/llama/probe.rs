@@ -166,14 +166,17 @@ impl ProbeRouter {
         // The router leads its own process group, which its measure child
         // and worker join. Lowering the group now reaches a child the router
         // has already started, and every later one inherits the priority.
-        let started = match lower_priority(pid) {
-            Ok(()) => timeout(
+        // A router that exits while starting stays unreaped, so the stop
+        // below still reaches the children it started.
+        let started = match (router.process_id(), lower_priority(pid)) {
+            (Ok(leader), Ok(())) => timeout(
                 STARTUP_TIMEOUT,
-                wait_for_router(&mut router.child, &router.control, pid, &router.model_id),
+                wait_for_router(|| exited(leader), &router.control, pid, &router.model_id),
             )
             .await
             .unwrap_or(Err(LlamaError::StartupTimeout)),
-            Err(error) => Err(error.into()),
+            (Err(error), _) => Err(error),
+            (_, Err(error)) => Err(error.into()),
         };
         if let Err(error) = started {
             router.stop().await?;
@@ -205,28 +208,43 @@ impl ProbeRouter {
         )
     }
 
-    /// Stop the router, which stops its worker, and kill the process group
-    /// if it does not exit in time.
+    /// Stop the router and every process of its group, and wait until none
+    /// of them runs. A running router gets SIGTERM, which stops its worker,
+    /// and the group is killed if the router has not exited in time. Its
+    /// worker and measure child are then killed whether the router exited on
+    /// SIGTERM, crashed or exited on its own: until Quip reaps the router,
+    /// its process ID pins the group's ID, so the signal reaches only
+    /// processes it started. On Linux the stop returns once no process of the
+    /// group still runs, so the GPU memory they held is free, and only then
+    /// gives the probe's engine claim back.
     pub async fn stop(&mut self) -> Result<(), LlamaError> {
-        if self.child.try_wait()?.is_some() {
+        // An earlier stop reaped the router and its group.
+        if self.child.id().is_none() {
             self.claim = None;
             return Ok(());
         }
-        // The unreaped child keeps its PID, and so the group's ID, from being
-        // reused.
         let pid = self.process_id()?;
-        match kill_process(pid, Signal::TERM) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-            Err(error) => return Err(io::Error::from(error).into()),
-        }
-        if let Ok(result) = timeout(STOP_TIMEOUT, self.child.wait()).await {
-            result?;
-            self.claim = None;
-            return Ok(());
+        if !exited(pid)? {
+            match kill_process(pid, Signal::TERM) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while !exited(pid)? && Instant::now() < deadline {
+                sleep(EXIT_POLL).await;
+            }
         }
         match kill_process_group(pid, Signal::KILL) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => {}
             Err(error) => return Err(io::Error::from(error).into()),
+        }
+        // The group's ID stays pinned until the router is reaped below.
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !exited(pid)? || group_running(self.pid)? {
+            if Instant::now() >= deadline {
+                return Err(LlamaError::ShutdownTimeout);
+            }
+            sleep(EXIT_POLL).await;
         }
         timeout(STOP_TIMEOUT, self.child.wait())
             .await
@@ -246,13 +264,70 @@ impl ProbeRouter {
 impl Drop for ProbeRouter {
     fn drop(&mut self) {
         // The probe engine serves nobody, so killing its group is always
-        // safe. Without it a worker could outlive a dropped router.
-        if matches!(self.child.try_wait(), Ok(None))
+        // safe. Until the router is reaped, running or not, its process ID
+        // pins the group's ID, so a worker that outlived a crashed router is
+        // killed too. The engine claim goes back as the signal is sent,
+        // before the group has finished exiting.
+        if self.child.id().is_some()
             && let Ok(pid) = self.process_id()
         {
             let _ = kill_process_group(pid, Signal::KILL);
         }
     }
+}
+
+/// How often a stop checks whether the router's processes have exited.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+
+/// Whether the child `pid` has exited, without reaping it: its process ID
+/// stays reserved, and with it the ID of the process group it leads.
+fn exited(pid: Pid) -> io::Result<bool> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    Ok(waitid(WaitId::Pid(pid), options)?.is_some())
+}
+
+/// Whether a process of group `group` is still running. A zombie has
+/// released its memory and counts as exited. Only Linux is checked: it is
+/// the one platform a probe router runs on.
+#[cfg(target_os = "linux")]
+pub(super) fn group_running(group: u32) -> io::Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_none_or(|name| name.parse::<u32>().is_err())
+        {
+            continue;
+        }
+        // A process that exits during the scan takes its entry with it.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((state, process_group)) = process_state(&stat)
+            && process_group == group
+            && !matches!(state, 'Z' | 'X')
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn group_running(_group: u32) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// The state and process group of a `/proc/<pid>/stat` line, whose command
+/// name may hold spaces and parentheses.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn process_state(stat: &str) -> Option<(char, u32)> {
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _parent = fields.next()?;
+    Some((state, fields.next()?.parse().ok()?))
 }
 
 /// Lower process group `group` to [`PROBE_NICE`].
