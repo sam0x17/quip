@@ -612,6 +612,12 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             let (tokens, limited_by) = limit(tokens, pin, model_limit, predicted_by);
             prediction.context_tokens = Some(tokens);
             prediction.limited_by = Some(limited_by);
+            prediction.reasons.push(
+                "The plan's memory budget keeps only the 16 GiB OS reserve and a 5% margin. \
+                 The probe also keeps 12% of memory free beside what other applications use \
+                 when it starts, so its measured ceiling is lower on a busy desktop."
+                    .into(),
+            );
         }
         None if instances.instances == 0 => {
             prediction.error = Some("no instance of the model fits this Mac's memory".into());

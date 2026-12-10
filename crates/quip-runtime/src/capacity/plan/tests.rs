@@ -746,7 +746,21 @@ fn mac_external_and_unsupported_plans() {
     assert!(plan.eligibility.eligible);
     assert_eq!(plan.prediction.instances, 1);
     assert_eq!(plan.prediction.output_tokens, Some(32_768));
-    assert!(plan.prediction.context_tokens.is_some());
+    // The model limit at the estimates, which the probe's own budget lowers
+    // by what other applications use.
+    assert_eq!(plan.prediction.context_tokens, Some(1_048_576));
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some("the model limit")
+    );
+    assert!(
+        plan.prediction
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("keeps 12% of memory free beside what other")),
+        "{:?}",
+        plan.prediction.reasons
+    );
     assert!(plan.prediction.estimate.is_some());
     assert_eq!(plan.fallback.planned, 262_144);
     assert_eq!(plan.duration.expected_seconds, 480);
