@@ -3,6 +3,7 @@
 mod agents;
 mod extensions;
 mod goals;
+mod names;
 mod patches;
 mod picker;
 mod shell;
@@ -169,7 +170,7 @@ pub(crate) enum Update {
         run: Option<Run>,
         /// Every display fact known for the calls in `nodes`.
         summaries: Vec<ToolSummary>,
-        /// The names spawns in `nodes` gave the agents they started.
+        /// The names of the agents `nodes` refer to.
         names: crate::transcript::AgentNames,
     },
     History {
@@ -178,7 +179,7 @@ pub(crate) enum Update {
         older: bool,
         /// Every display fact known for the calls in `nodes`.
         summaries: Vec<ToolSummary>,
-        /// The names spawns in `nodes` gave the agents they started.
+        /// The names of the agents `nodes` refer to.
         names: crate::transcript::AgentNames,
     },
     /// Display facts that changed for calls already painted.
@@ -448,6 +449,7 @@ pub(crate) async fn work(
         staged_import: None,
         tool_summaries: Default::default(),
         patches: Default::default(),
+        agent_names: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -523,6 +525,7 @@ struct Worker {
     staged_import: Option<StagedImport>,
     tool_summaries: summaries::Summaries,
     patches: patches::Patches,
+    agent_names: names::Names,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -1310,7 +1313,10 @@ impl Worker {
                     } else {
                         self.viewing_older = true;
                         let summaries = self.summaries_for(branch.session_id, &nodes).await;
-                        let (names, _) = crate::transcript::names_in(&nodes);
+                        let names = match self.attached.clone() {
+                            Some(session) => self.names_for(&session, &nodes).await,
+                            None => Default::default(),
+                        };
                         self.emit(Update::History {
                             branch,
                             nodes,
@@ -1660,7 +1666,7 @@ impl Worker {
         self.viewing_older = false;
         self.refresh_runs().await?;
         let summaries = self.summaries_for(id, &nodes).await;
-        let (names, _) = crate::transcript::names_in(&nodes);
+        let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
         self.emit(Update::Attached {
             ephemeral,
@@ -1780,6 +1786,7 @@ impl Worker {
         self.viewing_older = false;
         self.tool_summaries.forget();
         self.patches.forget();
+        self.agent_names.forget();
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -1851,7 +1858,7 @@ impl Worker {
             if !self.viewing_older {
                 let nodes = self.history(branch.id, None).await?;
                 let summaries = self.summaries_for(session.id, &nodes).await;
-                let (names, _) = crate::transcript::names_in(&nodes);
+                let names = self.names_for(&session, &nodes).await;
                 self.emit(Update::History {
                     branch: branch.clone(),
                     nodes,

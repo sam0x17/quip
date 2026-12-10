@@ -924,9 +924,13 @@ a spawn's objective, workspace, model and permissions; a message's body and
 `Sent to Tester · mail 1ae917e2`; a result's summary, changed paths, checks
 and unresolved items; a plan's steps and the sub-agents it grants.
 
-Rows name a child by its spawn's `name` when the spawn is in the history
-window. Any other agent shows `agent ` and the last eight characters of its
-ID.
+Rows name agents as the chats do: the root chat is `main`, and a child goes by
+its spawn's `name`. Before it paints a history window, the terminal asks the
+daemon for the names a spawn in the window does not give, the parent's with
+`GetSession` and a child's with `ListAgents` and `GetSession`, and remembers
+them for the chat. An agent it cannot name, because the daemon was busy or the
+agent is neither the parent nor a child, shows `agent ` and the last eight
+characters of its ID.
 
 With the `mail` switch on, delivered agent mail is one row per message: `⏺
 Tester: <first line>` for an update, `⏺ Tester reported its result: …` and `⏺

@@ -183,9 +183,13 @@ impl Fixture {
     }
 
     /// The names the worker sends with `nodes`: the child's, from the spawn
-    /// in the root's window.
-    fn names(nodes: &[ConversationNode]) -> crate::transcript::AgentNames {
-        crate::transcript::names_in(nodes).0
+    /// in the root's window, and the root's, `main`, in the child's.
+    fn names(session: &Session, nodes: &[ConversationNode]) -> crate::transcript::AgentNames {
+        let (mut names, _) = crate::transcript::names_in(nodes);
+        if let Some(parent) = session.parent_id {
+            names.insert(parent, "main".into());
+        }
+        names
     }
 
     /// Shortly after the last node, so every age in the picker reads `now`.
@@ -297,7 +301,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             nodes: nodes.to_vec(),
             run: None,
             summaries: Fixture::summaries(nodes),
-            names: Fixture::names(nodes),
+            names: Fixture::names(session, nodes),
         });
         // The worker reads the branch from the chat's directory.
         self.app.git_branch = Some("main".into());
@@ -311,7 +315,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             nodes: nodes.to_vec(),
             older: false,
             summaries: Fixture::summaries(nodes),
-            names: Fixture::names(nodes),
+            names: Fixture::names(session, nodes),
         });
     }
 

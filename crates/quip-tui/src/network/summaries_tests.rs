@@ -1,14 +1,14 @@
 use super::*;
 use tokio::net::UnixStream;
 
-type Reply = Result<ServerResult, ProtocolError>;
-type Step = Box<dyn FnOnce(&ClientAction) -> Reply + Send>;
+pub(super) type Reply = Result<ServerResult, ProtocolError>;
+pub(super) type Step = Box<dyn FnOnce(&ClientAction) -> Reply + Send>;
 
-fn step(answer: impl FnOnce(&ClientAction) -> Reply + Send + 'static) -> Step {
+pub(super) fn step(answer: impl FnOnce(&ClientAction) -> Reply + Send + 'static) -> Step {
     Box::new(answer)
 }
 
-async fn serve(stream: &mut BufReader<UnixStream>, steps: Vec<Step>) {
+pub(super) async fn serve(stream: &mut BufReader<UnixStream>, steps: Vec<Step>) {
     for step in steps {
         let request = read_request(stream).await;
         let result = step(&request.action);
@@ -17,7 +17,7 @@ async fn serve(stream: &mut BufReader<UnixStream>, steps: Vec<Step>) {
 }
 
 /// The worker sends nothing more before it closes the connection.
-async fn finished(mut stream: BufReader<UnixStream>) {
+pub(super) async fn finished(mut stream: BufReader<UnixStream>) {
     let mut line = String::new();
     assert_eq!(
         stream.read_line(&mut line).await.unwrap(),
@@ -75,7 +75,7 @@ fn summary(call_id: &str, state: ToolState) -> ToolSummary {
     }
 }
 
-fn get_session(session: &Session) -> Step {
+pub(super) fn get_session(session: &Session) -> Step {
     let session = session.clone();
     step(move |action| {
         assert!(
@@ -86,7 +86,7 @@ fn get_session(session: &Session) -> Step {
     })
 }
 
-fn get_branch(branch: &Branch, revision: Revision) -> Step {
+pub(super) fn get_branch(branch: &Branch, revision: Revision) -> Step {
     let branch = Branch {
         context_revision: revision,
         ..branch.clone()
@@ -100,7 +100,7 @@ fn get_branch(branch: &Branch, revision: Revision) -> Step {
     })
 }
 
-fn read_branch(nodes: &[ConversationNode]) -> Step {
+pub(super) fn read_branch(nodes: &[ConversationNode]) -> Step {
     let newest_first = nodes.iter().rev().cloned().collect();
     step(move |action| {
         assert!(
@@ -111,7 +111,7 @@ fn read_branch(nodes: &[ConversationNode]) -> Step {
     })
 }
 
-fn active_run(run: Option<Run>) -> Step {
+pub(super) fn active_run(run: Option<Run>) -> Step {
     step(move |action| {
         assert!(
             matches!(action, ClientAction::GetActiveRun { .. }),
@@ -121,7 +121,7 @@ fn active_run(run: Option<Run>) -> Step {
     })
 }
 
-fn queued_inputs() -> Step {
+pub(super) fn queued_inputs() -> Step {
     step(|action| {
         assert!(
             matches!(action, ClientAction::GetQueuedInputs { .. }),
@@ -142,7 +142,7 @@ fn turn_preview() -> Step {
 }
 
 /// Expect a summaries request for exactly `expected`, newest call first.
-fn summaries(expected: &[&str], reply: Reply) -> Step {
+pub(super) fn summaries(expected: &[&str], reply: Reply) -> Step {
     let expected = expected
         .iter()
         .map(|call_id| (*call_id).to_owned())
@@ -156,21 +156,21 @@ fn summaries(expected: &[&str], reply: Reply) -> Step {
     })
 }
 
-fn answer(summaries: Vec<ToolSummary>, more: &[&str]) -> Reply {
+pub(super) fn answer(summaries: Vec<ToolSummary>, more: &[&str]) -> Reply {
     Ok(ServerResult::ToolSummaries {
         summaries,
         more: more.iter().map(|call_id| (*call_id).to_owned()).collect(),
     })
 }
 
-fn refused(code: ErrorCode) -> Reply {
+pub(super) fn refused(code: ErrorCode) -> Reply {
     Err(ProtocolError {
         code,
         message: "refused".into(),
     })
 }
 
-fn drain(rx: &mut mpsc::Receiver<Update>) -> Vec<Update> {
+pub(super) fn drain(rx: &mut mpsc::Receiver<Update>) -> Vec<Update> {
     std::iter::from_fn(|| rx.try_recv().ok()).collect()
 }
 
@@ -199,7 +199,7 @@ fn changed_summaries(updates: &[Update]) -> Option<Vec<ToolSummary>> {
     })
 }
 
-fn attached_worker(
+pub(super) fn attached_worker(
     paths: RuntimePaths,
     session: &Session,
     branch: &Branch,

@@ -7,7 +7,7 @@
 
  Starting the survey.
 
- ⏺ Sent agent 60ca5b12 an update: Started: reading notes.txt now.
+ ⏺ Sent main an update: Started: reading notes.txt now.
 
  Read the notes first.
 

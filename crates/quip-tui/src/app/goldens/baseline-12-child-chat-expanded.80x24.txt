@@ -1,8 +1,8 @@
 
- agent_send agent 60ca5b12 · update
+ agent_send main · update
 
  Started: reading notes.txt now.
- Sent to agent 60ca5b12 · mail ccd4089a
+ Sent to main · mail ccd4089a
 
 
  Read the notes first.

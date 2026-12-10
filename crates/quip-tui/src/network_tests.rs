@@ -63,6 +63,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         staged_import: None,
         tool_summaries: Default::default(),
         patches: Default::default(),
+        agent_names: Default::default(),
     }
 }
 
@@ -1985,6 +1986,9 @@ async fn a_remote_delete_discards_a_staged_import() {
 
 #[path = "network/summaries_tests.rs"]
 mod summaries;
+
+#[path = "network/names_tests.rs"]
+mod names;
 
 #[path = "network/patches_tests.rs"]
 mod patches;

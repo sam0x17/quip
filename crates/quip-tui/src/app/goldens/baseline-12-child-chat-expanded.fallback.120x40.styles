@@ -11,10 +11,10 @@ cursor hidden
 9 0..21 dim
 11 1..90 dim
 17 1..11 bold
-17 12..26 fg=magenta
-17 26..35 dim
+17 12..16 fg=magenta
+17 16..25 dim
 19 1..32 dim
-20 1..39 dim
+20 1..29 dim
 23 0..120 dim italic
 26 1..5 bold
 26 6..15 fg=magenta
