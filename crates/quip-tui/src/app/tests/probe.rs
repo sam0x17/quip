@@ -465,3 +465,25 @@ fn the_settings_probe_row_runs_the_probe_request_and_shows_progress() {
     assert!(screen.contains(" Starting the probe"), "{screen}");
     assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
 }
+
+/// Escape stops a running `!` command before it dismisses the banner, as
+/// Pi's abort comes first.
+#[test]
+fn escape_cancels_a_running_shell_command_before_the_banner() {
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    assert!(app.probe.banner.is_some());
+    let (actions, mut messages) = mpsc::channel(8);
+    app.editor.set_text("!sleep 10").unwrap();
+    press(&mut app, &actions, KeyCode::Enter);
+    let Ok(Action::RunShell(request)) = messages.try_recv() else {
+        panic!("expected the shell command");
+    };
+    assert!(app.editor.is_empty());
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(matches!(
+        messages.try_recv(),
+        Ok(Action::CancelShell { id, .. }) if id == request.id
+    ));
+    assert!(app.probe.banner.is_some());
+}
