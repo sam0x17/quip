@@ -6,6 +6,7 @@
 mod config;
 mod http;
 mod managed;
+mod probe;
 pub mod provision;
 mod verified_model;
 
@@ -17,6 +18,7 @@ pub use config::{OmlxConfig, PreparedOmlx, maximum_instances_for_memory};
 pub(crate) use config::{capacity_preset_digest, output_tokens};
 pub(crate) use managed::ManagedInference;
 pub use managed::{ManagedOmlxPlan, maximum_instances};
+pub use probe::{OmlxLoad, OmlxOracle};
 pub use verified_model::{record_verified_model, verified_model_path, verify_model_for_setup};
 
 pub(crate) use http::Control as LocalOmlxControl;

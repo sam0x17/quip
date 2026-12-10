@@ -14,12 +14,14 @@
 //!
 //! The probe's private records, its report, run, candidate and applied
 //! records, live beside the receipts under `<state>/capacity/`. The host's
-//! facts and the managed backends' requirements are in [`host`].
+//! facts and the managed backends' requirements are in [`host`], and the
+//! probe's recall request and engine oracles in [`probe`].
 
 mod fingerprint;
 pub mod gguf;
 pub mod host;
 pub mod plan;
+pub mod probe;
 mod records;
 mod stale;
 

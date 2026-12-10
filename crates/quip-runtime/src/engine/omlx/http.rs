@@ -76,7 +76,7 @@ impl Control {
         serde_json::from_slice(&bytes).map_err(|_| OmlxError::InvalidStatus)
     }
 
-    async fn verify_health(&self, pid: u32) -> Result<(), OmlxError> {
+    async fn verify_health(&self, pid: u32) -> Result<Health, OmlxError> {
         let health: Health = self.get("/health", false).await?;
         if health.pid != pid {
             return Err(OmlxError::ForeignListener);
@@ -84,7 +84,19 @@ impl Control {
         if health.status != "healthy" {
             return Err(OmlxError::InvalidStatus);
         }
-        Ok(())
+        Ok(health)
+    }
+
+    /// The memory guard's current dynamic ceiling in bytes, which `/health`
+    /// reports as `engine_pool.final_ceiling` when the guard is on. It moves
+    /// with what the rest of the Mac uses.
+    pub(super) async fn guard_ceiling(&self, pid: u32) -> Result<Option<u64>, OmlxError> {
+        let health = self.verify_health(pid).await?;
+        Ok(health
+            .engine_pool
+            .and_then(|pool| pool.final_ceiling)
+            .filter(|bytes| bytes.is_finite() && *bytes >= 0.0)
+            .map(|bytes| bytes as u64))
     }
 
     pub(super) async fn inspect(&self, pid: u32) -> Result<OmlxStatus, OmlxError> {
@@ -190,6 +202,14 @@ impl Control {
 struct Health {
     pid: u32,
     status: String,
+    #[serde(default)]
+    engine_pool: Option<EnginePool>,
+}
+
+#[derive(Deserialize)]
+struct EnginePool {
+    #[serde(default)]
+    final_ceiling: Option<f64>,
 }
 
 #[derive(Deserialize)]
