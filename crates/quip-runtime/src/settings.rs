@@ -10,7 +10,7 @@ mod store;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
-pub use mcp::{McpServerSettings, McpSettings};
+pub use mcp::{CredentialGap, McpServerSettings, McpSettings};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};

@@ -52,7 +52,57 @@ pub enum McpServerSettings {
     },
 }
 
+/// Why an environment, such as a chat's snapshot, cannot supply the variable
+/// an HTTP server reads its bearer token from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialGap {
+    /// The variable is not set.
+    Unset,
+    /// The variable is set to bytes that are not UTF-8 text.
+    NotUtf8,
+}
+
+impl CredentialGap {
+    /// What a chat whose snapshot has this gap reports for `server`: the
+    /// server's and the variable's names from the settings and the way to
+    /// recover, never a value.
+    pub fn message(self, server: &str, variable: &str) -> String {
+        match self {
+            Self::Unset => format!(
+                "MCP server {server}: {variable} is not set in this chat's environment snapshot. \
+                 Run /env refresh from a terminal that sets it."
+            ),
+            Self::NotUtf8 => format!(
+                "MCP server {server}: {variable} in this chat's environment snapshot is not \
+                 UTF-8 text. Run /env refresh from a terminal that sets it to UTF-8 text."
+            ),
+        }
+    }
+}
+
 impl McpServerSettings {
+    /// The variable this server reads its bearer token from, and why
+    /// `environment`, such as a chat's snapshot, cannot supply it. `None`
+    /// when it can, or when the server reads no credential from the
+    /// environment. The value is read only to see that it is UTF-8 text.
+    pub fn credential_gap(
+        &self,
+        environment: &[(OsString, OsString)],
+    ) -> Option<(&str, CredentialGap)> {
+        let Self::StreamableHttp {
+            auth: Some(AuthReference::Environment { name }),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match environment.iter().find(|(key, _)| key == name.as_str()) {
+            None => Some((name, CredentialGap::Unset)),
+            Some((_, value)) if value.to_str().is_none() => Some((name, CredentialGap::NotUtf8)),
+            Some(_) => None,
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         match self {
             Self::Stdio { enabled, .. } | Self::StreamableHttp { enabled, .. } => *enabled,
@@ -164,5 +214,74 @@ impl McpServerSettings {
                     .transpose()?,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn http(auth: Option<AuthReference>) -> McpServerSettings {
+        McpServerSettings::StreamableHttp {
+            enabled: true,
+            url: "https://catalog.example/mcp".into(),
+            auth,
+        }
+    }
+
+    fn variable(name: &str, value: OsString) -> Vec<(OsString, OsString)> {
+        vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            (name.into(), value),
+        ]
+    }
+
+    #[test]
+    fn a_credential_the_environment_lacks_is_named_with_its_recovery_and_no_value() {
+        let server = http(Some(AuthReference::Environment {
+            name: "CATALOG_TOKEN".into(),
+        }));
+        let set = variable("CATALOG_TOKEN", "catalog-secret-value".into());
+        assert_eq!(server.credential_gap(&set), None);
+        assert!(server.endpoint(&set).is_ok());
+        let unset = variable("OTHER_TOKEN", "catalog-secret-value".into());
+        assert_eq!(
+            server.credential_gap(&unset),
+            Some(("CATALOG_TOKEN", CredentialGap::Unset))
+        );
+        assert!(server.endpoint(&unset).is_err());
+        let binary = variable("CATALOG_TOKEN", OsString::from_vec(vec![0xff, b'x']));
+        assert_eq!(
+            server.credential_gap(&binary),
+            Some(("CATALOG_TOKEN", CredentialGap::NotUtf8))
+        );
+        assert!(server.endpoint(&binary).is_err());
+        assert_eq!(
+            CredentialGap::Unset.message("catalog", "CATALOG_TOKEN"),
+            "MCP server catalog: CATALOG_TOKEN is not set in this chat's environment snapshot. \
+             Run /env refresh from a terminal that sets it."
+        );
+        assert_eq!(
+            CredentialGap::NotUtf8.message("catalog", "CATALOG_TOKEN"),
+            "MCP server catalog: CATALOG_TOKEN in this chat's environment snapshot is not UTF-8 \
+             text. Run /env refresh from a terminal that sets it to UTF-8 text."
+        );
+
+        // Credentials from a file, no credential and stdio servers read none
+        // from the environment.
+        let file = http(Some(AuthReference::File {
+            path: "/private/token".into(),
+        }));
+        let stdio = McpServerSettings::Stdio {
+            enabled: true,
+            executable: "/bin/sh".into(),
+            cwd: "/".into(),
+            args: Vec::new(),
+            inherit_environment: Some(vec!["CATALOG_TOKEN".into()]),
+        };
+        for server in [file, http(None), stdio] {
+            assert_eq!(server.credential_gap(&unset), None);
+        }
     }
 }

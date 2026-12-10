@@ -253,9 +253,14 @@ impl TurnTools {
         settings: &McpServerSettings,
         cancellation: &Cancellation,
     ) -> std::result::Result<Vec<ToolDefinition>, String> {
-        let endpoint = settings
-            .endpoint(&self.environment)
-            .map_err(|error| error.to_string())?;
+        let endpoint = settings.endpoint(&self.environment).map_err(|error| {
+            // A credential the chat's snapshot lacks names the variable and
+            // the recovery (env-robustness).
+            match settings.credential_gap(&self.environment) {
+                Some((variable, gap)) => gap.message(name, variable),
+                None => error.to_string(),
+            }
+        })?;
         let mut connections = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(Vec::new()),
