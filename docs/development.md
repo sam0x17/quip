@@ -399,8 +399,9 @@ in the journal. Clients from before environment bindings cannot read that
 event, so a page of journal events that holds one, such as `quip events`
 returns, fails for them. Environment bindings therefore use local protocol 5,
 and such a client gets a version mismatch instead. Protocol 5 also carries the
-session environment request and the typed details of a refusal. A client reads
-a detail kind it does not know as unknown and still shows the message.
+session environment request, the snapshot purge request and the typed details
+of a refusal. A client reads a detail kind it does not know as unknown and
+still shows the message.
 Update every `quip` that talks to the daemon, and run `quip restart`, before
 rebinding with `--rewrite-worktrees`.
 
@@ -2000,9 +2001,10 @@ reply, a timeout, a busy daemon or an internal error, the command sends the
 same request again, up to three times in all, so a refresh that committed
 returns its receipt. If none answers, it keeps the snapshot, since the chat may
 now be bound to it, and exits 1, or 8 when no daemon runs; check
-`quip session show CHAT_ID` before refreshing again. A daemon that cannot read
-the request (a protocol mismatch, or a build without the request) refuses it
-before it looks for a committed command. That refusal deletes the snapshot only
+`quip session show CHAT_ID` before refreshing again. `quip env purge` deletes
+the snapshot later if no chat names it. A daemon that cannot read the request
+(a protocol mismatch, or a build without the request) refuses it before it
+looks for a committed command. That refusal deletes the snapshot only
 on the first attempt. After an unanswered attempt, as when the daemon restarted
 into another build, the command keeps the snapshot and exits 1 with the
 daemon's message, which says when `quip restart` helps. The command refuses to
@@ -2120,6 +2122,43 @@ is, and fullscreen starts once a chat is shown.
 `env-missing-cwd-resume.py` compare the question, its choices and their
 statuses with Pi 1.8.0 at 80 and 50 columns, in both modes, with temporary
 directories and a journal-only daemon.
+
+```sh
+quip env purge --dry-run          # what would be deleted
+quip env purge                    # through the running daemon
+quip env purge --older-than 2d    # keep anything modified in the last two days
+quip env purge --offline          # while no daemon runs
+```
+
+Snapshots are deleted only on request. `quip env purge` deletes the snapshot
+files in `<state>/environments` that no chat names, deleted and agent chats
+included, once they were last modified longer ago than `--older-than` (an
+hour by default, five minutes at least), and the temporary files that
+interrupted captures left after the same time. A refresh leaves the chat's
+previous snapshot behind, and a refresh, fork or import whose outcome stayed
+unknown keeps the one captured for it. Only chats name snapshots: runs, tools,
+goals and agents reach theirs through their chat, so a snapshot no chat names
+is referenced by nothing the journal keeps. A newer file is kept because the
+client that wrote it may be about to send the command that names it, and an
+older file that no chat names cannot be named again, since forks and agents
+copy their source's snapshot. Files dated in the future are kept too, and so
+is anything that is not a private regular file of this user named as a
+snapshot or temporary file, such as a symbolic link; such entries are counted
+and never named. Each file is checked again just before it is deleted.
+
+The running daemon purges by default; a turn already running keeps the
+environment it loaded and never reads its snapshot file again. `--offline`
+purges while no daemon runs: it holds the state directory's lock, so no daemon
+can start meanwhile, reads the journal without writing to it or taking a schema
+step, and is refused while a daemon or another Quip process holds the lock, or
+when the state directory has no binding or is bound to other directories.
+`--dry-run` deletes nothing. The command prints a JSON report with the IDs of
+the snapshots deleted (or, with `--dry-run`, those that would be), the number
+of temporary files removed, and how many files were kept because a chat names
+them (`kept_referenced`), because they are recent (`kept_recent`), or because
+they are not private snapshot files (`skipped`). It never opens a snapshot. An
+`--older-than` under five minutes exits 2, and without a running daemon the
+command exits 8 and names `--offline`.
 
 The first refresh or override takes the environment-binding schema step and
 saves a verified backup of the previous schema; a refused change takes no step
