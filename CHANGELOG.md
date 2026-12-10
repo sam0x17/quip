@@ -16,6 +16,13 @@ journal format or the library APIs.
   daemon once no turn is active, then reopens the chat on the new version.
   `QUIP_NO_UPDATE_CHECK=1` or **Automatic Quip updates** in `/settings` turns
   it off.
+- Images in tool results show Pi's `[Image: [type] WxH]` line, sized from the
+  stored image.
+- `/debug` and Shift+Ctrl+D write Pi's debug log, including the terminal
+  client's state.
+- In fullscreen, dragging the mouse selects transcript text (double-click for a
+  word, triple-click for a line) and copies it when the button is released.
+  Ctrl+X flashes `Copied!`.
 
 ## [0.1.0] - 2026-12-10
 
