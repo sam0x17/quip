@@ -532,14 +532,12 @@ impl Scanner<'_> {
     }
 
     /// The first `dir/command` in the captured `PATH` that is an executable
-    /// regular file. Only absolute entries count: an empty entry, `.` or a
-    /// relative one would let a project shadow a system command.
+    /// regular file, searched in [`absolute_entries`] only.
     fn search_path(&self, command: &str) -> Result<PathBuf, String> {
         let path = self
             .variable("PATH")
             .ok_or("captured environment has no PATH")?;
-        std::env::split_paths(path)
-            .filter(|directory| directory.is_absolute())
+        absolute_entries(path)
             .map(|directory| directory.join(command))
             .find(|candidate| executable_file(candidate))
             .ok_or_else(|| format!("command {command} was not found in this chat's PATH"))
@@ -759,6 +757,14 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
         return Err(too_large());
     }
     Ok(Some(bytes))
+}
+
+/// The directories of a `PATH` value that a bare command is searched in,
+/// in order: the absolute ones. An empty entry, `.` or a relative one names
+/// a folder relative to a working directory and would let a project shadow
+/// a system command.
+fn absolute_entries(path: &OsStr) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path).filter(|directory| directory.is_absolute())
 }
 
 /// Whether `path` leads to a regular file with an execute bit.

@@ -254,17 +254,46 @@ fn a_stdio_server_resolves_its_executable_and_referenced_files() {
     );
 }
 
+/// `target` relative to the test process's working directory, which a
+/// relative `PATH` entry is resolved against.
+fn relative_to_cwd(target: &Path) -> PathBuf {
+    let cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let levels = cwd
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count();
+    let mut relative: PathBuf = std::iter::repeat_n("..", levels).collect();
+    relative.push(target.strip_prefix("/").unwrap());
+    relative
+}
+
+#[test]
+fn only_absolute_path_entries_are_searched() {
+    let entries = |path: &str| {
+        absolute_entries(OsStr::new(path))
+            .map(|directory| directory.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        entries(":.:relative:/usr/bin::../up:./bin:/opt/b/./c:"),
+        ["/usr/bin", "/opt/b/./c"]
+    );
+    assert!(entries("").is_empty());
+    assert!(entries(".:..:bin").is_empty());
+}
+
 #[test]
 fn a_bare_command_is_found_only_in_absolute_path_entries() {
     let mut fixture = Fixture::new();
     let root = fixture.root.clone();
-    executable(&root.join("tool"), SCRIPT);
-    executable(&root.join("relative/tool"), SCRIPT);
+    executable(&root.join("tools/tool"), SCRIPT);
     let system = executable(&fixture.bin.join("tool"), "#!/bin/sh\nexit 1\n");
     fixture.mcp(".quip/mcp.json", json!({ "t": { "command": "tool" } }));
-    // Process substitutes the cwd for empty entries and `.`, which would run
-    // the project's own `tool`.
-    let path = format!(":.:relative:{}", fixture.bin.display());
+    // A relative entry that leads from this process's working directory to
+    // the project's own `tool`, which a search of it would find.
+    let relative = relative_to_cwd(&root.join("tools"));
+    assert!(relative.is_relative() && executable_file(&relative.join("tool")));
+    let path = format!(":.:{}:{}", relative.display(), fixture.bin.display());
     fixture.set("PATH", Some(OsStr::new(&path)));
     let scan = fixture.scan();
     let found = resolved(&scan, "mcp/t");
@@ -274,7 +303,8 @@ fn a_bare_command_is_found_only_in_absolute_path_entries() {
         PathRef::Absolute(system.to_str().unwrap().into())
     );
 
-    fixture.set("PATH", Some(OsStr::new(":.:relative")));
+    let path = format!(":.:{}", relative.display());
+    fixture.set("PATH", Some(OsStr::new(&path)));
     assert_eq!(
         reason(&fixture.scan(), "mcp/t"),
         "command tool was not found in this chat's PATH"
