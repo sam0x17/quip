@@ -2,7 +2,9 @@
 
 use crate::{
     AssistantResponse, CompletionRequest, CompletionStream, OpenAiProvider, Result, TokenCount,
-    catalog::ReasoningLevel, vision::ImageTokenProfile, wire::anthropic::AnthropicProvider,
+    catalog::ReasoningLevel,
+    vision::ImageTokenProfile,
+    wire::{anthropic::AnthropicProvider, responses::ResponsesProvider},
 };
 
 /// The provider behind a route. Each variant drives one wire protocol, so a
@@ -16,6 +18,8 @@ pub enum ModelProvider {
     OpenAiChat(OpenAiProvider),
     /// Claude over the Anthropic Messages API.
     Anthropic(AnthropicProvider),
+    /// A model over the OpenAI Responses API, such as a Codex provider's.
+    Responses(ResponsesProvider),
 }
 
 impl From<OpenAiProvider> for ModelProvider {
@@ -30,14 +34,25 @@ impl From<AnthropicProvider> for ModelProvider {
     }
 }
 
+impl From<ResponsesProvider> for ModelProvider {
+    fn from(provider: ResponsesProvider) -> Self {
+        Self::Responses(provider)
+    }
+}
+
 impl ModelProvider {
     /// The model id messages from this provider carry: the wire id for a
     /// local backend, and the route's internal id, such as
-    /// `claude/claude-opus-5-5`, for Claude when it has one.
+    /// `claude/claude-opus-5-5`, for a hosted model when it has one.
     pub fn model(&self) -> &str {
         match self {
             Self::OpenAiChat(provider) => &provider.profile().model,
             Self::Anthropic(provider) => provider
+                .settings()
+                .id
+                .as_deref()
+                .unwrap_or(provider.model()),
+            Self::Responses(provider) => provider
                 .settings()
                 .id
                 .as_deref()
@@ -50,17 +65,19 @@ impl ModelProvider {
         match self {
             Self::OpenAiChat(provider) => provider.profile().image_tokens,
             Self::Anthropic(provider) => provider.image_tokens(),
+            Self::Responses(provider) => provider.image_tokens(),
         }
     }
 
     /// Whether the executor asks [`Self::count_tokens`] for an exact count
     /// before every request. Never for Claude: its `count_tokens` is a round
     /// trip that the external estimator makes only without a usage anchor
-    /// (EP §5.5, A23), through [`AnthropicProvider::counts_tokens`].
+    /// (EP §5.5, A23), through [`AnthropicProvider::counts_tokens`]. Never
+    /// for the Responses API, which has no counting call in v1.
     pub fn supports_token_counting(&self) -> bool {
         match self {
             Self::OpenAiChat(provider) => provider.supports_token_counting(),
-            Self::Anthropic(_) => false,
+            Self::Anthropic(_) | Self::Responses(_) => false,
         }
     }
 
@@ -70,7 +87,7 @@ impl ModelProvider {
     /// request or none, by [`Self::supports_token_counting`].
     pub fn counts_unanchored(&self) -> bool {
         match self {
-            Self::OpenAiChat(_) => false,
+            Self::OpenAiChat(_) | Self::Responses(_) => false,
             Self::Anthropic(provider) => provider.counts_tokens(),
         }
     }
@@ -80,6 +97,10 @@ impl ModelProvider {
         match self {
             Self::OpenAiChat(provider) => provider.count_tokens(request).await,
             Self::Anthropic(provider) => provider.count_tokens(request).await,
+            Self::Responses(provider) => Err(crate::ModelError::new(
+                crate::ErrorKind::Unsupported,
+                format!("{} has no token counting call", provider.model()),
+            )),
         }
     }
 
@@ -88,13 +109,14 @@ impl ModelProvider {
         match self {
             Self::OpenAiChat(provider) => provider.stream(request).await,
             Self::Anthropic(provider) => provider.stream(request).await.map(CompletionStream::from),
+            Self::Responses(provider) => provider.stream(request).await.map(CompletionStream::from),
         }
     }
 
     pub async fn complete(&self, request: CompletionRequest) -> Result<AssistantResponse> {
         match self {
             Self::OpenAiChat(provider) => provider.complete(request).await,
-            Self::Anthropic(_) => {
+            Self::Anthropic(_) | Self::Responses(_) => {
                 let mut stream = self.stream(request).await?;
                 while stream.next_event().await?.is_some() {}
                 stream.into_result()
@@ -111,18 +133,20 @@ impl ModelProvider {
                 .qwen_reasoning
                 .then_some(ReasoningLevel::Off),
             // Effort is the provider's setting, not a reasoning level.
-            Self::Anthropic(_) => None,
+            Self::Anthropic(_) | Self::Responses(_) => None,
         }
     }
 
     /// The output limit a request sends, given the policy's output reserve
     /// and the request's estimated input tokens, or `None` to send none.
     /// Chat Completions always sends the reserve, so local requests keep
-    /// their bytes; Claude sizes `max_tokens` from the input (EP §5.7).
+    /// their bytes; Claude sizes `max_tokens` from the input (EP §5.7). A
+    /// Responses request sends none, as Codex sends none (EP §5.3.1).
     pub fn request_output_tokens(&self, output_reserve: u64, input_tokens: u64) -> Option<u64> {
         match self {
             Self::OpenAiChat(_) => Some(output_reserve),
             Self::Anthropic(provider) => Some(provider.request_max_tokens(input_tokens)),
+            Self::Responses(_) => None,
         }
     }
 
@@ -131,11 +155,12 @@ impl ModelProvider {
     /// oMLX's cache store does. A private Claude request is identical to any
     /// other (EP §7.1): its prompt cache lives minutes in the API and is not
     /// durable content, and dropping its breakpoints would bill every turn's
-    /// whole prefix at the full input rate.
+    /// whole prefix at the full input rate. A Responses request always
+    /// sends `store: false`, so a private one is identical too.
     pub fn without_cache_store(self) -> Self {
         match self {
             Self::OpenAiChat(provider) => Self::OpenAiChat(provider.without_cache_store()),
-            Self::Anthropic(provider) => Self::Anthropic(provider),
+            hosted @ (Self::Anthropic(_) | Self::Responses(_)) => hosted,
         }
     }
 }

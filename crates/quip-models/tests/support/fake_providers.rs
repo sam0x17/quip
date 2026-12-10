@@ -1,6 +1,8 @@
 //! Loopback fakes for the external providers' wire APIs (EP §11.1).
 //!
-//! [`FakeAnthropic`] is an in-process HTTP/1.1 server on `127.0.0.1:0`. Each
+//! [`FakeAnthropic`] and [`FakeResponses`] are in-process HTTP/1.1 servers on
+//! `127.0.0.1:0`, the same [`FakeServer`] with each API's base URL and
+//! error shape. Each
 //! request takes the next scripted response from a queue: a status, headers,
 //! an optional delay and a body, which is JSON, raw bytes, a server-sent
 //! event stream (chunked, so a stream that is cut off mid-way is an
@@ -17,6 +19,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     net::SocketAddr,
+    ops::Deref,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -189,25 +192,31 @@ impl Scripted {
     }
 }
 
-#[derive(Default)]
 struct State {
     queue: VecDeque<Scripted>,
     requests: Vec<CapturedRequest>,
+    /// The answer to a request with no scripted response.
+    fallback: Value,
 }
 
-/// The Anthropic Messages API fake.
-pub struct FakeAnthropic {
+/// A scripted loopback server.
+pub struct FakeServer {
     address: SocketAddr,
     state: Arc<Mutex<State>>,
     task: JoinHandle<()>,
 }
 
-impl FakeAnthropic {
-    pub async fn start() -> Self {
+impl FakeServer {
+    /// A server whose unscripted requests get a 500 with `fallback`.
+    pub async fn start(fallback: Value) -> Self {
         egress::deny_non_loopback();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            queue: VecDeque::new(),
+            requests: Vec::new(),
+            fallback,
+        }));
         let shared = Arc::clone(&state);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -224,8 +233,8 @@ impl FakeAnthropic {
         }
     }
 
-    /// `http://127.0.0.1:<port>`, a base URL without a trailing slash.
-    pub fn base_url(&self) -> String {
+    /// `http://127.0.0.1:<port>`, without a trailing slash.
+    pub fn origin(&self) -> String {
         format!("http://{}", self.address)
     }
 
@@ -244,9 +253,62 @@ impl FakeAnthropic {
     }
 }
 
-impl Drop for FakeAnthropic {
+impl Drop for FakeServer {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// The Anthropic Messages API fake.
+pub struct FakeAnthropic(FakeServer);
+
+impl FakeAnthropic {
+    pub async fn start() -> Self {
+        Self(
+            FakeServer::start(json!({"type": "error", "error": {
+                "type": "api_error", "message": "the fake has no scripted response"}}))
+            .await,
+        )
+    }
+
+    /// `http://127.0.0.1:<port>`, a base URL without a trailing slash.
+    pub fn base_url(&self) -> String {
+        self.0.origin()
+    }
+}
+
+impl Deref for FakeAnthropic {
+    type Target = FakeServer;
+
+    fn deref(&self) -> &FakeServer {
+        &self.0
+    }
+}
+
+/// The OpenAI Responses API fake. Its base URL ends in `/v1`, as a Codex
+/// provider's does, so requests arrive at `/v1/responses`.
+pub struct FakeResponses(FakeServer);
+
+impl FakeResponses {
+    pub async fn start() -> Self {
+        Self(
+            FakeServer::start(json!({"error": {"type": "server_error", "code": null,
+                "message": "the fake has no scripted response", "param": null}}))
+            .await,
+        )
+    }
+
+    /// `http://127.0.0.1:<port>/v1`.
+    pub fn base_url(&self) -> String {
+        format!("{}/v1", self.0.origin())
+    }
+}
+
+impl Deref for FakeResponses {
+    type Target = FakeServer;
+
+    fn deref(&self) -> &FakeServer {
+        &self.0
     }
 }
 
@@ -260,14 +322,12 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<(
         let response = {
             let mut state = state.lock().unwrap();
             state.requests.push(request);
-            state.queue.pop_front()
+            let fallback = state.fallback.clone();
+            state
+                .queue
+                .pop_front()
+                .unwrap_or_else(|| Scripted::json(500, fallback))
         };
-        let response = response.unwrap_or_else(|| {
-            Scripted::json(
-                500,
-                json!({"type": "error", "error": {"type": "api_error", "message": "the fake has no scripted response"}}),
-            )
-        });
         if !write_response(reader.get_mut(), response).await? {
             return Ok(());
         }
@@ -451,6 +511,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         529 => "Overloaded",
         _ => "Status",
     }
@@ -612,5 +673,165 @@ pub mod anthropic {
                 .collect(),
         )
         .disconnected()
+    }
+}
+
+/// Scripted OpenAI Responses answers, shaped like the API's.
+pub mod responses {
+    use super::{Scripted, SseFrame};
+    use serde_json::{Value, json};
+
+    fn event(data: Value) -> SseFrame {
+        let name = data["type"].as_str().unwrap_or("message").to_owned();
+        SseFrame::event(&name, data)
+    }
+
+    /// `response.created`.
+    pub fn created(model: &str) -> SseFrame {
+        event(json!({"type": "response.created", "response": {
+            "id": "resp_fake", "object": "response", "status": "in_progress", "model": model}}))
+    }
+
+    /// `response.completed` with usage.
+    pub fn completed(model: &str, input: u64, cached: u64, output: u64) -> SseFrame {
+        event(json!({"type": "response.completed", "response": {
+            "id": "resp_fake", "object": "response", "status": "completed", "model": model,
+            "usage": {"input_tokens": input, "input_tokens_details": {"cached_tokens": cached},
+                      "output_tokens": output, "output_tokens_details": {"reasoning_tokens": 0},
+                      "total_tokens": input + output}}}))
+    }
+
+    /// A message item streamed word by word, at `index`.
+    pub fn message(index: u64, text: &str) -> Vec<SseFrame> {
+        let mut frames = vec![event(json!({"type": "response.output_item.added",
+            "output_index": index, "item": {"type": "message", "id": "msg_fake",
+            "role": "assistant", "status": "in_progress", "content": []}}))];
+        for piece in text.split_inclusive(' ') {
+            frames.push(event(
+                json!({"type": "response.output_text.delta", "item_id": "msg_fake",
+                "output_index": index, "content_index": 0, "delta": piece}),
+            ));
+        }
+        frames.push(event(
+            json!({"type": "response.output_item.done", "output_index": index,
+            "item": {"type": "message", "id": "msg_fake", "role": "assistant",
+                     "status": "completed",
+                     "content": [{"type": "output_text", "text": text, "annotations": []}]}}),
+        ));
+        frames
+    }
+
+    /// A reasoning item with one summary part and its encrypted content, at
+    /// `index`.
+    pub fn reasoning(index: u64, id: &str, summary: &str, encrypted: &str) -> Vec<SseFrame> {
+        vec![
+            event(
+                json!({"type": "response.output_item.added", "output_index": index,
+                "item": {"type": "reasoning", "id": id, "summary": []}}),
+            ),
+            event(
+                json!({"type": "response.reasoning_summary_part.added", "item_id": id,
+                "output_index": index, "summary_index": 0,
+                "part": {"type": "summary_text", "text": ""}}),
+            ),
+            event(
+                json!({"type": "response.reasoning_summary_text.delta", "item_id": id,
+                "output_index": index, "summary_index": 0, "delta": summary}),
+            ),
+            event(
+                json!({"type": "response.output_item.done", "output_index": index,
+                "item": {"type": "reasoning", "id": id,
+                         "summary": [{"type": "summary_text", "text": summary}],
+                         "encrypted_content": encrypted}}),
+            ),
+        ]
+    }
+
+    /// A function call whose arguments stream in two halves, at `index`.
+    pub fn function_call(index: u64, call_id: &str, name: &str, arguments: Value) -> Vec<SseFrame> {
+        let arguments = arguments.to_string();
+        let middle = (arguments.len() / 2..arguments.len())
+            .find(|at| arguments.is_char_boundary(*at))
+            .unwrap_or(arguments.len());
+        let mut frames = vec![event(json!({"type": "response.output_item.added",
+            "output_index": index, "item": {"type": "function_call", "id": "fc_fake",
+            "call_id": call_id, "name": name, "arguments": "", "status": "in_progress"}}))];
+        for part in [&arguments[..middle], &arguments[middle..]] {
+            frames.push(event(
+                json!({"type": "response.function_call_arguments.delta",
+                "item_id": "fc_fake", "output_index": index, "delta": part}),
+            ));
+        }
+        frames.push(event(
+            json!({"type": "response.output_item.done", "output_index": index,
+            "item": {"type": "function_call", "id": "fc_fake", "call_id": call_id,
+                     "name": name, "arguments": arguments, "status": "completed"}}),
+        ));
+        frames
+    }
+
+    /// A text-only answer.
+    pub fn text(model: &str, text: &str) -> Scripted {
+        let mut frames = vec![created(model)];
+        frames.extend(message(0, text));
+        frames.push(completed(model, 12, 0, 5));
+        Scripted::sse(frames)
+    }
+
+    /// Reasoning with encrypted content, then text.
+    pub fn reasoning_then_text(
+        model: &str,
+        summary: &str,
+        encrypted: &str,
+        text: &str,
+    ) -> Scripted {
+        let mut frames = vec![created(model)];
+        frames.extend(reasoning(0, "rs_fake", summary, encrypted));
+        frames.extend(message(1, text));
+        frames.push(completed(model, 40, 0, 9));
+        Scripted::sse(frames)
+    }
+
+    /// One function call.
+    pub fn function_call_answer(
+        model: &str,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Scripted {
+        let mut frames = vec![created(model)];
+        frames.extend(function_call(0, call_id, name, arguments));
+        frames.push(completed(model, 30, 0, 7));
+        Scripted::sse(frames)
+    }
+
+    /// A JSON error response, as the API sends for 4xx and 5xx statuses.
+    pub fn error(status: u16, kind: &str, code: Option<&str>, message: &str) -> Scripted {
+        Scripted::json(
+            status,
+            json!({"error": {"type": kind, "code": code, "message": message, "param": null}}),
+        )
+    }
+
+    /// `response.failed` with this error, after `response.created`.
+    pub fn failed(model: &str, code: &str, message: &str) -> Scripted {
+        Scripted::sse(vec![
+            created(model),
+            event(
+                json!({"type": "response.failed", "response": {"id": "resp_fake",
+                "status": "failed", "error": {"code": code, "message": message}}}),
+            ),
+        ])
+    }
+
+    /// `response.incomplete` for `reason`, after some text.
+    pub fn incomplete(model: &str, text: &str, reason: &str) -> Scripted {
+        let mut frames = vec![created(model)];
+        frames.extend(message(0, text));
+        frames.push(event(json!({"type": "response.incomplete", "response": {
+            "id": "resp_fake", "status": "incomplete", "model": model,
+            "incomplete_details": {"reason": reason},
+            "usage": {"input_tokens": 20, "output_tokens": 64}}})));
+        Scripted::sse(frames)
     }
 }

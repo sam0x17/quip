@@ -7,7 +7,7 @@ use crate::{
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
     token_count::{decode_count, decode_llama_count},
-    wire::anthropic::AnthropicStream,
+    wire::{anthropic::AnthropicStream, responses::ResponsesStream},
 };
 use bytes::Bytes;
 use reqwest::{Client, Response, Url};
@@ -468,6 +468,7 @@ pub struct CompletionStream {
 enum StreamInner {
     Chat(Box<ChatStream>),
     Anthropic(Box<AnthropicStream>),
+    Responses(Box<ResponsesStream>),
 }
 
 impl From<ChatStream> for CompletionStream {
@@ -486,11 +487,20 @@ impl From<AnthropicStream> for CompletionStream {
     }
 }
 
+impl From<ResponsesStream> for CompletionStream {
+    fn from(stream: ResponsesStream) -> Self {
+        Self {
+            inner: StreamInner::Responses(Box::new(stream)),
+        }
+    }
+}
+
 impl fmt::Debug for CompletionStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
             StreamInner::Chat(stream) => stream.fmt(f),
             StreamInner::Anthropic(stream) => stream.fmt(f),
+            StreamInner::Responses(stream) => stream.fmt(f),
         }
     }
 }
@@ -500,6 +510,7 @@ impl CompletionStream {
         match &self.inner {
             StreamInner::Chat(stream) => stream.partial(),
             StreamInner::Anthropic(stream) => stream.partial(),
+            StreamInner::Responses(stream) => stream.partial(),
         }
     }
 
@@ -507,6 +518,7 @@ impl CompletionStream {
         match &self.inner {
             StreamInner::Chat(stream) => stream.result(),
             StreamInner::Anthropic(stream) => stream.result(),
+            StreamInner::Responses(stream) => stream.result(),
         }
     }
 
@@ -514,6 +526,7 @@ impl CompletionStream {
         match &self.inner {
             StreamInner::Chat(stream) => stream.failure(),
             StreamInner::Anthropic(stream) => stream.failure(),
+            StreamInner::Responses(stream) => stream.failure(),
         }
     }
 
@@ -521,6 +534,7 @@ impl CompletionStream {
         match self.inner {
             StreamInner::Chat(stream) => stream.into_result(),
             StreamInner::Anthropic(stream) => stream.into_result(),
+            StreamInner::Responses(stream) => stream.into_result(),
         }
     }
 
@@ -528,6 +542,7 @@ impl CompletionStream {
         match &mut self.inner {
             StreamInner::Chat(stream) => stream.cancel(),
             StreamInner::Anthropic(stream) => stream.cancel(),
+            StreamInner::Responses(stream) => stream.cancel(),
         }
     }
 
@@ -538,6 +553,7 @@ impl CompletionStream {
         match &self.inner {
             StreamInner::Chat(_) => false,
             StreamInner::Anthropic(stream) => stream.seals_stripped(),
+            StreamInner::Responses(stream) => stream.seals_stripped(),
         }
     }
 
@@ -545,6 +561,7 @@ impl CompletionStream {
         match &mut self.inner {
             StreamInner::Chat(stream) => stream.next_event().await,
             StreamInner::Anthropic(stream) => stream.next_event().await,
+            StreamInner::Responses(stream) => stream.next_event().await,
         }
     }
 }
