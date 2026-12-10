@@ -878,3 +878,91 @@ async fn a_running_step_is_left_out_and_a_node_bounds_the_export() {
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn a_folder_with_a_long_slug_exports_where_claude_code_can_resume_it() {
+    let fixture = Fixture::new();
+    let long = fixture
+        .work
+        .join("a-folder-name-long-enough-to-matter".repeat(3))
+        .join("and-another-level-of-nesting".repeat(3));
+    fs::create_dir_all(&long).unwrap();
+    let long = fs::canonicalize(long).unwrap();
+    let slug = slug_for(long.to_str().unwrap());
+    assert!(slug.len() > 200);
+    let (daemon, mut client) = fixture.start().await;
+    let chat = chat(&fixture, &mut client).await;
+    let options = ExternalExportOptions {
+        agent: ExternalAgent::ClaudeCode,
+        model: None,
+        codex_provider: None,
+        utc_offset_seconds: 0,
+    };
+    let spawner = ProcessSpawner::new(fixture.root.join("tmp"));
+    let resolve = || {
+        resolve_export_target(&fixture.env(), &options, &long, &fixture.paths, &spawner).unwrap()
+    };
+
+    // Without a directory of Claude Code's own, Quip's directory is used and
+    // the session is resumed by its path.
+    let resolved = resolve();
+    let own = fixture.paths.state.join("interchange/claude-sessions");
+    assert_eq!(
+        resolved.destination,
+        Destination::Claude {
+            dir: own.clone(),
+            fallback: true
+        }
+    );
+    let prepared = bounded(prepare_external_export(
+        &mut client,
+        &resolved,
+        request(chat.session.id, CommandId::new()),
+        false,
+    ))
+    .await
+    .unwrap();
+    let written = bounded(write_external_export(&mut client, &resolved, &prepared))
+        .await
+        .unwrap();
+    assert!(written.path.starts_with(&own));
+    assert_eq!(
+        resume_command(&resolved, &prepared, Some(&written)),
+        [
+            "claude".to_owned(),
+            "--resume".into(),
+            written.path.display().to_string()
+        ]
+    );
+
+    // A hashed directory that already holds a session recorded here is
+    // this folder's.
+    let hashed = fixture
+        .root
+        .join("claude/projects")
+        .join(format!("{}-1a2b3c", &slug[..200]));
+    fs::create_dir_all(&hashed).unwrap();
+    let line = json!({
+        "type": "user",
+        "uuid": "00000000-0000-4000-8000-000000000001",
+        "parentUuid": null,
+        "sessionId": "5b0e8c1e-0000-4000-8000-000000000000",
+        "cwd": long.to_str().unwrap(),
+        "timestamp": "2026-12-01T10:00:00.000Z",
+        "message": {"role": "user", "content": "Earlier work."},
+    });
+    fs::write(
+        hashed.join("5b0e8c1e-0000-4000-8000-000000000000.jsonl"),
+        format!("{line}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve().destination,
+        Destination::Claude {
+            dir: hashed,
+            fallback: false
+        }
+    );
+    drop(client);
+    daemon.stop().await;
+}
