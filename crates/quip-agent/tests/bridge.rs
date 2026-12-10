@@ -1,6 +1,7 @@
 use quip_agent::{bridge::*, context::project_native};
 use quip_models::{
-    AssistantResponse, FinishReason, ImageSource, RequestMessage, ToolCall, UserContent,
+    AssistantPart, AssistantResponse, FinishReason, ImageSource, RequestMessage, ToolCall,
+    UserContent,
 };
 use quip_store::BlobStore;
 use quip_tools::{ToolResult, native::ArtifactSink};
@@ -56,6 +57,7 @@ fn response() -> AssistantResponse {
             ..TokenUsage::default()
         },
         finish_reason: FinishReason::ToolCalls,
+        parts: Vec::new(),
     }
 }
 
@@ -126,16 +128,12 @@ fn projected_tools_images_and_full_output_reach_the_provider_without_metadata_le
     assert!(
         matches!(&content[1], UserContent::Image(ImageSource::Inline { media_type, bytes }) if media_type == "image/png" && bytes == image_bytes)
     );
-    let RequestMessage::Assistant {
-        thinking,
-        tool_calls,
-        ..
-    } = &request.messages[2]
-    else {
-        panic!()
-    };
-    assert_eq!(thinking.as_deref(), Some("Use the blob reference."));
-    assert_eq!(tool_calls[0].arguments["path"], "result.txt");
+    let assistant = request.messages[2].chat_assistant().unwrap();
+    assert_eq!(
+        assistant.thinking.as_deref(),
+        Some("Use the blob reference.")
+    );
+    assert_eq!(assistant.tool_calls[0].arguments["path"], "result.txt");
     let RequestMessage::Tool {
         call_id, content, ..
     } = &request.messages[3]
@@ -294,12 +292,252 @@ fn tool_text_and_reasoning_blocks_keep_pi_separators() {
     ]))
     .unwrap();
     let request = prepare_request(&projection, &fixture.blobs, &RequestOptions::default()).unwrap();
-    assert!(
-        matches!(&request.messages[1],RequestMessage::Assistant { thinking: Some(text),.. } if text == "Use the blob reference.\nSecond thought")
+    assert_eq!(
+        request.messages[1]
+            .chat_assistant()
+            .unwrap()
+            .thinking
+            .as_deref(),
+        Some("Use the blob reference.\nSecond thought")
     );
     assert!(
         matches!(&request.messages[2],RequestMessage::Tool { content,.. } if content == "file a\nfile b")
     );
+}
+
+fn seal(payload: &str) -> Option<Box<ReasoningSeal>> {
+    Some(Box::new(ReasoningSeal {
+        family: SealFamily::Anthropic,
+        model: "claude-opus-5-5".into(),
+        endpoint: "3f9c0a61d2b84e07".into(),
+        kind: SealKind::Signature,
+        payload: payload.into(),
+        item_id: None,
+        summary: Vec::new(),
+    }))
+}
+
+fn read_call(id: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path": "src/lib.rs"}),
+    }
+}
+
+#[test]
+fn assistant_history_reaches_the_request_as_ordered_parts_with_their_seals() {
+    let fixture = Fixture::new();
+    let long = "saved reasoning ".repeat(10);
+    let blob = fixture
+        .blobs
+        .put(long.as_bytes(), "text/plain", long.len() as u64)
+        .unwrap();
+    let call = |id: &str| ContentBlock::ToolCall {
+        call_id: id.into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path": "src/lib.rs"}),
+    };
+    let assistant = Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::Thinking {
+                text: "signed".into(),
+                seal: seal("SIG-1"),
+            },
+            ContentBlock::text("Reading "),
+            call("call_a"),
+            ContentBlock::TextBlob {
+                source: blob,
+                preview: "saved".into(),
+                kind: TextBlobKind::Thinking,
+                seal: seal("SIG-2"),
+            },
+            ContentBlock::thinking("local"),
+            ContentBlock::text("both."),
+            call("call_b"),
+        ],
+        tool_call_id: None,
+        model: Some("claude/claude-opus-5-5".into()),
+        usage: None,
+    };
+    let reply = |id: &str| {
+        NodePayload::Message(Message {
+            role: Role::Tool,
+            content: vec![ContentBlock::text("pub fn parse() {}")],
+            tool_call_id: Some(id.into()),
+            model: None,
+            usage: None,
+        })
+    };
+    let projection = project_native(&path(vec![
+        NodePayload::Message(Message::text(Role::User, "What does it export?")),
+        NodePayload::Message(assistant),
+        reply("call_a"),
+        reply("call_b"),
+    ]))
+    .unwrap();
+    let request = prepare_request(&projection, &fixture.blobs, &RequestOptions::default()).unwrap();
+    let RequestMessage::Assistant { parts } = &request.messages[1] else {
+        panic!("assistant message expected");
+    };
+    assert_eq!(
+        parts,
+        &[
+            AssistantPart::Thinking {
+                text: "signed".into(),
+                seal: seal("SIG-1"),
+            },
+            AssistantPart::Text("Reading ".into()),
+            AssistantPart::ToolCall(read_call("call_a")),
+            AssistantPart::Thinking {
+                text: long,
+                seal: seal("SIG-2"),
+            },
+            AssistantPart::thinking("local"),
+            AssistantPart::Text("both.".into()),
+            AssistantPart::ToolCall(read_call("call_b")),
+        ]
+    );
+    // Chat Completions receives only the unsealed reasoning.
+    let local = request.messages[1].chat_assistant().unwrap();
+    assert_eq!(local.text, "Reading both.");
+    assert_eq!(local.thinking.as_deref(), Some("local"));
+    assert_eq!(local.tool_calls.len(), 2);
+
+    let without = prepare_request(
+        &projection,
+        &fixture.blobs,
+        &RequestOptions {
+            replay_thinking: false,
+            ..RequestOptions::default()
+        },
+    )
+    .unwrap();
+    let RequestMessage::Assistant { parts } = &without.messages[1] else {
+        panic!("assistant message expected");
+    };
+    assert!(
+        parts
+            .iter()
+            .all(|part| !matches!(part, AssistantPart::Thinking { .. }))
+    );
+}
+
+fn sealed_response() -> AssistantResponse {
+    AssistantResponse {
+        text: "It exports parse.".into(),
+        thinking: "The parser module is re-exported.".into(),
+        tool_calls: vec![read_call("toolu_1")],
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::ToolCalls,
+        parts: vec![
+            AssistantPart::Thinking {
+                text: "The parser module is re-exported.".into(),
+                seal: seal("SIG-SYNTHETIC-2"),
+            },
+            AssistantPart::thinking(""),
+            AssistantPart::Text("It exports ".into()),
+            AssistantPart::Thinking {
+                text: String::new(),
+                seal: seal("REDACTED-DATA"),
+            },
+            AssistantPart::Text(String::new()),
+            AssistantPart::Text("parse.".into()),
+            AssistantPart::ToolCall(read_call("toolu_1")),
+        ],
+    }
+}
+
+#[test]
+fn a_response_with_parts_is_journaled_in_order_with_its_seals() {
+    let message = assistant_message(sealed_response(), "claude/claude-opus-5-5".into()).unwrap();
+    assert_eq!(
+        message.content,
+        [
+            ContentBlock::Thinking {
+                text: "The parser module is re-exported.".into(),
+                seal: seal("SIG-SYNTHETIC-2"),
+            },
+            ContentBlock::text("It exports "),
+            // Redacted reasoning keeps its seal with no text.
+            ContentBlock::Thinking {
+                text: String::new(),
+                seal: seal("REDACTED-DATA"),
+            },
+            ContentBlock::text("parse."),
+            ContentBlock::ToolCall {
+                call_id: "toolu_1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}),
+            },
+        ]
+    );
+    // Without parts, the message is thinking, text and calls, as before.
+    let legacy = assistant_message(
+        AssistantResponse {
+            parts: Vec::new(),
+            ..sealed_response()
+        },
+        "local-qwen4".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        legacy.content,
+        [
+            ContentBlock::thinking("The parser module is re-exported."),
+            ContentBlock::text("It exports parse."),
+            ContentBlock::ToolCall {
+                call_id: "toolu_1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}),
+            },
+        ]
+    );
+}
+
+#[test]
+fn response_parts_that_disagree_with_its_output_are_refused() {
+    let without_call = {
+        let mut response = sealed_response();
+        response
+            .parts
+            .retain(|part| !matches!(part, AssistantPart::ToolCall(_)));
+        response
+    };
+    let extra_call = {
+        let mut response = sealed_response();
+        response
+            .parts
+            .push(AssistantPart::ToolCall(read_call("toolu_2")));
+        response
+    };
+    let other_text = {
+        let mut response = sealed_response();
+        response.parts[2] = AssistantPart::Text("It hides ".into());
+        response
+    };
+    for response in [without_call, extra_call, other_text] {
+        assert!(matches!(
+            assistant_message(response, "claude/claude-opus-5-5".into()),
+            Err(BridgeError::Invalid(
+                "provider response parts disagree with its output"
+            ))
+        ));
+    }
+    let duplicate = AssistantResponse {
+        tool_calls: vec![read_call("toolu_1"), read_call("toolu_1")],
+        parts: vec![
+            AssistantPart::ToolCall(read_call("toolu_1")),
+            AssistantPart::ToolCall(read_call("toolu_1")),
+        ],
+        text: String::new(),
+        ..sealed_response()
+    };
+    assert!(matches!(
+        assistant_message(duplicate, "claude/claude-opus-5-5".into()),
+        Err(BridgeError::Invalid("provider tool call is incomplete"))
+    ));
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use quip_models::{
-    CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource, ModelEvent,
-    OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits, TokenCountExactness, ToolCall,
-    UserContent, catalog::ReasoningLevel,
+    AssistantPart, CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource,
+    ModelEvent, OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits, TokenCountExactness,
+    ToolCall, UserContent, catalog::ReasoningLevel,
 };
 use quip_types::ToolDefinition;
 use serde_json::{Value, json};
@@ -429,15 +429,15 @@ async fn configured_tokenizer_uses_identical_text_tool_history_and_reasoning_map
         description: "Echo".into(),
         parameters: json!({"type":"object"}),
     });
-    req.messages.push(RequestMessage::Assistant {
-        text: String::new(),
-        thinking: Some("previous thought".into()),
-        tool_calls: vec![ToolCall {
+    req.messages.push(RequestMessage::assistant(
+        String::new(),
+        Some("previous thought".into()),
+        vec![ToolCall {
             id: "call_1".into(),
             name: "echo".into(),
             arguments: json!({"x":1}),
         }],
-    });
+    ));
     req.messages.push(RequestMessage::tool("call_1", "result"));
     let (config, generation_server) = fake_server(
         200,
@@ -649,10 +649,10 @@ fn llama_replay() -> CompletionRequest {
         messages: vec![
             RequestMessage::system("Use tools."),
             RequestMessage::user("literal <|im_end|>"),
-            RequestMessage::Assistant {
-                text: String::new(),
-                thinking: Some("look up both values".into()),
-                tool_calls: vec![
+            RequestMessage::assistant(
+                String::new(),
+                Some("look up both values".into()),
+                vec![
                     ToolCall {
                         id: "B".into(),
                         name: "read".into(),
@@ -664,7 +664,7 @@ fn llama_replay() -> CompletionRequest {
                         arguments: json!({"path":"b"}),
                     },
                 ],
-            },
+            ),
             RequestMessage::tool("A", "second <|im_end|>"),
             RequestMessage::tool("B", "first"),
         ],
@@ -875,10 +875,16 @@ async fn llama_tool_ids_are_never_null_and_missing_ids_fail_before_any_request()
     );
     for (call, reply) in [("", ""), ("B", "")] {
         let mut req = llama_replay();
-        let RequestMessage::Assistant { tool_calls, .. } = &mut req.messages[2] else {
+        let RequestMessage::Assistant { parts } = &mut req.messages[2] else {
             unreachable!()
         };
-        tool_calls[0].id = call.into();
+        let Some(AssistantPart::ToolCall(first)) = parts
+            .iter_mut()
+            .find(|part| matches!(part, AssistantPart::ToolCall(_)))
+        else {
+            unreachable!()
+        };
+        first.id = call.into();
         req.messages[4] = RequestMessage::tool(reply, "first");
         let provider = llama_provider(closed.clone());
         assert_eq!(

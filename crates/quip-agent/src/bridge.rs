@@ -8,8 +8,8 @@ use crate::{
     context::NativeProjection,
 };
 use quip_models::{
-    AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
-    OpenAiProvider, RequestMessage, ToolCall, UserContent,
+    AssistantPart, AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource,
+    ModelError, OpenAiProvider, RequestMessage, ToolCall, UserContent,
     catalog::ReasoningLevel,
     vision::{self, ImageDimensions},
 };
@@ -101,10 +101,10 @@ pub fn prepare_request(
     }
     for message in &projection.messages {
         let mut text = String::new();
-        let mut thinking = String::new();
         let mut tool_text_seen = false;
         let mut thinking_seen = false;
-        let mut calls = Vec::new();
+        // An assistant message keeps each block in order, with its seal.
+        let mut parts = Vec::new();
         let mut images = Vec::new();
         let mut user_content = Vec::new();
         for block in &message.content {
@@ -112,30 +112,35 @@ pub fn prepare_request(
             match block {
                 ContentBlock::Text { text: value } => {
                     budget.text(value.len())?;
-                    if message.role == Role::User {
-                        user_content.push(UserContent::Text(value.clone()));
-                    } else {
-                        if message.role == Role::Tool {
-                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                    match message.role {
+                        Role::User => user_content.push(UserContent::Text(value.clone())),
+                        Role::Assistant => parts.push(AssistantPart::Text(value.clone())),
+                        Role::Tool | Role::System => {
+                            if message.role == Role::Tool {
+                                join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                            }
+                            text.push_str(value);
                         }
-                        text.push_str(value);
                     }
                 }
-                ContentBlock::Thinking { text: value, .. } => {
+                ContentBlock::Thinking { text: value, seal } => {
                     if message.role != Role::Assistant {
                         return Err(BridgeError::Invalid("reasoning requires an assistant role"));
                     }
                     if options.replay_thinking {
                         budget.text(value.len())?;
-                        join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
-                        thinking.push_str(value);
+                        charge_boundary(&mut thinking_seen, &mut budget)?;
+                        parts.push(AssistantPart::Thinking {
+                            text: value.clone(),
+                            seal: seal.clone(),
+                        });
                     }
                 }
                 ContentBlock::TextBlob {
                     source,
                     preview,
                     kind,
-                    ..
+                    seal,
                 } => {
                     if preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
                         return Err(BridgeError::Limit("text blob preview byte"));
@@ -152,15 +157,22 @@ pub fn prepare_request(
                     }
                     let body = load_text(source, "text/plain", None, blobs, &mut budget)?;
                     if *kind == TextBlobKind::Thinking {
-                        join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
-                        thinking.push_str(&body);
-                    } else if message.role == Role::User {
-                        user_content.push(UserContent::Text(body));
+                        charge_boundary(&mut thinking_seen, &mut budget)?;
+                        parts.push(AssistantPart::Thinking {
+                            text: body,
+                            seal: seal.clone(),
+                        });
                     } else {
-                        if message.role == Role::Tool {
-                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        match message.role {
+                            Role::User => user_content.push(UserContent::Text(body)),
+                            Role::Assistant => parts.push(AssistantPart::Text(body)),
+                            Role::Tool | Role::System => {
+                                if message.role == Role::Tool {
+                                    join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                                }
+                                text.push_str(&body);
+                            }
                         }
-                        text.push_str(&body);
                     }
                 }
                 ContentBlock::Skill {
@@ -206,11 +218,11 @@ pub fn prepare_request(
                     // Bound before cloning the caller's JSON value.
                     charge_json(arguments, &mut budget)?;
                     budget.text(call_id.len().saturating_add(name.len()))?;
-                    calls.push(ToolCall {
+                    parts.push(AssistantPart::ToolCall(ToolCall {
                         id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
-                    });
+                    }));
                 }
                 ContentBlock::Image { source } => {
                     if !matches!(message.role, Role::User | Role::Tool) {
@@ -228,13 +240,15 @@ pub fn prepare_request(
                     description,
                 } => {
                     let reference = resource_text(source, description, &mut budget)?;
-                    if message.role == Role::User {
-                        user_content.push(UserContent::Text(reference));
-                    } else {
-                        if message.role == Role::Tool {
-                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                    match message.role {
+                        Role::User => user_content.push(UserContent::Text(reference)),
+                        Role::Assistant => parts.push(AssistantPart::Text(reference)),
+                        Role::Tool | Role::System => {
+                            if message.role == Role::Tool {
+                                join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                            }
+                            text.push_str(&reference);
                         }
-                        text.push_str(&reference);
                     }
                 }
             }
@@ -248,11 +262,7 @@ pub fn prepare_request(
             Role::User => RequestMessage::User {
                 content: user_content,
             },
-            Role::Assistant => RequestMessage::Assistant {
-                text,
-                thinking: (!thinking.is_empty()).then_some(thinking),
-                tool_calls: calls,
-            },
+            Role::Assistant => RequestMessage::Assistant { parts },
             Role::Tool => {
                 let call_id = message
                     .tool_call_id
@@ -290,6 +300,9 @@ pub fn prepare_request(
 }
 
 /// Only complete provider output can become an executable assistant message.
+/// A response with parts keeps their order and seals; its tool calls and text
+/// must agree with the response's fields, which decide whether the turn
+/// continues.
 pub fn assistant_message(
     response: AssistantResponse,
     model: String,
@@ -312,27 +325,58 @@ pub fn assistant_message(
             "provider returned no answer or tool calls",
         ));
     }
-    let mut call_ids = std::collections::BTreeSet::new();
-    let mut content = Vec::new();
-    if !response.thinking.is_empty() {
-        content.push(ContentBlock::thinking(response.thinking));
-    }
-    if !response.text.is_empty() {
-        content.push(ContentBlock::text(response.text));
-    }
-    for call in response.tool_calls {
-        if call.id.is_empty()
-            || call.name.is_empty()
-            || !call.arguments.is_object()
-            || !call_ids.insert(call.id.clone())
-        {
-            return Err(BridgeError::Invalid("provider tool call is incomplete"));
-        }
-        content.push(ContentBlock::ToolCall {
-            call_id: call.id,
-            name: call.name,
-            arguments: call.arguments,
+    let parts = if response.parts.is_empty() {
+        let mut parts = Vec::with_capacity(response.tool_calls.len() + 2);
+        parts.push(AssistantPart::thinking(response.thinking));
+        parts.push(AssistantPart::Text(response.text));
+        parts.extend(response.tool_calls.into_iter().map(AssistantPart::ToolCall));
+        parts
+    } else {
+        let calls = response.parts.iter().filter_map(|part| match part {
+            AssistantPart::ToolCall(call) => Some(call),
+            _ => None,
         });
+        let text = response
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        if !calls.eq(response.tool_calls.iter()) || text != response.text {
+            return Err(BridgeError::Invalid(
+                "provider response parts disagree with its output",
+            ));
+        }
+        response.parts
+    };
+    let mut call_ids = std::collections::BTreeSet::new();
+    let mut content = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            // Redacted reasoning has no readable text, only its seal.
+            AssistantPart::Thinking { text, seal } if !text.is_empty() || seal.is_some() => {
+                content.push(ContentBlock::Thinking { text, seal });
+            }
+            AssistantPart::Thinking { .. } => {}
+            AssistantPart::Text(text) if !text.is_empty() => content.push(ContentBlock::text(text)),
+            AssistantPart::Text(_) => {}
+            AssistantPart::ToolCall(call) => {
+                if call.id.is_empty()
+                    || call.name.is_empty()
+                    || !call.arguments.is_object()
+                    || !call_ids.insert(call.id.clone())
+                {
+                    return Err(BridgeError::Invalid("provider tool call is incomplete"));
+                }
+                content.push(ContentBlock::ToolCall {
+                    call_id: call.id,
+                    name: call.name,
+                    arguments: call.arguments,
+                });
+            }
+        }
     }
     Ok(Message {
         role: Role::Assistant,
@@ -544,12 +588,21 @@ fn join_boundary(
     seen: &mut bool,
     budget: &mut Budget,
 ) -> Result<(), BridgeError> {
-    if *seen {
-        budget.text(1)?;
+    if charge_boundary(seen, budget)? {
         text.push('\n');
     }
-    *seen = true;
     Ok(())
+}
+
+/// Charge the newline that joins a block to the previous one of its kind, as
+/// Chat Completions sends them. Returns whether one was charged.
+fn charge_boundary(seen: &mut bool, budget: &mut Budget) -> Result<bool, BridgeError> {
+    let joined = *seen;
+    if joined {
+        budget.text(1)?;
+    }
+    *seen = true;
+    Ok(joined)
 }
 impl Budget {
     fn text(&mut self, length: usize) -> Result<(), BridgeError> {

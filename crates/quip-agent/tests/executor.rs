@@ -2189,7 +2189,14 @@ async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
         &RequestOptions::default(),
     )
     .unwrap();
-    assert!(request.messages.iter().any(|message| matches!(message, quip_models::RequestMessage::Assistant { text: replayed, thinking: Some(reasoning), .. } if replayed == &text && reasoning == &thinking)));
+    assert!(
+        request
+            .messages
+            .iter()
+            .filter_map(quip_models::RequestMessage::chat_assistant)
+            .any(|replayed| replayed.text == text
+                && replayed.thinking.as_deref() == Some(thinking.as_str()))
+    );
     let request = quip_agent::bridge::prepare_request(
         &projection,
         &fixture.executor.blobs,
@@ -2199,6 +2206,12 @@ async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
         },
     )
     .unwrap();
-    assert!(request.messages.iter().any(|message| matches!(message, quip_models::RequestMessage::Assistant { text: replayed, thinking: None, .. } if replayed == &text)));
+    assert!(
+        request
+            .messages
+            .iter()
+            .filter_map(quip_models::RequestMessage::chat_assistant)
+            .any(|replayed| replayed.text == text && replayed.thinking.is_none())
+    );
     assert_eq!(server.finish().await.len(), 1);
 }

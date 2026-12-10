@@ -311,6 +311,7 @@ impl Assembler {
             tool_calls: calls,
             usage: self.partial.usage.clone(),
             finish_reason: reason,
+            parts: Vec::new(),
         })
     }
 }

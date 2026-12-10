@@ -1,6 +1,6 @@
 use crate::vision::ImageTokenProfile;
-use quip_types::TokenUsage;
 pub use quip_types::TransientCause;
+use quip_types::{ReasoningSeal, TokenUsage};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +199,35 @@ pub enum FinishReason {
     Other(String),
 }
 
+/// One block of an assistant message, in the order the model produced it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssistantPart {
+    /// Readable reasoning, with the seal its provider returned, if any.
+    Thinking {
+        text: String,
+        seal: Option<Box<ReasoningSeal>>,
+    },
+    Text(String),
+    ToolCall(ToolCall),
+}
+
+impl AssistantPart {
+    pub fn thinking(text: impl Into<String>) -> Self {
+        Self::Thinking {
+            text: text.into(),
+            seal: None,
+        }
+    }
+}
+
+/// The kind of content block a [`ModelEvent::Boundary`] starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Text,
+    Thinking,
+    ToolCall,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelEvent {
     Text(String),
@@ -212,6 +241,12 @@ pub enum ModelEvent {
     Usage(TokenUsage),
     /// A provider finish signal; executable output still requires stream validation.
     Finish(FinishReason),
+    /// A new content block starts. Only a provider whose wire format has
+    /// separate blocks sends it; Chat Completions streams never do.
+    Boundary(BlockKind),
+    /// Seals the thinking block that started last. The payload is opaque and
+    /// is never shown.
+    Seal(Box<ReasoningSeal>),
 }
 
 /// Visible partial output cannot be dispatched as executable assistant tools.
@@ -239,6 +274,12 @@ pub struct AssistantResponse {
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
     pub finish_reason: FinishReason,
+    /// The response's blocks in stream order, with any seals, from a provider
+    /// whose wire format has separate blocks. They hold the same text, thinking
+    /// and tool calls as the fields above, which stay filled. Empty for Chat
+    /// Completions, whose message is its thinking, its text and then its tool
+    /// calls.
+    pub parts: Vec<AssistantPart>,
 }
 
 /// Accuracy of the configured matching tokenizer endpoint's prompt contract.

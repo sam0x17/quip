@@ -278,11 +278,9 @@ fn text_and_thinking_blobs_keep_their_kinds_and_ignore_previews() {
     )]))
     .unwrap();
     let request = prepare_request(&projection, &fixture.blobs, &RequestOptions::default()).unwrap();
-    let RequestMessage::Assistant { text, thinking, .. } = &request.messages[0] else {
-        panic!()
-    };
-    assert_eq!(text, "complete answer");
-    assert_eq!(thinking.as_deref(), Some("private reasoning"));
+    let assistant = request.messages[0].chat_assistant().unwrap();
+    assert_eq!(assistant.text, "complete answer");
+    assert_eq!(assistant.thinking.as_deref(), Some("private reasoning"));
 }
 
 #[test]
@@ -312,8 +310,10 @@ fn disabled_reasoning_does_not_open_a_missing_blob_or_charge_its_full_body() {
         ..RequestOptions::default()
     };
     let request = prepare_request(&projection, &fixture.blobs, &options).unwrap();
-    assert!(
-        matches!(&request.messages[0], RequestMessage::Assistant { text, thinking:None, .. } if text == "answer")
+    let assistant = request.messages[0].chat_assistant().unwrap();
+    assert_eq!(
+        (assistant.text.as_ref(), assistant.thinking),
+        ("answer", None)
     );
     assert!(matches!(
         prepare_request(&projection, &fixture.blobs, &RequestOptions::default()),
