@@ -147,6 +147,11 @@ pub enum Command {
         expected_revision: Revision,
         user_node_id: NodeId,
         message: Message,
+        /// Cancel this paused or interrupted one-off run and start the turn
+        /// in its place, as Pi does after an abort. Refused until the store
+        /// implements it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supersede: Option<RunLease>,
     },
     QueueInput {
         session_id: SessionId,

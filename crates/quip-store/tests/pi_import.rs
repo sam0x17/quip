@@ -454,6 +454,7 @@ fn imported_run_needs_environment_and_can_resume_after_an_unrelated_read_only_re
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "new user turn"),
+        supersede: None,
     });
     store.execute(&begin, 74).unwrap();
     let blocked = store.import_pi(&request(Some(1)), prepared("bb", vec![], None, vec![]), 75);
@@ -594,6 +595,7 @@ fn incompatible_revision_and_forks_from_unvetted_nodes_are_read_only() {
             expected_revision: revision,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "new user turn"),
+            supersede: None,
         });
         assert!(
             matches!(store.execute(&begin, 76), Err(StoreError::Conflict(message)) if message.contains("read-only"))

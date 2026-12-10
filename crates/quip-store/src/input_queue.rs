@@ -301,6 +301,7 @@ mod tests {
                     expected_revision: 0,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, "initial"),
+                    supersede: None,
                 }),
                 2,
             )

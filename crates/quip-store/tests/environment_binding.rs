@@ -1038,3 +1038,57 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
     assert_eq!(references[&fixture.environment].sessions, 1);
     assert_eq!(references[&refreshed].sessions, 1);
 }
+
+#[test]
+fn a_turn_cannot_replace_a_paused_run_yet() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.clone();
+    let CommandResult::Run(run) = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::BeginRun {
+                id: RunId::new(),
+                session_id: root.id,
+                branch_id: root.active_branch,
+            }),
+            2,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected a run");
+    };
+    let CommandResult::Run(paused) = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease: run.lease(),
+                state: RunState::Paused,
+                reason: None,
+            }),
+            3,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected a run");
+    };
+    let before = fixture.store.last_event_sequence().unwrap();
+    let refused = fixture.store.execute(
+        &CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: root.id,
+            branch_id: root.active_branch,
+            expected_revision: 0,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "start over"),
+            supersede: Some(paused.lease()),
+        }),
+        4,
+    );
+    assert!(
+        matches!(refused, Err(StoreError::Invalid(message)) if message.contains("/run-resume"))
+    );
+    assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
+    assert_eq!(fixture.store.get_run(run.id).unwrap(), paused);
+}

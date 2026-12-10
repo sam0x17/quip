@@ -343,7 +343,13 @@ fn apply_with_waiting(
             expected_revision,
             user_node_id,
             message,
+            supersede,
         } => {
+            if supersede.is_some() {
+                return Err(StoreError::Invalid(
+                    "starting a turn in place of a paused one is not supported yet; use /run-resume".into(),
+                ));
+            }
             if message.role != Role::User
                 || message.tool_call_id.is_some()
                 || message.content.iter().any(|block| {

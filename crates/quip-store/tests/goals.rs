@@ -141,6 +141,7 @@ fn begin(session: SessionId, branch: BranchId) -> (CommandRequest, RunLease) {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Continue the goal"),
+        supersede: None,
     });
     (
         request,

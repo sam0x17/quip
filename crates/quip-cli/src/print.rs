@@ -296,6 +296,7 @@ pub(super) async fn prepare_turn(
         expected_revision: branch.context_revision,
         user_node_id: NodeId::new(),
         message,
+        supersede: None,
     }))
 }
 

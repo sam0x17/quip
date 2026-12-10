@@ -368,6 +368,7 @@ fn start_pending(session: Session, branch: Branch, message: Message, draft: Stri
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message,
+            supersede: None,
         }))),
         after: After::Submit { draft },
     }

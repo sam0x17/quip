@@ -73,4 +73,35 @@ fn commands_saved_before_bindings_keep_their_receipts() {
     let receipt = store.execute(&request, 3).unwrap();
     let again: CommandRequest = serde_json::from_value(saved).unwrap();
     assert_eq!(store.replay_command(&again).unwrap(), Some(receipt));
+
+    let saved = json!({
+        "id": CommandId::new(),
+        "command": {
+            "type": "begin_turn",
+            "data": {
+                "id": RunId::new(),
+                "session_id": session,
+                "branch_id": branch,
+                "expected_revision": 1,
+                "user_node_id": NodeId::new(),
+                "message": Message::text(Role::User, "next"),
+            },
+        },
+    });
+    let request: CommandRequest = serde_json::from_value(saved.clone()).unwrap();
+    assert!(matches!(
+        &request.command,
+        Command::BeginTurn {
+            supersede: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        request_hash(&request).unwrap(),
+        previous_hash(&saved["command"])
+    );
+    assert_eq!(serde_json::to_value(&request).unwrap(), saved);
+    let receipt = store.execute(&request, 4).unwrap();
+    let again: CommandRequest = serde_json::from_value(saved).unwrap();
+    assert_eq!(store.replay_command(&again).unwrap(), Some(receipt));
 }

@@ -473,6 +473,7 @@ fn claim(
                     expected_revision: branch.context_revision,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, goal.objective()),
+                    supersede: None,
                 }
             };
             let result = tx.execute_command(&CommandRequest::new(command))?;

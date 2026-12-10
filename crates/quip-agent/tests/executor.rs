@@ -754,6 +754,7 @@ async fn user_shell_context_survives_resume_and_fork_without_private_results() {
                     expected_revision: fork.context_revision,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, "Continue from this fork."),
+                    supersede: None,
                 }),
                 1_004,
             )
