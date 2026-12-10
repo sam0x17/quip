@@ -1488,6 +1488,87 @@ impl InferenceRouter for CeilingRouter {
 }
 
 #[tokio::test]
+async fn a_kept_failed_attempt_names_the_model_its_route_requested() {
+    for cancelled in [false, true] {
+        let reply = if cancelled {
+            Reply {
+                bytes: delta(json!({"content":"Routed partial"}), Value::Null),
+                hold_open: true,
+                status: 200,
+            }
+        } else {
+            // The stream ends without a finish reason or [DONE].
+            Reply {
+                bytes: delta(json!({"content":"Routed partial"}), Value::Null),
+                hold_open: false,
+                status: 200,
+            }
+        };
+        let server = FakeServer::start(vec![reply]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        assert_eq!(fixture.executor.provider.model(), "fixture-qwen");
+        fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            provider: OpenAiProvider::new(
+                server.endpoint.clone(),
+                ProviderProfile::qwen_omlx("routed-qwen"),
+                StreamLimits::default(),
+            )
+            .unwrap()
+            .into(),
+            ceiling: None,
+            estimator: None,
+        }));
+        let cancellation = Cancellation::new();
+        let cancel = async {
+            if cancelled {
+                server.sent.notified().await;
+                cancellation.cancel();
+            }
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                fixture
+                    .executor
+                    .execute(fixture.run.lease(), cancellation.clone()),
+                cancel
+            )
+        })
+        .await
+        .unwrap();
+        let outcome = outcome.unwrap();
+        if cancelled {
+            assert!(matches!(outcome, TurnOutcome::Paused { .. }), "{outcome:?}");
+        } else {
+            assert!(
+                matches!(outcome, TurnOutcome::Blocked { .. }),
+                "{outcome:?}"
+            );
+        }
+        let kept = fixture
+            .history()
+            .into_iter()
+            .filter_map(|node| match node.payload {
+                NodePayload::InterruptedAssistant { model, content, .. } => Some((model, content)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [(model, content)] = kept.as_slice() else {
+            panic!("one kept attempt expected: {kept:?}");
+        };
+        assert_eq!(
+            model.as_deref(),
+            Some("routed-qwen"),
+            "cancelled: {cancelled}"
+        );
+        if !cancelled {
+            assert_eq!(content, &[ContentBlock::text("Routed partial")]);
+        }
+        let requests = server.finish().await;
+        assert_eq!(requests[0]["model"], "routed-qwen");
+    }
+}
+
+#[tokio::test]
 async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
     // About 54K estimated tokens: below the 1M profile's trigger, above the
     // 49,152-token trigger of a 64K chat ceiling.

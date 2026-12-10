@@ -60,14 +60,15 @@ impl Executor {
         Ok(())
     }
 
-    /// Keep a failed or cancelled attempt as non-executable history. Partial
-    /// tool arguments stay in blobs and are never projected. `failure`
-    /// classifies a model failure; a cancellation or engine stop has none.
+    /// Keep a failed or cancelled attempt as non-executable history, named
+    /// with `model`, the model its route requested. Partial tool arguments
+    /// stay in blobs and are never projected. `failure` classifies a model
+    /// failure; a cancellation or engine stop has none.
     pub(super) async fn persist_partial(
         &self,
         lease: RunLease,
         branch: &mut Branch,
-        partial: &PartialResponse,
+        (partial, model): (&PartialResponse, &str),
         reason: &str,
         failure: Option<AttemptFailure>,
     ) -> Result<(), ExecutorError> {
@@ -90,7 +91,7 @@ impl Executor {
         let payload = NodePayload::InterruptedAssistant {
             run_id: lease.run_id,
             content: self.bound_content(content)?,
-            model: Some(self.provider.model().to_owned()),
+            model: Some(model.to_owned()),
             usage: Some(partial.usage.clone()),
             reason: reason.to_owned(),
             partial_response: serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)}),

@@ -158,8 +158,8 @@ pub enum ExecutorError {
 #[derive(Clone)]
 pub struct Executor {
     pub journal: Arc<dyn Journal>,
-    /// Used when there is no router, and to name the model of kept partial
-    /// output.
+    /// Used when there is no router. A route's provider replaces it for
+    /// every request and names the model of the output it keeps.
     pub provider: ModelProvider,
     pub tools: Arc<NativeTools>,
     pub blobs: Arc<BlobStore>,
@@ -735,7 +735,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            partial,
+                            (partial, provider.model()),
                             &error.to_string(),
                             Some(attempt_failure(error, None)),
                         )
@@ -838,8 +838,14 @@ impl Executor {
                         } else {
                             error.to_string()
                         };
-                        self.persist_partial(lease, &mut loaded.branch, &partial, &reason, None)
-                            .await?;
+                        self.persist_partial(
+                            lease,
+                            &mut loaded.branch,
+                            (&partial, provider.model()),
+                            &reason,
+                            None,
+                        )
+                        .await?;
                         return if engine_stopped {
                             self.block(lease, reason).await
                         } else {
@@ -866,7 +872,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            partial,
+                            (partial, provider.model()),
                             &failure.reason,
                             Some(attempt_failure(&failure.error, None)),
                         )
@@ -892,7 +898,7 @@ impl Executor {
                 self.persist_partial(
                     lease,
                     &mut loaded.branch,
-                    partial,
+                    (partial, provider.model()),
                     &failure.reason,
                     Some(attempt_failure(&failure.error, retry_attempt)),
                 )
