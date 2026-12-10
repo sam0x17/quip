@@ -800,11 +800,15 @@ impl Transcript {
             calls.push((call, shape, view.kind(), preview, unknown));
         }
         // Absorption follows Ctrl+T, not a click on one run, so a click on
-        // the thinking of an open row keeps the row together.
+        // the thinking of an open row keeps the row together. Only folded
+        // calls absorb: a box or an agent row keeps Pi's `Thinking...` above
+        // it, so with every switch off nothing is absorbed, as in Pi.
         let absorb = !display.thinking
             && !calls.is_empty()
             && !entry.has_text()
-            && calls.iter().all(|(_, shape, ..)| *shape != Shape::Box);
+            && calls
+                .iter()
+                .all(|(_, shape, ..)| matches!(shape, Shape::Activity | Shape::Change));
         if entry.draws_text(absorb) {
             grouping.push(Piece::Entry {
                 node: entry.id,

@@ -321,7 +321,8 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
         ]
     );
 
-    // Spawns in a run with only hidden thinking between them share a tree.
+    // Hidden thinking between two spawns is Pi's `Thinking...` row, which
+    // ends the run: each spawn is a launch block.
     let mut chat = Chat::default();
     chat.user("Review and test the store.")
         .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
@@ -342,7 +343,16 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
             false,
         );
     let mut transcript = chat.transcript(Appearance::default(), &family.names);
-    assert_eq!(shown(&mut transcript, 120, "⏺"), tree);
+    assert_eq!(
+        shown(&mut transcript, 120, "⏺"),
+        [
+            format!(" ⏺ Reviewer({REVIEW})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+            " Thinking...".to_owned(),
+            format!(" ⏺ Tester({TEST})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+        ]
+    );
 }
 
 /// AR-06: the child's model follows line 2 only when it is not the
@@ -697,6 +707,60 @@ fn failed_agent_calls_are_pi_error_boxes() {
                 .iter()
                 .any(|row| row.contains('⏺'))
         );
+    }
+}
+
+/// Hidden thinking before an agent row keeps Pi's `Thinking...` row: only a
+/// message of folded calls absorbs it (design 3.3, D7), and an agent row is
+/// not folded. With every switch off nothing is absorbed, as in Pi, and
+/// Ctrl+O does not change thinking.
+#[test]
+fn hidden_thinking_before_an_agent_row_keeps_its_label() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    let thinking = |text: &str| ContentBlock::Thinking { text: text.into() };
+    chat.user("Wait, then check.")
+        .assistant(vec![
+            thinking("The tester needs time."),
+            call(
+                "w1",
+                "agent_wait",
+                json!({ "kind": "child", "agent_id": family.tester }),
+            ),
+        ])
+        .result("w1", r#"{"waiting":false,"dependency":{}}"#, false)
+        .assistant(vec![
+            thinking("Check the tree."),
+            call("b1", "bash", json!({ "command": "true" })),
+        ])
+        .result("b1", "", false);
+    let mut custom = Appearance::pi();
+    custom.hide_thinking = true;
+    for (appearance, last) in [(custom, " $ true"), (Appearance::default(), " Ran true")] {
+        let mut transcript = chat.transcript(appearance, &family.names);
+        let rows = shown(&mut transcript, 120, "Thinking...");
+        assert_eq!(
+            rows[..2],
+            [" Thinking...", " ⏺ Wait for Tester"],
+            "{appearance:?}"
+        );
+        let expected: &[&str] = if appearance.collapse == Collapse::none() {
+            &[" Thinking...", last]
+        } else {
+            // The command's message has only a folded call, which absorbs it.
+            &[last]
+        };
+        assert_eq!(rows[2..], *expected, "{appearance:?}");
+        if appearance.collapse == Collapse::none() {
+            let collapsed = text(&mut transcript, 120);
+            transcript.set_visibility(false, true);
+            let thinking = |rows: &[String]| {
+                rows.iter()
+                    .filter(|row| row.as_str() == " Thinking...")
+                    .count()
+            };
+            assert_eq!(thinking(&text(&mut transcript, 120)), thinking(&collapsed));
+        }
     }
 }
 

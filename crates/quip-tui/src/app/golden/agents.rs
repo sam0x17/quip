@@ -462,6 +462,52 @@ fn route_badge_screens_match_their_goldens() {
     goldens.finish("agents-badge-");
 }
 
+/// With every switch off and thinking hidden, each message's hidden
+/// thinking draws Pi's `Thinking...` row, before an agent row as before a
+/// box: nothing is absorbed, as in Pi, and Ctrl+O changes only the boxes.
+#[test]
+fn hidden_thinking_screens_match_their_goldens() {
+    let _palette = TestPalette::Dark.install();
+    let mut goldens = Goldens::new();
+    let family = family();
+    let thinking = |text: &str| ContentBlock::Thinking { text: text.into() };
+    let mut chat = Chat::new(family.main, None, "");
+    chat.user("Wait for the tester, then check the tree.")
+        .assistant(vec![
+            thinking("The tester needs time before anything else."),
+            call(
+                "w1",
+                "agent_wait",
+                json!({ "kind": "child", "agent_id": family.tester }),
+            ),
+        ])
+        .result("w1", r#"{"waiting":false,"dependency":{"kind":"child"}}"#)
+        .assistant(vec![
+            thinking("Now check the tree is clean."),
+            call("b1", "bash", json!({ "command": "git status --short" })),
+        ])
+        .result("b1", "")
+        .assistant(vec![ContentBlock::text(
+            "The tester finished and the tree is clean.",
+        )]);
+    let mut appearance = Appearance::pi();
+    appearance.hide_thinking = true;
+    for (width, height) in SIZES {
+        let mut app = chat.attached(appearance, &family.names);
+        goldens.check("agents-thinking-01-hidden", &mut app, width, height);
+        let rows = transcript_text(&mut app, width);
+        let labels = |rows: &[String]| {
+            rows.iter()
+                .filter(|row| row.as_str() == " Thinking...")
+                .count()
+        };
+        assert_eq!(labels(&rows), 2, "{rows:#?}");
+        control(&mut app, 'o');
+        assert_eq!(labels(&transcript_text(&mut app, width)), 2);
+    }
+    goldens.finish("agents-thinking-");
+}
+
 /// AR-04 for main's kinds, in the root chat and in a child: updates,
 /// results and answers are one row; a question shows ten lines of its body
 /// and Pi's hint; a redirect into the child and the user's own message to

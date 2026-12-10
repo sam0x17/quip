@@ -1,5 +1,5 @@
- ⏺ Surveyor(Survey notes.txt and report the fixture value.)
-   ⎿  Started in the background · /agents to manage
+ Thinking...
+
  ⏺ Wait for Surveyor
  ⏺ Surveyor: Started: reading notes.txt now.
 
