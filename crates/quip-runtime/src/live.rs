@@ -8,6 +8,10 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod wait;
+
+pub(crate) use wait::{WaitEvents, wait_events};
+
 const RETAIN_COMPLETED: usize = 64;
 
 #[derive(Default)]
@@ -79,7 +83,6 @@ impl LivePreviews {
     /// A snapshot the observer drops on lock contention wakes nobody, and the
     /// next one stored does. If the previews' lock is poisoned, the receiver
     /// is already closed.
-    #[cfg_attr(not(test), allow(dead_code))] // The session RPC's WaitEvents waits on it.
     pub fn watch(&self, run: RunId) -> watch::Receiver<u64> {
         let Ok(mut state) = self.0.lock() else {
             return watch::channel(0).1;

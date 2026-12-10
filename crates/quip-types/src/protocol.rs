@@ -564,6 +564,22 @@ pub enum ClientAction {
     GetMailbox {
         session_id: SessionId,
     },
+    // jsonl-rpc: the session RPC's long-poll. Additive, so no protocol bump:
+    // a daemon without it answers `InvalidRequest` with a restart hint.
+    /// This chat's journal events after `after`, with the newest preview of
+    /// the watched run past the watch's cursor. Answers at once when either
+    /// has something new, else waits up to `wait_ms` (at most
+    /// [`MAX_EVENT_WAIT_MS`]) for a commit to the chat or a newer snapshot.
+    /// `limit` bounds the events as [`ClientAction::ReadEvents`] does; 0
+    /// reads only the heads and answers at once. Holds no admission and no
+    /// journal job while it waits.
+    WaitEvents {
+        session_id: SessionId,
+        after: EventSequence,
+        limit: u32,
+        preview: Option<PreviewWatch>,
+        wait_ms: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -640,6 +656,8 @@ pub enum ServerResult {
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),
     Mailbox(MailboxCursor),
+    // jsonl-rpc.
+    EventWait(Box<EventWait>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -658,4 +676,43 @@ pub enum ErrorCode {
     Conflict,
     Busy,
     Internal,
+}
+
+// jsonl-rpc: `ClientAction::WaitEvents`.
+
+/// The longest a [`ClientAction::WaitEvents`] waits, whatever it asks for. It
+/// keeps the answer inside the daemon's 30 s response write limit and 60 s
+/// idle limit.
+pub const MAX_EVENT_WAIT_MS: u32 = 25_000;
+
+/// The run whose preview a [`ClientAction::WaitEvents`] also watches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewWatch {
+    pub run_id: RunId,
+    /// The newest snapshot the client holds, as for
+    /// [`ClientAction::GetTurnPreview`].
+    pub after: Option<PreviewCursor>,
+}
+
+/// An answer to [`ClientAction::WaitEvents`]. The events and both heads come
+/// from one journal read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventWait {
+    /// The chat's events after the request's cursor, oldest first, bounded
+    /// as a [`ClientAction::ReadEvents`] page is.
+    pub events: Vec<JournalEvent>,
+    /// The journal's newest event at the read. Once `events` reaches
+    /// `session_head`, the chat has no other event up to `head`, so the next
+    /// wait may start from `head`.
+    pub head: EventSequence,
+    /// The chat's newest event at the read, or 0 if it has none.
+    pub session_head: EventSequence,
+    /// The watched run's newest snapshot past the watch's cursor. When its
+    /// stream differs from the cursor's, it was taken before the read, so
+    /// every message the executor committed before that stream began is in
+    /// `events` or at or before the request's cursor. Withheld while
+    /// `events` stops short of `session_head`.
+    pub preview: Option<TurnPreview>,
+    /// The wait ran out with nothing new.
+    pub timed_out: bool,
 }

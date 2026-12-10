@@ -7,7 +7,7 @@ use crate::{
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
-    live::LivePreviews,
+    live::{LivePreviews, WaitEvents, wait_events},
     transfer::{Transfer, TransferServices},
 };
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
@@ -626,6 +626,29 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
                 |previews| previews.get(*run_id, after.as_ref()),
             )))
+        } else if let ClientAction::WaitEvents {
+            session_id,
+            after,
+            limit,
+            preview,
+            wait_ms,
+        } = request.action
+        {
+            // The long-poll waits here, off the journal worker, and a client
+            // that hangs up ends it.
+            let request = WaitEvents {
+                session_id,
+                after,
+                limit,
+                preview,
+                wait_ms,
+            };
+            tokio::select! {
+                result = wait_events(journal, previews, request) => {
+                    result.map(|wait| ServerResult::EventWait(Box::new(wait)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
         } else if let ClientAction::ReadBlob {
             reference,
             offset,
@@ -1136,6 +1159,7 @@ fn dispatch(
             ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
         ClientAction::GetTurnPreview { .. }
+        | ClientAction::WaitEvents { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {

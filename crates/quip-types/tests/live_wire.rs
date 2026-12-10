@@ -61,3 +61,71 @@ fn a_preview_from_an_older_daemon_reads_with_zero_offsets() {
         (0, 0, 0)
     );
 }
+
+#[test]
+fn wait_events_and_its_answer_keep_their_wire_shapes() {
+    let session = "018f0000-0000-7000-8000-000000000002";
+    let run = "018f0000-0000-7000-8000-000000000001";
+    let action = ClientAction::WaitEvents {
+        session_id: session.parse().unwrap(),
+        after: 41,
+        limit: 256,
+        preview: Some(PreviewWatch {
+            run_id: run.parse().unwrap(),
+            after: Some(PreviewCursor {
+                stream_id: "stream".into(),
+                revision: 3,
+            }),
+        }),
+        wait_ms: 15_000,
+    };
+    let wire = json!({"type":"wait_events","data":{
+        "session_id":session,"after":41,"limit":256,
+        "preview":{"run_id":run,"after":{"stream_id":"stream","revision":3}},
+        "wait_ms":15000
+    }});
+    assert_eq!(serde_json::to_value(&action).unwrap(), wire);
+    let read: ClientAction = serde_json::from_value(wire).unwrap();
+    assert_eq!(serde_json::to_value(read).unwrap()["data"]["limit"], 256);
+    // A heads-only read without a preview may leave the watch out.
+    let heads: ClientAction = serde_json::from_value(json!({"type":"wait_events","data":{
+        "session_id":session,"after":0,"limit":0,"wait_ms":0
+    }}))
+    .unwrap();
+    assert!(matches!(
+        heads,
+        ClientAction::WaitEvents {
+            limit: 0,
+            preview: None,
+            ..
+        }
+    ));
+
+    let answer = ServerResult::EventWait(Box::new(EventWait {
+        events: Vec::new(),
+        head: 9,
+        session_head: 4,
+        preview: Some(preview(0, 0, 0)),
+        timed_out: false,
+    }));
+    let wire = serde_json::to_value(&answer).unwrap();
+    assert_eq!(wire["type"], "event_wait");
+    assert_eq!(
+        wire["data"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["events", "head", "session_head", "preview", "timed_out"]
+    );
+    let ServerResult::EventWait(read) = serde_json::from_value(wire).unwrap() else {
+        panic!("expected an event wait");
+    };
+    assert_eq!(read.preview, Some(preview(0, 0, 0)));
+    assert_eq!(
+        (read.head, read.session_head, read.timed_out),
+        (9, 4, false)
+    );
+    assert_eq!(MAX_EVENT_WAIT_MS, 25_000);
+}

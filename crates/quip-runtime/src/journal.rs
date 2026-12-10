@@ -47,7 +47,6 @@ impl JournalHandle {
     }
 
     /// See [`CommitBus::watch`].
-    #[cfg_attr(not(test), allow(dead_code))] // The session RPC's WaitEvents subscribes.
     pub(crate) fn watch_commits(&self, session: SessionId) -> watch::Receiver<EventSequence> {
         self.2.watch(session)
     }

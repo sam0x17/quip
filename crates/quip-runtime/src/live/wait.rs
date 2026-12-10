@@ -1,0 +1,144 @@
+//! `WaitEvents`, the session RPC's long-poll: one chat's journal events and
+//! its run's preview, answered as soon as either has something new.
+//!
+//! A wait subscribes to the chat's commit watch and the run's preview watch
+//! before it first reads, so nothing that lands after the read is missed.
+//! It reads the journal only on entry, after a commit to the chat, and when
+//! the preview has moved to a new stream; a snapshot that only grew the
+//! stream the client already follows is answered without a read.
+
+use super::LivePreviews;
+use crate::{execution::store_error, journal::JournalHandle};
+use quip_types::*;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How long a wait may last: what it asks for, up to [`MAX_EVENT_WAIT_MS`].
+pub(crate) fn wait_limit(wait_ms: u32) -> Duration {
+    Duration::from_millis(wait_ms.min(MAX_EVENT_WAIT_MS).into())
+}
+
+/// The fields of [`ClientAction::WaitEvents`].
+pub(crate) struct WaitEvents {
+    pub session_id: SessionId,
+    pub after: EventSequence,
+    pub limit: u32,
+    pub preview: Option<PreviewWatch>,
+    pub wait_ms: u32,
+}
+
+struct Page {
+    events: Vec<JournalEvent>,
+    head: EventSequence,
+    session_head: EventSequence,
+}
+
+/// Answers a [`ClientAction::WaitEvents`] from `journal`, and from
+/// `previews` when the daemon runs turns. The journal and previews are the
+/// connection's: an ephemeral chat's own when it is bound.
+pub(crate) async fn wait_events(
+    journal: &JournalHandle,
+    previews: Option<&LivePreviews>,
+    request: WaitEvents,
+) -> Result<EventWait, ProtocolError> {
+    let WaitEvents {
+        session_id,
+        after,
+        limit,
+        preview,
+        wait_ms,
+    } = request;
+    let deadline = Instant::now() + wait_limit(wait_ms);
+    let watched = preview.as_ref().zip(previews);
+    // Subscribe before the first read, so whatever lands after it wakes us.
+    let mut commits = Some(journal.watch_commits(session_id));
+    let mut snapshots = watched.map(|(watch, previews)| previews.watch(watch.run_id));
+    let mut page = None;
+    let mut committed = false;
+    loop {
+        // Snapshot before reading. The executor commits a stream's message
+        // before the next stream begins, so when this snapshot is of a new
+        // stream, the read that follows holds the message before it.
+        let snapshot =
+            watched.and_then(|(watch, previews)| previews.get(watch.run_id, watch.after.as_ref()));
+        let new_stream = snapshot
+            .as_ref()
+            .zip(watched)
+            .is_some_and(|(snapshot, (watch, _))| {
+                watch
+                    .after
+                    .as_ref()
+                    .is_none_or(|after| after.stream_id != snapshot.stream_id)
+            });
+        if page.is_none() || committed || new_stream {
+            page = Some(read(journal, session_id, after, limit).await?);
+        }
+        let read_events = &page.as_ref().expect("the journal was read above").events;
+        let fresh = !read_events.is_empty() || snapshot.is_some();
+        // With the journal's worker gone, the last read answers.
+        if fresh || limit == 0 || commits.is_none() || Instant::now() >= deadline {
+            let Page {
+                events,
+                head,
+                session_head,
+            } = page.take().expect("the journal was read above");
+            // A preview may run ahead of events this page did not reach.
+            let drained = events
+                .last()
+                .is_none_or(|event| event.sequence >= session_head);
+            return Ok(EventWait {
+                timed_out: !fresh && limit != 0 && commits.is_some(),
+                events,
+                head,
+                session_head,
+                preview: snapshot.filter(|_| drained),
+            });
+        }
+        committed = false;
+        tokio::select! {
+            changed = commits.as_mut().expect("watching commits").changed() => {
+                committed = true;
+                if changed.is_err() {
+                    commits = None;
+                }
+            }
+            changed = async {
+                snapshots.as_mut().expect("watching previews").changed().await
+            }, if snapshots.is_some() => {
+                if changed.is_err() {
+                    snapshots = None;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+}
+
+/// The chat's events after `after` and both heads, in one journal job so no
+/// commit falls between them.
+async fn read(
+    journal: &JournalHandle,
+    session_id: SessionId,
+    after: EventSequence,
+    limit: u32,
+) -> Result<Page, ProtocolError> {
+    journal
+        .call(move |store| {
+            let events = if limit == 0 {
+                Vec::new()
+            } else {
+                store.read_session_events(session_id, after, limit)?
+            };
+            Ok(Page {
+                events,
+                head: store.last_event_sequence()?,
+                session_head: store.session_head(session_id)?,
+            })
+        })
+        .await
+        .map_err(store_error)
+}
+
+#[cfg(test)]
+#[path = "wait_tests.rs"]
+mod tests;

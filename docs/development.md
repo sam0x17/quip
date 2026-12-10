@@ -1003,9 +1003,19 @@ error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
 separately from the daemon's local protocol. Unlike Pi, which repeats any `id`
 and runs the command, it refuses an `id` that is not a string of at most 256
 bytes with an `invalid_request` failure that names the command but has no `id`.
-For that RPC's long-poll, the daemon's journal worker publishes after every job
-which chats the job committed events for, and each ephemeral chat's journal
-publishes its own. Nothing waits on these yet; clients still poll.
+The daemon already serves that RPC's long-poll as the local action
+`WaitEvents`: one chat's journal events after a cursor, with the newest preview
+of a watched run, answered as soon as either has something new and otherwise
+after at most 25 s. It wakes on the chat's own commits, which the journal worker
+publishes after every job (each ephemeral chat's journal publishes its own), and
+on newer preview snapshots. Growth of the stream a client already follows is
+answered without reading the journal. A preview of a new stream is taken before
+the journal read, and any preview is withheld while the page stops short of the
+chat's newest event, so a client that applies events before previews never sees
+a stream before the message committed ahead of it. `limit: 0` reads only the
+heads. The action is additive, so the local protocol version is unchanged; a
+daemon from before it answers with a `quip restart` hint. The TUI, print mode and
+`quip rpc` still poll.
 
 | Print exit code | Meaning |
 | --- | --- |
