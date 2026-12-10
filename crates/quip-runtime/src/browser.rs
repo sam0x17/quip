@@ -1,15 +1,28 @@
-use crate::{Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore};
+use crate::{
+    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
+    mcp::{PANEL_CONNECT_TIMEOUT, view},
+};
 use quip_agent::executor::{BrowserFuture, BrowserTools};
 use quip_tools::{
     ToolError, ToolResult,
-    native::{Cancellation, ToolContext, browser::LightpandaSession},
+    native::{
+        Cancellation, ToolContext,
+        browser::{BrowserError, LIGHTPANDA_TOOL_PREFIX, LightpandaSession},
+    },
 };
-use quip_types::{SessionId, ToolDefinition};
+use quip_types::{
+    McpConnectionState, McpServerRef, McpServerView, McpSessionAction, SessionId, ToolDefinition,
+};
 use serde_json::Value;
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex as SyncMutex},
+    time::Duration,
+};
 use tokio::{
-    sync::{Mutex, OnceCell},
-    task::JoinHandle,
+    sync::Mutex,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 
@@ -26,6 +39,9 @@ pub(crate) struct Browsers {
     shared: Arc<Shared>,
     sessions: HashMap<SessionId, Arc<SessionBrowser>>,
     cleanup: Option<JoinHandle<()>>,
+    /// Catalog checks and browser closes that clients started. A stop
+    /// aborts them.
+    tasks: JoinSet<()>,
 }
 
 struct Shared {
@@ -33,7 +49,39 @@ struct Shared {
     settings: SettingsStore,
     settings_optional: bool,
     agents_from_settings: bool,
-    catalog: OnceCell<Vec<ToolDefinition>>,
+    /// Held while the tool catalog is discovered.
+    discovery: Mutex<()>,
+    catalog: SyncMutex<Catalog>,
+}
+
+/// The daemon's Lightpanda tool catalog, which it discovers once unless a
+/// client reconnects Lightpanda.
+#[derive(Default)]
+struct Catalog {
+    tools: Option<Arc<[ToolDefinition]>>,
+    /// Why the last discovery failed. A success, a reconnect or applying
+    /// the enabled flag clears it.
+    last_error: Option<String>,
+    /// Discoveries running or waiting for one.
+    checking: usize,
+    /// The last check a client started.
+    attempt: u64,
+}
+
+/// Counts a running or waiting discovery while it lives.
+struct Checking(Arc<Shared>);
+
+impl Checking {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.catalog().checking += 1;
+        Self(shared.clone())
+    }
+}
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        self.0.catalog().checking -= 1;
+    }
 }
 
 impl Browsers {
@@ -62,10 +110,12 @@ impl Browsers {
                 settings,
                 settings_optional,
                 agents_from_settings,
-                catalog: OnceCell::new(),
+                discovery: Mutex::new(()),
+                catalog: SyncMutex::default(),
             }),
             sessions: HashMap::new(),
             cleanup: None,
+            tasks: JoinSet::new(),
         })
     }
 
@@ -85,7 +135,118 @@ impl Browsers {
         !self.sessions.is_empty()
     }
 
+    /// Starts what a client's MCP request asks of Lightpanda for one chat.
+    /// A view's connect checks the catalog only and starts no browser for
+    /// the chat; it does not retry a failed check.
+    pub(crate) fn act(&mut self, session: SessionId, action: &McpSessionAction) {
+        if !self.shared.enabled() {
+            if let McpSessionAction::Sync {
+                server: McpServerRef::Lightpanda,
+            } = action
+                && let Some(browser) = self.sessions.get(&session).cloned()
+            {
+                self.tasks.spawn(close(browser));
+            }
+            return;
+        }
+        match action {
+            McpSessionAction::View { connect: true, .. } => {
+                let catalog = self.shared.catalog();
+                let idle = catalog.tools.is_none()
+                    && catalog.checking == 0
+                    && catalog.last_error.is_none();
+                drop(catalog);
+                if idle {
+                    self.check(None);
+                }
+            }
+            McpSessionAction::Reconnect {
+                server: McpServerRef::Lightpanda,
+                expected_attempt,
+            } => {
+                let mut catalog = self.shared.catalog();
+                // A retried request finds the check it started.
+                if expected_attempt.is_some_and(|expected| expected < catalog.attempt) {
+                    return;
+                }
+                catalog.tools = None;
+                catalog.last_error = None;
+                drop(catalog);
+                let browser = self.sessions.get(&session).cloned();
+                self.check(browser);
+            }
+            McpSessionAction::Sync {
+                server: McpServerRef::Lightpanda,
+            } => {
+                let mut catalog = self.shared.catalog();
+                catalog.last_error = None;
+                let idle = catalog.tools.is_none() && catalog.checking == 0;
+                drop(catalog);
+                if idle {
+                    self.check(None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Discovers the catalog in the background for up to the panel's
+    /// connect timeout, after closing the chat's browser when given.
+    fn check(&mut self, browser: Option<Arc<SessionBrowser>>) {
+        let checking = Checking::new(&self.shared);
+        self.shared.catalog().attempt += 1;
+        let shared = self.shared.clone();
+        self.tasks.spawn(async move {
+            let _checking = checking;
+            if let Some(browser) = browser {
+                close(browser).await;
+            }
+            let cancellation = Cancellation::new();
+            if timeout(
+                PANEL_CONNECT_TIMEOUT,
+                Shared::discover(&shared, &cancellation),
+            )
+            .await
+            .is_err()
+            {
+                shared.catalog().last_error = Some(BrowserError::Timeout.to_string());
+            }
+        });
+    }
+
+    /// Lightpanda as a chat's MCP view lists it. `source` is the settings
+    /// file that names it.
+    pub(crate) fn row(&self, source: &str, unavailable: Option<&str>) -> McpServerView {
+        let enabled = self.shared.switched_on();
+        let catalog = self.shared.catalog();
+        let state = view::derive_state(&view::Observed {
+            enabled,
+            unavailable,
+            connecting: catalog.checking > 0,
+            failure: catalog.last_error.as_deref(),
+            connected: catalog.tools.as_ref().map(|_| true),
+        });
+        let tools = match (&state, &catalog.tools) {
+            (McpConnectionState::Connected, Some(tools)) => tools
+                .iter()
+                .map(|tool| {
+                    let name = tool
+                        .name
+                        .strip_prefix(LIGHTPANDA_TOOL_PREFIX)
+                        .unwrap_or(&tool.name);
+                    view::tool(name, &tool.description)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut row = view::lightpanda(&self.shared.config.executable, source, enabled, state);
+        row.attempt = catalog.attempt;
+        row.tools = tools;
+        row
+    }
+
     pub(crate) fn reap_idle(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
         if self
             .cleanup
             .as_ref()
@@ -112,6 +273,7 @@ impl Browsers {
     }
 
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
+        self.tasks.shutdown().await;
         let sessions = std::mem::take(&mut self.sessions);
         let close = tokio::task::spawn_blocking(move || drop(sessions));
         let previous = if let Some(task) = self.cleanup.take() {
@@ -125,6 +287,53 @@ impl Browsers {
 }
 
 impl Shared {
+    fn catalog(&self) -> std::sync::MutexGuard<'_, Catalog> {
+        self.catalog.lock().expect("Lightpanda catalog lock")
+    }
+
+    /// The catalog, discovered unless it is known. A failed discovery is
+    /// recorded; a cancelled one is not.
+    async fn discover(
+        shared: &Arc<Self>,
+        cancellation: &Cancellation,
+    ) -> Option<Arc<[ToolDefinition]>> {
+        let _checking = Checking::new(shared);
+        if let Some(tools) = shared.catalog().tools.clone() {
+            return Some(tools);
+        }
+        let _discovery = shared.discovery.lock().await;
+        if let Some(tools) = shared.catalog().tools.clone() {
+            return Some(tools);
+        }
+        let discovered = async {
+            let mut browser = LightpandaSession::new(&shared.config.executable)?;
+            browser.definitions(cancellation).await.map(Arc::from)
+        }
+        .await;
+        let mut catalog = shared.catalog();
+        match discovered {
+            Ok(tools) => {
+                catalog.tools = Some(Arc::clone(&tools));
+                catalog.last_error = None;
+                Some(tools)
+            }
+            Err(BrowserError::Cancelled) => None,
+            Err(error) => {
+                catalog.last_error = Some(error.to_string());
+                None
+            }
+        }
+    }
+
+    /// The saved `lightpanda` flag, without the agents' browser permission.
+    fn switched_on(&self) -> bool {
+        match self.settings.load() {
+            Ok(snapshot) => snapshot.settings.lightpanda,
+            Err(SettingsError::Missing) => self.settings_optional,
+            Err(_) => false,
+        }
+    }
+
     fn enabled(&self) -> bool {
         match self.settings.load() {
             Ok(snapshot) => {
@@ -153,16 +362,13 @@ impl BrowserTools for SessionBrowser {
             }
             let discovered = timeout(
                 DISCOVERY_TIMEOUT,
-                self.shared.catalog.get_or_try_init(|| async {
-                    let mut browser = LightpandaSession::new(&self.shared.config.executable)?;
-                    browser.definitions(cancellation).await.map(<[_]>::to_vec)
-                }),
+                Shared::discover(&self.shared, cancellation),
             );
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Vec::new(),
                 catalog = discovered => match catalog {
-                    Ok(Ok(catalog)) if self.shared.enabled() => catalog.clone(),
+                    Ok(Some(catalog)) if self.shared.enabled() => catalog.to_vec(),
                     _ => Vec::new(),
                 }
             }
@@ -209,6 +415,14 @@ impl BrowserTools for SessionBrowser {
                 Err(error) => refusal(error.to_string()),
             }
         })
+    }
+}
+
+/// Closes a chat's browser, after any call it is answering.
+async fn close(browser: Arc<SessionBrowser>) {
+    let open = browser.browser.lock().await.take();
+    if let Some(open) = open {
+        let _ = tokio::task::spawn_blocking(move || drop(open)).await;
     }
 }
 

@@ -255,6 +255,14 @@ browser and removes its temporary profile. Set `lightpanda_idle_timeout_seconds`
 to change the default of 60 seconds. A request already dispatched when you
 disable Lightpanda can finish within its original deadline.
 
+A chat's MCP view (below) lists Lightpanda after the configured servers. A
+view that connects checks the daemon's tool catalog in the background and
+starts no browser for the chat. Reconnecting Lightpanda closes the chat's
+browser and checks the catalog again. A failed check stays until a reconnect,
+applying the saved flag or a successful check clears it. When the settings
+name an executable but the daemon started without one, the row asks you to
+restart the daemon.
+
 ### Configured MCP servers
 
 Set up a named server in the global settings file. Stdio uses an absolute

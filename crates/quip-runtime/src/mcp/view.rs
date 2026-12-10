@@ -8,8 +8,10 @@ use crate::{
 };
 use quip_types::{
     ErrorCode, MAX_MCP_TOOL_DESCRIPTION_BYTES, MAX_MCP_VIEW_BYTES, McpConnectionState,
-    McpSessionView, McpToolView, ProtocolError, ServerResult, Session, SessionId,
+    McpServerRef, McpServerScope, McpServerView, McpSessionView, McpToolView, ProtocolError,
+    ServerResult, Session, SessionId,
 };
+use std::path::Path;
 
 /// Why a daemon started without an inference endpoint lists no servers.
 pub(crate) const NO_ENDPOINT: &str =
@@ -20,6 +22,8 @@ pub(crate) const CHILD: &str = "MCP servers are available only to unrestricted r
 pub(crate) const RESTRICTED: &str = "MCP servers need full agent permissions in Quip settings.";
 /// Why a chat that would be the 129th to use MCP servers cannot connect yet.
 pub(crate) const TOO_MANY_CHATS: &str = "too many chats are using MCP servers; retry shortly";
+/// Why Lightpanda named in settings has no row the daemon can use.
+pub(crate) const RESTART_FOR_LIGHTPANDA: &str = "Restart the Quip daemon to start Lightpanda.";
 /// The longest target, error or notice a view carries, in bytes.
 pub(crate) const MAX_TEXT_BYTES: usize = 4096;
 
@@ -169,6 +173,30 @@ pub(crate) fn redact_url(url: &str) -> String {
         redacted.push_str(fragment);
     }
     redacted
+}
+
+/// Lightpanda's row, without its attempt and tools. It runs `<executable>
+/// mcp` and is set up in the global settings.
+pub(crate) fn lightpanda(
+    executable: &Path,
+    source: &str,
+    enabled: bool,
+    state: McpConnectionState,
+) -> McpServerView {
+    McpServerView {
+        server: McpServerRef::Lightpanda,
+        name: "lightpanda".into(),
+        scope: McpServerScope::Global,
+        source: source.to_owned(),
+        override_source: None,
+        transport: None,
+        target: cut(&format!("{} mcp", executable.display()), MAX_TEXT_BYTES),
+        enabled,
+        state,
+        attempt: 0,
+        tools: Vec::new(),
+        tools_omitted: 0,
+    }
 }
 
 /// A tool as a view lists it: the server's own name and the first line of

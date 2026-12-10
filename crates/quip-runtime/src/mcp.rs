@@ -19,7 +19,8 @@
 pub(crate) mod view;
 
 use crate::{
-    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, settings::McpServerSettings,
+    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, browser::Browsers,
+    settings::McpServerSettings,
 };
 use quip_agent::executor::{ExternalToolFuture, ExternalTools};
 use quip_tools::{
@@ -52,7 +53,7 @@ use tokio::{
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a connect started from the `/mcp` manager may take.
-const PANEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PANEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OPEN_SERVERS: usize = 64;
 const MAX_TRACKED_CHATS: usize = 128;
@@ -494,18 +495,30 @@ impl McpServers {
 
     /// Applies a client's request for one chat and returns the chat's view
     /// afterwards. Only a chat with full access connects, and the view never
-    /// waits for a server's lock.
+    /// waits for a server's lock. `browsers` is the daemon's Lightpanda, if
+    /// it started with one.
     pub(crate) fn control(
         &mut self,
         session: SessionId,
         action: &McpSessionAction,
         access: &Access,
+        browsers: Option<&mut Browsers>,
     ) -> McpSessionView {
         let mut notices = Vec::new();
-        let servers = load_servers(&self.settings).unwrap_or_else(|error| {
-            notices.push(view::cut(&format!("config: {error}"), view::MAX_TEXT_BYTES));
-            ServerSettings::new()
-        });
+        let (servers, lightpanda) = match self.settings.load() {
+            Ok(snapshot) => (
+                snapshot.settings.mcp.servers,
+                snapshot
+                    .settings
+                    .lightpanda_executable
+                    .map(|executable| (executable, snapshot.settings.lightpanda)),
+            ),
+            Err(SettingsError::Missing) => (ServerSettings::new(), None),
+            Err(error) => {
+                notices.push(view::cut(&format!("config: {error}"), view::MAX_TEXT_BYTES));
+                (ServerSettings::new(), None)
+            }
+        };
         let (restriction, unavailable) = match access {
             Access::Restricted(reason) => (Some(reason.clone()), Some(reason.as_str())),
             Access::Full {
@@ -518,10 +531,38 @@ impl McpServers {
             ),
         };
         let chat = self.chats.get(&session).cloned();
-        let rows = servers
+        let mut rows: Vec<_> = servers
             .iter()
             .map(|(name, settings)| self.row(chat.as_deref(), name, settings, unavailable))
             .collect();
+        match browsers {
+            Some(browsers) => {
+                if matches!(access, Access::Full { .. }) {
+                    browsers.act(session, action);
+                }
+                rows.push(browsers.row(&self.settings_path, restriction.as_deref()));
+            }
+            // Settings name an executable the daemon did not start with.
+            None => {
+                if let Some((executable, enabled)) = lightpanda {
+                    let state = view::derive_state(&view::Observed {
+                        enabled,
+                        unavailable: Some(
+                            restriction
+                                .as_deref()
+                                .unwrap_or(view::RESTART_FOR_LIGHTPANDA),
+                        ),
+                        ..view::Observed::default()
+                    });
+                    rows.push(view::lightpanda(
+                        &executable,
+                        &self.settings_path,
+                        enabled,
+                        state,
+                    ));
+                }
+            }
+        }
         let mut view = McpSessionView {
             session_id: session,
             settings_path: self.settings_path.clone(),

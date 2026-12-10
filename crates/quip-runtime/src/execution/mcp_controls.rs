@@ -44,7 +44,9 @@ impl Supervisor {
         // Unknown and deleted chats get the journal-only daemon's refusals.
         let session = view::chat(journal, session_id, ephemeral.is_some()).await?;
         let access = self.mcp_access(session, ephemeral);
-        Ok(self.mcp.control(session_id, action, &access))
+        Ok(self
+            .mcp
+            .control(session_id, action, &access, self.browsers.as_mut()))
     }
 
     /// Only unrestricted root chats use MCP servers. Agent permissions are

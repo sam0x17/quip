@@ -566,7 +566,7 @@ impl Fixture {
 
     fn control(&mut self, session: SessionId, action: McpSessionAction) -> McpSessionView {
         let access = self.access(false);
-        self.servers.control(session, &action, &access)
+        self.servers.control(session, &action, &access, None)
     }
 
     /// Polls the view until no row is connecting.
@@ -944,6 +944,7 @@ async fn restricted_chats_connect_nothing_and_ephemeral_failures_keep_no_text() 
         session,
         &CONNECT,
         &Access::Restricted(view::RESTRICTED.into()),
+        None,
     );
     assert_eq!(view.restriction.as_deref(), Some(view::RESTRICTED));
     assert_eq!(
@@ -955,7 +956,7 @@ async fn restricted_chats_connect_nothing_and_ephemeral_failures_keep_no_text() 
     assert!(!fixture.servers.has_chats());
 
     let access = fixture.access(true);
-    fixture.servers.control(session, &CONNECT, &access);
+    fixture.servers.control(session, &CONNECT, &access, None);
     let view = fixture.settled(session).await;
     assert_eq!(
         row(&view, "notes").state,
