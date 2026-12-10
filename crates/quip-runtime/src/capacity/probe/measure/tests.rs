@@ -691,6 +691,7 @@ fn request(run_id: &str, target: CapacityTarget) -> ProbeRequest {
         wait: Duration::from_secs(5),
         target,
         host_facts: facts(platform),
+        cancel: ProbeCancel::new(),
     }
 }
 
@@ -700,18 +701,19 @@ struct Run {
     progress: Vec<ProbeProgress>,
 }
 
-/// Run one probe, collecting every progress update.
+/// Run one probe, collecting every progress update, cancelled through
+/// `cancel` when given.
 async fn probe_run(
     state: &Path,
     production: Production,
-    request: ProbeRequest,
+    mut request: ProbeRequest,
     measurement: &mut impl Measurement,
     cancel: Option<ProbeCancel>,
 ) -> Run {
-    let mut controller = ProbeController::new(state, production);
     if let Some(cancel) = cancel {
-        controller = controller.with_cancel(cancel);
+        request.cancel = cancel;
     }
+    let mut controller = ProbeController::new(state, production);
     let mut updates = controller.progress();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let collector = {
@@ -1636,7 +1638,8 @@ async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
         let (_root, state) = self::state();
         write_receipt(&state, &previous).unwrap();
         let mut controller = ProbeController::new(&state, Production::default());
-        let cancel = controller.cancel_handle();
+        let late = request("cancel-late", target.clone());
+        let cancel = late.cancel.clone();
         let mut updates = controller.progress();
         let watcher = tokio::spawn(async move {
             while updates.changed().await.is_ok() {
@@ -1650,13 +1653,7 @@ async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
             InstancePolicy::Automatic { max: 1 },
             false,
         );
-        let outcome = controller
-            .run(
-                request("cancel-late", target.clone()),
-                &mut probe.measurement,
-            )
-            .await
-            .unwrap();
+        let outcome = controller.run(late, &mut probe.measurement).await.unwrap();
         watcher.abort();
         assert_eq!(
             outcome.phase,
@@ -1669,6 +1666,57 @@ async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
             Some(previous.clone())
         );
     }
+}
+
+/// Each run has its own cancel, so a cancelled run leaves the next one on
+/// the same controller cancellable, and a cancel from an earlier run never
+/// reaches it.
+#[tokio::test]
+async fn every_run_on_a_controller_is_cancelled_through_its_own_request() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let first = request("first", target.clone());
+    let mut controller = ProbeController::new(
+        &state,
+        Production {
+            cancel_in_drain: Some(first.cancel.clone()),
+            ..Production::default()
+        },
+    );
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let outcome = controller.run(first, &mut probe.measurement).await.unwrap();
+    assert_eq!(outcome.phase, ProbePhase::Cancelled);
+
+    // The drain hangs until the second run's own cancel arrives.
+    controller.host_mut().cancel_in_drain = None;
+    controller.host_mut().hang_drain = true;
+    let mut second = request("second", target.clone());
+    second.wait = Duration::from_secs(30);
+    let cancel = second.cancel.clone();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let outcome = controller
+        .run(second, &mut probe.measurement)
+        .await
+        .unwrap();
+    canceller.await.unwrap();
+    assert_eq!(outcome.phase, ProbePhase::Cancelled, "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // A third run is not cancelled by the second run's cancel.
+    controller.host_mut().hang_drain = false;
+    let outcome = controller
+        .run(request("third", target.clone()), &mut probe.measurement)
+        .await
+        .unwrap();
+    assert_eq!(outcome.phase, ProbePhase::Applied, "{outcome:?}");
 }
 
 #[tokio::test]

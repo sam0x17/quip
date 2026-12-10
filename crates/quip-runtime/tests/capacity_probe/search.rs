@@ -15,9 +15,9 @@ use quip_runtime::{
         plan::QWEN4_MAC_INSTANCE_ESTIMATE,
         probe::{
             Clock, EngineSpec, MacMeasurement, MacProbeInputs, MacSample, ManualClock, OracleError,
-            ProbeController, ProbeEngines, ProbeHost, ProbeMode, ProbeOutcome, ProbeRequest,
-            ProbeSampler, ProbeTrigger, ProductionError, RecallSession, Sampler, StartedEngine,
-            Watched, mac_probe_budget,
+            ProbeCancel, ProbeController, ProbeEngines, ProbeHost, ProbeMode, ProbeOutcome,
+            ProbeRequest, ProbeSampler, ProbeTrigger, ProductionError, RecallSession, Sampler,
+            StartedEngine, Watched, mac_probe_budget,
             sample::Neighbor,
             search::{step_down, step_up},
         },
@@ -214,6 +214,7 @@ async fn probe(
                 wait: Duration::from_secs(5),
                 target: target(),
                 host_facts: vec![HostFact::new("os", "macos")],
+                cancel: ProbeCancel::new(),
             },
             &mut measurement,
         )

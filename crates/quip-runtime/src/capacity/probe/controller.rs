@@ -72,6 +72,10 @@ pub struct ProbeRequest {
     pub target: CapacityTarget,
     /// The facts the profile's host fingerprint digests.
     pub host_facts: Vec<HostFact>,
+    /// This run's cancel. The daemon makes one for each request and keeps
+    /// a clone for whatever may cancel the run, such as `quip probe
+    /// --cancel` or a lifecycle stop.
+    pub cancel: ProbeCancel,
 }
 
 /// A run's progress, as status shows it.
@@ -110,7 +114,6 @@ pub enum ProbeStartError {
 pub struct ProbeController<H> {
     state_dir: PathBuf,
     host: H,
-    cancel: ProbeCancel,
     progress: watch::Sender<ProbeProgress>,
 }
 
@@ -149,16 +152,8 @@ impl<H: ProbeHost> ProbeController<H> {
         Self {
             state_dir: state_dir.into(),
             host,
-            cancel: ProbeCancel::new(),
             progress: watch::channel(ProbeProgress::default()).0,
         }
-    }
-
-    /// Use `cancel` for the runs, such as one the daemon's command handler
-    /// holds.
-    pub fn with_cancel(mut self, cancel: ProbeCancel) -> Self {
-        self.cancel = cancel;
-        self
     }
 
     pub fn into_host(self) -> H {
@@ -171,11 +166,6 @@ impl<H: ProbeHost> ProbeController<H> {
 
     pub fn host_mut(&mut self) -> &mut H {
         &mut self.host
-    }
-
-    /// The cancel of the run in progress or the next one.
-    pub fn cancel_handle(&self) -> ProbeCancel {
-        self.cancel.clone()
     }
 
     pub fn progress(&self) -> watch::Receiver<ProbeProgress> {
@@ -196,10 +186,11 @@ impl<H: ProbeHost> ProbeController<H> {
         write_probe_run(&self.state_dir, run)
     }
 
-    /// Run one probe with `measurement`. The run is refused while another
-    /// run's record is unfinished. Once recorded as pending it always ends
-    /// with an outcome: production is relaunched whenever it was stopped,
-    /// with the previous receipt unless the new one applied.
+    /// Run one probe with `measurement`, cancelled by the request's
+    /// `cancel`. The run is refused while another run's record is
+    /// unfinished. Once recorded as pending it always ends with an outcome:
+    /// production is relaunched whenever it was stopped, with the previous
+    /// receipt unless the new one applied.
     pub async fn run<M: Measurement>(
         &mut self,
         request: ProbeRequest,
@@ -210,9 +201,7 @@ impl<H: ProbeHost> ProbeController<H> {
         if let Some(existing) = existing.as_ref().filter(|run| run.is_active()) {
             return Err(ProbeStartError::AlreadyRunning(existing.run_id.clone()));
         }
-        if self.cancel.is_cancelled() {
-            self.cancel = ProbeCancel::new();
-        }
+        let cancel = request.cancel.clone();
         let now = crate::now_ms();
         let reusable = existing
             .and_then(|run| run.measurements)
@@ -240,7 +229,6 @@ impl<H: ProbeHost> ProbeController<H> {
         let mut outcome = Ended::new(&run.run_id);
 
         // Pending: the drain barrier.
-        let cancel = self.cancel.clone();
         let drained = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
@@ -288,7 +276,7 @@ impl<H: ProbeHost> ProbeController<H> {
                 ));
             }
         }
-        if self.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Ok(self
                 .finish(&mut run, ProbePhase::Cancelled, outcome.detail("cancelled"))
                 .await);
@@ -311,7 +299,7 @@ impl<H: ProbeHost> ProbeController<H> {
                 run_id: &request.run_id,
                 trigger: request.trigger,
                 profile,
-                cancel: self.cancel.clone(),
+                cancel: cancel.clone(),
                 reusable,
                 recorder: &mut recorder,
             };
@@ -337,7 +325,7 @@ impl<H: ProbeHost> ProbeController<H> {
                     .await);
             }
         };
-        if self.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Ok(self
                 .finish(&mut run, ProbePhase::Cancelled, outcome.detail("cancelled"))
                 .await);
@@ -373,7 +361,7 @@ impl<H: ProbeHost> ProbeController<H> {
                     .await);
             }
         }
-        if self.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Ok(self
                 .finish(&mut run, ProbePhase::Cancelled, outcome.detail("cancelled"))
                 .await);
@@ -420,7 +408,7 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await);
         }
         tokio::task::yield_now().await;
-        if self.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             let detail = self.restore_previous(&run, &receipt, "cancelled");
             return Ok(self
                 .finish(&mut run, ProbePhase::Cancelled, outcome.detail(detail))
