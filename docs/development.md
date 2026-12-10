@@ -204,8 +204,13 @@ the newest valid saved revision whose other settings are in effect.
 `restart_pending` lists saved paths that differ from `structural` and need a
 restart: only `next_daemon_start` paths, so a permission or other live change
 saved since the daemon started never makes it look out of date. If the saved
-file becomes invalid or is removed, the daemon keeps its last valid settings
-and reports the error, which names keys but never values.
+file becomes invalid or is removed, the daemon keeps its last valid
+`system_prompt` and `[skills]` and reports the error, which names keys but
+never values.
+`[agents]`, the `lightpanda` switch, `[mcp]` and `[extensions]` are read on
+their own. A removed file means their defaults: full access, the switch on,
+and no MCP servers or extensions. An invalid one follows
+[Problems in settings.toml](#problems-in-settingstoml).
 
 `settings apply` asks the running daemon to read the saved file and reports the
 same `applied` state. It exits 0 when the saved settings are in effect, 3 when
@@ -1076,9 +1081,9 @@ Current limits:
   background jobs use protocol 4, and those from before turns held for
   unreadable settings use protocol 5; this build uses protocol 6. A protocol
   3, 4 or 5 daemon answers every request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to run `quip
-  restart`. Only daemons from before protocol 3 close the connection on a
-  request they cannot read; the client reports that with the same hint. A
+  included, with a version mismatch, which the client reports with a hint to
+  run `quip restart`. Only daemons from before protocol 3 close the connection
+  on a request they cannot read; the client reports that with the same hint. A
   terminal still open from an older build gets a mismatch from an updated
   daemon; open it again. Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,

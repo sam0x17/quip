@@ -762,6 +762,7 @@ impl Worker {
     /// `/agents`: each direct agent with its state, why it is paused,
     /// whether it is answering mail, unread mail each way and open
     /// questions between it and this chat.
+    ///
     /// `ceiling` is the agent permissions in the settings, when the
     /// terminal could read them: each child's row shows what it can use
     /// now, its cap within them.
