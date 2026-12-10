@@ -267,6 +267,17 @@ save that also changes a setting the service restarts for, such as the model,
 is refused as a whole while chats or goals run, permissions included. Save a
 permission change on its own to apply it at once.
 
+A call the permissions do not allow is refused before it starts, so it never
+needs reconciliation, even after a crash. The model reads what was refused and
+why: the agent permissions in settings, with how you turn the tool back on;
+the limits a parent gave a sub-agent; or a research workspace. When more than
+one applies, it names the one a settings change cannot lift: the workspace,
+then the parent's limits. MCP and extension tools need full permissions.
+Redirecting a sub-agent with `agent_send` can restart one that finished, so
+it needs sub-agents to be allowed, as `agent_follow_up` does; other messages
+are unaffected. The call's result records the refused capability and its
+source under `permission_denied`.
+
 Each turn reloads the skills its chat loaded whose files changed. A turn whose
 permissions allow no file reads offers no `load_skill` and reads no skill file:
 it keeps the loaded skills as they are, except one that skill discovery no
