@@ -1,9 +1,14 @@
-//! Facts for drawing a tool call without its arguments or output, which
-//! native tools record in their results.
+//! Facts for drawing a tool call without its arguments or output. Native
+//! tools record them and the journal summarizes them for clients.
 
+use crate::{ToolInvocationId, ToolState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The most call IDs one `GetToolSummaries` request may name.
+pub const MAX_TOOL_SUMMARY_IDS: usize = 256;
+/// Summaries past this serialized size are returned in `more` instead.
+pub const MAX_TOOL_SUMMARY_BYTES: usize = 64 * 1024;
 /// A larger `display` object is dropped when structured content moves to a blob.
 pub const MAX_TOOL_DISPLAY_BYTES: usize = 512;
 
@@ -114,6 +119,37 @@ impl DiffCounter {
     }
 }
 
+/// What a client needs to draw one tool call, without its arguments or output.
+/// A fact the journal does not have is `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSummary {
+    pub call_id: String,
+    pub tool_id: ToolInvocationId,
+    pub name: String,
+    pub state: ToolState,
+    /// Absent until the call has an outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    /// The state is `OutcomeUnknown`, or the outcome reports `outcome_unknown`.
+    #[serde(default)]
+    pub uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Wall time of a shell command, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<u64>,
+    /// [`ToolDisplay::lines`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffStat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<bool>,
+    /// The journal keeps this edit's patch, inline or in a blob.
+    #[serde(default)]
+    pub has_patch: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +199,40 @@ mod tests {
         assert_eq!(
             ToolDisplay::from_value(&json!(null)),
             ToolDisplay::default()
+        );
+    }
+
+    #[test]
+    fn summaries_leave_out_facts_they_do_not_have() {
+        let summary = ToolSummary {
+            call_id: "call".into(),
+            tool_id: ToolInvocationId::new(),
+            name: "read".into(),
+            state: ToolState::Started,
+            is_error: None,
+            uncertain: false,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+        };
+        let encoded = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            encoded.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "call_id",
+                "tool_id",
+                "name",
+                "state",
+                "uncertain",
+                "has_patch"
+            ]
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolSummary>(encoded).unwrap(),
+            summary
         );
     }
 }

@@ -535,6 +535,13 @@ pub enum ClientAction {
         after: Option<ToolInvocationId>,
         limit: u32,
     },
+    /// Display facts for up to [`MAX_TOOL_SUMMARY_IDS`] of a chat's tool
+    /// calls, without their arguments or output. Unknown IDs are left out.
+    /// A daemon too old for this request answers `InvalidRequest`.
+    GetToolSummaries {
+        session_id: SessionId,
+        call_ids: Vec<String>,
+    },
     ReadBranch {
         branch_id: BranchId,
         before: Option<NodeId>,
@@ -636,6 +643,12 @@ pub enum ServerResult {
     Runs(Vec<Run>),
     Tool(ToolInvocation),
     Tools(Vec<ToolInvocation>),
+    /// `more` lists requested IDs left out to keep the summaries within
+    /// [`MAX_TOOL_SUMMARY_BYTES`]; ask for them again.
+    ToolSummaries {
+        summaries: Vec<ToolSummary>,
+        more: Vec<String>,
+    },
     Nodes(Vec<ConversationNode>),
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),

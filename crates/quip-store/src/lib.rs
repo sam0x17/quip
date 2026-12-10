@@ -20,6 +20,7 @@ mod pi_import;
 mod schema;
 mod session_stats;
 mod session_tree;
+mod tool_summaries;
 mod transfer;
 mod user_shell;
 

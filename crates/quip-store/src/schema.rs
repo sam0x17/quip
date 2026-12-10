@@ -261,11 +261,15 @@ fn open_base(
     };
     // Additive indexes also apply to existing v1 databases. Their ordering lets
     // cursor queries stop at the page byte limit without sorting record payloads.
+    // Tool summaries look calls up by chat; a chat's tools since a time are a
+    // range of its UUIDv7 IDs.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS runs_session_id ON runs(session_id, id);
          CREATE INDEX IF NOT EXISTS runs_executing_id ON runs(id)
              WHERE state IN ('running','waiting');
-         CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);",
+         CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);
+         CREATE INDEX IF NOT EXISTS tools_session_call ON tools(session_id, call_id);
+         CREATE INDEX IF NOT EXISTS tools_session_id ON tools(session_id, id);",
     )?;
     Ok((tx, version))
 }

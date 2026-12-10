@@ -38,6 +38,8 @@ mod live;
 mod mcp;
 #[path = "turn_execution/resources.rs"]
 mod resources;
+#[path = "turn_execution/tool_summaries.rs"]
+mod tool_summaries;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)

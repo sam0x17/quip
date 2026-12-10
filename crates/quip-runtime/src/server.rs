@@ -15,12 +15,13 @@ use base64::Engine;
 use quip_store::{BlobStore, Store};
 use quip_types::*;
 use std::{
+    collections::VecDeque,
     future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
     pin::Pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -40,6 +41,32 @@ type EngineChange = Pin<
             > + Send,
     >,
 >;
+
+/// Tool summary requests one connection may make in a second. More are
+/// answered `Busy`, and the client asks again on a later refresh.
+const TOOL_SUMMARY_REQUESTS_PER_SECOND: usize = 4;
+
+/// The times of a connection's recent requests of one kind.
+#[derive(Default)]
+struct RecentRequests(VecDeque<Instant>);
+
+impl RecentRequests {
+    /// Admit a request unless `limit` were admitted in the second before `now`.
+    fn admit(&mut self, now: Instant, limit: usize) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(1))
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= limit {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
 
 struct SocketFile {
     path: PathBuf,
@@ -452,6 +479,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     }
     let mut bound: Option<Arc<EphemeralChat>> = None;
     let mut transfer = Transfer::default();
+    let mut tool_summaries = RecentRequests::default();
     let mut stream = BufReader::new(stream);
     loop {
         let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
@@ -513,6 +541,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if matches!(request.action, ClientAction::GetToolSummaries { .. })
+            && !tool_summaries.admit(Instant::now(), TOOL_SUMMARY_REQUESTS_PER_SECOND)
+        {
+            Err(protocol(
+                ErrorCode::Busy,
+                "tool summaries are limited to 4 requests a second on one connection",
+            ))
         } else if let ClientAction::SessionTransfer(action) = request.action {
             // Transfers always address the persistent journal, even from a
             // connection bound to an ephemeral chat.
@@ -1128,6 +1163,13 @@ fn dispatch(
             after,
             limit,
         } => ServerResult::Tools(store.list_run_tools(run_id, after, limit)?),
+        ClientAction::GetToolSummaries {
+            session_id,
+            call_ids,
+        } => {
+            let (summaries, more) = store.tool_summaries(session_id, &call_ids)?;
+            ServerResult::ToolSummaries { summaries, more }
+        }
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
         ClientAction::ListSessionPage { before, limit } => {
             ServerResult::Sessions(store.list_sessions_page(before, limit)?)

@@ -171,3 +171,21 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     assert_eq!(admission.pending(), 0);
     assert!(admission.enter().is_err());
 }
+
+#[test]
+fn recent_requests_admit_a_limit_within_any_second() {
+    let start = Instant::now();
+    let mut recent = RecentRequests::default();
+    let at = |millis| start + Duration::from_millis(millis);
+    for millis in [0, 100, 200, 300] {
+        assert!(recent.admit(at(millis), 4));
+    }
+    assert!(!recent.admit(at(999), 4));
+    // Each earlier request stops counting one second after it was admitted.
+    assert!(recent.admit(at(1000), 4));
+    assert!(!recent.admit(at(1099), 4));
+    assert!(recent.admit(at(1100), 4));
+    // The requests at 200 and 300 have expired by 1300.
+    assert!(recent.admit(at(1300), 4) && recent.admit(at(1300), 4));
+    assert!(!recent.admit(at(1300), 4));
+}

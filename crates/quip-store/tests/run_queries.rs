@@ -438,7 +438,8 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
     drop(store);
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP INDEX runs_session_id; DROP INDEX runs_executing_id; DROP INDEX tools_run_id;",
+        "DROP INDEX runs_session_id; DROP INDEX runs_executing_id; DROP INDEX tools_run_id;
+         DROP INDEX tools_session_call; DROP INDEX tools_session_id;",
     )
     .unwrap();
     drop(db);
@@ -448,14 +449,23 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
         store.list_runs(Some(session.id), None, 1).unwrap(),
         std::slice::from_ref(&run)
     );
-    assert_eq!(store.list_run_tools(run.id, None, 1).unwrap(), [tool]);
+    assert_eq!(
+        store.list_run_tools(run.id, None, 1).unwrap(),
+        std::slice::from_ref(&tool)
+    );
     assert_eq!(store.list_executing_runs(None, 1).unwrap(), [run]);
+    let (summaries, _) = store
+        .tool_summaries(session.id, std::slice::from_ref(&tool.call_id))
+        .unwrap();
+    assert_eq!(summaries[0].tool_id, tool.id);
     let db = Connection::open(&path).unwrap();
     for sql in [
         "EXPLAIN QUERY PLAN SELECT record FROM runs WHERE id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM runs INDEXED BY runs_session_id WHERE session_id = '' AND id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM runs INDEXED BY runs_executing_id WHERE state IN ('running','waiting') AND id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM tools INDEXED BY tools_run_id WHERE run_id = '' AND id > '' ORDER BY id LIMIT 1000",
+        "EXPLAIN QUERY PLAN SELECT record FROM tools INDEXED BY tools_session_call WHERE session_id = '' AND call_id = '' ORDER BY rowid DESC LIMIT 1",
+        "EXPLAIN QUERY PLAN SELECT record FROM tools INDEXED BY tools_session_id WHERE session_id = '' AND id > '' ORDER BY id LIMIT 1000",
     ] {
         let plan = db
             .prepare(sql)
