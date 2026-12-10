@@ -723,8 +723,13 @@ back a daemon that has accepted a goal.
 
 The terminal client displays the transcript, current model progress, run state,
 and input editor. Live previews are temporary snapshots; saved messages replace
-them when committed. Oversized saved text shows a bounded preview and its blob
-reference. Full text remains stored for model replay and print output.
+them when committed. Once a run is executing a tool, or has completed, paused
+or blocked, the saved message holds the preview's text, thinking and calls, so
+the preview draws none of them; it draws only the running call, and only when
+the transcript window lacks that call. Calls are matched by their durable ID,
+which the preview carries from that phase on. Oversized saved text shows a
+bounded preview and its blob reference. Full text remains stored for model
+replay and print output.
 
 | Control | Behavior |
 | --- | --- |
@@ -1209,8 +1214,9 @@ scenario below. They use the dark palette at 120x40 and 80x24 and at a tall
 size for the long screens, and the fallback palette at 120x40. The test also
 checks that the pending, success, custom message and user message backgrounds
 appear on given screens, so the goldens cannot lose them unnoticed. They record
-the transcript as it is before the transcript-ui work, including a running tool
-call shown twice while its message is still the preview. The walk sends the
+the transcript as it was before the transcript-ui work, except for the Pi
+parity fixes: a running tool call shows once, and an edit shows its diff. The
+walk sends the
 edit's display facts with each history page and answers the patch the terminal
 asks for, so the edit shows its diff.
 

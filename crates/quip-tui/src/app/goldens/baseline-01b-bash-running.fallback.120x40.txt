@@ -1,3 +1,9 @@
+ -23     return "value 8"
+ +26     return "value eight"
+  24
+  25 def handler_9(request):
+  26     return "value 9"
+  27
      ...
 
 
@@ -17,12 +23,6 @@
  - Note 9: the fixture records line 9.
  - Note 10: the fixture records line 10.
  ... (15 more lines, ctrl+o to expand)
-
-
- I will edit, write, run the build, then delegate.
-
-
- $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
 
 
  I will edit, write, run the build, then delegate.

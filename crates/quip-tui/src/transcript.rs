@@ -297,6 +297,15 @@ impl Transcript {
         edits
     }
 
+    /// Whether the window holds the call `call_id`, settled or not.
+    pub(crate) fn shows_call(&self, call_id: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.sections.iter().any(|section| {
+                matches!(&section.kind, Kind::Tool(ToolPreview { id: Some(id), .. }) if id == call_id)
+            })
+        })
+    }
+
     pub(crate) fn assistant_preview_rows(
         &self,
         text: &str,

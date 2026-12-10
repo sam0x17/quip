@@ -30,6 +30,7 @@ const PROJECT: &str = "/work/fixture/project";
 const OBJECTIVE: &str = "Survey notes.txt and report the fixture value.";
 const BUILD: &str = "cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'";
 /// The root's edit of `src/app.py`, and the patch the edit tool recorded.
+const BUILD_CALL: &str = "call_01a25f00-cda3-71dc-a7a5-94098fcd2ba7";
 const EDIT_CALL: &str = "call_01a25f00-ccdf-7167-a7c3-ca38c77776a7";
 const EDIT_TOOL: &str = "01a25f00-ccdf-7167-a7c3-ca38c77776a8";
 const EDIT_PATCH: &str = "--- a/src/app.py\n+++ b/src/app.py\n@@ -4,8 +4,11 @@\n def handler_2(request):\n     return \"value 2\"\n \n def handler_3(request):\n+    \"\"\"Return the third value, now validated.\"\"\"\n+    if request is None:\n+        raise ValueError(\"missing request\")\n     return \"value 3\"\n \n def handler_4(request):\n     return \"value 4\"\n@@ -19,9 +22,9 @@\n def handler_7(request):\n     return \"value 7\"\n \n def handler_8(request):\n-    return \"value 8\"\n+    return \"value eight\"\n \n def handler_9(request):\n     return \"value 9\"\n \n";
@@ -335,8 +336,9 @@ fn walk(palette: TestPalette, fullscreen: bool, visit: impl FnMut(Visit<'_>, &mu
     walk.attach(&root, &[]);
     walk.check("01-startup");
 
-    // The build call is held while the message that made it is still the
-    // streaming preview, so the call shows twice (P4).
+    // The build call is held. The executor's preview keeps the committed
+    // message's thinking and the running call under its durable ID; the
+    // committed message already draws both, so they show once (P4).
     let running = run(&root, RunState::Running);
     walk.update(Update::Run(Some(running.clone())));
     walk.history(&root, &fixture.root[..7]);
@@ -350,7 +352,7 @@ fn walk(palette: TestPalette, fullscreen: bool, visit: impl FnMut(Visit<'_>, &mu
         thinking: "I will edit, write, run the build, then delegate.".into(),
         tools: vec![PreviewToolCall {
             index: 0,
-            call_id: "call_bash".into(),
+            call_id: BUILD_CALL.into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": BUILD }).to_string(),
         }],

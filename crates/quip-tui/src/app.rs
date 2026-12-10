@@ -4313,4 +4313,77 @@ mod tests {
         }));
         assert!(app.preview.is_none());
     }
+
+    #[test]
+    fn a_preview_draws_nothing_its_committed_message_already_shows() {
+        let (mut app, mut terminal) = fullscreen_chat(1, 60, 20);
+        let run = running(&app);
+        app.run = Some(run.clone());
+        let mut node = message(&app, Role::Assistant, "");
+        let NodePayload::Message(request) = &mut node.payload else {
+            unreachable!()
+        };
+        request.content = vec![
+            ContentBlock::Thinking {
+                text: "Plan the build.".into(),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_build".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "make build"}),
+            },
+        ];
+        app.transcript.append(&node);
+        let call = |call_id: &str, command: &str| PreviewToolCall {
+            index: 0,
+            call_id: call_id.into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+        };
+        let mut preview = TurnPreview {
+            lease: run.lease(),
+            stream_id: "live".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: "Streaming reply".into(),
+            thinking: "Plan the build.".into(),
+            tools: vec![call("backend-1", "make build")],
+            usage: TokenUsage::default(),
+            truncated: false,
+        };
+        let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {
+            redraw(app, terminal);
+            screen(terminal)
+                .iter()
+                .filter(|row| row.contains(text))
+                .count()
+        };
+        // While the model streams, the preview is the only copy of its text
+        // and its calls.
+        app.preview = Some(preview.clone());
+        assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 1);
+        assert_eq!(count(&mut app, &mut terminal, "$ make build"), 2);
+        // From `ExecutingTool` on, the committed message holds them.
+        for phase in [
+            TurnPhase::ExecutingTool,
+            TurnPhase::Completed,
+            TurnPhase::Paused,
+            TurnPhase::Blocked,
+        ] {
+            preview.phase = phase;
+            preview.tools = vec![
+                call("call_build", "make build"),
+                call("call_next", "make next"),
+            ];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "Thinking"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+            assert_eq!(count(&mut app, &mut terminal, "$ make next"), 0);
+            // A running call the window lacks is drawn from the preview.
+            preview.tools = vec![call("call_paged", "make paged")];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "$ make paged"), 1);
+        }
+    }
 }

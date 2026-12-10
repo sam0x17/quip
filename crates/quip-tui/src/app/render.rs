@@ -615,6 +615,29 @@ impl App {
             return (Vec::new(), None);
         };
         let mut lines = Vec::new();
+        // From `ExecutingTool` on, the committed message holds the text,
+        // thinking and calls, and the executor keeps only the running call
+        // in the preview, under its durable ID (P4).
+        let committed = matches!(
+            preview.phase,
+            TurnPhase::ExecutingTool
+                | TurnPhase::Completed
+                | TurnPhase::Paused
+                | TurnPhase::Blocked
+        );
+        if committed {
+            if let Some(tool) = preview
+                .tools
+                .first()
+                .filter(|tool| !self.transcript.shows_call(&tool.call_id))
+            {
+                lines.extend(
+                    self.transcript
+                        .tool_preview_rows(&tool.name, &tool.arguments, width),
+                );
+            }
+            return (lines, None);
+        }
         if preview.truncated {
             lines.push(Line::styled(
                 " [Earlier stream content omitted from preview; saved output follows when complete.]",
