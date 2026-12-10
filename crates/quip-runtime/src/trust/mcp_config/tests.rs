@@ -224,20 +224,125 @@ fn field_types_are_checked_as_pi_checks_them() {
 }
 
 #[test]
-fn a_disabled_entry_is_left_out() {
+fn a_disabled_entry_is_left_out_only_when_it_is_otherwise_valid() {
     assert_eq!(
         one(json!({ "command": "x", "enabled": false })),
         Definition::Disabled
     );
-    // Even when it would otherwise be invalid.
     assert_eq!(
-        one(json!({ "url": "https://example.com/", "headers": {}, "enabled": false })),
+        one(json!({ "url": "https://example.com/", "enabled": false })),
         Definition::Disabled
     );
     assert!(matches!(
         one(json!({ "command": "x", "enabled": true })),
         Definition::Stdio(_)
     ));
+    // Pi validates a disabled entry like any other and reports its mistakes.
+    for (entry, reason) in [
+        (
+            json!({ "command": "x", "enabled": false, "timeout": -1 }),
+            "timeout must be a positive number of seconds",
+        ),
+        (
+            json!({ "command": "x", "enabled": false, "args": "nope" }),
+            "args must be an array of strings",
+        ),
+        (
+            json!({ "url": "https://example.com/", "headers": {}, "enabled": false }),
+            "define authenticated servers in ~/.quip/settings.toml",
+        ),
+        (
+            json!({ "command": "x", "enabled": false, "env": { "T": "!cmd" } }),
+            "command-valued settings are not supported",
+        ),
+    ] {
+        assert_eq!(invalid(entry.clone()), reason, "{entry}");
+    }
+    // The name is checked before anything else.
+    let parsed = parsed(json!({ "mcpServers": {
+        "bad name": { "command": "x", "enabled": false },
+    }}));
+    assert_eq!(
+        parsed.servers,
+        [Server {
+            name: "bad name".into(),
+            definition: Definition::Invalid {
+                kind: ResourceKind::McpStdio,
+                reason: NAME_REASON.into(),
+            },
+        }]
+    );
+    // Notes are for entries in use.
+    let notes =
+        parse(br#"{"mcpServers": {"s": {"command": "x", "enabled": false, "timeout": 5}}}"#)
+            .unwrap()
+            .notes;
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn checks_run_in_pis_order_before_quips_own() {
+    for (entry, reason) in [
+        // The shared fields, in Pi's order.
+        (
+            json!({ "command": "x", "enabled": 1, "protocol": "x", "timeout": 0 }),
+            "enabled must be a boolean",
+        ),
+        (
+            json!({ "command": "x", "protocol": "x", "description": 1 }),
+            "protocol must be \"auto\" or \"2026-07-28\"",
+        ),
+        (
+            json!({ "command": "x", "description": 1, "timeout": 0 }),
+            "description must be a string",
+        ),
+        // SSE before credentials and before the transport's fields.
+        (
+            json!({ "type": "sse", "url": "ftp://x", "headers": {} }),
+            "legacy SSE transport is not supported; use the streamable HTTP URL",
+        ),
+        // The shared fields before SSE.
+        (
+            json!({ "type": "sse", "url": "https://x", "timeout": 0 }),
+            "timeout must be a positive number of seconds",
+        ),
+        // Pi's URL check before credentials and Quip's HTTPS rule.
+        (
+            json!({ "url": "ftp://example.com/", "headers": {} }),
+            "url must be an http or https URL",
+        ),
+        (
+            json!({ "url": "http://example.com/", "oauth": {} }),
+            "url must use https unless it names a loopback address",
+        ),
+        // Pi's stdio checks before Quip's.
+        (
+            json!({ "command": "", "args": [1], "headers": {} }),
+            "args must be an array of strings",
+        ),
+        (
+            json!({ "command": "x", "env": { "T": "!cmd" }, "auth": {} }),
+            "command-valued settings are not supported",
+        ),
+        // An unknown type before the transport's fields.
+        (
+            json!({ "type": "ws", "command": "x", "args": [1] }),
+            "type must be \"stdio\", \"http\", or \"streamable-http\"",
+        ),
+    ] {
+        assert_eq!(invalid(entry.clone()), reason, "{entry}");
+    }
+    // The name comes before the shape of the entry.
+    let parsed = parsed(json!({ "mcpServers": { "bad name": "x", "good": "x" } }));
+    let reasons: Vec<_> = parsed
+        .servers
+        .iter()
+        .map(|server| match &server.definition {
+            Definition::Invalid { reason, .. } => reason.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(reasons, [NAME_REASON, "must be an object"]);
 }
 
 #[test]

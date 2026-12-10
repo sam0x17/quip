@@ -1,8 +1,8 @@
 //! Project MCP server definitions in the `mcpServers` format that Pi, Claude
 //! and Cursor share. Checks follow Pi 1.8.0's `validateMcpServerConfig` in
-//! its order, with Quip's narrower rules for project files: no credentials,
-//! no command-valued settings, no overrides of global servers, and a 60 s
-//! call timeout.
+//! its order, and Quip's narrower rules for project files come after them:
+//! no credentials, no command-valued settings, no overrides of global
+//! servers, and a 60 s call timeout.
 
 use super::ResourceKind;
 use quip_tools::native::mcp::McpSession;
@@ -42,8 +42,9 @@ pub(super) struct Server {
 /// What a file says about one server.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Definition {
-    /// `"enabled": false`: left out of the manifest, but it still hides a
-    /// `.pi/mcp.json` server of the same name.
+    /// `"enabled": false` on an entry that is otherwise valid: left out of
+    /// the manifest, but it still hides a `.pi/mcp.json` server of the same
+    /// name.
     Disabled,
     /// An entry that can never start, with the reason. `kind` follows its
     /// `url`, so a broken HTTP entry still reads as one.
@@ -122,79 +123,97 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, String> {
 }
 
 /// One `mcpServers` entry, or `None` for an override of a global server,
-/// which this design does not support.
+/// which this design does not support. `"enabled": false` leaves out only
+/// an entry that would otherwise be valid, so a disabled entry with a
+/// mistake is reported, as Pi reports it.
 fn server(name: &str, raw: &Value, notes: &mut Vec<String>) -> Option<Definition> {
     let kind = if raw.get("url").is_some_and(Value::is_string) {
         ResourceKind::McpHttp
     } else {
         ResourceKind::McpStdio
     };
-    let invalid = |reason: &str| {
-        Some(Definition::Invalid {
-            kind,
-            reason: reason.to_owned(),
-        })
-    };
-    let Value::Object(entry) = raw else {
-        return invalid("must be an object");
-    };
-    if ["command", "url", "type"]
-        .iter()
-        .all(|field| !entry.contains_key(*field))
-    {
+    // Pi's readConfigFile takes a project entry without `command`, `url` or
+    // `type` for an override before it validates anything else.
+    if raw.as_object().is_some_and(|entry| {
+        ["command", "url", "type"]
+            .iter()
+            .all(|field| !entry.contains_key(*field))
+    }) {
         notes.push(format!(
             "server {name:?}: project overrides of global servers are not supported; the global server is unchanged"
         ));
         return None;
     }
-    match entry.get("enabled") {
-        None | Some(Value::Bool(true)) => {}
-        Some(Value::Bool(false)) => return Some(Definition::Disabled),
-        Some(_) => return invalid("enabled must be a boolean"),
+    let definition = match definition(name, raw) {
+        Ok(definition) => definition,
+        Err(reason) => {
+            return Some(Definition::Invalid {
+                kind,
+                reason: reason.to_owned(),
+            });
+        }
+    };
+    if raw.get("enabled") == Some(&Value::Bool(false)) {
+        return Some(Definition::Disabled);
     }
+    if let Value::Object(entry) = raw {
+        ignored_fields(name, entry, notes);
+    }
+    Some(definition)
+}
+
+/// Pi's `validateMcpServerConfig` checks in its order: the name, an object,
+/// the fields both transports share, SSE, then the transport's own fields.
+/// Each transport's own checks end with Quip's rules for project files, and
+/// credentials, which Pi accepts in a project file, are refused last.
+fn definition(name: &str, raw: &Value) -> Result<Definition, &'static str> {
     if McpSession::check_name(name).is_err() {
-        return invalid(NAME_REASON);
+        return Err(NAME_REASON);
     }
-    if let Err(reason) = base_fields(entry) {
-        return invalid(reason);
-    }
-    if ["headers", "auth", "oauth"]
-        .iter()
-        .any(|field| entry.contains_key(*field))
-    {
-        return invalid(CREDENTIALS_REASON);
-    }
+    let Value::Object(entry) = raw else {
+        return Err("must be an object");
+    };
+    base_fields(entry)?;
     let transport = match entry.get("type") {
         None => None,
         Some(Value::String(transport)) if transport == "sse" => {
-            return invalid("legacy SSE transport is not supported; use the streamable HTTP URL");
+            return Err("legacy SSE transport is not supported; use the streamable HTTP URL");
         }
         Some(Value::String(transport))
             if ["stdio", "http", "streamable-http"].contains(&transport.as_str()) =>
         {
             Some(transport.as_str())
         }
-        Some(_) => return invalid(TYPE_REASON),
+        // Pi reports an unknown type as an entry that needs a command or a
+        // URL, at this point in its order.
+        Some(_) => return Err(TYPE_REASON),
     };
     let definition = match (entry.get("url"), entry.get("command"), transport) {
         (Some(Value::String(url)), _, None | Some("http" | "streamable-http")) => {
-            http(url).map(|url| Definition::Http { url })
+            http(url).map(|url| Definition::Http { url })?
         }
         (_, Some(Value::String(command)), None | Some("stdio")) => {
-            stdio(command, entry).map(Definition::Stdio)
+            stdio(command, entry).map(Definition::Stdio)?
         }
-        _ => Err("needs either \"command\" (stdio) or \"url\" (streamable HTTP)"),
+        _ => return Err("needs either \"command\" (stdio) or \"url\" (streamable HTTP)"),
     };
-    let definition = match definition {
-        Ok(definition) => definition,
-        Err(reason) => return invalid(reason),
-    };
-    ignored_fields(name, entry, notes);
-    Some(definition)
+    if ["headers", "auth", "oauth"]
+        .iter()
+        .any(|field| entry.contains_key(*field))
+    {
+        return Err(CREDENTIALS_REASON);
+    }
+    Ok(definition)
 }
 
-/// Pi's checks of the fields both transports share.
+/// Pi's checks of the fields both transports share, in Pi's order.
 fn base_fields(entry: &Map<String, Value>) -> Result<(), &'static str> {
+    if entry
+        .get("enabled")
+        .is_some_and(|enabled| !enabled.is_boolean())
+    {
+        return Err("enabled must be a boolean");
+    }
     if entry
         .get("protocol")
         .is_some_and(|protocol| protocol != "auto" && protocol != STATELESS_PROTOCOL)
@@ -246,14 +265,16 @@ fn ignored_fields(name: &str, entry: &Map<String, Value>, notes: &mut Vec<String
     }
 }
 
+/// Pi's URL check, then Quip's length limit and its rule that a project's
+/// server uses HTTPS unless it is on the machine.
 fn http(url: &str) -> Result<String, &'static str> {
-    if url.len() > MAX_VALUE_BYTES {
-        return Err("url exceeds 4096 bytes");
-    }
     let parsed = reqwest::Url::parse(url)
         .ok()
         .filter(|parsed| matches!(parsed.scheme(), "http" | "https"))
         .ok_or("url must be an http or https URL")?;
+    if url.len() > MAX_VALUE_BYTES {
+        return Err("url exceeds 4096 bytes");
+    }
     // The parser lowercases host names and writes IPv6 addresses in brackets.
     let loopback = parsed.host_str().is_some_and(|host| {
         host == "localhost"
@@ -268,6 +289,9 @@ fn http(url: &str) -> Result<String, &'static str> {
     Ok(url.to_owned())
 }
 
+/// Pi's checks of `args`, `env` and `cwd`, then Quip's: a command, the
+/// limits of `settings.toml`, no NUL, `env` names a process accepts and no
+/// command-valued settings.
 fn stdio(command: &str, entry: &Map<String, Value>) -> Result<Stdio, &'static str> {
     let args = match entry.get("args") {
         None => Vec::new(),
