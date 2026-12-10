@@ -1032,9 +1032,12 @@ without starting inference.
 `run cancel RUN_ID` journals a pause request, then signals execution. Its receipt
 does not claim that cleanup has already finished. `run resume RUN_ID` acquires a
 new execution epoch after the previous actor retires; uncertain tool effects must
-be reconciled first. These commands accept an explicit `--epoch` when a caller
-needs to reject state changes since an earlier observation. After a daemon
-restart, inspect unfinished runs and resume them explicitly. Automatic goal
+be reconciled first. A turn paused just after its final response resumes at
+that response: it takes queued input and unread agent mail, and finishes
+without asking the model to answer its own reply again. These commands accept
+an explicit `--epoch` when a caller needs to reject state changes since an
+earlier observation. After a daemon restart, inspect unfinished runs and resume
+them explicitly. Automatic goal
 continuation remains a later milestone.
 
 ### Skills and captured environments

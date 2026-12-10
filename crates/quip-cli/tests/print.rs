@@ -167,6 +167,7 @@ impl Fixture {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
         };
         (stream, run, request)
     }

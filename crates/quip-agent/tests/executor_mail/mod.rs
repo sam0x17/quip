@@ -454,3 +454,140 @@ async fn steering_and_mail_share_a_request_in_pi_order() {
     assert!(store.queued_inputs(root, branch).unwrap().is_empty());
     assert_eq!(store.mailbox_cursor(root).unwrap().consumed, 1);
 }
+
+/// The text of each assistant message on the fixture's branch, oldest first.
+fn assistant_texts(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .history()
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => Some(
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn resume_at_a_final_response_does_not_regenerate() {
+    const REPORT: &str = "The report is ready.";
+    const NOTE: &str = "Note: the fixture moved to the archive.";
+    for with_mail in [false, true] {
+        let mut replies = vec![answer(REPORT)];
+        if with_mail {
+            replies.push(answer("Noted the move; the report stands."));
+        }
+        replies.push(answer("Picking the goal back up."));
+        let server = FakeServer::start(replies).await;
+        let fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+        let (root, branch, child) = (
+            fixture.run.session_id,
+            fixture.run.branch_id,
+            child_of(&fixture),
+        );
+        // A pause that commits with the final response leaves the run paused
+        // at that response.
+        fixture
+            .journal
+            .pause_before_completion
+            .store(true, Ordering::SeqCst);
+        let paused = fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap();
+        assert!(matches!(paused, TurnOutcome::Paused { .. }), "{paused:?}");
+        let resume = {
+            let mut store = fixture.journal.store.lock().unwrap();
+            if with_mail {
+                send_mail(
+                    &mut store,
+                    &fixture.executor.blobs,
+                    (child, root),
+                    MailKind::Update,
+                    NOTE,
+                );
+            }
+            let current = store.get_run(fixture.run.id).unwrap();
+            let CommandResult::Run(run) = store
+                .execute(
+                    &CommandRequest::new(Command::ResumeRun {
+                        run_id: current.id,
+                        expected_epoch: current.epoch,
+                    }),
+                    1_004,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("resume omitted the run")
+            };
+            run.lease()
+        };
+        assert_eq!(
+            fixture
+                .executor
+                .execute(resume, Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed,
+            "with mail: {with_mail}"
+        );
+        // The resumed run does not answer its own final response again; it
+        // reads only the mail that arrived meanwhile.
+        let mut expected = vec![REPORT.to_owned()];
+        if with_mail {
+            expected.push("Noted the move; the report stands.".into());
+        }
+        assert_eq!(
+            assistant_texts(&fixture),
+            expected,
+            "with mail: {with_mail}"
+        );
+        assert_eq!(fixture.saved_run().state, RunState::Completed);
+        // A later run that begins at that response, as a wake or a goal
+        // continuation does, still asks the model.
+        let next = {
+            let mut store = fixture.journal.store.lock().unwrap();
+            let CommandResult::Run(run) = store
+                .execute(
+                    &CommandRequest::new(Command::BeginRun {
+                        id: RunId::new(),
+                        session_id: root,
+                        branch_id: branch,
+                    }),
+                    1_005,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("begin omitted the run")
+            };
+            run.lease()
+        };
+        assert_eq!(
+            fixture
+                .executor
+                .execute(next, Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        expected.push("Picking the goal back up.".into());
+        assert_eq!(assistant_texts(&fixture), expected);
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), expected.len());
+        if with_mail {
+            let note = position(&requests[1], NOTE).unwrap();
+            assert!(position(&requests[1], REPORT).unwrap() < note);
+        }
+    }
+}

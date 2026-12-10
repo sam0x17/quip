@@ -189,6 +189,19 @@ fn apply_with_waiting(
                 created_at: now,
             };
             append_node(c, &mut session, &mut branch, &node)?;
+            if let (Some(lease), NodePayload::Message(message)) = (lease, payload)
+                && message.role == Role::Assistant
+                && !message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+            {
+                // Remembered so a resumed executor can tell its own final
+                // response from one that ended an earlier run.
+                let mut run = matching_run(c, *lease)?;
+                run.final_response = Some(*id);
+                put_run(c, &run)?;
+            }
             if let Some(consumption) = consumption {
                 c.execute(
                     "UPDATE mailbox_cursors SET consumed = ?1 WHERE session_id = ?2",
@@ -841,6 +854,7 @@ pub(super) fn begin_run(
         reason: None,
         pause_requested: false,
         pause_reason: None,
+        final_response: None,
     };
     c.execute(
         "INSERT INTO runs(id,session_id,branch_id,epoch,state,record) VALUES (?1,?2,?3,?4,?5,?6)",

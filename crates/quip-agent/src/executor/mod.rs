@@ -367,9 +367,14 @@ impl Executor {
                 }
                 continue;
             }
-            if prior_tools.waiting && !continuing {
-                // A registered wait ends the run like a final response, so
-                // queued input and unread mail are checked the same way.
+            // A registered wait ends the run like a final response, so queued
+            // input and unread mail are checked the same way. A run resumed
+            // after its own final response checks that boundary again rather
+            // than answer itself. A run that begins after an earlier run's
+            // final response, such as a wake, still generates.
+            let at_final_response = run.final_response.is_some()
+                && loaded.projection.message_source_ids().last() == run.final_response;
+            if (prior_tools.waiting || at_final_response) && !continuing {
                 match self.final_boundary(lease).await? {
                     FinalBoundary::Steered => steering_checked = true,
                     FinalBoundary::Mail => continuing = true,

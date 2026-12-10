@@ -82,6 +82,12 @@ pub struct Run {
     /// A deliberate runtime stop keeps its reason through cleanup and recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// The latest final response this run appended: an assistant message
+    /// without tool calls. An executor that resumes with this node at the end
+    /// of its context checks the run's final boundary instead of replying to
+    /// itself again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_response: Option<NodeId>,
 }
 
 fn is_false(value: &bool) -> bool {
