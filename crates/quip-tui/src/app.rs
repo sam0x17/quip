@@ -372,7 +372,7 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
-    /// The `/mcp` manager.
+    /// The `/mcp` manager and the server messages it keeps for the chat.
     mcp: mcp::Manager,
     models: models::Controls,
     tree: Option<tree::Picker>,
@@ -808,7 +808,7 @@ impl App {
                 {
                     self.extension_running = None;
                     // The worker stops polling another chat's manager.
-                    self.mcp.panel = None;
+                    self.mcp = Default::default();
                 }
                 self.ephemeral = ephemeral;
                 self.shells.clear();
@@ -1325,7 +1325,7 @@ impl App {
             // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
-            self.mcp.panel = None;
+            self.mcp = Default::default();
             if !self.settings_pending() {
                 self.settings = None;
             }

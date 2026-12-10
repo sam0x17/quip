@@ -516,10 +516,14 @@ impl Panel {
     }
 }
 
-/// The app's `/mcp` state.
+/// The app's `/mcp` state for the attached chat.
 #[derive(Default)]
 pub(super) struct Manager {
     pub(super) panel: Option<Panel>,
+    /// Each server's message while the manager is closed. Pi keeps a
+    /// server's message with the server for the session, so the manager
+    /// shows it again when it reopens.
+    kept: Option<(SessionId, BTreeMap<String, String>)>,
 }
 
 impl App {
@@ -544,6 +548,9 @@ impl App {
         let writable = self.settings_source.is_some() && self.paths.is_some();
         let mut panel = Panel::new(session_id, writable);
         panel._open = Some(open);
+        if let Some((_, messages)) = self.mcp.kept.take().filter(|(id, _)| *id == session_id) {
+            panel.messages = messages;
+        }
         self.mcp.panel = Some(panel);
         self.input.menu.close();
         self.status.clear();
@@ -571,26 +578,40 @@ impl App {
         self.mcp.panel.is_some() && self.screen != super::Screen::Picker
     }
 
-    /// Closes the manager, which stops its polling.
+    /// Closes the manager, which stops its polling, and keeps its messages.
     pub(super) fn close_mcp(&mut self) {
-        self.mcp.panel = None;
+        if let Some(panel) = self.mcp.panel.take() {
+            self.mcp.kept = Some((panel.session_id, panel.messages));
+        }
     }
 
     /// A view for the manager, or a switch that was not saved, which shows
-    /// on the server's menu.
+    /// on the server's menu, also when the manager opens again later.
     pub(super) fn mcp_update(&mut self, session_id: SessionId, update: McpUpdate) {
-        let Some(panel) = self
+        let panel = self
             .mcp
             .panel
             .as_mut()
-            .filter(|panel| panel.session_id == session_id)
-        else {
-            return;
-        };
-        match update {
-            McpUpdate::View(view) => panel.update(view.map(|view| *view)),
-            McpUpdate::SwitchFailed { name, message } => {
+            .filter(|panel| panel.session_id == session_id);
+        let (name, message) = match (update, panel) {
+            (McpUpdate::View(view), Some(panel)) => return panel.update(view.map(|view| *view)),
+            (McpUpdate::View(_), None) => return,
+            (McpUpdate::SwitchFailed { name, message }, Some(panel)) => {
                 panel.messages.insert(name, message);
+                return;
+            }
+            (McpUpdate::SwitchFailed { name, message }, None) => (name, message),
+        };
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.id == session_id)
+        {
+            match &mut self.mcp.kept {
+                Some((id, kept)) if *id == session_id => {
+                    kept.insert(name, message);
+                }
+                kept => *kept = Some((session_id, BTreeMap::from([(name, message)]))),
             }
         }
     }

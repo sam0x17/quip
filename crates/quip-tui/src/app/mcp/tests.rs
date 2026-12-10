@@ -655,6 +655,71 @@ fn a_failed_switch_shows_on_the_servers_menu_until_its_next_action() {
 }
 
 #[test]
+fn server_messages_outlive_the_manager_but_not_the_chat() {
+    let (mut app, _root) = hosted();
+    let (actions, mut messages) = mpsc::channel(8);
+    let session_id = app.session.as_ref().unwrap().id;
+    let exposure = " Quip declares MCP tools directly; codemode exposure is not available.";
+    let failure = " Could not update /cfg/settings.toml: conflict: another client saved first";
+    let failed = |session_id| Update::McpSession {
+        session_id,
+        update: McpUpdate::SwitchFailed {
+            name: "off".into(),
+            message: failure.trim_start().into(),
+        },
+    };
+    let reopen = |app: &mut App, messages: &mut mpsc::Receiver<Action>, name: &str| {
+        opened(app, messages, &actions);
+        open(app.mcp.panel.as_mut().unwrap(), name);
+        screen(app.mcp.panel.as_ref().unwrap(), 100)[5].clone()
+    };
+    opened(&mut app, &mut messages, &actions);
+    let panel = app.mcp.panel.as_mut().unwrap();
+    open(panel, "notes");
+    press(panel, KeyCode::Up);
+    press(panel, KeyCode::Up);
+    press(panel, KeyCode::Enter);
+    press(panel, KeyCode::Up);
+    press(panel, KeyCode::Up);
+    press(panel, KeyCode::Enter);
+    assert_eq!(screen(app.mcp.panel.as_ref().unwrap(), 100)[5], exposure);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    assert!(app.mcp.panel.is_none());
+    // A switch that fails while the manager is closed is kept as well.
+    app.update(failed(session_id));
+    // Pi keeps a server's message with the server, so the manager shows it
+    // again when it reopens.
+    assert_eq!(reopen(&mut app, &mut messages, "notes"), exposure);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    assert_eq!(reopen(&mut app, &mut messages, "off"), failure);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    // Another chat's failure is dropped, and attaching another chat drops
+    // this chat's messages, as a new Pi session starts its servers afresh.
+    app.update(failed(SessionId::new()));
+    let session = app.session.clone().unwrap();
+    let branch = app.branch.clone().unwrap();
+    let mut another = session.clone();
+    another.id = SessionId::new();
+    another.root_id = another.id;
+    for session in [another, session] {
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(session),
+            branch: branch.clone(),
+            nodes: Vec::new(),
+            run: None,
+        });
+    }
+    assert_eq!(reopen(&mut app, &mut messages, "off"), "");
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    assert_eq!(reopen(&mut app, &mut messages, "notes"), "");
+}
+
+#[test]
 fn mcp_opens_during_a_turn_in_place_of_the_editor_and_keeps_the_draft() {
     let mut app = attached();
     let (actions, mut messages) = mpsc::channel(8);
