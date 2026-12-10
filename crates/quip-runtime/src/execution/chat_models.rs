@@ -690,6 +690,7 @@ impl InferenceRouter for ChatInference {
                         reasoning,
                         context_tokens: None,
                         policy: None,
+                        larger_policies: Vec::new(),
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
                     }

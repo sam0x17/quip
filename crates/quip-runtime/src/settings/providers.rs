@@ -6,7 +6,15 @@
 //! settings table is.
 
 use super::{SettingsError, SettingsResult};
+use quip_agent::compaction::MINIMUM_CONTEXT_CEILING;
+use quip_external_config::claude::windows::AUTOCOMPACT_BUFFER;
 use serde::{Deserialize, Serialize};
+
+/// The smallest Claude context ceiling: Claude Code compacts 33,000 tokens
+/// below the window, and this leaves Quip's smallest ceiling below that.
+/// A smaller `default_context`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or
+/// `autoCompactWindow` is raised to it.
+pub const MINIMUM_CLAUDE_CONTEXT: u64 = MINIMUM_CONTEXT_CEILING + AUTOCOMPACT_BUFFER;
 
 /// `[providers]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,10 +129,11 @@ impl ClaudeProviderSettings {
         }
         if self
             .default_context
-            .is_some_and(|tokens| tokens < quip_agent::compaction::MINIMUM_CONTEXT_CEILING)
+            .is_some_and(|tokens| tokens < MINIMUM_CLAUDE_CONTEXT)
         {
             return Err(SettingsError::Invalid(
-                "providers.claude.default_context is below the smallest context ceiling",
+                "providers.claude.default_context is below the smallest Claude context ceiling, \
+                 49384 tokens",
             ));
         }
         if self.models.len() > MAX_EXTRA_MODELS
@@ -194,6 +203,10 @@ mod tests {
             },
             ClaudeProviderSettings {
                 default_context: Some(1_000),
+                ..ClaudeProviderSettings::default()
+            },
+            ClaudeProviderSettings {
+                default_context: Some(MINIMUM_CLAUDE_CONTEXT - 1),
                 ..ClaudeProviderSettings::default()
             },
             ClaudeProviderSettings {

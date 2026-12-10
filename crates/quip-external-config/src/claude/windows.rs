@@ -165,7 +165,8 @@ impl ContextChoices {
 ///   default, clamped to `[minimum, largest]`, and joins the choices.
 ///
 /// With `honor` false the Claude Code knobs are ignored. `minimum` is the
-/// caller's floor (`MINIMUM_CONTEXT_CEILING`).
+/// caller's floor: Quip passes its smallest ceiling plus the 33,000 tokens
+/// Claude Code keeps below the window.
 pub fn context_choices(
     model: &ResolvedClaudeModel,
     env: &ClaudeEnv,

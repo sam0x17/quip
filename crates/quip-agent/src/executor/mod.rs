@@ -127,6 +127,11 @@ pub struct InferenceRoute {
     /// [`CompactionPolicy::for_external`] at the chat's ceiling. It replaces
     /// the executor's policy and `context_tokens`.
     pub policy: Option<CompactionPolicy>,
+    /// With `policy`, the policies at the model's larger context choices. A
+    /// request whose system prompt and tool schemas do not fit below
+    /// `policy`'s trigger blocks, naming the smallest of these that holds
+    /// them ([`CompactionPolicy::choice_shortfall`]).
+    pub larger_policies: Vec<CompactionPolicy>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
 }
@@ -537,10 +542,6 @@ impl Executor {
                 }
                 // The route can change between retries, so the ceiling and
                 // the fixed prompt costs are recomputed on every pass.
-                let maximum = route
-                    .as_ref()
-                    .and_then(|route| route.policy)
-                    .unwrap_or(self.policy);
                 let mut policy = match route.as_ref().and_then(|route| route.policy) {
                     Some(policy) => policy,
                     None => match self
@@ -562,7 +563,14 @@ impl Executor {
                     estimator,
                     &mut image_sizes,
                 );
-                if let Some(reason) = policy.ceiling_shortfall(maximum, costs.fixed) {
+                // A route with its own policy suggests among its model's
+                // choices; a local ceiling among powers of two up to the
+                // executor's window.
+                let shortfall = match route.as_ref().filter(|route| route.policy.is_some()) {
+                    Some(route) => policy.choice_shortfall(&route.larger_policies, costs.fixed),
+                    None => policy.ceiling_shortfall(self.policy, costs.fixed),
+                };
+                if let Some(reason) = shortfall {
                     drop(permit);
                     return self.block(lease, reason).await;
                 }

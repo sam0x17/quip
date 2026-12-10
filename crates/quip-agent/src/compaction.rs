@@ -296,12 +296,37 @@ impl CompactionPolicy {
             maximum.context_window,
             maximum.provider_max_output_tokens,
         );
-        Some(format!(
+        Some(self.shortfall(needed, suggested))
+    }
+
+    /// [`Self::ceiling_shortfall`] for a model with a fixed set of context
+    /// choices, such as an external model: `larger` holds the policies at
+    /// its choices above this one, and the reason names the smallest whose
+    /// trigger holds the fixed costs, else the largest. At the largest
+    /// choice there is none, and compaction reports what it cannot fit.
+    pub fn choice_shortfall(self, larger: &[Self], fixed: FixedContextCosts) -> Option<String> {
+        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
+        if needed <= self.trigger_tokens() {
+            return None;
+        }
+        let mut larger = larger
+            .iter()
+            .filter(|policy| policy.context_window > self.context_window);
+        let suggested = larger
+            .clone()
+            .filter(|policy| policy.trigger_tokens() >= needed)
+            .min_by_key(|policy| policy.context_window)
+            .or_else(|| larger.by_ref().max_by_key(|policy| policy.context_window))?;
+        Some(self.shortfall(needed, suggested.context_window))
+    }
+
+    fn shortfall(self, needed: u64, suggested: u64) -> String {
+        format!(
             "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
              (about {needed} tokens) below the compaction trigger; choose {suggested} tokens or \
              more in /model",
             self.context_window
-        ))
+        )
     }
 
     pub fn trigger_tokens(self) -> u64 {

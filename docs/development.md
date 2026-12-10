@@ -1468,7 +1468,7 @@ enabled = "on"                   # auto | on | off (default off)
 honor_claude_code_env = true     # Claude Code's model knobs, such as CLAUDE_CODE_EFFORT_LEVEL
 thinking_display = "summarized"  # summarized | omitted
 cache_ttl = "5m"                 # 5m | 1h; CLAUDE_CODE_PROMPT_CACHE_TTL wins when honoured
-# default_context = 200000       # unset: 400K for 1M models, else CLAUDE_CODE_AUTO_COMPACT_WINDOW
+# default_context = 200000       # at least 49384; unset: 400K for 1M models, else CLAUDE_CODE_AUTO_COMPACT_WINDOW
 models = []                      # extra wire ids to list
 max_concurrent_requests = 4
 ```
@@ -1490,7 +1490,13 @@ max_concurrent_requests = 4
 - **Routes.** A Claude request takes a permit from the provider's own
   semaphore (`max_concurrent_requests`), not local admission. It compacts at
   Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
-  Quip's output reserve (`CompactionPolicy::for_external`). Its estimate is
+  Quip's output reserve (`CompactionPolicy::for_external`). No Claude
+  ceiling is below 49,384 tokens, Quip's smallest ceiling plus that
+  33,000: a smaller `default_context` is refused, and a smaller
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` is raised to it.
+  A ceiling whose trigger cannot hold the system prompt and tool schemas
+  blocks the chat and names the smallest larger choice that can, as a local
+  ceiling does. Its estimate is
   the previous reply's usage plus a Claude counter over newer messages while
   the prefix is unchanged; otherwise Quip counts with `count_tokens` where the
   endpoint answers it, else with the counter. Messages record the internal

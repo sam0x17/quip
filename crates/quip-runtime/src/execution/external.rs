@@ -13,12 +13,12 @@
 use super::*;
 use crate::ephemeral::EphemeralChat;
 use crate::settings::{
-    CacheTtlSetting, ClaudeProviderSettings, ProviderEnabled, ProvidersSettings,
-    ThinkingDisplaySetting,
+    CacheTtlSetting, ClaudeProviderSettings, MINIMUM_CLAUDE_CONTEXT, ProviderEnabled,
+    ProvidersSettings, ThinkingDisplaySetting,
 };
 use quip_agent::secrets::Credentials;
 use quip_agent::{
-    compaction::{CompactionPolicy, MINIMUM_CONTEXT_CEILING},
+    compaction::CompactionPolicy,
     context::{ContextEstimator, ExternalChatState, ExternalEstimator, SystemState},
     executor::{InferenceRoute, Routing},
 };
@@ -156,14 +156,31 @@ impl ClaudeModel {
     }
 
     /// The policy a chat's requests on this model use (EP §5.7): Claude
-    /// Code compacts 33,000 tokens below the window.
+    /// Code compacts 33,000 tokens below the window. A window under
+    /// [`MINIMUM_CLAUDE_CONTEXT`], which only an unknown model's
+    /// `CLAUDE_CODE_MAX_CONTEXT_TOKENS` can give, would leave almost nothing
+    /// below that, so it uses Quip's own trigger.
     pub(crate) fn policy(&self, ceiling: u64) -> Option<CompactionPolicy> {
+        if ceiling < MINIMUM_CLAUDE_CONTEXT {
+            return CompactionPolicy::for_capacity(ceiling, self.traits.max_output).ok();
+        }
         CompactionPolicy::for_external(
             ceiling,
             self.traits.max_output,
             ceiling.saturating_sub(AUTOCOMPACT_BUFFER),
         )
         .ok()
+    }
+
+    /// The policies at this model's context choices above `ceiling`, which
+    /// a ceiling shortfall suggests from.
+    fn larger_policies(&self, ceiling: u64) -> Vec<CompactionPolicy> {
+        self.context()
+            .choices
+            .iter()
+            .filter(|choice| **choice > ceiling)
+            .filter_map(|choice| self.policy(*choice))
+            .collect()
     }
 
     /// What a conversation fitted to this model may fill (interchange S12,
@@ -579,6 +596,7 @@ impl ExternalProviders {
             reasoning: None,
             context_tokens: None,
             policy: Some(policy),
+            larger_policies: model.larger_policies(ceiling),
             revoked: Cancellation::new(),
             assignment: Box::new(()),
         }))
@@ -623,7 +641,7 @@ fn claude_model(
         &config.settings,
         honor,
         settings.default_context,
-        MINIMUM_CONTEXT_CEILING,
+        MINIMUM_CLAUDE_CONTEXT,
     );
     let largest = choices
         .choices
@@ -854,6 +872,57 @@ mod tests {
                 TokenCounter::ClaudeEstimate
             )
             .total()
+        );
+    }
+
+    #[test]
+    fn a_claude_ceiling_never_leaves_less_than_quips_smallest_below_its_trigger() {
+        let opus = |env: &[(&str, &str)], settings: &ClaudeProviderSettings| {
+            listed(env, settings)
+                .into_iter()
+                .find(|model| model.row.id == "claude/claude-opus-5-5")
+                .unwrap()
+        };
+        // A small Claude Code compaction window is raised to the floor,
+        // which compacts at Quip's smallest ceiling.
+        let small = opus(
+            &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "20000")],
+            &ClaudeProviderSettings::default(),
+        );
+        let context = small.row.context.as_ref().unwrap();
+        assert_eq!(MINIMUM_CLAUDE_CONTEXT, 49_384);
+        assert_eq!(context.default, MINIMUM_CLAUDE_CONTEXT);
+        assert_eq!(
+            context.choices,
+            [MINIMUM_CLAUDE_CONTEXT, 200_000, 400_000, 1_000_000]
+        );
+        assert_eq!(
+            small.policy(context.default).unwrap().trigger_tokens(),
+            quip_agent::compaction::MINIMUM_CONTEXT_CEILING
+        );
+        // A shortfall suggests among the larger choices.
+        assert_eq!(
+            small
+                .larger_policies(200_000)
+                .iter()
+                .map(|policy| (policy.context_window, policy.trigger_tokens()))
+                .collect::<Vec<_>>(),
+            [(400_000, 367_000), (1_000_000, 967_000)]
+        );
+        // An unknown model's small window uses Quip's own trigger instead of
+        // one 33,000 tokens below it.
+        let settings = ClaudeProviderSettings {
+            models: vec!["claude-custom".into()],
+            ..ClaudeProviderSettings::default()
+        };
+        let custom = listed(&[("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "32000")], &settings)
+            .into_iter()
+            .find(|model| model.row.id == "claude/claude-custom")
+            .unwrap();
+        assert_eq!(custom.row.context.as_ref().unwrap().choices, [32_000]);
+        assert_eq!(
+            custom.policy(32_000),
+            CompactionPolicy::for_capacity(32_000, custom.traits.max_output).ok()
         );
     }
 

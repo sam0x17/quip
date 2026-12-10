@@ -162,6 +162,7 @@ impl EngineRoutes {
             reasoning: None,
             context_tokens: None,
             policy: None,
+            larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
         })

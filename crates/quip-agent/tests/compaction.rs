@@ -372,6 +372,46 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
 }
 
 #[test]
+fn an_external_shortfall_names_the_smallest_choice_that_holds_fixed_costs() {
+    use quip_agent::compaction::FixedContextCosts;
+    let fixed = |tokens: u64| FixedContextCosts {
+        system_prompt: tokens / 2,
+        tool_schemas: tokens - tokens / 2,
+        images: 0,
+        other: 0,
+    };
+    // Claude's choices for a 1M model, each compacting 33,000 below it.
+    let at = |window| CompactionPolicy::for_external(window, 64_000, window - 33_000).unwrap();
+    let (small, medium, large) = (at(200_000), at(400_000), at(1_000_000));
+    let larger = [small, medium, large];
+    assert_eq!(small.choice_shortfall(&larger, fixed(167_000)), None);
+    assert_eq!(
+        small.choice_shortfall(&larger, fixed(170_000)).as_deref(),
+        Some(
+            "the chat's 200000-token context ceiling cannot hold its system prompt and tool \
+             schemas (about 170000 tokens) below the compaction trigger; choose 400000 tokens or \
+             more in /model"
+        )
+    );
+    assert!(
+        small
+            .choice_shortfall(&larger, fixed(500_000))
+            .unwrap()
+            .ends_with("choose 1000000 tokens or more in /model")
+    );
+    // When no choice holds them the largest is named, and at the largest
+    // compaction reports what it cannot fit.
+    assert!(
+        medium
+            .choice_shortfall(&larger, fixed(990_000))
+            .unwrap()
+            .ends_with("choose 1000000 tokens or more in /model")
+    );
+    assert_eq!(large.choice_shortfall(&larger, fixed(990_000)), None);
+    assert_eq!(small.choice_shortfall(&[], fixed(190_000)), None);
+}
+
+#[test]
 fn estimates_label_their_method_and_include_all_fixed_costs() {
     let mut projection = projection(vec![Message::text(Role::User, "history".repeat(100))]);
     projection.system.content = "Original system instruction".into();

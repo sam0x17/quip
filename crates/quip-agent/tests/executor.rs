@@ -1482,6 +1482,7 @@ impl InferenceRouter for CeilingRouter {
                 reasoning: None,
                 context_tokens: self.ceiling,
                 policy: None,
+                larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
             })
@@ -1767,6 +1768,76 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         "{reason}"
     );
     assert_eq!(fixture.saved_run().state, RunState::Blocked);
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .all(|node| !matches!(node.payload, NodePayload::Compaction { .. })),
+        "a hopeless compaction must not run"
+    );
+    assert!(server.finish().await.is_empty(), "no model request is sent");
+}
+
+/// A route with its own policy and context choices, as an external model's.
+struct PolicyRouter {
+    provider: ModelProvider,
+    policy: CompactionPolicy,
+    larger: Vec<CompactionPolicy>,
+}
+
+impl InferenceRouter for PolicyRouter {
+    fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
+        Box::pin(async move {
+            Ok(Some(InferenceRoute {
+                estimator: None,
+                provider: self.provider.clone(),
+                permit: Arc::new(Semaphore::new(1)),
+                gate: None,
+                reasoning: None,
+                context_tokens: None,
+                policy: Some(self.policy),
+                larger_policies: self.larger.clone(),
+                revoked: Cancellation::new(),
+                assignment: Box::new(()),
+            })
+            .into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+    let server = FakeServer::start(Vec::new()).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // About 18K estimated tokens of instructions: more than the 16,384 a
+    // 49,384-token Claude ceiling leaves below its trigger.
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(667);
+    let claude = |window| CompactionPolicy::for_external(window, 32_768, window - 33_000).unwrap();
+    fixture.executor.inference_router = Some(Arc::new(PolicyRouter {
+        provider: fixture.executor.provider.clone(),
+        policy: claude(49_384),
+        larger: vec![claude(200_000), claude(400_000)],
+    }));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let TurnOutcome::Blocked { reason } = outcome else {
+        panic!("expected a blocked turn, got {outcome:?}");
+    };
+    assert!(
+        reason.starts_with("the chat's 49384-token context ceiling cannot hold"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("choose 200000 tokens or more in /model"),
+        "{reason}"
+    );
     assert!(
         fixture
             .history()
