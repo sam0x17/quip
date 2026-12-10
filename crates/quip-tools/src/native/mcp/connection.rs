@@ -58,7 +58,7 @@ impl ServerTarget {
                 if !executable.is_absolute() || !cwd.is_absolute() {
                     return Err(McpError::Configuration("stdio paths must be absolute"));
                 }
-                launch_check::check_launch(&verify, &executable)
+                launch_check::check_launch(&verify, &executable, &args, &cwd)
                     .map_err(McpError::Configuration)?;
                 if executable.as_os_str().as_encoded_bytes().contains(&0)
                     || cwd.as_os_str().as_encoded_bytes().contains(&0)

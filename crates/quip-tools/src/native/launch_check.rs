@@ -10,6 +10,7 @@
 
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -131,23 +132,36 @@ pub fn verify(files: &[LaunchFile]) -> Result<(), LaunchCheckError> {
     verify_with(files, hash)
 }
 
-/// Checks that `files` can describe a launch of `executable`: empty, or the
-/// executable's own path first, with every path absolute. The hosts refuse a
-/// launch whose list fails this, because [`verify`] would otherwise check a
-/// file the process never opens.
-pub(crate) fn check_launch(files: &[LaunchFile], executable: &Path) -> Result<(), &'static str> {
+/// Checks that `files` can describe a launch of `executable` with `args` in
+/// `cwd`: empty, or the executable's own path first and then arguments joined
+/// to `cwd`, with every path absolute. The hosts refuse a launch whose list
+/// fails this, because [`verify`] would otherwise check a file the process is
+/// never given.
+pub(crate) fn check_launch(
+    files: &[LaunchFile],
+    executable: &Path,
+    args: &[OsString],
+    cwd: &Path,
+) -> Result<(), &'static str> {
     if files
         .iter()
         .any(|file| !file.path.is_absolute() || !file.identity.path.is_absolute())
     {
         return Err("verified files must have absolute paths");
     }
-    match files.first() {
-        Some(first) if first.path != executable => {
-            Err("the first verified file must be the executable")
-        }
-        _ => Ok(()),
+    let Some((first, referenced)) = files.split_first() else {
+        return Ok(());
+    };
+    if first.path != executable {
+        return Err("the first verified file must be the executable");
     }
+    if !referenced
+        .iter()
+        .all(|file| args.iter().any(|arg| cwd.join(arg) == file.path))
+    {
+        return Err("each later verified file must be an argument joined to the working directory");
+    }
+    Ok(())
 }
 
 fn verify_with(

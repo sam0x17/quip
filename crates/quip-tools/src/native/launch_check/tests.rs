@@ -247,27 +247,64 @@ fn an_error_names_the_executable_or_the_referenced_file_that_changed() {
 }
 
 #[test]
-fn a_launch_lists_its_executable_first_by_absolute_paths() {
-    let shell = LaunchFile::digest(Path::new("/bin/sh"), 256 << 20).unwrap();
+fn a_launch_lists_its_executable_then_its_arguments_by_absolute_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    fs::create_dir(cwd.join("lib")).unwrap();
+    fs::write(cwd.join("lib/server.js"), b"console.log(1)").unwrap();
+    fs::write(cwd.join("other.js"), b"console.log(2)").unwrap();
     let executable = Path::new("/bin/sh");
-    assert_eq!(check_launch(&[], executable), Ok(()));
-    assert_eq!(check_launch(slice::from_ref(&shell), executable), Ok(()));
+    let shell = LaunchFile::digest(executable, 256 << 20).unwrap();
+    let script = LaunchFile::digest(&cwd.join("./lib/server.js"), 1024).unwrap();
+    let other = LaunchFile::digest(&cwd.join("other.js"), 1024).unwrap();
+    let check = |files: &[LaunchFile], executable: &Path, args: &[&str]| {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        check_launch(files, executable, &args, cwd)
+    };
+
+    assert_eq!(check(&[], executable, &[]), Ok(()));
+    assert_eq!(check(slice::from_ref(&shell), executable, &[]), Ok(()));
+    // An argument names a file relative to the working directory, with or
+    // without `./`, or by its absolute path.
+    let files = [shell.clone(), script.clone()];
+    for args in [
+        &["lib/server.js"][..],
+        &["-e", "./lib/server.js"],
+        &[cwd.join("lib/server.js").to_str().unwrap()],
+    ] {
+        assert_eq!(check(&files, executable, args), Ok(()), "{args:?}");
+    }
+
     assert_eq!(
-        check_launch(slice::from_ref(&shell), Path::new("/bin/bash")),
+        check(slice::from_ref(&shell), Path::new("/bin/bash"), &[]),
         Err("the first verified file must be the executable")
     );
+    // A file the arguments do not name could change without the check
+    // noticing, so it is refused.
+    let error = Err("each later verified file must be an argument joined to the working directory");
+    assert_eq!(check(&files, executable, &[]), error);
+    assert_eq!(check(&files, executable, &["server.js"]), error);
+    assert_eq!(
+        check(&[shell.clone(), other], executable, &["lib/server.js"]),
+        error
+    );
+    assert_eq!(
+        check(&[shell.clone(), shell.clone()], executable, &["sh"]),
+        error
+    );
+
     let relative = LaunchFile {
         path: "sh".into(),
         ..shell.clone()
     };
     assert_eq!(
-        check_launch(&[relative], Path::new("sh")),
+        check(&[relative], Path::new("sh"), &[]),
         Err("verified files must have absolute paths")
     );
     let mut relative = shell;
     relative.identity.path = "sh".into();
     assert_eq!(
-        check_launch(&[relative], executable),
+        check(&[relative], executable, &[]),
         Err("verified files must have absolute paths")
     );
 }

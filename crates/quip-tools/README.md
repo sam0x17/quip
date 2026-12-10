@@ -139,8 +139,8 @@ reports lost or incomplete responses through `McpError::effect_uncertain`.
 Record those outcomes for reconciliation before issuing a replacement call.
 Stdio processes are reaped when the session closes. A stdio endpoint's `verify`
 list holds [launch check](#launch-checks) files: the executable, by the same
-path as `executable`, and then files its arguments name. `McpSession::new`
-refuses any other list. Every spawn, including a reconnect, checks them first
+path as `executable`, and then files its arguments name, each as the argument
+joined to `cwd`. `McpSession::new` refuses any other list. Every spawn, including a reconnect, checks them first
 on a blocking thread and fails with `McpError::LaunchCheck`, starting nothing,
 when one differs; an empty list skips the check. The caller owns server
 configuration, trust, credentials, and the tool journal.
@@ -231,9 +231,9 @@ starts a new process. Startup has a 10-second deadline, a cancelled call gets 2 
 answer, and shutdown waits 1 second before stopping the group. Dropping a
 running session blocks while it reaps; async owners call `shutdown` or move
 `detach_process` to a blocking thread. Extension standard error is discarded. An
-`ExtensionLaunch` can list [launch check](#launch-checks) files in `verify`,
-the executable first by the same path as `executable`; `ExtensionSession::new`
-refuses any other list. Each start, including the replacement for a process
+`ExtensionLaunch` can list [launch check](#launch-checks) files in `verify`:
+the executable by the same path as `executable`, then arguments joined to
+`cwd`. `ExtensionSession::new` refuses any other list. Each start, including the replacement for a process
 that exited, checks them first on a blocking thread and fails with
 `ExtensionHostError::LaunchCheck`, starting nothing, when one differs; an empty
 list skips the check.

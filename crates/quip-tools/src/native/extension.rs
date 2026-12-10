@@ -54,8 +54,8 @@ pub struct ExtensionLaunch {
     /// Deadline for each tool call or command.
     pub call_timeout: Duration,
     /// Files checked with [`launch_check::verify`] before each start: empty,
-    /// or `executable` followed by files the arguments name. A mismatch
-    /// refuses the start.
+    /// or `executable` followed by files the arguments name, each as the
+    /// argument joined to `cwd`. A mismatch refuses the start.
     pub verify: Vec<LaunchFile>,
 }
 
@@ -163,8 +163,13 @@ impl ExtensionSession {
                 "extension executable and working directory must be absolute".into(),
             ));
         }
-        launch_check::check_launch(&launch.verify, &launch.executable)
-            .map_err(|error| ExtensionHostError::Configuration(error.into()))?;
+        launch_check::check_launch(
+            &launch.verify,
+            &launch.executable,
+            &launch.args,
+            &launch.cwd,
+        )
+        .map_err(|error| ExtensionHostError::Configuration(error.into()))?;
         if launch.call_timeout.is_zero()
             || launch
                 .environment

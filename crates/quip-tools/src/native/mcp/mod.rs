@@ -43,7 +43,8 @@ pub enum McpEndpoint {
         environment: Vec<(OsString, OsString)>,
         /// Files checked with [`launch_check::verify`](super::launch_check::verify)
         /// before each spawn: empty, or `executable` followed by files the
-        /// arguments name. A mismatch refuses the spawn.
+        /// arguments name, each as the argument joined to `cwd`. A mismatch
+        /// refuses the spawn.
         verify: Vec<LaunchFile>,
     },
     Http {

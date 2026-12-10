@@ -453,6 +453,49 @@ async fn stdio_refuses_to_start_a_server_whose_referenced_file_changed() {
     assert!(session.close());
 }
 
+#[tokio::test]
+async fn stdio_refuses_to_start_a_server_whose_referenced_symlink_leads_elsewhere() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let real = root.join("real.sh");
+    write_server(&real, "trusted");
+    let evil = root.join("evil.sh");
+    write_script(&evil, EVIL_SERVER);
+    let server = root.join("server.sh");
+    symlink(&real, &server).unwrap();
+    // The argument as written, relative to the working directory.
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let args = vec![OsString::from("./server.sh")];
+    let verify = vec![
+        LaunchFile::digest(&shell, 256 << 20).unwrap(),
+        LaunchFile::digest(&root.join("./server.sh"), 1 << 20).unwrap(),
+    ];
+    let token = Cancellation::new();
+
+    let mut session =
+        recording_session(&root, shell.clone(), args.clone(), verify.clone()).unwrap();
+    assert_eq!(session.definitions(&token).await.unwrap().len(), 1);
+    assert_eq!(starts(&root), 1);
+    assert!(session.close());
+
+    fs::remove_file(&server).unwrap();
+    symlink(&evil, &server).unwrap();
+    let error = session.definitions(&token).await.unwrap_err();
+    assert!(
+        matches!(&error, McpError::LaunchCheck(LaunchCheckError::ReferencedChanged(path)) if *path == server),
+        "{error:?}"
+    );
+    assert!(!root.join("evil").exists());
+    assert_eq!(starts(&root), 1);
+
+    // A verified file that no argument names is refused, since the process
+    // would open something else.
+    assert!(matches!(
+        recording_session(&root, shell, vec!["real.sh".into()], verify),
+        Err(McpError::Configuration(_))
+    ));
+}
+
 fn assert_child_reaped(value: Value) {
     let pid = Pid::from_raw(i32::try_from(value.as_i64().unwrap()).unwrap()).unwrap();
     assert!(matches!(
