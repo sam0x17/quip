@@ -120,7 +120,8 @@ pub(super) fn record(
 
 /// The stamping rule for a run that has just left `Running`/`Waiting`. A live
 /// record (scheduled or requesting) records how the retry ended; a record
-/// already stamped by `Fail` is kept.
+/// already stamped by `Fail` is kept. A block stamps the shape `Fail` gives a
+/// non-transient failure: the block reason with no cause.
 pub(super) fn stamp(run: &mut Run) {
     let Some(retry) = run.model_retry.as_mut().filter(|retry| retry.is_live()) else {
         return;
@@ -129,9 +130,11 @@ pub(super) fn stamp(run: &mut Run) {
         RunState::Paused | RunState::Cancelled => ModelRetryStatus::Cancelled,
         RunState::Interrupted => ModelRetryStatus::Interrupted,
         RunState::Blocked => {
+            // The block reason is the latest failure, and it is not transient.
             if let Some(reason) = &run.reason {
                 retry.error = bound_retry_error(reason);
             }
+            retry.cause = None;
             ModelRetryStatus::Failed {
                 final_transient: false,
             }

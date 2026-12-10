@@ -507,12 +507,15 @@ fn leaving_running_or_waiting_stamps_a_live_retry_by_its_target_state() {
         );
         if let Some(retry) = &moved.model_retry {
             assert_eq!(retry.attempt, 1);
-            assert_eq!(retry.cause, Some(TransientCause::ServerError));
             if target == RunState::Blocked {
-                // The block reason replaces the diagnostic, bounded on a character boundary.
+                // The block reason replaces the diagnostic, bounded on a
+                // character boundary, and is not a transient failure, so the
+                // record has the shape a non-transient `Fail` gives it.
                 assert_eq!(retry.error, "é".repeat(MAX_RETRY_ERROR_BYTES / 2));
+                assert_eq!(retry.cause, None);
             } else {
                 assert_eq!(retry.error, live.model_retry.as_ref().unwrap().error);
+                assert_eq!(retry.cause, Some(TransientCause::ServerError));
             }
         }
     }
@@ -637,6 +640,42 @@ fn restart_recovery_interrupts_a_scheduled_retry_and_resume_clears_it() {
     let recovered = store.recover_interrupted(5_000).unwrap();
     assert_eq!(recovered[0].state, RunState::Paused);
     assert_eq!(status(&recovered[0]), &ModelRetryStatus::Cancelled);
+
+    // An unknown tool outcome recovers as a block, stamped like any other.
+    let (directory, mut store, run) = fixture();
+    retrying(&mut store, &run, true);
+    let tool = ToolInvocationId::new();
+    for command in [
+        Command::PrepareTool {
+            lease: run.lease(),
+            id: tool,
+            call_id: "started".into(),
+            name: "write".into(),
+            arguments: json!({}),
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool {
+            lease: run.lease(),
+            id: tool,
+        },
+    ] {
+        store.execute(&CommandRequest::new(command), 2_200).unwrap();
+    }
+    drop(store);
+    let mut store = Store::open(directory.path().join("journal.sqlite3")).unwrap();
+    let recovered = store.recover_interrupted(5_000).unwrap();
+    assert_eq!(recovered[0].state, RunState::Blocked);
+    let retry = recovered[0].model_retry.as_ref().unwrap();
+    assert_eq!(
+        (&retry.status, retry.cause, retry.error.as_str()),
+        (
+            &ModelRetryStatus::Failed {
+                final_transient: false
+            },
+            None,
+            "tool_outcome_unknown"
+        )
+    );
 }
 
 #[test]
