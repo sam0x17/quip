@@ -284,7 +284,14 @@ async fn the_synthetic_conversation_matches_its_golden() {
             ],
         },
         RequestMessage::tool("toolu_01", "fn add(a: i32, b: i32) -> i32 { a - b }"),
-        RequestMessage::tool("call.with:dots", "[workspace]"),
+        RequestMessage::Tool {
+            call_id: "call.with:dots".into(),
+            content: "[workspace]".into(),
+            images: vec![ImageSource::Inline {
+                media_type: "image/png".into(),
+                bytes: png(800, 600),
+            }],
+        },
         RequestMessage::User {
             content: vec![
                 UserContent::Text("Here is the failing output.".into()),
@@ -1420,5 +1427,128 @@ async fn discovery_falls_back_on_a_gateway_without_the_models_api() {
     assert_eq!(
         fresh.discover().await.unwrap_err().kind,
         ErrorKind::Protocol
+    );
+}
+
+#[tokio::test]
+async fn pings_unknown_events_and_parallel_tool_calls_stream_cleanly() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    let first = anthropic::tool_use(OPUS, "toolu_a", "read", json!({"path": "a.rs"}));
+    let second = anthropic::tool_use(OPUS, "toolu_b", "list", json!({"path": "src"}));
+    // Two tool_use blocks in one message, with a ping, an SSE comment and an
+    // event type this build doesn't know between them.
+    let mut frames: Vec<SseFrame> = first.frames()[..5].to_vec();
+    frames.push(SseFrame::event("ping", json!({"type": "ping"})));
+    frames.push(SseFrame::comment("keep-alive"));
+    frames.push(SseFrame::event(
+        "content_block_citation",
+        json!({"type": "content_block_citation", "index": 0}),
+    ));
+    frames.extend(second.frames()[1..5].iter().map(|frame| {
+        let (name, mut data) = frame.parsed().unwrap();
+        data["index"] = json!(1);
+        SseFrame::event(&name, data)
+    }));
+    frames.extend(first.frames()[5..].iter().cloned());
+    fake.push(Scripted::sse(frames));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert!(error.is_none(), "{error:?}");
+    let response = stream.into_result().unwrap();
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    let calls: Vec<(&str, &str)> = response
+        .tool_calls
+        .iter()
+        .map(|call| (call.id.as_str(), call.name.as_str()))
+        .collect();
+    assert_eq!(calls, [("toolu_a", "read"), ("toolu_b", "list")]);
+    assert_eq!(response.tool_calls[1].arguments, json!({"path": "src"}));
+
+    // A stream of pings that is cut off is truncated, not complete.
+    fake.push(anthropic::ping_only(3));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert!(events.is_empty());
+    let error = error.expect("the stream fails");
+    assert!(error.is_transient(), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_overloaded_error_before_any_output_fails_the_attempt() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    let mut frames = anthropic::text(OPUS, "x").frames().to_vec();
+    frames.truncate(1);
+    frames.push(SseFrame::event(
+        "error",
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+    ));
+    fake.push(Scripted::sse(frames));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (events, error) = drain(&mut stream).await;
+    // Only `message_start`'s usage came before the error.
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event, ModelEvent::Usage(_))),
+        "{events:?}"
+    );
+    let error = error.expect("the stream fails");
+    assert_eq!(error.kind, ErrorKind::Backend);
+    assert_eq!(error.transient, Some(TransientCause::Overloaded));
+    assert_eq!(stream.partial().text, "");
+
+    fake.push(Scripted::json(
+        429,
+        json!({"type": "error", "error": {"type": "rate_limit_error",
+               "code": "enforced_spend_limit_reached",
+               "message": "spend limit reached"}}),
+    ));
+    let error = provider.stream(simple()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(error.transient, None);
+    assert_eq!(
+        error.message,
+        "Spend limit reached for this API organization."
+    );
+}
+
+#[tokio::test]
+async fn subscription_rate_limit_headers_raise_one_notice() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    assert!(!provider.memory().take_subscription_notice());
+    for _ in 0..2 {
+        fake.push(
+            anthropic::text(OPUS, "ok")
+                .header("anthropic-ratelimit-unified-status", "allowed")
+                .header("anthropic-ratelimit-unified-reset", "1767225600"),
+        );
+        let mut stream = provider.stream(simple()).await.unwrap();
+        drain(&mut stream).await;
+    }
+    assert!(provider.memory().take_subscription_notice());
+    assert!(!provider.memory().take_subscription_notice());
+}
+
+#[tokio::test]
+async fn count_tokens_gives_up_after_five_seconds() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(Scripted::json(200, json!({"input_tokens": 1})).after(Duration::from_secs(8)));
+    let started = std::time::Instant::now();
+    let error = provider.count_tokens(&simple()).await.unwrap_err();
+    let waited = started.elapsed();
+    assert_eq!(error.kind, ErrorKind::Transport);
+    assert_eq!(error.transient, Some(TransientCause::Timeout));
+    assert!(
+        waited >= Duration::from_millis(4_900) && waited < Duration::from_secs(8),
+        "{waited:?}"
+    );
+    // A timeout teaches nothing about support.
+    assert_eq!(
+        provider.memory().count_tokens(),
+        CountTokensSupport::Unknown
     );
 }
