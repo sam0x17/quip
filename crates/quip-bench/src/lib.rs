@@ -1,0 +1,61 @@
+//! Quip's performance harness.
+//!
+//! [`synth`] generates deterministic synthetic histories from a profile and a
+//! seed. The rest of the harness (fixture caches, the fake backend, the
+//! scenario runner and its reports) builds on it. This crate is a workspace
+//! harness: it is never published, and product crates may use it only as a
+//! path-only development dependency.
+
+pub mod synth;
+
+use std::fmt;
+
+/// Everything the harness can fail with.
+#[derive(Debug)]
+pub enum Error {
+    Store(quip_store::StoreError),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    /// A profile or plan the generator cannot produce.
+    Generation(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Store(error) => write!(f, "journal: {error}"),
+            Error::Io(error) => write!(f, "I/O: {error}"),
+            Error::Json(error) => write!(f, "JSON: {error}"),
+            Error::Generation(message) => write!(f, "generation: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Store(error) => Some(error),
+            Error::Io(error) => Some(error),
+            Error::Json(error) => Some(error),
+            Error::Generation(_) => None,
+        }
+    }
+}
+
+impl From<quip_store::StoreError> for Error {
+    fn from(error: quip_store::StoreError) -> Self {
+        Error::Store(error)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Error::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Error::Json(error)
+    }
+}

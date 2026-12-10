@@ -1,0 +1,34 @@
+[package]
+name = "quip-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Performance harness and synthetic fixtures for Quip"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+# Keeps `cargo bench -p quip-bench` from passing criterion's flags to libtest.
+[lib]
+bench = false
+
+[dependencies]
+quip-types.workspace = true
+quip-store.workspace = true
+# Image limits, stored image dimensions and the compaction trigger.
+quip-agent.workspace = true
+# The image token profile an external endpoint is charged.
+quip-models.workspace = true
+# The OpenAI stream builders the provider fakes share. A harness may depend on
+# the other harness by path of any kind; neither is ever packaged.
+quip-test-support = { path = "../quip-test-support" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true

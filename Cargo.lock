@@ -1796,6 +1796,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "quip-bench"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "quip-agent",
+ "quip-models",
+ "quip-store",
+ "quip-test-support",
+ "quip-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
 name = "quip-cli"
 version = "0.1.0-alpha.1"
 dependencies = [

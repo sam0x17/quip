@@ -1,0 +1,78 @@
+# quip-bench
+
+Quip's performance harness: deterministic synthetic histories now, and the
+fixture cache, fake backend, terminal harness and reports of the performance
+design as they land.
+
+This package is a workspace harness like `quip-test-support`. It is never
+published and the package rehearsal leaves it out. A product crate may use it
+only as a path-only development dependency, which Cargo strips when it
+packages that crate; CI rejects any other kind of dependency on it.
+
+## Synthetic histories (`synth`)
+
+`synth::generate(profile, seed, sink)` writes one profile to a `Sink` and
+returns a `Summary` with the SHA-256 digest of everything it generated, the
+target session (ID, branch, head, marker, nodes, nominal and active tokens,
+images) and counts. The same profile and seed produce the same bytes on every
+platform and compiler:
+
+- `SplitMix64` draws every size, choice and ID with integer arithmetic.
+- IDs are UUIDv7 values from a clock that starts at 2026-01-01T00:00:00Z and
+  advances one second per node, so their order matches production IDs.
+- Text comes from embedded word lists and templates (Rust, TypeScript,
+  Python, shell, diffs and cargo logs with ANSI escapes), never from real
+  chats.
+- Images are valid 512x512 PNGs, sized with a private ancillary chunk.
+- Timestamps and blob bytes are left out of the digest; payloads, IDs and
+  parents are in it, so a change to a payload's serialization changes it.
+
+`tests/synth_determinism.rs` pins the digests of `tiny` and `tail`. A change
+that alters them on purpose bumps `SYNTH_VERSION`.
+
+Nominal tokens are UTF-8 bytes divided by four, rounded up; tool-call
+arguments count by their serialized bytes, blobs by their full length and
+images by `ImageTokenProfile::Qwen4Conservative` at 512x512.
+
+| Profile | Nominal tokens | Shape |
+| --- | --- | --- |
+| `tail` | 25,601 | The system patch and the shared 320-node tail (25,000 tokens) |
+| `tiny` | 20,000 | One session of exactly 120 nodes, no tail |
+| `small` | 125,000 | A 100K prefix and the tail |
+| `medium` | 250,000 | A prefix with one compaction checkpoint, and the tail |
+| `long` | 1,000,000 | Checkpoints whenever the window would reach 200K, so the active context stays below about 225K |
+| `long-active` | 900,000 | No checkpoint: at least 2% below the compaction trigger of a 1,048,576-token window |
+| `active@N` | N | No checkpoint; N from 32,000 to 10,000,000 |
+| `xl` | 10,000,000 | A long-running goal with many checkpoints and two child sessions that exchange mail with it |
+| `host-heavy` | n/a | The `long` target among 4,096 listed and 64 archived sessions |
+
+Every history profile ends with the same tail, byte for byte: its node IDs
+come from `TAIL_SEED`, and only its first node's parent depends on the
+prefix. Its last answer carries `⟦quip-tail-1⟧`. Each active window carries at
+most 12 images and at most 75% of the request's image byte budget; the tail
+holds two of them.
+
+`host-heavy` writes, newest last: 46 small sessions, 16 `medium`-sized ones
+and one `long-active`-sized one in the fixture directory, each with its own
+tail and marker (`⟦quip-other-N⟧`); the target; then 32 child sessions of the
+medium ones, which exchange a question and an answer with their parents, 64
+archived sessions, and 4,000 small sessions in other directories.
+
+Sinks:
+
+- `NullSink` discards everything, for the digest and counts.
+- `MemorySink` keeps `ConversationNode`s and blob bytes, for terminal and
+  projection benchmarks.
+- `SseScriptSink` turns each assistant message into the OpenAI
+  chat-completions events a backend would stream, one nominal token per delta.
+
+Content per user turn follows the performance design's defaults (`Mix`):
+prompts of 30-600 bytes with occasional CJK text, emoji ZWJ sequences,
+combining marks, a 10,000-character line or a pasted text blob; reasoning of
+200-6,000 bytes, sometimes a thinking blob; answers of 20-200 lines with
+headings, lists, tables and code; zero to three tool steps of one to four
+calls to `read`, `bash`, `edit`, `grep`, `find`, `ls` and `write` with results
+of 100 bytes to 64 KiB, sometimes a text blob or an error. Interrupted output,
+user shell commands, custom messages and tree labels appear at per-mille
+rates of nodes; 5% of user turns leave an abandoned side branch. The tail and
+small sessions use a lighter mix.
