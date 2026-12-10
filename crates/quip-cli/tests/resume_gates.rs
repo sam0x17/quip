@@ -10,8 +10,8 @@
 //! `fixtures/fake-cli`, to import synthetic sessions and export them. Then
 //! this test binary runs itself again inside a sandbox (`sandbox-exec` on
 //! macOS, `bwrap` on Linux) that allows loopback only and refuses
-//! Unix-socket connects and writes outside the root (and, on macOS, the
-//! keychain services). In there, [`gate_inner`] serves the fake Messages or Responses
+//! Unix-socket connects and writes outside the root (and, on macOS, lookups
+//! of the keychain services). In there, [`gate_inner`] serves the fake Messages or Responses
 //! endpoint, runs the real CLI against it and writes what it saw into the
 //! root, where the outer test checks it. The real CLIs never run outside the
 //! sandbox, and the private `codex app-server` speaks stdio only, so the
@@ -62,6 +62,44 @@ const UNCONFIGURED: &str = "quip-gate-unconfigured";
 /// The provider's `base_url` until the sandboxed run knows its port.
 const PLACEHOLDER_URL: &str = "http://127.0.0.1:9/v1";
 const CLI_LIMIT: Duration = Duration::from_secs(120);
+/// macOS: the keychain's mach services that the sandbox refuses to look up,
+/// besides every name under [`KEYCHAIN_PREFIX`]: the file keychains'
+/// `securityd`, the security agent, and the helpers of the data-protection
+/// keychain.
+const KEYCHAIN_SERVICES: [&str; 9] = [
+    "com.apple.SecurityServer",
+    "com.apple.security.agent",
+    "com.apple.security.agent.login",
+    "com.apple.security.octagon",
+    "com.apple.security.kcsharing",
+    "com.apple.security.escrow-update",
+    "com.apple.security.cloudkeychainproxy3",
+    "com.apple.security.KeychainStasher",
+    "com.apple.keychainsharingmessagingd",
+];
+/// `secd`'s data-protection keychain (`com.apple.securityd.xpc`,
+/// `.general`, `.ckks`, …) and the system keychain's service.
+const KEYCHAIN_PREFIX: &str = "com.apple.securityd";
+/// Names the sandbox check looks up inside and outside the sandbox. The
+/// first must exist outside it on every Mac.
+const KEYCHAIN_PROBES: [&str; 4] = [
+    "com.apple.SecurityServer",
+    "com.apple.securityd.xpc",
+    "com.apple.securityd.general",
+    "com.apple.security.agent",
+];
+/// A service the sandbox leaves alone: it resolves inside, so a keychain
+/// name that does not was refused, not lost to a lookup that cannot work.
+const CONTROL_SERVICE: &str = "com.apple.trustd";
+/// Looks up each argument in the bootstrap namespace (a lookup only; no
+/// message is sent) and prints `port` or `none` for it.
+const LOOKUP_SCRIPT: &str = r#"ObjC.import("Foundation");
+function run(argv) {
+  var server = $.NSMachBootstrapServer.sharedInstance;
+  return argv.map(function (name) {
+    return server.portForName(name).isNil() ? "none" : "port";
+  }).join(" ");
+}"#;
 
 // ---------------------------------------------------------------------------
 // The temporary root, Quip, and the sandbox
@@ -330,10 +368,14 @@ fn gate_binary(variable: &str) -> Option<PathBuf> {
 }
 
 /// Loopback only; Unix sockets and writes inside `root` only (and `/dev`);
-/// no keychain service.
+/// no keychain service ([`KEYCHAIN_SERVICES`], [`KEYCHAIN_PREFIX`]).
 fn sandbox_profile(root: &Path) -> String {
     let root = root.to_str().unwrap();
     assert!(!root.contains('"') && !root.contains('\\'));
+    let keychain: String = KEYCHAIN_SERVICES
+        .iter()
+        .map(|name| format!("\n  (global-name \"{name}\")"))
+        .collect();
     format!(
         r#"(version 1)
 (allow default)
@@ -344,12 +386,46 @@ fn sandbox_profile(root: &Path) -> String {
 (allow network-outbound (remote unix-socket (subpath "{root}")))
 (deny file-write* (require-all (require-not (subpath "{root}")) (require-not (subpath "/dev"))))
 (deny mach-lookup
-  (global-name "com.apple.SecurityServer")
-  (global-name "com.apple.securityd")
-  (global-name "com.apple.secd")
-  (global-name "com.apple.security.agent"))
+  (global-name-prefix "{KEYCHAIN_PREFIX}"){keychain})
 "#
     )
+}
+
+/// macOS: whether each of `names` resolves in the bootstrap namespace of a
+/// process `configure` sets up, as `{name: bool}`, or the error text.
+fn mach_lookups(names: &[&str], configure: impl FnOnce(&mut Command)) -> Value {
+    let mut command = Command::new("/usr/bin/osascript");
+    command
+        .args(["-l", "JavaScript", "-e", LOOKUP_SCRIPT])
+        .args(names)
+        .stdin(Stdio::null());
+    configure(&mut command);
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => return json!(format!("osascript: {error}")),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let found: Vec<&str> = text.split_whitespace().collect();
+    if !output.status.success() || found.len() != names.len() {
+        return json!(format!(
+            "osascript failed: {}{text}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    names
+        .iter()
+        .zip(found)
+        .map(|(name, found)| ((*name).to_owned(), json!(found == "port")))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The names to look up in the sandbox check: the keychain probes, then the
+/// control.
+fn lookup_names() -> Vec<&'static str> {
+    let mut names = KEYCHAIN_PROBES.to_vec();
+    names.push(CONTROL_SERVICE);
+    names
 }
 
 /// A new network namespace (loopback only), the system folders read-only,
@@ -856,15 +932,14 @@ fn probe_job(job: &Value) -> Value {
     let unix_outside = UnixStream::connect(job["outside_socket"].as_str().unwrap()).map(drop);
     let write_outside = std::fs::write(job["outside_file"].as_str().unwrap(), "x");
     let write_inside = std::fs::write(root.join("tmp/probe.txt"), "x");
-    // Asks for the default keychain's settings (no item, no secret).
-    let keychain = cfg!(target_os = "macos").then(|| {
-        Command::new("/usr/bin/security")
-            .arg("show-keychain-info")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+    // The keychain services, looked up by name (nothing is asked of them).
+    let mach = cfg!(target_os = "macos").then(|| mach_lookups(&lookup_names(), |_| {}));
+    // Linux: the network namespace, and the devices its routes use.
+    let network = cfg!(target_os = "linux").then(|| {
+        json!({
+            "namespace": network_namespace(),
+            "route_devices": route_devices(),
+        })
     });
     json!({
         "remote_tcp": outcome(remote),
@@ -873,8 +948,42 @@ fn probe_job(job: &Value) -> Value {
         "unix_outside": outcome(unix_outside),
         "write_outside": outcome(write_outside),
         "write_inside": outcome(write_inside),
-        "keychain": keychain,
+        "mach": mach,
+        "network": network,
     })
+}
+
+/// Linux: the network namespace this process is in, as `net:[inode]`.
+fn network_namespace() -> String {
+    std::fs::read_link("/proc/self/ns/net").map_or_else(
+        |error| format!("{:?}", error.kind()),
+        |target| target.to_string_lossy().into_owned(),
+    )
+}
+
+/// Linux: the devices that this namespace's IPv4 and IPv6 routes use, each
+/// once. A namespace whose routes all use `lo` cannot reach another host,
+/// whatever down devices (such as the kernel's fallback tunnels) it holds.
+fn route_devices() -> Vec<String> {
+    let mut devices: Vec<String> = Vec::new();
+    // `/proc/net/route` names the device first, after a header line;
+    // `/proc/net/ipv6_route` names it last. A missing table has no routes.
+    let ipv4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let ipv6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let names = ipv4
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .chain(
+            ipv6.lines()
+                .filter_map(|line| line.split_whitespace().last()),
+        );
+    for name in names {
+        if !devices.iter().any(|known| known == name) {
+            devices.push(name.to_owned());
+        }
+    }
+    devices
 }
 
 fn claude_job(job: &Value, root: &Path) -> Value {
@@ -1516,7 +1625,12 @@ fn codex_resumes_quips_exports() {
 }
 
 /// The sandbox both gates use: loopback works, nothing else on the network
-/// does, and Unix sockets and writes work only inside the root.
+/// does, Unix sockets and writes work only inside the root, and on macOS the
+/// keychain services cannot be looked up. Each refusal is told apart from
+/// what an unsandboxed process in the same environment gets: a lookup of the
+/// same names outside, and on Linux, where an offline host also reports a
+/// remote address unreachable, a network namespace of its own whose routes
+/// all use loopback.
 #[test]
 fn the_gate_sandbox_keeps_to_loopback_and_the_temporary_root() {
     if sandbox().is_none() {
@@ -1548,19 +1662,62 @@ fn the_gate_sandbox_keeps_to_loopback_and_the_temporary_root() {
     assert_eq!(probe["loopback_tcp"], "ok", "{probe}");
     assert_eq!(probe["unix_inside"], "ok", "{probe}");
     assert_eq!(probe["write_inside"], "ok", "{probe}");
-    assert!(
-        matches!(
-            probe["remote_tcp"].as_str(),
-            Some("PermissionDenied" | "NetworkUnreachable" | "HostUnreachable")
-        ),
-        "a connection to a non-loopback address was not refused: {probe}"
-    );
     assert_ne!(probe["unix_outside"], "ok", "{probe}");
     assert_ne!(probe["write_outside"], "ok", "{probe}");
     assert!(!outside_file.exists());
     assert!(listener.accept().is_err(), "the outside socket was reached");
     if cfg!(target_os = "macos") {
-        assert_eq!(probe["keychain"], false, "a keychain was found: {probe}");
+        // The sandbox refuses the connect itself; no route is involved.
+        assert_eq!(
+            probe["remote_tcp"], "PermissionDenied",
+            "a connection to a non-loopback address was not refused: {probe}"
+        );
+        // The same lookups in the same environment, without the sandbox.
+        let outside = mach_lookups(&lookup_names(), |command| {
+            command
+                .current_dir(root.join("work"))
+                .env_clear()
+                .envs(root.environment())
+                .env("PATH", "/usr/bin:/bin");
+        });
+        let inside = &probe["mach"];
+        assert_eq!(outside[CONTROL_SERVICE], true, "{outside}");
+        assert_eq!(outside[KEYCHAIN_PROBES[0]], true, "{outside}");
+        assert_eq!(
+            inside[CONTROL_SERVICE], true,
+            "lookups do not work in the sandbox: {probe}"
+        );
+        for name in KEYCHAIN_PROBES {
+            assert_eq!(
+                inside[name], false,
+                "{name} can be looked up in the sandbox: {probe}"
+            );
+        }
+    } else {
+        let network = &probe["network"];
+        assert_ne!(
+            network["namespace"].as_str(),
+            Some(network_namespace().as_str()),
+            "the sandbox shares the test's network namespace: {probe}"
+        );
+        assert!(
+            network["namespace"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("net:[")),
+            "{probe}"
+        );
+        assert_eq!(
+            network["route_devices"],
+            json!(["lo"]),
+            "the sandbox can route beyond loopback: {probe}"
+        );
+        assert!(
+            matches!(
+                probe["remote_tcp"].as_str(),
+                Some("NetworkUnreachable" | "PermissionDenied")
+            ),
+            "a connection to a non-loopback address was not refused: {probe}"
+        );
     }
     root.assert_no_credentials();
 }

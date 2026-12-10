@@ -1291,7 +1291,9 @@ CLI run first, with the fake CLIs, to import synthetic Claude Code sessions
 and export them. Then the test binary runs itself again inside a sandbox
 (`gate_inner`): `sandbox-exec` on macOS with a profile that allows network
 traffic only on loopback, Unix-socket connects and file writes only inside
-the root (and `/dev`), and no keychain services; on Linux, `bwrap` with new
+the root (and `/dev`), and no lookup of the keychain services (the file
+keychains' `com.apple.SecurityServer`, every `com.apple.securityd*` name of
+the data-protection keychain, and the security agent); on Linux, `bwrap` with new
 namespaces (loopback only), the system folders read-only, an empty `/tmp` and
 only the root and the binaries' folders bound in. A gate whose variable is set
 fails when neither sandbox works. Inside, the test serves a fake Anthropic
@@ -1325,8 +1327,16 @@ run outside the sandbox and never see an auth file; the test checks that no
 
 `the_gate_sandbox_keeps_to_loopback_and_the_temporary_root` runs on every
 machine with a working sandbox: from inside, loopback TCP and a Unix socket in
-the root work, while a connection to a non-loopback address, a Unix socket
-and a write outside the root are refused, and on macOS no keychain is found.
+the root work, while a Unix socket and a write outside the root are refused.
+Each network and keychain check is one that an unsandboxed process would
+pass. On macOS a connection to a non-loopback address must fail with
+`PermissionDenied` (the sandbox's refusal, not a missing route), and a
+bootstrap lookup of `com.apple.SecurityServer`, `com.apple.securityd.xpc`,
+`com.apple.securityd.general` and `com.apple.security.agent` must find
+nothing, while `com.apple.trustd` resolves inside and the same lookups run
+outside the sandbox find `com.apple.SecurityServer`. On Linux the sandbox
+must have a network namespace other than the test's, whose IPv4 and IPv6
+routes all use `lo`.
 `gates_skip_cleanly_without_their_binaries` runs both gates without their
 variables and checks that they pass and say they skipped. On Linux only the
 sandbox check has run so far, for an unprivileged user in a Debian container.
