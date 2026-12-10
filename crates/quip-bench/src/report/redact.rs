@@ -15,7 +15,8 @@
 //! 4. IPv4 and IPv6 addresses other than loopback and unspecified become
 //!    `<ip>`, and MAC addresses `<mac>`.
 //! 5. The host's names become `<host>` and the user's names `<user>`, as
-//!    whole words, ignoring case.
+//!    whole words, ignoring case. Generic names (`localhost`, `root`) are
+//!    kept.
 
 use super::Report;
 use crate::Error;
@@ -170,8 +171,20 @@ impl Redactor {
     }
 }
 
+/// Names that identify no host or person. Redacting them would only rewrite
+/// loopback endpoints and ordinary words, and make a report checked on a
+/// host with such a name look unredacted.
+const GENERIC_NAMES: [&str; 4] = ["localhost", "localdomain", "root", "admin"];
+
 fn sorted(names: impl Iterator<Item = String>) -> Vec<String> {
-    let mut names: Vec<String> = names.filter(|name| !name.trim().is_empty()).collect();
+    let mut names: Vec<String> = names
+        .filter(|name| {
+            !name.trim().is_empty()
+                && !GENERIC_NAMES
+                    .iter()
+                    .any(|generic| name.eq_ignore_ascii_case(generic))
+        })
+        .collect();
     names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     names.dedup();
     names
@@ -531,6 +544,19 @@ mod tests {
         assert_eq!(redactor.text("user on mac"), "<user> on <host>");
         let once = redactor.text("<user> <host> <mac>");
         assert_eq!(once, "<user> <host> <mac>");
+    }
+
+    #[test]
+    fn generic_names_are_kept() {
+        let redactor = Redactor::new(
+            Some(Path::new("/root")),
+            ["localhost.localdomain", "LOCALHOST"],
+            ["root"],
+        );
+        assert_eq!(
+            redactor.text("--upstream http://localhost:8000/v1 as root in /root/x"),
+            "--upstream http://localhost:8000/v1 as root in ~/x"
+        );
     }
 
     #[test]
