@@ -388,13 +388,6 @@ impl Supervisor {
                         {
                             (AgentState::Waiting, None, None)
                         }
-                        // A turn that ended while a command it detached
-                        // still runs waits for the command's exit notice.
-                        RunState::Completed if store.running_job(run.session_id)?.is_some() => (
-                            AgentState::Waiting,
-                            Some("background command running".into()),
-                            None,
-                        ),
                         RunState::Completed if store.has_pending_agent_children(child.id)? => (
                             AgentState::Waiting,
                             Some("awaiting delegated work".into()),
@@ -406,6 +399,15 @@ impl Supervisor {
                         RunState::Completed if store.agent_awaits_answer(child.id)? => {
                             (AgentState::Waiting, Some("awaiting answer".into()), None)
                         }
+                        // A turn that ended while a command it detached
+                        // still runs waits for the command's exit notice. An
+                        // asker waits for its answer first, as above: the exit
+                        // notice wakes it all the same.
+                        RunState::Completed if store.running_job(run.session_id)?.is_some() => (
+                            AgentState::Waiting,
+                            Some("background command running".into()),
+                            None,
+                        ),
                         RunState::Completed => match child_result(store, &run, &child)? {
                             Some(mut result) => {
                                 match git_result {

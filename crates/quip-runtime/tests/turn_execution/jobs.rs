@@ -576,6 +576,100 @@ async fn a_paused_chat_shows_its_held_job_exit() {
     daemon.stop().await;
 }
 
+/// An agent that asked a question and has a command running in the
+/// background waits for the answer: its question counts as waited on, and
+/// the command's exit still wakes it.
+#[tokio::test]
+async fn an_asker_with_a_running_job_still_awaits_its_answer() {
+    const PROGRESS: &str = "How far is the build?";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+    let child = spawn_shared_child(&mut client, root.id, "Build, then report.").await;
+    let (mut call, _) = requests.child().await;
+    reply(
+        &mut call,
+        &tools(&[
+            (
+                "question",
+                "agent_send",
+                json!({"recipient": root.id, "kind": "question", "body": QUESTION}),
+            ),
+            ("build", "bash", json!({"command": gate.build(0)})),
+        ]),
+    )
+    .await;
+    let (_, build) = running_bash(&mut client, child.id).await;
+
+    // The user's own question detaches the build without ending the wait.
+    user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        PROGRESS,
+    )
+    .await;
+    let (mut call, body) = requests.child().await;
+    assert_model_mail(&body, PROGRESS, AgentMailOrigin::User);
+    let job = detached(&mut client, &build).await;
+    say(&mut call, "It still builds.").await;
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    assert_eq!(waiting.reason.as_deref(), Some("awaiting answer"));
+    let shown = summary(&mut client, root.id).await;
+    assert_eq!(shown.questions.len(), 1, "{shown:?}");
+    assert!(shown.questions[0].waiting, "{shown:?}");
+    assert_eq!(jobs(&mut client, Some(child.id)).await.len(), 1);
+
+    // The exit wakes the asker, which goes on waiting for its answer. The
+    // build held the shared checkout, so the root reads the question now,
+    // before or after the asker's turn, and leaves it for later.
+    gate.open().await;
+    assert!(requests.held.is_empty());
+    let (mut notified, mut read) = (false, false);
+    while !(notified && read) {
+        let (mut call, body) = request(&listener).await;
+        if from_child(&body) {
+            let (event, _) = job_notice(&mut client, child.id, &body).await;
+            assert!(
+                matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
+                "{event:?}"
+            );
+            say(&mut call, "Built; I still need the answer.").await;
+            notified = true;
+        } else {
+            assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+            say(&mut call, "I will answer later.").await;
+            read = true;
+        }
+    }
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    assert_eq!(waiting.reason.as_deref(), Some("awaiting answer"));
+    assert!(summary(&mut client, root.id).await.questions[0].waiting);
+
+    // The answer wakes it, and it reports.
+    let question = shown.questions[0].id;
+    user_reply(
+        &mut client,
+        (root.id, child.id),
+        (MailKind::Answer, Some(question)),
+        ANSWER,
+    )
+    .await;
+    let (mut call, body) = requests.child().await;
+    assert!(body["messages"].to_string().contains(ANSWER));
+    say(&mut call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    let (call, _) = requests.root().await;
+    close(&mut client, root.id, call, "Noted.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
 /// A root's turn completes while its command runs in the background, and the
 /// exit starts the root's next turn.
 #[tokio::test]

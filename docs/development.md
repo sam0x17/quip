@@ -1048,7 +1048,8 @@ command ends, Quip sends its chat a status message about itself, such as
 101.`` with the end of its output, and the whole output attached when that end
 omits some. The message wakes the chat like any other mail. While a job runs,
 an agent whose turn ends waits, with the reason `background command running`,
-instead of completing; a root chat's turn completes; and a goal waits for the
+instead of completing, or `awaiting answer` while a question it asked is
+open; a root chat's turn completes; and a goal waits for the
 job's exit before its next attempt. A chat may run 4 jobs at once, and a root
 chat with all its agents 16; a call over a limit stays in the foreground.
 Answering turns, ephemeral chats and your own `!` commands never move to the
