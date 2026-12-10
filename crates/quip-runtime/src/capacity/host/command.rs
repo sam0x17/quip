@@ -57,7 +57,7 @@ pub(crate) fn run<S: AsRef<OsStr>>(executable: &Path, args: &[S]) -> io::Result<
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
-        fs,
+        fs, io,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
     };
@@ -68,5 +68,22 @@ pub(crate) mod tests {
         fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    /// Run `query` again while another test's fork still holds the freshly
+    /// written script open for writing.
+    pub fn retry_busy<T>(mut query: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let mut attempts = 0;
+        loop {
+            match query() {
+                Err(error)
+                    if error.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
     }
 }

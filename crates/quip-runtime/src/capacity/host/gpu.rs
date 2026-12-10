@@ -1,0 +1,556 @@
+//! NVIDIA GPUs and their compute processes, read through `nvidia-smi`
+//! without creating a CUDA context.
+//!
+//! [`GpuInventory`] is the seam: the daemon's admission, the eligibility
+//! check and the probe read GPUs only through it, so tests use fakes and a
+//! later NVML reader can replace [`NvidiaSmi`] without touching them.
+
+use super::command;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+/// The fixed `nvidia-smi` path, so `PATH` cannot redirect the query.
+pub const NVIDIA_SMI: &str = "/usr/bin/nvidia-smi";
+/// The fields eligibility needs. Every field here has existed since well
+/// before the minimum driver, because nvidia-smi rejects the whole query when
+/// it does not know one field.
+const DEVICE_FIELDS: &str = "--query-gpu=uuid,name,compute_cap,memory.total,driver_version";
+/// Fields that only refine eligibility. A failure of this query leaves them
+/// unknown and never makes a GPU ineligible.
+const DETAIL_FIELDS: &str = "--query-gpu=uuid,compute_mode,mig.mode.current,display_active";
+const FREE_FIELDS: &str = "--query-gpu=uuid,memory.free";
+const APP_FIELDS: &str = "--query-compute-apps=gpu_uuid,pid,used_memory";
+const FORMAT: &str = "--format=csv,noheader,nounits";
+
+/// Reads NVIDIA GPUs and their compute processes.
+pub trait GpuInventory: Send + Sync {
+    /// Every GPU with the fields eligibility needs. Rows that do not parse
+    /// are left out.
+    fn devices(&self) -> io::Result<Vec<GpuDevice>>;
+    /// Best-effort fields: compute mode, MIG mode and whether the GPU drives
+    /// a display.
+    fn details(&self) -> io::Result<Vec<GpuDetails>>;
+    /// Each GPU's free memory.
+    fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>>;
+    /// Every compute process on every GPU. Fails when any row is unreadable,
+    /// so an admission decision never misses a process.
+    fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>>;
+}
+
+/// The `nvidia-smi` command-line tool. Each query runs with a cleared
+/// environment and a 2-second limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NvidiaSmi {
+    executable: PathBuf,
+}
+
+impl NvidiaSmi {
+    /// `nvidia-smi` at `executable`. Production uses [`NvidiaSmi::system`].
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+        }
+    }
+
+    /// The system's `nvidia-smi` at [`NVIDIA_SMI`].
+    pub fn system() -> Self {
+        Self::new(NVIDIA_SMI)
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    fn query(&self, fields: &str) -> io::Result<String> {
+        command::run(&self.executable, &[fields, FORMAT])
+    }
+}
+
+impl GpuInventory for NvidiaSmi {
+    fn devices(&self) -> io::Result<Vec<GpuDevice>> {
+        Ok(parse_devices(&self.query(DEVICE_FIELDS)?))
+    }
+
+    fn details(&self) -> io::Result<Vec<GpuDetails>> {
+        Ok(parse_details(&self.query(DETAIL_FIELDS)?))
+    }
+
+    fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
+        Ok(parse_free_memory(&self.query(FREE_FIELDS)?))
+    }
+
+    fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
+        parse_compute_apps(&self.query(APP_FIELDS)?).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nvidia-smi printed an unreadable compute process",
+            )
+        })
+    }
+}
+
+/// One GPU as `nvidia-smi` lists it. Fields it prints as `[N/A]` or in an
+/// unexpected form are `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuDevice {
+    /// Such as `GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192`.
+    pub uuid: String,
+    /// Such as `NVIDIA GeForce RTX 4090`.
+    pub name: String,
+    /// Such as `8.9`.
+    pub compute_capability: Option<String>,
+    pub memory_total_mib: Option<u64>,
+    /// Such as `595.91.07`.
+    pub driver: Option<String>,
+}
+
+/// The best-effort fields of one GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuDetails {
+    pub uuid: String,
+    pub compute_mode: Option<ComputeMode>,
+    /// `None` when the GPU does not support MIG, such as a GeForce card.
+    pub mig_enabled: Option<bool>,
+    pub display_active: Option<bool>,
+}
+
+/// Which processes may create a CUDA context on a GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeMode {
+    Default,
+    ExclusiveThread,
+    /// One process at a time may hold a context.
+    ExclusiveProcess,
+    /// No process may create one.
+    Prohibited,
+}
+
+impl ComputeMode {
+    /// The name `nvidia-smi` prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::ExclusiveThread => "Exclusive_Thread",
+            Self::ExclusiveProcess => "Exclusive_Process",
+            Self::Prohibited => "Prohibited",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuFreeMemory {
+    pub uuid: String,
+    /// `None` when the driver does not report it.
+    pub free_mib: Option<u64>,
+}
+
+/// One compute process on a GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuComputeApp {
+    pub gpu_uuid: String,
+    pub pid: u32,
+    /// `None` when the driver cannot attribute memory to the process.
+    pub used_mib: Option<u64>,
+}
+
+/// The GPUs in `--query-gpu=uuid,name,compute_cap,memory.total,driver_version`
+/// output.
+pub fn parse_devices(output: &str) -> Vec<GpuDevice> {
+    output.lines().filter_map(parse_device_row).collect()
+}
+
+/// One device row, or `None` when it does not have exactly the five fields
+/// or a valid UUID.
+pub fn parse_device_row(row: &str) -> Option<GpuDevice> {
+    let fields: Vec<_> = row.split(',').map(str::trim).collect();
+    let [uuid, name, capability, memory, driver] = fields.as_slice() else {
+        return None;
+    };
+    if !valid_uuid(uuid) || name.is_empty() {
+        return None;
+    }
+    Some(GpuDevice {
+        uuid: (*uuid).to_owned(),
+        name: printable(name),
+        compute_capability: compute_capability(capability).map(str::to_owned),
+        memory_total_mib: memory.parse().ok(),
+        driver: driver_version(driver).map(|_| (*driver).to_owned()),
+    })
+}
+
+/// The GPUs in `--query-gpu=uuid,compute_mode,mig.mode.current,display_active`
+/// output. Rows that do not parse are left out.
+pub fn parse_details(output: &str) -> Vec<GpuDetails> {
+    output
+        .lines()
+        .filter_map(|row| {
+            let fields: Vec<_> = row.split(',').map(str::trim).collect();
+            let [uuid, mode, mig, display] = fields.as_slice() else {
+                return None;
+            };
+            valid_uuid(uuid).then(|| GpuDetails {
+                uuid: (*uuid).to_owned(),
+                compute_mode: match *mode {
+                    "Default" => Some(ComputeMode::Default),
+                    "Exclusive_Thread" => Some(ComputeMode::ExclusiveThread),
+                    "Exclusive_Process" => Some(ComputeMode::ExclusiveProcess),
+                    "Prohibited" => Some(ComputeMode::Prohibited),
+                    _ => None,
+                },
+                mig_enabled: enabled(mig),
+                display_active: enabled(display),
+            })
+        })
+        .collect()
+}
+
+/// Rows of `--query-gpu=uuid,memory.free` output.
+pub fn parse_free_memory(output: &str) -> Vec<GpuFreeMemory> {
+    output
+        .lines()
+        .filter_map(|row| {
+            let (uuid, free) = row.split_once(',')?;
+            Some(GpuFreeMemory {
+                uuid: uuid.trim().to_owned(),
+                free_mib: free.trim().parse().ok(),
+            })
+        })
+        .collect()
+}
+
+/// The compute processes in `--query-compute-apps=gpu_uuid,pid,used_memory`
+/// output, or `None` when any row is unreadable.
+pub fn parse_compute_apps(output: &str) -> Option<Vec<GpuComputeApp>> {
+    let mut apps = Vec::new();
+    for row in output.lines().map(str::trim).filter(|row| !row.is_empty()) {
+        let mut fields = row.split(',').map(str::trim);
+        let (uuid, pid, used) = (fields.next()?, fields.next()?, fields.next()?);
+        if fields.next().is_some() || !valid_uuid(uuid) {
+            return None;
+        }
+        let pid: u32 = pid.parse().ok().filter(|pid| *pid > 0)?;
+        // Some drivers cannot attribute memory to a process and print
+        // `[N/A]` or `[Not Supported]`.
+        let used_mib = match used.parse() {
+            Ok(used) => Some(used),
+            Err(_) if used.starts_with('[') && used.ends_with(']') => None,
+            Err(_) => return None,
+        };
+        apps.push(GpuComputeApp {
+            gpu_uuid: uuid.to_owned(),
+            pid,
+            used_mib,
+        });
+    }
+    Some(apps)
+}
+
+/// A driver version as `[major, minor, patch]`, such as `595.91.07`. A
+/// missing patch counts as zero.
+pub fn driver_version(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let version = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next().unwrap_or("0").parse().ok()?,
+    ];
+    parts.next().is_none().then_some(version)
+}
+
+/// `GPU-` and a canonical 36-character UUID.
+pub fn valid_uuid(uuid: &str) -> bool {
+    uuid.strip_prefix("GPU-").is_some_and(|value| {
+        value.len() == 36
+            && value
+                .bytes()
+                .enumerate()
+                .all(|(position, byte)| match position {
+                    8 | 13 | 18 | 23 => byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                })
+    })
+}
+
+fn compute_capability(text: &str) -> Option<&str> {
+    let (major, minor) = text.split_once('.')?;
+    [major, minor]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(text)
+}
+
+fn enabled(text: &str) -> Option<bool> {
+    match text {
+        "Enabled" => Some(true),
+        "Disabled" => Some(false),
+        _ => None,
+    }
+}
+
+/// `text` with anything but printable ASCII replaced, for messages.
+fn printable(text: &str) -> String {
+    text.chars()
+        .take(96)
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::capacity::host::command::tests::{retry_busy, script};
+    use std::{fs, time::Instant};
+
+    pub const FIRST: &str = "GPU-00000001-2345-6789-abcd-ef0123456789";
+    pub const SECOND: &str = "GPU-00000002-2345-6789-abcd-ef0123456789";
+
+    /// A GPU inventory with scripted answers.
+    #[derive(Default)]
+    pub struct FakeGpus {
+        pub devices: Vec<GpuDevice>,
+        /// The device query fails this way.
+        pub devices_error: Option<io::ErrorKind>,
+        /// `None` makes the best-effort query fail.
+        pub details: Option<Vec<GpuDetails>>,
+        pub free: Vec<GpuFreeMemory>,
+        pub apps: Vec<GpuComputeApp>,
+    }
+
+    impl GpuInventory for FakeGpus {
+        fn devices(&self) -> io::Result<Vec<GpuDevice>> {
+            match self.devices_error {
+                Some(kind) => Err(io::Error::new(kind, "scripted device query failure")),
+                None => Ok(self.devices.clone()),
+            }
+        }
+
+        fn details(&self) -> io::Result<Vec<GpuDetails>> {
+            self.details
+                .clone()
+                .ok_or_else(|| io::Error::other("Field \"display_active\" is not a valid field"))
+        }
+
+        fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
+            Ok(self.free.clone())
+        }
+
+        fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
+            Ok(self.apps.clone())
+        }
+    }
+
+    /// A device as nvidia-smi would list it.
+    pub fn device(uuid: &str, name: &str, capability: &str, mib: u64, driver: &str) -> GpuDevice {
+        GpuDevice {
+            uuid: uuid.into(),
+            name: name.into(),
+            compute_capability: Some(capability.into()),
+            memory_total_mib: Some(mib),
+            driver: Some(driver.into()),
+        }
+    }
+
+    #[test]
+    fn device_rows_of_several_gpus_keep_unreadable_fields_as_unknown() {
+        let output = format!(
+            "{FIRST}, NVIDIA GeForce RTX 4090, 8.9, 24564, 595.91.07\n\
+             {SECOND}, NVIDIA GeForce RTX 3080, 8.6, 10240, 560.35.03\n\
+             GPU-00000003-2345-6789-abcd-ef0123456789, NVIDIA A100-SXM4-40GB, [N/A], [N/A], \
+             [N/A]\n\
+             Failed to initialize NVML: Driver/library version mismatch\n\
+             GPU-, NVIDIA GeForce RTX 4090, 8.9, 24564, 595.91.07\n\
+             {FIRST}, NVIDIA GeForce RTX 4090, 8.9, 24564\n"
+        );
+        let devices = parse_devices(&output);
+        assert_eq!(
+            devices,
+            [
+                GpuDevice {
+                    uuid: FIRST.into(),
+                    name: "NVIDIA GeForce RTX 4090".into(),
+                    compute_capability: Some("8.9".into()),
+                    memory_total_mib: Some(24_564),
+                    driver: Some("595.91.07".into()),
+                },
+                GpuDevice {
+                    uuid: SECOND.into(),
+                    name: "NVIDIA GeForce RTX 3080".into(),
+                    compute_capability: Some("8.6".into()),
+                    memory_total_mib: Some(10_240),
+                    driver: Some("560.35.03".into()),
+                },
+                GpuDevice {
+                    uuid: "GPU-00000003-2345-6789-abcd-ef0123456789".into(),
+                    name: "NVIDIA A100-SXM4-40GB".into(),
+                    compute_capability: None,
+                    memory_total_mib: None,
+                    driver: None,
+                },
+            ]
+        );
+        assert_eq!(driver_version("570.124"), Some([570, 124, 0]));
+        assert_eq!(driver_version("570.124.06.1"), None);
+        assert_eq!(compute_capability("9"), None);
+        assert_eq!(printable("RTX\u{7}4090"), "RTX?4090");
+    }
+
+    #[test]
+    fn detail_rows_name_mig_exclusive_mode_and_an_attached_display() {
+        let output = format!(
+            "{FIRST}, Exclusive_Process, [N/A], Enabled\n\
+             {SECOND}, Prohibited, Enabled, Disabled\n\
+             GPU-00000003-2345-6789-abcd-ef0123456789, Default, Disabled, [N/A]\n\
+             GPU-00000004-2345-6789-abcd-ef0123456789, Exclusive_Thread, [Not Supported], \
+             Disabled\n\
+             not a GPU, Default, Disabled, Disabled\n"
+        );
+        let details = parse_details(&output);
+        let fields: Vec<_> = details
+            .iter()
+            .map(|detail| {
+                (
+                    &detail.uuid[..12],
+                    detail.compute_mode,
+                    detail.mig_enabled,
+                    detail.display_active,
+                )
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (
+                    "GPU-00000001",
+                    Some(ComputeMode::ExclusiveProcess),
+                    None,
+                    Some(true)
+                ),
+                (
+                    "GPU-00000002",
+                    Some(ComputeMode::Prohibited),
+                    Some(true),
+                    Some(false)
+                ),
+                (
+                    "GPU-00000003",
+                    Some(ComputeMode::Default),
+                    Some(false),
+                    None
+                ),
+                (
+                    "GPU-00000004",
+                    Some(ComputeMode::ExclusiveThread),
+                    None,
+                    Some(false)
+                ),
+            ]
+        );
+        assert_eq!(ComputeMode::ExclusiveProcess.name(), "Exclusive_Process");
+    }
+
+    fn fake_smi(directory: &Path, body: &str) -> NvidiaSmi {
+        NvidiaSmi::new(script(directory, "nvidia-smi", body))
+    }
+
+    #[test]
+    fn nvidia_smi_runs_the_fixture_with_a_cleared_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("arguments");
+        // The fixture answers each query by its first argument and records
+        // its arguments and environment.
+        let smi = fake_smi(
+            root.path(),
+            &format!(
+                "printf '%s|' \"$@\" >> '{log}'\nprintf 'HOME=%s LANG=%s\\n' \"${{HOME-unset}}\" \
+                 \"$LANG\" >> '{log}'\n\
+                 case \"$1\" in\n\
+                 --query-gpu=uuid,name,*) printf '%s\\n' '{FIRST}, NVIDIA GeForce RTX 4090, 8.9, \
+                 24564, 595.91.07' '{SECOND}, NVIDIA GeForce RTX 4090, 8.9, 24564, 595.91.07' ;;\n\
+                 --query-gpu=uuid,compute_mode,*) echo '{FIRST}, Default, [N/A], Disabled' ;;\n\
+                 --query-gpu=uuid,memory.free) echo '{FIRST}, 1104' ;;\n\
+                 --query-compute-apps=*) echo '{FIRST}, 4242, 22944' ;;\n\
+                 esac\n",
+                log = log.display()
+            ),
+        );
+        let devices = retry_busy(|| smi.devices()).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[1].uuid, SECOND);
+        assert_eq!(
+            smi.details().unwrap()[0].compute_mode,
+            Some(ComputeMode::Default)
+        );
+        assert_eq!(
+            smi.free_memory().unwrap(),
+            [GpuFreeMemory {
+                uuid: FIRST.into(),
+                free_mib: Some(1_104)
+            }]
+        );
+        assert_eq!(
+            smi.compute_apps().unwrap(),
+            [GpuComputeApp {
+                gpu_uuid: FIRST.into(),
+                pid: 4242,
+                used_mib: Some(22_944)
+            }]
+        );
+        let log = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines[0],
+            "--query-gpu=uuid,name,compute_cap,memory.total,driver_version|\
+             --format=csv,noheader,nounits|HOME=unset LANG=C"
+        );
+        assert_eq!(lines.len(), 4, "{log}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.ends_with("|--format=csv,noheader,nounits|HOME=unset LANG=C")),
+            "{log}"
+        );
+        assert_eq!(NvidiaSmi::system().executable(), Path::new(NVIDIA_SMI));
+    }
+
+    #[test]
+    fn a_failing_or_hanging_nvidia_smi_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let failing = fake_smi(root.path(), "echo 'partial output'\nexit 9\n");
+        let error = retry_busy(|| failing.devices()).unwrap_err();
+        assert!(error.to_string().contains("exited with"), "{error}");
+
+        let missing = NvidiaSmi::new(root.path().join("absent"));
+        assert_eq!(
+            missing.devices().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let unreadable = NvidiaSmi::new(script(
+            root.path(),
+            "unreadable",
+            &format!("echo '{FIRST}, 4242, lots'\n"),
+        ));
+        assert_eq!(
+            retry_busy(|| unreadable.compute_apps()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let hanging = NvidiaSmi::new(script(root.path(), "hanging", "exec /bin/sleep 30\n"));
+        let started = Instant::now();
+        let error = retry_busy(|| hanging.devices()).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= command::TOOL_TIMEOUT && elapsed < command::TOOL_TIMEOUT * 3,
+            "{elapsed:?}"
+        );
+    }
+}
