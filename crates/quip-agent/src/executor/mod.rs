@@ -26,6 +26,8 @@ pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 pub use model::{ImageSizes, context_costs};
 use model::{has_partial, is_capacity};
+use notice::Notice;
+pub use notice::PERMISSIONS_NOTE;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -262,6 +264,7 @@ impl Executor {
         let mut skills_refreshed = false;
         let mut mail_staged = false;
         let mut steering_checked = false;
+        let mut notice = Notice::default();
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -271,6 +274,7 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
+            self.begin_notice(&mut notice, &loaded);
             let permissions = match self.current_permissions() {
                 Ok(permissions) => permissions,
                 // Nothing is patched while the settings cannot be read.
@@ -568,6 +572,10 @@ impl Executor {
                         continue;
                     }
                 };
+                // Where no tool call is pending, and before costs and the
+                // request are computed from the context.
+                self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
+                    .await?;
                 let costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
@@ -730,6 +738,7 @@ impl Executor {
                 let mut request = request;
                 request.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                notice.sent();
                 let attempt = self
                     .generate(provider, request, &cancellation, revoked, progress)
                     .await;

@@ -36,6 +36,8 @@ mod goals;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/permission_notes.rs"]
+mod permission_notes;
 #[path = "turn_execution/permissions_live.rs"]
 mod permissions_live;
 #[path = "turn_execution/refusals.rs"]

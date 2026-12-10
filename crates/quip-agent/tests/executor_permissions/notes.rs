@@ -3,8 +3,10 @@
 //! full access the requests stay as they were, so telling costs a
 //! full-access chat nothing.
 use super::*;
-use quip_agent::executor::{CoordinatedCall, CoordinatedFuture, CoordinatedTools};
-use std::path::Path;
+use quip_agent::executor::{
+    CoordinatedCall, CoordinatedFuture, CoordinatedTools, PERMISSIONS_NOTE,
+};
+use std::{future::Future, path::Path};
 
 /// The requests of the full-access turn below, recorded before the executor
 /// told the model anything about its permissions.
@@ -251,4 +253,283 @@ async fn a_restricted_chat_is_told_what_its_permissions_allow_and_what_restricts
             None => assert!(!prompt.contains("Agent permissions"), "{case}: {prompt}"),
         }
     }
+}
+
+/// The note of a widening from research settings to full access.
+const WIDENED: &str = "[Quip] Agent permissions changed. Now allowed: file writes, shell commands.";
+
+/// A streamed response with `thinking`, when given, and `calls`.
+fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8> {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, arguments))| {
+            json!({"index": index, "id": id, "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}})
+        })
+        .collect();
+    let mut value = json!({ "tool_calls": calls });
+    if let Some(thinking) = thinking {
+        value["reasoning_content"] = json!(thinking);
+    }
+    [
+        delta(value, json!("tool_calls")),
+        b"data: [DONE]\n\n".to_vec(),
+    ]
+    .concat()
+}
+
+fn messages(request: &Value) -> &[Value] {
+    request["messages"].as_array().unwrap()
+}
+
+fn system_prompt(request: &Value) -> &str {
+    messages(request)[0]["content"].as_str().unwrap()
+}
+
+/// The roles of a request's messages after its system prompt.
+fn roles(request: &Value) -> Vec<&str> {
+    messages(request)[1..]
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect()
+}
+
+/// The custom messages carrying notes, and the context edits, in the
+/// journal.
+fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<ConversationNode>) {
+    let history = fixture.history();
+    let notes = history
+        .iter()
+        .filter(|node| matches!(&node.payload, NodePayload::CustomMessage { kind, .. } if kind == PERMISSIONS_NOTE))
+        .cloned()
+        .collect();
+    let edits = history
+        .into_iter()
+        .filter(|node| matches!(node.payload, NodePayload::ContextEdit { .. }))
+        .collect();
+    (notes, edits)
+}
+
+/// Runs the fixture's turn against `script`, which plays the model.
+async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = T>) -> T {
+    let (outcome, result) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    result
+}
+
+/// A new root chat under research settings.
+fn research_chat(model: &ScriptedModel) -> (Fixture, Ceiling) {
+    let mut fixture = Fixture::with_system(model.endpoint.clone(), false);
+    fixture.executor.permissions = Some(AgentPermissions::FULL);
+    let ceiling = Ceiling::install(&mut fixture, AgentPermissions::RESEARCH);
+    (fixture, ceiling)
+}
+
+/// A widening while the model writes two tool calls reaches the next
+/// request as one line at the end of the last tool result: no user message
+/// enters the turn, nothing comes between the calls and their results, and
+/// the patch that adds the tools removes the section.
+#[tokio::test]
+async fn a_mid_turn_widening_is_noted_in_the_last_tool_result() {
+    let mut model = ScriptedModel::start(false).await;
+    let (fixture, ceiling) = research_chat(&model);
+    let second = run_turn(&fixture, async {
+        let (stream, first) = model.next().await;
+        assert!(
+            system_prompt(&first).contains("Agent permissions now: reading files."),
+            "{first}"
+        );
+        ceiling.set(AgentPermissions::FULL);
+        let calls = [("look", "ls", json!({})), ("again", "ls", json!({}))];
+        respond(stream, "text/event-stream", &calls_reply(None, &calls)).await;
+        let (stream, second) = model.next().await;
+        say(stream, "Done.").await;
+        second
+    })
+    .await;
+
+    assert!(!system_prompt(&second).contains("Agent permissions"));
+    assert!(tool_names(&second).is_superset(&names(&["write", "edit", "bash"])));
+    assert_eq!(roles(&second), ["user", "assistant", "tool", "tool"]);
+    let messages = messages(&second);
+    let calls = messages[2]["tool_calls"].as_array().unwrap();
+    assert_eq!(messages[3]["tool_call_id"], calls[0]["id"]);
+    assert_eq!(messages[3]["content"], "blobs/", "only the last result");
+    assert_eq!(messages[4]["tool_call_id"], calls[1]["id"]);
+    assert_eq!(messages[4]["content"], format!("blobs/\n{WIDENED}"));
+
+    let patches = system_patches(&fixture);
+    assert_eq!(patches.len(), 2);
+    assert_eq!(added(&patches[1]), names(&["write", "edit", "bash"]));
+    assert_eq!(section(&patches[1]), Some(None));
+    let (notes, edits) = notes_and_edits(&fixture);
+    assert!(notes.is_empty(), "no message enters the turn");
+    let [edit] = edits.as_slice() else {
+        panic!("expected one edit: {edits:?}");
+    };
+    let history = fixture.history();
+    let results: Vec<_> = history
+        .iter()
+        .filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool))
+        .collect();
+    let NodePayload::ContextEdit { target, .. } = &edit.payload else {
+        unreachable!()
+    };
+    assert_eq!(*target, results[1].id);
+    let position = |id| history.iter().position(|node| node.id == id).unwrap();
+    assert!(position(edit.id) > position(results[1].id));
+}
+
+/// With reasoning replayed, notes of two changes in one turn leave every
+/// message after the turn's first assistant message an assistant message or
+/// a tool result, and the requests still carry that reasoning.
+#[tokio::test]
+async fn notes_in_a_turn_keep_its_reasoning_replayed() {
+    let mut model = ScriptedModel::start(false).await;
+    let (fixture, ceiling) = research_chat(&model);
+    assert!(fixture.executor.request_options.replay_thinking);
+    let third = run_turn(&fixture, async {
+        let (stream, _) = model.next().await;
+        ceiling.set(AgentPermissions::FULL);
+        let calls = [("look", "ls", json!({}))];
+        let reply = calls_reply(Some("First I look around."), &calls);
+        respond(stream, "text/event-stream", &reply).await;
+        let (stream, second) = model.next().await;
+        assert_eq!(roles(&second), ["user", "assistant", "tool"]);
+        assert_eq!(
+            messages(&second)[2]["reasoning_content"],
+            "First I look around."
+        );
+        assert_eq!(
+            messages(&second)[3]["content"],
+            format!("blobs/\n{WIDENED}")
+        );
+        ceiling.set(NO_SHELL);
+        let calls = [("again", "ls", json!({}))];
+        let reply = calls_reply(Some("Then I look again."), &calls);
+        respond(stream, "text/event-stream", &reply).await;
+        let (stream, third) = model.next().await;
+        say(stream, "Done.").await;
+        third
+    })
+    .await;
+    assert_eq!(
+        roles(&third),
+        ["user", "assistant", "tool", "assistant", "tool"]
+    );
+    let messages = messages(&third);
+    assert_eq!(messages[2]["reasoning_content"], "First I look around.");
+    assert_eq!(messages[3]["content"], format!("blobs/\n{WIDENED}"));
+    assert_eq!(messages[4]["reasoning_content"], "Then I look again.");
+    assert_eq!(
+        messages[5]["content"],
+        "blobs/\n[Quip] Agent permissions changed. No longer allowed: shell commands."
+    );
+    assert!(!tool_names(&third).contains("bash"));
+}
+
+/// A widening between turns is noted in the next turn's first request,
+/// after the user's message, in a hidden custom message; a turn with no
+/// change has no note.
+#[tokio::test]
+async fn a_widening_between_turns_is_noted_after_the_next_user_message() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, ceiling) = research_chat(&model);
+    run_turn(&fixture, async {
+        let (stream, _) = model.next().await;
+        say(stream, "I can only read files.").await;
+    })
+    .await;
+    ceiling.set(AgentPermissions::FULL);
+    crate::skill_execution::begin_followup(&mut fixture, "Write it now.");
+    let first = run_turn(&fixture, async {
+        let (stream, first) = model.next().await;
+        say(stream, "Written.").await;
+        first
+    })
+    .await;
+    assert!(!system_prompt(&first).contains("Agent permissions"));
+    assert!(tool_names(&first).contains("write"));
+    assert_eq!(roles(&first), ["user", "assistant", "user", "user"]);
+    let messages = messages(&first);
+    assert_eq!(messages[3]["content"][0]["text"], "Write it now.");
+    assert_eq!(
+        messages[4]["content"],
+        json!([{"type": "text", "text": WIDENED}])
+    );
+    let (notes, edits) = notes_and_edits(&fixture);
+    assert!(edits.is_empty());
+    let [note] = notes.as_slice() else {
+        panic!("expected one note: {notes:?}");
+    };
+    assert!(matches!(
+        note.payload,
+        NodePayload::CustomMessage { display: false, .. }
+    ));
+
+    crate::skill_execution::begin_followup(&mut fixture, "Thanks.");
+    let unchanged = run_turn(&fixture, async {
+        let (stream, request) = model.next().await;
+        say(stream, "You are welcome.").await;
+        request
+    })
+    .await;
+    assert_eq!(roles(&unchanged).last(), Some(&"user"));
+    assert_eq!(notes_and_edits(&fixture).0.len(), 1, "no change, no note");
+}
+
+/// A note put at the end of the context is taken back when the permissions
+/// return before the request is sent, here while it is counted.
+#[tokio::test]
+async fn a_note_is_taken_back_when_the_permissions_return_before_the_request_is_sent() {
+    let mut model = ScriptedModel::start(true).await;
+    // A chat that had every tool, now under settings without the shell.
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    fixture.executor.permissions = Some(AgentPermissions::FULL);
+    let ceiling = Ceiling::install(&mut fixture, NO_SHELL);
+    let request = run_turn(&fixture, async {
+        let (stream, counted) = model.next().await;
+        assert!(is_count(&counted));
+        assert_eq!(
+            messages(&counted).last().unwrap()["content"],
+            json!([{"type": "text",
+                "text": "[Quip] Agent permissions changed. No longer allowed: shell commands."}])
+        );
+        ceiling.set(AgentPermissions::FULL);
+        count(stream).await;
+        let (stream, counted) = model.next().await;
+        assert!(is_count(&counted));
+        count(stream).await;
+        let (stream, request) = model.next().await;
+        say(stream, "Done.").await;
+        request
+    })
+    .await;
+    assert!(!is_count(&request));
+    assert!(tool_names(&request).contains("bash"));
+    assert_eq!(roles(&request), ["user"]);
+    let (notes, edits) = notes_and_edits(&fixture);
+    let [note] = notes.as_slice() else {
+        panic!("expected the withdrawn note: {notes:?}");
+    };
+    let [edit] = edits.as_slice() else {
+        panic!("expected one edit: {edits:?}");
+    };
+    assert_eq!(
+        edit.payload,
+        NodePayload::ContextEdit {
+            target: note.id,
+            replacement: None
+        }
+    );
 }

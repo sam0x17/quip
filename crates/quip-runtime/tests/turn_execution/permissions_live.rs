@@ -52,7 +52,7 @@ pub(super) async fn start(fixture: &Fixture, store: &SettingsStore) -> (Daemon, 
 }
 
 /// The write `/settings` makes for an agents-only save.
-fn set_permissions(store: &SettingsStore, permissions: AgentPermissions) {
+pub(super) fn set_permissions(store: &SettingsStore, permissions: AgentPermissions) {
     let snapshot = store.load().unwrap();
     let mut settings = snapshot.settings;
     settings.agents.permissions = permissions;
@@ -102,7 +102,7 @@ async fn begin_with(client: &mut Client, session: &Session, text: &str) -> Run {
 
 /// Wait until a run's request is queued for inference, after the turn last
 /// sampled its permissions at its loop top.
-async fn queued_for_model(client: &mut Client, run_id: RunId) {
+pub(super) async fn queued_for_model(client: &mut Client, run_id: RunId) {
     bounded(async {
         loop {
             if let ServerResult::TurnPreview(Some(preview)) = ask(
@@ -426,7 +426,7 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
 }
 
 /// Starts the next turn of a chat with the fixture prompt.
-async fn follow_up(client: &mut Client, session: &Session) -> Run {
+pub(super) async fn follow_up(client: &mut Client, session: &Session) -> Run {
     let ServerResult::Branch(branch) = ask(
         client,
         ClientAction::GetBranch {

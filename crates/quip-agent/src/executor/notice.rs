@@ -5,12 +5,24 @@
 //! anything. While the effective permissions are restricted, the system
 //! prompt carries a section that says what they allow and what restricts the
 //! rest, patched together with the tools they change.
+//!
+//! When what the model may use changed since it was last told, the next
+//! request carries a one-line note at its end, where it changes nothing the
+//! model has read: in the tool result the request answers, so no user
+//! message enters a turn and the turn's reasoning keeps being replayed, or
+//! as a hidden custom message after the user's message when a turn starts.
+//! Agent mail at the end of the context leaves nothing to extend, so the
+//! note waits for the next request.
 
 use super::*;
 use quip_types::AgentCapability;
 
 /// The system section that describes restricted permissions.
 pub(super) const SECTION: &str = "agent_permissions";
+
+/// The kind of the hidden custom message that carries a note where no tool
+/// result can.
+pub const PERMISSIONS_NOTE: &str = "quip_permissions";
 
 /// The capabilities the section lists, in the order it lists them. Full
 /// access, which MCP and extension tools need, gets a sentence of its own.
@@ -34,6 +46,132 @@ impl View {
             .iter()
             .position(|listed| *listed == capability)
             .and_then(|index| self.0[index])
+    }
+
+    /// What `now` allows that this did not, and what it no longer allows,
+    /// among the capabilities both say something about.
+    fn changes(self, now: Self) -> Change {
+        let mut change = Change::default();
+        for ((capability, before), now) in LISTED.into_iter().zip(self.0).zip(now.0) {
+            match (before, now) {
+                (Some(false), Some(true)) => change.allowed.push(capability),
+                (Some(true), Some(false)) => change.revoked.push(capability),
+                _ => {}
+            }
+        }
+        change
+    }
+}
+
+/// A change in what the model may use.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Change {
+    allowed: Vec<AgentCapability>,
+    revoked: Vec<AgentCapability>,
+}
+
+impl Change {
+    fn is_empty(&self) -> bool {
+        self.allowed.is_empty() && self.revoked.is_empty()
+    }
+
+    /// The one line that tells the model of this change.
+    fn note(&self) -> String {
+        let labels = |capabilities: &[AgentCapability]| {
+            capabilities
+                .iter()
+                .map(|capability| capability.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut text = String::from("[Quip] Agent permissions changed.");
+        if !self.allowed.is_empty() {
+            text.push_str(&format!(" Now allowed: {}.", labels(&self.allowed)));
+        }
+        if !self.revoked.is_empty() {
+            text.push_str(&format!(" No longer allowed: {}.", labels(&self.revoked)));
+        }
+        text
+    }
+}
+
+/// What one execution told the model about its permissions, and what its
+/// next request tells it.
+#[derive(Default)]
+pub(super) struct Notice {
+    /// Whether `told` was read from the context the execution started with.
+    started: bool,
+    /// What the model was last told it may use: by its context when the
+    /// execution started, then by each request. `None` until a new chat's
+    /// first request, which needs no note.
+    told: Option<View>,
+    /// What the next request tells the model, or `None` while its note
+    /// waits for a request it can go in.
+    telling: Option<View>,
+    /// The note the next request carries, put there at an earlier pass.
+    placed: Option<Placed>,
+}
+
+/// A note at the end of the context, not sent yet.
+struct Placed {
+    /// The tool result or custom message that carries it.
+    node: NodeId,
+    /// The tool result's content without the note; `None` for a custom
+    /// message, which is only the note.
+    original: Option<Vec<ContentBlock>>,
+    text: String,
+}
+
+impl Notice {
+    /// A request was sent: what it told the model is what the model knows.
+    pub(super) fn sent(&mut self) {
+        if let Some(view) = self.telling.take() {
+            self.told = Some(view);
+        }
+        self.placed = None;
+    }
+}
+
+/// The end of the context a request is built from.
+enum Tail {
+    /// A tool result of its own node, which a context edit can extend.
+    Result {
+        node: NodeId,
+        content: Vec<ContentBlock>,
+    },
+    /// A message of its own node, which a custom message can follow.
+    Message(NodeId),
+    /// Agent mail, whose call and result come from one node, or nothing.
+    Other,
+}
+
+impl Tail {
+    fn of(projection: &NativeProjection) -> Self {
+        let (Some(message), Some(source)) = (
+            projection.messages.last(),
+            projection
+                .sources
+                .iter()
+                .rev()
+                .find(|source| source.message_count > 0),
+        ) else {
+            return Self::Other;
+        };
+        match (message.role, source.message_count) {
+            (Role::Tool, 1) => Self::Result {
+                node: source.node_id,
+                content: message.content.clone(),
+            },
+            (Role::Tool, _) => Self::Other,
+            _ => Self::Message(source.node_id),
+        }
+    }
+
+    fn node(&self) -> Option<NodeId> {
+        match self {
+            Self::Result { node, .. } | Self::Message(node) => Some(*node),
+            Self::Other => None,
+        }
     }
 }
 
@@ -156,6 +294,146 @@ impl Executor {
         text
     }
 
+    /// What `projection` tells the model it may use: its section, or for a
+    /// context without one, the tools it offers.
+    fn told_by(&self, projection: &NativeProjection) -> View {
+        projection
+            .system
+            .sections
+            .iter()
+            .find(|(name, _)| name == SECTION)
+            .and_then(|(_, text)| self.read_section(text))
+            // A context without a section, or with one this build did not
+            // write, says what is allowed by the tools it offers.
+            .unwrap_or_else(|| self.offered(&projection.system.tools))
+    }
+
+    /// The view whose section is `text`, among those this chat can be told.
+    fn read_section(&self, text: &str) -> Option<View> {
+        let listed: Vec<_> = (0..LISTED.len())
+            .filter(|index| self.lists(LISTED[*index]))
+            .collect();
+        (0..1_u32 << listed.len())
+            .map(|mask| {
+                let mut view = View([None; LISTED.len()]);
+                for (bit, index) in listed.iter().enumerate() {
+                    view.0[*index] = Some(mask >> bit & 1 == 1);
+                }
+                view
+            })
+            .find(|view| self.section_text(*view) == text)
+    }
+
+    /// What `tools` show the model may use: a capability one of them needs.
+    /// A missing tool says nothing, since the context may predate it.
+    fn offered(&self, tools: &[ToolDefinition]) -> View {
+        let offers = |capability| {
+            tools.iter().any(|tool| match capability {
+                AgentCapability::FileRead => tool.name == "read",
+                AgentCapability::FileWrite => tool.name == "write",
+                AgentCapability::Shell => tool.name == "bash",
+                AgentCapability::Browser => super::browser::is_browser_tool(&tool.name),
+                AgentCapability::Spawn => tool.name == "agent_spawn",
+                AgentCapability::FullAccess => false,
+            })
+        };
+        View(
+            LISTED.map(|capability| (self.lists(capability) && offers(capability)).then_some(true)),
+        )
+    }
+
+    /// Reads, once, what the context the execution started with told the
+    /// model, before the execution patches it.
+    pub(super) fn begin_notice(&self, notice: &mut Notice, loaded: &LoadedContext) {
+        if !notice.started {
+            notice.started = true;
+            notice.told = loaded.initialized.then(|| self.told_by(&loaded.projection));
+        }
+    }
+
+    /// At the boundary before a model request, once its tools are patched
+    /// for `permissions`: puts a note of what changed since the model was
+    /// last told at the end of the context, or revises the note an earlier
+    /// pass put there when they changed again.
+    pub(super) async fn tell(
+        &self,
+        lease: RunLease,
+        loaded: &mut LoadedContext,
+        notice: &mut Notice,
+        permissions: Option<AgentPermissions>,
+    ) -> Result<(), ExecutorError> {
+        let now = self.view(permissions);
+        notice.telling = Some(now);
+        let note = notice
+            .told
+            .map(|told| told.changes(now))
+            .filter(|change| !change.is_empty())
+            .map(|change| change.note());
+        if let Some(placed) = notice.placed.take()
+            && Tail::of(&loaded.projection).node() == Some(placed.node)
+        {
+            if note.as_ref() == Some(&placed.text) {
+                notice.placed = Some(placed);
+                return Ok(());
+            }
+            // They changed again since it was put there: take it back.
+            self.edit_tail(lease, loaded, placed.node, placed.original)
+                .await?;
+        }
+        let Some(text) = note else {
+            return Ok(());
+        };
+        match Tail::of(&loaded.projection) {
+            Tail::Result { node, content } => {
+                let mut edited = content.clone();
+                edited.push(ContentBlock::text(text.clone()));
+                self.edit_tail(lease, loaded, node, Some(edited)).await?;
+                notice.placed = Some(Placed {
+                    node,
+                    original: Some(content),
+                    text,
+                });
+            }
+            Tail::Message(_) => {
+                let payload = NodePayload::CustomMessage {
+                    kind: PERMISSIONS_NOTE.into(),
+                    content: vec![ContentBlock::text(text.clone())],
+                    display: false,
+                };
+                self.append(lease, &loaded.branch, payload).await?;
+                *loaded = self.load_context(loaded.branch.id).await?;
+                if let Some(node) = Tail::of(&loaded.projection).node() {
+                    notice.placed = Some(Placed {
+                        node,
+                        original: None,
+                        text,
+                    });
+                }
+            }
+            // The note waits for a request it can go in.
+            Tail::Other => notice.telling = None,
+        }
+        Ok(())
+    }
+
+    /// Replaces the content of `node` at the end of the context, or removes
+    /// it with `None`, and loads the context again.
+    async fn edit_tail(
+        &self,
+        lease: RunLease,
+        loaded: &mut LoadedContext,
+        target: NodeId,
+        replacement: Option<Vec<ContentBlock>>,
+    ) -> Result<(), ExecutorError> {
+        let edit = NodePayload::ContextEdit {
+            target,
+            replacement,
+        };
+        self.append(lease, &loaded.branch, edit).await?;
+        *loaded = self.load_context(loaded.branch.id).await?;
+        Ok(())
+    }
+
     /// Adds the section for `permissions` to `patch` when it differs from
     /// the one `projection` has, or removes it when they allow everything.
     pub(super) fn permissions_section_patch(
@@ -180,6 +458,24 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_names_only_capabilities_both_views_know() {
+        let before = View([Some(true), Some(false), Some(false), None, Some(true)]);
+        let now = View([Some(true), Some(true), Some(true), Some(true), Some(false)]);
+        let change = before.changes(now);
+        assert_eq!(
+            change.note(),
+            "[Quip] Agent permissions changed. Now allowed: file writes, shell commands. No \
+             longer allowed: sub-agents."
+        );
+        assert!(now.changes(now).is_empty());
+        assert_eq!(
+            now.changes(before).note(),
+            "[Quip] Agent permissions changed. Now allowed: sub-agents. No longer allowed: file \
+             writes, shell commands."
+        );
+    }
 
     #[test]
     fn lists_read_as_a_sentence() {
