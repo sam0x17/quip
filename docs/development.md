@@ -286,6 +286,22 @@ allowed, as `agent_follow_up` does; other messages are unaffected. The call's
 result records the refused capability and its source under
 `permission_denied`, also for a refusal made as the call runs.
 
+While the permissions are narrower than full access, the system prompt tells
+the model what they allow, what restricts the rest (a research workspace, its
+parent's limits or the settings) and that you can change the settings at any
+time. Under full access it says nothing, so a chat's requests stay as they
+were. After a change, the model's next request says what changed in one line,
+such as `[Quip] Agent permissions changed. Now allowed: file writes, shell
+commands.` Mid-turn the line ends the last tool result, so no user message
+enters the turn and the model's replayed reasoning stays in its requests; at
+the start of a turn it follows your message as a hidden note. If you widen the
+permissions while the model writes a final answer without tool calls, the turn
+goes on for one more request, which asks the model to continue if it stopped
+for lack of them and otherwise to reply "OK". A steering message you sent
+meanwhile is answered first; a follow-up waits for the turn to end, as usual.
+The turn goes on once for each set the permissions widen to, and never after a
+narrowing or a goal report, which the goal settles as written.
+
 Each turn reloads the skills its chat loaded whose files changed. A turn whose
 permissions allow no file reads offers no `load_skill` and reads no skill file:
 it keeps the loaded skills as they are, except one that skill discovery no
