@@ -1,5 +1,5 @@
 use super::*;
-use crate::Settings;
+use crate::{RuntimePaths, Settings};
 use quip_types::{AgentPermissions, RunId};
 
 /// A shell extension that speaks just enough of the wire format.
@@ -54,7 +54,11 @@ impl Fixture {
             .initialize(settings)
             .unwrap();
         Self {
-            extensions: Extensions::new(&paths, true, Arc::default()).unwrap(),
+            extensions: Extensions::new(
+                SettingsStore::open(&paths.config).unwrap(),
+                true,
+                Arc::default(),
+            ),
             directory,
         }
     }

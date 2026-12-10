@@ -493,8 +493,9 @@ fn check_settings(
 }
 
 /// What a running daemon makes of settings that do not load whole: it reads
-/// the agent permissions from their own tables, keeps those it last read
-/// for a newer file, and holds turns while they cannot be read.
+/// the agent permissions from their own tables but widens nothing from such
+/// a file, keeps those it last read for a newer file, and holds turns while
+/// they cannot be read.
 fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &SettingsError) {
     if let SettingsError::UnsupportedVersion(version) = error
         && *version > quip_runtime::settings::SETTINGS_SCHEMA_VERSION
@@ -514,10 +515,13 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
                 "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
             ),
         ),
-        AgentsRead::Ready { .. } => report.record(
+        AgentsRead::Ready { unread, .. } => report.record(
             "agent_settings",
-            Status::Ok,
-            "The agent permissions read on their own, so running turns keep their tools.",
+            Status::Notice,
+            format!(
+                "Part of settings.toml cannot be read ({}). Running turns keep their tools; until it is fixed, a narrowing of the agent permissions applies at once and a widening waits.",
+                unread.unwrap_or_else(|| error.to_string())
+            ),
         ),
         AgentsRead::Missing => {}
     }
@@ -775,8 +779,20 @@ mod tests {
         let (status, detail) =
             agent_settings_check("schema_version = 1\nrevision = 1\nfuture = \"sk-not-shown\"\n")
                 .unwrap();
-        assert!(status == Status::Ok, "{detail}");
+        assert!(status == Status::Notice, "{detail}");
+        assert!(detail.starts_with("Part of settings.toml cannot be read (future is unknown)."));
         assert!(!detail.contains("sk-not-shown"));
+        // A misspelled restriction is named, never reported as fine.
+        let (status, detail) = agent_settings_check(
+            "schema_version = 1\nrevision = 1\n\n[execution]\nmode = \"journal_only\"\n\n[agents.permission]\nfiles = \"read\"\n",
+        )
+        .unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(
+            detail.contains("(agents.permission is unknown)")
+                && detail.contains("a widening waits"),
+            "{detail}"
+        );
         let (status, detail) = agent_settings_check("schema_version = 2\nrevision = 1\n").unwrap();
         assert!(status == Status::Notice, "{detail}");
         assert_eq!(

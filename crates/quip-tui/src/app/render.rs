@@ -303,6 +303,11 @@ impl App {
                         preview.settings_keys.as_deref().unwrap_or("unreadable")
                     )
                     .into(),
+                    Some(preview) if preview.settings_keys.is_some() => format!(
+                        "Working. settings.toml ({}): wider permissions wait until it is fixed.",
+                        preview.settings_keys.as_deref().unwrap_or_default()
+                    )
+                    .into(),
                     _ => "Working".into(),
                 })
             });

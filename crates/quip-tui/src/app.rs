@@ -4050,6 +4050,18 @@ mod tests {
             "{:#?}",
             screen(&terminal)
         );
+        // A file read in part: the turn works, and says what waits.
+        let preview = app.preview.as_mut().unwrap();
+        preview.phase = TurnPhase::Generating;
+        preview.settings_keys = Some("agents.permission is unknown".into());
+        redraw(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).iter().any(|row| row.contains(
+                "Working. settings.toml (agents.permission is unknown): wider permissions wait until it is fixed."
+            )),
+            "{:#?}",
+            screen(&terminal)
+        );
     }
 
     #[test]

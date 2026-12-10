@@ -1,14 +1,17 @@
 //! The daemon reads the agent permissions, the MCP servers and the
 //! extensions from their own tables of `settings.toml`. A table a newer Quip
 //! added, a file a newer Quip saved, or a file an editor briefly renames
-//! away leaves a running turn's tools as they were. A file gone for over a
-//! second means the defaults, as it does for a daemon started without one.
+//! away leaves a running turn's tools as they were. A file this build cannot
+//! read whole never widens the permissions, so a misspelled restriction
+//! cannot read as full access, and a narrowing in it applies at once. A
+//! file gone for over a second means the defaults, as it does for a daemon
+//! started without one.
 use super::permissions_live::{
     NOTE_TOOL, advertised, assert_widened, begin, configure_external_tools, saved, say, start,
     switch_external_tools, system_patches,
 };
 use super::*;
-use quip_runtime::CredentialMode;
+use quip_runtime::{CredentialMode, Settings};
 
 fn settings_file(fixture: &Fixture) -> PathBuf {
     fixture.paths.config.join("settings.toml")
@@ -82,6 +85,131 @@ async fn unknown_settings_saved_mid_turn_keep_the_tools_and_the_mcp_server() {
     assert!(!tools[0].outcome.as_ref().unwrap().is_error);
     assert_nothing_removed(&history(&mut client, session.active_branch).await);
     say(&mut call, "Saved.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+/// Polls a run's preview until, while the turn works, it names what in
+/// `settings.toml` cannot be read.
+async fn naming_unread(client: &mut Client, run_id: RunId) -> String {
+    bounded(async {
+        loop {
+            if let ServerResult::TurnPreview(Some(preview)) = ask(
+                client,
+                ClientAction::GetTurnPreview {
+                    run_id,
+                    after: None,
+                },
+            )
+            .await
+                && preview.phase != TurnPhase::WaitingForSettings
+                && let Some(unread) = preview.settings_keys
+            {
+                break unread;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+/// A research chat whose file is saved mid-turn with `[agents.permission]`,
+/// which reads as the defaults' full access: its next request gets neither
+/// write nor bash, and the turn's preview names the key.
+#[tokio::test]
+async fn a_misspelled_restriction_saved_mid_turn_never_widens() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(!advertised(&first, "write") && !advertised(&first, "bash"));
+    let text = contents(&fixture).replace("[agents.permissions]", "[agents.permission]");
+    assert!(text.contains("[agents.permission]\n"), "{text}");
+    rewrite(&fixture, &text);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    assert!(!advertised(&second, "write") && !advertised(&second, "bash"));
+    assert!(advertised(&second, "read"));
+    assert_eq!(
+        naming_unread(&mut client, run.id).await,
+        "agents.permission is unknown"
+    );
+    let nodes = history(&mut client, session.active_branch).await;
+    assert_eq!(system_patches(&nodes).len(), 1, "only the turn's first");
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+/// A narrowing saved in a file this build cannot read whole applies at
+/// once: the rest of the file still restricts.
+#[tokio::test]
+async fn a_narrowing_in_a_file_read_in_part_applies_at_once() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, "write") && advertised(&first, "bash"));
+    let mut research = store.load().unwrap().settings;
+    research.agents.permissions = AgentPermissions::RESEARCH;
+    let text = format!("future_switch = true\n{}", research.to_toml().unwrap());
+    assert!(store.load().is_ok() && Settings::from_toml(&text).is_err());
+    rewrite(&fixture, &text);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    assert!(!advertised(&second, "write") && !advertised(&second, "bash"));
+    assert!(advertised(&second, "read"));
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+/// A key this build does not know inside an MCP server's table leaves the
+/// server and its tools in force mid-turn, and the server status names the
+/// key.
+#[tokio::test]
+async fn an_unknown_key_in_an_mcp_server_saved_mid_turn_keeps_the_server() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    configure_external_tools(&fixture, &store);
+    switch_external_tools(&store, true, false);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, NOTE_TOOL), "{first}");
+    let text = contents(&fixture).replace(
+        "[mcp.servers.notes]",
+        "[mcp.servers.notes]\nfuture_field = 1",
+    );
+    assert!(text.contains("future_field = 1"), "{text}");
+    rewrite(&fixture, &text);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    assert!(advertised(&second, NOTE_TOOL), "{second}");
+    let status = bounded(client.request(ClientAction::GetMcpStatus))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(status.contains("`future_field`"), "{status}");
+    assert_nothing_removed(&history(&mut client, session.active_branch).await);
+    say(&mut call, "Done.").await;
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
         RunState::Completed

@@ -1,5 +1,5 @@
 use super::*;
-use crate::Settings;
+use crate::{RuntimePaths, Settings};
 use quip_agent::bridge::StoredArtifacts;
 use quip_store::BlobStore;
 use quip_tools::native::{ObserverFuture, ProcessObserver, ToolLimits, browser::LIGHTPANDA_TOOLS};
@@ -78,7 +78,8 @@ done
             ))),
             process_observer: Arc::new(NoProcesses),
         };
-        let pool = Browsers::new(config, &paths, true).unwrap();
+        let pool =
+            Browsers::new(config, SettingsStore::open(&paths.config).unwrap(), true).unwrap();
         Self {
             root,
             executable,

@@ -1,5 +1,6 @@
 use crate::{
-    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, settings::AgentsRead,
+    Result, RuntimeError, SettingsError, SettingsStore,
+    settings::{AgentTables, AgentsRead},
 };
 use quip_agent::executor::{BrowserFuture, BrowserTools, settings_unreadable};
 use quip_tools::{
@@ -38,9 +39,10 @@ struct Shared {
 }
 
 impl Browsers {
+    /// `settings` are the daemon's settings readers.
     pub(crate) fn new(
         mut config: LightpandaConfig,
-        paths: &RuntimePaths,
+        settings: SettingsStore,
         agents_from_settings: bool,
     ) -> Result<Self> {
         if !config.executable.is_absolute() || config.idle_timeout.is_zero() {
@@ -48,7 +50,6 @@ impl Browsers {
                 "invalid Lightpanda configuration".into(),
             ));
         }
-        let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
         match settings.load() {
             Ok(_) | Err(SettingsError::Missing) => {}
             Err(error) => return Err(settings_error(error)),
@@ -126,8 +127,18 @@ impl Browsers {
 }
 
 impl Shared {
+    /// Whether Lightpanda's tools are offered. Settings that cannot be read
+    /// leave the switch and permissions last in force, so they neither offer
+    /// nor withdraw the tools; a call is refused on its own.
     fn enabled(&self) -> bool {
-        self.switch() == Ok(true)
+        self.settings
+            .agents_in_force()
+            .is_ok_and(|tables| self.allows(tables))
+    }
+
+    fn allows(&self, tables: AgentTables) -> bool {
+        tables.lightpanda == Some(true)
+            && (!self.agents_from_settings || tables.agents.permissions.browser)
     }
 
     /// Reads only the Lightpanda switch and the agent permissions, so a
@@ -136,8 +147,7 @@ impl Shared {
     /// tables that cannot be read.
     fn switch(&self) -> std::result::Result<bool, String> {
         match self.settings.load_agents() {
-            AgentsRead::Ready { tables, .. } => Ok(tables.lightpanda == Some(true)
-                && (!self.agents_from_settings || tables.agents.permissions.browser)),
+            AgentsRead::Ready { tables, .. } => Ok(self.allows(tables)),
             AgentsRead::Missing => Ok(true),
             AgentsRead::Held(keys) => Err(keys),
         }

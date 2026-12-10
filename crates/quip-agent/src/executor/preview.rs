@@ -28,6 +28,9 @@ struct Live {
     preview: TurnPreview,
     published: Option<Instant>,
     dirty: bool,
+    /// What in `settings.toml` the last read could not, which the preview
+    /// names whenever the turn is not held.
+    unread: Option<String>,
 }
 
 impl Progress {
@@ -49,6 +52,7 @@ impl Progress {
                 },
                 published: None,
                 dirty: false,
+                unread: None,
             }),
         }
     }
@@ -70,11 +74,29 @@ impl Progress {
         let Some(state) = &mut self.state else {
             return;
         };
-        state.preview.phase = phase;
+        // The hold's keys go with it, back to what the last read could not.
         if phase != TurnPhase::WaitingForSettings {
-            state.preview.settings_keys = None;
+            state.preview.settings_keys.clone_from(&state.unread);
         }
+        state.preview.phase = phase;
         self.publish(true);
+    }
+
+    /// What in `settings.toml` the last read could not, so a widening there
+    /// waits, or `None`. The preview names it while the turn is not held.
+    /// Publishes only a change.
+    pub(super) fn settings_unread(&mut self, unread: Option<&str>) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        if state.unread.as_deref() == unread {
+            return;
+        }
+        state.unread = unread.map(str::to_owned);
+        if state.preview.phase != TurnPhase::WaitingForSettings {
+            state.preview.settings_keys.clone_from(&state.unread);
+            self.publish(true);
+        }
     }
 
     /// The turn waits until `settings.toml` reads again; `keys` names what

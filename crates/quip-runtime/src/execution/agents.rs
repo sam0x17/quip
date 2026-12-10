@@ -10,7 +10,6 @@ use quip_agent::executor::{
 use quip_store::{AgentActor, AgentPolicy, Store, StoreError};
 use quip_tools::ToolResult;
 use serde::Serialize;
-use std::sync::PoisonError;
 use tokio::sync::{Mutex, Notify};
 
 const PAGE: u32 = 32;
@@ -19,9 +18,9 @@ pub(super) struct Coordination {
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,
+    /// The daemon's settings readers, when the agent settings come from the
+    /// saved file.
     saved_settings: Option<crate::SettingsStore>,
-    /// The agent settings last read, the startup settings before the first.
-    last_read: std::sync::Mutex<AgentSettings>,
     blobs: Arc<BlobStore>,
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
@@ -29,68 +28,65 @@ pub(super) struct Coordination {
 }
 
 impl Coordination {
+    /// `settings` are the daemon's settings readers, which it gave the
+    /// startup settings.
     pub(super) fn new(
         journal: JournalHandle,
         blobs: Arc<BlobStore>,
         paths: &RuntimePaths,
         tools: Arc<NativeTools>,
         config: &ExecutionConfig,
-    ) -> Result<Self> {
-        let saved_settings = config
-            .agents_from_settings
-            .then(|| crate::SettingsStore::open(&paths.config))
-            .transpose()
-            .map_err(|error| RuntimeError::State(error.to_string()))?;
-        Ok(Self {
+        settings: &crate::SettingsStore,
+    ) -> Self {
+        Self {
             workspaces: workspace::Workspaces::new(&paths.state, journal.clone(), tools),
             journal,
             model: config.provider.profile().model.clone(),
             initial_settings: config.agents,
-            saved_settings,
-            last_read: std::sync::Mutex::new(config.agents),
+            saved_settings: config.agents_from_settings.then(|| settings.clone()),
             blobs,
             signal: Arc::new(Notify::new()),
             spawn_lock: Mutex::new(()),
-        })
+        }
     }
 
     /// The ceiling for a turn: while the agent tables cannot be read, it
-    /// waits instead of losing its tools.
+    /// waits instead of losing its tools, and while part of the file cannot
+    /// be read, it says what.
     pub(super) fn ceiling(&self) -> quip_agent::executor::Ceiling {
-        match self.read_settings() {
-            Ok(settings) => quip_agent::executor::Ceiling::Ready(settings.permissions),
-            Err(keys) => quip_agent::executor::Ceiling::Held { keys },
+        use crate::settings::AgentsRead;
+        use quip_agent::executor::Ceiling;
+        let Some(store) = &self.saved_settings else {
+            return Ceiling::Ready(self.initial_settings.permissions);
+        };
+        match store.load_agents() {
+            AgentsRead::Ready {
+                tables,
+                unread: Some(unread),
+                ..
+            } => Ceiling::Limited {
+                permissions: tables.agents.permissions,
+                unread,
+            },
+            AgentsRead::Ready { tables, .. } => Ceiling::Ready(tables.agents.permissions),
+            // No file means the defaults, as `quip settings init` writes them.
+            AgentsRead::Missing => Ceiling::Ready(AgentSettings::default().permissions),
+            AgentsRead::Held(keys) => Ceiling::Held { keys },
         }
     }
 
     /// The agent settings for a tool's own check, the policies and the
-    /// user's shell. While they cannot be read, the last ones read stay in
-    /// force: nothing is granted or taken away, and the schedulers start no
-    /// turn until they read again.
+    /// user's shell. While they cannot be read, those last in force stay:
+    /// nothing is granted or taken away, and the schedulers start no turn
+    /// until they read again.
     pub(super) fn settings(&self) -> AgentSettings {
-        self.read_settings().unwrap_or_else(|_| *self.last_read())
-    }
-
-    /// The agent settings in force, read from their own tables, or what in
-    /// the file cannot be read: keys or a line, never a value.
-    fn read_settings(&self) -> std::result::Result<AgentSettings, String> {
         let Some(store) = &self.saved_settings else {
-            return Ok(self.initial_settings);
+            return self.initial_settings;
         };
-        let settings = match store.load_agents() {
-            crate::settings::AgentsRead::Ready { tables, .. } => tables.agents,
-            // No file means the defaults, as `quip settings init` writes them.
-            crate::settings::AgentsRead::Missing => AgentSettings::default(),
-            crate::settings::AgentsRead::Held(keys) => return Err(keys),
-        };
-        *self.last_read() = settings;
-        Ok(settings)
-    }
-
-    fn last_read(&self) -> std::sync::MutexGuard<'_, AgentSettings> {
-        self.last_read
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        // The readers have the startup settings, so some are always in force.
+        store
+            .agents_in_force()
+            .map_or(self.initial_settings, |tables| tables.agents)
     }
 
     fn policy(&self, settings: AgentSettings) -> AgentPolicy {

@@ -2,8 +2,9 @@
 //!
 //! An unreadable file is neither a narrowing nor a widening: the turn keeps
 //! its tool list and its loaded skills, holds no inference slot, and goes on
-//! within a quarter second of the file reading again. Cancellation and an
-//! engine revoke end the wait as they end a wait for admission.
+//! within a quarter second of the file reading again, with the external tools
+//! the fix allowed, enabled or switched off. Cancellation and an engine
+//! revoke end the wait as they end a wait for admission.
 
 use super::*;
 
@@ -16,6 +17,13 @@ const RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
 pub enum Ceiling {
     /// The settings allow these permissions.
     Ready(AgentPermissions),
+    /// Part of the settings cannot be read, named by `unread`, never by
+    /// value. `permissions` are what the rest allows within the last
+    /// settings read whole: a narrowing applies, a widening waits.
+    Limited {
+        permissions: AgentPermissions,
+        unread: String,
+    },
     /// The settings cannot be read, so nothing is granted or taken away
     /// until they can. `keys` names what is wrong, never a value.
     Held { keys: String },
@@ -69,22 +77,56 @@ impl Executor {
     }
 
     /// Holds a request that already had its slot: waits for the settings
-    /// without it, then queues for the slot again through the same gate,
-    /// and passes the same dispatch check, as its first admission. Returns
-    /// the new permit, or how the turn ended.
+    /// without it, discovers the external tools the fix allowed, enabled or
+    /// switched off as the loop top does, then queues for the slot again
+    /// through the same gate, and passes the same dispatch check, as its
+    /// first admission. Returns the new permit, or how the turn ended.
     pub(super) async fn hold_and_readmit<'a>(
         &self,
         lease: RunLease,
-        keys: String,
+        mut keys: String,
+        loaded: &mut LoadedContext,
         (gate, admission): (Option<&dyn InferenceGate>, &'a Semaphore),
         signals: (&Cancellation, Option<&Cancellation>),
         progress: &mut Progress,
     ) -> Result<Result<Permit<'a>, TurnOutcome>, ExecutorError> {
-        if let Some(outcome) = self.hold(lease, keys, signals, progress).await? {
-            return Ok(Err(outcome));
+        let (cancellation, revoked) = signals;
+        loop {
+            if let Some(outcome) = self.hold(lease, keys, signals, progress).await? {
+                return Ok(Err(outcome));
+            }
+            let permissions = match self.current_permissions() {
+                Ok(permissions) => permissions,
+                Err(next) => {
+                    keys = next;
+                    continue;
+                }
+            };
+            // Discovery can start processes, so it runs here, without the
+            // slot, as at the loop top.
+            let patch = self
+                .external_tools_patch(&loaded.projection, cancellation, permissions)
+                .await;
+            if cancellation.is_cancelled() {
+                return self
+                    .pause(lease, "turn cancelled before model dispatch")
+                    .await
+                    .map(Err);
+            }
+            // Settings that broke again during discovery may have hidden
+            // tools that are still allowed: nothing is patched.
+            if let Err(next) = self.current_permissions() {
+                keys = next;
+                continue;
+            }
+            if let Some(patch) = patch {
+                self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
+                    .await?;
+                *loaded = self.load_context(loaded.branch.id).await?;
+            }
+            break;
         }
         progress.phase(TurnPhase::WaitingForModel);
-        let (cancellation, revoked) = signals;
         let engine = match gate.map(InferenceGate::acquire).transpose() {
             Ok(engine) => engine,
             Err(_) if cancellation.is_cancelled() => {

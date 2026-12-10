@@ -315,3 +315,202 @@ async fn cancelling_a_held_turn_pauses_it() {
     );
     assert!(system_patches(&fixture).is_empty());
 }
+
+/// A browser adapter whose settings read the way a careless one would: no
+/// tools while the shared ceiling is held. `arm` makes its next revision
+/// read find the file just broken.
+struct Racing {
+    ceiling: Arc<Mutex<executor::Ceiling>>,
+    arm: AtomicBool,
+}
+
+impl ExternalTools for Racing {
+    fn definitions<'a>(
+        &'a self,
+        _: &'a Cancellation,
+    ) -> ExternalToolFuture<'a, Vec<ToolDefinition>> {
+        Box::pin(async move {
+            if matches!(
+                *self.ceiling.lock().unwrap(),
+                executor::Ceiling::Held { .. }
+            ) {
+                return Vec::new();
+            }
+            vec![ToolDefinition {
+                name: format!("{LIGHTPANDA_TOOL_PREFIX}goto"),
+                description: "A fake external tool.".into(),
+                parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            }]
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Value,
+        _: &'a ToolContext,
+        _: &'a Cancellation,
+    ) -> ExternalToolFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async { panic!("the scripted model never calls an external tool") })
+    }
+
+    fn revision(&self) -> Option<u64> {
+        if self.arm.swap(false, Ordering::SeqCst) {
+            *self.ceiling.lock().unwrap() = executor::Ceiling::Held { keys: KEYS.into() };
+        }
+        match *self.ceiling.lock().unwrap() {
+            executor::Ceiling::Held { .. } => None,
+            _ => Some(1),
+        }
+    }
+}
+
+/// Settings that break between the reads right after admission do not
+/// make a family read as switched off: nothing is removed, the request
+/// waits, and the one after the fix has the browser's tools.
+#[tokio::test]
+async fn settings_that_break_between_the_checks_after_admission_remove_no_tool() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let observer = recorder(&mut fixture);
+    let racing = Arc::new(Racing {
+        ceiling: ceiling.0.clone(),
+        arm: AtomicBool::new(false),
+    });
+    fixture.executor.browser = Some(racing.clone());
+    let slot = fixture
+        .executor
+        .admission
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let goto = format!("{LIGHTPANDA_TOOL_PREFIX}goto");
+    let script = async {
+        gate.acquired.notified().await;
+        racing.arm.store(true, Ordering::SeqCst);
+        drop(slot);
+        until_held(&observer).await;
+        assert_no_request(&mut model).await;
+        let removed: Vec<_> = system_patches(&fixture)
+            .into_iter()
+            .flat_map(|patch| patch.tools_removed)
+            .collect();
+        assert!(removed.is_empty(), "{removed:?}");
+        ceiling.set(AgentPermissions::FULL);
+        let (stream, request) = model.next().await;
+        say(stream, "Done.").await;
+        request
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert!(tool_names(&request).contains(&goto), "{request}");
+    assert!(
+        system_patches(&fixture)
+            .iter()
+            .all(|patch| patch.tools_removed.is_empty())
+    );
+}
+
+/// Settings that break while the request is counted, and a fix that also
+/// enables an MCP server: the held request discovers the server without
+/// its slot before it queues again, so the request after the fix has it.
+#[tokio::test]
+async fn a_fix_that_enables_a_server_reaches_the_request_held_for_it() {
+    let mut model = ScriptedModel::start(true).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    let gate = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(gate.clone());
+    let observer = recorder(&mut fixture);
+    let ceiling = Ceiling::install(&mut fixture, AgentPermissions::FULL);
+    let mcp = with_mcp(&mut fixture, &gate);
+    let script = async {
+        let (stream, first) = model.next().await;
+        assert!(is_count(&first));
+        assert!(!tool_names(&first).contains(NOTE_TOOL));
+        ceiling.hold(KEYS);
+        count(stream).await;
+        until_held(&observer).await;
+        mcp.enabled.store(true, Ordering::SeqCst);
+        ceiling.set(AgentPermissions::FULL);
+        let (stream, second) = model.next().await;
+        assert!(is_count(&second), "the request is counted again");
+        count(stream).await;
+        let (stream, request) = model.next().await;
+        say(stream, "Done.").await;
+        request
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert!(tool_names(&request).contains(NOTE_TOOL), "{request}");
+    let discoveries = mcp.discoveries.lock().unwrap().clone();
+    assert!(!discoveries.is_empty());
+    assert!(
+        discoveries.iter().all(|state| *state == (1, 0)),
+        "discovery runs without the slot or an engine lease: {discoveries:?}"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2, "admitted again");
+}
+
+/// Settings read in part narrow the turn without a hold, and its preview
+/// says what cannot be read while it works.
+#[tokio::test]
+async fn settings_read_in_part_narrow_the_turn_and_say_what_waits() {
+    const UNREAD: &str = "agents.permission is unknown";
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, ceiling, _gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let observer = recorder(&mut fixture);
+    *ceiling.0.lock().unwrap() = executor::Ceiling::Limited {
+        permissions: AgentPermissions::RESEARCH,
+        unread: UNREAD.into(),
+    };
+    let script = async {
+        let (stream, request) = model.next().await;
+        say(stream, "Done.").await;
+        request
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    let tools = tool_names(&request);
+    assert!(tools.contains("read"), "{tools:?}");
+    assert!(
+        tools.is_disjoint(&names(&["write", "edit", "bash"])),
+        "{tools:?}"
+    );
+    let previews = observer.previews.lock().unwrap();
+    assert!(previews.iter().any(|preview| {
+        preview.snapshot.phase == TurnPhase::Generating
+            && preview.snapshot.settings_keys.as_deref() == Some(UNREAD)
+    }));
+    assert!(
+        previews
+            .iter()
+            .all(|preview| preview.snapshot.phase != TurnPhase::WaitingForSettings)
+    );
+}

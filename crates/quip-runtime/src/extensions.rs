@@ -12,7 +12,7 @@
 //! response is lost after dispatch becomes `outcome_unknown`.
 
 use crate::{
-    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
+    Result, RuntimeError, SettingsError, SettingsStore,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
 };
 use quip_agent::executor::{ExternalToolFuture, ExternalTools, settings_unreadable};
@@ -89,7 +89,8 @@ pub(crate) fn may_launch(extension: &DiscoveredExtension) -> bool {
 }
 
 /// Reads only `[extensions]`, so a problem elsewhere in the file leaves
-/// them as they are.
+/// them as they are. While `[extensions]` cannot be read, those last read
+/// stay in force.
 fn load(settings: &SettingsStore) -> std::result::Result<Vec<DiscoveredExtension>, SettingsError> {
     settings
         .load_extensions()
@@ -107,6 +108,15 @@ fn allowed(settings: &SettingsStore) -> std::result::Result<bool, String> {
         AgentsRead::Missing => Ok(true),
         AgentsRead::Held(keys) => Err(keys),
     }
+}
+
+/// Whether the agent permissions in force allow extension tools, for
+/// offering them. Settings that cannot be read leave those last in force,
+/// so they neither offer nor withdraw a tool; a call refuses on its own.
+fn allowed_in_force(settings: &SettingsStore) -> bool {
+    settings
+        .agents_in_force()
+        .is_ok_and(|tables| tables.agents.permissions == quip_types::AgentPermissions::FULL)
 }
 
 /// Chats that have started or listed an extension, shared with their turns'
@@ -325,15 +335,15 @@ impl Drop for TurnExtensions {
 }
 
 impl Extensions {
-    /// `added` is notified each time a turn adds a chat to the table.
+    /// `settings` are the daemon's settings readers. `added` is notified
+    /// each time a turn adds a chat to the table.
     pub(crate) fn new(
-        paths: &RuntimePaths,
+        settings: SettingsStore,
         agents_from_settings: bool,
         added: Arc<Notify>,
-    ) -> Result<Self> {
-        Ok(Self {
-            settings: SettingsStore::open(&paths.config)
-                .map_err(|error| RuntimeError::State(error.to_string()))?,
+    ) -> Self {
+        Self {
+            settings,
             agents_from_settings,
             chats: Chats::default(),
             added,
@@ -341,7 +351,7 @@ impl Extensions {
             cleanup: None,
             commands: JoinSet::new(),
             cancellations: HashMap::new(),
-        })
+        }
     }
 
     /// Whether any configured extension may start a process.
@@ -456,9 +466,14 @@ impl Extensions {
         !self.chats().is_empty()
     }
 
+    /// Each extension as the file has it now: one that cannot be read is an
+    /// error that names its key, though turns keep the extensions last read.
     pub(crate) fn status(&self) -> Result<Vec<ExtensionStatus>> {
-        let extensions =
-            load(&self.settings).map_err(|error| RuntimeError::State(error.to_string()))?;
+        let extensions = self
+            .settings
+            .read_extensions()
+            .map(|extensions| discover(&extensions))
+            .map_err(|error| RuntimeError::State(error.to_string()))?;
         let mut statuses = Vec::with_capacity(extensions.len());
         for extension in extensions {
             let mut status = ExtensionStatus {
@@ -628,7 +643,7 @@ impl ChatScope {
     /// The tools' revision for [`ExternalTools::revision`]: the extensions
     /// that may launch, while this chat may use them.
     fn revision(&self) -> Option<u64> {
-        if self.agents_from_settings && allowed(&self.settings) != Ok(true) {
+        if self.agents_from_settings && !allowed_in_force(&self.settings) {
             return None;
         }
         let launchable: Vec<_> = load(&self.settings)
@@ -644,15 +659,17 @@ impl ChatScope {
         Some(hasher.finish())
     }
 
-    fn access(&self, name: &str) -> Access {
-        let Ok(extensions) = load(&self.settings) else {
-            return Access::Unavailable;
-        };
-        let Some(extension) = extensions
+    /// The extension `name` while it may launch.
+    fn launchable(&self, name: &str) -> Option<DiscoveredExtension> {
+        load(&self.settings)
+            .ok()?
             .into_iter()
             .find(|extension| extension.name == name)
             .filter(may_launch)
-        else {
+    }
+
+    fn access(&self, name: &str) -> Access {
+        let Some(extension) = self.launchable(name) else {
             return Access::Unavailable;
         };
         if self.agents_from_settings {
@@ -665,11 +682,12 @@ impl ChatScope {
         Access::Allowed(extension)
     }
 
+    /// The extension `name` as its tools are offered and checked during a
+    /// call: settings that cannot be read leave the permissions last in
+    /// force, so they neither offer nor withdraw it.
     fn current(&self, name: &str) -> Option<DiscoveredExtension> {
-        match self.access(name) {
-            Access::Allowed(extension) => Some(extension),
-            Access::Restricted | Access::Held(_) | Access::Unavailable => None,
-        }
+        self.launchable(name)
+            .filter(|_| !self.agents_from_settings || allowed_in_force(&self.settings))
     }
 
     fn permitted(&self, extension: &DiscoveredExtension) -> bool {
@@ -941,6 +959,11 @@ impl ChatScope {
                 return list;
             }
         };
+        if let Err(error) = self.settings.read_extensions() {
+            list.diagnostics.push(format!(
+                "{error}. Until it is fixed, the extensions last read stay in force."
+            ));
+        }
         let turn_running = self
             .chat
             .get()

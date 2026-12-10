@@ -269,12 +269,19 @@ permission change on its own to apply it at once.
 
 Quip reads the agent permissions, the `lightpanda` switch, `[mcp]` and
 `[extensions]` each from their own part of `settings.toml`. A key or table this
-build does not know, such as one a newer Quip saved, leaves running chats with
-the tools they had. A file saved by a newer Quip, with a higher
-`schema_version`, keeps the permissions the daemon last read until it restarts;
-`quip doctor` says so. No file means the defaults, full access, whether it was
-missing at startup or removed later. A file that an editor renames away and
-writes again within a second changes nothing.
+build does not know, such as one a newer Quip saved or a misspelled
+`[agents.permission]`, never widens the permissions: the rest of the file
+applies only as far as the last file Quip read whole allowed, or before one,
+the settings the daemon started with. A narrowing in it applies at once; a
+widening waits until the file is fixed. Running chats keep their tools, and the
+terminal shows `Working. settings.toml (<keys>): wider permissions wait until
+it is fixed.` An `[mcp]` or `[extensions]` table that cannot be read leaves the
+servers and extensions last read in force, so no tool is added or removed
+until it is fixed; their status names the key. A file saved by a newer Quip,
+with a higher `schema_version`, keeps the permissions in force until the daemon
+restarts. `quip doctor` reports each of these. No file means the defaults, full
+access, whether it was missing at startup or removed later. A file that an
+editor renames away and writes again within a second changes nothing.
 
 A file Quip cannot read, because of a syntax error or an invalid `[agents]` or
 `[agents.permissions]` table, neither narrows nor widens the permissions.
@@ -282,9 +289,10 @@ Running turns wait before their next model request or tool call, without an
 inference slot, and the terminal shows `Waiting for settings.toml (<keys>).
 quip doctor shows the problem.` No goal attempt or sub-agent turn starts. A
 goal stays running and is not charged for the wait, and `/goal status` gives
-the reason. Within a second of the fix, the work goes on with the same tools.
-Browsers, MCP servers and extensions that are already open stay open. These
-messages name keys or a line number, never a value.
+the reason. Within a second of the fix, the work goes on with the same tools,
+plus any server, extension or Lightpanda the fix enabled. Browsers, MCP servers
+and extensions that are already open stay open. These messages name keys or a
+line number, never a value.
 
 ### Lightpanda browser tools
 

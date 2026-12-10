@@ -285,6 +285,11 @@ impl Supervisor {
         );
         let tools = Arc::new(NativeTools::new());
         let tool_signal = Arc::new(tokio::sync::Notify::new());
+        // One set of settings readers, so every check knows what the others
+        // last found, starting from the settings the daemon started with.
+        let settings = crate::SettingsStore::open(&paths.config)
+            .map_err(|error| RuntimeError::State(error.to_string()))?;
+        settings.start_with(config.agents);
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             environments: EnvironmentStore::open(&paths.state)?,
@@ -295,7 +300,8 @@ impl Supervisor {
                 paths,
                 tools,
                 &config,
-            )?),
+                &settings,
+            )),
             settings_watch: false,
             blobs,
             stopping: false,
@@ -305,10 +311,16 @@ impl Supervisor {
             browsers: config
                 .lightpanda
                 .clone()
-                .map(|browser| Browsers::new(browser, paths, config.agents_from_settings))
+                .map(|browser| {
+                    Browsers::new(browser, settings.clone(), config.agents_from_settings)
+                })
                 .transpose()?,
-            mcp: McpServers::new(paths, config.agents_from_settings, tool_signal.clone())?,
-            extensions: Extensions::new(paths, config.agents_from_settings, tool_signal.clone())?,
+            mcp: McpServers::new(
+                settings.clone(),
+                config.agents_from_settings,
+                tool_signal.clone(),
+            ),
+            extensions: Extensions::new(settings, config.agents_from_settings, tool_signal.clone()),
             tool_signal,
             config,
             journal,
@@ -382,7 +394,7 @@ impl Supervisor {
         let coordination = self.coordination.clone();
         Arc::new(move || match coordination.ceiling() {
             quip_agent::executor::Ceiling::Held { keys } => Some(keys),
-            quip_agent::executor::Ceiling::Ready(_) => None,
+            _ => None,
         })
     }
 

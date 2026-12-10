@@ -15,7 +15,9 @@ pub struct TurnPreview {
     pub usage: TokenUsage,
     pub truncated: bool,
     /// While `phase` is `WaitingForSettings`: what in `settings.toml`
-    /// cannot be read, by key or line, never a value.
+    /// cannot be read, by key or line, never a value. In another phase:
+    /// what this build cannot read in it, so the turn works with what the
+    /// rest allows and a widening waits until it is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_keys: Option<String>,
 }

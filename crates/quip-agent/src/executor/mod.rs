@@ -276,6 +276,7 @@ impl Executor {
                     None => continue,
                 },
             };
+            progress.settings_unread(self.settings_unread().as_deref());
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -385,6 +386,11 @@ impl Executor {
                     .await;
             }
             if let Some(patch) = external_patch {
+                // Settings that broke during discovery may have hidden tools
+                // that are still allowed: the loop top waits for them.
+                if self.current_permissions().is_err() {
+                    continue;
+                }
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 continue;
@@ -480,6 +486,12 @@ impl Executor {
             }
             // Removing those of one switched off needs no discovery.
             if let Some(patch) = self.switched_off_patch(&loaded.projection, latest) {
+                // One that reads as off because the settings broke since
+                // `latest` was read waits at the loop top instead.
+                if self.current_permissions().is_err() {
+                    drop(permit);
+                    continue;
+                }
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 loaded = self.load_context(run.branch_id).await?;
@@ -529,7 +541,14 @@ impl Executor {
                     coordinated::Recheck::Held(keys) => {
                         drop(permit);
                         permit = match self
-                            .hold_and_readmit(lease, keys, (gate, admission), signals, progress)
+                            .hold_and_readmit(
+                                lease,
+                                keys,
+                                &mut loaded,
+                                (gate, admission),
+                                signals,
+                                progress,
+                            )
                             .await?
                         {
                             Ok(permit) => permit,

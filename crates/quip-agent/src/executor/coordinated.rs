@@ -279,8 +279,9 @@ impl Executor {
     /// The request holds its inference permit here, so the tools of a newly
     /// permitted browser, MCP server or extension are not discovered: the
     /// check right after admission already gave up the permit for a family
-    /// allowed during the wait, and one allowed during a compaction or token
-    /// count is added at the loop top, for the next request.
+    /// allowed during the wait, a held request discovers before it queues
+    /// again, and one allowed during a compaction or token count is added at
+    /// the loop top, for the next request.
     pub(super) async fn recheck_permissions(
         &self,
         lease: RunLease,
@@ -312,13 +313,28 @@ impl Executor {
     /// cannot be read while the ceiling is held.
     pub(super) fn current_permissions(&self) -> Result<Option<AgentPermissions>, String> {
         match self.permission_ceiling.as_ref().map(|current| current()) {
-            Some(super::Ceiling::Ready(ceiling)) => Ok(Some(
+            Some(
+                super::Ceiling::Ready(ceiling)
+                | super::Ceiling::Limited {
+                    permissions: ceiling,
+                    ..
+                },
+            ) => Ok(Some(
                 self.permissions
                     .unwrap_or(AgentPermissions::FULL)
                     .intersect(ceiling),
             )),
             Some(super::Ceiling::Held { keys }) => Err(keys),
             None => Ok(self.permissions),
+        }
+    }
+
+    /// What in the settings cannot be read while the ceiling is what the
+    /// rest allows, so a widening there waits.
+    pub(super) fn settings_unread(&self) -> Option<String> {
+        match self.permission_ceiling.as_ref().map(|current| current()) {
+            Some(super::Ceiling::Limited { unread, .. }) => Some(unread),
+            _ => None,
         }
     }
 

@@ -1,5 +1,5 @@
 use crate::{
-    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
+    Result, RuntimeError, SettingsError, SettingsStore,
     settings::{AgentsRead, McpServerSettings},
 };
 use quip_agent::executor::{ExternalToolFuture, ExternalTools, settings_unreadable};
@@ -87,21 +87,21 @@ struct TurnTools {
 }
 
 impl McpServers {
-    /// `added` is notified each time a turn adds a chat to the table.
+    /// `settings` are the daemon's settings readers. `added` is notified
+    /// each time a turn adds a chat to the table.
     pub(crate) fn new(
-        paths: &RuntimePaths,
+        settings: SettingsStore,
         agents_from_settings: bool,
         added: Arc<Notify>,
-    ) -> Result<Self> {
-        let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             settings,
             agents_from_settings,
             chats: Chats::default(),
             added,
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
             cleanup: None,
-        })
+        }
     }
 
     /// A root chat's adapter for one turn. It has no tools while no server is
@@ -135,8 +135,14 @@ impl McpServers {
         !self.chats().is_empty()
     }
 
+    /// Each server as the file has it now: one that cannot be read is an
+    /// error that names its key, though turns keep the servers last read.
     pub(crate) fn status(&self) -> Result<Vec<McpServerStatus>> {
-        let settings = load_servers(&self.settings).map_err(settings_error)?;
+        let settings = self
+            .settings
+            .read_mcp()
+            .map(|mcp| mcp.servers)
+            .map_err(settings_error)?;
         let mut statuses = Vec::with_capacity(settings.len());
         for (name, server) in settings {
             let mut status = McpServerStatus {
@@ -245,16 +251,15 @@ impl TurnTools {
         Some(self.chat.get_or_init(|| chat))
     }
 
-    /// Whether the agent permissions allow MCP tools, which need full access.
+    /// Whether the agent permissions in force allow MCP tools, which need
+    /// full access. Settings that cannot be read leave those last in force,
+    /// so they neither offer nor withdraw a tool; a call refuses on its own.
     fn allowed(&self) -> bool {
         !self.agents_from_settings
-            || match self.settings.load_agents() {
-                AgentsRead::Ready { tables, .. } => {
-                    tables.agents.permissions == quip_types::AgentPermissions::FULL
-                }
-                AgentsRead::Missing => true,
-                AgentsRead::Held(_) => false,
-            }
+            || self
+                .settings
+                .agents_in_force()
+                .is_ok_and(|tables| tables.agents.permissions == quip_types::AgentPermissions::FULL)
     }
 
     fn permission_matches(
@@ -489,7 +494,8 @@ impl ExternalTools for TurnTools {
 }
 
 /// Reads only `[mcp]`, so a problem elsewhere in the file leaves the
-/// servers as they are.
+/// servers as they are. While `[mcp]` cannot be read, the servers last read
+/// stay in force.
 fn load_servers(settings: &SettingsStore) -> std::result::Result<ServerSettings, SettingsError> {
     settings.load_mcp().map(|mcp| mcp.servers)
 }
