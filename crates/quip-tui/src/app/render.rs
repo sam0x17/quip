@@ -231,21 +231,22 @@ impl App {
                 cursor: None,
             };
         }
-        let open_chat = self.session.as_ref().map(|session| {
-            let used = self
+        let open_chat = self.session.as_ref().map(|session| super::probe::OpenChat {
+            name: &session.name,
+            used: self
                 .usage
                 .as_ref()
-                .map_or(0, |usage| prompt_tokens(usage) + usage.output);
-            (session.name.clone(), used)
+                .map_or(0, |usage| prompt_tokens(usage) + usage.output),
+            ceiling: self
+                .models
+                .state()
+                .filter(|state| state.session_id == session.id)
+                .and_then(|state| state.preferences.context_tokens),
         });
-        if let Some(body) = self.probe.rows(
-            width,
-            height.saturating_sub(5),
-            self.spinner(),
-            open_chat
-                .as_ref()
-                .map(|(name, used)| (name.as_str(), *used)),
-        ) {
+        if let Some(body) =
+            self.probe
+                .rows(width, height.saturating_sub(5), self.spinner(), open_chat)
+        {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(

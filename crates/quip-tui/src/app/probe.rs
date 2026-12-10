@@ -68,6 +68,16 @@ pub(super) struct Modal {
     include_offload: bool,
 }
 
+/// The chat open in this terminal, for the chats a probe compacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OpenChat<'a> {
+    pub(super) name: &'a str,
+    /// The context its last request used.
+    pub(super) used: u64,
+    /// Its own context ceiling, when it chose one.
+    pub(super) ceiling: Option<u64>,
+}
+
 /// What the app knows of capacity, the modal, the footer segment and the
 /// banner.
 #[derive(Default)]
@@ -313,7 +323,7 @@ impl Probe {
         width: u16,
         height: u16,
         spinner: char,
-        open_chat: Option<(&str, u64)>,
+        open_chat: Option<OpenChat<'_>>,
     ) -> Option<Vec<Line<'static>>> {
         let modal = self.modal.as_ref()?;
         Some(modal.rows(self.status.as_ref(), width, height, spinner, open_chat))
@@ -416,7 +426,7 @@ impl Modal {
         width: u16,
         height: u16,
         spinner: char,
-        open_chat: Option<(&str, u64)>,
+        open_chat: Option<OpenChat<'_>>,
     ) -> Vec<Line<'static>> {
         let accent = role("accent");
         let muted = role("muted");
@@ -620,22 +630,13 @@ impl Modal {
                         push_text(&mut rows, proposal, " ", width, muted);
                     }
                     if let Some(after) = &run.after {
-                        let compacts = open_chat
-                            .filter(|(_, used)| *used > after.context_tokens)
-                            .map(|(name, used)| {
-                                format!(
-                                    "Chats that will compact: {} ({} tokens of context) at its \
-                                     next turn.",
-                                    chat_name(name),
-                                    grouped(used)
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                "Chats that will compact: none open here exceeds the new \
-                                 ceiling."
-                                    .into()
-                            });
-                        push_text(&mut rows, &compacts, " ", width, muted);
+                        push_text(
+                            &mut rows,
+                            &compacting(open_chat, after.context_tokens),
+                            " ",
+                            width,
+                            muted,
+                        );
                     }
                 }
                 rows.push(Line::raw(""));
@@ -650,6 +651,44 @@ impl Modal {
         rows.push(Line::raw(""));
         rows
     }
+}
+
+/// Whether the open chat compacts at its next turn under the new ceiling
+/// `limit`: its window is its own ceiling within the limit, and it compacts
+/// past that window less the agent's reserve.
+fn compacting(open_chat: Option<OpenChat<'_>>, limit: u64) -> String {
+    let Some(chat) = open_chat else {
+        return "Chats that will compact: none open here.".into();
+    };
+    let window = chat.ceiling.map_or(limit, |ceiling| ceiling.min(limit));
+    let trigger = compaction_trigger(window);
+    if chat.used > trigger {
+        format!(
+            "Chats that will compact: {} ({} tokens of context, past the {}-token compaction \
+             point) at its next turn.",
+            chat_name(chat.name),
+            grouped(chat.used),
+            grouped(trigger)
+        )
+    } else {
+        format!(
+            "Chats that will compact: none open here; this chat compacts past {} tokens.",
+            grouped(trigger)
+        )
+    }
+}
+
+/// Where a chat with a `window`-token context compacts, as the agent's
+/// `CompactionPolicy::for_capacity` sets it: the window less a reserve of a
+/// quarter of it, at most 65,536 tokens, and at least the output it allows,
+/// an eighth of the window up to 32,768 tokens.
+fn compaction_trigger(window: u64) -> u64 {
+    if window < 2 {
+        return 0;
+    }
+    let output = 32_768.min((window / 8).max(1));
+    let reserve = 65_536.min(window / 4).max(output).min(window - 1);
+    window - reserve
 }
 
 /// `Hardware probe applied` and the like.

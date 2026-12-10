@@ -223,7 +223,7 @@ fn the_probe_result_shows_before_after_and_the_chats_that_compact() {
         " After: 196,608 tokens (measured) · 2 instances · Resident",
         " Instances: 1 → 2",
         " applied 196,608 tokens at 2 instances",
-        " Chats that will compact: A chat (201,000 tokens of context) at its next turn.",
+        " Chats that will compact: A chat (201,000 tokens of context, past the 147,456-token",
         " ▸ Close",
         " enter close  escape/ctrl+c close",
     ] {
@@ -241,6 +241,56 @@ fn the_probe_result_shows_before_after_and_the_chats_that_compact() {
     press(&mut app, &actions, KeyCode::Enter);
     assert!(app.probe.modal.is_none());
     assert!(!drawn_screen(&mut app, 120, 40).contains("• probe"));
+}
+
+/// A chat compacts once its context passes the window less the agent's
+/// reserve, not the ceiling itself, and its own ceiling within the new
+/// limit sets the window.
+#[test]
+fn the_chats_that_compact_follow_the_compaction_trigger_and_the_chat_ceiling() {
+    let result = |used: u64, ceiling: Option<u64>, limit: u64| {
+        let mut app = attached();
+        let (actions, mut messages) = mpsc::channel(8);
+        app.command("/probe context", &actions);
+        sent(&mut messages);
+        capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 5))));
+        if let Some(ceiling) = ceiling {
+            let mut state = model_state(&app);
+            state.preferences.context_tokens = Some(ceiling);
+            chat_model_update(&mut app, &state, None);
+        }
+        let mut applied = run(CapacityPhase::Applied, 6);
+        applied.after = Some(summary(limit, true));
+        app.usage = Some(TokenUsage {
+            input: used,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+        });
+        capacity(&mut app, status(Some(applied)));
+        drawn_screen(&mut app, 140, 40)
+            .lines()
+            .find(|line| line.contains("Chats that will compact"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    // 589,824 tokens leave 65,536 for the reply: 550,000 compacts.
+    assert_eq!(
+        result(550_000, None, 589_824),
+        "Chats that will compact: A chat (550,000 tokens of context, past the 524,288-token \
+         compaction point) at its next turn."
+    );
+    assert_eq!(
+        result(500_000, None, 589_824),
+        "Chats that will compact: none open here; this chat compacts past 524,288 tokens."
+    );
+    // 196,608 tokens leave a quarter: 160,000 compacts.
+    assert!(result(160_000, None, 196_608).contains("past the 147,456-token compaction point"));
+    // A chat's own 131,072-token ceiling compacts it past 98,304.
+    assert!(result(100_000, Some(131_072), 589_824).contains("past the 98,304-token"));
+    // A ceiling above the new limit follows the limit.
+    assert!(result(100_000, Some(1_048_576), 589_824).contains("compacts past 524,288 tokens"));
 }
 
 /// `/probe` subcommands map to `quip probe`'s flags over the runtime
