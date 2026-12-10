@@ -738,8 +738,17 @@ impl Executor {
                         }
                     }
                 }
-                if input_tokens > policy.trigger_tokens() && !retry.recovered_capacity {
-                    let reason = if fallback > policy.trigger_tokens() {
+                // A Responses chat also compacts at its item trigger, well
+                // below the API's item cap (EP §7.4), summarizing all but
+                // the newest message or tool group, as for any other bound
+                // that is not a token count.
+                let over_items = provider.reaches_item_trigger(&request);
+                if (input_tokens > policy.trigger_tokens() || over_items)
+                    && !retry.recovered_capacity
+                {
+                    let reason = if over_items {
+                        CompactionReason::RequestLimit
+                    } else if fallback > policy.trigger_tokens() {
                         CompactionReason::Threshold
                     } else {
                         CompactionReason::CapacityRecovery

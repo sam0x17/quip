@@ -23,7 +23,11 @@ use quip_models::{
     },
     vision::ImageTokenProfile,
     wire::{
-        responses::{ResponsesProvider, ResponsesSettings, ResponsesStream},
+        anthropic::Reachability,
+        responses::{
+            ResponsesProvider, ResponsesSettings, ResponsesStream,
+            request::{COMPACT_AT_ITEMS, MAX_INPUT_ITEMS},
+        },
         seals::SealMemory,
     },
 };
@@ -911,6 +915,50 @@ async fn incomplete_and_unexpected_streams_end_as_the_design_says() {
 }
 
 #[tokio::test]
+async fn a_probe_lists_models_without_a_completion_and_maps_the_status() {
+    let fake = FakeResponses::start().await;
+    let provider = provider(&fake, settings());
+    fake.push(Scripted::json(200, json!({"object": "list", "data": []})));
+    fake.push(Scripted::json(404, json!({"error": {"message": "no"}})));
+    fake.push(Scripted::json(
+        401,
+        json!({"error": {"message": "bad key"}}),
+    ));
+    fake.push(Scripted::json(503, json!({"error": {"message": "busy"}})));
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        seen.push(provider.probe().await.unwrap());
+    }
+    assert_eq!(
+        seen,
+        [
+            Reachability::Listed(200),
+            Reachability::NoModelsApi,
+            Reachability::Rejected(401),
+            Reachability::Status(503),
+        ]
+    );
+    let requests = fake.requests();
+    assert!(requests.iter().all(|request| request.method == "GET"
+        && request.path() == "/v1/models"
+        && request.header("authorization") == Some(format!("Bearer {KEY}").as_str())));
+}
+
+#[tokio::test]
+async fn the_item_trigger_fires_at_twelve_thousand_input_items() {
+    let fake = FakeResponses::start().await;
+    let provider = ModelProvider::from(provider(&fake, settings()));
+    let conversation = |count: usize| {
+        let mut messages = vec![RequestMessage::system("You are Quip.")];
+        messages.extend((0..count).map(|index| RequestMessage::user(format!("message {index}"))));
+        request(messages)
+    };
+    assert!(!provider.reaches_item_trigger(&conversation(COMPACT_AT_ITEMS - 1)));
+    assert!(provider.reaches_item_trigger(&conversation(COMPACT_AT_ITEMS)));
+    const { assert!(COMPACT_AT_ITEMS < MAX_INPUT_ITEMS) };
+}
+
+#[tokio::test]
 async fn too_many_input_items_overflow_before_any_request() {
     let fake = FakeResponses::start().await;
     let provider = provider(&fake, settings());
@@ -918,6 +966,7 @@ async fn too_many_input_items_overflow_before_any_request() {
     messages.extend((0..16_385).map(|index| RequestMessage::user(format!("message {index}"))));
     let conversation = request(messages);
     assert_eq!(provider.count_items(&conversation), 16_385);
+    assert!(ModelProvider::from(provider.clone()).reaches_item_trigger(&conversation));
     let error = provider.stream(conversation).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::ContextOverflow);
     assert!(fake.requests().is_empty());

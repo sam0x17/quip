@@ -4,7 +4,10 @@ use crate::{
     AssistantResponse, CompletionRequest, CompletionStream, OpenAiProvider, Result, TokenCount,
     catalog::ReasoningLevel,
     vision::ImageTokenProfile,
-    wire::{anthropic::AnthropicProvider, responses::ResponsesProvider},
+    wire::{
+        anthropic::AnthropicProvider,
+        responses::{ResponsesProvider, request::COMPACT_AT_ITEMS},
+    },
 };
 
 /// The provider behind a route. Each variant drives one wire protocol, so a
@@ -147,6 +150,17 @@ impl ModelProvider {
             Self::OpenAiChat(_) => Some(output_reserve),
             Self::Anthropic(provider) => Some(provider.request_max_tokens(input_tokens)),
             Self::Responses(_) => None,
+        }
+    }
+
+    /// Whether `request` reaches the provider's item trigger, which
+    /// compacts a chat before its input items reach the API's cap (EP
+    /// §7.4): [`COMPACT_AT_ITEMS`] for a Responses request. Other wire
+    /// protocols have no item cap.
+    pub fn reaches_item_trigger(&self, request: &CompletionRequest) -> bool {
+        match self {
+            Self::Responses(provider) => provider.count_items(request) >= COMPACT_AT_ITEMS,
+            Self::OpenAiChat(_) | Self::Anthropic(_) => false,
         }
     }
 

@@ -1,4 +1,4 @@
-use fake_providers::{FakeAnthropic, Scripted, anthropic};
+use fake_providers::{FakeAnthropic, FakeResponses, Scripted, anthropic, responses};
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
     compaction::{
@@ -26,10 +26,14 @@ use quip_external_config::{
 };
 use quip_models::{
     EndpointConfig, ModelProvider, OpenAiProvider, ProviderProfile, StreamLimits,
-    wire::anthropic::{
-        AnthropicProvider, AnthropicSettings,
-        memory::{CountTokensSupport, EndpointMemory},
-        model::ModelTraits,
+    external::http::{Bearer, ResponsesEndpoint},
+    wire::{
+        anthropic::{
+            AnthropicProvider, AnthropicSettings,
+            memory::{CountTokensSupport, EndpointMemory},
+            model::ModelTraits,
+        },
+        responses::{ResponsesProvider, ResponsesSettings, request::COMPACT_AT_ITEMS},
     },
 };
 use quip_store::{BlobStore, CommandExecution, Store};
@@ -2057,6 +2061,97 @@ async fn a_claude_count_over_the_window_compacts_before_any_request_is_sent() {
             .iter()
             .any(|node| matches!(node.payload, NodePayload::Compaction { .. })),
         "the count's capacity error compacts first"
+    );
+    assert!(local.finish().await.is_empty());
+}
+
+const CODEX: &str = "gpt-5.5";
+
+/// A Codex route on the loopback fake, with the runtime's estimator and
+/// gpt-5.5's policy at its effective window (EP §5.7).
+fn codex_router(fake: &FakeResponses) -> PolicyRouter {
+    let endpoint = ResponsesEndpoint {
+        provider_id: "gateway".into(),
+        base_url: BaseUrl::parse(&fake.base_url()).unwrap(),
+        bearer: Some(Bearer {
+            secret: Secret::new("quip-sentinel-executor-bearer-0002"),
+            variable: "GATEWAY_KEY".into(),
+            source: "GATEWAY_KEY from the environment".into(),
+        }),
+        headers: Vec::new(),
+        query: Vec::new(),
+        transport: TransportEnv::default(),
+        chatgpt_host: None,
+    };
+    let provider = ResponsesProvider::new(endpoint, ResponsesSettings::new(CODEX)).unwrap();
+    PolicyRouter {
+        provider: provider.into(),
+        estimator: Some(Arc::new(ExternalEstimator::new(
+            format!("codex/{CODEX}"),
+            TokenCounter::OpenAiEstimate,
+            Arc::default(),
+        ))),
+        policy: CompactionPolicy::for_external(258_400, 128_000, 244_800).unwrap(),
+        larger: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_codex_chat_compacts_at_the_item_trigger_well_below_its_token_trigger() {
+    let local = FakeServer::start(Vec::new()).await;
+    let codex = FakeResponses::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    // Short exchanges: thousands of input items, far below the token
+    // trigger.
+    for turn in 0..COMPACT_AT_ITEMS / 2 {
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            format!("q{turn}"),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            format!("a{turn}"),
+        )));
+    }
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Now report.",
+    )));
+    for _ in 0..8 {
+        codex.push(responses::text(CODEX, "Summary of the earlier exchanges."));
+    }
+    fixture.executor.inference_router = Some(Arc::new(codex_router(&codex)));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests = codex.requests();
+    let items = |request: &fake_providers::CapturedRequest| {
+        request.json()["input"].as_array().map_or(0, Vec::len)
+    };
+    // No request reached the trigger: the summaries carry the earlier
+    // exchanges as text, and the turn's request follows the checkpoint.
+    assert!(requests.len() >= 2, "{}", requests.len());
+    assert!(
+        requests
+            .iter()
+            .all(|request| items(request) < COMPACT_AT_ITEMS),
+        "{:?}",
+        requests.iter().map(items).collect::<Vec<_>>()
+    );
+    assert!(items(requests.last().unwrap()) <= 4);
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Compaction { .. })),
+        "the item trigger compacts"
     );
     assert!(local.finish().await.is_empty());
 }
