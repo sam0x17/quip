@@ -74,6 +74,20 @@ fn sysctl(name: &str) -> Option<String> {
     command("/usr/sbin/sysctl", &["-n", name])
 }
 
+/// A numeric sysctl, read with a system call rather than the `sysctl`
+/// command, so sampling it during a scenario starts no process.
+#[cfg(target_os = "macos")]
+pub(crate) fn sysctl_number(name: &str) -> Option<u64> {
+    use sysctl::{CtlValue, Sysctl};
+    match sysctl::Ctl::new(name).ok()?.value().ok()? {
+        CtlValue::Int(value) | CtlValue::S32(value) => u64::try_from(value).ok(),
+        CtlValue::Uint(value) | CtlValue::U32(value) => Some(value.into()),
+        CtlValue::Long(value) | CtlValue::S64(value) => u64::try_from(value).ok(),
+        CtlValue::Ulong(value) | CtlValue::U64(value) => Some(value),
+        _ => None,
+    }
+}
+
 fn read(path: &str) -> Option<String> {
     fs::read_to_string(path).ok()
 }
@@ -235,8 +249,7 @@ pub struct Pressure {
 pub fn pressure() -> Pressure {
     match Platform::current() {
         Platform::MacOs => Pressure {
-            memory: sysctl("kern.memorystatus_vm_pressure_level")
-                .and_then(|level| macos_pressure(&level)),
+            memory: macos_pressure_level(),
             ..Pressure::default()
         },
         Platform::Linux => {
@@ -256,6 +269,17 @@ pub fn pressure() -> Pressure {
         }
         Platform::Other => Pressure::default(),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pressure_level() -> Option<String> {
+    sysctl_number("kern.memorystatus_vm_pressure_level")
+        .and_then(|level| macos_pressure(&level.to_string()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_pressure_level() -> Option<String> {
+    None
 }
 
 /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical.
@@ -964,6 +988,19 @@ mod tests {
         let id = suggested_profile_id(Platform::current(), &hardware);
         assert!(valid_profile_id(&id), "{id}");
         // Pressure reads without failing; its value depends on the host.
-        let _ = pressure();
+        let pressure = pressure();
+        if Platform::current() == Platform::MacOs {
+            assert!(pressure.memory.is_some(), "{pressure:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sysctl_numbers_read_without_a_process() {
+        assert!(sysctl_number("hw.ncpu").is_some_and(|cpus| cpus > 0));
+        assert!(sysctl_number("hw.memsize").is_some_and(|bytes| bytes > 0));
+        assert!(sysctl_number("kern.memorystatus_vm_pressure_level").is_some());
+        assert_eq!(sysctl_number("kern.osproductversion"), None);
+        assert_eq!(sysctl_number("quip.no.such.name"), None);
     }
 }

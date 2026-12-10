@@ -51,3 +51,7 @@ time.workspace = true
 # The fake backend runs on quip-test-support's Tokio server.
 tokio.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Memory pressure and the timebase, read without starting a process.
+sysctl = "0.7.1"
