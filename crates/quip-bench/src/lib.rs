@@ -5,10 +5,13 @@
 //! command path, and [`guard`] keeps every path the harness touches away from
 //! live installations. [`stats`] summarizes samples and compares them with
 //! accepted baselines, [`hostinfo`] describes the host and its qualification,
-//! and [`report`] writes, redacts and publishes the results. The fake backend
-//! and scenario runner build on them. This crate is a workspace harness: it is never published, and
-//! product crates may use it only as a path-only development dependency.
+//! and [`report`] writes, redacts and publishes the results.
+//! [`fake_backend`] serves scripted model responses with harness-owned
+//! timestamps. The scenario runner builds on them. This crate is a workspace
+//! harness: it is never published, and product crates may use it only as a
+//! path-only development dependency.
 
+pub mod fake_backend;
 pub mod fixtures;
 pub mod guard;
 pub mod hostinfo;

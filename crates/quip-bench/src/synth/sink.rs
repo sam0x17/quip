@@ -275,6 +275,21 @@ impl AssistantScript {
     /// tokens, tool-call fragments, the finish reason, usage and `[DONE]`.
     pub fn events(&self) -> Vec<String> {
         use quip_test_support::sse;
+        let mut events = self.delta_events();
+        events.push(sse::finish(if self.calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        }));
+        events.push(sse::usage(self.usage.input, self.usage.output));
+        events.push(sse::done());
+        events
+    }
+
+    /// The events of [`Self::events`] that carry a delta: reasoning tokens,
+    /// text tokens and tool-call fragments, one token each.
+    pub fn delta_events(&self) -> Vec<String> {
+        use quip_test_support::sse;
         let mut events = Vec::new();
         events.extend(self.reasoning.iter().map(|token| sse::thinking(token)));
         events.extend(self.text.iter().map(|token| sse::text(token)));
@@ -293,13 +308,6 @@ impl AssistantScript {
                 events.push(sse::delta(json!({"tool_calls": [entry]}), Value::Null));
             }
         }
-        events.push(sse::finish(if self.calls.is_empty() {
-            "stop"
-        } else {
-            "tool_calls"
-        }));
-        events.push(sse::usage(self.usage.input, self.usage.output));
-        events.push(sse::done());
         events
     }
 }

@@ -46,4 +46,6 @@ sha2.workspace = true
 tempfile.workspace = true
 # Report IDs carry the UTC time a run started.
 time.workspace = true
+# The fake backend runs on quip-test-support's Tokio server.
+tokio.workspace = true
 uuid.workspace = true
