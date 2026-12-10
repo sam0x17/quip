@@ -78,11 +78,12 @@ pub(crate) async fn serve(
                 .await
                 .map_err(store_error)?;
             let state = state.to_owned();
-            let listing =
-                tokio::task::spawn_blocking(move || list(&state, &references, after, limit))
-                    .await
-                    .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
-                    .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?;
+            let listing = tokio::task::spawn_blocking(move || {
+                list(&state, &references, after, usize::from(limit))
+            })
+            .await
+            .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
+            .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?;
             let missing = listing.missing.clone();
             let holders = if missing.is_empty() {
                 Vec::new()
@@ -121,7 +122,7 @@ pub fn list_offline(
     let references = quip_store::read_environment_references(&database)
         .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?
         .ok_or_else(|| RuntimeError::State(NO_JOURNAL_LIST.into()))?;
-    let listing = list(&paths.state, &references, after, limit)?;
+    let listing = list(&paths.state, &references, after, usize::from(limit))?;
     let holders = quip_store::read_environment_holders(&database, &listing.missing)
         .map_err(|error| RuntimeError::State(format!("cannot read the journal: {error}")))?;
     Ok(listing.finish(holders))
@@ -180,71 +181,121 @@ fn list(
     state: &Path,
     references: &BTreeMap<EnvironmentId, EnvironmentReferences>,
     after: Option<EnvironmentId>,
-    limit: u16,
+    limit: usize,
+) -> crate::Result<Listing> {
+    list_with(state, references, after, limit, |path| {
+        fs::symlink_metadata(path)
+    })
+}
+
+/// [`list`], reading an entry's metadata with `stat`. The directory is read
+/// for names alone, and only the entries of the snapshots on the page and of
+/// the next one are examined, so a page costs one pass over the names
+/// however many files the directory holds.
+fn list_with(
+    state: &Path,
+    references: &BTreeMap<EnvironmentId, EnvironmentReferences>,
+    after: Option<EnvironmentId>,
+    limit: usize,
+    mut stat: impl FnMut(&Path) -> io::Result<Metadata>,
 ) -> crate::Result<Listing> {
     let directory = state.join("environments");
-    // `None` marks an entry with a snapshot's name that is not a snapshot
-    // file: it is neither listed nor missing.
-    let mut present = BTreeMap::<EnvironmentId, Option<Metadata>>::new();
-    match fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.is_dir() && private(&metadata) => {
-            for entry in fs::read_dir(&directory)? {
-                let name = entry?.file_name();
-                let Some(Stale::Snapshot(id)) = name.to_str().and_then(parse_name) else {
-                    continue;
-                };
-                let file = match fs::symlink_metadata(directory.join(&name)) {
-                    Ok(metadata) => (metadata.is_file() && private(&metadata)).then_some(metadata),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                present.insert(id, file);
-            }
-        }
-        Ok(_) => {
-            return Err(RuntimeError::State(
-                "environment storage must be private and owned by this user".into(),
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    let files = snapshot_names(&directory)?;
+    let range = (
+        after.map_or(Bound::Unbounded, Bound::Excluded),
+        Bound::Unbounded,
+    );
     let named = references
-        .iter()
-        .filter(|(id, counts)| counts.sessions > 0 && !present.contains_key(id))
+        .range(range)
+        .filter(|(_, counts)| counts.sessions > 0)
         .map(|(id, _)| *id);
-    let ids: BTreeSet<EnvironmentId> = present
-        .iter()
-        .filter(|(_, file)| file.is_some())
-        .map(|(id, _)| *id)
-        .chain(named)
-        .collect();
-    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
-    let mut remaining = ids.range((start, Bound::Unbounded));
     let mut listing = Listing {
         items: Vec::new(),
         next: None,
         missing: Vec::new(),
     };
-    for id in remaining.by_ref().take(usize::from(limit)) {
-        let counts = references.get(id).copied().unwrap_or_default();
-        match present.get(id) {
-            Some(Some(metadata)) => listing.items.push(EnvironmentSummary {
-                id: *id,
-                bytes: metadata.len(),
-                modified_at: metadata.modified().map_or(0, millis),
-                sessions: counts.sessions,
-                root_sessions: counts.roots,
-                archived_sessions: counts.archived_sessions,
-            }),
-            _ => listing.missing.push(*id),
+    let mut last = None;
+    for id in merged(files.range(range).copied(), named) {
+        let counts = references.get(&id).copied().unwrap_or_default();
+        let file = if files.contains(&id) {
+            match stat(&directory.join(format!("{id}.json"))) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let item = match file {
+            Some(metadata) if metadata.is_file() && private(&metadata) => {
+                Some(EnvironmentSummary {
+                    id,
+                    bytes: metadata.len(),
+                    modified_at: metadata.modified().map_or(0, millis),
+                    sessions: counts.sessions,
+                    root_sessions: counts.roots,
+                    archived_sessions: counts.archived_sessions,
+                })
+            }
+            // An entry with a snapshot's name that is not a snapshot file.
+            Some(_) => continue,
+            None if counts.sessions > 0 => None,
+            // Gone since the directory was read, and named by no live chat.
+            None => continue,
+        };
+        if listing.items.len() + listing.missing.len() == limit {
+            // Another snapshot follows the page.
+            listing.next = last;
+            break;
         }
-        listing.next = Some(*id);
-    }
-    if remaining.next().is_none() {
-        listing.next = None;
+        match item {
+            Some(item) => listing.items.push(item),
+            None => listing.missing.push(id),
+        }
+        last = Some(id);
     }
     Ok(listing)
+}
+
+/// The snapshots in `directory` by the names of its entries, `<id>.json` as
+/// the store names them, without examining the entries. A missing directory
+/// has none; one that is not private to this user is refused.
+fn snapshot_names(directory: &Path) -> crate::Result<BTreeSet<EnvironmentId>> {
+    let mut names = BTreeSet::new();
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() && private(&metadata) => {
+            for entry in fs::read_dir(directory)? {
+                if let Some(Stale::Snapshot(id)) = entry?.file_name().to_str().and_then(parse_name)
+                {
+                    names.insert(id);
+                }
+            }
+            Ok(names)
+        }
+        Ok(_) => Err(RuntimeError::State(
+            "environment storage must be private and owned by this user".into(),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(names),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The IDs of two ascending iterators in ascending order, each once.
+fn merged(
+    left: impl Iterator<Item = EnvironmentId>,
+    right: impl Iterator<Item = EnvironmentId>,
+) -> impl Iterator<Item = EnvironmentId> {
+    let (mut left, mut right) = (left.peekable(), right.peekable());
+    std::iter::from_fn(move || match (left.peek(), right.peek()) {
+        (Some(a), Some(b)) if a == b => {
+            right.next();
+            left.next()
+        }
+        (Some(a), Some(b)) if a < b => left.next(),
+        (Some(_), Some(_)) | (None, Some(_)) => right.next(),
+        (Some(_), None) => left.next(),
+        (None, None) => None,
+    })
 }
 
 /// Milliseconds since the Unix epoch, 0 for a time before it.

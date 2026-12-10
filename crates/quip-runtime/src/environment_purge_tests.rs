@@ -633,7 +633,13 @@ fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id()
         }
     );
     // A page that ends exactly at the last snapshot has no next one.
-    let whole = list(&fixture.state, &references, None, MAX_ENVIRONMENT_PAGE).unwrap();
+    let whole = list(
+        &fixture.state,
+        &references,
+        None,
+        usize::from(MAX_ENVIRONMENT_PAGE),
+    )
+    .unwrap();
     assert_eq!(
         whole,
         Listing {
@@ -679,6 +685,48 @@ fn a_listing_pages_snapshot_files_and_named_snapshots_whose_file_is_gone_by_id()
             }],
         }
     );
+}
+
+#[test]
+fn a_page_examines_only_the_entries_of_its_snapshots_and_the_next_one() {
+    let fixture = Fixture::new();
+    let ids = ordered(200);
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    // A chat names the 103rd snapshot, whose file is gone.
+    let gone = ids[102];
+    for id in ids.iter().filter(|id| **id != gone) {
+        fixture.file(&format!("{id}.json"), at);
+    }
+    let references = referenced(&[gone]);
+    let mut examined = Vec::new();
+    let mut stat = |path: &Path| {
+        examined.push(path.file_name().unwrap().to_owned());
+        fs::symlink_metadata(path)
+    };
+    let page = list_with(&fixture.state, &references, Some(ids[99]), 5, &mut stat).unwrap();
+    assert_eq!(
+        page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [ids[100], ids[101], ids[103], ids[104]]
+    );
+    assert_eq!(page.missing, [gone]);
+    assert_eq!(page.next, Some(ids[104]));
+    // The page's four files and the one after it; the missing snapshot has
+    // no entry to examine.
+    assert_eq!(
+        examined,
+        [100, 101, 103, 104, 105].map(|index| OsString::from(format!("{}.json", ids[index])))
+    );
+
+    // The whole directory at once examines each file once.
+    examined.clear();
+    let mut stat = |path: &Path| {
+        examined.push(path.file_name().unwrap().to_owned());
+        fs::symlink_metadata(path)
+    };
+    let whole = list_with(&fixture.state, &references, None, usize::MAX, &mut stat).unwrap();
+    assert_eq!((whole.items.len(), whole.missing.len()), (199, 1));
+    assert_eq!(whole.next, None);
+    assert_eq!(examined.len(), 199);
 }
 
 #[test]
