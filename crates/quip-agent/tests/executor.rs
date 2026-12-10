@@ -33,6 +33,9 @@ use tokio::{
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
 
+#[path = "executor_permissions/mod.rs"]
+mod permission_execution;
+
 #[path = "executor_prompts/mod.rs"]
 mod prompt_execution;
 

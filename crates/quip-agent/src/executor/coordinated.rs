@@ -1,9 +1,11 @@
-use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
+use super::{
+    Executor, ExecutorError, Future, LoadedContext, NativeProjection, Pin, ToolError, ToolResult,
+};
 use quip_tools::native::Cancellation;
 use quip_types::{
     AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
-    AgentWorkspaceChange, AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition,
-    ToolInvocation, ToolInvocationId,
+    AgentWorkspaceChange, AgentWorkspaceChangeKind, NodePayload, RunLease, SystemPatch,
+    ToolDefinition, ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -256,7 +258,55 @@ pub(super) fn refusal(message: impl Into<String>) -> ToolResult {
     result
 }
 
+/// What the permission check before a model request found.
+pub(super) enum Recheck {
+    /// The context's tools match these permissions; prepare the request.
+    Ready(Option<AgentPermissions>),
+    /// Return to the turn loop top without the inference permit: a newly
+    /// permitted external tool family needs discovery, which never runs
+    /// while a request holds a permit. The request then queues again.
+    Requeue,
+    /// The tool list cannot be patched; block the run with this reason.
+    Blocked(String),
+}
+
 impl Executor {
+    /// Sample the permissions again before a model request, which may have
+    /// waited for admission, a compaction or token counting. When they differ
+    /// from `initialized`, the permissions the context's tools were last
+    /// computed for, patch the tools in place. Any number of changes since
+    /// then give one patch for the net state, or none when nothing differs.
+    pub(super) async fn recheck_permissions(
+        &self,
+        lease: RunLease,
+        loaded: &mut LoadedContext,
+        initialized: &mut Option<Option<AgentPermissions>>,
+    ) -> Result<Recheck, ExecutorError> {
+        let latest = self.current_permissions();
+        let Some(previous) = *initialized else {
+            // The loop top initializes the tools before any request.
+            return Ok(Recheck::Requeue);
+        };
+        if previous == latest {
+            return Ok(Recheck::Ready(latest));
+        }
+        if self.adds_external_family(previous, latest) {
+            return Ok(Recheck::Requeue);
+        }
+        let mut patch = SystemPatch::default();
+        if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch, latest) {
+            return Ok(Recheck::Blocked(error.to_string()));
+        }
+        self.tool_scope_patch(&loaded.projection, &mut patch, latest);
+        *initialized = Some(latest);
+        if patch != SystemPatch::default() {
+            self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
+                .await?;
+            *loaded = self.load_context(loaded.branch.id).await?;
+        }
+        Ok(Recheck::Ready(latest))
+    }
+
     pub(super) fn current_permissions(&self) -> Option<AgentPermissions> {
         match &self.permission_ceiling {
             Some(current) => Some(

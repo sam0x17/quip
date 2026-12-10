@@ -1,4 +1,4 @@
-use super::{Executor, Future, NativeProjection, Pin, ToolContext, ToolError, ToolResult};
+use super::{Arc, Executor, Future, NativeProjection, Pin, ToolContext, ToolError, ToolResult};
 use quip_tools::{
     extension::TOOL_PREFIX as EXTENSION_TOOL_PREFIX,
     native::{Cancellation, browser::LIGHTPANDA_TOOL_PREFIX},
@@ -43,6 +43,30 @@ pub(super) fn is_external_tool(name: &str) -> bool {
 }
 
 impl Executor {
+    /// This chat's external tool adapters, each with a name prefix that
+    /// [`Executor::tool_permitted`] checks for its whole family.
+    fn external_families(&self) -> impl Iterator<Item = (&Arc<dyn ExternalTools>, &'static str)> {
+        [
+            (&self.browser, LIGHTPANDA_TOOL_PREFIX),
+            (&self.mcp, "mcp__"),
+            (&self.extensions, EXTENSION_TOOL_PREFIX),
+        ]
+        .into_iter()
+        .filter_map(|(tools, prefix)| tools.as_ref().map(|tools| (tools, prefix)))
+    }
+
+    /// Whether `latest` permits an external tool family that `previous` did
+    /// not. Discovering its tools can start the family's processes.
+    pub(super) fn adds_external_family(
+        &self,
+        previous: Option<AgentPermissions>,
+        latest: Option<AgentPermissions>,
+    ) -> bool {
+        self.external_families().any(|(_, prefix)| {
+            self.tool_permitted(prefix, latest) && !self.tool_permitted(prefix, previous)
+        })
+    }
+
     pub(super) async fn external_tools_patch(
         &self,
         projection: &NativeProjection,
@@ -50,20 +74,10 @@ impl Executor {
         permissions: Option<AgentPermissions>,
     ) -> Option<SystemPatch> {
         let mut definitions = Vec::new();
-        if let Some(browser) = &self.browser
-            && self.tool_permitted(LIGHTPANDA_TOOL_PREFIX, permissions)
-        {
-            definitions.extend(browser.definitions(cancellation).await);
-        }
-        if let Some(mcp) = &self.mcp
-            && self.tool_permitted("mcp__", permissions)
-        {
-            definitions.extend(mcp.definitions(cancellation).await);
-        }
-        if let Some(extensions) = &self.extensions
-            && self.tool_permitted(EXTENSION_TOOL_PREFIX, permissions)
-        {
-            definitions.extend(extensions.definitions(cancellation).await);
+        for (tools, prefix) in self.external_families() {
+            if self.tool_permitted(prefix, permissions) {
+                definitions.extend(tools.definitions(cancellation).await);
+            }
         }
         let existing = &projection.system.tools;
         let tools_removed: Vec<_> = existing

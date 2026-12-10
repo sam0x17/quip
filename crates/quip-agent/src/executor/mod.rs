@@ -174,7 +174,8 @@ pub struct Executor {
     pub extensions: Option<Arc<dyn ExternalTools>>,
     /// Durable upper bound assigned to this chat.
     pub permissions: Option<AgentPermissions>,
-    /// Current global ceiling, sampled again immediately before tool dispatch.
+    /// Current global ceiling, sampled again before each model request and
+    /// immediately before each tool dispatch.
     pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }
@@ -252,7 +253,7 @@ impl Executor {
         let mut skills_refreshed = false;
         let mut mail_staged = false;
         let mut steering_checked = false;
-        loop {
+        'turn: loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
             }
@@ -464,10 +465,29 @@ impl Executor {
                 }
             }
             let mut recovered_capacity = false;
+            // The permissions this pass prepared its request with.
+            let mut prepared_permissions;
             let generation = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
+                // Every pass: after admission, after a compaction and after a
+                // capacity retry, so a change made while the request waited
+                // reaches it.
+                prepared_permissions = match self
+                    .recheck_permissions(lease, &mut loaded, &mut initialized_permissions)
+                    .await?
+                {
+                    coordinated::Recheck::Ready(permissions) => permissions,
+                    coordinated::Recheck::Requeue => {
+                        drop(permit);
+                        continue 'turn;
+                    }
+                    coordinated::Recheck::Blocked(reason) => {
+                        drop(permit);
+                        return self.block(lease, reason).await;
+                    }
+                };
                 let mut policy = self.policy;
                 policy.replay_thinking = self.request_options.replay_thinking;
                 policy = match policy
@@ -633,6 +653,10 @@ impl Executor {
                             "context still exceeds model capacity after compaction",
                         )
                         .await;
+                }
+                if self.current_permissions() != prepared_permissions {
+                    // They changed while the request was prepared or counted.
+                    continue;
                 }
                 let mut request = request;
                 request.max_output_tokens =
