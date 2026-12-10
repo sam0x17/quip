@@ -4,13 +4,14 @@ use quip_runtime::{
     AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, MAX_SETTINGS_BYTES,
     MAX_SYSTEM_PROMPT_BYTES, Settings, SettingsError, SettingsStore,
 };
+use quip_test_support::process::ChildGuard;
 use quip_types::{CommandId, DaemonIdentity};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Stdio,
     sync::{Arc, Barrier},
     time::{Duration, Instant},
 };
@@ -228,14 +229,11 @@ fn concurrent_updates_have_exactly_one_winner() {
     assert_eq!(saved.stamp.revision, initial.stamp.revision + 1);
 }
 
-struct WriterProcess(Child);
-
-impl Drop for WriterProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+// What `settings_writer_process` updates, where it reports that it is about
+// to, and the stamp it updates from.
+const WRITER_DIRECTORY: &str = "QUIP_TEST_SETTINGS_DIRECTORY";
+const WRITER_READY: &str = "QUIP_TEST_SETTINGS_READY";
+const WRITER_STAMP: &str = "QUIP_TEST_SETTINGS_STAMP";
 
 #[test]
 fn settings_lock_excludes_writers_in_another_process() {
@@ -248,62 +246,43 @@ fn settings_lock_excludes_writers_in_another_process() {
         .unwrap();
     fs2::FileExt::lock_exclusive(&lock).unwrap();
     let ready = fixture.root.path().join("writer ready");
-    let mut writer = WriterProcess(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "settings_writer_process"])
-            .env("STRAPON_SETTINGS_TEST_DIRECTORY", &fixture.directory)
-            .env("STRAPON_SETTINGS_TEST_READY", &ready)
-            .env(
-                "STRAPON_SETTINGS_TEST_STAMP",
-                serde_json::to_string(&initial.stamp).unwrap(),
-            )
+    let mut writer = ChildGuard::spawn(
+        quip_test_support::reexec!(settings_writer_process)
+            .env(WRITER_DIRECTORY, &fixture.directory)
+            .env(WRITER_READY, &ready)
+            .env(WRITER_STAMP, serde_json::to_string(&initial.stamp).unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    writer.0.stdin.take().unwrap().write_all(b"x").unwrap();
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
+    writer.stdin().unwrap().write_all(b"x").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready.exists() {
-        assert!(
-            writer.0.try_wait().unwrap().is_none(),
-            "writer exited early"
-        );
+        assert!(writer.try_wait().unwrap().is_none(), "writer exited early");
         assert!(Instant::now() < deadline, "writer did not reach its update");
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(100));
     assert!(
-        writer.0.try_wait().unwrap().is_none(),
+        writer.try_wait().unwrap().is_none(),
         "writer ignored the other process's settings lock"
     );
     assert_eq!(fixture.store().load().unwrap().stamp, initial.stamp);
     drop(lock);
 
-    let status = loop {
-        if let Some(status) = writer.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "writer remained blocked after unlock"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let status = writer.wait_within(deadline.saturating_duration_since(Instant::now()));
     assert!(status.success(), "writer failed: {status}");
     let saved = fixture.store().load().unwrap();
     assert_eq!(saved.settings.system_prompt, "cross-process writer");
     assert_eq!(saved.stamp.revision, initial.stamp.revision + 1);
 }
 
-#[test]
-#[ignore = "launched by settings_lock_excludes_writers_in_another_process"]
-fn settings_writer_process() {
-    let directory = std::env::var_os("STRAPON_SETTINGS_TEST_DIRECTORY").unwrap();
-    let ready = PathBuf::from(std::env::var_os("STRAPON_SETTINGS_TEST_READY").unwrap());
-    let stamp =
-        serde_json::from_str(&std::env::var("STRAPON_SETTINGS_TEST_STAMP").unwrap()).unwrap();
+// Started by settings_lock_excludes_writers_in_another_process.
+quip_test_support::helper!(settings_writer_process, {
+    let directory = std::env::var_os(WRITER_DIRECTORY).unwrap();
+    let ready = PathBuf::from(std::env::var_os(WRITER_READY).unwrap());
+    let stamp = serde_json::from_str(&std::env::var(WRITER_STAMP).unwrap()).unwrap();
     let store = SettingsStore::open(directory).unwrap();
     let mut settings = store.load().unwrap().settings;
     settings.system_prompt = "cross-process writer".into();
@@ -311,7 +290,7 @@ fn settings_writer_process() {
     std::io::stdin().read_exact(&mut gate).unwrap();
     private_file(&ready, b"ready");
     store.update(&stamp, settings).unwrap();
-}
+});
 
 #[test]
 fn document_comments_survive_typed_updates() {
