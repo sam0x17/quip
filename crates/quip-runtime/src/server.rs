@@ -4,7 +4,7 @@ use crate::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
     ephemeral::{EphemeralChat, EphemeralChats},
-    execution::{Control, DaemonDisplay, Supervisor, goals, protocol, store_error},
+    execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::LivePreviews,
@@ -420,7 +420,7 @@ struct ConnectionServices {
     resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
-    display_profile: Option<Arc<DaemonDisplay>>,
+    display_profile: Option<Arc<crate::execution::DaemonDisplay>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     blobs: Arc<BlobStore>,
@@ -603,11 +603,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .query(journal, bound.as_ref(), session_id, Some(input))
                 .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
-            let display = display_profile.clone();
-            Ok(ServerResult::DisplayProfile(match display {
-                Some(display) => Some(display.current().await),
-                None => None,
-            }))
+            Ok(ServerResult::DisplayProfile(
+                crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
+            ))
         } else if let ClientAction::Engine(command) = request.action {
             let (reply, response) = oneshot::channel();
             match engine.try_send(EngineControl { command, reply }) {

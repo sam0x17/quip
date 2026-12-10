@@ -293,17 +293,21 @@ pub(crate) struct DaemonDisplay {
 }
 
 impl DaemonDisplay {
-    /// The profile with the saved `[context]` settings, read again for each
-    /// answer as a turn starting now reads them. A read can take a parse, so
-    /// it runs on a blocking thread.
-    pub(crate) async fn current(self: Arc<Self>) -> DisplayProfile {
-        if self.next_turn.live.is_none() {
-            return self.now();
+    /// What `GetDisplayProfile` answers: nothing for a daemon without
+    /// inference, else the profile with the saved `[context]` settings, read
+    /// again for each answer as a turn starting now reads them. A read can
+    /// take a parse, so it runs on a blocking thread.
+    pub(crate) async fn answer(display: Option<&Arc<Self>>) -> Option<DisplayProfile> {
+        let display = display?;
+        if display.next_turn.live.is_none() {
+            return Some(display.now());
         }
-        let display = Arc::clone(&self);
-        tokio::task::spawn_blocking(move || display.now())
-            .await
-            .unwrap_or_else(|_| self.profile.clone())
+        let worker = Arc::clone(display);
+        Some(
+            tokio::task::spawn_blocking(move || worker.now())
+                .await
+                .unwrap_or_else(|_| display.profile.clone()),
+        )
     }
 
     fn now(&self) -> DisplayProfile {
