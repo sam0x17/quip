@@ -1,12 +1,17 @@
 //! In the daemon, a call the agent permissions refuse names its cause
-//! before it starts, and a redirect, which can restart a finished child,
-//! needs sub-agents like a follow-up does.
+//! before it starts, in an ephemeral chat too, and a redirect, which can
+//! restart a finished child, needs sub-agents like a follow-up does.
 use super::permissions_live::{advertised, begin, saved, say, start};
 use super::*;
 use quip_runtime::SettingsStore;
 
 const NO_SPAWN: AgentPermissions = AgentPermissions {
     spawn: false,
+    ..AgentPermissions::FULL
+};
+
+const NO_SHELL: AgentPermissions = AgentPermissions {
+    shell: false,
     ..AgentPermissions::FULL
 };
 
@@ -230,4 +235,76 @@ async fn user_spawn_refusals_say_why_nothing_started() {
     };
     assert!(children.is_empty());
     daemon.stop().await;
+}
+
+/// What the model read for the only call in `request`, an error.
+fn tool_error(request: &Value) -> &str {
+    let results: Vec<_> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    let [result] = results.as_slice() else {
+        panic!("expected one call's result: {request}");
+    };
+    result["content"]
+        .as_str()
+        .and_then(|content| content.strip_prefix("Tool reported an error:\n\n"))
+        .expect("the model reads the call's error")
+}
+
+/// An ephemeral chat keeps a durable intent only for a call that starts.
+/// A call refused before it starts has none, and the model still reads the
+/// refusal and the turn goes on: a shell command under settings that turn
+/// the shell off, and, under full permissions, a tool the chat does not
+/// have.
+#[tokio::test]
+async fn an_ephemeral_chat_reads_a_refusal_made_before_the_call_started() {
+    let cases = [
+        (
+            NO_SHELL,
+            "bash",
+            json!({"command": "touch ran"}),
+            "Shell commands are turned off in Quip's agent permissions. The user can turn them \
+             on at any time with /permissions or in /settings; bash then appears in your tool \
+             list.",
+        ),
+        (
+            AgentPermissions::FULL,
+            "web_search",
+            json!({"query": "quip"}),
+            "Tool web_search is not available in this chat.",
+        ),
+    ];
+    for (permissions, name, arguments, text) in cases {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let store = saved(&fixture, endpoint, permissions);
+        let (daemon, mut client) = start(&fixture, &store).await;
+        let CommandResult::Session(session) =
+            command(ask(&mut client, fixture.ephemeral_create()).await).result
+        else {
+            panic!("expected the ephemeral session");
+        };
+        let run = begin(&mut client, &session).await;
+        let (mut call, _) = request(&listener).await;
+        reply(&mut call, &tool("refused", name, arguments)).await;
+        let (mut call, next) = request(&listener).await;
+        assert_eq!(tool_error(&next), text, "{name}");
+        say(&mut call, "Done.").await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed,
+            "{name}"
+        );
+        assert!(!fixture.cwd.join("ran").exists());
+        drop(client);
+        daemon.stop().await;
+        let durable = quip_store::Store::open(fixture.paths.database()).unwrap();
+        assert!(
+            !durable.has_ephemeral_effects(run.id).unwrap(),
+            "{name} recorded no intent"
+        );
+    }
 }
