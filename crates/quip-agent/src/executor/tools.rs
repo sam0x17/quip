@@ -36,7 +36,7 @@ impl Executor {
                             call_id,
                             name: name.clone(),
                             arguments: arguments.clone(),
-                            effect: effect(&name),
+                            effect: tool_effect(&name),
                         },
                     )
                     .await?
@@ -464,7 +464,9 @@ pub(super) fn pending_calls(
         .collect())
 }
 
-fn effect(name: &str) -> EffectKind {
+/// How a native or coordination tool affects the world, by name. Tools this
+/// executor does not know are `Unknown`.
+pub fn tool_effect(name: &str) -> EffectKind {
     match name {
         "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result" => {
             EffectKind::ReadOnly

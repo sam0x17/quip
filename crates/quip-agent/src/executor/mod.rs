@@ -28,6 +28,7 @@ pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
+pub use tools::tool_effect;
 use tools::{latest_tool_group, pending_calls};
 
 use crate::{

@@ -772,6 +772,17 @@ names the question and shows the call that answers it. Escalating a repeated
 deadlock to the parent and the user, and goal roots, come with the later
 obligation work.
 
+A finished child's recorded result, which `agent_result` returns, is the
+latest `result` mail it sent for its current assignment. Without one, it is
+the final response of the child's latest stretch of work. A stretch that began
+with a question or update from the parent, and used no tools but `agent_send`
+and read-only ones, is a reply: a child that reports, is asked whether it
+checked both files, and answers "yes" keeps its report. An update that replies
+to the child's own question is its answer, so the child's work continues from
+it. A redirect is new work, so the response to it replaces the report. A redirect that reopens a finished
+child starts a new assignment, and `result` mail from the old one no longer
+counts.
+
 Coordination calls have known outcomes. The daemon commits each call together
 with its receipt in one journal transaction. When the journal refuses a call,
 the model gets an error result saying what did not happen and why, and the turn

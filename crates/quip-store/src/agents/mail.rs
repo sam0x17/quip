@@ -34,6 +34,64 @@ impl Store {
         }
     }
 
+    /// The latest `result` mail `child` sent after event `after`, which is
+    /// where its current assignment began.
+    pub fn latest_result_mail(
+        &self,
+        child: SessionId,
+        after: EventSequence,
+    ) -> Result<Option<AgentMail>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        let value: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT json_extract(m.record, '$.mail') FROM mail m
+                 JOIN agent_mail a ON a.id = m.id
+                 WHERE m.sender = ?1 AND a.first_event > ?2
+                   AND json_extract(m.record, '$.mail.kind') = 'result'
+                 ORDER BY a.first_event DESC LIMIT 1",
+                params![child.to_string(), sql_integer(after)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value
+            .map(|value| {
+                check_record(&value)?;
+                Ok(serde_json::from_str(&value)?)
+            })
+            .transpose()
+    }
+
+    /// Whether `mail` is the reply to a question its recipient had asked the
+    /// sender: `mail` is not itself a question, the recipient asked, and the
+    /// sender sent nothing but further questions between that question and
+    /// `mail`. A reply ends the asker's
+    /// wait, so the asker's turn that reads it is the asker's work.
+    pub fn mail_replies_to_open_question(&self, mail: MailId) -> Result<bool> {
+        if !schema_available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM mail m JOIN agent_mail am ON am.id = m.id
+                 JOIN mail q ON q.sender = m.recipient AND q.recipient = m.sender
+                 JOIN agent_mail aq ON aq.id = q.id
+                 WHERE m.id = ?1 AND aq.first_event < am.first_event
+                   AND json_extract(m.record, '$.mail.kind') != 'question'
+                   AND json_extract(q.record, '$.mail.kind') = 'question'
+                   AND NOT EXISTS(
+                       SELECT 1 FROM mail r JOIN agent_mail ar ON ar.id = r.id
+                       WHERE r.sender = m.sender AND r.recipient = m.recipient
+                         AND ar.first_event > aq.first_event
+                         AND ar.first_event < am.first_event
+                         AND json_extract(r.record, '$.mail.kind') != 'question'))",
+            [mail.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Capture the unread prefix and its cursor in the same read transaction.
     pub fn pending_agent_context(
         &self,
@@ -244,6 +302,7 @@ fn follow_up(
     child.state = AgentState::Pending;
     child.reason = None;
     child.result = None;
+    child.assignment_event = last_sequence(c)?;
     put_agent(c, &mut child, now)
 }
 

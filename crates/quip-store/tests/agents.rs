@@ -3157,3 +3157,84 @@ fn final_boundary_check_is_atomic() {
         }
     }
 }
+
+#[test]
+fn result_mail_reports_only_on_the_current_assignment() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let spawned = fixture.spawn(root);
+    assert!(spawned.assignment_event > 0);
+    let lease = fixture.run_agent(&spawned);
+    let actor = AgentActor::Session {
+        id: spawned.id,
+        lease,
+    };
+    for body in ["First report.", "Corrected report."] {
+        fixture
+            .operation(actor, &send(spawned.id, root, MailKind::Result, None, body))
+            .unwrap();
+    }
+    let latest = |fixture: &Fixture| {
+        let child = fixture.store.get_agent(spawned.id).unwrap();
+        let mail = fixture
+            .store
+            .latest_result_mail(child.id, child.assignment_event)
+            .unwrap();
+        (child, mail.map(|mail| mail.body))
+    };
+    assert_eq!(latest(&fixture).1.as_deref(), Some("Corrected report."));
+    run_state(&mut fixture, lease, RunState::Completed);
+    let running = fixture.store.get_agent(spawned.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&running, AgentState::Complete),
+        )
+        .unwrap();
+    // A redirect reopens the child for a new assignment.
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(root, spawned.id, MailKind::Redirect, None, "Check B too."),
+        )
+        .unwrap();
+    let (reopened, mail) = latest(&fixture);
+    assert_eq!(reopened.state, AgentState::Pending);
+    assert!(reopened.assignment_event > spawned.assignment_event);
+    assert_eq!(mail, None);
+}
+
+#[test]
+fn an_update_after_an_open_question_replies_to_it() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture.run_agent(&child);
+    let actor = AgentActor::Session {
+        id: child.id,
+        lease,
+    };
+    let parent_sends = |fixture: &mut Fixture, kind| {
+        let mail = accepted(
+            fixture
+                .operation(AgentActor::User, &send(root, child.id, kind, None, "note"))
+                .unwrap(),
+        );
+        fixture
+            .store
+            .mail_replies_to_open_question(mail.context.id)
+            .unwrap()
+    };
+    // Nothing is open before the child asks.
+    assert!(!parent_sends(&mut fixture, MailKind::Update));
+    fixture
+        .operation(
+            actor,
+            &send(child.id, root, MailKind::Question, None, "Keep the API?"),
+        )
+        .unwrap();
+    // A further question leaves it open; the first update replies to it.
+    assert!(!parent_sends(&mut fixture, MailKind::Question));
+    assert!(parent_sends(&mut fixture, MailKind::Update));
+    assert!(!parent_sends(&mut fixture, MailKind::Update));
+}

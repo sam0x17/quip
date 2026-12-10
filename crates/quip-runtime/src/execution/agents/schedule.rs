@@ -232,7 +232,7 @@ impl Supervisor {
                         RunState::Completed if store.agent_awaits_answer(child.id)? => {
                             (AgentState::Waiting, Some("awaiting answer".into()), None)
                         }
-                        RunState::Completed => match child_result(store, &run)? {
+                        RunState::Completed => match child_result(store, &run, &child)? {
                             Some(mut result) => {
                                 match git_result {
                                     Ok(Some(git)) => {
@@ -385,30 +385,27 @@ fn child_update(
     }
 }
 
-fn child_result(store: &Store, run: &Run) -> quip_store::Result<Option<AgentResult>> {
-    let result = store.read_branch(run.branch_id, None, 1)?;
-    let Some(NodePayload::Message(message)) = result.last().map(|node| &node.payload) else {
-        return Ok(None);
+/// The longest summary a child result records, in characters.
+const SUMMARY_CHARS: usize = 8 * 1024;
+/// Branch nodes the result scan reads before it settles for the newest final
+/// response.
+const RESULT_SCAN_NODES: usize = 512;
+
+/// The child's report on its current assignment: the latest `result` mail it
+/// sent, or else the final response of its latest work segment. Replies to
+/// later mail from its parent leave the report as it was.
+fn child_result(
+    store: &Store,
+    run: &Run,
+    child: &AgentRecord,
+) -> quip_store::Result<Option<AgentResult>> {
+    let summary = match store.latest_result_mail(child.id, child.assignment_event)? {
+        Some(mail) => mail.body.chars().take(SUMMARY_CHARS).collect(),
+        None => match work_report(store, child)? {
+            Some(report) => report,
+            None => return Ok(None),
+        },
     };
-    if message.role != Role::Assistant
-        || message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
-    {
-        return Ok(None);
-    }
-    let summary = message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
-            _ => None,
-        })
-        .flat_map(|text| text.chars().chain(std::iter::once('\n')))
-        .take(8 * 1024)
-        .collect::<String>();
     if summary.trim().is_empty() {
         return Ok(None);
     }
@@ -450,6 +447,147 @@ fn child_result(store: &Store, run: &Run) -> quip_store::Result<Option<AgentResu
         changed_paths: Vec::new(),
         unresolved: Vec::new(),
     }))
+}
+
+/// The final response of the child's latest work segment, read back from the
+/// end of its branch. A segment runs from just after one final response (an
+/// assistant message without tool calls) through the next. It is a reply
+/// segment when it begins with mail from the parent that only asks or
+/// informs, and it called no tools but `agent_send` and read-only ones. An
+/// update that replies to a question the child asked does not count: the
+/// child reads it as its answer and carries on with its work. Every other
+/// segment, including the first on the branch, is work. `None` when the
+/// branch does not end in a final response.
+fn work_report(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<String>> {
+    // The newest final response, and the one that ends the segment being read.
+    let mut newest = None;
+    let mut ending: Option<String> = None;
+    let mut segment = Segment::default();
+    let mut before = None;
+    let mut read = 0;
+    loop {
+        let page = store.read_branch(child.branch_id, before, PAGE)?;
+        let Some(oldest) = page.last() else {
+            return Ok(ending);
+        };
+        before = Some(oldest.id);
+        for node in page {
+            read += 1;
+            if read > RESULT_SCAN_NODES {
+                return Ok(newest);
+            }
+            let step = Segment::step(store, &node.payload, child)?;
+            match (step, &ending) {
+                (Step::Final(text), None) => {
+                    newest = Some(text.clone());
+                    ending = Some(text);
+                }
+                (Step::Final(text), Some(_)) => {
+                    if !segment.reply() {
+                        return Ok(ending);
+                    }
+                    ending = Some(text);
+                    segment = Segment::default();
+                }
+                (Step::Neutral, _) => {}
+                (_, None) => return Ok(None),
+                (step, Some(_)) => segment.record(step),
+            }
+        }
+    }
+}
+
+enum Step {
+    /// An assistant message without tool calls, with its text.
+    Final(String),
+    /// Assistant tool calls, and whether all of them leave the reply intact.
+    Calls(bool),
+    /// Agent mail, and whether all of it asks or informs from the parent.
+    Mail(bool),
+    /// Anything else a turn can begin with, such as user input.
+    Other,
+    /// Tool results, partial responses, prompt changes, and compaction.
+    Neutral,
+}
+
+/// One segment, read from its end towards its beginning.
+#[derive(Default)]
+struct Segment {
+    /// The earliest step read so far, which is where the segment begins:
+    /// whether it is mail that asks or informs from the parent.
+    first: Option<bool>,
+    /// Whether the segment called a tool a reply does not need.
+    worked: bool,
+}
+
+impl Segment {
+    fn step(store: &Store, payload: &NodePayload, child: &AgentRecord) -> quip_store::Result<Step> {
+        Ok(match payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => {
+                let mut calls = message.content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolCall { name, .. } => Some(name.as_str()),
+                    _ => None,
+                });
+                let Some(first) = calls.next() else {
+                    return Ok(Step::Final(message_text(message)));
+                };
+                let allowed = |name: &str| {
+                    name == "agent_send"
+                        || quip_agent::executor::tool_effect(name) == EffectKind::ReadOnly
+                };
+                Step::Calls(allowed(first) && calls.all(allowed))
+            }
+            NodePayload::Message(message) if message.role == Role::User => Step::Other,
+            NodePayload::UserShell(_) | NodePayload::CustomMessage { .. } => Step::Other,
+            NodePayload::AgentMail { items } => {
+                // An update that replies to the child's own open question
+                // resumes the child's work rather than asking for a reply.
+                let mut asks = true;
+                for item in items {
+                    let mail = &item.item.mail;
+                    asks &= mail.from == child.parent_id
+                        && mail.to == child.id
+                        && match mail.kind {
+                            MailKind::Question => true,
+                            MailKind::Update => !store.mail_replies_to_open_question(mail.id)?,
+                            _ => false,
+                        };
+                }
+                Step::Mail(asks)
+            }
+            _ => Step::Neutral,
+        })
+    }
+
+    fn record(&mut self, step: Step) {
+        match step {
+            Step::Calls(allowed) => {
+                self.worked |= !allowed;
+                self.first = Some(false);
+            }
+            Step::Mail(from_parent) => self.first = Some(from_parent),
+            Step::Other => self.first = Some(false),
+            Step::Final(_) | Step::Neutral => {}
+        }
+    }
+
+    fn reply(&self) -> bool {
+        self.first == Some(true) && !self.worked
+    }
+}
+
+fn message_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
+            _ => None,
+        })
+        .flat_map(|text| text.chars().chain(std::iter::once('\n')))
+        .take(SUMMARY_CHARS)
+        .collect()
 }
 
 fn runtime_error(error: StoreError) -> RuntimeError {

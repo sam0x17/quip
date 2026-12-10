@@ -412,6 +412,7 @@ fn spawn(
         revision: 1,
         created_at: now,
         updated_at: now,
+        assignment_event: last_sequence(tx)?,
     };
     tx.execute(
         "INSERT INTO agents(id, parent_id, root_id, branch_id, parent_goal, depth, state, revision, record)

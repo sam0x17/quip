@@ -121,6 +121,11 @@ pub struct AgentRecord {
     pub revision: Revision,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+    /// The journal event sequence when the current assignment began: at spawn,
+    /// or when a redirect reopened the finished child. Only `result` mail sent
+    /// after it reports on this assignment.
+    #[serde(default)]
+    pub assignment_event: EventSequence,
 }
 
 /// A bounded preview for interactive session lists.

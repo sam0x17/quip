@@ -1737,3 +1737,119 @@ async fn mail_accepted_while_queued_for_the_permit_is_in_that_request() {
     child_at(&mut client, child.id, AgentState::Complete).await;
     daemon.stop().await;
 }
+
+/// Serve the parent's requests with an acknowledgement until the child sends one.
+async fn next_child_request(listener: &TcpListener) -> (TcpStream, Value) {
+    loop {
+        let (mut call, body) = request(listener).await;
+        if from_child(&body) {
+            return (call, body);
+        }
+        say(&mut call, "Noted.").await;
+    }
+}
+
+/// The parent writes to its child while the child's final report streams, and
+/// the child answers in the same run, after an `ls` call when `look` is set.
+/// Returns the recorded result.
+async fn mail_after_the_report(
+    kind: MailKind,
+    body: &str,
+    (look, answer): (bool, &str),
+) -> AgentRecord {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+    let (mut call, _) = next_child_request(&listener).await;
+    user_mail(&mut client, (parent.id, child.id), kind, body).await;
+    say(&mut call, RESULT).await;
+    let (mut call, request) = next_child_request(&listener).await;
+    assert_model_mail(&request, body, AgentMailOrigin::User);
+    if look {
+        reply(&mut call, &tool("look", "ls", json!({}))).await;
+        call = next_child_request(&listener).await.0;
+    }
+    say(&mut call, answer).await;
+    let record = child_at(&mut client, child.id, AgentState::Complete).await;
+    let cursor = mailbox(&mut client, child.id).await;
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 1));
+    daemon.stop().await;
+    record
+}
+
+#[tokio::test]
+async fn report_survives_a_reply_to_mail_after_it() {
+    // A reply may look around with read-only tools first.
+    for look in [false, true] {
+        let record = mail_after_the_report(
+            MailKind::Question,
+            "Did you check both files?",
+            (look, "Yes, both files."),
+        )
+        .await;
+        assert_eq!(record.result.unwrap().summary, RESULT, "look: {look}");
+    }
+}
+
+#[tokio::test]
+async fn redirect_after_the_report_replaces_it() {
+    const REPORT: &str = "The archive value is 43.";
+    let record = mail_after_the_report(
+        MailKind::Redirect,
+        "Report the archive value instead.",
+        (false, REPORT),
+    )
+    .await;
+    assert_eq!(record.result.unwrap().summary, REPORT);
+}
+
+#[tokio::test]
+async fn result_mail_is_the_recorded_result() {
+    const REPORT: &str = "Fixture value: 42, confirmed in both files.";
+    const REOPENED: &str = "The archive value is 43.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+    let (mut call, _) = next_child_request(&listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "result",
+            "agent_send",
+            json!({"recipient": parent.id, "kind": "result", "body": REPORT}),
+        ),
+    )
+    .await;
+    // The final response after the result mail does not replace it.
+    let (mut call, _) = next_child_request(&listener).await;
+    say(&mut call, "Done.").await;
+    let record = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(record.result.unwrap().summary, REPORT);
+    // A redirect reopens the child for a new assignment. Its earlier result
+    // mail does not report on that one.
+    user_mail(
+        &mut client,
+        (parent.id, child.id),
+        MailKind::Redirect,
+        "Report the archive value too.",
+    )
+    .await;
+    let (mut call, _) = next_child_request(&listener).await;
+    say(&mut call, REOPENED).await;
+    let record = bounded(async {
+        loop {
+            let record = child_at(&mut client, child.id, AgentState::Complete).await;
+            if record.result.as_ref().unwrap().summary != REPORT {
+                break record;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(record.result.unwrap().summary, REOPENED);
+    daemon.stop().await;
+}
