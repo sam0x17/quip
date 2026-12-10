@@ -276,3 +276,202 @@ async fn invalid_settings_saved_mid_turn_hold_the_turn_until_fixed() {
     );
     daemon.stop().await;
 }
+
+/// A file with a syntax error at line 2.
+fn broken(good: &str) -> String {
+    good.replace("schema_version = 1", "schema_version = 1\nbroken = [")
+}
+
+async fn create_goal(client: &mut Client, session: &Session, objective: &str) -> GoalId {
+    let create = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: objective.into(),
+                criteria: vec!["the file exists".into()],
+            },
+        },
+    };
+    let goal = GoalId(create.id.0);
+    let ServerResult::GoalCommand(_) =
+        ask(client, ClientAction::GoalCommand(Box::new(create))).await
+    else {
+        panic!("expected goal receipt");
+    };
+    goal
+}
+
+async fn goal_view(client: &mut Client, session: &Session, goal: GoalId) -> GoalView {
+    let ServerResult::Goal(Some(view)) = ask(
+        client,
+        ClientAction::GetGoal {
+            session_id: session.id,
+            goal_id: Some(goal),
+        },
+    )
+    .await
+    else {
+        panic!("expected goal view");
+    };
+    *view
+}
+
+/// The goal is still running and no attempt has been charged.
+fn assert_uncharged(view: &GoalView) {
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Running);
+    assert!(
+        view.work_items
+            .iter()
+            .all(|item| item.consecutive_unchanged == 0),
+        "{:?}",
+        view.work_items
+    );
+}
+
+/// The schedulers start no goal attempt and no child turn while the
+/// settings cannot be read, and start both within a second of the fix.
+#[tokio::test]
+async fn goal_attempts_and_children_wait_to_start_until_the_settings_read() {
+    const GOAL: &str = "Write goal.txt with one line.";
+    const CHILD: &str = "List the fixture files.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let goal_session = fixture.session(&mut client).await;
+    let parent = fixture.session(&mut client).await;
+    let good = contents(&fixture);
+    rewrite(&fixture, &broken(&good));
+
+    let goal = create_goal(&mut client, &goal_session, GOAL).await;
+    assert!(
+        timeout(Duration::from_millis(700), listener.accept())
+            .await
+            .is_err(),
+        "no attempt starts while held"
+    );
+    let view = goal_view(&mut client, &goal_session, goal).await;
+    assert!(view.record.checkpoint.attempt.is_none(), "no attempt");
+    assert_uncharged(&view);
+    // The child shares the goal's directory, so it is spawned only now.
+    let spawn = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent.id,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            objective: CHILD.into(),
+            model: None,
+            name: None,
+            permissions: None,
+            workspace: Some(AgentWorkspaceChoice::Shared),
+        })),
+    };
+    let ServerResult::AgentCommand(receipt) =
+        ask(&mut client, ClientAction::AgentCommand(Box::new(spawn))).await
+    else {
+        panic!("expected a spawn receipt");
+    };
+    let AgentCommandResult::Agent(child) = receipt.result else {
+        panic!("expected a child");
+    };
+    assert!(
+        timeout(Duration::from_millis(700), listener.accept())
+            .await
+            .is_err(),
+        "no child turn starts while held"
+    );
+    let ServerResult::Agents(children) = ask(
+        &mut client,
+        ClientAction::ListAgents {
+            parent_id: parent.id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected the parent's children");
+    };
+    let [listed] = children.as_slice() else {
+        panic!("expected one child: {children:?}");
+    };
+    assert_eq!((listed.id, listed.state), (child.id, AgentState::Pending));
+
+    rewrite(&fixture, &good);
+    let fixed = std::time::Instant::now();
+    let (mut seen_goal, mut seen_child) = (false, false);
+    while !(seen_goal && seen_child) {
+        let (mut call, request) = request(&listener).await;
+        let text = request.to_string();
+        seen_goal |= text.contains(GOAL);
+        seen_child |= text.contains(CHILD);
+        say(&mut call, "Done.").await;
+    }
+    assert!(fixed.elapsed() < Duration::from_secs(2), "both started");
+    daemon.stop().await;
+}
+
+/// A goal attempt whose settings break mid-turn waits running: its goal is
+/// not charged, and it goes on within a second of the fix.
+#[tokio::test]
+async fn a_held_goal_attempt_is_not_charged_and_resumes_after_the_fix() {
+    const GOAL: &str = "Write summary.txt with a one-line summary.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let goal = create_goal(&mut client, &session, GOAL).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(first.to_string().contains(GOAL));
+    let attempt = goal_view(&mut client, &session, goal)
+        .await
+        .record
+        .checkpoint
+        .attempt
+        .unwrap()
+        .lease
+        .run_id;
+    let good = contents(&fixture);
+    rewrite(&fixture, &broken(&good));
+    reply(
+        &mut call,
+        &tool(
+            "goal-write",
+            "write",
+            json!({"path":"summary.txt","content":"One line.\n"}),
+        ),
+    )
+    .await;
+    held_for_settings(&mut client, attempt).await;
+    assert!(
+        timeout(Duration::from_millis(700), listener.accept())
+            .await
+            .is_err(),
+        "no request while held"
+    );
+    let view = goal_view(&mut client, &session, goal).await;
+    assert_eq!(
+        view.record
+            .checkpoint
+            .attempt
+            .map(|attempt| attempt.lease.run_id),
+        Some(attempt),
+        "the attempt is still running"
+    );
+    assert_uncharged(&view);
+    assert!(!fixture.cwd.join("summary.txt").exists());
+
+    rewrite(&fixture, &good);
+    let fixed = std::time::Instant::now();
+    let (mut call, second) = request(&listener).await;
+    assert!(fixed.elapsed() < Duration::from_secs(1));
+    assert!(advertised(&second, "write") && advertised(&second, "bash"));
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
+        "One line.\n"
+    );
+    say(&mut call, "Wrote summary.txt.").await;
+    finished_run(&mut client, attempt).await;
+    daemon.stop().await;
+}

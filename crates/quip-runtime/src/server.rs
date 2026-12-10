@@ -250,6 +250,8 @@ async fn serve_inner(
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut settings_watch = tokio::time::interval(Duration::from_millis(500));
+        settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
@@ -352,6 +354,11 @@ async fn serve_inner(
                 // evaluated again, so the tick runs while that chat has one.
                 () = async { tool_signal.as_ref().expect("enabled supervisor").notified().await },
                     if tool_signal.is_some() => {},
+                // A scheduler held a turn back: wake both once the settings
+                // read again.
+                _ = settings_watch.tick(), if supervisor.as_ref().is_some_and(Supervisor::watching_settings) => {
+                    supervisor.as_mut().expect("enabled supervisor").watch_settings();
+                },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };

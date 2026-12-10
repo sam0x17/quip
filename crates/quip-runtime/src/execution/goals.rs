@@ -75,6 +75,12 @@ impl Supervisor {
             .map_err(runtime_error)?;
             return self.refresh_goal_wake().await.map_err(runtime_error);
         }
+        // The goal stays as it is, charged nothing, until the settings read
+        // again and their watch wakes this scheduler.
+        if self.settings_held() {
+            self.goal_wake_at = None;
+            return Ok(());
+        }
         let session = self
             .journal
             .get_session(record.session_id)

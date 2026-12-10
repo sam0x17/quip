@@ -47,6 +47,10 @@ impl Supervisor {
         if !self.engine_available() {
             return Ok(());
         }
+        // The turns it would start wait until the settings read again.
+        if self.settings_held() {
+            return Ok(());
+        }
         let mut after = None;
         loop {
             let page = self

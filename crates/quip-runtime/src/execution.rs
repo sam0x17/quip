@@ -253,6 +253,9 @@ pub(crate) struct Supervisor {
     /// Notified when a turn adds a chat to the MCP or extension table.
     tool_signal: Arc<tokio::sync::Notify>,
     coordination: Arc<agents::Coordination>,
+    /// Set while a scheduler held back a turn because the agent settings
+    /// cannot be read, until the daemon's watch finds them readable.
+    settings_watch: bool,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
@@ -293,6 +296,7 @@ impl Supervisor {
                 tools,
                 &config,
             )?),
+            settings_watch: false,
             blobs,
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
@@ -359,6 +363,36 @@ impl Supervisor {
         }
         self.mcp.reap();
         self.extensions.reap();
+    }
+
+    /// Whether the agent settings cannot be read, so the schedulers start
+    /// no turn. Arms the daemon's settings watch while they cannot.
+    fn settings_held(&mut self) -> bool {
+        let held = matches!(
+            self.coordination.ceiling(),
+            quip_agent::executor::Ceiling::Held { .. }
+        );
+        self.settings_watch |= held;
+        held
+    }
+
+    /// Whether the daemon should watch the settings for the schedulers.
+    pub fn watching_settings(&self) -> bool {
+        self.settings_watch
+    }
+
+    /// Runs every 500 ms while the settings watch is armed. Once the agent
+    /// settings read again, both schedulers run, so the turns they held
+    /// back start.
+    pub fn watch_settings(&mut self) {
+        if !matches!(
+            self.coordination.ceiling(),
+            quip_agent::executor::Ceiling::Held { .. }
+        ) {
+            self.settings_watch = false;
+            self.notify_agent_scheduler();
+            self.goal_wake_at = Some(crate::now_ms());
+        }
     }
 
     pub fn cancel_all(&self) {
