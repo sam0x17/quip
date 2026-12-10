@@ -506,7 +506,14 @@ fn without_a_slot_the_other_logins_get_their_codes() {
         resolved.verdict.reason().unwrap().text,
         "Claude Code uses an Anthropic profile (ANTHROPIC_PROFILE from the environment), but the `ant` CLI was not found on PATH. Install it or set ANTHROPIC_API_KEY."
     );
-    let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_FEDERATION_RULE_ID", "rule")]);
+    let (_, resolved) = run(
+        &Tree::new(),
+        &[
+            ("ANTHROPIC_FEDERATION_RULE_ID", "rule"),
+            ("ANTHROPIC_ORGANIZATION_ID", "org"),
+            ("ANTHROPIC_IDENTITY_TOKEN", "jwt"),
+        ],
+    );
     assert_eq!(resolved.verdict.code(), Some("claude.ant_missing"));
     let tree = Tree::new();
     tree.file("/home/u/.config/anthropic/active_config", "work");
@@ -583,6 +590,112 @@ fn a_profile_takes_its_token_from_ant_on_the_absolute_path() {
         ],
     );
     assert!(ready(&resolved).auth.commands().is_empty());
+}
+
+/// Workload identity federation counts only with the set the SDKs need,
+/// and the profile and federation variables from settings `env` reach `ant`
+/// as Claude Code's SDK sees them (EP §4.2.4, §4.4).
+#[test]
+fn federation_needs_its_whole_set_and_its_variables_reach_ant() {
+    let identity = Sentinel::new();
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    tree.file(
+        USER,
+        &settings_env(&[
+            ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_review"),
+            ("ANTHROPIC_ORGANIZATION_ID", "org_review"),
+            ("ANTHROPIC_IDENTITY_TOKEN_FILE", "/run/secrets/identity"),
+            ("ANTHROPIC_WORKSPACE_ID", "wrkspc_review"),
+            ("ANTHROPIC_SERVICE_ACCOUNT_ID", "svac_review"),
+            ("ANTHROPIC_CONFIG_DIR", "/home/u/anthropic-profiles"),
+        ]),
+    );
+    let (config, resolved) = run(
+        &tree,
+        &[
+            ("PATH", "/opt/ant/bin"),
+            // The shell's values lose to settings, as in Claude Code.
+            ("ANTHROPIC_ORGANIZATION_ID", "org_shell"),
+            ("ANTHROPIC_IDENTITY_TOKEN", identity.as_str()),
+        ],
+    );
+    let bearer = ready(&resolved).auth.bearer.as_ref().unwrap();
+    assert_eq!(bearer.origin.variable, ANT_ORIGIN);
+    assert_eq!(bearer.origin.source, EnvSource::UserSettings);
+    let env = command_of(bearer).spec().env();
+    for (name, value) in [
+        ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_review"),
+        ("ANTHROPIC_ORGANIZATION_ID", "org_review"),
+        ("ANTHROPIC_IDENTITY_TOKEN_FILE", "/run/secrets/identity"),
+        ("ANTHROPIC_WORKSPACE_ID", "wrkspc_review"),
+        ("ANTHROPIC_SERVICE_ACCOUNT_ID", "svac_review"),
+        ("ANTHROPIC_CONFIG_DIR", "/home/u/anthropic-profiles"),
+        ("ANTHROPIC_IDENTITY_TOKEN", identity.as_str()),
+    ] {
+        assert_eq!(env.get(name), Some(value), "{name}");
+    }
+    identity.assert_absent("the federation verdict", rendered(&config, &resolved));
+    // The identity token from settings is a credential; the file path isn't.
+    let credentials = config.redaction_credentials(&EnvView::from_vars([("HOME", "/home/u")]));
+    assert!(
+        !credentials
+            .names()
+            .any(|name| name == "ANTHROPIC_IDENTITY_TOKEN_FILE")
+    );
+
+    // Without the organization, or without a token or token file, the SDKs
+    // skip federation, and `ant` would print whatever profile is active.
+    for (more, missing) in [
+        (
+            vec![("ANTHROPIC_IDENTITY_TOKEN_FILE", "/run/token")],
+            "ANTHROPIC_ORGANIZATION_ID",
+        ),
+        (
+            vec![("ANTHROPIC_ORGANIZATION_ID", "org")],
+            "ANTHROPIC_IDENTITY_TOKEN_FILE or ANTHROPIC_IDENTITY_TOKEN",
+        ),
+        (
+            vec![],
+            "ANTHROPIC_ORGANIZATION_ID and ANTHROPIC_IDENTITY_TOKEN_FILE or \
+             ANTHROPIC_IDENTITY_TOKEN",
+        ),
+    ] {
+        let tree = Tree::new();
+        tree.file("/opt/ant/bin/ant", "");
+        tree.file("/home/u/.config/anthropic/active_config", "other");
+        let mut pairs = vec![
+            ("PATH", "/opt/ant/bin"),
+            ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_review"),
+        ];
+        pairs.extend(more);
+        let (_, resolved) = run(&tree, &pairs);
+        let Verdict::NotConfigured(reason) = &resolved.verdict else {
+            panic!("{:?}", resolved.verdict.code());
+        };
+        assert_eq!(reason.code, "claude.federation_incomplete");
+        assert_eq!(
+            reason.text,
+            format!(
+                "ANTHROPIC_FEDERATION_RULE_ID is set (ANTHROPIC_FEDERATION_RULE_ID from the \
+                 environment), but workload identity federation also needs {missing}, so \
+                 Quip can't tell which credential Claude Code would use. Set {missing}, or \
+                 remove ANTHROPIC_FEDERATION_RULE_ID."
+            )
+        );
+    }
+    // ANTHROPIC_PROFILE comes first, so an incomplete set doesn't matter.
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("PATH", "/opt/ant/bin"),
+            ("ANTHROPIC_PROFILE", "work"),
+            ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_review"),
+        ],
+    );
+    assert!(ready(&resolved).auth.bearer.is_some());
 }
 
 #[test]
@@ -816,7 +929,11 @@ fn managed_by_host_keeps_settings_credentials_out() {
     let tree = Tree::new();
     tree.file(
         USER,
-        &settings_env(&[("ANTHROPIC_FEDERATION_RULE_ID", "rule")]),
+        &settings_env(&[
+            ("ANTHROPIC_FEDERATION_RULE_ID", "rule"),
+            ("ANTHROPIC_ORGANIZATION_ID", "org"),
+            ("ANTHROPIC_IDENTITY_TOKEN_FILE", "/run/token"),
+        ]),
     );
     let (_, resolved) = run(&tree, &[("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")]);
     assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));

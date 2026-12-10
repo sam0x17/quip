@@ -114,6 +114,13 @@ pub const CLAUDE_ANT_MISSING: Guidance = Guidance {
     text: "Claude Code uses an Anthropic profile (<source>), but the `ant` CLI was not found on PATH. Install it or set ANTHROPIC_API_KEY.",
 };
 
+/// `ANTHROPIC_FEDERATION_RULE_ID` without the organization or the identity
+/// token the SDKs also need for workload identity federation (slice 3).
+pub const CLAUDE_FEDERATION_INCOMPLETE: Guidance = Guidance {
+    code: "claude.federation_incomplete",
+    text: "ANTHROPIC_FEDERATION_RULE_ID is set (<source>), but workload identity federation also needs <missing>, so Quip can't tell which credential Claude Code would use. Set <missing>, or remove ANTHROPIC_FEDERATION_RULE_ID.",
+};
+
 /// `apiKeyHelper` or `ant` without an absolute `HOME` to run it in (slice
 /// 3).
 pub const CLAUDE_COMMAND_NO_HOME: Guidance = Guidance {

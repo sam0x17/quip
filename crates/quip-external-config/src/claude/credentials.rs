@@ -21,10 +21,13 @@
 //!    [`CommandCredential`]; a relative helper is
 //!    `Unsupported(claude.helper_relative)`;
 //! 5. with neither slot: `CLAUDE_CODE_OAUTH_TOKEN` gives
-//!    `Unsupported(claude.setup_token)`; an Anthropic profile fills the
-//!    bearer slot with the token `ant auth print-credentials --access-token`
-//!    prints (EP §4.4), or gives `NotConfigured(claude.ant_missing)` when
-//!    `ant` isn't on `PATH`; anything else gives
+//!    `Unsupported(claude.setup_token)`; an Anthropic profile
+//!    (`ANTHROPIC_PROFILE`, then complete workload identity federation, then
+//!    the active profile on disk) fills the bearer slot with the token
+//!    `ant auth print-credentials --access-token` prints (EP §4.4), or gives
+//!    `NotConfigured(claude.ant_missing)` when `ant` isn't on `PATH`; a
+//!    federation rule without the rest of its set gives
+//!    `NotConfigured(claude.federation_incomplete)`; anything else gives
 //!    `NotConfigured(claude.no_usable_credential)`;
 //! 6. the base URL, custom headers, betas, transport variables and billing.
 //!
@@ -57,7 +60,9 @@ use quip_secrets::Credentials;
 use serde::de::{DeserializeSeed, Deserializer};
 use std::{collections::BTreeMap, fmt, path::Path};
 
-/// Credential, endpoint and transport names read under the feature.
+/// Credential, endpoint and transport names read under the feature, with
+/// the Anthropic SDK's profile and workload identity federation variables,
+/// which `ant` reads as Claude Code's SDK does.
 pub const CREDENTIAL_ENV_NAMES: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -67,6 +72,12 @@ pub const CREDENTIAL_ENV_NAMES: &[&str] = &[
     "ANTHROPIC_BETAS",
     "ANTHROPIC_PROFILE",
     "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_WORKSPACE_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_CONFIG_DIR",
     "HTTPS_PROXY",
     "https_proxy",
     "HTTP_PROXY",
@@ -371,12 +382,18 @@ impl ClaudeConfig {
     }
 }
 
+/// Variables whose names look like credentials but whose values are paths
+/// to a file that holds one.
+const CREDENTIAL_FILE_NAMES: [&str; 2] =
+    ["CLAUDE_CODE_CLIENT_KEY", "ANTHROPIC_IDENTITY_TOKEN_FILE"];
+
 /// Adds one variable's credential values: the whole value for a credential
 /// name when `whole`, URL passwords and credential query values, and
-/// credential header values. `CLAUDE_CODE_CLIENT_KEY` names a key file, so
-/// its path is not a credential.
+/// credential header values. `CLAUDE_CODE_CLIENT_KEY` and
+/// `ANTHROPIC_IDENTITY_TOKEN_FILE` name files, so their paths are not
+/// credentials.
 pub(crate) fn add_redaction(credentials: &mut Credentials, name: &str, value: &str, whole: bool) {
-    if whole && is_secret_name(name) && name != "CLAUDE_CODE_CLIENT_KEY" {
+    if whole && is_secret_name(name) && !CREDENTIAL_FILE_NAMES.contains(&name) {
         credentials.add(name, value);
     }
     if URL_SECRET_NAMES.contains(&name) {
@@ -830,8 +847,12 @@ fn verdict(
         if env.get("CLAUDE_CODE_OAUTH_TOKEN").is_some() {
             return Verdict::Unsupported(reason(guidance::CLAUDE_SETUP_TOKEN, &[]));
         }
-        let Some((source, profile)) = profile_source(&env, snapshot, fs) else {
-            return Verdict::NotConfigured(reason(guidance::CLAUDE_NO_USABLE_CREDENTIAL, &[]));
+        let (source, profile) = match profile_source(&env, snapshot, fs) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return Verdict::NotConfigured(reason(guidance::CLAUDE_NO_USABLE_CREDENTIAL, &[]));
+            }
+            Err(verdict) => return verdict,
         };
         bearer = match ant_command(config, snapshot, &command_env, fs) {
             Ok(command) => Some(Credential {
@@ -1040,27 +1061,56 @@ fn ant_command(
         .ok_or(AntRefusal::NoHome)
 }
 
-/// `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID`, or an active profile
-/// under `$XDG_CONFIG_HOME/anthropic` (else `~/.config/anthropic`): a label
-/// for the guidance and where it came from (the environment for the
-/// profile file).
+/// The variables workload identity federation needs besides
+/// `ANTHROPIC_FEDERATION_RULE_ID`: the SDKs use federation only when all of
+/// them are set.
+const FEDERATION_NEEDS: [&[&str]; 2] = [
+    &["ANTHROPIC_ORGANIZATION_ID"],
+    &["ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_IDENTITY_TOKEN"],
+];
+
+/// `ANTHROPIC_PROFILE`, complete workload identity federation, or an active
+/// profile under `$XDG_CONFIG_HOME/anthropic` (else `~/.config/anthropic`),
+/// in the SDKs' order: a label for the guidance and where it came from (the
+/// environment for the profile file). A federation rule without the rest of
+/// its set is `NotConfigured(claude.federation_incomplete)`: the SDKs would
+/// skip it, and `ant` would print the token of whatever profile is active.
 fn profile_source(
     env: &CredentialEnv,
     snapshot: &EnvView,
     fs: &dyn Fs,
-) -> Option<(String, EnvSource)> {
-    for name in ["ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID"] {
-        if let Some((_, origin)) = env.get(name) {
-            return Some((origin.label(), origin.source));
-        }
+) -> Result<Option<(String, EnvSource)>, Verdict> {
+    if let Some((_, origin)) = env.get("ANTHROPIC_PROFILE") {
+        return Ok(Some((origin.label(), origin.source)));
     }
-    let base = snapshot
+    if let Some((_, origin)) = env.get("ANTHROPIC_FEDERATION_RULE_ID") {
+        let missing: Vec<String> = FEDERATION_NEEDS
+            .iter()
+            .filter(|names| names.iter().all(|name| env.get(name).is_none()))
+            .map(|names| names.join(" or "))
+            .collect();
+        if !missing.is_empty() {
+            return Err(Verdict::NotConfigured(reason(
+                guidance::CLAUDE_FEDERATION_INCOMPLETE,
+                &[
+                    ("source", &origin.label()),
+                    ("missing", &missing.join(" and ")),
+                ],
+            )));
+        }
+        return Ok(Some((origin.label(), origin.source)));
+    }
+    let Some(base) = snapshot
         .non_empty("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| home_dir(snapshot).map(|home| home.join(".config")))?;
+        .or_else(|| home_dir(snapshot).map(|home| home.join(".config")))
+    else {
+        return Ok(None);
+    };
     let marker = base.join("anthropic").join("active_config");
-    fs.kind(&marker)
+    Ok(fs
+        .kind(&marker)
         .is_ok_and(|kind| kind == FileKind::File)
         .then(|| {
             (
@@ -1070,7 +1120,7 @@ fn profile_source(
                 ),
                 EnvSource::Shell,
             )
-        })
+        }))
 }
 
 /// Parses `Name: value` lines. Credential and framing headers, malformed

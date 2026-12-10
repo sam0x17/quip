@@ -19,8 +19,10 @@ pub const MANAGED_BY_HOST: &str = "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST";
 /// Settings `env` names that don't apply while [`MANAGED_BY_HOST`] is set.
 /// Observed with Claude Code 2.1.340 for the credential, endpoint, header,
 /// Bedrock and model-name variables and `apiKeyHelper`; the other provider
-/// switches, `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID` and
-/// `ANTHROPIC_CUSTOM_MODEL_OPTION` follow the same rule by inference.
+/// switches, `ANTHROPIC_PROFILE`, the federation and profile variables
+/// (`ANTHROPIC_FEDERATION_RULE_ID` and the rest of its set,
+/// `ANTHROPIC_CONFIG_DIR`) and `ANTHROPIC_CUSTOM_MODEL_OPTION` follow the
+/// same rule by inference.
 /// `ANTHROPIC_BETAS`, the `model` key and the window knobs still apply.
 pub const IGNORED_WHEN_MANAGED_BY_HOST: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -30,6 +32,12 @@ pub const IGNORED_WHEN_MANAGED_BY_HOST: &[&str] = &[
     "ANTHROPIC_CUSTOM_HEADERS",
     "ANTHROPIC_PROFILE",
     "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_WORKSPACE_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_CONFIG_DIR",
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
