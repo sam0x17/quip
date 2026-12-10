@@ -3,6 +3,8 @@
 //!
 //! `/model` opens one panel for the model, its reasoning effort, and the
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.
+//! `/thinking` opens Pi's thinking selector, where Ctrl+S also saves the
+//! level as the default for new chats.
 
 use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
 use crate::{editor::Editor, network::Action, palette::role, transcript::safe_text};
@@ -15,7 +17,7 @@ use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthStr;
 
 const VISIBLE_ITEMS: usize = 10;
@@ -30,6 +32,20 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// Ctrl+S in `/thinking`, from the settings write to the chat's receipt.
+    default_level: Option<DefaultLevel>,
+}
+
+/// Pi's Ctrl+S saves the level as the default before it sets the chat's
+/// level, so the chat change waits for the write and its receipt reports
+/// both.
+enum DefaultLevel {
+    Saving {
+        level: ReasoningLevel,
+        result: oneshot::Receiver<Result<(), String>>,
+    },
+    /// The chat change is sent; the write's error, if it failed.
+    Applying(Option<String>),
 }
 
 pub(super) enum Request {
@@ -79,6 +95,8 @@ enum Effect {
     Stay,
     Close,
     Change(ChatModelChange),
+    /// Ctrl+S in the thinking selector.
+    SaveDefault(ReasoningLevel),
 }
 
 struct Item {
@@ -119,6 +137,17 @@ impl Controls {
         let state = self.state.as_ref()?;
         Some(&current_model(state)?.provider)
     }
+
+    /// A Ctrl+S settings write has not finished, so the main loop must poll
+    /// it.
+    pub(super) fn writing_default(&self) -> bool {
+        matches!(self.default_level, Some(DefaultLevel::Saving { .. }))
+    }
+
+    /// A change or a Ctrl+S write is in flight.
+    fn busy(&self) -> bool {
+        self.saving || self.default_level.is_some()
+    }
 }
 
 impl App {
@@ -127,7 +156,7 @@ impl App {
             self.status = "Open a chat before changing its model or thinking level.".into();
             return;
         };
-        if self.models.saving || self.pending {
+        if self.models.busy() || self.pending {
             self.status = "Waiting for the current command receipt.".into();
             return;
         }
@@ -286,6 +315,49 @@ impl App {
         }
     }
 
+    /// Pi's Ctrl+S in the thinking selector: `setThinkingLevel(level,
+    /// {persist: true})` saves the level as the global default and sets the
+    /// chat's level. The default is written first, as Pi writes it first,
+    /// so the chat's receipt already reports it; a failed write still
+    /// changes the chat.
+    fn save_default_thinking(&mut self, level: ReasoningLevel) {
+        let (sender, result) = oneshot::channel();
+        match (self.paths.as_ref(), self.settings_source.as_deref()) {
+            (Some(paths), Some(source)) => {
+                let write = source.set_preference(paths, "thinking.default", Some(level.as_str()));
+                tokio::spawn(async move {
+                    let _ = sender.send(write.await);
+                });
+            }
+            _ => {
+                let _ = sender.send(Err("global settings are unavailable".into()));
+            }
+        }
+        self.models.default_level = Some(DefaultLevel::Saving { level, result });
+        self.status = "Saving default thinking level...".into();
+    }
+
+    /// Sends the chat change once the Ctrl+S write finishes. Switching
+    /// chats drops the pending change with the chat's model controls; the
+    /// write still completes.
+    pub(super) fn poll_default_thinking(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let Some(DefaultLevel::Saving { level, result }) = &mut self.models.default_level else {
+            return false;
+        };
+        let written = match result.try_recv() {
+            Ok(written) => written,
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => Err("the settings write stopped".into()),
+        };
+        let level = *level;
+        self.models.default_level = None;
+        self.set_chat_model(actions, ChatModelChange::Thinking(level));
+        if self.models.saving {
+            self.models.default_level = Some(DefaultLevel::Applying(written.err()));
+        }
+        true
+    }
+
     pub(super) fn chat_models_update(
         &mut self,
         session_id: SessionId,
@@ -315,6 +387,10 @@ impl App {
         // Only an acknowledgment settles the pending wording; a refresh from
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
+        let default_level = match &self.models.default_level {
+            Some(DefaultLevel::Applying(_)) if change.is_some() => self.models.default_level.take(),
+            _ => None,
+        };
         if change.is_some() {
             self.models.saving = false;
         }
@@ -345,12 +421,18 @@ impl App {
             }
             Some(ChatModelChange::Thinking(_)) => {
                 self.models.modal = None;
-                let noun = if effort_alias {
-                    "Effort"
-                } else {
-                    "Thinking level"
+                let level = safe_text(&state.display.thinking);
+                self.status = match default_level {
+                    Some(DefaultLevel::Applying(None)) => {
+                        format!("Default thinking level: {level}")
+                    }
+                    Some(DefaultLevel::Applying(Some(reason))) => format!(
+                        "Thinking level: {level} · default not saved: {}",
+                        safe_text(&reason)
+                    ),
+                    _ if effort_alias => format!("Effort: {level}"),
+                    _ => format!("Thinking level: {level}"),
                 };
-                self.status = format!("{noun}: {}", safe_text(&state.display.thinking));
             }
             Some(ChatModelChange::Context(_)) => {
                 self.models.modal = None;
@@ -381,19 +463,21 @@ impl App {
     }
 
     pub(super) fn model_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        let busy = self.models.busy();
         let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) else {
             return;
         };
         let previous = modal.scope_draft().map(<[String]>::to_vec);
         let panel = matches!(modal.mode, Mode::Panel(_));
-        match modal.key(key, state, self.models.saving) {
+        match modal.key(key, state, busy) {
             Effect::Stay => {}
             Effect::Close => {
                 self.models.modal = None;
-                if !self.models.saving {
+                if !self.models.busy() {
                     self.status.clear();
                 }
             }
+            Effect::SaveDefault(level) => self.save_default_thinking(level),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -759,6 +843,14 @@ impl Modal {
                 return Effect::Stay;
             }
             _ => {}
+        }
+        // `app.thinking.save` (keys::THINKING_SAVE) saves the selected level
+        // as the default too.
+        if matches!(self.mode, Mode::Thinking) && ctrl && !alt && key.code == KeyCode::Char('s') {
+            return match items.get(selected).map(|item| &item.value) {
+                Some(ChatModelChange::Thinking(level)) => Effect::SaveDefault(*level),
+                _ => Effect::Stay,
+            };
         }
         if let Mode::Scope { enabled } = &mut self.mode
             && let Some(change) = edit_scope(enabled, state, &items, selected, key)

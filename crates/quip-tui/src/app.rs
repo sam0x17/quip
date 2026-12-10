@@ -547,14 +547,16 @@ impl App {
 
     fn settings_pending(&self) -> bool {
         self.settings.as_ref().is_some_and(settings::Modal::pending)
+            || self.models.writing_default()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let wrote_default = self.poll_default_thinking(actions);
         let Some(modal) = self.settings.as_mut() else {
-            return false;
+            return wrote_default;
         };
         let Some(outcome) = modal.take_outcome() else {
-            return modal.progress_changed();
+            return modal.progress_changed() || wrote_default;
         };
         if let Some(profile) = outcome.profile {
             self.profile = Some(profile);
