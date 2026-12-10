@@ -184,7 +184,8 @@ pub struct ProxyRecord {
     pub ended: Instant,
     /// Reply body bytes, without chunk framing.
     pub response_bytes: u64,
-    /// Server-sent events seen.
+    /// Server-sent events dispatched: blocks with data, not comment-only
+    /// keep-alives.
     pub events: u64,
     pub timings: Option<LlamaTimings>,
     pub outcome: Outcome,
@@ -792,7 +793,9 @@ struct Observer {
     line_overflow: bool,
     event: Vec<u8>,
     event_overflow: bool,
-    in_event: bool,
+    /// Whether the event has a `data` field. One without, such as a
+    /// comment-only keep-alive, is never dispatched.
+    has_data: bool,
 }
 
 impl Observer {
@@ -806,7 +809,7 @@ impl Observer {
             line_overflow: false,
             event: Vec::new(),
             event_overflow: false,
-            in_event: false,
+            has_data: false,
         }
     }
 
@@ -850,38 +853,46 @@ impl Observer {
             self.line.pop();
         }
         if self.line.is_empty() && !self.line_overflow {
-            if self.in_event {
-                self.event_end(record);
-            }
-        } else {
-            self.in_event = true;
-            if self.line_overflow {
+            self.event_end(record);
+        } else if let Some(data) = data_field(&self.line) {
+            // An overlong line keeps its start, so its field is still known.
+            if self.line_overflow || self.event.len() + 1 + data.len() > MAX_EVENT_BYTES {
                 self.event_overflow = true;
-            } else if let Some(data) = self.line.strip_prefix(b"data:") {
-                let data = data.strip_prefix(b" ").unwrap_or(data);
-                if !self.event.is_empty() {
+            } else {
+                if self.has_data {
                     self.event.push(b'\n');
                 }
-                if self.event.len() + data.len() > MAX_EVENT_BYTES {
-                    self.event_overflow = true;
-                } else {
-                    self.event.extend_from_slice(data);
-                }
+                self.event.extend_from_slice(data);
             }
+            self.has_data = true;
         }
         self.line.clear();
         self.line_overflow = false;
     }
 
+    /// A blank line dispatches the event when it has data (the HTML
+    /// standard's event stream interpretation); otherwise it only resets.
     fn event_end(&mut self, record: &mut ProxyRecord) {
-        record.events += 1;
-        if !self.event_overflow {
-            observe_event(&self.event, record);
+        if self.has_data {
+            record.events += 1;
+            if !self.event_overflow {
+                observe_event(&self.event, record);
+            }
         }
         self.event.clear();
         self.event_overflow = false;
-        self.in_event = false;
+        self.has_data = false;
     }
+}
+
+/// The value of a `data` field line: `data`, or `data:` and the value with
+/// one leading space removed. Comments and other fields give `None`.
+fn data_field(line: &[u8]) -> Option<&[u8]> {
+    if line == b"data" {
+        return Some(b"");
+    }
+    let value = line.strip_prefix(b"data:")?;
+    Some(value.strip_prefix(b" ").unwrap_or(value))
 }
 
 /// Marks the first delta and `[DONE]`, and reads `timings`.
@@ -1237,8 +1248,20 @@ mod tests {
         // An event whose timings are malformed is still counted, and leaves
         // none recorded.
         let mut observer = Observer::new(false, true);
+        let mut record = empty_record();
+        let stream = "data: {\"choices\":[],\"timings\":{\"prompt_n\":\"x\"}}\r\n\r\n: keep-alive\n\ndata: {not json\n\n";
+        for byte in stream.as_bytes().chunks(3) {
+            observer.feed(byte, &mut record);
+        }
+        // The keep-alive comment is not an event.
+        assert_eq!((record.events, record.timings), (2, None));
+        assert_eq!(record.response_bytes, stream.len() as u64);
+    }
+
+    /// A record before any of its reply was observed.
+    fn empty_record() -> ProxyRecord {
         let now = Instant::now();
-        let mut record = ProxyRecord {
+        ProxyRecord {
             route: Some(0),
             received: now,
             request_bytes: 0,
@@ -1252,13 +1275,39 @@ mod tests {
             events: 0,
             timings: None,
             outcome: Outcome::Complete,
-        };
-        let stream = "data: {\"choices\":[],\"timings\":{\"prompt_n\":\"x\"}}\r\n\r\n: keep-alive\n\ndata: {not json\n\n";
-        for byte in stream.as_bytes().chunks(3) {
-            observer.feed(byte, &mut record);
         }
-        assert_eq!((record.events, record.timings), (3, None));
-        assert_eq!(record.response_bytes, stream.len() as u64);
+    }
+
+    #[test]
+    fn only_blocks_with_data_are_events() {
+        let mut observer = Observer::new(false, true);
+        let mut record = empty_record();
+        let long = "x".repeat(MAX_EVENT_BYTES + 10);
+        let stream = [
+            // Not dispatched: comments, fields without data, a stray blank
+            // line, a field named like data, and an overlong comment.
+            ": keep-alive\n\n".to_owned(),
+            "event: ping\nid: 7\nretry: 100\n\n".to_owned(),
+            "\n".to_owned(),
+            "datum: 1\ndata x\n\n".to_owned(),
+            format!(":{long}\n\n"),
+            // Dispatched: empty data, a bare data field, a comment beside
+            // data, an overlong data line, and two data lines that join.
+            "data:\n\n".to_owned(),
+            "data\n\n".to_owned(),
+            ": note\ndata: [DONE]\n\n".to_owned(),
+            format!("data: {long}\n\n"),
+            "data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"hi\"}}]}\n\n".to_owned(),
+            // Unterminated at the end of the body: never dispatched.
+            "data: [DONE]\n".to_owned(),
+        ]
+        .concat();
+        for piece in stream.as_bytes().chunks(4096) {
+            observer.feed(piece, &mut record);
+        }
+        assert_eq!(record.events, 5);
+        assert!(record.done.is_some());
+        assert!(record.first_delta.is_some());
     }
 
     #[test]

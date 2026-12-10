@@ -310,7 +310,8 @@ to a plain-HTTP engine, so a live run's isolated daemon can point
 replies pass byte for byte, except that the upstream gets its own `Host` and
 each connection closes after one exchange. A `ProxyRecord` holds only sizes,
 monotonic timestamps (received, forwarded, upstream headers, first event
-carrying a delta, `[DONE]`, end), the status, the event count, an `Outcome`
+carrying a delta, `[DONE]`, end), the status, the count of events with data
+(comment-only keep-alives are not events), an `Outcome`
 and llama.cpp's final-chunk `timings` in integer microseconds
 (`LlamaTimings`). It keeps no body, header, path or query, so it cannot log
 content or `Authorization`. A client that leaves closes the upstream
