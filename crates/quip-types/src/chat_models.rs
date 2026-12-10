@@ -328,8 +328,16 @@ mod tests {
     fn the_global_default_level_keeps_pi_spelling_and_older_clients_ignore_it() {
         let state = ChatModelState {
             session_id: SessionId::new(),
-            preferences: ChatModelPreferences::default(),
-            models: Vec::new(),
+            preferences: ChatModelPreferences {
+                revision: 2,
+                thinking: Some(ReasoningLevel::High),
+                ..ChatModelPreferences::default()
+            },
+            models: vec![ChatModel {
+                id: "local-qwen4-standard".into(),
+                thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::Low],
+                ..ChatModel::default()
+            }],
             display: DisplayProfile {
                 model: "local-qwen4".into(),
                 thinking: "high".into(),
@@ -350,13 +358,41 @@ mod tests {
             serde_json::from_value::<ChatModelState>(wire.clone()).unwrap(),
             state
         );
-        // A client from before the field reads the rest.
-        #[derive(Deserialize)]
+
+        /// `ChatModelState` as a client from before the field has it, with
+        /// the same serde attributes.
+        #[derive(Debug, PartialEq, Deserialize)]
         struct BeforeDefault {
+            session_id: SessionId,
+            preferences: ChatModelPreferences,
+            models: Vec<ChatModel>,
+            display: DisplayProfile,
+            #[serde(default)]
+            context_limit: u64,
+            #[serde(default)]
+            context_choices: Vec<u64>,
+            #[serde(default)]
+            context_reason: String,
+            #[serde(default)]
+            context_hint: String,
+            #[serde(default)]
             default_thinking: Option<ReasoningLevel>,
         }
         let older: BeforeDefault = serde_json::from_value(wire).unwrap();
-        assert_eq!(older.default_thinking, Some(ReasoningLevel::High));
+        assert_eq!(
+            older,
+            BeforeDefault {
+                session_id: state.session_id,
+                preferences: state.preferences,
+                models: state.models,
+                display: state.display,
+                context_limit: state.context_limit,
+                context_choices: state.context_choices,
+                context_reason: state.context_reason,
+                context_hint: state.context_hint,
+                default_thinking: state.default_thinking,
+            }
+        );
     }
 
     #[test]
