@@ -6,8 +6,13 @@
 //! on this platform already share on purpose ([`ALLOWED`]). The report names the action that
 //! runs first.
 
-use super::{Action, Keymap, actions::Context};
+use super::{
+    Action, Keymap,
+    actions::Context,
+    key::{Press, PressSet},
+};
 use Action::*;
+use std::collections::HashSet;
 
 /// A place that receives key events, with the actions that apply there in the order Pi tries
 /// them. An earlier action takes a key from a later one.
@@ -406,19 +411,59 @@ pub(crate) const ALLOWED: &[(Action, Action)] = &[
 
 /// Whether a listed pair's default keys overlap on the platform of `defaults`. A pair whose
 /// defaults share a key only on another platform still warns here, since a press is lost.
-fn allowed(defaults: &Keymap, a: Action, b: Action) -> bool {
-    ALLOWED.contains(&(a.min(b), a.max(b))) && share_a_key(defaults, a, b)
+fn allowed(defaults: &Reach, a: Action, b: Action) -> bool {
+    ALLOWED.contains(&(a.min(b), a.max(b))) && defaults.share_a_key(a, b)
 }
 
-/// Whether some key press matches a key of each action.
-fn share_a_key(keymap: &Keymap, a: Action, b: Action) -> bool {
-    let platform = keymap.platform();
-    keymap.keys(a).iter().any(|first| {
-        keymap
-            .keys(b)
+/// The key presses each action's keys match, so that two actions are compared in constant
+/// time however many keys a file lists.
+struct Reach {
+    /// Per action, each key's presses as the key's position and a press, in key order.
+    keys: Vec<Vec<(usize, Press)>>,
+    /// Per action, the presses of all its keys.
+    actions: Vec<PressSet>,
+}
+
+impl Reach {
+    fn new(keymap: &Keymap) -> Self {
+        let platform = keymap.platform();
+        let keys: Vec<Vec<(usize, Press)>> = Action::ALL
             .iter()
-            .any(|second| first.overlaps(second, &platform))
-    })
+            .map(|&action| {
+                let keys = keymap.keys(action).iter().enumerate();
+                keys.flat_map(|(position, key)| {
+                    key.presses(&platform).map(move |press| (position, press))
+                })
+                .collect()
+            })
+            .collect();
+        let actions = keys
+            .iter()
+            .map(|presses| presses.iter().map(|&(_, press)| press).collect())
+            .collect();
+        Self { keys, actions }
+    }
+
+    /// Whether some key press matches a key of each action.
+    fn share_a_key(&self, a: Action, b: Action) -> bool {
+        self.actions[a.index()].intersects(&self.actions[b.index()])
+    }
+
+    /// The positions of the action's keys that share a press with the other action, in order.
+    fn keys_shared(&self, action: Action, other: Action) -> impl Iterator<Item = usize> + '_ {
+        let other = &self.actions[other.index()];
+        let mut last = None;
+        self.keys[action.index()]
+            .iter()
+            .filter(move |&&(position, press)| {
+                let first = last != Some(position) && other.contains(press);
+                if first {
+                    last = Some(position);
+                }
+                first
+            })
+            .map(|&(position, _)| position)
+    }
 }
 
 /// One line per key two actions on the same surface claim, when the user's file set at least
@@ -426,39 +471,38 @@ fn share_a_key(keymap: &Keymap, a: Action, b: Action) -> bool {
 /// `ctrl+l: app.session.new and app.model.select both apply in the chat editor; app.model.select runs first`.
 /// Each pair and key is reported once, for the first surface where they meet.
 pub(crate) fn conflicts(keymap: &Keymap) -> Vec<String> {
-    let platform = keymap.platform();
-    let defaults = Keymap::defaults(platform);
-    let mut reported: Vec<(Action, Action, &str)> = Vec::new();
+    let reach = Reach::new(keymap);
+    let defaults = Reach::new(&Keymap::defaults(keymap.platform()));
+    let mut reported: HashSet<(Action, Action, &str)> = HashSet::new();
     let mut lines = Vec::new();
     for surface in SURFACES {
         for (index, &winner) in surface.order.iter().enumerate() {
             for &loser in &surface.order[index + 1..] {
                 let loser_configured = keymap.configured(loser);
                 if !(keymap.configured(winner) || loser_configured)
+                    || !reach.share_a_key(winner, loser)
                     || allowed(&defaults, winner, loser)
                 {
                     continue;
                 }
-                for first in keymap.keys(winner) {
-                    for second in keymap.keys(loser) {
-                        if !first.overlaps(second, &platform) {
-                            continue;
-                        }
-                        // Name the key as the user's file spells it.
-                        let key = if loser_configured { second } else { first }.raw();
-                        let pair = (winner.min(loser), winner.max(loser), key);
-                        if reported.contains(&pair) {
-                            continue;
-                        }
-                        reported.push(pair);
-                        lines.push(format!(
-                            "{key}: {} and {} both apply in the {}; {} runs first",
-                            loser.id(),
-                            winner.id(),
-                            surface.name,
-                            winner.id(),
-                        ));
+                // Name the keys as the user's file spells them.
+                let (named, other) = if loser_configured {
+                    (loser, winner)
+                } else {
+                    (winner, loser)
+                };
+                for position in reach.keys_shared(named, other) {
+                    let key = keymap.keys(named)[position].raw();
+                    if !reported.insert((winner.min(loser), winner.max(loser), key)) {
+                        continue;
                     }
+                    lines.push(format!(
+                        "{key}: {} and {} both apply in the {}; {} runs first",
+                        loser.id(),
+                        winner.id(),
+                        surface.name,
+                        winner.id(),
+                    ));
                 }
             }
         }
@@ -538,11 +582,11 @@ mod tests {
     fn allowed_pairs_are_the_overlaps_in_the_defaults() {
         let mut overlaps = BTreeSet::new();
         for platform in platforms() {
-            let keymap = Keymap::defaults(platform);
+            let defaults = Reach::new(&Keymap::defaults(platform));
             for surface in SURFACES {
                 for (index, &a) in surface.order.iter().enumerate() {
                     for &b in &surface.order[index + 1..] {
-                        if share_a_key(&keymap, a, b) {
+                        if defaults.share_a_key(a, b) {
                             overlaps.insert((a.min(b), a.max(b)));
                         }
                     }

@@ -208,6 +208,12 @@ mod tests {
             }
             text.trim_end_matches(',').to_owned() + close
         }
+        let ids: Vec<&str> = Action::ALL.iter().map(|action| action.id()).collect();
+        let shared: Vec<String> = ('a'..='z')
+            .flat_map(|ch| ["ctrl", "alt", "ctrl+alt", "ctrl+shift"].map(|m| format!("{m}+{ch}")))
+            .take(80)
+            .collect();
+        let shared = format!("{shared:?}");
         let documents = [
             (
                 "keybindings.json",
@@ -221,6 +227,14 @@ mod tests {
                 "keybindings.toml",
                 fill("", |index| format!("[t{index:05}]\nk = \"a\"\n"), ""),
             ),
+            (
+                "keybindings.json",
+                fill(
+                    "{",
+                    |index| format!("{:?}: {shared},", ids[index % ids.len()]),
+                    "}",
+                ),
+            ),
         ];
         let started = std::time::Instant::now();
         for (name, text) in documents {
@@ -230,7 +244,7 @@ mod tests {
             assert!(loaded.keymap.is_ok());
             assert!(!loaded.issues.is_empty());
         }
-        // Each took seconds while entries were compared pairwise.
+        // Each took seconds to minutes while entries and keys were compared pairwise.
         let elapsed = started.elapsed();
         assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
     }

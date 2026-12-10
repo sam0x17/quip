@@ -55,6 +55,9 @@ pub(crate) enum BaseKey {
     F(u8),
 }
 
+/// The number of [`BaseKey::index`] values.
+const BASE_KEYS: usize = 156;
+
 /// Pi's symbol keys (`SYMBOL_KEYS`).
 const SYMBOLS: &str = "`-=[]\\;',./!@#$%^&*()_+|~{}:<>?";
 /// The symbols a terminal produces with Shift (`SHIFTED_SYMBOL_KEYS`).
@@ -102,6 +105,31 @@ impl BaseKey {
         let number = text.strip_prefix('f')?;
         let n: u8 = number.parse().ok()?;
         ((1..=12).contains(&n) && n.to_string() == number).then_some(Self::F(n))
+    }
+
+    /// A dense number for the key: an ASCII character by its code, then the named keys and
+    /// F1-F12. Every `Char` holds ASCII, as [`BaseKey::parse`] accepts no other character.
+    const fn index(self) -> usize {
+        match self {
+            Self::Char(ch) => ch as usize,
+            Self::Escape => 128,
+            Self::Enter => 129,
+            Self::Tab => 130,
+            Self::Space => 131,
+            Self::Backspace => 132,
+            Self::Delete => 133,
+            Self::Insert => 134,
+            Self::Clear => 135,
+            Self::Home => 136,
+            Self::End => 137,
+            Self::PageUp => 138,
+            Self::PageDown => 139,
+            Self::Up => 140,
+            Self::Down => 141,
+            Self::Left => 142,
+            Self::Right => 143,
+            Self::F(n) => 143 + n as usize,
+        }
     }
 }
 
@@ -156,23 +184,34 @@ impl KeyId {
     /// Whether some key press matches both keys: the same key in another spelling, a shifted
     /// symbol with and without `shift`, or two keys a legacy terminal sends as the same bytes.
     pub(crate) fn overlaps(&self, other: &Self, platform: &Platform) -> bool {
-        // Matching depends only on an event's modifiers and key, so an event both keys match
-        // reads as one of the keys or as one of the legacy keys.
-        let both =
-            |event: KeyEvent| self.matches(&event, platform) && other.matches(&event, platform);
-        both(press(self.mods, self.base))
-            || both(press(other.mods, other.base))
-            || LEGACY_ALIASES
-                .iter()
-                .any(|((mods, base), _)| both(press(*mods, *base)))
+        let theirs: PressSet = other.presses(platform).collect();
+        self.presses(platform).any(|press| theirs.contains(press))
+    }
+
+    /// Every key press this key matches, its own first. Matching depends only on a press's
+    /// modifiers and key, and a key matches only its own press, its Shift form when it is a
+    /// shifted symbol, and legacy keys that stand for it, so only those are tried.
+    pub(crate) fn presses<'a>(
+        &'a self,
+        platform: &'a Platform,
+    ) -> impl Iterator<Item = Press> + 'a {
+        let own = (self.mods, self.base);
+        let shifted = (self.mods.with(Mods::SHIFT), self.base);
+        std::iter::once(own).chain(
+            std::iter::once(shifted)
+                .chain(LEGACY_ALIASES.iter().map(|(read, _)| *read))
+                .filter(move |&press| press != own && self.matches_press(press, platform)),
+        )
     }
 
     /// Whether a key event is this key. Pi's legacy rules also apply: a legacy terminal sends
     /// some keys as bytes that crossterm reads as a different key, and Pi accepts both.
     pub(crate) fn matches(&self, event: &KeyEvent, platform: &Platform) -> bool {
-        let Some((mods, base)) = identity(event) else {
-            return false;
-        };
+        identity(event).is_some_and(|read| self.matches_press(read, platform))
+    }
+
+    /// [`KeyId::matches`] for the modifiers and key of an event.
+    fn matches_press(&self, (mods, base): Press, platform: &Platform) -> bool {
         let wanted = (self.mods, self.base);
         if wanted == (mods, base) {
             return true;
@@ -244,7 +283,52 @@ fn identity(event: &KeyEvent) -> Option<(Mods, BaseKey)> {
 }
 
 /// A key with its modifiers.
-type Press = (Mods, BaseKey);
+pub(crate) type Press = (Mods, BaseKey);
+
+/// A set of key presses, one bit for each modifier set and key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PressSet([u64; PRESS_WORDS]);
+
+const PRESS_WORDS: usize = (16 * BASE_KEYS).div_ceil(64);
+
+impl Default for PressSet {
+    fn default() -> Self {
+        Self([0; PRESS_WORDS])
+    }
+}
+
+impl PressSet {
+    fn bit((mods, base): Press) -> (usize, u64) {
+        let index = usize::from(mods.0) * BASE_KEYS + base.index();
+        (index / 64, 1 << (index % 64))
+    }
+
+    fn insert(&mut self, press: Press) {
+        let (word, bit) = Self::bit(press);
+        self.0[word] |= bit;
+    }
+
+    pub(crate) fn contains(&self, press: Press) -> bool {
+        let (word, bit) = Self::bit(press);
+        self.0[word] & bit != 0
+    }
+
+    /// Whether a press is in both sets.
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(other.0)
+            .any(|(word, other)| word & other != 0)
+    }
+}
+
+impl FromIterator<Press> for PressSet {
+    fn from_iter<I: IntoIterator<Item = Press>>(presses: I) -> Self {
+        let mut set = Self::default();
+        presses.into_iter().for_each(|press| set.insert(press));
+        set
+    }
+}
 
 /// The other keys Pi matches for the legacy bytes that crossterm reads as this key.
 fn legacy_aliases(mods: Mods, base: BaseKey, platform: &Platform) -> &'static [Press] {
@@ -528,6 +612,63 @@ mod tests {
             assert_eq!(identity(&read), Some((*mods, *base)));
             assert!(!aliases.is_empty());
         }
+    }
+
+    #[test]
+    fn presses_are_exactly_the_presses_a_key_matches() {
+        let mut bases: Vec<BaseKey> = "abfhijmnp4567\\]_-[`!".chars().map(BaseKey::Char).collect();
+        bases.extend(NAMED.iter().map(|(_, base)| *base));
+        bases.extend([BaseKey::F(1), BaseKey::F(12)]);
+        let universe: Vec<Press> = (0..16)
+            .flat_map(|mods| bases.iter().map(move |base| (Mods(mods), *base)))
+            .collect();
+        for platform in [
+            Platform::default(),
+            Platform {
+                windows_terminal: true,
+                ..Platform::default()
+            },
+        ] {
+            for &(mods, base) in &universe {
+                let key = KeyId {
+                    raw: "".into(),
+                    mods,
+                    base,
+                };
+                let presses: Vec<Press> = key.presses(&platform).collect();
+                assert_eq!(presses.first(), Some(&(mods, base)));
+                let set: PressSet = presses.iter().copied().collect();
+                assert!(presses.iter().all(|press| universe.contains(press)));
+                for &(read_mods, read_base) in &universe {
+                    assert_eq!(
+                        set.contains((read_mods, read_base)),
+                        key.matches(&press(read_mods, read_base), &platform),
+                        "{mods:?} {base:?} on {read_mods:?} {read_base:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_base_key_has_its_own_press_bit() {
+        let mut bases: Vec<BaseKey> = (0..128u8)
+            .filter_map(|byte| BaseKey::parse(&char::from(byte).to_string()))
+            .collect();
+        bases.extend(NAMED.iter().map(|(_, base)| *base));
+        bases.extend((1..=12).map(BaseKey::F));
+        bases.sort();
+        bases.dedup();
+        let mut indices: Vec<usize> = bases.iter().map(|base| base.index()).collect();
+        assert!(indices.iter().all(|index| *index < BASE_KEYS));
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), bases.len());
+        let all: PressSet = (0..16)
+            .flat_map(|mods| bases.iter().map(move |base| (Mods(mods), *base)))
+            .collect();
+        assert!(all.contains((Mods(15), BaseKey::F(12))));
+        assert!(!PressSet::default().intersects(&all));
     }
 
     #[test]
