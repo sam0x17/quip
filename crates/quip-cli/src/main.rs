@@ -23,6 +23,7 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+mod session_env_cli;
 mod settings_cli;
 mod settings_tui;
 mod setup_cli;
@@ -422,6 +423,10 @@ enum SessionAction {
         #[command(subcommand)]
         command: external_cli::ExternalAction,
     },
+    /// Bind a chat to this terminal's environment from its next turn, and
+    /// optionally move it to another directory.
+    #[command(after_long_help = session_env_cli::AFTER_HELP)]
+    RefreshEnv(session_env_cli::RefreshEnvArgs),
 }
 
 /// Errors can carry text from files and peers. Escape control characters other
@@ -613,6 +618,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Session {
             command: SessionAction::Import(args),
         } => import_cli::run(&paths, args).await?,
+        Action::Session {
+            command: SessionAction::RefreshEnv(args),
+        } => session_env_cli::run(&paths, args).await?,
         action => {
             let mut client = exit::connect(&paths).await?;
             let request = match action {
@@ -1091,6 +1099,9 @@ async fn session_action(
         SessionAction::Export(_) | SessionAction::Import(_) | SessionAction::External { .. } => {
             unreachable!("transfers are handled before request dispatch")
         }
+        SessionAction::RefreshEnv(_) => {
+            unreachable!("environment refreshes are handled before request dispatch")
+        }
     })
 }
 
@@ -1460,6 +1471,57 @@ mod tests {
             archive_summary(&session, true),
             format!("Restored chat Plans ({id}).")
         );
+    }
+
+    #[test]
+    fn refresh_env_arguments_parse() {
+        let id = SessionId::new();
+        let arguments = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "refresh-env".into(),
+            id.to_string(),
+        ])
+        .unwrap();
+        assert!(chat_target(&arguments).unwrap().is_none());
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::RefreshEnv(session_env_cli::RefreshEnvArgs {
+                    id: parsed,
+                    cwd: None,
+                    revision: None,
+                    no_descendants: false,
+                    dry_run: false,
+                }),
+            }) if parsed == id
+        ));
+        let arguments = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "refresh-env".into(),
+            id.to_string(),
+            "--cwd".into(),
+            "/tmp".into(),
+            "--revision".into(),
+            "3".into(),
+            "--no-descendants".into(),
+            "--dry-run".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::RefreshEnv(session_env_cli::RefreshEnvArgs {
+                    cwd: Some(ref cwd),
+                    revision: Some(3),
+                    no_descendants: true,
+                    dry_run: true,
+                    ..
+                }),
+            }) if cwd == std::path::Path::new("/tmp")
+        ));
+        assert!(Arguments::try_parse_from(["quip", "session", "refresh-env"]).is_err());
     }
 
     #[test]
