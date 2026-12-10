@@ -269,3 +269,53 @@ fn envelopes_list_what_each_side_owes_and_awaits() {
     assert!(envelope.owed.is_empty());
     assert_eq!(envelope.answered, vec![question.context.id]);
 }
+
+#[test]
+fn the_side_the_user_acted_as_gets_one_quiet_copy() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture, root);
+    let question = ask(&mut fixture, actor, child.id, root);
+    let request = send(
+        root,
+        child.id,
+        MailKind::Answer,
+        Some(question),
+        "Use main.",
+    );
+    let answer = accepted(fixture.operation(AgentActor::User, &request).unwrap());
+    fixture.operation(AgentActor::User, &request).unwrap();
+    let inbox = fixture.store.read_agent_inbox(root, 0, 8).unwrap();
+    let copies = inbox
+        .iter()
+        .filter(|item| item.item.mail.kind == MailKind::Status)
+        .collect::<Vec<_>>();
+    assert_eq!(copies.len(), 1, "{inbox:?}");
+    let copy = copies[0];
+    let context = copy.context.as_ref().unwrap();
+    assert!(context.quiet);
+    assert_eq!(
+        context.event,
+        Some(MailEvent::UserActed {
+            mail: answer.context.id,
+            mail_kind: MailKind::Answer,
+            peer: child.id,
+        })
+    );
+    assert_eq!((copy.item.mail.from, copy.item.mail.to), (root, root));
+    let short: String = answer.context.id.to_string().chars().take(8).collect();
+    let asked: String = question.to_string().chars().take(8).collect();
+    assert_eq!(
+        copy.item.mail.body,
+        format!(
+            "The user, acting as you, sent answer {short} to Research child, replying to {asked}:\nUse main."
+        )
+    );
+    // Mail the session's own turn sends makes no copy.
+    let before = fixture.store.mailbox_cursor(child.id).unwrap().accepted;
+    ask(&mut fixture, actor, child.id, root);
+    assert_eq!(
+        fixture.store.mailbox_cursor(child.id).unwrap().accepted,
+        before
+    );
+}

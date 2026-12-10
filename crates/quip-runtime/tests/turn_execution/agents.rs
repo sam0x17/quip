@@ -852,9 +852,10 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         (cursor.accepted, cursor.delivered, cursor.consumed),
         (2, 2, 2)
     );
-    // The question, then the pause, the resumption and the completion.
+    // The question, the copy of the answer the user sent as the parent,
+    // then the pause, the resumption and the completion.
     let cursor = mailbox(&mut client, parent.id).await;
-    assert_eq!((cursor.accepted, cursor.consumed), (4, 4));
+    assert_eq!((cursor.accepted, cursor.consumed), (5, 5));
     assert!(
         timeout(Duration::from_millis(80), listener.accept())
             .await
@@ -2295,7 +2296,12 @@ async fn an_answer_to_a_question_asked_during_work_resumes_the_work() {
     assert_model_mail(&body, CHECK_IN, AgentMailOrigin::User);
     say(&mut call, "Waiting for your answer about the value.").await;
     child_at(&mut client, child.id, AgentState::Waiting).await;
-    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    // The parent holds the question and its copy of the check-in.
+    let question = inbox(&mut client, parent.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap();
     assert_eq!(question.item.mail.body, QUESTION);
     let answer = (MailKind::Answer, question.context.map(|context| context.id));
     user_reply(&mut client, (parent.id, child.id), answer, ANSWER).await;
@@ -3015,3 +3021,6 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
 
 #[path = "answers.rs"]
 mod answers;
+
+#[path = "obligations.rs"]
+mod obligations;

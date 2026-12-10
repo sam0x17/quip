@@ -1592,6 +1592,10 @@ fn mailbox_limit_is_busy() {
         None
     );
     assert_eq!(fixture.store.mailbox_cursor(child.id).unwrap().accepted, 2);
+    // The root holds quiet copies of the notes the user sent as it, which
+    // count toward its unread messages too.
+    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 2);
+    fixture.policy.max_pending_mail = NonZeroU16::new(4).unwrap();
 
     // A child is told about its own parent by role, not by chat name.
     let lease = fixture.run_agent(&child);
@@ -1613,7 +1617,7 @@ fn mailbox_limit_is_busy() {
         )
         .unwrap_err();
     assert!(
-        matches!(&error, StoreError::Busy(text) if text.starts_with("Not sent: your parent has 2 unread messages (limit 2).")),
+        matches!(&error, StoreError::Busy(text) if text.starts_with("Not sent: your parent has 4 unread messages (limit 4).")),
         "{error:?}"
     );
 }

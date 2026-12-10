@@ -317,6 +317,14 @@ pub enum MailEvent {
         name: String,
         succeeded: bool,
     },
+    /// The user, acting as the recipient, sent `mail` of `mail_kind` to
+    /// `peer`. The notice quotes it, so the recipient knows what was said
+    /// for it.
+    UserActed {
+        mail: MailId,
+        mail_kind: MailKind,
+        peer: SessionId,
+    },
     /// An event this build does not know.
     #[serde(other)]
     Unknown,
@@ -325,7 +333,7 @@ pub enum MailEvent {
 impl MailEvent {
     /// Notices that never start or continue a turn by themselves.
     pub fn quiet(&self) -> bool {
-        matches!(self, Self::Reconciled { .. })
+        matches!(self, Self::Reconciled { .. } | Self::UserActed { .. })
     }
 }
 

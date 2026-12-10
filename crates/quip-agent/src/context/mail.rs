@@ -112,6 +112,19 @@ fn entry(
     let sender = parties.describe(mail.from);
     let header = match context.map(|context| (context.origin, context.event.as_ref())) {
         None => format!("{kind} {id} from {sender} (origin unknown)"),
+        Some((
+            AgentMailOrigin::System,
+            Some(MailEvent::UserActed {
+                mail: copied,
+                mail_kind: copied_kind,
+                peer,
+            }),
+        )) => format!(
+            "{} {} from the user, acting as you, to {} (copy for your information)",
+            copied_kind.as_str(),
+            short(copied),
+            parties.describe(*peer)
+        ),
         Some((AgentMailOrigin::System, _)) if mail.from == mail.to => {
             format!("{kind} from Quip")
         }

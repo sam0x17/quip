@@ -329,7 +329,14 @@ pub(super) fn send(
         delivery::reset_chatter(c, mail.from, mail.to)?;
     }
     let delivery = delivery::decide(c, limits, policy, mail, &context, now)?;
-    let (item, last_event) = insert(c, mail, context.clone(), Some(&delivery), first_event, now)?;
+    let (item, mut last_event) =
+        insert(c, mail, context.clone(), Some(&delivery), first_event, now)?;
+    // The side the user acted as reads a copy at its next turn.
+    if origin == AgentMailOrigin::User
+        && notices::user_acted(c, limits, policy.max_pending_mail.get(), mail, now)?.is_some()
+    {
+        last_event = last_sequence(c)?;
+    }
     Ok(AcceptedMail {
         envelope: AgentMailEnvelope {
             item,

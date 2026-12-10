@@ -98,6 +98,13 @@ pub(super) fn envelope(
     for item in items {
         let mail = &item.item.mail;
         named.extend([mail.from, mail.to]);
+        if let Some(MailEvent::UserActed { peer, .. }) = item
+            .context
+            .as_ref()
+            .and_then(|context| context.event.as_ref())
+        {
+            named.push(*peer);
+        }
         let at: Option<i64> = c
             .query_row(
                 "SELECT accepted_at FROM agent_mail WHERE id = ?1",

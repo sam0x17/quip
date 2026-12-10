@@ -179,7 +179,9 @@ fn mail_to_a_cancelled_agent_is_refused_for_every_kind() {
             .unwrap(),
         None
     );
-    assert_eq!(fixture.store.mailbox_cursor(child.id).unwrap().accepted, 0);
+    // Only the copy of the question the user sent as it, before it was
+    // cancelled, reached it.
+    assert_eq!(fixture.store.mailbox_cursor(child.id).unwrap().accepted, 1);
 }
 
 #[test]
@@ -245,7 +247,13 @@ fn undelivered_mail_is_reported_once_when_its_recipient_is_cancelled() {
     let replayed = fixture.operation(AgentActor::User, &cancel).unwrap();
     assert_eq!(replayed.disposition, CommandDisposition::Replayed);
     assert_eq!(replayed.outcome, cancelled.outcome);
-    let inbox = fixture.store.read_agent_inbox(root, 0, 10).unwrap();
+    let mut inbox = fixture.store.read_agent_inbox(root, 0, 10).unwrap();
+    // The root first holds its quiet copy of what the user sent as it.
+    let copy = inbox.remove(0);
+    assert!(matches!(
+        copy.context.as_ref().unwrap().event,
+        Some(MailEvent::UserActed { mail_kind: MailKind::Update, peer, .. }) if peer == child.id
+    ));
     assert_eq!(inbox.len(), 2, "{inbox:?}");
     for item in &inbox {
         assert_eq!(item.item.mail.kind, MailKind::Status);

@@ -193,8 +193,52 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
             "The user settled the outcome of {tool}: it {}.",
             if *succeeded { "succeeded" } else { "failed" }
         ),
+        MailEvent::UserActed { .. } => {
+            return Err(StoreError::Invalid(
+                "a user-acted notice carries its own text".into(),
+            ));
+        }
         MailEvent::Unknown => "Quip reported a change you cannot read in this version.".into(),
     })
+}
+
+/// The longest part of a message a user-acted notice quotes, in bytes.
+const USER_ACTED_BYTES: usize = 4 * 1024;
+
+/// Tell the session the user acted as what the user sent for it: a quiet
+/// note to itself, read at its next turn, that quotes `mail`.
+pub(in crate::agents) fn user_acted(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    mail: &AgentMail,
+    now: TimestampMs,
+) -> Result<Option<MailId>> {
+    let peer = session_label(c, mail.to)?;
+    let reply = mail
+        .reply_to
+        .map(|id| format!(", replying to {}", short_id(id)))
+        .unwrap_or_default();
+    let text = format!(
+        "The user, acting as you, sent {} {} to {peer}{reply}:\n{}",
+        mail.kind.as_str(),
+        short_id(mail.id),
+        truncate(&mail.body, USER_ACTED_BYTES)
+    );
+    send_with_body(
+        c,
+        limits,
+        cap,
+        (mail.from, mail.from),
+        MailEvent::UserActed {
+            mail: mail.id,
+            mail_kind: mail.kind,
+            peer: mail.to,
+        },
+        &format!("user-acted:{}", mail.id),
+        Some(text),
+        now,
+    )
 }
 
 /// Report a child's transition to its parent, from the child.
