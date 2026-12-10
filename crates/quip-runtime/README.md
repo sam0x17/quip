@@ -57,10 +57,11 @@ request output limit and image support, and the model a chat without a saved
 model uses. A daemon without an inference backend returns an empty catalog.
 
 Clients resolve model flags with `model_select`, a port of Pi 1.8's
-`resolveCliModel` over the daemon's catalog: an exact id without case, then a
-`provider/id` hint for a known provider, longest first, then a substring of an
-id or name preferring aliases and the greatest id, with a strict `:<level>`
-suffix. It differs from Pi in three messages: a model the catalog lacks is
+`resolveCliModel` over the daemon's catalog: an exact id or external label
+without case, then a `provider/id` or `provider/label` hint for a known
+provider, longest first, then a substring of an id or name preferring aliases
+and the greatest id, with a strict `:<level>` suffix. It differs from Pi in
+three messages: a model the catalog lacks is
 not found even under a known provider, since the daemon routes only the
 models it configured; an ambiguity omits Pi's sentence about authenticated
 providers; and an empty catalog points to `quip setup`. `locale_compare`
@@ -72,6 +73,13 @@ preferences, with the level clamped to the resulting model, and names the
 first chat. A write that loses to another client's change is reread and
 retried once. `EnvironmentStore::create_session_with` creates a chat with a
 reserved ID or a name in the creating command.
+`chat_setup::catalog` reads the daemon's catalog for the flags. With the
+`server` feature, `providers::ClaudeReport` resolves Claude in the invoking
+process from Claude Code's files, the environment and the saved
+`[providers]` settings, as a chat's resolution does, and reports it by label
+for `quip provider` and `quip doctor`: the verdict and code, the endpoint
+host, credential slots, models and notices, plus the explicit `claude
+--version` and `claude auth status --json` checks and an endpoint probe.
 
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,

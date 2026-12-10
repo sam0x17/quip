@@ -13,6 +13,16 @@ a client leaves work running. In print mode, Ctrl-C requests a durable pause.
 model and thinking level before its first turn, with Pi's matching rules and
 messages. `--list-models [SEARCH]` prints Pi's model table, from the daemon or,
 when none is running, from the saved settings.
+With `[providers.claude] enabled`, both include the Claude models a chat in
+the current directory would list, as `claude/<id>`, by label, or through
+Claude Code's aliases with `--provider claude`.
+
+`quip provider list`, `quip provider show claude` and `quip provider check
+claude` report where Claude's endpoint, credential and models come from, by
+label only, and check the endpoint with one free models request. They exit 3
+when Claude is unusable, 7 for a missing directory or chat, 8 for an
+unreachable endpoint and 9 for a rejected credential. A print-mode turn that
+an unusable provider blocks exits 3 with a typed `provider_unavailable` error.
 
 On Apple Silicon with macOS 15 or later and at least 96 GiB of unified memory,
 run `quip setup` to prepare the default Qwen model, oMLX and Lightpanda, and

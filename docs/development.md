@@ -232,6 +232,9 @@ the cached verification receipt for managed model files and the startup
 configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
+The `providers.claude.*` checks are described under
+[Provider commands](#provider-commands); they fail the doctor only when
+`[providers.claude] enabled` is `"on"`.
 
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The
@@ -1376,8 +1379,8 @@ user shell command.
 | 4, 5 | Print mode only: interrupted, cancelled. |
 | 6 | A choice is needed and there is no terminal or `--yes`. |
 | 7 | Not found: an external store, a session id, a chat or a file. |
-| 8 | Reserved: a provider endpoint or the daemon is unreachable. |
-| 9 | Reserved: a provider rejected the credentials. |
+| 8 | A provider endpoint or the daemon is unreachable (`quip provider check`). |
+| 9 | A provider rejected the credentials (`quip provider check`). |
 | 130 | This client received Ctrl-C. |
 
 The [user guide](interchange.md#exit-codes) maps them to the three transfer
@@ -1525,8 +1528,93 @@ max_concurrent_requests = 4
   "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
   when the chat's model is a metered or gateway-billed external model.
 
+- **In the terminal.** `/model` lists the rows with the `[Claude]` badge
+  and names the endpoint host on the name line ("Model Name: Claude Opus
+  5.5 via llm-gateway.example.com"). The Effort and Context rows follow the
+  highlighted model: a Claude row lists its efforts (`low` to `max`) and its
+  own ceilings, and a 1M model reads `200K ─ ●400K (Recommended) ─ 1M`, so
+  1M is one Right away. Home selects the default. Choosing the default
+  saves `Context(None)`, any other choice `Context(Some(tokens))`, and an
+  effort `Effort(Some(id))`. Shift+Tab and `/effort LEVEL` walk and name the
+  model's efforts. When an enabled provider is unusable it lists no rows and
+  the panel ends with one dim line, "Claude unavailable: <guidance> Run
+  `quip provider check claude`." With more than one provider listed, the
+  footer shows the provider before the model: `(Claude) claude-opus-5-5 •
+  medium`. While a daemon retry waits, the working row reads Pi's
+  "Retrying (1/3) in 5s... (escape to cancel)", and a retry that fails adds
+  Pi's "Error: Retry failed after 3 attempts: <error>" to the transcript.
+  The daemon does not retry yet, so neither appears until retries are on.
+
 The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
 these paths against `FakeAnthropic` with sentinel credentials.
+
+### Provider commands
+
+`quip provider` reports what a chat started in the current directory would
+use, resolved in the invoking process from Claude Code's files and the
+environment, as the daemon does. It prints labels only: variable names,
+settings layers, the endpoint host and the base URL without its userinfo or
+query, never a credential value.
+
+```sh
+quip provider list [--json]
+quip provider show claude [--cwd DIR | --session ID] [--json]
+quip provider check [claude] [--cwd DIR]
+```
+
+- `list` prints one row per provider: `enabled`, a status (`ready`,
+  `disabled`, `not configured (code)` or `unavailable (code)`) and the
+  credential and host.
+- `show claude` names the Claude Code version, the status and reason, the
+  config directory, the endpoint and the variable and layer that set it,
+  each credential slot ("Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings
+  env)"), custom header names, an ignored project `.claude/` directory, the
+  default model and its source, billing, and one line per model with its API
+  window, default ceiling, output limit, efforts (the default starred) and
+  images. `--session ID` shows what that chat resolved, from the daemon.
+  It exits 3 when Claude is not ready and 7 for a missing directory or
+  unknown chat.
+- `check` runs the explicit checks and prints `[ok|notice|failed] name
+  detail` lines: `providers.claude.cli`, `.version` (oldest supported 2.1.0,
+  tested 2.1.340), `.credential` (or `.guard` for a refused token),
+  `.login` (`claude auth status --json`, compared with Quip's slots; a
+  subscription login refines `no_usable_credential`), `.reachable`,
+  `.project`, `.managed`, `.tls` and `.config`. Reachability is one free
+  `GET /v1/models?limit=1` with a 5 second timeout: 200 is reachable, 404 is
+  reachable without a Models API, and 401 or 403 is a rejected credential.
+  It exits 3 when Claude is unusable, 8 when the endpoint does not answer and
+  9 when it rejects the credential; a 5xx is a notice.
+- `quip doctor` runs the same checks except `.login`, which it shows only
+  when Claude Code disagrees. They are notices unless `enabled = "on"`; with
+  Claude off the doctor prints one notice that it is disabled in settings.
+  A local model whose id starts with `claude/` gets a `providers.claude.ids`
+  notice, since an enabled Claude hides it.
+- Codex is not served yet: `quip provider show codex` prints "Codex: not
+  enabled" and exits 3.
+
+The model flags and `--list-models` include Claude when it is enabled.
+`--model` takes `claude/claude-opus-5-5`, the label `claude-opus-5-5` alone,
+or `Claude/claude-opus-5-5`, and Claude Code's aliases resolve after
+`claude/` or with `--provider claude` (`--provider claude --model opus:high`).
+An unknown id prints Pi's error. The rows come from the same in-process
+resolution, which reads Claude Code's files, credentials included, into
+memory only and sends nothing.
+
+In print mode a turn that an unusable provider blocks exits 3 with
+`quip: provider unavailable (claude.no_usable_credential): <guidance>` on
+standard error. `--json` writes a typed record before `run_end`:
+
+```json
+{"version":1,"type":"error","run_id":"…","error":"provider_unavailable","code":"claude.no_usable_credential","guidance":"…"}
+```
+
+`rpc` returns the blocked run unchanged; its reason reads
+`provider_unavailable: <code>. <guidance>`, which
+`quip_types::ProviderUnavailable::parse` splits.
+
+The CLI tests in `crates/quip-cli/tests/print/providers.rs` run these
+commands with temporary homes, sentinel credentials, the fake `claude` and
+`FakeAnthropic`.
 
 ### Persistent goals
 
@@ -1653,8 +1741,11 @@ Pi's hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another
 Quip can import. `/bug` asks for `quip doctor` output in a GitHub
-issue. `/login` and `/logout` describe endpoint credentials in
-`[execution.auth]`, since Quip has no provider login. `/changelog` shows the
+issue. `/login` prints one status line per provider, such as "Claude: ready
+(Bearer token from ANTHROPIC_AUTH_TOKEN, user settings env) via
+llm-gateway.example.com" and "Codex: not enabled", then says that Quip doesn't
+sign in to providers and uses what Claude Code and Codex are configured with.
+`/logout` points to `claude auth logout` and `codex logout`. `/changelog` shows the
 installed version and source revision with a link to the commit history.
 `/pi-settings` opens the same appearance settings as `/appearance`.
 
@@ -1679,7 +1770,8 @@ ceiling. Type to search the model list. When the chat has a saved model scope,
 Tab switches between scoped and all models. Down past the last model, or Tab
 without a scope, reaches the **Effort** row and then the **Context** slider.
 The effort row lists the levels of the highlighted model. Left and Right
-change the focused row, and Home on the slider selects max. Enter saves the
+change the focused row, and Home on the slider selects the highlighted
+model's default: max for a local model, 400K for a 1M Claude model. Enter saves the
 rows you changed together as one change. An effort row you did not change
 saves no level, so after a model switch the daemon picks the level as it does
 for Ctrl+P. Esc closes the panel without saving. If another client saves
@@ -1691,8 +1783,10 @@ one model. `/effort` opens the same panel on the effort row, and
 selector. Ctrl+P and Shift+Tab still cycle models and levels.
 
 The launch flags choose a model and level before the chat's first turn, as
-Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
-that matches one of the daemon's models, with an optional `:LEVEL` suffix.
+Pi's do. `--model PATTERN` takes an exact model ID or label, `provider/ID`,
+`provider/label` or a pattern that matches one of the daemon's models, with an
+optional `:LEVEL` suffix; Claude rows are described under
+[Provider commands](#provider-commands).
 `--provider NAME` narrows the search and needs `--model`. `--thinking LEVEL`
 takes Pi's levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
 `max`, and overrides the suffix. Without `--model` it applies to the chat's
@@ -1713,7 +1807,8 @@ provider and ID. The model flags' diagnostics print first. The command exits 0,
 even after a model error, before piped input is read. With `--print` or
 `--json` the table goes to stderr, as Pi's does in print mode, where stdout
 belongs to the answer. When no daemon is running, it lists the models the saved settings
-give a daemon, after any capacity receipt, without resolving a credential. If
+give a daemon, after any capacity receipt. With Claude enabled, the Claude rows
+a chat in the current directory would list are added. If
 the daemon refuses the request, a warning says so and the settings' models are
 listed instead.
 
