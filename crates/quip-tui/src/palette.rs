@@ -1,6 +1,6 @@
 //! Terminal palette discovery for the default Pi-compatible theme.
 
-mod oklab;
+pub(crate) mod oklab;
 mod system;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -392,7 +392,8 @@ fn supports_truecolor() -> bool {
         .any(|name| std::env::var_os(name).is_some())
 }
 
-fn display_color(rgb: Rgb, truecolor: bool) -> Color {
+/// Pi's `rgbToAnsi256` when the terminal lacks truecolor.
+pub(crate) fn display_color(rgb: Rgb, truecolor: bool) -> Color {
     if truecolor {
         let [r, g, b] = rgb;
         return Color::Rgb(r, g, b);

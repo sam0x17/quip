@@ -14,6 +14,7 @@ mod network;
 mod palette;
 pub mod settings;
 mod terminal;
+mod theme;
 mod transcript;
 
 use quip_runtime::RuntimePaths;
