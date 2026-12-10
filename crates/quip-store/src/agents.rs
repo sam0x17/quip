@@ -357,9 +357,16 @@ fn check_spawn(
             "the configured agent depth limit was reached".into(),
         ));
     }
-    if !inherited.spawn || !policy.root_permissions.spawn || !inherited.allows(spec.permissions) {
+    // The child's cap is bounded by its parent's, never by the settings,
+    // which limit every agent live; they only decide whether one may start.
+    if !inherited.spawn || !inherited.allows(spec.permissions) {
         return Err(StoreError::Invalid(
-            "child permissions must be within the parent and root policy".into(),
+            "child permissions must be within the parent's".into(),
+        ));
+    }
+    if !policy.root_permissions.spawn {
+        return Err(StoreError::Invalid(
+            "sub-agents are turned off in the agent permissions".into(),
         ));
     }
     if spec.permissions.shell && spec.permissions.files != AgentFileAccess::ReadWrite {

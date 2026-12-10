@@ -299,6 +299,55 @@ fn a_child_is_bounded_by_its_parent_and_not_by_the_settings_ceiling() {
     ));
 }
 
+/// The preflight a spawn makes before it prepares a worktree compares the
+/// child's cap with its parent's, or full access under a root chat, never
+/// with the settings, and still refuses any child while the settings turn
+/// sub-agents off. It registers nothing.
+#[test]
+fn spawn_preflight_compares_with_the_parents_cap_and_refuses_while_spawn_is_off() {
+    fn spec(parent: SessionId, permissions: AgentPermissions) -> SpawnAgent {
+        let AgentCommand::Spawn(mut spec) = child_request(parent).command else {
+            panic!("expected spawn");
+        };
+        spec.permissions = permissions;
+        spec.workspace = AgentWorkspace::Shared;
+        *spec
+    }
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    // Read-only settings, which the runtime applies live.
+    fixture.policy.root_permissions = RESEARCH;
+    let preflight = |fixture: &Fixture, spec: &SpawnAgent| {
+        fixture
+            .store
+            .preflight_agent_spawn(AgentActor::User, &fixture.policy, spec)
+    };
+    let full = spec(root, AgentPermissions::FULL);
+    preflight(&fixture, &full).unwrap();
+    assert!(matches!(
+        fixture.store.get_agent(full.id),
+        Err(StoreError::NotFound { .. })
+    ));
+
+    let research = fixture.spawn(root);
+    assert_eq!(research.permissions, RESEARCH);
+    preflight(&fixture, &spec(research.id, RESEARCH)).unwrap();
+    let wider = preflight(&fixture, &spec(research.id, AgentPermissions::FULL));
+    assert!(
+        matches!(&wider, Err(StoreError::Invalid(reason)) if reason == "child permissions must be within the parent's"),
+        "{wider:?}"
+    );
+
+    fixture.policy.root_permissions.spawn = false;
+    let off = preflight(&fixture, &full);
+    assert!(
+        matches!(&off, Err(StoreError::Invalid(reason)) if reason == "sub-agents are turned off in the agent permissions"),
+        "{off:?}"
+    );
+    fixture.policy.root_permissions = AgentPermissions::FULL;
+    preflight(&fixture, &full).unwrap();
+}
+
 /// A spawn that named only some permissions is recovered after a restart
 /// like a complete one when the child has each field it named. One whose
 /// child contradicts a named field stays unknown.
