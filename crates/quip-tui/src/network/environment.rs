@@ -1,13 +1,21 @@
-//! What the worker tells the user about a chat's environment snapshot.
+//! What the worker tells the user about a chat's environment snapshot, and
+//! `/env refresh`, which binds the chat to this terminal's environment.
 //!
 //! The attach warnings read only the snapshot file's metadata. `/env` loads
 //! the snapshot to compare it with this process's environment by name; the
-//! values are dropped here and only counts leave this module.
+//! values are dropped here and only counts leave this module. A refresh
+//! captures a new snapshot and deletes it again only after a refusal that
+//! shows the change did not commit, as `quip session refresh-env` does.
 
-use super::{TuiError, Update, Worker};
+use super::{
+    After, Pending, TuiError, Update, Worker,
+    directory::{definite, stale_revision},
+    refusal,
+};
 use quip_runtime::EnvironmentStore;
 use quip_types::{
-    EnvironmentId, EnvironmentProblem, ErrorDetail, ProtocolError, Session, SessionId,
+    ClientAction, Command, CommandRequest, CommandResult, EnvironmentId, EnvironmentProblem,
+    ErrorDetail, ProtocolError, Revision, Session, SessionId,
 };
 use std::{ffi::OsString, path::Path};
 
@@ -40,6 +48,14 @@ pub(super) fn unavailable(error: &ProtocolError) -> Option<String> {
     )
     .then(|| error.message.clone())
 }
+
+/// The status after a refresh refused for this terminal's `SHELL`.
+pub(super) const INVALID_SHELL: &str =
+    "This terminal's SHELL is not an existing absolute file; the environment was not refreshed.";
+
+/// The status after a refresh refused twice because another client changed
+/// the chat.
+pub(super) const CHAT_CHANGED: &str = "Chat changed; run /env refresh again.";
 
 /// What `/env` shows of a chat's environment, worked out in this client.
 pub(crate) struct EnvironmentReport {
@@ -81,6 +97,42 @@ fn compare(
     }
 }
 
+/// A refresh being committed, with the snapshot captured for it.
+pub(super) struct Refresh {
+    session_id: SessionId,
+    snapshot: EnvironmentId,
+    /// The chat was read again once after a revision conflict.
+    retried: bool,
+    /// An attempt of the command being sent got no reply, so the daemon may
+    /// have committed it.
+    unanswered: bool,
+}
+
+impl Refresh {
+    /// The command was sent and no reply came; it is sent again as is.
+    pub(super) fn went_unanswered(&mut self) {
+        self.unanswered = true;
+    }
+}
+
+/// The status for a committed refresh. A running turn keeps the snapshot it
+/// started with; a paused one resumes with the new one.
+fn refreshed(session: &Session, descendants: usize, live_run: bool) -> String {
+    let mut message = format!(
+        "Environment refreshed (revision {}). {}",
+        session.environment_revision(),
+        if live_run {
+            "It applies after the current turn."
+        } else {
+            "It applies from the next turn."
+        }
+    );
+    if descendants > 0 {
+        message.push_str(&format!(" Also updated {descendants} agent(s)."));
+    }
+    message
+}
+
 impl Worker {
     /// `/env`: the chat as the daemon has it now, and its snapshot compared
     /// with this process's environment.
@@ -97,6 +149,138 @@ impl Worker {
             snapshot,
         })))
         .await;
+        Ok(())
+    }
+
+    /// `/env refresh`: capture this process's environment and bind the chat
+    /// to it, with the agent chats that share its snapshot, from its next
+    /// turn. The chat is read again first for its revision.
+    pub(super) async fn refresh_environment(&mut self, id: SessionId) -> Result<(), TuiError> {
+        let session = self.session(id).await?;
+        let snapshot =
+            EnvironmentStore::open(&self.paths.state).and_then(|store| store.capture_current())?;
+        self.commit_refresh(
+            Refresh {
+                session_id: id,
+                snapshot,
+                retried: false,
+                unanswered: false,
+            },
+            session.metadata_revision,
+        )
+        .await
+    }
+
+    async fn commit_refresh(
+        &mut self,
+        mut refresh: Refresh,
+        expected_revision: Revision,
+    ) -> Result<(), TuiError> {
+        // Each call sends a new command.
+        refresh.unanswered = false;
+        let action = ClientAction::SessionEnvironment(Box::new(CommandRequest::new(
+            Command::RefreshSessionEnvironment {
+                session_id: refresh.session_id,
+                expected_revision,
+                environment: refresh.snapshot,
+                cwd: None,
+                descendants: true,
+            },
+        )));
+        self.pending = Some(Pending {
+            action,
+            after: After::Refresh(Box::new(refresh)),
+        });
+        self.finish_pending().await
+    }
+
+    /// The daemon refused the refresh. A chat another client changed is read
+    /// again and tried once more. Any other refusal is final, and deletes the
+    /// new snapshot unless the refresh may have committed after all.
+    pub(super) async fn refresh_refused(
+        &mut self,
+        mut refresh: Refresh,
+        error: ProtocolError,
+    ) -> Result<(), TuiError> {
+        let definite = definite(&error, refresh.unanswered);
+        if definite && stale_revision(&error) && !refresh.retried {
+            match self.session(refresh.session_id).await {
+                Ok(session) => {
+                    refresh.retried = true;
+                    return self
+                        .commit_refresh(refresh, session.metadata_revision)
+                        .await;
+                }
+                Err(error) => {
+                    self.discard_snapshot(refresh.snapshot);
+                    self.error(error, None).await;
+                    return Ok(());
+                }
+            }
+        }
+        let message = if !definite {
+            // The chat may be bound to the snapshot now: purge removes it
+            // once nothing uses it.
+            format!(
+                "{}. The refresh may have committed; check /env before refreshing again.",
+                refusal(&error).trim_end_matches('.')
+            )
+        } else {
+            self.discard_snapshot(refresh.snapshot);
+            if stale_revision(&error) {
+                CHAT_CHANGED.into()
+            } else if matches!(
+                error.detail,
+                Some(ErrorDetail::EnvironmentUnavailable {
+                    problem: EnvironmentProblem::InvalidShell,
+                    ..
+                })
+            ) {
+                INVALID_SHELL.into()
+            } else {
+                refusal(&error)
+            }
+        };
+        self.emit(Update::Error {
+            message,
+            draft: None,
+        })
+        .await;
+        Ok(())
+    }
+
+    /// The refresh committed. The chat shown takes the new binding at once,
+    /// and the status says when it applies.
+    pub(super) async fn refresh_done(
+        &mut self,
+        refresh: Refresh,
+        result: CommandResult,
+    ) -> Result<(), TuiError> {
+        let CommandResult::EnvironmentBound {
+            session,
+            descendants,
+            live_run,
+        } = result
+        else {
+            return Err(TuiError::Message(
+                "daemon receipt does not match the requested operation".into(),
+            ));
+        };
+        if session.id != refresh.session_id {
+            return Err(TuiError::Message(
+                "daemon receipt does not match the requested operation".into(),
+            ));
+        }
+        let message = refreshed(&session, descendants.len(), live_run);
+        if self
+            .attached
+            .as_ref()
+            .is_some_and(|attached| attached.id == session.id)
+        {
+            self.attached = Some(session.clone());
+            self.emit(Update::Session(session)).await;
+        }
+        self.emit(Update::EnvironmentRefreshed(message)).await;
         Ok(())
     }
 }

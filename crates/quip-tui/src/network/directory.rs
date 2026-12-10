@@ -178,18 +178,22 @@ impl Step {
         self.unanswered = true;
     }
 
-    /// Whether a refusal shows that the command did not commit. The daemon
-    /// replays a committed command before it checks one, so a failed check,
-    /// a revision conflict or an unknown chat is definite. A daemon that
-    /// cannot read the request (another protocol version, an action it
-    /// cannot decode) refuses before that lookup, so its refusal is definite
-    /// only while no earlier attempt went unanswered, as for `quip session
-    /// refresh-env`. An internal error never is.
     fn definite(&self, error: &ProtocolError) -> bool {
-        match error.code {
-            ErrorCode::Busy | ErrorCode::Internal => false,
-            _ => !(self.unanswered && quip_runtime::refused_unread(error)),
-        }
+        definite(error, self.unanswered)
+    }
+}
+
+/// Whether a refusal shows that a command did not commit. The daemon replays
+/// a committed command before it checks one, so a failed check, a revision
+/// conflict or an unknown chat is definite. A daemon that cannot read the
+/// request (another protocol version, an action it cannot decode) refuses
+/// before that lookup, so its refusal is definite only while no earlier
+/// attempt went `unanswered`, as for `quip session refresh-env`. An internal
+/// error never is.
+pub(super) fn definite(error: &ProtocolError, unanswered: bool) -> bool {
+    match error.code {
+        ErrorCode::Busy | ErrorCode::Internal => false,
+        _ => !(unanswered && quip_runtime::refused_unread(error)),
     }
 }
 
@@ -258,7 +262,7 @@ pub(crate) async fn asks_at_launch(client: &mut Client, mode: &LaunchMode) -> bo
 
 /// Whether the daemon refused a command only because the chat changed
 /// since it was read.
-fn stale_revision(error: &ProtocolError) -> bool {
+pub(super) fn stale_revision(error: &ProtocolError) -> bool {
     error.code == ErrorCode::Conflict && refusal(error).starts_with("expected revision ")
 }
 
@@ -555,9 +559,9 @@ impl Worker {
         Ok(())
     }
 
-    /// A snapshot captured for a fork the daemon definitely refused is bound
-    /// to nothing. A failure leaves it for `quip env purge`.
-    fn discard_snapshot(&self, snapshot: EnvironmentId) {
+    /// A snapshot captured for a fork or refresh the daemon definitely
+    /// refused is bound to nothing. A failure leaves it for `quip env purge`.
+    pub(super) fn discard_snapshot(&self, snapshot: EnvironmentId) {
         if let Ok(store) = EnvironmentStore::open(&self.paths.state) {
             let _ = store.discard(snapshot);
         }

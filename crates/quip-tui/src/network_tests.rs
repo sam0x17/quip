@@ -2407,6 +2407,9 @@ struct DirectoryDaemon {
     refusals: VecDeque<ProtocolError>,
     /// Commands to commit and then close the connection without replying.
     hang_ups: usize,
+    /// What an environment refresh's receipt reports.
+    live_run: bool,
+    descendants: Vec<SessionId>,
 }
 
 type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
@@ -2468,6 +2471,38 @@ impl DirectoryDaemon {
             ClientAction::SessionEnvironment(command) => {
                 if let Some(refusal) = self.refusals.pop_front() {
                     return Err(refusal);
+                }
+                if let Command::RefreshSessionEnvironment {
+                    session_id,
+                    environment,
+                    ..
+                } = &command.command
+                {
+                    let (session, _) = self
+                        .chats
+                        .iter_mut()
+                        .find(|(session, _)| session.id == *session_id)
+                        .ok_or_else(missing)?;
+                    session.metadata_revision += 1;
+                    session.environment = Some(*environment);
+                    session.binding = Some(SessionBinding {
+                        environment_revision: session.environment_revision() + 1,
+                        environment_bound_at: 1,
+                        environment_source: EnvironmentSource::Refreshed,
+                        cwd_override: session
+                            .binding
+                            .as_ref()
+                            .and_then(|binding| binding.cwd_override.clone()),
+                    });
+                    let session = session.clone();
+                    return Ok(command_receipt(
+                        command,
+                        CommandResult::EnvironmentBound {
+                            session,
+                            descendants: self.descendants.clone(),
+                            live_run: self.live_run,
+                        },
+                    ));
                 }
                 let Command::SetSessionCwdOverride {
                     session_id, cwd, ..
@@ -3692,6 +3727,35 @@ async fn an_environment_refusal_shows_the_daemons_message_and_keeps_the_command(
     .unwrap();
 }
 
+/// The refresh commands the fake daemon received, in order.
+fn refreshes(seen: &[ClientAction]) -> Vec<(CommandId, Command)> {
+    seen.iter()
+        .filter_map(|action| match action {
+            ClientAction::SessionEnvironment(command) => {
+                Some((command.id, command.command.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn refreshed_status(updates: &[Update]) -> Option<&str> {
+    updates.iter().find_map(|update| match update {
+        Update::EnvironmentRefreshed(message) => Some(message.as_str()),
+        _ => None,
+    })
+}
+
+fn error_status(updates: &[Update]) -> Option<&str> {
+    updates.iter().find_map(|update| match update {
+        Update::Error {
+            message,
+            draft: None,
+        } => Some(message.as_str()),
+        _ => None,
+    })
+}
+
 #[tokio::test]
 async fn env_compares_the_chats_snapshot_with_this_process_by_count() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -3742,6 +3806,266 @@ async fn env_compares_the_chats_snapshot_with_this_process_by_count() {
             .unwrap();
         assert_eq!(report(&mut case).snapshot, SnapshotState::NotBound);
         assert_eq!(case.snapshots(), 1, "a report writes no snapshot");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn env_refresh_binds_this_processs_environment_and_says_when_it_applies() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (live_run, descendants, expected) in [
+            (
+                false,
+                0,
+                "Environment refreshed (revision 2). It applies from the next turn.",
+            ),
+            (
+                true,
+                2,
+                "Environment refreshed (revision 2). It applies after the current turn. Also updated 2 agent(s).",
+            ),
+        ] {
+            let mut case = directory_case(false).await;
+            let chat = case.worker.attached.clone().unwrap();
+            {
+                let mut daemon = case.daemon.lock().unwrap();
+                daemon.live_run = live_run;
+                daemon.descendants = (0..descendants).map(|_| SessionId::new()).collect();
+            }
+            case.worker
+                .handle(Action::RefreshEnvironment(chat.id))
+                .await
+                .unwrap();
+            let updates = drain(&mut case.updates);
+            let seen = drain_seen(&mut case.seen);
+            assert!(
+                matches!(seen.first(), Some(ClientAction::GetSession { session_id }) if *session_id == chat.id),
+                "the chat is read for its revision first"
+            );
+            let [
+                (
+                    _,
+                    Command::RefreshSessionEnvironment {
+                        session_id,
+                        expected_revision: 1,
+                        environment,
+                        cwd: None,
+                        descendants: true,
+                    },
+                ),
+            ] = &refreshes(&seen)[..]
+            else {
+                panic!("expected one refresh: {seen:?}");
+            };
+            assert_eq!(*session_id, chat.id);
+            let store = EnvironmentStore::open(&case.worker.paths.state).unwrap();
+            assert_eq!(
+                store.load(*environment).unwrap().len(),
+                std::env::vars_os().count(),
+                "the snapshot is this process's environment"
+            );
+            assert_eq!(refreshed_status(&updates), Some(expected));
+            assert!(updates.iter().any(|update| matches!(update,
+                Update::Session(session) if session.environment == Some(*environment))));
+            assert_eq!(
+                case.worker.attached.as_ref().unwrap().environment,
+                Some(*environment)
+            );
+            assert!(case.worker.pending.is_none());
+            assert_eq!(case.snapshots(), 1);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_refresh_deletes_its_snapshot_and_says_why() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let unusable_shell = ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "the new environment's SHELL is not an existing absolute file; the environment was not refreshed",
+        )
+        .with_detail(ErrorDetail::EnvironmentUnavailable {
+            session_id: SessionId::new(),
+            environment: Some(EnvironmentId::new()),
+            problem: EnvironmentProblem::InvalidShell,
+        });
+        for (refusal, expected) in [
+            (unusable_shell, environment::INVALID_SHELL),
+            (
+                ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "conflict: restore this chat before refreshing its environment",
+                ),
+                "restore this chat before refreshing its environment",
+            ),
+            (
+                ProtocolError::new(ErrorCode::NotFound, "session not found"),
+                "session not found",
+            ),
+        ] {
+            let mut case = directory_case(false).await;
+            let id = case.worker.attached.as_ref().unwrap().id;
+            case.daemon.lock().unwrap().refusals.push_back(refusal);
+            case.worker
+                .handle(Action::RefreshEnvironment(id))
+                .await
+                .unwrap();
+            let updates = drain(&mut case.updates);
+            assert_eq!(error_status(&updates), Some(expected));
+            assert!(refreshed_status(&updates).is_none());
+            assert_eq!(refreshes(&drain_seen(&mut case.seen)).len(), 1);
+            assert_eq!(case.snapshots(), 0, "the refused snapshot is deleted");
+            assert!(case.worker.pending.is_none());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_refresh_meeting_a_changed_chat_reads_it_again_once() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let stale = |current| {
+            ProtocolError::new(
+                ErrorCode::Conflict,
+                format!("conflict: expected revision 1, current revision is {current}"),
+            )
+        };
+        // One conflict: the chat is read again and the same snapshot sent
+        // in a new command.
+        let mut case = directory_case(false).await;
+        let id = case.worker.attached.as_ref().unwrap().id;
+        case.daemon.lock().unwrap().refusals.push_back(stale(2));
+        case.worker
+            .handle(Action::RefreshEnvironment(id))
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        let seen = drain_seen(&mut case.seen);
+        let sent = refreshes(&seen);
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0].0, sent[1].0, "a refused command is not replayed");
+        let snapshot = |command: &Command| match command {
+            Command::RefreshSessionEnvironment { environment, .. } => *environment,
+            _ => panic!("expected a refresh"),
+        };
+        assert_eq!(snapshot(&sent[0].1), snapshot(&sent[1].1));
+        let reads = seen
+            .iter()
+            .filter(|action| matches!(action, ClientAction::GetSession { .. }))
+            .count();
+        assert_eq!(reads, 2);
+        assert_eq!(
+            refreshed_status(&updates),
+            Some("Environment refreshed (revision 2). It applies from the next turn.")
+        );
+        assert_eq!(case.snapshots(), 1);
+
+        // A second conflict is final.
+        let mut case = directory_case(false).await;
+        let id = case.worker.attached.as_ref().unwrap().id;
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .extend([stale(2), stale(3)]);
+        case.worker
+            .handle(Action::RefreshEnvironment(id))
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert_eq!(error_status(&updates), Some(environment::CHAT_CHANGED));
+        assert_eq!(refreshes(&drain_seen(&mut case.seen)).len(), 2);
+        assert_eq!(case.snapshots(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_refresh_whose_outcome_is_unknown_is_sent_again_and_keeps_its_snapshot() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The daemon commits the refresh and its reply is lost: the same
+        // command goes again and its receipt comes back.
+        let mut case = directory_case(false).await;
+        let id = case.worker.attached.as_ref().unwrap().id;
+        case.daemon.lock().unwrap().hang_ups = 1;
+        case.worker
+            .handle(Action::RefreshEnvironment(id))
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(refreshed_status(&updates).is_none());
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::Status(status) if status.ends_with("Command receipt pending; reconnecting."))));
+        assert!(case.worker.pending.is_some());
+        case.worker.finish_pending().await.unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(refreshed_status(&updates).is_some());
+        let sent = refreshes(&drain_seen(&mut case.seen));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, sent[1].0, "the same command is sent again");
+        assert_eq!(case.snapshots(), 1);
+
+        // A daemon on another build cannot read the retry, which says
+        // nothing about the first attempt.
+        let mut case = directory_case(false).await;
+        let id = case.worker.attached.as_ref().unwrap().id;
+        case.daemon.lock().unwrap().hang_ups = 1;
+        case.worker
+            .handle(Action::RefreshEnvironment(id))
+            .await
+            .unwrap();
+        let unread = ProtocolError::new(
+            ErrorCode::VersionMismatch,
+            "protocol 5 is unsupported; daemon uses 6; upgrade client/daemon together",
+        );
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(unread.clone());
+        case.worker.finish_pending().await.unwrap();
+        let updates = drain(&mut case.updates);
+        let message = error_status(&updates).expect("the outcome is reported");
+        assert!(message.contains(&unread.message), "{message}");
+        assert!(message.contains("The refresh may have committed"), "{message}");
+        assert!(case.worker.pending.is_none());
+        assert_eq!(case.snapshots(), 1, "the chat may be bound to it");
+
+        // The same refusal before any lost reply is definite.
+        let mut case = directory_case(false).await;
+        let id = case.worker.attached.as_ref().unwrap().id;
+        case.daemon.lock().unwrap().refusals.push_back(unread);
+        case.worker
+            .handle(Action::RefreshEnvironment(id))
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(!error_status(&updates).unwrap().contains("may have committed"));
+        assert_eq!(case.snapshots(), 0);
+
+        // An internal error never shows that nothing was committed.
+        let mut case = directory_case(false).await;
+        let id = case.worker.attached.as_ref().unwrap().id;
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(ProtocolError::new(ErrorCode::Internal, "storage failed"));
+        case.worker
+            .handle(Action::RefreshEnvironment(id))
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        assert_eq!(
+            error_status(&updates),
+            Some("storage failed. The refresh may have committed; check /env before refreshing again.")
+        );
+        assert_eq!(case.snapshots(), 1);
     })
     .await
     .unwrap();

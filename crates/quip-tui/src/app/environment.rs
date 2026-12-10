@@ -1,10 +1,16 @@
-//! `/env`, a hidden built-in: the chat's environment snapshot. The worker
-//! compares the snapshot with this process's environment; only counts reach
-//! the transcript.
+//! `/env`, a hidden built-in: the chat's environment snapshot, and `/env
+//! refresh`, which binds the chat to this terminal's environment from its
+//! next turn. The worker compares the snapshot with this process's
+//! environment; only counts reach the transcript.
 
 use super::App;
 use crate::network::{Action, EnvironmentReport};
 use tokio::sync::mpsc;
+
+/// `/env refresh` in an ephemeral chat, which keeps its environment in the
+/// daemon's memory.
+pub(super) const EPHEMERAL_REFRESH: &str =
+    "Environment refresh is unavailable for ephemeral chats.";
 
 impl App {
     /// Runs `/env` with `argument`. Returns false when nothing could be sent,
@@ -28,7 +34,15 @@ impl App {
                 self.pending = self.send(actions, Action::ShowEnvironment(id));
                 return self.pending;
             }
-            _ => self.status = "Usage: /env".into(),
+            "refresh" if self.ephemeral => self.status = EPHEMERAL_REFRESH.into(),
+            "refresh" => {
+                if !self.send(actions, Action::RefreshEnvironment(id)) {
+                    return false;
+                }
+                self.pending = true;
+                self.status = "Refreshing the environment...".into();
+            }
+            _ => self.status = "Usage: /env [refresh]".into(),
         }
         true
     }
@@ -46,6 +60,14 @@ impl App {
                 .show_environment(&report.session, report.snapshot);
             self.scroll.scroll_to_end();
         }
+    }
+
+    /// A refresh committed; the status line says when it applies.
+    pub(super) fn environment_refreshed(&mut self, message: String) {
+        self.pending = false;
+        self.status.clear();
+        self.transcript.add_notice(message, true);
+        self.scroll.scroll_to_end();
     }
 }
 
@@ -161,7 +183,40 @@ mod tests {
     }
 
     #[test]
-    fn an_ephemeral_chat_reports_without_the_worker() {
+    fn env_refresh_reports_the_workers_outcome() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let id = app.session.as_ref().unwrap().id;
+        enter(&mut app, "/env refresh", &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::RefreshEnvironment(session_id)) if session_id == id)
+        );
+        assert!(app.pending);
+        assert_eq!(app.status, "Refreshing the environment...");
+        let done = "Environment refreshed (revision 2). It applies from the next turn.";
+        app.update(Update::EnvironmentRefreshed(done.into()));
+        assert!(!app.pending);
+        assert!(app.status.is_empty());
+        assert!(
+            screen(&mut app)
+                .iter()
+                .any(|row| row == &format!(" {done}"))
+        );
+
+        enter(&mut app, "/env refresh", &tx);
+        assert!(rx.try_recv().is_ok());
+        let refused = "This terminal's SHELL is not an existing absolute file; the environment was not refreshed.";
+        app.update(Update::Error {
+            message: refused.into(),
+            draft: None,
+        });
+        assert!(!app.pending);
+        assert_eq!(app.status, refused);
+        assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn an_ephemeral_chat_reports_without_the_worker_and_cannot_be_refreshed() {
         let mut app = attached();
         app.ephemeral = true;
         let (tx, mut rx) = mpsc::channel(4);
@@ -178,15 +233,19 @@ mod tests {
                 " refreshed.",
             ]
         );
+        enter(&mut app, "/env refresh", &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(!app.pending);
+        assert_eq!(app.status, EPHEMERAL_REFRESH);
     }
 
     #[test]
-    fn env_takes_no_argument_and_needs_a_chat() {
+    fn env_takes_only_refresh_and_needs_a_chat() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         enter(&mut app, "/env purge", &tx);
         assert!(rx.try_recv().is_err());
-        assert_eq!(app.status, "Usage: /env");
+        assert_eq!(app.status, "Usage: /env [refresh]");
         assert!(app.editor.is_empty());
 
         let mut app = App::default();

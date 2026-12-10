@@ -146,6 +146,8 @@ pub(crate) enum Action {
     },
     /// `/env`: compare the chat's snapshot with this client's environment.
     ShowEnvironment(SessionId),
+    /// `/env refresh`: bind the chat to this client's environment.
+    RefreshEnvironment(SessionId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +290,8 @@ pub(crate) enum Update {
     },
     /// What `/env` shows.
     Environment(Box<EnvironmentReport>),
+    /// `/env refresh` committed; the status says when it applies.
+    EnvironmentRefreshed(String),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -343,6 +347,7 @@ enum After {
         submit: Box<Pending>,
     },
     Directory(Box<directory::Step>),
+    Refresh(Box<environment::Refresh>),
 }
 
 impl Pending {
@@ -878,6 +883,9 @@ impl Worker {
                 self.answer_directory(*question, choice).await?;
             }
             Action::ShowEnvironment(session_id) => self.show_environment(session_id).await?,
+            Action::RefreshEnvironment(session_id) => {
+                self.refresh_environment(session_id).await?;
+            }
             Action::Export {
                 session_id,
                 path,
@@ -1384,6 +1392,9 @@ impl Worker {
                     // A retry commits again through this function.
                     return Box::pin(self.directory_refused(*step, error)).await;
                 }
+                if let After::Refresh(refresh) = pending.after {
+                    return Box::pin(self.refresh_refused(*refresh, error)).await;
+                }
                 let refused = match (&pending.after, &pending.action) {
                     (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
                     (After::RunControl, ClientAction::ResumeTurn(_)) => Some(Refused::RunResume),
@@ -1432,6 +1443,9 @@ impl Worker {
                 }
                 if let After::Directory(step) = &mut pending.after {
                     step.went_unanswered();
+                }
+                if let After::Refresh(refresh) = &mut pending.after {
+                    refresh.went_unanswered();
                 }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
@@ -1579,6 +1593,7 @@ impl Worker {
                 self.refresh().await?;
             }
             (After::Directory(step), result) => self.directory_done(*step, result).await?,
+            (After::Refresh(refresh), result) => self.refresh_done(*refresh, result).await?,
             _ => {
                 return Err(TuiError::Message(
                     "daemon receipt does not match the requested operation".into(),

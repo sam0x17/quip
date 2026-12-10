@@ -1254,6 +1254,7 @@ impl App {
             }
             Update::StatusNotice(message) => self.directory_notice(message),
             Update::Environment(report) => self.show_environment(*report),
+            Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
     }
 
