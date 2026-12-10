@@ -16,7 +16,10 @@
 //! 3. The worker's VRAM, once an earlier full load of the same preset and
 //!    context recorded it. A load within the larger of 3% and 256 MiB of that
 //!    record is full; one below the band is spilled. A worker above the band
-//!    holds more than any spill leaves, so the signal abstains.
+//!    holds more than any spill leaves, so the signal abstains. It also
+//!    abstains when the memory report and the file-backed RSS both say full:
+//!    they observe the weights directly, so a worker below the record then
+//!    means the record is stale, and the full load replaces it.
 //!
 //! The thresholds hold only for the llama.cpp revision they were measured on,
 //! `b13085` (`aa16847d7`); a test fails when the backend pin changes.
@@ -247,7 +250,9 @@ pub(super) fn classify(
             })
         }
     });
-    let held = vram.and_then(|vram| {
+    // Two direct signals that agree on a full load outrank the record.
+    let direct_full = matches!((reported, resident), (Some(Ok(())), Some(Ok(()))));
+    let held = vram.filter(|_| !direct_full).and_then(|vram| {
         if vram.used_mib < vram.minimum_mib() {
             Some(Err(Evidence::VramShort {
                 used: vram.used_mib,

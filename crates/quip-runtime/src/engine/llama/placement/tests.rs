@@ -190,12 +190,11 @@ fn worker_vram_below_the_last_full_load_is_a_spill() {
     // The tolerance is 3% of 22,944 MiB, 688 MiB.
     let minimum = RECORDED_MIB - 688;
     // A plateau below the band is a spill even when the file-backed RSS
-    // looks full or cannot be read, and with or without a memory report.
+    // looks full or cannot be read, or the memory report is missing.
     for (report, rss_file) in [
         (None, None),
         (None, Some(gib(0.55))),
         (measured_full(), None),
-        (measured_full(), Some(gib(0.55))),
     ] {
         assert_eq!(
             classify(EXPECTED, report, rss_file, vram(minimum - 1)),
@@ -215,6 +214,22 @@ fn worker_vram_below_the_last_full_load_is_a_spill() {
         "the worker holds 21,300 MiB of GPU memory; the last full load of this context held \
          22,944 MiB, and a full load holds at least 22,256 MiB"
     );
+}
+
+#[test]
+fn two_direct_signals_saying_full_outrank_the_recorded_vram() {
+    // The memory report and the file-backed RSS both see the weights on the
+    // GPU, so a worker below the record means the record no longer fits
+    // this preset, not that tensors moved to the CPU.
+    assert_eq!(
+        classify(EXPECTED, measured_full(), Some(gib(0.55)), vram(21_300)),
+        Verdict::Full
+    );
+    // Either direct signal's spill still decides.
+    assert!(matches!(
+        classify(EXPECTED, measured_full(), Some(gib(15.7)), vram(21_300)),
+        Verdict::Spilled(Evidence::FileResident { .. })
+    ));
 }
 
 #[test]

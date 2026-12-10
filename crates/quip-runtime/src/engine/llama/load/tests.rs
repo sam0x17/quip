@@ -704,29 +704,54 @@ async fn recorded_harness_with(memory: Option<serde_json::Value>, load: FullLoad
 }
 
 #[tokio::test]
-async fn a_worker_below_the_recorded_vram_is_unloaded_as_spilled() {
+async fn a_worker_below_the_recorded_vram_is_unloaded_as_spilled_without_the_memory_report() {
     // The file-backed RSS looks full and the router sent no memory report,
     // but the worker sits on a plateau below the last full load.
-    for memory in [None, Some(full_offload_memory())] {
-        let harness = recorded_harness(memory).await;
-        harness
-            .fake
-            .with(|state| state.gpu.worker_mib = Some(21_300));
-        let (message, worker) = spilled(&harness).await;
-        assert_eq!(
-            message,
-            format!(
-                "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
-                 worker holds 21,300 MiB of GPU memory; the last full load of this context held \
-                 22,944 MiB, and a full load holds at least 22,256 MiB), so Quip unloaded it. The \
-                 weights and the 184,320-token context must fit in free GPU memory; free GPU \
-                 memory or lower context_tokens. {WAITING_FOR_CHANGE} {RETRY_NOTE}"
-            )
-        );
-        assert_unloaded(&harness, worker).await;
-        // A spilled load never replaces the record.
-        assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB);
-    }
+    let harness = recorded_harness(None).await;
+    harness
+        .fake
+        .with(|state| state.gpu.worker_mib = Some(21_300));
+    let (message, worker) = spilled(&harness).await;
+    assert_eq!(
+        message,
+        format!(
+            "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
+             worker holds 21,300 MiB of GPU memory; the last full load of this context held \
+             22,944 MiB, and a full load holds at least 22,256 MiB), so Quip unloaded it. The \
+             weights and the 184,320-token context must fit in free GPU memory; free GPU \
+             memory or lower context_tokens. {WAITING_FOR_CHANGE} {RETRY_NOTE}"
+        )
+    );
+    assert_unloaded(&harness, worker).await;
+    // A spilled load never replaces the record.
+    assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB);
+}
+
+#[tokio::test]
+async fn a_stale_vram_record_is_replaced_when_both_direct_signals_say_full() {
+    // A record from a larger projector, or one inflated by creep: the
+    // memory report and the file-backed RSS both see a full load.
+    let harness = recorded_harness_with(
+        Some(full_offload_memory()),
+        FullLoad {
+            worker_mib: 23_730,
+            free_after_mib: FREE_AFTER_MIB,
+        },
+    )
+    .await;
+    // The GPU has the memory the record asks for.
+    harness
+        .fake
+        .with(|state| state.gpu.idle_free_mib = 23_730 + FREE_AFTER_MIB);
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert_eq!(
+        harness.recorded(),
+        Some(FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: 23_730 + FREE_AFTER_MIB - WORKER_MIB,
+        })
+    );
 }
 
 #[tokio::test]
