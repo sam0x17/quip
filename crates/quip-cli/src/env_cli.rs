@@ -4,8 +4,9 @@
 //! by ID. A refresh leaves the chat's previous snapshot behind, and a refresh,
 //! fork or import whose outcome stayed unknown keeps the one captured for it;
 //! `quip env purge` deletes those no chat names once they are older than a
-//! grace period. No snapshot is opened, and the report names deleted
-//! snapshots by ID only.
+//! grace period, and `quip env list` shows them all with the chats whose
+//! snapshot is gone. No snapshot is opened, and the output names snapshots
+//! and chats by ID only.
 
 use crate::exit::{CliExit, ExitCode};
 use clap::{Args, Subcommand};
@@ -37,14 +38,59 @@ files. No snapshot's contents and no other file's name are shown. A file that \
 cannot be deleted is kept and counted as failed while the others go; the \
 command then exits 1 after the report.";
 
-/// What a command that needs the daemon reports when none runs.
-const NO_DAEMON: &str = "quip daemon is unavailable; start it, or run `quip env purge --offline`";
+pub const LIST_HELP: &str = "\
+Lists the environment snapshots in ID order, a page at a time: each snapshot \
+file's size in bytes and last modification time (milliseconds since the Unix \
+epoch), and how many chats name it: live chats, agent chats included \
+(sessions), the root chats among them (root_sessions), and deleted chats \
+(archived_sessions). A snapshot that no chat names is one `quip env purge` \
+deletes once it is old enough. Only private snapshot files of this user are \
+listed; files are never opened, and no other file's name is shown.
+
+missing lists the snapshots on the page that chats name but whose file is \
+gone, with the chats to refresh: refreshing a chat rebinds its agent chats \
+that share its snapshot, so those are left out. Those chats cannot run tools \
+until `quip session refresh-env CHAT_ID`, or /env refresh in the chat, binds \
+them to a terminal's environment.
+
+When more snapshots follow, next is the last ID on the page; pass it to \
+--after for the next page. The running daemon lists by default. --offline \
+reads the journal and the directory itself, without changing either, so it \
+works while no daemon runs.";
+
+/// What a purge reports when no daemon runs.
+const NO_DAEMON_PURGE: &str =
+    "quip daemon is unavailable; start it, or run `quip env purge --offline`";
+/// What a listing reports when no daemon runs.
+const NO_DAEMON_LIST: &str =
+    "quip daemon is unavailable; start it, or run `quip env list --offline`";
 
 #[derive(Subcommand)]
 pub enum EnvAction {
     /// Delete environment snapshots that no chat names, once they are old enough.
     #[command(after_long_help = PURGE_HELP)]
     Purge(PurgeArgs),
+    /// List environment snapshots, the chats that name them and those whose snapshot is gone.
+    #[command(after_long_help = LIST_HELP)]
+    List(ListArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ListArgs {
+    /// Start after this snapshot ID, the previous page's next.
+    #[arg(long, value_name = "ID")]
+    pub after: Option<EnvironmentId>,
+    /// List at most this many snapshots, from 1 to 500.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u16).range(1..=500)
+    )]
+    pub limit: u16,
+    /// Read the journal and the snapshot directory without the daemon.
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Args, Debug)]
@@ -63,7 +109,32 @@ pub struct PurgeArgs {
 pub async fn run(paths: &RuntimePaths, action: EnvAction) -> Result<()> {
     match action {
         EnvAction::Purge(args) => purge(paths, args).await,
+        EnvAction::List(args) => list(paths, args).await,
     }
+}
+
+async fn list(paths: &RuntimePaths, args: ListArgs) -> Result<()> {
+    let ListArgs {
+        after,
+        limit,
+        offline,
+    } = args;
+    let page = if offline {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || quip_runtime::list_offline(&paths, after, limit))
+            .await??
+    } else {
+        let mut client = connect(paths, NO_DAEMON_LIST).await?;
+        let action = ClientAction::Environments(EnvironmentAction::List { after, limit });
+        match client.request(action).await {
+            Ok(ServerResult::EnvironmentList(page)) => page,
+            Ok(_) => return Err("daemon returned the wrong result type".into()),
+            Err(RuntimeError::Remote(error)) => return Err(refusal(error)),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&page)?);
+    Ok(())
 }
 
 async fn purge(paths: &RuntimePaths, args: PurgeArgs) -> Result<()> {
@@ -73,7 +144,7 @@ async fn purge(paths: &RuntimePaths, args: PurgeArgs) -> Result<()> {
         tokio::task::spawn_blocking(move || quip_runtime::purge_offline(&paths, grace_ms, dry_run))
             .await??
     } else {
-        let mut client = connect(paths).await?;
+        let mut client = connect(paths, NO_DAEMON_PURGE).await?;
         let action = ClientAction::Environments(EnvironmentAction::Purge { grace_ms, dry_run });
         match client.request(action).await {
             Ok(ServerResult::EnvironmentPurge(report)) => report,
@@ -103,14 +174,14 @@ fn not_deleted(paths: &RuntimePaths, failed: u32) -> String {
     )
 }
 
-/// Connect to the running daemon. With none running, the error also names
-/// the offline purge.
-async fn connect(paths: &RuntimePaths) -> Result<Client> {
+/// Connect to the running daemon. With none running, the error is
+/// `no_daemon`, which names the offline command.
+async fn connect(paths: &RuntimePaths, no_daemon: &'static str) -> Result<Client> {
     Client::connect(paths).await.map_err(|error| {
-        let no_daemon = crate::exit::is_no_daemon(&error);
+        let unreachable = crate::exit::is_no_daemon(&error);
         let error = crate::exit::connect_error(paths, error);
-        if no_daemon && error.to_string() == crate::exit::NO_DAEMON {
-            CliExit::new(ExitCode::Unreachable, NO_DAEMON).into()
+        if unreachable && error.to_string() == crate::exit::NO_DAEMON {
+            CliExit::new(ExitCode::Unreachable, no_daemon).into()
         } else {
             error
         }
@@ -211,12 +282,49 @@ mod tests {
         }
         let Command {
             action: EnvAction::Purge(args),
-        } = Command::try_parse_from(["env", "purge"]).unwrap();
+        } = Command::try_parse_from(["env", "purge"]).unwrap()
+        else {
+            panic!("expected a purge");
+        };
         assert_eq!(args.older_than, DEFAULT_PURGE_GRACE_MS);
         assert!(!args.dry_run && !args.offline);
         let error = Command::try_parse_from(["env", "purge", "--older-than", "1m"])
             .err()
             .unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn a_listing_takes_a_hundred_snapshots_by_default_and_at_most_five_hundred() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Command {
+            #[command(subcommand)]
+            action: EnvAction,
+        }
+        let list = |arguments: &[&str]| match Command::try_parse_from(arguments) {
+            Ok(Command {
+                action: EnvAction::List(args),
+            }) => Ok(args),
+            Ok(_) => panic!("expected a listing"),
+            Err(error) => Err(error.kind()),
+        };
+        let args = list(&["env", "list"]).unwrap();
+        assert_eq!((args.after, args.limit, args.offline), (None, 100, false));
+        let after = EnvironmentId::new();
+        let args = list(&[
+            "env",
+            "list",
+            "--after",
+            &after.to_string(),
+            "--limit",
+            "500",
+        ])
+        .unwrap();
+        assert_eq!((args.after, args.limit), (Some(after), 500));
+        for limit in ["0", "501", "-1"] {
+            assert!(list(&["env", "list", "--limit", limit]).is_err(), "{limit}");
+        }
+        assert!(list(&["env", "list", "--after", "not-an-id"]).is_err());
     }
 }

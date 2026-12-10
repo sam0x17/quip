@@ -1,5 +1,5 @@
-//! `quip env purge` through a journal-only daemon and offline, with the
-//! snapshot files aged by hand.
+//! `quip env purge` and `quip env list` through a journal-only daemon and
+//! offline, with the snapshot files aged by hand.
 
 use quip_types::*;
 use std::{
@@ -52,9 +52,15 @@ impl Fixture {
     }
 
     fn quip(&self, arguments: &[&str]) -> Output {
+        self.quip_with(&[], arguments)
+    }
+
+    /// Run `quip` with `extra` added to its environment.
+    fn quip_with(&self, extra: &[(&str, &str)], arguments: &[&str]) -> Output {
         Process::new(env!("CARGO_BIN_EXE_quip"))
             .env_clear()
             .envs(BASE)
+            .envs(extra.iter().copied())
             .arg("--state-dir")
             .arg(self.path("state"))
             .arg("--config-dir")
@@ -112,8 +118,13 @@ impl Fixture {
     }
 
     fn create(&self) -> Session {
+        self.create_with(&[])
+    }
+
+    /// A chat whose snapshot also holds `extra`.
+    fn create_with(&self, extra: &[(&str, &str)]) -> Session {
         let work = self.path("work");
-        let output = self.quip(&["session", "new", "--cwd", work.to_str().unwrap()]);
+        let output = self.quip_with(extra, &["session", "new", "--cwd", work.to_str().unwrap()]);
         match result(&output) {
             ServerResult::Command(outcome) => match outcome.result {
                 CommandResult::Session(session) => session,
@@ -313,4 +324,122 @@ fn env_purge_reports_a_file_it_cannot_delete_and_exits_1() {
     );
     assert!(fixture.snapshot(strays[0]).exists());
     assert!(!fixture.snapshot(strays[1]).exists());
+}
+
+fn page(output: &Output) -> EnvironmentPage {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn env_list_pages_snapshots_and_names_chats_whose_snapshot_is_gone_without_their_values() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon();
+    let marker = format!(
+        "quip-list-marker-{}",
+        SessionId::new().to_string().replace('-', "")
+    );
+    let name = format!("QUIP_LIST_{}", marker.replace('-', "_").to_uppercase());
+    let chat = fixture.create_with(&[("QUIP_PRIVACY_MARKER", &marker), (&name, "named")]);
+    let gone = fixture.create();
+    fs::remove_file(fixture.snapshot(gone.environment.unwrap())).unwrap();
+    let deleted = fixture.create();
+    let id = deleted.id.to_string();
+    assert!(fixture.quip(&["session", "archive", &id]).status.success());
+    let stray = fixture.stray();
+    let mut files = vec![
+        chat.environment.unwrap(),
+        deleted.environment.unwrap(),
+        stray,
+    ];
+    files.sort();
+    let missing = vec![MissingSnapshot {
+        session_id: gone.id,
+        environment: gone.environment.unwrap(),
+    }];
+    let private = |output: &Output| {
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(!text.contains(&marker), "{text}");
+        assert!(!text.contains(&name.to_lowercase()) && !text.contains(&name));
+    };
+
+    let output = fixture.quip(&["env", "list"]);
+    private(&output);
+    let whole = page(&output);
+    assert_eq!(whole.next, None);
+    assert_eq!(whole.missing, missing);
+    assert_eq!(
+        whole.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+        files
+    );
+    let item = |id: EnvironmentId| whole.items.iter().find(|item| item.id == id).unwrap();
+    let named = item(chat.environment.unwrap());
+    assert_eq!(
+        (named.sessions, named.root_sessions, named.archived_sessions),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        named.bytes,
+        fs::metadata(fixture.snapshot(chat.environment.unwrap()))
+            .unwrap()
+            .len()
+    );
+    assert_eq!(item(deleted.environment.unwrap()).archived_sessions, 1);
+    assert_eq!(item(stray).sessions, 0);
+
+    // Pages of one snapshot: a file, then the next after it.
+    let mut paged = Vec::new();
+    let mut gaps = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut arguments = vec!["env", "list", "--limit", "1"];
+        if let Some(after) = &after {
+            arguments.extend(["--after", after]);
+        }
+        let output = fixture.quip(&arguments);
+        private(&output);
+        let page = page(&output);
+        assert_eq!(page.items.len() + usize::from(!page.missing.is_empty()), 1);
+        paged.extend(page.items.into_iter().map(|item| item.id));
+        gaps.extend(page.missing);
+        match page.next {
+            Some(next) => after = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(paged, files);
+    assert_eq!(gaps, missing);
+    for limit in ["0", "501"] {
+        let output = fixture.quip(&["env", "list", "--limit", limit]);
+        refused(&output, 2, "--limit");
+    }
+
+    // Offline reads the same, with the daemon running or gone.
+    let output = fixture.quip(&["env", "list", "--offline"]);
+    private(&output);
+    assert_eq!(page(&output), whole);
+    drop(daemon);
+    let output = fixture.quip(&["env", "list"]);
+    refused(&output, 8, "run `quip env list --offline`");
+    let output = fixture.quip(&["env", "list", "--offline"]);
+    assert_eq!(page(&output), whole);
+
+    // Without the journal, which chats name a snapshot is unknown.
+    let state = fixture.path("state");
+    let aside = fixture.root.path().join("journal-aside");
+    fs::create_dir(&aside).unwrap();
+    let journal = [
+        "journal.sqlite3",
+        "journal.sqlite3-wal",
+        "journal.sqlite3-shm",
+    ];
+    for name in journal {
+        let _ = fs::rename(state.join(name), aside.join(name));
+    }
+    let output = fixture.quip(&["env", "list", "--offline"]);
+    refused(&output, 1, "restore journal.sqlite3 before listing them");
+    for name in journal {
+        let _ = fs::rename(aside.join(name), state.join(name));
+    }
 }
