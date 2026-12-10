@@ -751,10 +751,11 @@ Current limits:
 - Attachments from a rejected import can remain in the content-addressed blob
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
-  local protocol 2; this build uses protocol 3. An older daemon answers most
-  requests from this client with a protocol mismatch and closes the connection
-  on the new ones, which the client reports with a hint. Run `quip restart`
-  after updating.
+  local protocol 2, and those from before the chat model catalog use protocol
+  3; this build uses protocol 4. An older daemon answers most requests from
+  this client with a protocol mismatch and closes the connection on the new
+  ones, which the client reports with a hint. Run `quip restart` after
+  updating.
 - A Pi file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip migration bind-session` while the daemon is
   stopped.

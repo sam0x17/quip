@@ -44,6 +44,16 @@ authoritative. Full text and tool artifacts use content-addressed blob storage.
 The client protocol supports UTF-8 text uploads up to 4 MiB and verified blob
 reads in chunks up to 64 KiB.
 
+Each chat's model, thinking level, context ceiling and model scope are
+preferences with a revision. A batch applies up to eight changes as one
+revision, checking a thinking level against the model chosen earlier in it.
+A scope can carry a thinking level per model, as Pi's `--models a:high`, whose
+models must be in the scope that results from the change; narrowing the scope
+drops the levels of the models it removes. `ListChatModels` returns the
+daemon's models without a chat, each with the effective context ceiling, the
+request output limit and image support, and the model a chat without a saved
+model uses. A daemon without an inference backend returns an empty catalog.
+
 The `client` feature builds without the store, agent, model, or native-tool
 dependencies. The `server` feature supplies journal ownership, execution,
 settings persistence, and launchd and systemd user-service adapters. The service

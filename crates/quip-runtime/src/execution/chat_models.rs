@@ -40,6 +40,36 @@ impl ExecutionConfig {
             .into_iter()
             .map(|id| chat_model(id, provider, self.provider.profile().qwen_reasoning))
             .collect();
+        self.refresh_chat_model_limits();
+    }
+
+    /// Every model of one daemon shares its context policy and provider
+    /// profile, so each gets the effective ceiling, the request output limit
+    /// and the image admission they imply. Called again when a capacity
+    /// receipt lowers the ceiling.
+    pub(crate) fn refresh_chat_model_limits(&mut self) {
+        let context_tokens = self.policy.context_window;
+        let output_tokens = u32::try_from(self.policy.output_tokens).unwrap_or(u32::MAX);
+        let images = self.provider.profile().supports_images;
+        self.chat_models = self
+            .chat_models
+            .iter()
+            .map(|model| ChatModel {
+                context_tokens,
+                output_tokens,
+                images,
+                ..model.clone()
+            })
+            .collect();
+    }
+
+    /// The catalog `ListChatModels` returns. The first model is the one a
+    /// chat without a saved model uses.
+    pub(crate) fn chat_model_catalog(&self) -> ChatModelCatalog {
+        ChatModelCatalog {
+            models: self.chat_models.to_vec(),
+            default_model: self.chat_models.first().map(|model| model.id.clone()),
+        }
     }
 
     /// A lower bound on the tokens every persistent chat's requests spend
@@ -181,11 +211,48 @@ impl ChatInference {
             .map(|_| self.context.effective(preferences.context_tokens)))
     }
 
+    /// Applies one change, or one batch, as a single revision. Scoped
+    /// thinking levels are checked against the scope that results from the
+    /// whole change; without a new map, the levels of models no longer in
+    /// scope are dropped.
     fn apply(
         &self,
         preferences: &mut ChatModelPreferences,
         change: ChatModelChange,
-        nested: bool,
+    ) -> std::result::Result<(), ProtocolError> {
+        let mut scoped_thinking = false;
+        match change {
+            ChatModelChange::Batch(changes) => {
+                if changes.is_empty() || changes.len() > MAX_CHAT_MODEL_BATCH {
+                    return Err(batch_error());
+                }
+                for change in changes {
+                    self.apply_one(preferences, change, &mut scoped_thinking)?;
+                }
+            }
+            change => self.apply_one(preferences, change, &mut scoped_thinking)?,
+        }
+        let ChatModelPreferences {
+            scoped_models,
+            scoped_thinking: levels,
+            ..
+        } = preferences;
+        if !scoped_thinking {
+            levels.retain(|id, _| scoped_models.contains(id));
+        } else if !levels.keys().all(|id| scoped_models.contains(id)) {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "scoped thinking levels must name models in the chat's model scope",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_one(
+        &self,
+        preferences: &mut ChatModelPreferences,
+        change: ChatModelChange,
+        scoped_thinking: &mut bool,
     ) -> std::result::Result<(), ProtocolError> {
         match change {
             ChatModelChange::Model(id) => {
@@ -245,20 +312,35 @@ impl ChatInference {
                 }
                 preferences.scoped_models = scope;
             }
-            ChatModelChange::Batch(changes) => {
-                if nested || changes.is_empty() || changes.len() > MAX_CHAT_MODEL_BATCH {
-                    return Err(protocol(
-                        ErrorCode::InvalidRequest,
-                        "a chat model batch needs one to eight non-batch changes",
-                    ));
+            ChatModelChange::ScopedThinking(levels) => {
+                for (id, level) in &levels {
+                    let Some(model) = self.models.iter().find(|model| model.id == *id) else {
+                        return Err(protocol(
+                            ErrorCode::InvalidRequest,
+                            "scoped thinking levels must name models in the chat's model scope",
+                        ));
+                    };
+                    if !model.thinking_levels.contains(level) {
+                        return Err(protocol(
+                            ErrorCode::InvalidRequest,
+                            "a scoped thinking level is unavailable for its model",
+                        ));
+                    }
                 }
-                for change in changes {
-                    self.apply(preferences, change, true)?;
-                }
+                preferences.scoped_thinking = levels;
+                *scoped_thinking = true;
             }
+            ChatModelChange::Batch(_) => return Err(batch_error()),
         }
         Ok(())
     }
+}
+
+fn batch_error() -> ProtocolError {
+    protocol(
+        ErrorCode::InvalidRequest,
+        "a chat model batch needs one to eight non-batch changes",
+    )
 }
 
 impl InferenceRouter for ChatInference {
@@ -358,7 +440,7 @@ impl Supervisor {
             if update.expected_revision != preferences.revision {
                 return Err(protocol(ErrorCode::Conflict, "chat model settings changed"));
             }
-            models.apply(&mut preferences, update.change, false)?;
+            models.apply(&mut preferences, update.change)?;
             preferences = journal
                 .call(move |store| {
                     store.set_chat_model_preferences(session_id, preferences, crate::now_ms())
@@ -375,6 +457,7 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
@@ -396,6 +479,166 @@ mod tests {
         );
         // A limit below the floor remains the only choice.
         assert_eq!(context_choices(8_192, 10_000, 1_024), [8_192]);
+    }
+
+    /// Models with different levels, which one external endpoint cannot have.
+    fn inference(models: Vec<ChatModel>) -> ChatInference {
+        let config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            262_144,
+            32_768,
+        )
+        .unwrap();
+        // `apply` never reaches the journal.
+        let (sender, _) = tokio::sync::mpsc::channel(1);
+        ChatInference {
+            journal: JournalHandle(sender, None),
+            models: models.into(),
+            default_reasoning: Some(ReasoningLevel::High),
+            context: ContextChoices::new(&config, &NativeTools::new(), ""),
+            provider: config.provider.clone(),
+            admission: Arc::new(Semaphore::new(1)),
+            managed: None,
+        }
+    }
+
+    #[test]
+    fn every_backend_fills_the_catalog_limits_from_its_policy_and_profile() {
+        let endpoint = || quip_models::EndpointConfig::new("http://127.0.0.1:1/v1").unwrap();
+        let helper = std::env::current_exe().unwrap();
+        let mut omlx = ExecutionConfig::omlx_with_endpoint(
+            endpoint(),
+            "local-qwen4",
+            helper.clone(),
+            1_048_576,
+            32_768,
+        )
+        .unwrap();
+        omlx.configure_chat_models("oMLX", ["qwen4-abliterated"]);
+        let mut llama = ExecutionConfig::llama_with_endpoint(
+            endpoint(),
+            "qwen4-standard",
+            helper,
+            32_768,
+            8_192,
+        )
+        .unwrap();
+        llama.configure_chat_models("llama.cpp", ["qwen4-standard"]);
+        let catalog = omlx.chat_model_catalog();
+        assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+        let [model] = &catalog.models[..] else {
+            panic!("one model");
+        };
+        assert_eq!(
+            (
+                model.name.as_str(),
+                model.context_tokens,
+                model.output_tokens,
+                model.images
+            ),
+            ("Qwen4 35B A3B Uncensored (8-bit)", 1_048_576, 32_768, true)
+        );
+        let [model] = &llama.chat_model_catalog().models[..] else {
+            panic!("one model");
+        };
+        // The request output limit is an eighth of a small window, below
+        // the 8,192 the backend allows.
+        assert_eq!(
+            (model.context_tokens, model.output_tokens, model.images),
+            (32_768, 4_096, true)
+        );
+    }
+
+    #[test]
+    fn levels_are_checked_against_the_model_each_change_selects() {
+        let inference = inference(vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("plain", "OpenAI-compatible", false),
+            ChatModel {
+                thinking_levels: vec![ReasoningLevel::Off],
+                ..chat_model("off-only", "OpenAI-compatible", false)
+            },
+        ]);
+        let apply = |preferences: &ChatModelPreferences, change| {
+            let mut preferences = preferences.clone();
+            inference
+                .apply(&mut preferences, change)
+                .map(|()| preferences)
+                .map_err(|error| error.message)
+        };
+        let initial = ChatModelPreferences::default();
+        // A level is checked against the model selected before it in a batch.
+        assert_eq!(
+            apply(
+                &initial,
+                ChatModelChange::Batch(vec![
+                    ChatModelChange::Model("plain".into()),
+                    ChatModelChange::Thinking(ReasoningLevel::High),
+                ])
+            ),
+            Err("thinking level is unavailable for the current model".into())
+        );
+        let chosen = apply(
+            &initial,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+                ChatModelChange::Model("plain".into()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            (chosen.model.as_deref(), chosen.thinking),
+            (Some("plain"), Some(ReasoningLevel::Xhigh))
+        );
+        // A scoped level must be one its own model offers.
+        let scope = ChatModelChange::Scope(vec!["qwen".into(), "off-only".into()]);
+        for (id, level) in [
+            ("off-only", ReasoningLevel::High),
+            ("plain", ReasoningLevel::Off),
+        ] {
+            assert!(
+                apply(
+                    &initial,
+                    ChatModelChange::Batch(vec![
+                        ChatModelChange::Scope(vec![
+                            "qwen".into(),
+                            "off-only".into(),
+                            "plain".into()
+                        ]),
+                        ChatModelChange::ScopedThinking(BTreeMap::from([(id.into(), level)])),
+                    ])
+                )
+                .unwrap_err()
+                .contains("unavailable for its model")
+            );
+        }
+        let scoped = apply(
+            &initial,
+            ChatModelChange::Batch(vec![
+                scope.clone(),
+                ChatModelChange::ScopedThinking(BTreeMap::from([
+                    ("off-only".into(), ReasoningLevel::Off),
+                    ("qwen".into(), ReasoningLevel::Low),
+                ])),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(scoped.scoped_thinking.len(), 2);
+        // Changes that leave the scope alone keep the levels.
+        let thought = apply(&scoped, ChatModelChange::Thinking(ReasoningLevel::Off)).unwrap();
+        assert_eq!(thought.scoped_thinking, scoped.scoped_thinking);
+        // An empty scope means every model, with no per-model levels.
+        let everything = apply(&scoped, ChatModelChange::Scope(Vec::new())).unwrap();
+        assert!(everything.scoped_thinking.is_empty());
+        assert_eq!(
+            apply(
+                &scoped,
+                ChatModelChange::Batch(vec![ChatModelChange::Batch(vec![scope])])
+            ),
+            Err("a chat model batch needs one to eight non-batch changes".into())
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::{DisplayProfile, Revision, SessionId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +157,12 @@ pub struct ChatModelPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     pub scoped_models: Vec<String>,
+    /// Thinking levels that model cycling applies with particular scoped
+    /// models, as Pi's `--models a:high`. Every key is in `scoped_models`.
+    /// Omitted when empty, so older binaries ignore it; one that rewrites the
+    /// record drops it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scoped_thinking: BTreeMap<String, ReasoningLevel>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +215,15 @@ pub struct ChatModelState {
     pub default_thinking: Option<ReasoningLevel>,
 }
 
+/// The models a daemon routes, independent of any chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatModelCatalog {
+    /// In the daemon's order. Empty when the daemon has no inference backend.
+    pub models: Vec<ChatModel>,
+    /// The model a chat without a saved model uses.
+    pub default_model: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatModelUpdate {
     pub session_id: SessionId,
@@ -223,7 +239,12 @@ pub enum ChatModelChange {
     Thinking(ReasoningLevel),
     /// `None` follows the daemon's effective ceiling.
     Context(Option<u64>),
+    /// Also drops the scoped thinking levels of models it removes.
     Scope(Vec<String>),
+    /// Replaces the scoped thinking levels. Each level must be one its model
+    /// offers, and each model must be in the scope that results from the
+    /// whole change, so a batch may set the scope before or after this.
+    ScopedThinking(BTreeMap<String, ReasoningLevel>),
     /// Applies several non-batch changes in order as one revision. A thinking
     /// level is validated against the model selected earlier in the batch.
     Batch(Vec<ChatModelChange>),
@@ -265,6 +286,74 @@ mod tests {
         assert!(state.context_reason.is_empty());
         assert!(state.context_hint.is_empty());
         assert_eq!(state.default_thinking, None);
+    }
+
+    #[test]
+    fn scoped_thinking_is_optional_and_has_a_stable_wire_form() {
+        let older: ChatModelPreferences = serde_json::from_str(
+            r#"{"revision":2,"model":null,"thinking":null,"scoped_models":["a","b"]}"#,
+        )
+        .unwrap();
+        assert!(older.scoped_thinking.is_empty());
+        assert!(
+            !serde_json::to_string(&older)
+                .unwrap()
+                .contains("scoped_thinking")
+        );
+        let scoped = ChatModelPreferences {
+            scoped_thinking: BTreeMap::from([("b".into(), ReasoningLevel::Xhigh)]),
+            ..older
+        };
+        let wire = serde_json::to_value(&scoped).unwrap();
+        assert_eq!(wire["scoped_thinking"], serde_json::json!({"b": "xhigh"}));
+        assert_eq!(
+            serde_json::from_value::<ChatModelPreferences>(wire).unwrap(),
+            scoped
+        );
+        let change = ChatModelChange::Batch(vec![
+            ChatModelChange::Scope(vec!["a".into(), "b".into()]),
+            ChatModelChange::ScopedThinking(scoped.scoped_thinking.clone()),
+        ]);
+        let wire = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "batch", "data": [
+                {"type": "scope", "data": ["a", "b"]},
+                {"type": "scoped_thinking", "data": {"b": "xhigh"}},
+            ]})
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatModelChange>(wire).unwrap(),
+            change
+        );
+    }
+
+    #[test]
+    fn the_catalog_request_and_reply_have_stable_wire_forms() {
+        let request = serde_json::to_value(crate::ClientAction::ListChatModels).unwrap();
+        assert_eq!(request, serde_json::json!({"type": "list_chat_models"}));
+        assert!(matches!(
+            serde_json::from_value(request).unwrap(),
+            crate::ClientAction::ListChatModels
+        ));
+        let catalog = ChatModelCatalog {
+            models: vec![ChatModel {
+                id: "primary".into(),
+                context_tokens: 200_000,
+                ..ChatModel::default()
+            }],
+            default_model: Some("primary".into()),
+        };
+        let reply =
+            serde_json::to_value(crate::ServerResult::ChatModelCatalog(catalog.clone())).unwrap();
+        assert_eq!(reply["type"], "chat_model_catalog");
+        assert_eq!(reply["data"]["default_model"], "primary");
+        assert_eq!(reply["data"]["models"][0]["context_tokens"], 200_000);
+        let crate::ServerResult::ChatModelCatalog(decoded) = serde_json::from_value(reply).unwrap()
+        else {
+            panic!("expected a catalog");
+        };
+        assert_eq!(decoded, catalog);
     }
 
     #[test]

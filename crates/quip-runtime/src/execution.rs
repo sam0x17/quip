@@ -146,7 +146,7 @@ impl ExecutionConfig {
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         let policy = CompactionPolicy::for_capacity(context_tokens, u64::from(output_tokens))
             .map_err(|error| RuntimeError::State(error.to_string()))?;
-        Ok(Self {
+        let mut config = Self {
             provider,
             policy,
             request_options: RequestOptions {
@@ -169,7 +169,9 @@ impl ExecutionConfig {
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
-        })
+        };
+        config.refresh_chat_model_limits();
+        Ok(config)
     }
 
     /// Lower the configured ceiling to a matching capacity receipt in the
@@ -192,6 +194,7 @@ impl ExecutionConfig {
         self.request_options.max_output_tokens =
             Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
         self.capacity = capacity;
+        self.refresh_chat_model_limits();
     }
 
     fn validate(&self) -> Result<()> {
@@ -491,6 +494,9 @@ impl Supervisor {
             ClientAction::GetChatModels { session_id } => {
                 self.chat_models(session_id, None, control.ephemeral).await
             }
+            ClientAction::ListChatModels => Ok(ServerResult::ChatModelCatalog(
+                self.config.chat_model_catalog(),
+            )),
             ClientAction::SetChatModels(update) => {
                 self.chat_models(update.session_id, Some(update), control.ephemeral)
                     .await

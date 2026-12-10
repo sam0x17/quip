@@ -340,7 +340,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. })
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -752,6 +752,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::RunExtensionCommand(_)
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
+                    | ClientAction::ListChatModels
                     | ClientAction::AgentCommand(_)
             ) || (control.is_some()
                 && (matches!(
@@ -787,6 +788,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     Ok(ServerResult::ExtensionCommands(
                         ExtensionCommandList::default(),
                     ))
+                } else if matches!(request.action, ClientAction::ListChatModels) {
+                    // A journal-only daemon routes no models.
+                    Ok(ServerResult::ChatModelCatalog(ChatModelCatalog::default()))
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -1023,6 +1027,7 @@ fn dispatch(
         | ClientAction::RunExtensionCommand(_)
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
+        | ClientAction::ListChatModels
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_) => {
             return Err(quip_store::StoreError::Invalid(
