@@ -7,8 +7,11 @@
 //!
 //! A capacity probe takes the same lease and starts its engines in
 //! `<lease dir>/probe-<run>/generation-<id>`, so a probe engine never runs
-//! beside a production one. Production pruning only looks at the lease
-//! directory's own `generation-*` entries and never enters a probe directory.
+//! beside a production one. Pruning previous generations looks only at the
+//! lease directory's own `generation-*` entries and never enters a probe
+//! directory. A probe removes its directory when it ends; one that an
+//! interrupted probe left, or that a probe failed to remove, goes at the next
+//! probe or at the next production start, both of which hold the lease.
 
 use std::{
     fs::{self, DirBuilder, File},
@@ -133,7 +136,7 @@ impl ProbeGenerations {
     /// Remove the probe's directory, then release the engine lease.
     pub fn finish(mut self) -> io::Result<()> {
         let removed = self.remove();
-        // The lease outlives the removal even when it failed: the next probe
+        // The lease outlives the removal even when it failed. The next probe
         // or production start removes what is left under the same lease.
         drop(self.lease.take());
         removed
@@ -157,6 +160,20 @@ impl Drop for ProbeGenerations {
                 self.directory.display()
             );
         }
+    }
+}
+
+/// Remove the probe directories in `parent`, an engine lease directory, that
+/// an interrupted probe left or a probe failed to remove: they can hold a
+/// probe's SSD cache. Call only while the new production engine holds the
+/// lease, so no probe can be running. A failure is written to the service
+/// log and never fails the start.
+pub(crate) fn remove_leftover_probes(parent: &Path, engine: &str) {
+    for (path, error) in remove_probe_directories(parent) {
+        eprintln!(
+            "quip: could not remove the {engine} probe directory {}: {error}",
+            path.display()
+        );
     }
 }
 
@@ -495,6 +512,31 @@ mod tests {
         assert!(probe.claim_engine().is_err());
         drop(second);
         probe.finish().unwrap();
+    }
+
+    /// A production start removes probe directories left behind, and only
+    /// those, without following their links.
+    #[test]
+    fn a_production_start_removes_leftover_probe_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = private(&root.path().join("managed-omlx"));
+        let weights = private(&root.path().join("weights"));
+        fs::write(weights.join("model.gguf"), b"weights").unwrap();
+        let stale = private(&parent.join("probe-crashed"));
+        let stale_generation = generation(&stale, "generation-old", 0);
+        symlink(&weights, stale_generation.join("weights")).unwrap();
+        fs::create_dir(stale_generation.join("ssd-cache")).unwrap();
+        symlink(&weights, parent.join("probe-link")).unwrap();
+        let current = generation(&parent, "generation-current", 0);
+
+        remove_leftover_probes(&parent, "oMLX");
+        assert!(!stale.exists());
+        assert!(fs::symlink_metadata(parent.join("probe-link")).is_ok());
+        assert!(current.join("models.ini").exists());
+        assert!(weights.join("model.gguf").exists());
+        // Nothing to remove, or an unreadable directory, never fails.
+        remove_leftover_probes(&parent, "oMLX");
+        remove_leftover_probes(&root.path().join("missing"), "llama.cpp");
     }
 
     #[test]

@@ -173,8 +173,9 @@ impl ManagedOmlxPlan {
             }
         };
         // The healthy child holds the lease, so no other generation can
-        // belong to a running server.
+        // belong to a running server, and no probe can be running.
         generations::prune_previous(&root, &generation, PREVIOUS_GENERATIONS_KEPT, "oMLX");
+        generations::remove_leftover_probes(&root, "oMLX");
         // The child retains the inherited lease independently of this function.
         drop(process_lease);
         let admission = engine.admission();
@@ -702,6 +703,13 @@ mod tests {
         next.stop(true).await.unwrap();
         probe.finish().unwrap();
         assert!(!lease_directory.join("probe-run-7").exists());
+
+        // A production start removes a probe directory a crash left.
+        let stale = lease_directory.join("probe-crashed/generation-1/ssd-cache");
+        fs::create_dir_all(&stale).unwrap();
+        let (_, mut production) = plan.start(&paths).await.unwrap();
+        assert!(!lease_directory.join("probe-crashed").exists());
+        production.stop(true).await.unwrap();
     }
 
     /// A probe of two instances stages and starts both resident copies, as

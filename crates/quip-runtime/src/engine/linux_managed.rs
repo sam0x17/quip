@@ -211,8 +211,9 @@ impl ManagedLlamaPlan {
         .await
         .map_err(super::state_error)?;
         // The healthy router holds the lease, so no earlier router can still
-        // use an earlier generation.
+        // use an earlier generation, and no probe can be running.
         generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
+        generations::remove_leftover_probes(&lease_dir, "llama.cpp");
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.capacity = capacity;
         config.managed_inference = Some(ManagedInference::single(
@@ -589,6 +590,11 @@ mod tests {
             )
         };
 
+        // A probe directory a crash left goes at the next start.
+        let stale = paths.state.join("managed-llama/probe-crashed/generation-1");
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&stale)
+            .unwrap();
         assert_eq!(
             start().await,
             (
@@ -598,6 +604,7 @@ mod tests {
                 Some(32_768)
             )
         );
+        assert!(!stale.parent().unwrap().exists());
         measure(&plan, 184_320);
         assert_eq!(
             start().await,
