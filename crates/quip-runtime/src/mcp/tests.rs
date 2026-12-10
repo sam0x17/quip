@@ -1,5 +1,5 @@
 use super::*;
-use crate::Settings;
+use crate::{AuthReference, Settings};
 use quip_agent::bridge::StoredArtifacts;
 use quip_store::BlobStore;
 use quip_tools::native::{ObserverFuture, ProcessObserver, ToolLimits};
@@ -149,6 +149,14 @@ impl Fixture {
             unreachable!("the fixture configures stdio servers");
         };
         args.push("changed".into());
+        self.store.update(&snapshot.stamp, settings).unwrap();
+    }
+
+    /// Adds or replaces a server in the global settings.
+    fn configure(&self, name: &str, server: McpServerSettings) {
+        let snapshot = self.store.load().unwrap();
+        let mut settings = snapshot.settings;
+        settings.mcp.servers.insert(name.to_owned(), server);
         self.store.update(&snapshot.stamp, settings).unwrap();
     }
 
@@ -333,6 +341,66 @@ async fn a_failed_connect_stays_until_a_connect_succeeds_or_the_settings_change(
     fixture.servers.reap();
     assert!(turn.chat.health.lock().unwrap().is_empty());
     drop(turn);
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_connect_refused_before_a_session_opens_stays_while_a_turn_holds_the_chat() {
+    let mut fixture = Fixture::new(&[("notes", NOTES)]);
+    fixture.ready();
+    // An HTTP server whose bearer token variable is not in the chat's
+    // environment fails before it gets a slot.
+    fixture.configure(
+        "remote",
+        McpServerSettings::StreamableHttp {
+            enabled: true,
+            url: "http://127.0.0.1:9/mcp".into(),
+            auth: Some(AuthReference::Environment {
+                name: "QUIP_TEST_MISSING_TOKEN".into(),
+            }),
+        },
+    );
+    // Every connection permit is taken, so the notes server gets an empty
+    // slot.
+    let permits = fixture
+        .servers
+        .server_admission
+        .clone()
+        .try_acquire_many_owned(u32::try_from(MAX_OPEN_SERVERS).unwrap())
+        .unwrap();
+    let cancellation = Cancellation::new();
+    let turn = fixture.turn(SessionId::new());
+    assert!(turn.definitions(&cancellation).await.is_empty());
+    let limit = Some("MCP server connection limit reached".to_owned());
+    assert_eq!(fixture.status("notes").last_error, limit);
+    let credential = fixture.status("remote").last_error;
+    assert!(
+        credential
+            .as_ref()
+            .is_some_and(|error| error.contains("credential"))
+    );
+
+    // Time does not clear either failure while the turn holds the chat.
+    fixture.advance(IDLE_TIMEOUT * 2);
+    fixture.servers.reap();
+    assert_eq!(fixture.status("notes").last_error, limit);
+    assert_eq!(fixture.status("remote").last_error, credential);
+
+    // A successful connect clears the limit failure.
+    drop(permits);
+    assert_eq!(turn.definitions(&cancellation).await.len(), 1);
+    assert_eq!(fixture.status("notes").last_error, None);
+    assert_eq!(fixture.status("remote").last_error, credential);
+
+    // Once no turn holds the chat, the failure is forgotten the idle timeout
+    // after it was last seen.
+    fixture.advance(IDLE_TIMEOUT - Duration::from_secs(1));
+    drop(turn);
+    fixture.servers.reap();
+    assert_eq!(fixture.status("remote").last_error, credential);
+    fixture.advance(Duration::from_secs(1));
+    fixture.servers.reap();
+    assert_eq!(fixture.status("remote").last_error, None);
     fixture.servers.shutdown().await.unwrap();
 }
 

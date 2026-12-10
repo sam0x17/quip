@@ -5,9 +5,10 @@
 //! whose lock covers that server's discovery and calls only, so a slow server
 //! never delays another. A session closes when its settings change or it is
 //! disabled, after the idle timeout without use while no turn holds the chat,
-//! or when the daemon stops. A chat's status for a server lives while the
-//! server's slot does and for the idle timeout after; a failed connect stays
-//! in it until a successful connect or a settings change clears it.
+//! or when the daemon stops. A chat's status for a server lives while a turn
+//! holds the chat or the server's slot exists, and for the idle timeout after
+//! it was last observed. A failed connect stays in it until a successful
+//! connect or a settings change clears it.
 
 pub(crate) mod view;
 
@@ -304,8 +305,10 @@ impl McpServers {
     /// Closes sessions whose settings changed or that are disabled, and
     /// sessions unused for the idle timeout while no turn holds their chat.
     /// A session answering a request is checked again later. A chat's status
-    /// for a server is kept while the server's slot exists and for the idle
-    /// timeout after, unless the server's settings changed.
+    /// for a server is kept while a turn holds the chat or the server's slot
+    /// exists, and for the idle timeout after it was last observed, unless
+    /// the server's settings changed. A failure recorded before any session
+    /// opened is kept the same way.
     pub(crate) fn reap(&mut self) {
         if self
             .cleanup
@@ -340,7 +343,7 @@ impl McpServers {
             });
             health.retain(|name, status| {
                 settings.get(name) == Some(&status.settings)
-                    && (slots.contains_key(name) || !idle(status.observed))
+                    && (turn_running || slots.contains_key(name) || !idle(status.observed))
             });
             !health.is_empty() || !slots.is_empty() || Arc::strong_count(chat) > 1
         });
