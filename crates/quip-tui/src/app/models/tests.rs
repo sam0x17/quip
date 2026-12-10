@@ -64,10 +64,12 @@ fn the_effort_row_keeps_the_chat_level_for_an_older_daemon() {
 }
 
 /// A settings source that records each preference write and answers with
-/// `result`.
+/// `result` once `lock` reads `true`, as a write waits while another
+/// process holds the settings lock.
 struct Preferences {
     writes: std::sync::Mutex<Vec<(String, Option<String>)>>,
     result: Result<(), String>,
+    lock: tokio::sync::watch::Receiver<bool>,
 }
 
 impl crate::settings::Source for Preferences {
@@ -89,21 +91,35 @@ impl crate::settings::Source for Preferences {
             .unwrap()
             .push((path.to_owned(), value.map(str::to_owned)));
         let result = self.result.clone();
-        Box::pin(async move { result })
+        let mut lock = self.lock.clone();
+        Box::pin(async move {
+            let _ = lock.wait_for(|released| *released).await;
+            result
+        })
     }
 }
 
-/// An attached app whose settings writes go to a recording source.
-fn with_preferences(result: Result<(), String>) -> (App, std::sync::Arc<Preferences>) {
+/// An attached app whose settings writes go to a recording source. The
+/// writes wait until the returned sender sends `true` when `held`.
+fn with_preferences(
+    result: Result<(), String>,
+    held: bool,
+) -> (
+    App,
+    std::sync::Arc<Preferences>,
+    tokio::sync::watch::Sender<bool>,
+) {
     let mut app = attached();
+    let (release, lock) = tokio::sync::watch::channel(!held);
     let source = std::sync::Arc::new(Preferences {
         writes: Default::default(),
         result,
+        lock,
     });
     app.paths =
         Some(quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());
     app.settings_source = Some(source.clone());
-    (app, source)
+    (app, source, release)
 }
 
 /// Lets the spawned settings write finish and hands its result to the app.
@@ -115,6 +131,17 @@ async fn finish_write(app: &mut App, actions: &mpsc::Sender<Action>) {
         tokio::task::yield_now().await;
     }
     panic!("the settings write did not finish");
+}
+
+/// Takes the chat-model read the app sent after a saved default.
+fn sent_read(app: &App, messages: &mut mpsc::Receiver<Action>) {
+    let Ok(Action::ReadChatModels(session_id)) = messages.try_recv() else {
+        panic!("expected a chat model read");
+    };
+    assert_eq!(
+        Some(session_id),
+        app.session.as_ref().map(|session| session.id)
+    );
 }
 
 fn ctrl_s() -> KeyEvent {
@@ -161,12 +188,14 @@ fn the_thinking_selector_names_pi_keys_and_marks_the_saved_default() {
     }
 }
 
-/// Ctrl+S saves the selected level as `[thinking].default`, then sets the
-/// chat's level, as Pi's `setThinkingLevel(level, {persist: true})` does,
-/// and reports the default once the chat's receipt arrives.
+/// Ctrl+S sends the chat change at once, as Enter does, and writes
+/// `[thinking].default` beside it, as Pi's `setThinkingLevel(level,
+/// {persist: true})` sets the session's level and queues the write. Once
+/// both are in, the status reports the default and the app reads the
+/// chat's model state again, so the selector marks it.
 #[tokio::test]
-async fn ctrl_s_saves_the_default_level_then_sets_the_chat_level() {
-    let (mut app, source) = with_preferences(Ok(()));
+async fn ctrl_s_sets_the_chat_level_at_once_and_saves_the_default_beside_it() {
+    let (mut app, source, _release) = with_preferences(Ok(()), false);
     let mut state = model_state(&app);
     chat_model_update(&mut app, &state, None);
     let (actions, mut messages) = mpsc::channel(4);
@@ -177,24 +206,31 @@ async fn ctrl_s_saves_the_default_level_then_sets_the_chat_level() {
         *source.writes.lock().unwrap(),
         [("thinking.default".to_owned(), Some("xhigh".to_owned()))]
     );
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Xhigh));
     assert_eq!(app.status, "Saving default thinking level...");
     assert!(app.settings_pending());
+    // The selector closes on the receipt, as after Enter, and other model
+    // changes wait for it.
     assert!(app.models.modal.is_some());
-    assert!(messages.try_recv().is_err(), "the chat waits for the write");
-    // Nothing else changes the chat's model until the write lands.
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions);
     assert!(messages.try_recv().is_err());
 
-    finish_write(&mut app, &actions).await;
-    assert!(!app.settings_pending());
-    let change = sent_change(&mut messages);
-    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Xhigh));
+    // The receipt arrives before the write lands.
     state.preferences.thinking = Some(ReasoningLevel::Xhigh);
     state.display.thinking = "xhigh".into();
-    state.thinking_default = Some("xhigh".into());
     chat_model_update(&mut app, &state, Some(change));
     assert!(app.models.modal.is_none());
+    assert!(!app.models.saving);
+    assert_eq!(app.status, "Saving default thinking level...");
+
+    finish_write(&mut app, &actions).await;
+    assert!(!app.settings_pending());
+    assert_eq!(app.status, "Default thinking level: xhigh");
+    sent_read(&app, &mut messages);
+    state.thinking_default = Some("xhigh".into());
+    chat_model_update(&mut app, &state, None);
     assert_eq!(app.status, "Default thinking level: xhigh");
 
     // Reopening marks the saved level, and Enter only sets the chat's.
@@ -202,13 +238,64 @@ async fn ctrl_s_saves_the_default_level_then_sets_the_chat_level() {
     assert!(panel_text(&app, 110).contains("→ ✓ xhigh  Extra-high reasoning · default"));
     app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    state.preferences.revision = 5;
     let change = sent_change(&mut messages);
     assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::High));
     state.display.thinking = "high".into();
     chat_model_update(&mut app, &state, Some(change));
     assert_eq!(app.status, "Thinking level: high");
     assert_eq!(source.writes.lock().unwrap().len(), 1);
+    assert!(messages.try_recv().is_err());
+}
+
+/// A write that waits for the settings lock holds none of the chat's model
+/// controls: once the chat's receipt is in, Shift+Tab and another Ctrl+S
+/// work, each reports itself, and the queued writes still land.
+#[tokio::test]
+async fn a_held_default_write_leaves_the_chat_model_controls_free() {
+    let (mut app, source, release) = with_preferences(Ok(()), true);
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/thinking", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(ctrl_s(), &actions);
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Xhigh));
+    state.display.thinking = "xhigh".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Saving default thinking level...");
+    assert!(app.settings_pending());
+    assert!(!app.poll_settings(&actions), "the write is still held");
+
+    app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions);
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Off));
+    state.display.thinking = "off".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Thinking level: off");
+
+    // A second Ctrl+S replaces the first one's report.
+    app.command("/thinking", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(ctrl_s(), &actions);
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Low));
+    state.display.thinking = "low".into();
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Saving default thinking level...");
+
+    release.send(true).unwrap();
+    finish_write(&mut app, &actions).await;
+    assert_eq!(app.status, "Default thinking level: low");
+    sent_read(&app, &mut messages);
+    assert!(messages.try_recv().is_err());
+    assert_eq!(
+        *source.writes.lock().unwrap(),
+        [
+            ("thinking.default".to_owned(), Some("xhigh".to_owned())),
+            ("thinking.default".to_owned(), Some("low".to_owned())),
+        ]
+    );
 }
 
 /// A failed write still sets the chat's level, and the status says why the
@@ -216,7 +303,7 @@ async fn ctrl_s_saves_the_default_level_then_sets_the_chat_level() {
 #[tokio::test]
 async fn a_failed_default_write_still_sets_the_chat_level() {
     let reason = "settings changed since they were read; reload before updating";
-    let (with_source, _) = with_preferences(Err(reason.into()));
+    let (with_source, _, _release) = with_preferences(Err(reason.into()), false);
     for (mut app, reason) in [
         (with_source, reason),
         (attached(), "global settings are unavailable"),
@@ -227,9 +314,12 @@ async fn a_failed_default_write_still_sets_the_chat_level() {
         app.command("/thinking", &actions);
         app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
         app.key(ctrl_s(), &actions);
-        finish_write(&mut app, &actions).await;
         let change = sent_change(&mut messages);
         assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Low));
+        // The write fails before the receipt arrives.
+        finish_write(&mut app, &actions).await;
+        assert_eq!(app.status, "Saving default thinking level...");
+        assert!(messages.try_recv().is_err(), "nothing was saved to read");
         state.display.thinking = "low".into();
         chat_model_update(&mut app, &state, Some(change));
         assert_eq!(
@@ -239,43 +329,53 @@ async fn a_failed_default_write_still_sets_the_chat_level() {
     }
 }
 
-/// When the chat change is refused after the write, the next change
-/// reports only itself.
+/// A refused chat change reports itself whether the write then saves the
+/// default or fails, and the next change reports only itself.
 #[tokio::test]
 async fn a_refused_chat_change_after_ctrl_s_leaves_no_default_status_behind() {
-    let (mut app, _source) = with_preferences(Ok(()));
-    let mut state = model_state(&app);
-    chat_model_update(&mut app, &state, None);
-    let (actions, mut messages) = mpsc::channel(4);
-    app.command("/thinking", &actions);
-    app.key(ctrl_s(), &actions);
-    finish_write(&mut app, &actions).await;
-    let change = sent_change(&mut messages);
-    app.update(crate::network::Update::ChatModels {
-        session_id: state.session_id,
-        state: None,
-        change: Some(change),
-        error: Some("chat is unavailable".into()),
-    });
-    assert_eq!(app.status, "chat is unavailable");
-    assert!(!app.models.busy());
-    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    let change = sent_change(&mut messages);
-    state.preferences.revision = 6;
-    chat_model_update(&mut app, &state, Some(change));
-    assert_eq!(app.status, "Thinking level: high");
+    for written in [Ok(()), Err("disk full".to_owned())] {
+        let saved = written.is_ok();
+        let (mut app, _source, _release) = with_preferences(written, false);
+        let mut state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/thinking", &actions);
+        app.key(ctrl_s(), &actions);
+        let change = sent_change(&mut messages);
+        app.update(crate::network::Update::ChatModels {
+            session_id: state.session_id,
+            state: None,
+            change: Some(change),
+            error: Some("chat is unavailable".into()),
+        });
+        assert_eq!(app.status, "chat is unavailable");
+        assert!(!app.models.saving);
+        finish_write(&mut app, &actions).await;
+        assert_eq!(app.status, "chat is unavailable");
+        if saved {
+            sent_read(&app, &mut messages);
+        }
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let change = sent_change(&mut messages);
+        state.preferences.revision = 6;
+        chat_model_update(&mut app, &state, Some(change));
+        assert_eq!(app.status, "Thinking level: high");
+    }
 }
 
-/// Escape during the write closes the selector as it does during a save,
-/// and the chat change still follows the write.
+/// Escape before the receipt closes the selector as it does during a save,
+/// the change still applies, and a write that landed first is reported
+/// with the receipt.
 #[tokio::test]
-async fn escape_during_the_default_write_keeps_the_pending_change() {
-    let (mut app, _source) = with_preferences(Ok(()));
+async fn escape_before_the_receipt_keeps_the_ctrl_s_change() {
+    let (mut app, _source, _release) = with_preferences(Ok(()), false);
     let state = model_state(&app);
     chat_model_update(&mut app, &state, None);
     let (actions, mut messages) = mpsc::channel(4);
     app.command("/thinking", &actions);
     app.key(ctrl_s(), &actions);
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::High));
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     assert!(app.models.modal.is_none());
     assert_eq!(app.status, "Saving default thinking level...");
@@ -283,8 +383,8 @@ async fn escape_during_the_default_write_keeps_the_pending_change() {
     assert_eq!(app.status, "Waiting for the current command receipt.");
     assert!(messages.try_recv().is_err());
     finish_write(&mut app, &actions).await;
-    let change = sent_change(&mut messages);
-    assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::High));
+    sent_read(&app, &mut messages);
     chat_model_update(&mut app, &state, Some(change));
     assert_eq!(app.status, "Default thinking level: high");
+    assert!(!app.settings_pending());
 }
