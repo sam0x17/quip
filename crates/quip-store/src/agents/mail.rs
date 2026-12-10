@@ -293,7 +293,7 @@ pub(super) fn send(
         follow_up(c, policy, mail.to, now)?;
     }
     let context = AgentMailContext::new(mail.id, correlation_id, origin);
-    if delivery::ends_chatter(mail, origin) {
+    if delivery::ends_chatter(mail, origin, None) {
         delivery::reset_chatter(c, mail.from, mail.to)?;
     }
     let delivery = delivery::decide(c, limits, policy, mail, &context, now)?;

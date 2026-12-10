@@ -767,14 +767,16 @@ requests of the same run.
 
 Agents that only acknowledge each other cannot keep each other busy. Quip
 counts update-only turns on each parent/child edge: a turn, or a continuation
-of one, that began with mail from the other side, read only updates and status
-mail that no user wrote, and sent at most updates back. After four in a row, on
-either side, updates and status mail on that edge no longer start or continue a
-turn. The recipient reads them at its next turn for another reason, and the
-sender's `agent_send` result says why. A question, answer, redirect or result,
-a message the user writes, or a turn that does other work on the edge resets
-the count, and so does `quip agents SESSION_ID wake AGENT_ID`, or
-`/agents wake AGENT_ID` in the terminal.
+of one, that began with mail from the other side, read only updates that no
+user wrote and status mail about pauses and resumes by the user, and sent at
+most updates back. After four in a row, on either side, such mail on that edge
+no longer starts or continues a turn. The recipient reads it at its next turn
+for another reason, and the sender's `agent_send` result says why. A question,
+answer, redirect or result, a message the user writes, a report that the child
+completed, failed, was cancelled or was paused by Quip, or that mail will not
+be read, or a turn that does other work on the edge resets the count, and so
+does `quip agents SESSION_ID wake AGENT_ID`, or `/agents wake AGENT_ID` in the
+terminal.
 
 Turns that agent mail starts are rate limited per session: each starts at least
 2 seconds after the previous one settled, and at most 240 start in any hour. A
@@ -787,10 +789,12 @@ cancellation, a pause by the user or by Quip, and a resume by the user. A
 completion repeats up to 2 KiB of the child's summary, or names the `result`
 message it sent, and shows the `agent_result` call that returns the whole
 result. A child the user resumes also gets a note, which it reads in the turn
-that resumes it. Status mail wakes its recipient like any other message, so a
-parent hears that a child finished even when the child sent no mail, and a
-session woken because its children settled or its wait on a child ended reads
-the report instead of a generic instruction. Models cannot send status mail.
+that resumes it. Status mail wakes its recipient like any other message, and
+the limit on update-only turns holds back only reports of pauses and resumes
+by the user, so a parent hears that a child finished even when the child sent
+no mail, and a session woken because its children settled or its wait on a
+child ended reads the report instead of a generic instruction. Models cannot
+send status mail.
 It may exceed the recipient's limit on unread messages, 256 by default, by 64;
 past that, Quip drops the notice rather than fail the change it reports.
 

@@ -62,17 +62,35 @@ macro_rules! awaited {
     };
 }
 
+/// Mail `m` (with context `a`) counts toward update-only exchanges on its
+/// edge: an update, or a status that reports neither an outcome nor a stop,
+/// that the user did not write. A child's completion, failure or
+/// cancellation, a pause by Quip and mail that will not be read need their
+/// recipient's attention. See `delivery::chatter_kind`, which must agree.
+macro_rules! chatter_mail {
+    () => {
+        "json_extract(a.record, '$.origin') != 'user'
+         AND (json_extract(m.record, '$.mail.kind') = 'update'
+              OR (json_extract(m.record, '$.mail.kind') = 'status'
+                  AND coalesce(json_extract(a.record, '$.event.kind'), '')
+                      NOT IN ('completed','failed','cancelled','undelivered')
+                  AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
+                           AND coalesce(json_extract(a.record, '$.event.cause'), '') = 'system')))"
+    };
+}
+
 /// Mail `m` (with context `a`) starts or continues its recipient's turn by
-/// itself: any kind that is not quiet, except update and status mail that
-/// the user did not write on an edge whose update-only exchanges reached the
-/// limit given by the SQL parameter `$limit`. Such mail waits for the next
-/// turn that starts for another reason.
+/// itself: any kind that is not quiet, except mail that counts toward
+/// update-only exchanges on an edge whose exchanges reached the limit given
+/// by the SQL parameter `$limit`. Such mail waits for the next turn that
+/// starts for another reason.
 macro_rules! wakes {
     ($limit:literal) => {
         concat!(
             "coalesce(json_extract(a.record, '$.quiet'), 0) = 0
-             AND NOT (json_extract(m.record, '$.mail.kind') IN ('update','status')
-                      AND json_extract(a.record, '$.origin') != 'user'
+             AND NOT (",
+            chatter_mail!(),
+            "
                       AND EXISTS(SELECT 1 FROM agent_edges e
                                  WHERE ((e.parent_id = m.sender AND e.child_id = m.recipient)
                                         OR (e.parent_id = m.recipient AND e.child_id = m.sender))
@@ -721,8 +739,9 @@ fn update(
     Ok(child)
 }
 
-/// Let update and status mail on the edge between `id` and its parent start
-/// turns again after an exchange of update-only turns stopped them.
+/// Let updates and status mail about pauses and resumes on the edge between
+/// `id` and its parent start turns again after an exchange of update-only
+/// turns stopped them.
 fn wake(c: &Connection, actor: AgentActor, id: AgentId, now: TimestampMs) -> Result<AgentRecord> {
     if actor != AgentActor::User {
         return Err(StoreError::Invalid(

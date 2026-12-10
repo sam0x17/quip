@@ -690,3 +690,222 @@ fn upsert_replaces_the_turn_cause() {
     let origin = fixture.store.run_origin(first.run.id).unwrap().unwrap();
     assert_eq!((origin.started_at, origin.settled_at), (Some(8), None));
 }
+
+/// Stage all of `session`'s unread mail into the run of `lease`, as a model
+/// request does, and return it.
+fn stage(
+    fixture: &mut Fixture,
+    session: SessionId,
+    branch: BranchId,
+    lease: RunLease,
+) -> Vec<AgentInboxItem> {
+    let accepted = fixture.store.mailbox_cursor(session).unwrap().accepted;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: session,
+                through: accepted,
+            }),
+            11,
+        )
+        .unwrap();
+    let (cursor, items) = fixture.store.pending_agent_context(session, 64).unwrap();
+    let through = items.last().expect("unread mail").item.sequence;
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: session,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::AgentMail {
+                    items: items.clone(),
+                },
+                lease: Some(lease),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed: cursor.consumed,
+                    through,
+                }),
+            }),
+            11,
+        )
+        .unwrap();
+    items
+}
+
+/// Start the root's turn for its unread mail, read the mail and reply in
+/// text only, as a model that acknowledges a notice does. Return what the
+/// turn read.
+fn acknowledge(fixture: &mut Fixture, at: u64) -> Vec<AgentInboxItem> {
+    let (root, branch) = (fixture.root, fixture.branch);
+    let AgentClaim::Started(claim) = fixture
+        .store
+        .try_claim_agent_turn(root, "fixture-qwen", at)
+        .unwrap()
+    else {
+        panic!("expected the root's mail to start a turn");
+    };
+    let lease = claim.run.lease();
+    let read = stage(fixture, root, branch, lease);
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: root,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::Assistant, "Noted.")),
+                lease: Some(lease),
+                consume_mail: None,
+            }),
+            at,
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture.store.advance_input(lease, true, at).unwrap(),
+        InputAdvance::Finished(_)
+    ));
+    fixture.store.settle_agent_turn(claim.run.id, at).unwrap();
+    read
+}
+
+/// The update-only exchanges counted between the root and `child`.
+fn chatter(fixture: &Fixture, child: SessionId) -> u32 {
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .query_row(
+            "SELECT coalesce((SELECT chatter FROM agent_edges
+                              WHERE parent_id = ?1 AND child_id = ?2), 0)",
+            [fixture.root.to_string(), child.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn event(item: &AgentInboxItem) -> Option<&MailEvent> {
+    item.context
+        .as_ref()
+        .and_then(|context| context.event.as_ref())
+}
+
+/// Updates that the parent only acknowledges stop waking it, but the child's
+/// completion still does, though the child sent no mail about it, and it
+/// ends the exchange.
+#[test]
+fn a_finished_child_wakes_its_parent_after_updates_stop_waking_it() {
+    let mut fixture = Fixture::new();
+    fixture.store.set_mail_limits(MailLimits {
+        spacing_ms: 0,
+        ..MailLimits::default()
+    });
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    for round in 1..=4 {
+        update(&mut fixture, actor, child.id, &format!("Progress {round}."));
+        acknowledge(&mut fixture, 10 * round);
+    }
+    assert_eq!(chatter(&fixture, child.id), 4);
+    let held = update(&mut fixture, actor, child.id, "Progress 5.");
+    assert_eq!(delivery(&held).decision, DeliveryDecision::Queued);
+    assert!(!candidates(&fixture).contains(&root));
+
+    // The child ends its run with a final response and no mail.
+    let AgentActor::Session { lease, .. } = actor else {
+        unreachable!()
+    };
+    run_state(&mut fixture, lease, RunState::Completed);
+    let running = fixture.store.get_agent(child.id).unwrap();
+    let mut complete = change(&running, AgentState::Complete);
+    let AgentCommand::Update { reason, .. } = &mut complete.command else {
+        unreachable!()
+    };
+    *reason = Some("Found the value 42.".into());
+    fixture
+        .operation(AgentActor::Controller, &complete)
+        .unwrap();
+    assert_eq!(chatter(&fixture, child.id), 0);
+    assert!(candidates(&fixture).contains(&root));
+    let read = acknowledge(&mut fixture, 100);
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].item.mail.id, held.item.mail.id);
+    assert_eq!(
+        event(&read[1]),
+        Some(&MailEvent::Completed {
+            summary: "Found the value 42.".into(),
+            result_mail: None,
+        })
+    );
+}
+
+/// Past the limit, notices that the user paused or resumed a child wait like
+/// updates, but its failure, its cancellation or a pause by Quip wakes the
+/// parent.
+#[test]
+fn reports_that_need_the_parent_wake_it_past_the_limit() {
+    for (actor, state) in [
+        (AgentActor::Controller, AgentState::Failed),
+        (AgentActor::Controller, AgentState::Paused),
+        (AgentActor::User, AgentState::Cancelled),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.store.set_mail_limits(MailLimits {
+            spacing_ms: 0,
+            ..MailLimits::default()
+        });
+        let root = fixture.root;
+        let child = fixture.spawn(root);
+        let toggle = |fixture: &mut Fixture, state| {
+            let current = fixture.store.get_agent(child.id).unwrap();
+            fixture
+                .operation(AgentActor::User, &change(&current, state))
+                .unwrap();
+        };
+        for (round, toggled) in [
+            AgentState::Paused,
+            AgentState::Pending,
+            AgentState::Paused,
+            AgentState::Pending,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            toggle(&mut fixture, toggled);
+            acknowledge(&mut fixture, 10 * (round as u64 + 1));
+        }
+        assert_eq!(chatter(&fixture, child.id), 4);
+        for toggled in [AgentState::Paused, AgentState::Pending] {
+            toggle(&mut fixture, toggled);
+            assert!(!candidates(&fixture).contains(&root), "{toggled:?}");
+        }
+
+        let current = fixture.store.get_agent(child.id).unwrap();
+        fixture.operation(actor, &change(&current, state)).unwrap();
+        assert!(candidates(&fixture).contains(&root), "{state:?}");
+        let read = acknowledge(&mut fixture, 100);
+        let events = read.iter().map(event).collect::<Vec<_>>();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    Some(MailEvent::Paused {
+                        cause: PauseCause::User
+                    }),
+                    Some(MailEvent::Resumed { by_user: true }),
+                    Some(
+                        MailEvent::Failed { .. }
+                            | MailEvent::Cancelled { .. }
+                            | MailEvent::Paused {
+                                cause: PauseCause::System
+                            }
+                    ),
+                ]
+            ),
+            "{state:?}: {events:?}"
+        );
+    }
+}

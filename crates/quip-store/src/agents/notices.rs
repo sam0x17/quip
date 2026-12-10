@@ -55,6 +55,11 @@ pub(in crate::agents) fn send_status(
     // A session's notes to itself are read at its next turn for another
     // reason, such as the resume they report.
     context.quiet = event.quiet() || from == to;
+    // A report that needs attention ends update-only exchanges on its edge,
+    // as any other kind of message does.
+    if delivery::ends_chatter(&mail, context.origin, Some(&event)) {
+        delivery::reset_chatter(c, from, to)?;
+    }
     context.event = Some(event);
     mail::insert(c, &mail, context, None, increment(last_sequence(c)?)?, now)?;
     Ok(Some(id))

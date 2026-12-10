@@ -15,8 +15,8 @@ pub struct MailLimits {
     /// lifts the cap.
     pub hourly_cap: u32,
     /// Consecutive update-only steps on a parent/child edge, on either side,
-    /// after which update and status mail on that edge no longer starts or
-    /// continues a turn.
+    /// after which updates, and status mail about pauses and resumes, on that
+    /// edge no longer start or continue a turn.
     pub chatter_limit: u32,
     /// How far Quip's own status mail may exceed a recipient's limit on
     /// unread messages.
@@ -121,8 +121,8 @@ fn chatter(c: &Connection, a: SessionId, b: SessionId) -> Result<u32> {
     )?)
 }
 
-/// Any other kind of mail, user-origin mail, or an explicit wake on an edge
-/// ends its run of update-only steps.
+/// Any other kind of mail, user-origin mail, a status that needs attention,
+/// or an explicit wake on an edge ends its run of update-only steps.
 pub(in crate::agents) fn reset_chatter(c: &Connection, a: SessionId, b: SessionId) -> Result<()> {
     if let Some((parent, child)) = edge(c, a, b)? {
         c.execute(
@@ -133,15 +133,39 @@ pub(in crate::agents) fn reset_chatter(c: &Connection, a: SessionId, b: SessionI
     Ok(())
 }
 
-/// Whether `mail` counts toward update-only exchanges: an update or status
-/// that the user did not write.
-fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin) -> bool {
-    matches!(mail.kind, MailKind::Update | MailKind::Status) && origin != AgentMailOrigin::User
+/// Whether `mail`, with the status `event` it reports, counts toward
+/// update-only exchanges: an update, or a status that reports neither an
+/// outcome nor a stop, that the user did not write. A child's completion,
+/// failure or cancellation, a pause by Quip and mail that will not be read
+/// need their recipient's attention, so the limit never holds them back. See
+/// `chatter_mail!`, which must agree.
+fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEvent>) -> bool {
+    let attention = matches!(
+        event,
+        Some(
+            MailEvent::Completed { .. }
+                | MailEvent::Failed { .. }
+                | MailEvent::Cancelled { .. }
+                | MailEvent::Undelivered { .. }
+                | MailEvent::Paused {
+                    cause: PauseCause::System
+                }
+        )
+    );
+    match mail.kind {
+        MailKind::Update => origin != AgentMailOrigin::User,
+        MailKind::Status => origin != AgentMailOrigin::User && !attention,
+        _ => false,
+    }
 }
 
 /// Mail that resets update-only exchanges on its edge when it is accepted.
-pub(in crate::agents) fn ends_chatter(mail: &AgentMail, origin: AgentMailOrigin) -> bool {
-    !chatter_kind(mail, origin)
+pub(in crate::agents) fn ends_chatter(
+    mail: &AgentMail,
+    origin: AgentMailOrigin,
+    event: Option<&MailEvent>,
+) -> bool {
+    !chatter_kind(mail, origin, event)
 }
 
 /// Whether unread mail continues the session's run at a final boundary. See
@@ -171,8 +195,9 @@ pub(crate) fn continuing_mail(c: &Connection, limits: &MailLimits, id: SessionId
 
 /// Count the step of session `id` that ends at the head of `branch`: the
 /// nodes after the previous final response. A step that agent or status mail
-/// on one edge began, in which only update or status mail from that edge was
-/// read and the model sent at most update mail on it, is an update-only step
+/// on one edge began, in which only mail from that edge that counts toward
+/// update-only exchanges was read and the model sent at most update mail on
+/// it, is an update-only step
 /// on that edge. Any other step that touched an edge ends that edge's run of
 /// such steps. Counting the same step again, as a restarted executor does at
 /// its final boundary, changes nothing.
@@ -263,7 +288,11 @@ pub(crate) fn count_step(c: &Connection, id: SessionId, branch: &Branch) -> Resu
             .context
             .as_ref()
             .map_or(AgentMailOrigin::User, |context| context.origin);
-        only_updates &= chatter_kind(&item.item.mail, origin);
+        let event = item
+            .context
+            .as_ref()
+            .and_then(|context| context.event.as_ref());
+        only_updates &= chatter_kind(&item.item.mail, origin, event);
         peers.push(item.item.mail.from);
     }
     for arguments in &sends {
@@ -427,7 +456,8 @@ pub(in crate::agents) fn decide(
             }
         },
     }
-    if chatter_kind(mail, context.origin) && chatter(c, mail.from, mail.to)? >= limits.chatter_limit
+    if chatter_kind(mail, context.origin, context.event.as_ref())
+        && chatter(c, mail.from, mail.to)? >= limits.chatter_limit
     {
         return Ok(queued(format!(
             "You and {name} have exchanged {} update-only turns in a row, so updates no longer wake {name}; it reads this at its next turn. Send a question if you need a reply.",
@@ -455,5 +485,103 @@ fn capitalized(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scheduler's SQL and the step counter classify every kind of mail,
+    /// origin and status event alike.
+    #[test]
+    fn chatter_mail_agrees_with_chatter_kind() {
+        let connection = Connection::open_in_memory().unwrap();
+        let id = MailId::new();
+        let session = SessionId::new();
+        let events = [
+            None,
+            Some(MailEvent::Completed {
+                summary: "Done.".into(),
+                result_mail: None,
+            }),
+            Some(MailEvent::Failed {
+                reason: "Lost.".into(),
+            }),
+            Some(MailEvent::Cancelled {
+                reason: "Stopped.".into(),
+            }),
+            Some(MailEvent::Undelivered {
+                recipient: session,
+                mail: vec![id],
+                reason: "was cancelled".into(),
+            }),
+            Some(MailEvent::Resumed { by_user: true }),
+            Some(MailEvent::Reconciled {
+                tool: ToolInvocationId::new(),
+                name: "bash".into(),
+                succeeded: true,
+            }),
+        ]
+        .into_iter()
+        .chain(
+            [
+                PauseCause::User,
+                PauseCause::Parent,
+                PauseCause::Ancestor,
+                PauseCause::System,
+            ]
+            .map(|cause| Some(MailEvent::Paused { cause })),
+        );
+        let mut checked = 0;
+        for event in events {
+            for kind in [
+                MailKind::Update,
+                MailKind::Question,
+                MailKind::Answer,
+                MailKind::Redirect,
+                MailKind::Result,
+                MailKind::Status,
+            ] {
+                for origin in [
+                    AgentMailOrigin::User,
+                    AgentMailOrigin::Agent,
+                    AgentMailOrigin::System,
+                ] {
+                    let mail = AgentMail {
+                        id,
+                        from: session,
+                        to: session,
+                        reply_to: None,
+                        kind,
+                        body: "Body.".into(),
+                        attachments: Vec::new(),
+                    };
+                    let mut context = AgentMailContext::new(id, id, origin);
+                    context.event = event.clone();
+                    let sql: bool = connection
+                        .query_row(
+                            concat!(
+                                "SELECT coalesce((",
+                                chatter_mail!(),
+                                "), 0) FROM (SELECT ?1 AS record) AS m, (SELECT ?2 AS record) AS a"
+                            ),
+                            params![
+                                serde_json::json!({ "mail": &mail }).to_string(),
+                                json(&context).unwrap()
+                            ],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        sql,
+                        chatter_kind(&mail, origin, event.as_ref()),
+                        "{kind:?} {origin:?} {event:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 11 * 6 * 3);
     }
 }
