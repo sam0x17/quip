@@ -196,7 +196,9 @@ mode also accepts clicks. Choose **Save and apply changes** to save the draft.
 A draft that changes only the prompt, skills, agents, Lightpanda, appearance or
 update checks is saved without restarting the daemon; new turns use a saved
 prompt and skills. A daemon from before live settings still restarts to apply a
-prompt or skill change.
+prompt or skill change. When a daemon is listening but cannot be inspected,
+for example because it does not answer within two seconds, a prompt or skill
+change is saved and the panel reports that its application is pending.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.

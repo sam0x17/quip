@@ -2,8 +2,8 @@
 
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
-    ApplyClass, Client, CredentialMode, ExecutionSettings, RuntimePaths, Settings, SettingsError,
-    SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
+    ApplyClass, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths, Settings,
+    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
     engine::omlx::maximum_instances,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
@@ -143,8 +143,12 @@ impl Session for EditSession {
                 .and_then(|changes| changes.iter().map(|change| change.class).max());
             if let (Some(candidate), Some(slowest)) = (&settings, slowest)
                 && slowest < ApplyClass::DaemonStart
-                && (slowest < ApplyClass::NextTurn || self.daemon_reads_turn_settings().await)
             {
+                let reads_turn_settings = if slowest < ApplyClass::NextTurn {
+                    Ok(true)
+                } else {
+                    self.daemon_reads_turn_settings().await
+                };
                 let message = match (
                     slowest == ApplyClass::NextTurn,
                     candidate.auto_update != self.original.auto_update,
@@ -152,18 +156,27 @@ impl Session for EditSession {
                     candidate.appearance != self.original.appearance,
                     candidate.lightpanda != self.original.lightpanda,
                 ) {
-                    (true, ..) => "Settings saved. New turns use them.",
-                    (false, false, false, true, false) => "Appearance saved.",
-                    (false, false, false, false, true) => "Lightpanda setting saved.",
-                    (false, false, true, false, false) => "Agent settings saved.",
-                    _ => "Settings saved.",
+                    (true, ..) => "Settings saved. New turns use them.".to_owned(),
+                    (false, false, false, true, false) => "Appearance saved.".to_owned(),
+                    (false, false, false, false, true) => "Lightpanda setting saved.".to_owned(),
+                    (false, false, true, false, false) => "Agent settings saved.".to_owned(),
+                    _ => "Settings saved.".to_owned(),
                 };
-                control.begin_apply()?;
-                self.persist(settings).await?;
-                return Ok(Applied {
-                    message: message.into(),
-                    profile: None,
-                });
+                // A daemon that could not be inspected may predate live
+                // settings, so the save cannot say the prompt is in effect.
+                let message = match reads_turn_settings {
+                    Ok(true) => Some(message),
+                    Ok(false) => None,
+                    Err(error) => Some(format!("Settings saved. Application pending. {error}")),
+                };
+                if let Some(message) = message {
+                    control.begin_apply()?;
+                    self.persist(settings).await?;
+                    return Ok(Applied {
+                        message,
+                        profile: None,
+                    });
+                }
             }
             if self.original.execution.managed_model().is_some() {
                 return self.save_managed(settings, &control).await;
@@ -445,11 +458,29 @@ impl EditSession {
     }
 
     /// Whether a running daemon reads the prompt and skills at each turn. With
-    /// no daemon, the next one reads them when it starts.
-    async fn daemon_reads_turn_settings(&self) -> bool {
-        connect(&self.paths)
-            .await
-            .map_or(true, |(_, status)| status.settings.is_some())
+    /// no daemon listening, the next one reads them when it starts. Any other
+    /// failure, such as a timeout or a refused peer, is an error: the daemon
+    /// may predate live settings.
+    async fn daemon_reads_turn_settings(&self) -> Result<bool, String> {
+        let inspected = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut client = match Client::connect(&self.paths).await {
+                Ok(client) => client,
+                Err(RuntimeError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            lifecycle_status(&mut client).await.map(Some)
+        })
+        .await
+        .map_err(|_| "Daemon connection timed out.".to_owned())?
+        .map_err(|error| error.to_string())?;
+        Ok(inspected.is_none_or(|status| status.settings.is_some()))
     }
 }
 
@@ -909,6 +940,47 @@ mod tests {
             "Use the project style."
         );
         daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_prompt_save_is_pending_when_the_daemon_does_not_answer() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+
+        // A socket left by a daemon that exited refuses connections, so no
+        // daemon is listening and the next one reads the prompt.
+        drop(std::os::unix::net::UnixListener::bind(paths.socket()).unwrap());
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        edit.draft.system_prompt = "First prompt.".into();
+        assert_eq!(
+            edit.session.save(Some(edit.draft)).await.unwrap().message,
+            "Settings saved. New turns use them."
+        );
+
+        // A daemon that accepts and never replies may predate live settings.
+        std::fs::remove_file(paths.socket()).unwrap();
+        let listener = tokio::net::UnixListener::bind(paths.socket()).unwrap();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        edit.draft.system_prompt = "Second prompt.".into();
+        assert_eq!(
+            edit.session.save(Some(edit.draft)).await.unwrap().message,
+            "Settings saved. Application pending. Daemon connection timed out."
+        );
+        assert_eq!(
+            store.load().unwrap().settings.system_prompt,
+            "Second prompt."
+        );
+        silent.abort();
     }
 
     #[cfg(any(
