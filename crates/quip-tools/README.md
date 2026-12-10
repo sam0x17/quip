@@ -230,6 +230,23 @@ running session blocks while it reaps; async owners call `shutdown` or move
 The extension process is not a sandbox. It runs with the user's permissions,
 so only configure executables you trust.
 
+## Launch checks
+
+With `native`, `native::launch_check` lets a caller refuse to start a process
+whose files changed after the user approved them. `digest_file` resolves a path
+to its canonical file, which must be a regular file within the given size, and
+records its SHA-256, size, device, inode, and modification and status-change
+times as a `FileIdentity`. `verify` checks a list of identities, the
+executable's first and then those of files its arguments name. A file whose
+status is unchanged passes after one `open` and `fstat`; any other file is read
+again and passes only with the same content. The final path component is never
+followed, so a symlink put in place of a file fails even when it leads to the
+same bytes. Filesystems with coarse timestamps can leave a file's status
+unchanged across a rewrite, so a file whose status changed less than two
+seconds before it was hashed is read again at every check. The check cannot
+stop a file from being replaced between the check and the spawn, and it does
+not cover code the process loads later, such as modules or packages.
+
 ## Skills
 
 The `skills` feature is included by `native` and can also be enabled on its own.
