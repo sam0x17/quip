@@ -1710,12 +1710,13 @@ impl App {
                 self.request_chat_model(actions, models::Request::Scope);
             }
             "/scoped-models" => self.status = "Usage: /scoped-models".into(),
-            "/appearance" | "/pi-settings" => {
+            "/appearance" => {
                 self.open_settings();
                 if let Some(modal) = &mut self.settings {
                     modal.open_appearance();
                 }
             }
+            "/pi-settings" => self.open_pi_settings(),
             "/compact" => {
                 if !self.start_compaction(argument, actions) {
                     return false;

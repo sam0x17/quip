@@ -42,6 +42,11 @@ const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)"
 pub(super) enum Effect {
     Stay,
     Close,
+    /// Close the panel and open `/pi-settings`. `discarded` is set when the
+    /// panel had unsaved changes.
+    PiSettings {
+        discarded: bool,
+    },
 }
 
 /// The rows of the main page, in order. Code finds a row by what it is,
@@ -67,10 +72,11 @@ enum MainRow {
     Extensions,
     AutoUpdate,
     Save,
+    PiSettings,
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 20] = [
+const MAIN_ROWS: [MainRow; 21] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::IdleUnload,
@@ -90,6 +96,7 @@ const MAIN_ROWS: [MainRow; 20] = [
     MainRow::Extensions,
     MainRow::AutoUpdate,
     MainRow::Save,
+    MainRow::PiSettings,
     MainRow::Close,
 ];
 
@@ -467,6 +474,11 @@ impl Modal {
                 MainRow::McpServers => self.show(Mode::Info(info::Page::McpServers)),
                 MainRow::Extensions => self.show(Mode::Info(info::Page::Extensions)),
                 MainRow::Save => self.save(),
+                MainRow::PiSettings => {
+                    return Effect::PiSettings {
+                        discarded: self.original != self.draft,
+                    };
+                }
                 MainRow::Close => return Effect::Close,
                 // Checkboxes change above.
                 MainRow::SkillDiscovery
@@ -820,6 +832,7 @@ impl Modal {
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
             MainRow::Save if dirty => "Save and apply changes".into(),
             MainRow::Save => "Apply saved settings / reload resources".into(),
+            MainRow::PiSettings => "Pi appearance and session preferences".into(),
             MainRow::Close if dirty => "Discard changes and close".into(),
             MainRow::Close => "Close".into(),
         }
@@ -1217,6 +1230,22 @@ impl super::App {
         match effect {
             Effect::Stay => {}
             Effect::Close => self.settings = None,
+            Effect::PiSettings { discarded } => {
+                self.settings = None;
+                if discarded {
+                    self.notice("Unsaved Quip changes were discarded.".into());
+                }
+                self.open_pi_settings();
+            }
+        }
+    }
+
+    /// `/pi-settings`, which `/settings` hands over to. Until Pi's settings
+    /// list lands, it opens the appearance settings, as `/appearance` does.
+    pub(super) fn open_pi_settings(&mut self) {
+        self.open_settings();
+        if let Some(modal) = &mut self.settings {
+            modal.open_appearance();
         }
     }
 }
@@ -1768,6 +1797,7 @@ mod tests {
                 "Extensions: 0 of 0 enabled",
                 "[ ]  Automatic Quip updates",
                 "Apply saved settings / reload resources",
+                "Pi appearance and session preferences",
                 "Close",
             ]
         );
@@ -2066,6 +2096,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_hand_over_row_reports_whether_changes_are_discarded() {
+        let (host, mut modal) = fixture(false);
+        let row = MainRow::PiSettings.index();
+        for _ in 0..row {
+            modal.key(key(KeyCode::Down));
+        }
+        assert_eq!(
+            modal.key(key(KeyCode::Enter)),
+            Effect::PiSettings { discarded: false }
+        );
+        modal.draft.codex_skills = false;
+        assert_eq!(
+            modal.key(key(KeyCode::Enter)),
+            Effect::PiSettings { discarded: true }
+        );
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
     struct Answering(Option<DisplayProfile>);
 
     impl Source for Answering {
@@ -2112,6 +2161,39 @@ mod tests {
                 modal.context_page().context[0].starts_with(&format!("Effective limit {limit}")),
                 "{:?}",
                 modal.context_page().context
+            );
+        }
+    }
+
+    /// The hand-over row closes the panel, says when unsaved changes were
+    /// discarded, and opens `/pi-settings`.
+    #[tokio::test]
+    async fn the_hand_over_closes_the_panel_and_opens_pi_settings() {
+        let mut app = crate::app::tests::attached();
+        let (host, _) = fixture(false);
+        app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
+        app.settings_source = Some(Arc::new(host));
+        for discarded in [false, true] {
+            let mut modal = test_modal();
+            if discarded {
+                modal.draft.codex_skills = false;
+            }
+            app.settings = Some(modal);
+            app.settings_effect(Effect::PiSettings { discarded });
+            let modal = app.settings.as_ref().expect("/pi-settings opens a panel");
+            assert!(matches!(modal.mode, Mode::Appearance));
+            assert!(modal.draft == modal.original);
+            let text = app
+                .transcript
+                .rows(100)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                text.matches("Unsaved Quip changes were discarded.").count(),
+                usize::from(discarded),
+                "{text}"
             );
         }
     }
