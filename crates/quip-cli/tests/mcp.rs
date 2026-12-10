@@ -78,6 +78,11 @@ auth = { kind = "environment", name = "FIXTURE_TOKEN" }
         .await
         .unwrap();
     assert!(!unknown.status.success());
+    assert!(unknown.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&unknown.stderr),
+        "quip: unknown MCP server\n"
+    );
     assert_eq!(
         output(root.path(), &["disable", "remote"]).await["settings_revision"],
         2
