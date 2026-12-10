@@ -257,6 +257,10 @@ after the approval fails even when that file holds the same bytes. A file whose
 status is unchanged then passes after one `open` and `fstat`; any other file is
 read again and passes only with the same content. The canonical path's final
 component is never followed, so a symlink put in place of the file fails too.
+These failures read `executable changed since it was trusted` or `referenced
+file <path> changed since it was trusted`. A path that cannot be resolved,
+opened or read for another reason, such as a denied permission, too many open
+files or an I/O error, fails as `cannot read <path>: <reason>` instead.
 Filesystems with coarse timestamps can leave a file's status unchanged across a
 rewrite, so a file whose status changed less than two seconds before it was
 hashed is read again at every check. The check cannot stop a file from being

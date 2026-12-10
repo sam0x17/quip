@@ -285,6 +285,81 @@ fn a_path_whose_symlink_now_leads_elsewhere_fails() {
     );
 }
 
+/// Sets a path's permission bits.
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_unreadable_rather_than_changed() {
+    if rustix::process::geteuid().is_root() {
+        // Permission bits do not stop the superuser.
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    let path = root.join("bin/server.sh");
+    fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    let launch = settled(&path);
+
+    // The file itself cannot be opened.
+    chmod(&path, 0o000);
+    let error = verify(slice::from_ref(&launch)).unwrap_err();
+    chmod(&path, 0o755);
+    assert_eq!(
+        error,
+        LaunchCheckError::Unreadable {
+            path: path.clone(),
+            kind: io::ErrorKind::PermissionDenied
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        format!("cannot read {}: permission denied", path.display())
+    );
+
+    // A directory on the way cannot be searched.
+    chmod(&root.join("bin"), 0o000);
+    let error = verify(slice::from_ref(&launch)).unwrap_err();
+    chmod(&root.join("bin"), 0o755);
+    assert_eq!(
+        error,
+        LaunchCheckError::Unreadable {
+            path: path.clone(),
+            kind: io::ErrorKind::PermissionDenied
+        }
+    );
+
+    // Reading the file again fails.
+    let mut racy = launch.clone();
+    racy.identity.racy = true;
+    let failure = || io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error());
+    assert_eq!(
+        verify_with(slice::from_ref(&racy), |_, _| Err(failure())),
+        Err(LaunchCheckError::Unreadable {
+            path: path.clone(),
+            kind: failure().kind()
+        })
+    );
+    assert_eq!(verify(slice::from_ref(&launch)), Ok(()));
+}
+
+#[test]
+fn a_socket_in_place_of_the_file_is_a_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap().join("server");
+    fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    let launch = settled(&path);
+    fs::remove_file(&path).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert_eq!(
+        verify(slice::from_ref(&launch)),
+        Err(LaunchCheckError::ExecutableChanged)
+    );
+}
+
 #[test]
 fn an_error_names_the_executable_or_the_referenced_file_that_changed() {
     let directory = tempfile::tempdir().unwrap();

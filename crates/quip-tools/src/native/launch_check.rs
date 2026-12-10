@@ -159,7 +159,9 @@ pub fn digest_file(path: &Path, max: u64) -> Result<FileIdentity, LaunchCheckErr
 /// executable and the others are files its arguments name; the order only
 /// decides which error a mismatch returns. A path whose symlinks now lead
 /// elsewhere, a missing file, a symlink in place of the file, another file
-/// type or other content fails the check.
+/// type or other content fails as a change. A path that cannot be resolved,
+/// opened or read for another reason fails as
+/// [`LaunchCheckError::Unreadable`].
 pub fn verify(files: &[LaunchFile]) -> Result<(), LaunchCheckError> {
     verify_with(files, hash)
 }
@@ -201,7 +203,7 @@ fn verify_with(
     mut rehash: impl FnMut(&File, u64) -> io::Result<Option<[u8; 32]>>,
 ) -> Result<(), LaunchCheckError> {
     for (index, file) in files.iter().enumerate() {
-        if !matches(file, &mut rehash) {
+        if !matches(file, &mut rehash)? {
             return Err(if index == 0 {
                 LaunchCheckError::ExecutableChanged
             } else {
@@ -212,25 +214,37 @@ fn verify_with(
     Ok(())
 }
 
+/// Whether the launch file still leads to the file its identity describes.
+/// A failure that says nothing about the file, such as a denied permission,
+/// too many open files or an I/O error, is `Unreadable` rather than a change.
 fn matches(
     launch: &LaunchFile,
     rehash: &mut impl FnMut(&File, u64) -> io::Result<Option<[u8; 32]>>,
-) -> bool {
+) -> Result<bool, LaunchCheckError> {
     let identity = &launch.identity;
+    let unreadable = |path: &Path, error: io::Error| LaunchCheckError::Unreadable {
+        path: path.to_path_buf(),
+        kind: error.kind(),
+    };
     // A symlink on the way, or the path itself, can be pointed at another
     // file after the approval, so the path must still lead to the file that
     // was hashed. The open below then refuses a symlink put in its place.
-    if fs::canonicalize(&launch.path).ok().as_deref() != Some(identity.path.as_path()) {
-        return false;
+    match fs::canonicalize(&launch.path) {
+        Ok(path) if path == identity.path => {}
+        Ok(_) => return Ok(false),
+        Err(error) if gone(&error) => return Ok(false),
+        Err(error) => return Err(unreadable(&launch.path, error)),
     }
-    let Ok(file) = open(&identity.path) else {
-        return false;
+    let file = match open(&identity.path) {
+        Ok(file) => file,
+        Err(error) if gone(&error) => return Ok(false),
+        Err(error) => return Err(unreadable(&identity.path, error)),
     };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| unreadable(&identity.path, error))?;
     if !metadata.is_file() || metadata.len() != identity.size {
-        return false;
+        return Ok(false);
     }
     let recorded = (
         identity.dev,
@@ -242,9 +256,22 @@ fn matches(
     // Any write changes the status change time, so an unchanged status proves
     // unchanged content unless the identity was taken inside the racy window.
     if !identity.racy && status(&metadata) == recorded {
-        return true;
+        return Ok(true);
     }
-    matches!(rehash(&file, identity.size), Ok(Some(sha256)) if sha256 == identity.sha256)
+    rehash(&file, identity.size)
+        .map(|sha256| sha256 == Some(identity.sha256))
+        .map_err(|error| unreadable(&identity.path, error))
+}
+
+/// Whether resolving or opening a path failed because the file is no longer
+/// there as a regular file: it is missing, a directory on the way is not one,
+/// a symlink stands in its place, or it is now a socket or a device.
+fn gone(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    matches!(
+        Errno::from_io_error(error),
+        Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NXIO | Errno::OPNOTSUPP)
+    )
 }
 
 /// Opens without following a final symlink and without waiting on a FIFO.
