@@ -1660,13 +1660,8 @@ fn size_images(entry: &mut Entry, sizes: &HashMap<String, Option<ImageDimensions
 /// answer run.
 fn turn_label(rows: &mut Rows, text: &str, width: u16) {
     rows.push(Line::raw(""));
-    rows.padded(
-        &fragment(text),
-        width,
-        crate::palette::role("accent"),
-        Style::default(),
-        true,
-    );
+    let accent = rows.theme.accent;
+    rows.padded(&fragment(text), width, accent, Style::default(), true);
 }
 
 fn fragment(text: &str) -> String {
@@ -3058,11 +3053,14 @@ mod tests {
             );
             let mut transcript = Transcript::new();
             transcript.append(&node(NodePayload::Message(skill)));
-            transcript.append(&node(NodePayload::AgentMail {
-                items: Vec::new(),
-                framing: None,
-                envelope: None,
-            }));
+            transcript.append(&node(named_mail(
+                (SessionId::new(), "Builder"),
+                SessionId::new(),
+                MailKind::Update,
+                "Mailbody with `mailcode`.",
+                None,
+                None,
+            )));
             transcript.append(&node(NodePayload::CustomMessage {
                 kind: "note".into(),
                 content: vec![ContentBlock::text(
@@ -3090,6 +3088,15 @@ mod tests {
             assert_eq!(cell("[skill]"), card(bold("customMessageLabel")));
             assert_eq!(cell("fix-slop"), card(text));
             assert_eq!(cell("Agent activity"), card(bold("customMessageLabel")));
+            // Each mail's title is a card label, and its body is card Markdown.
+            assert_eq!(
+                cell("Agent update from Builder"),
+                card(bold("customMessageLabel"))
+            );
+            assert_eq!(cell("Mailbody"), card(text));
+            assert_eq!(cell("mailcode"), card(role("mdCode")));
+            // The label of a turn that mail started stays outside the card, in the accent.
+            assert_eq!(cell("Woken by mail from Builder"), role("accent"));
             assert_eq!(cell("[note]"), card(bold("customMessageLabel")));
             assert_eq!(
                 cell("Masthead"),
