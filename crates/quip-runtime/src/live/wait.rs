@@ -113,11 +113,13 @@ pub(crate) async fn wait_events(
 /// Whether `snapshot` only grew the stream the client follows while it
 /// generates. Only the executor's `generation()` enters
 /// [`TurnPhase::Generating`], and it always begins a new stream. The client
-/// learned of the stream after it began, and the executor commits nothing
-/// while it generates, so the wait's first read holds every commit such
-/// growth follows. The executor publishes every other phase in the stream it
-/// was generating, after commits: the stream's message and the tool's start,
-/// a tool's result, compaction, the run's end.
+/// learned of the stream from an answer that held every commit before the
+/// stream began. A generating snapshot holds only the stream's own output,
+/// which comes before the stream's message, so it runs ahead of no commit,
+/// even when a run that fails after committing that message publishes it
+/// once more. The executor publishes every other phase in the stream it was
+/// generating after commits: the stream's message and the tool's start, a
+/// tool's result, compaction, the run's end.
 fn only_growth(snapshot: &TurnPreview, watch: &PreviewWatch) -> bool {
     snapshot.phase == TurnPhase::Generating
         && watch
