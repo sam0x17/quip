@@ -281,6 +281,9 @@ auth = { kind = "file", path = "/absolute/path/to/private-bearer-token" }
 HTTP bearer credentials can come from a private file or a variable in the
 chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
+A turn opens it when it collects tool definitions. Requests to different
+servers in the same chat do not wait for each other, so a slow tool call holds
+up only its own server.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last

@@ -1,0 +1,226 @@
+use super::*;
+use crate::Settings;
+use quip_agent::bridge::StoredArtifacts;
+use quip_store::BlobStore;
+use quip_tools::native::{ObserverFuture, ProcessObserver, ToolLimits};
+use quip_types::{AgentPermissions, ContentBlock, ProcessIdentity, RunId};
+use serde_json::json;
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+/// A server with one tool. It exits at once unless `ready` exists in its
+/// working directory, and appends its process ID to `starts` when it runs.
+const NOTES: &str = r#"
+test -f ready || exit 3
+printf '%s\n' "$$" >> starts
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+      *'"method":"tools/call"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"saved"}]}}\n' "$id";;
+    esac
+done
+"#;
+
+/// A server whose one tool answers only after `release` exists. It creates
+/// `slow-started` when a call arrives.
+const SLOW: &str = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"slow","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"wait","inputSchema":{"type":"object"}}]}}\n' "$id";;
+      *'"method":"tools/call"'*)
+        : > slow-started
+        while ! test -f release; do /bin/sleep 0.02; done
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"released"}]}}\n' "$id";;
+    esac
+done
+"#;
+
+struct Processes;
+
+impl ProcessObserver for Processes {
+    fn spawned(&self, _: ProcessIdentity) -> ObserverFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    store: SettingsStore,
+    servers: McpServers,
+}
+
+impl Fixture {
+    fn new(servers: &[(&str, &str)]) -> Self {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        for path in [&paths.state, &paths.config] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let mut settings = Settings::default();
+        settings.agents.permissions = AgentPermissions::FULL;
+        for (name, script) in servers {
+            settings.mcp.servers.insert(
+                (*name).to_owned(),
+                McpServerSettings::Stdio {
+                    enabled: true,
+                    executable: "/bin/sh".into(),
+                    cwd: root.path().to_owned(),
+                    args: vec!["-c".into(), (*script).to_owned()],
+                    inherit_environment: None,
+                },
+            );
+        }
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(settings).unwrap();
+        Self {
+            servers: McpServers::new(&paths, true).unwrap(),
+            root,
+            store,
+        }
+    }
+
+    fn turn(&mut self, session: SessionId) -> TurnTools {
+        let environment = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        self.servers
+            .turn(session, lease, &environment, false)
+            .unwrap()
+    }
+
+    fn settings(&self, name: &str) -> McpServerSettings {
+        self.store.load().unwrap().settings.mcp.servers[name].clone()
+    }
+
+    fn marker(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn ready(&self) {
+        fs::write(self.marker("ready"), "").unwrap();
+    }
+
+    fn context(&self) -> ToolContext {
+        ToolContext {
+            cwd: self.root.path().to_owned(),
+            shell: "/bin/sh".into(),
+            exec_helper: "/bin/false".into(),
+            environment: Vec::new(),
+            limits: ToolLimits::default(),
+            artifacts: Arc::new(StoredArtifacts(Arc::new(
+                BlobStore::open(self.root.path().join("blobs")).unwrap(),
+            ))),
+            process_observer: Arc::new(Processes),
+        }
+    }
+}
+
+fn text(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_for(path: &Path) {
+    timeout(Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_call_delays_neither_discovery_nor_calls_of_another_server() {
+    let mut fixture = Fixture::new(&[("notes", NOTES), ("slow", SLOW)]);
+    fixture.ready();
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let first = Arc::new(fixture.turn(session));
+    let names: Vec<_> = first
+        .definitions(&cancellation)
+        .await
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(names, ["mcp__notes__write_note", "mcp__slow__wait"]);
+    let call = tokio::spawn({
+        let first = first.clone();
+        let context = fixture.context();
+        async move {
+            first
+                .call(
+                    "mcp__slow__wait",
+                    &json!({}),
+                    &context,
+                    &Cancellation::new(),
+                )
+                .await
+        }
+    });
+    wait_for(&fixture.marker("slow-started")).await;
+
+    // While the slow call holds its server, another run in the same chat
+    // discovers and calls the other server without waiting for it.
+    let second = fixture.turn(session);
+    let notes = fixture.settings("notes");
+    let tools = timeout(
+        Duration::from_secs(2),
+        second.server_definitions("notes", &notes, &cancellation),
+    )
+    .await
+    .expect("discovery waited for another server's call")
+    .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "mcp__notes__write_note");
+    let saved = timeout(
+        Duration::from_secs(2),
+        second.call(
+            "mcp__notes__write_note",
+            &json!({}),
+            &fixture.context(),
+            &cancellation,
+        ),
+    )
+    .await
+    .expect("a call waited for another server's call")
+    .unwrap();
+    assert_eq!(text(&saved), "saved");
+    assert!(!call.is_finished());
+
+    fs::write(fixture.marker("release"), "").unwrap();
+    let released = timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(text(&released), "released");
+    drop((first, second));
+    fixture.servers.shutdown().await.unwrap();
+}
