@@ -1,7 +1,8 @@
 // Regenerates pi-thinking-clamp.json from an installed Pi 1.8 package:
 //   HOME="$(mktemp -d)" node pi-thinking-clamp.mjs <pi-coding-agent directory> > pi-thinking-clamp.json
-// Each case is a synthetic model offering a subset of Quip's levels (off, low,
-// high, xhigh); Pi's other levels are disabled through `thinkingLevelMap`.
+// Each case is a synthetic model offering a subset of Pi's seven levels, which
+// covers every subset of Quip's (off, low, high, xhigh) and of an external
+// model's efforts; the other levels are disabled through `thinkingLevelMap`.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,10 +14,9 @@ const source = join(ai, "dist/models.js");
 const { clampThinkingLevel, getSupportedThinkingLevels } = await import(pathToFileURL(source).href);
 
 const pi = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const quip = ["off", "low", "high", "xhigh"];
 const cases = [];
-for (let mask = 0; mask < 1 << quip.length; mask++) {
-  const levels = quip.filter((_, index) => mask & (1 << index));
+for (let mask = 0; mask < 1 << pi.length; mask++) {
+  const levels = pi.filter((_, index) => mask & (1 << index));
   const thinkingLevelMap = Object.fromEntries(pi.map((level) => [level, levels.includes(level) ? level : null]));
   const model = { id: "synthetic", provider: "synthetic", reasoning: true, thinkingLevelMap };
   const supported = getSupportedThinkingLevels(model);

@@ -83,16 +83,28 @@ fn reasoning(level: &str) -> ReasoningLevel {
     serde_json::from_value(serde_json::Value::String(level.into())).unwrap()
 }
 
-#[test]
-fn thinking_levels_clamp_upward_first_then_downward_as_pi_does() {
+fn clamp_fixture() -> ClampFixture {
     let fixture: ClampFixture =
         serde_json::from_str(include_str!("fixtures/pi-thinking-clamp.json")).unwrap();
     assert_eq!(fixture.source.version, "1.8.0");
-    // Every subset of Quip's four levels, and Pi's model without reasoning.
-    assert_eq!(fixture.cases.len(), 7 * 17);
-    for case in &fixture.cases {
-        let offered: Vec<ReasoningLevel> =
-            case.levels.iter().map(|level| reasoning(level)).collect();
+    // Every subset of Pi's seven levels, and Pi's model without reasoning.
+    assert_eq!(fixture.cases.len(), 7 * ((1 << 7) + 1));
+    fixture
+}
+
+#[test]
+fn thinking_levels_clamp_upward_first_then_downward_as_pi_does() {
+    let mut checked = 0;
+    for case in &clamp_fixture().cases {
+        let Some(offered) = case
+            .levels
+            .iter()
+            .map(|level| PiThinkingLevel::parse(level).unwrap().reasoning())
+            .collect::<Option<Vec<ReasoningLevel>>>()
+        else {
+            // Quip's levels never include minimal, medium or max.
+            continue;
+        };
         let requested = PiThinkingLevel::parse(&case.requested).unwrap();
         // Pi answers "off" for a model with no levels at all; such a Quip
         // model has no thinking setting.
@@ -104,7 +116,53 @@ fn thinking_levels_clamp_upward_first_then_downward_as_pi_does() {
             case.requested,
             case.levels
         );
+        checked += 1;
     }
+    // Every subset of Quip's four levels, and the model without reasoning.
+    assert_eq!(checked, 7 * ((1 << 4) + 1));
+}
+
+/// An external model's efforts can be any of Pi's levels, so the clamp over
+/// arbitrary settings is checked against every subset.
+#[test]
+fn settings_named_by_pi_levels_clamp_as_pi_does() {
+    for case in &clamp_fixture().cases {
+        // Settings that stand for no Pi level are skipped wherever they sit.
+        let offered: Vec<(&str, Option<PiThinkingLevel>)> = case
+            .levels
+            .iter()
+            .flat_map(|level| {
+                [
+                    ("unnamed", None),
+                    (level.as_str(), Some(PiThinkingLevel::parse(level).unwrap())),
+                ]
+            })
+            .collect();
+        let requested = PiThinkingLevel::parse(&case.requested).unwrap();
+        let expected = (!case.levels.is_empty()).then_some(case.clamped.as_str());
+        assert_eq!(
+            requested
+                .clamp_by(&offered, |setting| setting.1)
+                .map(|setting| setting.0),
+            expected,
+            "{} over {:?}",
+            case.requested,
+            case.levels
+        );
+    }
+    // The first setting for the chosen level wins.
+    let duplicated = [
+        ("first", PiThinkingLevel::Low),
+        ("second", PiThinkingLevel::Low),
+    ];
+    assert_eq!(
+        PiThinkingLevel::Off.clamp_by(&duplicated, |setting| Some(setting.1)),
+        Some(&duplicated[0])
+    );
+    assert_eq!(
+        PiThinkingLevel::High.clamp_by(&[ReasoningLevel::Low], |_| None),
+        None
+    );
 }
 
 #[test]

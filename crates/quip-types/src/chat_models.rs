@@ -97,12 +97,25 @@ impl PiThinkingLevel {
     /// nearest below it. A model that offers no levels has no thinking
     /// setting, so the result is `None`.
     pub fn clamp(self, offered: &[ReasoningLevel]) -> Option<ReasoningLevel> {
+        self.clamp_by(offered, |level| Some(Self::from(*level)))
+            .copied()
+    }
+
+    /// [`PiThinkingLevel::clamp`] over any list of settings, such as an
+    /// external model's efforts: `level` names the Pi level each setting
+    /// stands for, and settings without one are never chosen. The first
+    /// setting for the chosen level wins. `None` when no setting has a level.
+    pub fn clamp_by<T>(self, offered: &[T], level: impl Fn(&T) -> Option<Self>) -> Option<&T> {
         let requested = self as usize;
-        let available = |level: &Self| level.reasoning().filter(|level| offered.contains(level));
+        let setting = |candidate: &Self| {
+            offered
+                .iter()
+                .find(|setting| level(setting) == Some(*candidate))
+        };
         Self::ALL[requested..]
             .iter()
-            .find_map(available)
-            .or_else(|| Self::ALL[..requested].iter().rev().find_map(available))
+            .find_map(setting)
+            .or_else(|| Self::ALL[..requested].iter().rev().find_map(setting))
     }
 }
 

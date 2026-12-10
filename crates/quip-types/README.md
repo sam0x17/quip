@@ -57,9 +57,10 @@ operation order, so scores, ties and orderings equal Pi's. `PiThinkingLevel`
 names Pi's seven thinking levels and parses only Pi's spellings. `clamp` picks
 the nearest level a model offers: the requested level, else the first offered
 level above it, else the nearest below, as pi-ai's `clampThinkingLevel`. A
-model that offers no levels gets `None`. The tests compare both with outputs
-captured from Pi 1.8; the generators under `tests/fixtures` record the source
-files and hashes they ran.
+model that offers no levels gets `None`. `clamp_by` does the same over any
+settings that name Pi levels, such as an external model's efforts. The tests
+compare the matcher and both clamps with outputs captured from Pi 1.8; the
+generators under `tests/fixtures` record the source files and hashes they ran.
 
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated
 session queries use update time and ID as their cursor; paginated run queries
