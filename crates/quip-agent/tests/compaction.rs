@@ -581,6 +581,63 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
 }
 
 #[test]
+fn ceiling_shortfalls_judge_each_ceiling_with_the_configured_reserve() {
+    let fixed = |system_prompt| FixedContextCosts {
+        system_prompt,
+        tool_schemas: 0,
+        images: 0,
+        other: 0,
+    };
+    let automatic = CompactionPolicy::mac_qwen();
+    // A configured reserve above the automatic one, clamped to 131,072
+    // tokens at a 524,288-token ceiling. 455,000 tokens of fixed costs do
+    // not fit below that trigger, so the request uses the automatic reserve,
+    // which holds them: no shortfall, as without the override.
+    let large =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
+            .unwrap();
+    let chat = large.with_ceiling(Some(524_288)).unwrap();
+    assert_eq!(chat.trigger_tokens(), 393_216);
+    for (chat, maximum) in [
+        (chat, large),
+        (chat.with_fixed_costs(fixed(455_000)), large),
+        (automatic.with_ceiling(Some(524_288)).unwrap(), automatic),
+    ] {
+        assert_eq!(chat.ceiling_shortfall(maximum, fixed(455_000)), None);
+        // Costs the automatic reserve cannot hold either name a larger
+        // ceiling, never the chat's own.
+        assert_eq!(
+            chat.ceiling_shortfall(maximum, fixed(470_000)).as_deref(),
+            Some(
+                "the chat's 524288-token context ceiling cannot hold its system prompt and tool \
+                 schemas (about 470000 tokens) below the compaction trigger; choose 1048576 \
+                 tokens or more in /model"
+            )
+        );
+    }
+    // A configured reserve below the automatic one holds more at each
+    // ceiling, so the smallest ceiling that holds the costs can be smaller.
+    let small =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(32_768), None))
+            .unwrap();
+    let suggestion = |maximum: CompactionPolicy| {
+        let reason = maximum
+            .with_ceiling(Some(262_144))
+            .unwrap()
+            .ceiling_shortfall(maximum, fixed(470_000))
+            .unwrap();
+        reason
+            .rsplit_once("choose ")
+            .unwrap()
+            .1
+            .trim_end_matches(" tokens or more in /model")
+            .to_owned()
+    };
+    assert_eq!(suggestion(small), "524288");
+    assert_eq!(suggestion(automatic), "1048576");
+}
+
+#[test]
 fn fixed_costs_charge_a_system_override_in_place_of_the_base_text() {
     let mut system = quip_agent::context::SystemState {
         content: "product policy ".repeat(400),

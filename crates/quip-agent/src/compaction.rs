@@ -214,14 +214,20 @@ pub const MINIMUM_CONTEXT_CEILING: u64 = 16_384;
 /// The smallest power of two from [`MINIMUM_CONTEXT_CEILING`] below `maximum`
 /// whose compaction trigger holds `fixed_tokens`, or `maximum` itself.
 pub fn smallest_ceiling(fixed_tokens: u64, maximum: u64, provider_max_output_tokens: u64) -> u64 {
+    smallest_ceiling_where(maximum, |tokens| {
+        CompactionPolicy::for_capacity(tokens, provider_max_output_tokens)
+            .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+    })
+}
+
+/// The smallest power of two from [`MINIMUM_CONTEXT_CEILING`] below `maximum`
+/// that `holds`, or `maximum` itself.
+fn smallest_ceiling_where(maximum: u64, holds: impl Fn(u64) -> bool) -> u64 {
     std::iter::successors(Some(MINIMUM_CONTEXT_CEILING), |tokens| {
         tokens.checked_mul(2)
     })
     .take_while(|tokens| *tokens < maximum)
-    .find(|tokens| {
-        CompactionPolicy::for_capacity(*tokens, provider_max_output_tokens)
-            .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
-    })
+    .find(|tokens| holds(*tokens))
     .unwrap_or(maximum)
 }
 
@@ -354,17 +360,21 @@ impl CompactionPolicy {
     /// Explain why this per-chat policy, lowered from `maximum`, cannot hold
     /// the fixed system prompt and tool schemas below its compaction trigger,
     /// naming the smallest ceiling that can. Compaction never removes those
-    /// costs, so such a chat cannot run until its ceiling is raised.
+    /// costs, so such a chat cannot run until its ceiling is raised. Every
+    /// ceiling is judged as a request would use it: with this policy's
+    /// overrides, fitted to the fixed costs by
+    /// [`with_fixed_costs`](Self::with_fixed_costs), so the suggestion is
+    /// always larger than this ceiling.
     pub fn ceiling_shortfall(self, maximum: Self, fixed: FixedContextCosts) -> Option<String> {
         let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
-        if self.context_window >= maximum.context_window || needed <= self.trigger_tokens() {
+        let holds = |policy: Self| needed <= policy.with_fixed_costs(fixed).trigger_tokens();
+        if self.context_window >= maximum.context_window || holds(self) {
             return None;
         }
-        let suggested = smallest_ceiling(
-            needed,
-            maximum.context_window,
-            maximum.provider_max_output_tokens,
-        );
+        let suggested = smallest_ceiling_where(maximum.context_window, |tokens| {
+            Self::for_capacity_with(tokens, maximum.provider_max_output_tokens, self.overrides)
+                .is_ok_and(holds)
+        });
         Some(format!(
             "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
              (about {needed} tokens) below the compaction trigger; choose {suggested} tokens or \
