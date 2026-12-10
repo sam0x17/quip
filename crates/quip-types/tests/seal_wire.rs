@@ -208,7 +208,7 @@ fn an_older_reader_loads_sealed_messages_without_their_seals() {
 }
 
 #[test]
-fn a_seal_this_build_cannot_read_loads_as_none() {
+fn a_seal_this_build_cannot_read_loads_as_an_unreadable_seal() {
     let seal = serde_json::to_value(anthropic_seal()).unwrap();
     let mut unknown_family = seal.clone();
     unknown_family["family"] = json!("gemini");
@@ -216,26 +216,51 @@ fn a_seal_this_build_cannot_read_loads_as_none() {
     unknown_kind["kind"] = json!("hologram");
     let mut missing_payload = seal.clone();
     missing_payload.as_object_mut().unwrap().remove("payload");
+    let mut marked_unknown = seal.clone();
+    marked_unknown["kind"] = json!("unknown");
     let mut newer_field = seal;
     newer_field["binding"] = json!({"prefix": "sha256"});
-    for (seal, readable) in [
-        (unknown_family, false),
-        (unknown_kind, false),
-        (missing_payload, false),
-        (json!(null), false),
-        (json!("SIG"), false),
-        (newer_field, true),
+    let unreadable = Some(ReasoningSeal::unreadable());
+    for (seal, expected) in [
+        (unknown_family, unreadable.clone()),
+        (unknown_kind, unreadable.clone()),
+        (missing_payload, unreadable.clone()),
+        (marked_unknown, unreadable.clone()),
+        (json!("SIG"), unreadable.clone()),
+        (json!(null), None),
+        (newer_field, Some(anthropic_seal())),
     ] {
-        let block: ContentBlock = serde_json::from_value(
+        for block in [
             json!({"type": "thinking", "text": "kept", "seal": seal.clone()}),
-        )
-        .unwrap();
-        assert_eq!(block.seal().is_some(), readable, "{seal}");
-        let ContentBlock::Thinking { text, .. } = block else {
-            panic!("thinking block expected");
-        };
-        assert_eq!(text, "kept");
+            json!({"type": "text_blob", "source": blob(), "preview": "kept",
+                   "kind": "thinking", "seal": seal.clone()}),
+        ] {
+            let block: ContentBlock = serde_json::from_value(block).unwrap();
+            assert_eq!(block.seal().cloned(), expected, "{seal}");
+            match block {
+                ContentBlock::Thinking { text, .. } => assert_eq!(text, "kept"),
+                ContentBlock::TextBlob { preview, .. } => assert_eq!(preview, "kept"),
+                other => panic!("unexpected block {other:?}"),
+            }
+        }
     }
+    let marker = ReasoningSeal::unreadable();
+    assert!(!marker.is_readable() && anthropic_seal().is_readable());
+    // The marker keeps nothing of the seal it replaced, and reads back as
+    // itself, so a rewritten record stays sealed and unreadable.
+    let block = ContentBlock::Thinking {
+        text: "kept".into(),
+        seal: Some(Box::new(marker)),
+    };
+    let encoded = serde_json::to_value(&block).unwrap();
+    assert_eq!(
+        encoded["seal"],
+        json!({"family": "unknown", "model": "", "endpoint": "", "kind": "unknown", "payload": ""})
+    );
+    assert_eq!(
+        serde_json::from_value::<ContentBlock>(encoded).unwrap(),
+        block
+    );
 }
 
 #[test]

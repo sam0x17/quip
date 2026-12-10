@@ -427,6 +427,35 @@ fn assistant_history_reaches_the_request_as_ordered_parts_with_their_seals() {
     );
 }
 
+#[test]
+fn reasoning_under_a_seal_this_build_cannot_read_reaches_no_local_model() {
+    let fixture = Fixture::new();
+    // A newer build stored this message with a seal family this build does
+    // not know.
+    let stored: Message = serde_json::from_value(serde_json::json!({
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "text": "FOREIGN-REASONING",
+             "seal": {"family": "gemini", "model": "gemini-9", "endpoint": "0123456789abcdef",
+                      "kind": "thought_signature", "payload": "FOREIGN-SEAL"}},
+            {"type": "thinking", "text": "local reasoning"},
+            {"type": "text", "text": "answer"},
+        ],
+    }))
+    .unwrap();
+    assert_eq!(stored.content[0].seal(), Some(&ReasoningSeal::unreadable()));
+    let projection = project_native(&path(vec![
+        NodePayload::Message(Message::text(Role::User, "question")),
+        NodePayload::Message(stored),
+        NodePayload::Message(Message::text(Role::User, "next")),
+    ]))
+    .unwrap();
+    let request = prepare_request(&projection, &fixture.blobs, &RequestOptions::default()).unwrap();
+    let local = request.messages[1].chat_assistant().unwrap();
+    assert_eq!(local.thinking.as_deref(), Some("local reasoning"));
+    assert_eq!(local.text, "answer");
+}
+
 fn sealed_response() -> AssistantResponse {
     AssistantResponse {
         text: "It exports parse.".into(),

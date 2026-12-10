@@ -114,11 +114,13 @@ pub const MAX_SEAL_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Opaque reasoning a provider returned with a thinking block, kept so that
 /// the same provider can read it again in a later request. Only the family,
 /// endpoint and model that produced a seal may receive it back; every other
-/// target and every export leaves it out. Local models never produce one.
+/// target leaves it out, and a local model receives no sealed block at all.
+/// Local models never produce one.
 ///
-/// A seal is optional history. An older Quip ignores the field, and a seal
-/// this build cannot read, such as one of a newer family, loads as none
-/// instead of making its message unreadable.
+/// A seal is optional history. An older Quip ignores the field. A seal this
+/// build cannot read, such as one of a newer family, loads as
+/// [`ReasoningSeal::unreadable`] instead of making its message unreadable;
+/// its block keeps its text, and no target receives it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningSeal {
     pub family: SealFamily,
@@ -139,6 +141,27 @@ pub struct ReasoningSeal {
 }
 
 impl ReasoningSeal {
+    /// Stands in for a stored seal this build cannot decode. Its block is
+    /// still sealed, so no target receives it as readable reasoning, and it
+    /// holds none of the original seal.
+    pub fn unreadable() -> Self {
+        Self {
+            family: SealFamily::Unknown,
+            model: String::new(),
+            endpoint: String::new(),
+            kind: SealKind::Unknown,
+            payload: String::new(),
+            item_id: None,
+            summary: Vec::new(),
+        }
+    }
+
+    /// Whether this build knows the seal's family and kind, which a provider
+    /// needs before it can send the seal back.
+    pub fn is_readable(&self) -> bool {
+        self.family != SealFamily::Unknown && self.kind != SealKind::Unknown
+    }
+
     /// Bytes the seal adds to its message, for storage bounds.
     pub fn byte_length(&self) -> usize {
         self.model.len()
@@ -177,6 +200,9 @@ pub enum SealFamily {
     Anthropic,
     #[serde(rename = "openai_responses")]
     OpenAiResponses,
+    /// A seal this build cannot read; see [`ReasoningSeal::unreadable`].
+    #[serde(rename = "unknown")]
+    Unknown,
 }
 
 /// What a seal's payload holds.
@@ -189,16 +215,27 @@ pub enum SealKind {
     Redacted,
     /// An OpenAI reasoning item's encrypted content.
     Encrypted,
+    /// A seal this build cannot read; see [`ReasoningSeal::unreadable`].
+    Unknown,
 }
 
 /// A seal that does not decode, such as one of a family this build does not
-/// know, is dropped rather than failing its whole message.
+/// know, loads as [`ReasoningSeal::unreadable`] rather than failing its whole
+/// message. Its block stays sealed, so it is never taken for a local model's
+/// own reasoning. A null seal is no seal.
 fn lenient_seal<'de, D>(deserializer: D) -> Result<Option<Box<ReasoningSeal>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).ok().map(Box::new))
+    if value.is_null() {
+        return Ok(None);
+    }
+    let seal = serde_json::from_value::<ReasoningSeal>(value)
+        .ok()
+        .filter(ReasoningSeal::is_readable)
+        .unwrap_or_else(ReasoningSeal::unreadable);
+    Ok(Some(Box::new(seal)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

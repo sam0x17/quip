@@ -15,8 +15,9 @@ signature or encrypted reasoning a hosted provider returned with it, with the
 provider family, endpoint key and model that produced it. Seals are never
 shown, are left out of HTML exports, and are omitted from stored JSON when
 absent, so older records and their digests are unchanged. An older Quip ignores
-the field, and a seal this build cannot decode loads as none instead of
-failing its message.
+the field. A seal this build cannot decode loads as `ReasoningSeal::unreadable`
+instead of failing its message; its block stays sealed, so no model receives
+it, and its text is still shown.
 Interrupted assistant output remains visible diagnostic history and cannot
 authorize tool execution. A failed model attempt carries an optional
 `AttemptFailure`, and a run's optional `ModelRetry` describes an automatic retry

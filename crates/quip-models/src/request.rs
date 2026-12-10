@@ -1026,6 +1026,21 @@ mod tests {
         assert!(RequestMessage::user("question").chat_assistant().is_none());
     }
 
+    /// Reasoning whose seal a newer build wrote, as this build loads it.
+    fn foreign(text: &str) -> AssistantPart {
+        let block: quip_types::ContentBlock = serde_json::from_value(json!({
+            "type": "thinking",
+            "text": text,
+            "seal": {"family": "gemini", "model": "gemini-9", "endpoint": "0123456789abcdef",
+                     "kind": "thought_signature", "payload": "FOREIGN-SEAL"},
+        }))
+        .unwrap();
+        let quip_types::ContentBlock::Thinking { text, seal } = block else {
+            panic!("thinking block expected");
+        };
+        AssistantPart::Thinking { text, seal }
+    }
+
     #[test]
     fn chat_completions_never_receive_a_sealed_thinking_part() {
         let history = vec![RequestMessage::Assistant {
@@ -1033,6 +1048,7 @@ mod tests {
                 sealed("signed reasoning", "SIG-NEVER-LOCAL"),
                 AssistantPart::thinking("local reasoning"),
                 sealed("", "REDACTED-NEVER-LOCAL"),
+                foreign("FOREIGN-REASONING"),
                 AssistantPart::Text("answer".into()),
             ],
         }];
@@ -1043,6 +1059,8 @@ mod tests {
             "SIG-NEVER-LOCAL",
             "REDACTED-NEVER-LOCAL",
             "signed reasoning",
+            "FOREIGN-REASONING",
+            "FOREIGN-SEAL",
         ] {
             assert!(!body.contains(hidden), "{hidden}");
         }
@@ -1052,20 +1070,23 @@ mod tests {
         );
 
         // A model without reasoning replay accepts history whose only
-        // reasoning is sealed, because none of it is sent.
-        let sealed_only = with_history(vec![RequestMessage::Assistant {
-            parts: vec![
-                sealed("signed reasoning", "SIG-NEVER-LOCAL"),
-                AssistantPart::Text("answer".into()),
-            ],
-        }]);
-        let mut generic = ProviderProfile::generic("generic", 4096);
-        generic.supports_tools = true;
-        let value = encoded_with(&sealed_only, &generic);
-        assert_eq!(
-            value["messages"][2],
-            json!({"role": "assistant", "content": "answer"})
-        );
+        // reasoning is sealed, because none of it is sent. A seal this build
+        // cannot read is still a seal.
+        for seal in [
+            sealed("signed reasoning", "SIG-NEVER-LOCAL"),
+            foreign("FOREIGN-REASONING"),
+        ] {
+            let sealed_only = with_history(vec![RequestMessage::Assistant {
+                parts: vec![seal, AssistantPart::Text("answer".into())],
+            }]);
+            let mut generic = ProviderProfile::generic("generic", 4096);
+            generic.supports_tools = true;
+            let value = encoded_with(&sealed_only, &generic);
+            assert_eq!(
+                value["messages"][2],
+                json!({"role": "assistant", "content": "answer"})
+            );
+        }
     }
 
     #[test]
