@@ -617,7 +617,8 @@ fn check_applied(
 }
 
 /// Goals the running daemon paused when it started, because the settings it
-/// started from do not resume goals after a restart.
+/// started from do not resume goals after a restart. The count stays for the
+/// daemon's life, so the hint covers only goals that are still paused.
 fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
     let Some(paused) = daemon
         .map(|daemon| daemon.goals_paused_at_startup)
@@ -629,7 +630,7 @@ fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
         "goals",
         Status::Notice,
         format!(
-            "{}. Resume a goal with /goal resume in its chat or quip goal SESSION_ID resume.",
+            "{}. Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.",
             goals_paused_notice(paused)
         ),
     );
@@ -820,7 +821,7 @@ mod tests {
 
     #[test]
     fn doctor_names_the_goals_the_daemon_paused_at_startup() {
-        let resume = " Resume a goal with /goal resume in its chat or quip goal SESSION_ID resume.";
+        let resume = " Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.";
         let reports = [1, 3].map(goal_report);
         assert!(
             reports[0]

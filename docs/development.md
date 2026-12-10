@@ -283,7 +283,9 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 When the running daemon paused goals at startup because
-`goals.resume_after_restart` is false, a `goals` notice says how many.
+`goals.resume_after_restart` is false, a `goals` notice says how many. The
+count describes that startup, so the notice stays while the daemon runs, even
+after the goals have been resumed, and its hint covers only goals still paused.
 
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The
