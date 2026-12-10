@@ -257,16 +257,20 @@ and is tested on captured output.
 `ScenarioSampler::start(measured)` runs beside one gated scenario. Once a
 second it samples memory and CPU pressure and the CPU time of the measured
 processes, the harness and their descendants; `stop()` returns
-`ScenarioConditions`: the window's length, the host's average busy cores,
-the measured share, the rest (`other_cpu_cores`), the worst memory pressure
-and the highest PSI values. Its `unqualified_reasons()` applies the
-in-scenario rules: other CPU at most `MAX_OTHER_CPU_CORES` (0.5), memory
-pressure normal, PSI `cpu some avg10` below 10. Host CPU comes from
-`/proc/stat` on Linux and from `/usr/sbin/iostat -n 0 -w 1` on macOS, which
-offers no unprivileged system call for it; that child is measured as part
-of the harness, and a window shorter than a second waits for its first row.
-A process that exits during the window loses at most one interval of its CPU
-time to "other". `neighbor_processes(measured)` lists the engines, the
+`ScenarioConditions`: the window's length, the span host CPU covers, the
+host's average busy cores, the measured share, the rest (`other_cpu_cores`),
+the worst memory pressure and the highest PSI values. Its
+`unqualified_reasons()` applies the in-scenario rules: other CPU at most
+`MAX_OTHER_CPU_CORES` (0.5), memory pressure normal, PSI `cpu some avg10`
+below 10. Host and measured CPU are compared over the same span. On Linux,
+host CPU comes from `/proc/stat`, read at the window's start and end right
+after the measured processes. On macOS, which offers no unprivileged system
+call for it, host CPU comes from `/usr/sbin/iostat -n 0 -w 1`: the measured
+processes are sampled as each row arrives, and the window is compared over
+whole rows, leaving out the part after the last row; a window shorter than
+a row is compared over the first whole row that ends after it. That child is
+measured as part of the harness. A process that exits during the window
+loses at most one interval of its CPU time to "other". `neighbor_processes(measured)` lists the engines, the
 browser and other Quip processes running beside a run (`omlx`, `llama`,
 `mlx`, `vllm`, `ollama`, `lightpanda` and `quip` command prefixes) with their
 footprints, and never stops them; another user's process reads as 0 bytes.

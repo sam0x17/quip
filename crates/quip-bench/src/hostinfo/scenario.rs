@@ -3,11 +3,22 @@
 //! A [`ScenarioSampler`] runs beside a scenario. Once a second it samples
 //! memory and CPU pressure and the CPU time of the measured processes, the
 //! harness and their descendants. When it stops it reports how many cores
-//! the rest of the host kept busy: host CPU comes from `/proc/stat` on Linux
-//! and, on macOS, from `iostat -n 0 -w 1`, the one source there that needs no
-//! privilege. That child runs for the window and is measured as part of the
-//! harness. A process that exits during the window loses at most one
-//! interval of CPU time to "other".
+//! the rest of the host kept busy. Host CPU and the measured processes' CPU
+//! time are always compared over the same span:
+//!
+//! - On Linux, host CPU comes from `/proc/stat`, read where the window
+//!   starts and ends, each time right after the measured processes are
+//!   sampled.
+//! - On macOS, host CPU comes from `iostat -n 0 -w 1`, the one source there
+//!   that needs no privilege. Each row covers the time since the previous
+//!   one, so the measured processes are sampled as each row arrives and the
+//!   window is compared over whole rows. The part after the last row is left
+//!   out, and a window shorter than one row is compared over the first row
+//!   that ends after it. The `iostat` child is measured as part of the
+//!   harness.
+//!
+//! A process that exits during the window loses at most one interval of CPU
+//! time to "other".
 //!
 //! [`neighbor_processes`] records the engines and other Quip processes
 //! running beside a run, by command name and footprint. They are never
@@ -39,14 +50,31 @@ pub const NEIGHBOR_COMMANDS: &[&str] = &[
     "quip",
 ];
 
+/// Host and measured CPU over the same span of time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CpuSpan {
+    pub span: Duration,
+    /// Core-seconds the host's CPUs were busy.
+    pub host: f64,
+    /// CPU time the measured processes, the harness and their descendants
+    /// used.
+    pub measured: Duration,
+}
+
 /// What one scenario's window saw.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScenarioConditions {
     pub wall: Duration,
-    /// Average cores busy on the whole host.
+    /// The span host and measured CPU were compared over: about the window
+    /// on Linux, whole `iostat` rows on macOS (shorter than the window by
+    /// the part after the last row, or longer when the window is shorter
+    /// than one row). Zero when host CPU is unknown.
+    pub cpu_span: Duration,
+    /// Average cores busy on the whole host over `cpu_span`.
     pub host_cpu_cores: Option<f64>,
     /// Average cores the measured processes, the harness and their
-    /// descendants used.
+    /// descendants used over `cpu_span`, or over the whole window when host
+    /// CPU is unknown.
     pub measured_cpu_cores: f64,
     /// The rest: host minus measured, at least 0.
     pub other_cpu_cores: Option<f64>,
@@ -60,21 +88,31 @@ pub struct ScenarioConditions {
 }
 
 impl ScenarioConditions {
-    /// Summarizes a window: its length, the host's average busy cores, the
-    /// CPU time the measured processes used and the pressure samples.
+    /// Summarizes a window: its length, host and measured CPU over one span
+    /// (`None` when host CPU is unknown), the CPU time the measured
+    /// processes used in the whole window, and the pressure samples.
     pub fn from_samples(
         wall: Duration,
-        host_cpu_cores: Option<f64>,
-        measured_cpu: Duration,
+        cpu: Option<CpuSpan>,
+        measured_in_window: Duration,
         pressures: &[Pressure],
     ) -> Self {
-        let measured_cpu_cores = if wall.is_zero() {
-            0.0
-        } else {
-            measured_cpu.as_secs_f64() / wall.as_secs_f64()
+        let cores = |time: f64, span: Duration| {
+            if span.is_zero() {
+                0.0
+            } else {
+                time / span.as_secs_f64()
+            }
+        };
+        let cpu = cpu.filter(|cpu| !cpu.span.is_zero());
+        let host_cpu_cores = cpu.as_ref().map(|cpu| cores(cpu.host, cpu.span));
+        let measured_cpu_cores = match &cpu {
+            Some(cpu) => cores(cpu.measured.as_secs_f64(), cpu.span),
+            None => cores(measured_in_window.as_secs_f64(), wall),
         };
         Self {
             wall,
+            cpu_span: cpu.map_or(Duration::ZERO, |cpu| cpu.span),
             host_cpu_cores,
             measured_cpu_cores,
             other_cpu_cores: host_cpu_cores.map(|host| (host - measured_cpu_cores).max(0.0)),
@@ -193,11 +231,16 @@ fn neighbor_pids(measured: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// The measured processes, this process and their descendants, sorted.
-fn tree(measured: &[u32]) -> Vec<u32> {
+/// The measured processes and this process.
+fn roots(measured: &[u32]) -> Vec<u32> {
     let mut roots = measured.to_vec();
     roots.push(std::process::id());
-    metrics::tree(&roots)
+    roots
+}
+
+/// The measured processes, this process and their descendants, sorted.
+fn tree(measured: &[u32]) -> Vec<u32> {
+    metrics::tree(&roots(measured))
 }
 
 /// CPU time of a changing set of processes across a window.
@@ -232,6 +275,8 @@ impl TreeCpu {
         }
     }
 
+    /// CPU time used since the window started, as of the last sample. It
+    /// never decreases.
     fn used(&self) -> Duration {
         self.retired
             + self
@@ -242,10 +287,60 @@ impl TreeCpu {
     }
 }
 
+/// Builds a [`CpuSpan`] from readings of host CPU and of the measured
+/// processes taken together. Each mark gives the measured processes' CPU
+/// time so far and the host's average busy cores since the previous mark;
+/// an interval whose host CPU is unknown is left out of both.
+#[derive(Clone, Debug, Default)]
+struct CpuMarks {
+    last: Option<(Instant, Duration)>,
+    span: Duration,
+    host: f64,
+    measured: Duration,
+}
+
+impl CpuMarks {
+    fn mark(&mut self, at: Instant, host_cores: Option<f64>, measured: Duration) {
+        if let (Some((before, measured_before)), Some(cores)) = (self.last, host_cores) {
+            let interval = at.saturating_duration_since(before);
+            self.span += interval;
+            self.host += cores * interval.as_secs_f64();
+            self.measured += measured.saturating_sub(measured_before);
+        }
+        self.last = Some((at, measured));
+    }
+
+    /// The intervals marked so far; `None` before the first whole one.
+    fn span(&self) -> Option<CpuSpan> {
+        (!self.span.is_zero()).then_some(CpuSpan {
+            span: self.span,
+            host: self.host,
+            measured: self.measured,
+        })
+    }
+}
+
+/// A host CPU reading that arrived: when, and the host's average busy
+/// cores since the previous one (`None` for the first, and when unknown).
+/// Only macOS's `iostat` sends them.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HostRow {
+    at: Instant,
+    cores: Option<f64>,
+}
+
+/// What wakes the sampler thread.
+enum Wake {
+    Stop,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Row(HostRow),
+}
+
 /// Samples the host while one scenario runs.
 #[derive(Debug)]
 pub struct ScenarioSampler {
-    stop: mpsc::Sender<()>,
+    wake: mpsc::Sender<Wake>,
     thread: Option<thread::JoinHandle<ScenarioConditions>>,
 }
 
@@ -258,37 +353,153 @@ impl ScenarioSampler {
 
     /// [`start`](Self::start) with another sampling interval.
     pub fn every(measured: &[u32], interval: Duration) -> Self {
-        let measured = measured.to_vec();
-        let started = Instant::now();
-        let mut host = HostCpu::start();
-        let mut tree = TreeCpu::default();
-        tree.sample(&measured, true);
-        let mut pressures = vec![pressure()];
-        let (stop, stopped) = mpsc::channel::<()>();
+        let (wake, wakes) = mpsc::channel();
+        let window = Window::start(measured.to_vec(), &wake);
         let thread = thread::Builder::new()
             .name("quip-perf-sampler".into())
-            .spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
-                    tree.sample(&measured, false);
-                    pressures.push(pressure());
-                }
-                tree.sample(&measured, false);
-                pressures.push(pressure());
-                let wall = started.elapsed();
-                ScenarioConditions::from_samples(wall, host.finish(), tree.used(), &pressures)
-            })
+            .spawn(move || window.run(&wakes, interval))
             .ok();
-        Self { stop, thread }
+        Self { wake, thread }
     }
 
     /// Ends the window and summarizes it. On macOS this waits for iostat's
-    /// first row when the window was shorter than its one-second interval.
-    pub fn stop(self) -> ScenarioConditions {
-        let Self { stop, thread } = self;
-        drop(stop);
-        thread
+    /// first whole row when the window was shorter than one.
+    pub fn stop(mut self) -> ScenarioConditions {
+        let _ = self.wake.send(Wake::Stop);
+        self.thread
+            .take()
             .and_then(|thread| thread.join().ok())
             .unwrap_or_default()
+    }
+}
+
+impl Drop for ScenarioSampler {
+    /// A sampler dropped without [`stop`](Self::stop) still ends its window,
+    /// which stops `iostat`.
+    fn drop(&mut self) {
+        let _ = self.wake.send(Wake::Stop);
+    }
+}
+
+/// One window, sampled on the sampler thread.
+struct Window {
+    measured: Vec<u32>,
+    started: Instant,
+    tree: TreeCpu,
+    host: HostCpu,
+    marks: CpuMarks,
+    pressures: Vec<Pressure>,
+}
+
+impl Window {
+    fn start(measured: Vec<u32>, wake: &mpsc::Sender<Wake>) -> Self {
+        let started = Instant::now();
+        let mut tree = TreeCpu::default();
+        tree.sample(&measured, true);
+        let mut marks = CpuMarks::default();
+        let host = HostCpu::start(wake);
+        if let HostCpu::ProcStat { at, .. } = &host {
+            marks.mark(*at, None, tree.used());
+        }
+        let pressures = vec![pressure()];
+        Self {
+            measured,
+            started,
+            tree,
+            host,
+            marks,
+            pressures,
+        }
+    }
+
+    fn run(mut self, wakes: &mpsc::Receiver<Wake>, interval: Duration) -> ScenarioConditions {
+        let mut next = Instant::now() + interval;
+        loop {
+            match wakes.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(Wake::Row(row)) => self.row(row),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.tree.sample(&self.measured, false);
+                    self.pressures.push(pressure());
+                    next = Instant::now() + interval;
+                }
+                Ok(Wake::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.tree.sample(&self.measured, false);
+        let wall = self.started.elapsed();
+        let used = self.tree.used();
+        let cpu = self.finish_host(wakes);
+        self.pressures.push(pressure());
+        ScenarioConditions::from_samples(wall, cpu, used, &self.pressures)
+    }
+
+    /// Samples the measured processes as a host row arrives.
+    fn row(&mut self, row: HostRow) {
+        self.tree.sample(&self.measured, false);
+        self.marks.mark(row.at, row.cores, self.tree.used());
+    }
+
+    /// The last host reading, right after the measured processes' last
+    /// sample, and the span both cover.
+    fn finish_host(&mut self, wakes: &mpsc::Receiver<Wake>) -> Option<CpuSpan> {
+        match std::mem::replace(&mut self.host, HostCpu::Unknown) {
+            HostCpu::ProcStat { before, at: _ } => {
+                let after = read_proc_stat();
+                let at = Instant::now();
+                self.marks
+                    .mark(at, busy_cores(before, after?), self.tree.used());
+                self.marks.span()
+            }
+            #[cfg(target_os = "macos")]
+            HostCpu::Iostat(mut iostat) => {
+                let deadline = self.started + macos::FIRST_ROW;
+                while self.marks.span().is_none() {
+                    match wakes.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(Wake::Row(row)) => self.row(row),
+                        _ => break,
+                    }
+                }
+                iostat.stop();
+                self.marks.span()
+            }
+            HostCpu::Unknown => {
+                let _ = wakes;
+                None
+            }
+        }
+    }
+}
+
+/// Where host CPU comes from.
+enum HostCpu {
+    /// `/proc/stat` when the window started, and when it was read.
+    ProcStat {
+        before: CpuTimes,
+        at: Instant,
+    },
+    /// Rows arrive as [`Wake::Row`].
+    #[cfg(target_os = "macos")]
+    Iostat(macos::Iostat),
+    Unknown,
+}
+
+impl HostCpu {
+    fn start(wake: &mpsc::Sender<Wake>) -> Self {
+        match Platform::current() {
+            Platform::Linux => {
+                let before = read_proc_stat();
+                let at = Instant::now();
+                before.map_or(HostCpu::Unknown, |before| HostCpu::ProcStat { before, at })
+            }
+            #[cfg(target_os = "macos")]
+            Platform::MacOs => {
+                macos::Iostat::start(wake.clone()).map_or(HostCpu::Unknown, HostCpu::Iostat)
+            }
+            _ => {
+                let _ = wake;
+                HostCpu::Unknown
+            }
+        }
     }
 }
 
@@ -339,6 +550,19 @@ pub fn busy_cores(before: CpuTimes, after: CpuTimes) -> Option<f64> {
     (total > 0 && after.cpus > 0).then(|| busy as f64 / total as f64 * f64::from(after.cpus))
 }
 
+fn read_proc_stat() -> Option<CpuTimes> {
+    parse_proc_stat(&super::read("/proc/stat")?)
+}
+
+/// One data row of `iostat`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IostatRow {
+    /// The percentage of the host's CPU the row found busy since the
+    /// previous row; `None` for the first row, which covers the time since
+    /// boot, and for an idle value out of range.
+    pub busy_percent: Option<f64>,
+}
+
 /// Reads `iostat -n 0 -w 1` line by line, finding the idle column from its
 /// header.
 #[derive(Clone, Debug, Default)]
@@ -348,9 +572,9 @@ pub struct IostatRows {
 }
 
 impl IostatRows {
-    /// The percentage of the host's CPU a row found busy; `None` for a
-    /// header and for the first row, which covers the time since boot.
-    pub fn line(&mut self, line: &str) -> Option<f64> {
+    /// The row a line holds; `None` for a header and for a line before the
+    /// first header.
+    pub fn line(&mut self, line: &str) -> Option<IostatRow> {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if let Some(idle) = fields.iter().position(|field| *field == "id") {
             self.idle_column = Some(idle);
@@ -358,40 +582,10 @@ impl IostatRows {
         }
         let idle: f64 = fields.get(self.idle_column?)?.parse().ok()?;
         self.rows += 1;
-        (self.rows > 1 && (0.0..=100.0).contains(&idle)).then_some(100.0 - idle)
+        Some(IostatRow {
+            busy_percent: (self.rows > 1 && (0.0..=100.0).contains(&idle)).then_some(100.0 - idle),
+        })
     }
-}
-
-enum HostCpu {
-    ProcStat(CpuTimes),
-    #[cfg(target_os = "macos")]
-    Iostat(macos::Iostat),
-    Unknown,
-}
-
-impl HostCpu {
-    fn start() -> Self {
-        match Platform::current() {
-            Platform::Linux => read_proc_stat().map_or(HostCpu::Unknown, HostCpu::ProcStat),
-            #[cfg(target_os = "macos")]
-            Platform::MacOs => macos::Iostat::start().map_or(HostCpu::Unknown, HostCpu::Iostat),
-            _ => HostCpu::Unknown,
-        }
-    }
-
-    /// Average busy cores since [`start`](Self::start).
-    fn finish(&mut self) -> Option<f64> {
-        match self {
-            HostCpu::ProcStat(before) => busy_cores(*before, read_proc_stat()?),
-            #[cfg(target_os = "macos")]
-            HostCpu::Iostat(iostat) => iostat.finish(),
-            HostCpu::Unknown => None,
-        }
-    }
-}
-
-fn read_proc_stat() -> Option<CpuTimes> {
-    parse_proc_stat(&super::read("/proc/stat")?)
 }
 
 #[cfg(target_os = "macos")]
@@ -402,24 +596,22 @@ mod macos {
         process::{Child, Command, Stdio},
     };
 
-    /// How long after the window's start to wait for iostat's first row.
-    const FIRST_ROW: Duration = Duration::from_millis(2_500);
+    /// How long after the window's start to wait for iostat's first whole
+    /// row.
+    pub(super) const FIRST_ROW: Duration = Duration::from_millis(2_500);
     /// By path, like the rest of the host's tools: what runs decides
     /// whether a window passes the CPU rule.
     const IOSTAT: &str = "/usr/sbin/iostat";
 
     pub(super) struct Iostat {
         child: Child,
-        rows: mpsc::Receiver<f64>,
         reader: Option<thread::JoinHandle<()>>,
-        cpus: f64,
-        started: Instant,
     }
 
     impl Iostat {
-        pub(super) fn start() -> Option<Self> {
+        /// Starts `iostat`, whose rows are sent to `wake` as they arrive.
+        pub(super) fn start(wake: mpsc::Sender<Wake>) -> Option<Self> {
             let cpus = super::super::sysctl_number("hw.logicalcpu")? as f64;
-            let started = Instant::now();
             let mut child = Command::new(IOSTAT)
                 .args(["-n", "0", "-w", "1"])
                 .stdin(Stdio::null())
@@ -428,44 +620,32 @@ mod macos {
                 .spawn()
                 .ok()?;
             let stdout = child.stdout.take();
-            let (sender, rows) = mpsc::channel();
             let reader = stdout.and_then(|stdout| {
                 thread::Builder::new()
                     .name("quip-perf-iostat".into())
                     .spawn(move || {
                         let mut parser = IostatRows::default();
                         for line in BufReader::new(stdout).lines() {
+                            let at = Instant::now();
                             let Ok(line) = line else { break };
-                            if let Some(busy) = parser.line(&line)
-                                && sender.send(busy).is_err()
-                            {
+                            let Some(row) = parser.line(&line) else {
+                                continue;
+                            };
+                            let row = HostRow {
+                                at,
+                                cores: row.busy_percent.map(|busy| busy / 100.0 * cpus),
+                            };
+                            if wake.send(Wake::Row(row)).is_err() {
                                 break;
                             }
                         }
                     })
                     .ok()
             });
-            Some(Self {
-                child,
-                rows,
-                reader,
-                cpus,
-                started,
-            })
+            Some(Self { child, reader })
         }
 
-        pub(super) fn finish(&mut self) -> Option<f64> {
-            let mut rows: Vec<f64> = self.rows.try_iter().collect();
-            if rows.is_empty() && self.reader.is_some() {
-                let wait = (self.started + FIRST_ROW).saturating_duration_since(Instant::now());
-                rows.extend(self.rows.recv_timeout(wait).ok());
-            }
-            self.stop();
-            (!rows.is_empty())
-                .then(|| rows.iter().sum::<f64>() / rows.len() as f64 / 100.0 * self.cpus)
-        }
-
-        fn stop(&mut self) {
+        pub(super) fn stop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
             if let Some(reader) = self.reader.take() {
@@ -540,16 +720,135 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
   0  0 100  1.00 1.00 1.00
 ";
         let mut rows = IostatRows::default();
-        let busy: Vec<f64> = text.lines().filter_map(|line| rows.line(line)).collect();
-        assert_eq!(busy, [45.0, 26.0, 0.0]);
+        let busy: Vec<Option<f64>> = text
+            .lines()
+            .filter_map(|line| rows.line(line))
+            .map(|row| row.busy_percent)
+            .collect();
+        assert_eq!(busy, [None, Some(45.0), Some(26.0), Some(0.0)]);
         // A row before any header has no idle column.
         assert_eq!(IostatRows::default().line(" 13  6 81  8.97"), None);
         // The idle column follows the header, wherever it is.
         let mut disks = IostatRows::default();
+        let row = |busy_percent| Some(IostatRow { busy_percent });
         assert_eq!(disks.line("  KB/t  tps  MB/s  us sy id"), None);
-        assert_eq!(disks.line("  20.1   5  0.10   1  1 98"), None);
-        assert_eq!(disks.line("  20.1   5  0.10   1  2 97"), Some(3.0));
-        assert_eq!(disks.line("  20.1   5  0.10   1  2 197"), None);
+        assert_eq!(disks.line("  20.1   5  0.10   1  1 98"), row(None));
+        assert_eq!(disks.line("  20.1   5  0.10   1  2 97"), row(Some(3.0)));
+        assert_eq!(disks.line("  20.1   5  0.10   1  2 197"), row(None));
+        assert_eq!(disks.line("  20.1   5  0.10   1  2"), None);
+    }
+
+    /// A window sampled the macOS way: an `iostat` row every second from
+    /// 10 ms after the start, the measured processes sampled as each row
+    /// arrives, and a stop at `stop`. `measured` and `neighbor` give the
+    /// cores each keeps busy at a time since the start. Returns the
+    /// conditions and how long the stop waited past `stop`.
+    fn row_window(
+        stop: Duration,
+        measured: impl Fn(Duration) -> f64,
+        neighbor: impl Fn(Duration) -> f64,
+    ) -> (ScenarioConditions, Duration) {
+        let step = Duration::from_millis(10);
+        let used = |from: Duration, to: Duration| {
+            let mut time = 0.0;
+            let mut at = from;
+            while at < to {
+                time += measured(at) * step.as_secs_f64();
+                at += step;
+            }
+            time
+        };
+        let host = |from: Duration, to: Duration| {
+            let mut cores = 0.0;
+            let mut at = from;
+            while at < to {
+                cores += measured(at) + neighbor(at);
+                at += step;
+            }
+            cores / ((to - from).as_secs_f64() / step.as_secs_f64())
+        };
+        let started = Instant::now();
+        let mut marks = CpuMarks::default();
+        let mut row = Duration::from_millis(10);
+        let mut previous = None;
+        // The rows that arrived by the stop, then, if none was whole, the
+        // next one.
+        while row <= stop || marks.span().is_none() {
+            let cores = previous.map(|previous| host(previous, row));
+            let tree = Duration::from_secs_f64(used(Duration::ZERO, row));
+            marks.mark(started + row, cores, tree);
+            previous = Some(row);
+            row += Duration::from_secs(1);
+        }
+        let waited = previous.unwrap().saturating_sub(stop);
+        let conditions = ScenarioConditions::from_samples(
+            stop,
+            marks.span(),
+            Duration::from_secs_f64(used(Duration::ZERO, stop)),
+            &[],
+        );
+        (conditions, waited)
+    }
+
+    #[test]
+    fn rows_compare_host_and_measured_cpu_over_the_same_span() {
+        // Four cores of measured work for 0.85 s at the start or at the end
+        // of a 1.9 s window, beside a neighbor that keeps 0.3 cores busy.
+        let stop = Duration::from_millis(1_900);
+        let neighbor = |_| 0.3;
+        let early = |at: Duration| {
+            if at < Duration::from_millis(850) {
+                4.0
+            } else {
+                0.0
+            }
+        };
+        let late = |at: Duration| {
+            if at >= Duration::from_millis(1_050) {
+                4.0
+            } else {
+                0.0
+            }
+        };
+        let (early, _) = row_window(stop, early, neighbor);
+        let (late, _) = row_window(stop, late, neighbor);
+        for window in [&early, &late] {
+            assert_eq!(window.cpu_span, Duration::from_secs(1), "{window:?}");
+            let other = window.other_cpu_cores.unwrap();
+            assert!((other - 0.3).abs() < 0.01, "{window:?}");
+            assert!(window.unqualified_reasons()[0].starts_with("memory"));
+        }
+        // The early work is inside the one whole row, the late work after
+        // it.
+        assert!((early.measured_cpu_cores - 3.36).abs() < 0.01, "{early:?}");
+        assert!(late.measured_cpu_cores < 0.01, "{late:?}");
+
+        // A window shorter than a row waits for the first whole one, and
+        // what the measured processes did meanwhile still counts as theirs.
+        let (short, waited) = row_window(Duration::from_millis(400), |_| 2.0, |_| 1.0);
+        assert_eq!(waited, Duration::from_millis(610));
+        assert_eq!(short.cpu_span, Duration::from_secs(1));
+        assert!((short.measured_cpu_cores - 2.0).abs() < 0.01, "{short:?}");
+        assert!((short.other_cpu_cores.unwrap() - 1.0).abs() < 0.01);
+        assert_eq!(
+            short.unqualified_reasons()[0],
+            "CPU outside the measured processes: 1.00 cores, limit 0.5"
+        );
+
+        // A row whose CPU is unknown is left out of both sides.
+        let started = Instant::now();
+        let mut marks = CpuMarks::default();
+        let second = Duration::from_secs(1);
+        marks.mark(started, None, Duration::ZERO);
+        marks.mark(started + second, Some(1.5), second);
+        marks.mark(started + 2 * second, None, 5 * second);
+        marks.mark(started + 3 * second, Some(2.5), 7 * second);
+        let span = marks.span().unwrap();
+        assert_eq!(
+            (span.span, span.host, span.measured),
+            (2 * second, 4.0, 3 * second)
+        );
+        assert_eq!(CpuMarks::default().span(), None);
     }
 
     fn sampled(memory: &str, cpu_avg10: Option<f64>) -> Pressure {
@@ -560,14 +859,23 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         }
     }
 
+    fn host_span(seconds: u64, host_cores: f64, measured: Duration) -> Option<CpuSpan> {
+        Some(CpuSpan {
+            span: Duration::from_secs(seconds),
+            host: host_cores * seconds as f64,
+            measured,
+        })
+    }
+
     #[test]
     fn a_window_judges_other_cpu_and_the_worst_pressure() {
         let quiet = ScenarioConditions::from_samples(
-            Duration::from_secs(4),
-            Some(2.25),
-            Duration::from_secs(8),
+            Duration::from_secs(5),
+            host_span(4, 2.25, Duration::from_secs(8)),
+            Duration::from_secs(9),
             &[sampled("normal", None), sampled("normal", None)],
         );
+        assert_eq!(quiet.cpu_span, Duration::from_secs(4));
         assert_eq!(quiet.measured_cpu_cores, 2.0);
         assert_eq!(quiet.other_cpu_cores, Some(0.25));
         assert_eq!(quiet.memory_pressure.as_deref(), Some("normal"));
@@ -576,7 +884,7 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
 
         let busy = ScenarioConditions::from_samples(
             Duration::from_secs(2),
-            Some(3.5),
+            host_span(2, 3.5, Duration::from_secs(2)),
             Duration::from_secs(2),
             &[
                 sampled("normal", Some(2.0)),
@@ -595,15 +903,39 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
             ]
         );
 
-        // The host's sampling may miss some of the measured time; other
-        // CPU never goes below zero.
-        let unknown =
-            ScenarioConditions::from_samples(Duration::ZERO, None, Duration::from_secs(1), &[]);
-        assert_eq!(unknown.measured_cpu_cores, 0.0);
+        // Without host CPU, the measured share is over the whole window.
+        let unknown = ScenarioConditions::from_samples(
+            Duration::from_secs(4),
+            None,
+            Duration::from_secs(2),
+            &[],
+        );
+        assert_eq!(unknown.measured_cpu_cores, 0.5);
+        assert_eq!(
+            (unknown.host_cpu_cores, unknown.cpu_span),
+            (None, Duration::ZERO)
+        );
+        assert_eq!(
+            ScenarioConditions::from_samples(Duration::ZERO, None, Duration::from_secs(1), &[])
+                .measured_cpu_cores,
+            0.0
+        );
+        // An empty span is no host CPU.
         assert_eq!(
             ScenarioConditions::from_samples(
                 Duration::from_secs(1),
-                Some(0.5),
+                host_span(0, 1.0, Duration::ZERO),
+                Duration::ZERO,
+                &[]
+            )
+            .other_cpu_cores,
+            None
+        );
+        // Other CPU never goes below zero.
+        assert_eq!(
+            ScenarioConditions::from_samples(
+                Duration::from_secs(1),
+                host_span(1, 0.5, Duration::from_secs(1)),
                 Duration::from_secs(1),
                 &[]
             )
@@ -748,17 +1080,22 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         group.kill();
     }
 
+    /// Spins this thread for `time`.
+    fn spin(time: Duration) {
+        let started = Instant::now();
+        let mut spin = 0u64;
+        while started.elapsed() < time {
+            spin = spin.wrapping_add(std::hint::black_box(1));
+        }
+        std::hint::black_box(spin);
+    }
+
     #[test]
     fn a_window_measures_the_host_beside_the_measured_processes() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let sampler = ScenarioSampler::every(&[child.id()], Duration::from_millis(200));
         // The harness spins about one core: measured, never "other".
-        let started = Instant::now();
-        let mut spin = 0u64;
-        while started.elapsed() < Duration::from_millis(1_200) {
-            spin = spin.wrapping_add(std::hint::black_box(1));
-        }
-        std::hint::black_box(spin);
+        spin(Duration::from_millis(1_200));
         let conditions = sampler.stop();
         let _ = child.kill();
         let _ = child.wait();
@@ -769,10 +1106,47 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         }
         // The spin keeps some of a core even on a loaded host.
         assert!(conditions.measured_cpu_cores > 0.2, "{conditions:?}");
-        assert!(conditions.host_cpu_cores.is_some_and(|host| host > 0.0));
+        let host = conditions.host_cpu_cores.expect("host CPU");
+        // Host CPU covers the measured processes over the same span, give or
+        // take iostat's whole percentages and the moments each was read.
+        assert!(
+            host + 0.3 >= 0.9 * conditions.measured_cpu_cores,
+            "{conditions:?}"
+        );
         assert!(conditions.other_cpu_cores.is_some());
+        assert!(!conditions.cpu_span.is_zero());
         if Platform::current() == Platform::MacOs {
             assert!(conditions.memory_pressure.is_some(), "{conditions:?}");
         }
+    }
+
+    #[test]
+    fn a_window_shorter_than_a_row_is_measured_over_one() {
+        let sampler = ScenarioSampler::every(&[], Duration::from_millis(100));
+        spin(Duration::from_millis(150));
+        let conditions = sampler.stop();
+        if Platform::current() == Platform::Other {
+            return;
+        }
+        assert!(conditions.host_cpu_cores.is_some(), "{conditions:?}");
+        if Platform::current() == Platform::MacOs {
+            assert!(
+                conditions.cpu_span > conditions.wall
+                    && conditions.cpu_span > Duration::from_millis(500),
+                "{conditions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_sampler_ends_its_window() {
+        let mut sampler = ScenarioSampler::every(&[], Duration::from_millis(50));
+        let thread = sampler.thread.take().unwrap();
+        // On macOS iostat's reader holds a sender too, so the window must be
+        // told to end rather than find its channel closed.
+        drop(sampler);
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || ended.send(thread.join().is_ok()));
+        assert_eq!(end.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 }

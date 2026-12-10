@@ -137,9 +137,9 @@ it is never compared with a baseline, and it cannot become one without
 - During each gated scenario, CPU used outside the measured processes averages
   at most 0.5 cores and memory pressure stays normal. An idle loaded engine
   does not disqualify a run; a busy one does, through this rule. A sampler
-  checks it once a second: host CPU from `/proc/stat` on Linux and from
-  `iostat` on macOS, less the CPU time of the measured processes, the harness
-  and their descendants.
+  checks it: host CPU from `/proc/stat` on Linux and from `iostat` on macOS,
+  less the CPU time of the measured processes, the harness and their
+  descendants over the same span (on macOS, whole `iostat` rows).
 - Linux runs on a shared host pin the harness, daemon and TUI to two cores that
   are idle at the start (`taskset`), run at `nice 10` and record the cpuset.
   Live runs there need a coordinated window.
