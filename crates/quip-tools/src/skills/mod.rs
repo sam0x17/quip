@@ -203,6 +203,20 @@ pub struct SkillDiagnostic {
     #[serde(serialize_with = "serialize_diagnostic_path")]
     pub path: PathBuf,
     pub message: String,
+    /// Set when an earlier source took the skill's name, so a listing can
+    /// group the copies as Pi's collision diagnostics do. `path` is the
+    /// skipped copy as discovery found it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collision: Option<SkillCollision>,
+}
+
+/// The skill that kept a name another copy also used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SkillCollision {
+    pub name: String,
+    /// The canonical `SKILL.md` of the skill that loaded.
+    #[serde(serialize_with = "serialize_diagnostic_path")]
+    pub winner: PathBuf,
 }
 
 fn serialize_diagnostic_path<S: serde::Serializer>(

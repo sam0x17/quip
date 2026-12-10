@@ -1,6 +1,6 @@
 use super::{
-    DiscoveryLimits, SkillCatalog, SkillDescriptor, SkillDiagnostic, SkillError, SkillPaths,
-    SkillSettings, SkillSource, files, plugins,
+    DiscoveryLimits, SkillCatalog, SkillCollision, SkillDescriptor, SkillDiagnostic, SkillError,
+    SkillPaths, SkillSettings, SkillSource, files, plugins,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -137,11 +137,16 @@ struct Walker<'a> {
 
 impl Walker<'_> {
     fn warn(&mut self, path: &Path, message: impl Into<String>) {
+        self.record(SkillDiagnostic {
+            path: path.to_owned(),
+            message: message.into(),
+            collision: None,
+        });
+    }
+
+    fn record(&mut self, diagnostic: SkillDiagnostic) {
         if self.catalog.diagnostics.len() < self.limits.max_diagnostics {
-            self.catalog.diagnostics.push(SkillDiagnostic {
-                path: path.to_owned(),
-                message: message.into(),
-            });
+            self.catalog.diagnostics.push(diagnostic);
         } else {
             self.catalog.omitted_diagnostics = self.catalog.omitted_diagnostics.saturating_add(1);
         }
@@ -318,11 +323,16 @@ impl Walker<'_> {
         if self.settings.disabled_skills.contains(&metadata.name) {
             return Ok(());
         }
-        if self.names.contains_key(&metadata.name) {
-            self.warn(
-                origin,
-                "duplicate skill name; the earlier source takes precedence",
-            );
+        if let Some(winner) = self.names.get(&metadata.name) {
+            let collision = SkillCollision {
+                winner: winner.clone(),
+                name: metadata.name,
+            };
+            self.record(SkillDiagnostic {
+                path: origin.to_owned(),
+                message: "duplicate skill name; the earlier source takes precedence".into(),
+                collision: Some(collision),
+            });
             return Ok(());
         }
         let descriptor = SkillDescriptor {

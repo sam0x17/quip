@@ -1,8 +1,8 @@
 #![cfg(feature = "skills")]
 
 use quip_tools::skills::{
-    DiscoveryLimits, Invocation, SkillCatalog, SkillError, SkillPaths, SkillSettings, SkillSource,
-    body, discover, invocation_text,
+    DiscoveryLimits, Invocation, SkillCatalog, SkillCollision, SkillError, SkillPaths,
+    SkillSettings, SkillSource, body, discover, invocation_text,
 };
 use std::{
     fs,
@@ -110,12 +110,23 @@ fn discovery_does_not_decode_or_require_a_bounded_body() {
 #[test]
 fn precedence_is_explicit_then_codex_then_claude() {
     let fixture = Fixture::new();
-    fixture.skill(".claude/skills/first", "writing");
     let codex = fixture.skill(".codex/skills/second", "writing");
     let override_path = fixture.skill("custom/override", "writing");
+    let first = fixture.skill(".claude/skills/first", "writing");
     let catalog = fixture.catalog();
-    assert_eq!(catalog.skills[0].path, fs::canonicalize(codex).unwrap());
+    assert_eq!(catalog.skills[0].path, fs::canonicalize(&codex).unwrap());
     assert_eq!(catalog.diagnostics.len(), 1);
+    // The skipped copy names the canonical file that kept the name.
+    assert_eq!(catalog.diagnostics[0].path, first);
+    assert_eq!(
+        catalog.diagnostics[0].collision,
+        Some(SkillCollision {
+            name: "writing".into(),
+            winner: fs::canonicalize(&codex).unwrap(),
+        })
+    );
+    let wire = serde_json::to_value(&catalog.diagnostics[0]).unwrap();
+    assert_eq!(wire["collision"]["name"], "writing");
     let settings = SkillSettings {
         additional_dirs: vec![PathBuf::from("~/custom")],
         ..SkillSettings::default()
@@ -696,6 +707,7 @@ fn non_utf8_diagnostic_paths_remain_serializable() {
     let diagnostic = quip_tools::skills::SkillDiagnostic {
         path: std::ffi::OsString::from_vec(vec![b'/', 0xff]).into(),
         message: "source path is not UTF-8".into(),
+        collision: None,
     };
     assert!(
         serde_json::to_string(&diagnostic)
