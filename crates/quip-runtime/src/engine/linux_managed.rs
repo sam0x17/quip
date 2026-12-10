@@ -17,7 +17,10 @@ use quip_models::{
     EndpointConfig,
     catalog::{CatalogEntry, catalog_entry},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// The provisioned CUDA environments, under the state directory.
+const ENVIRONMENTS: &str = "llama-environments";
 
 pub struct ManagedLlamaPlan {
     settings: Settings,
@@ -79,7 +82,7 @@ impl ManagedLlamaPlan {
     fn verified_inputs(
         &self,
     ) -> SettingsResult<(linux_provision::LinuxEnvironment, VerifiedWeights)> {
-        let environment = linux_provision::installed(&self.state_dir.join("llama-environments"))
+        let environment = linux_provision::installed(&self.state_dir.join(ENVIRONMENTS))
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?
             .ok_or(SettingsError::Invalid(
                 "the pinned CUDA environment is missing; run quip setup --linux-candidate",
@@ -166,6 +169,19 @@ impl ManagedLlamaPlan {
     }
 }
 
+/// Whether process `pid` runs a llama.cpp server provisioned under
+/// `state_dir`: a managed router or its model worker, which runs the
+/// router's own executable. A probe stops them before it measures. The
+/// kernel's `/proc/<pid>/exe` link names the executable, which only the
+/// user's own processes let Quip read; without `/proc` nothing matches.
+pub fn runs_managed_llama(state_dir: &Path, pid: u32) -> bool {
+    let Ok(environments) = state_dir.join(ENVIRONMENTS).canonicalize() else {
+        return false;
+    };
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .is_ok_and(|executable| executable.starts_with(&environments))
+}
+
 /// This host against the RTX 4090 qualification profile: x86_64 Linux,
 /// 60 GiB of system RAM and a qualified GPU, with every unmet requirement and
 /// every notice, such as a GPU that drives a display.
@@ -191,6 +207,56 @@ mod tests {
     use super::*;
     use crate::capacity::CapacityTarget;
     use std::os::unix::fs::DirBuilderExt;
+
+    /// A process running an executable copied into a provisioned
+    /// environment is a managed llama.cpp process; one running the same
+    /// program from elsewhere is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_processes_running_a_provisioned_executable_are_managed_llama() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            process::{Child, Command},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state with spaces");
+        let environment = state.join(ENVIRONMENTS).join("environment-1");
+        std::fs::create_dir_all(&environment).unwrap();
+        let system = std::path::Path::new("/bin/sleep").canonicalize().unwrap();
+        let copied = environment.join("llama-server");
+        std::fs::copy(&system, &copied).unwrap();
+        std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spawn = |program: &Path| -> Child {
+            // Another test's fork can briefly hold the copy open for
+            // writing, which refuses its execution.
+            for _ in 0..100 {
+                match Command::new(program).arg("30").spawn() {
+                    Err(error)
+                        if error.raw_os_error()
+                            == Some(rustix::io::Errno::TXTBSY.raw_os_error()) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    spawned => return spawned.unwrap(),
+                }
+            }
+            panic!("{} stayed busy", program.display());
+        };
+        let mut managed = spawn(&copied);
+        let mut other = spawn(&system);
+        assert!(runs_managed_llama(&state, managed.id()));
+        assert!(!runs_managed_llama(&state, other.id()));
+        assert!(!runs_managed_llama(
+            &root.path().join("elsewhere"),
+            managed.id()
+        ));
+        for child in [&mut managed, &mut other] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        // An exited process matches nothing.
+        assert!(!runs_managed_llama(&state, managed.id()));
+    }
 
     #[test]
     fn the_engine_plan_and_the_installation_name_the_verified_tier() {

@@ -11,7 +11,7 @@ use crate::{
     capacity::{
         CapacityProbeReport, CapacityTarget, HostFact, ProbeAlternative, QuantizationCandidate,
         ReceiptLookup, VramFit, fingerprint, grouped,
-        host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts},
+        host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts, gpu::GpuComputeApp},
         read_report,
         stale::{short, staleness_with_facts},
         utc_date,
@@ -48,6 +48,10 @@ pub struct PlanContext<'a> {
     pub facts: &'a HostFacts,
     pub gpus: &'a dyn GpuInventory,
     pub options: EligibilityOptions,
+    /// Whether a compute process on the GPU is Quip's own managed llama.cpp
+    /// router or worker. A probe stops it before it measures, so the plan
+    /// counts its GPU memory as free.
+    pub quip_process: &'a dyn Fn(u32) -> bool,
 }
 
 /// Everything `quip probe --plan` reports. The JSON field names are stable
@@ -169,7 +173,12 @@ pub struct PlanPrediction {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlanVram {
+    /// The free memory the plan uses: `memory.free` with Quip's own worker
+    /// unloaded.
     pub free_bytes: u64,
+    /// The GPU memory of Quip's own loaded worker, which `free_bytes`
+    /// counts as free because a probe stops it first.
+    pub quip_worker_bytes: u64,
     /// Free memory less the 1,024 MiB reserve and 32 MiB creep allowance.
     pub available_bytes: u64,
     pub predicted_bytes: Option<u64>,
@@ -378,9 +387,19 @@ impl ProbePlan {
             line(format!("  Output: {} tokens", grouped(u64::from(tokens))));
         }
         if let Some(vram) = &prediction.vram {
+            let free = if vram.quip_worker_bytes > 0 {
+                format!(
+                    "{} MiB free with Quip's worker unloaded ({} MiB free now)",
+                    grouped(mib_floor(vram.free_bytes)),
+                    grouped(mib_floor(
+                        vram.free_bytes.saturating_sub(vram.quip_worker_bytes)
+                    ))
+                )
+            } else {
+                format!("{} MiB free", grouped(mib_floor(vram.free_bytes)))
+            };
             let mut text = format!(
-                "  GPU memory: {} MiB free, {} MiB available to the worker",
-                grouped(mib_floor(vram.free_bytes)),
+                "  GPU memory: {free}, {} MiB available to the worker",
                 grouped(mib_floor(vram.available_bytes))
             );
             if let Some(predicted) = vram.predicted_bytes {
@@ -755,26 +774,51 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                 None
             }
         });
+    // A probe stops Quip's own worker before it measures, so the plan
+    // counts the worker's memory as free. Other compute processes stay.
+    let mut quip_worker_mib = 0;
     if let Some(uuid) = &uuid {
         match context.gpus.compute_apps() {
             Ok(apps) => {
-                let apps: Vec<_> = apps.iter().filter(|app| &app.gpu_uuid == uuid).collect();
-                if !apps.is_empty() {
-                    let used: u64 = apps.iter().filter_map(|app| app.used_mib).sum();
+                let (quip, others): (Vec<_>, Vec<_>) = apps
+                    .iter()
+                    .filter(|app| &app.gpu_uuid == uuid)
+                    .partition(|app| (context.quip_process)(app.pid));
+                let used = |apps: &[&GpuComputeApp]| -> u64 {
+                    apps.iter().filter_map(|app| app.used_mib).sum()
+                };
+                if quip.iter().any(|app| app.used_mib.is_none()) {
+                    notes.push(
+                        "Quip's own llama.cpp worker is on the GPU, but the driver does not \
+                         report its memory, so the prediction uses the memory free now; more \
+                         is free once the worker unloads."
+                            .into(),
+                    );
+                } else if !quip.is_empty() {
+                    quip_worker_mib = used(&quip);
                     notes.push(format!(
-                        "{} compute process{} on the GPU use{} {} MiB, including any running \
-                         Quip engine; the prediction uses the memory free now. Stop the engine \
-                         with quip engine stop for a prediction without it.",
-                        apps.len(),
-                        if apps.len() == 1 { "" } else { "es" },
-                        if apps.len() == 1 { "s" } else { "" },
-                        grouped(used)
+                        "Quip's own llama.cpp worker uses {} MiB of GPU memory. A probe stops it \
+                         before measuring, so the prediction counts that memory as free.",
+                        grouped(quip_worker_mib)
+                    ));
+                }
+                if !others.is_empty() {
+                    let one = others.len() == 1;
+                    notes.push(format!(
+                        "{} compute process{} outside Quip use{} {} MiB of GPU memory; the \
+                         prediction uses the memory free beside {}.",
+                        others.len(),
+                        if one { "" } else { "es" },
+                        if one { "s" } else { "" },
+                        grouped(used(&others)),
+                        if one { "it" } else { "them" },
                     ));
                 }
             }
             Err(error) => notes.push(format!("Could not list the GPU's processes: {error}.")),
         }
     }
+    let plan_free_mib = free_mib.map(|mib| mib.saturating_add(quip_worker_mib));
 
     let model_limit = target.model_limit.unwrap_or(target.configured);
     let pin = managed.context_tokens.map(u64::from);
@@ -786,7 +830,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         candidate.backend_source_revision,
     );
     let mut chosen_model = None;
-    match (free_mib, overhead) {
+    match (plan_free_mib, overhead) {
         (Some(free_mib), Some(overhead)) => {
             let free_bytes = free_mib.saturating_mul(super::MIB);
             let plan = plan_quantization(
@@ -802,6 +846,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             prediction.estimate = Some(overhead.source.into());
             let mut vram = PlanVram {
                 free_bytes,
+                quip_worker_bytes: quip_worker_mib.saturating_mul(super::MIB),
                 available_bytes: plan.available_bytes,
                 predicted_bytes: None,
                 fit: None,
@@ -846,14 +891,14 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     }
     let instances = plan_linux_instances(
         chosen_model.as_ref(),
-        free_mib.map(|mib| mib.saturating_mul(super::MIB)),
+        plan_free_mib.map(|mib| mib.saturating_mul(super::MIB)),
         prediction.context_tokens,
     );
     prediction.instances = instances.instances;
     prediction.parallel = instances.parallel;
     prediction.instance_options = instances.alternatives;
     prediction.reasons = instances.reasons;
-    let available = free_mib.map(|mib| available_vram(mib.saturating_mul(super::MIB)));
+    let available = plan_free_mib.map(|mib| available_vram(mib.saturating_mul(super::MIB)));
     if available == Some(0) {
         notes.push("The GPU has less free memory than the 1,056 MiB reserve.".into());
     }

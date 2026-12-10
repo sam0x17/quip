@@ -7,6 +7,7 @@ use quip_runtime::{
         host::{EligibilityOptions, HostFacts, NvidiaSmi},
         plan::{PlanContext, ProbePlan},
     },
+    engine::runs_managed_llama,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -44,6 +45,7 @@ pub(crate) fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         facts,
         gpus: &gpus,
         options: EligibilityOptions::default(),
+        quip_process: &|pid| runs_managed_llama(&paths.state, pid),
     });
     if args.json {
         println!("{}", serde_json::to_string_pretty(&plan)?);

@@ -576,6 +576,17 @@ fn build(
     gpus: &FakeGpus,
     state: &std::path::Path,
 ) -> ProbePlan {
+    build_beside(settings, facts, gpus, state, &|_| false)
+}
+
+/// [`build`] with `quip_process` naming Quip's own llama.cpp processes.
+fn build_beside(
+    settings: &Settings,
+    facts: &HostFacts,
+    gpus: &FakeGpus,
+    state: &std::path::Path,
+    quip_process: &dyn Fn(u32) -> bool,
+) -> ProbePlan {
     ProbePlan::build(&PlanContext {
         settings,
         state_dir: state,
@@ -583,6 +594,7 @@ fn build(
         facts,
         gpus,
         options: EligibilityOptions::default(),
+        quip_process,
     })
 }
 
@@ -693,8 +705,123 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
             .unwrap()
             .starts_with("needs 20,081 MiB of free GPU memory")
     );
-    assert!(plan.notes[0].starts_with("1 compute process on the GPU uses 9,000 MiB"));
+    assert_eq!(
+        plan.notes[0],
+        "1 compute process outside Quip uses 9,000 MiB of GPU memory; the prediction uses the \
+         memory free beside it."
+    );
     assert!(plan.render().contains("  Cannot run: needs 20,081 MiB"));
+}
+
+/// Quip's worker in the 900-second idle window after a chat: 19,025 MiB at
+/// 32,768 tokens, with 5,041 MiB left free.
+const QUIP_WORKER: u32 = 31_337;
+
+fn gpu_with_quip_worker(free_mib: u64, used_mib: Option<u64>) -> FakeGpus {
+    let mut gpus = qualified_gpu(free_mib);
+    gpus.apps = vec![GpuComputeApp {
+        gpu_uuid: FIRST.into(),
+        pid: QUIP_WORKER,
+        used_mib,
+    }];
+    gpus
+}
+
+#[test]
+fn quips_own_loaded_worker_counts_as_free_gpu_memory() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let facts = linux_facts();
+    let quip = |pid: u32| pid == QUIP_WORKER;
+    let plan = build_beside(
+        &settings,
+        &facts,
+        &gpu_with_quip_worker(5_041, Some(19_025)),
+        directory.path(),
+        &quip,
+    );
+    // The same decision as on the idle GPU.
+    let prediction = &plan.prediction;
+    assert_eq!(prediction.error, None);
+    assert_eq!(prediction.quantization.as_deref(), Some("Q3_K_M"));
+    assert_eq!(prediction.context_tokens, Some(184_320));
+    let vram = prediction.vram.as_ref().unwrap();
+    assert_eq!(vram.free_bytes, QUALIFIED_FREE);
+    assert_eq!(vram.quip_worker_bytes, 19_025 * MIB);
+    assert_eq!(vram.available_bytes, 23_010 * MIB);
+    // Eligibility shows the GPU as it is now.
+    assert_eq!(plan.eligibility.gpu.as_ref().unwrap().free_mib, Some(5_041));
+    assert_eq!(
+        plan.notes,
+        [
+            "Quip's own llama.cpp worker uses 19,025 MiB of GPU memory. A probe stops it before \
+          measuring, so the prediction counts that memory as free."
+        ]
+    );
+    let text = plan.render();
+    assert!(
+        text.contains(
+            "  GPU memory: 24,066 MiB free with Quip's worker unloaded (5,041 MiB free now), \
+             23,010 MiB available to the worker, 22,944 MiB predicted\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Cannot run"), "{text}");
+
+    // However little is free beside the worker, the GPU is not short.
+    for free in [0, 1_000, 20_080] {
+        let plan = build_beside(
+            &settings,
+            &facts,
+            &gpu_with_quip_worker(free, Some(24_066 - free)),
+            directory.path(),
+            &quip,
+        );
+        assert_eq!(plan.prediction.context_tokens, Some(184_320), "{free}");
+        assert!(!plan.render().contains("Cannot run"), "{free}");
+    }
+
+    // Another process beside the worker still lowers the prediction.
+    let mut shared = gpu_with_quip_worker(1_000, Some(19_025));
+    shared.apps.push(GpuComputeApp {
+        gpu_uuid: FIRST.into(),
+        pid: 4_242,
+        used_mib: Some(4_041),
+    });
+    let plan = build_beside(&settings, &facts, &shared, directory.path(), &quip);
+    assert_eq!(
+        plan.prediction.vram.as_ref().unwrap().free_bytes,
+        20_025 * MIB
+    );
+    assert!(
+        plan.prediction
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("needs 20,081 MiB of free GPU memory")
+    );
+    assert_eq!(
+        plan.notes[1],
+        "1 compute process outside Quip uses 4,041 MiB of GPU memory; the prediction uses the \
+         memory free beside it."
+    );
+
+    // Without the worker's memory the plan uses what is free now and says so.
+    let plan = build_beside(
+        &settings,
+        &facts,
+        &gpu_with_quip_worker(5_041, None),
+        directory.path(),
+        &quip,
+    );
+    assert_eq!(plan.prediction.vram.as_ref().unwrap().quip_worker_bytes, 0);
+    assert!(plan.prediction.error.is_some());
+    assert!(plan.notes[0].starts_with(
+        "Quip's own llama.cpp worker is on the GPU, but the driver does not report its memory"
+    ));
 }
 
 #[test]
@@ -1049,6 +1176,16 @@ fn the_json_plan_has_a_stable_shape() {
             "output_tokens",
             "ple_ssd_offload",
             "quantization"
+        ]
+    );
+    assert_eq!(
+        keys(&json["prediction"]["vram"]),
+        [
+            "available_bytes",
+            "fit",
+            "free_bytes",
+            "predicted_bytes",
+            "quip_worker_bytes"
         ]
     );
     assert_eq!(keys(&json["fallback"]), ["applies", "current", "planned"]);
