@@ -302,7 +302,7 @@ pub fn prompt(rng: &mut SplitMix64, bytes: usize, extras: Extras) -> String {
         text.push_str("\n\n");
         let mut line = String::with_capacity(10_000);
         while line.len() < 10_000 {
-            line.push_str(rng.pick(WORDS));
+            line.push_str(rng.pick::<&str>(WORDS));
             line.push('_');
         }
         text.push_str(&fit(line, 10_000));
@@ -492,15 +492,15 @@ pub fn summary(rng: &mut SplitMix64, bytes: usize) -> String {
 }
 
 pub fn identifier(rng: &mut SplitMix64) -> &'static str {
-    rng.pick(IDENTIFIERS)
+    rng.pick::<&str>(IDENTIFIERS)
 }
 
 pub fn word(rng: &mut SplitMix64) -> &'static str {
-    rng.pick(WORDS)
+    rng.pick::<&str>(WORDS)
 }
 
 pub fn project_file(rng: &mut SplitMix64) -> &'static str {
-    rng.pick(PROJECT_FILES)
+    rng.pick::<&str>(PROJECT_FILES)
 }
 
 #[cfg(test)]
