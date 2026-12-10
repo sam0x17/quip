@@ -4,7 +4,7 @@
 //! complete configuration and the revision used to detect concurrent edits.
 
 use quip_runtime::RuntimePaths;
-use quip_types::{AgentSettings, DisplayProfile};
+use quip_types::{AgentSettings, DisplayProfile, McpServerRef, Revision};
 use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -46,6 +46,19 @@ pub trait Source: Send + Sync {
     /// records one (a Cargo Git install tracking the official repository).
     fn source_revision(&self, _paths: &RuntimePaths) -> Option<String> {
         None
+    }
+
+    /// Saves whether one MCP server is enabled in the global settings, the
+    /// top-level `lightpanda` flag for Lightpanda, and returns the saved
+    /// settings revision. Blocking: call it off the UI thread. The daemon
+    /// applies the flag to a chat when the client sends `Sync`.
+    fn set_mcp_enabled(
+        &self,
+        _paths: &RuntimePaths,
+        _server: &McpServerRef,
+        _enabled: bool,
+    ) -> Result<Revision, String> {
+        Err("Global settings are unavailable.".into())
     }
 }
 
@@ -157,5 +170,35 @@ impl SaveControl {
             return Err("Settings save cancelled.".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ReadOnly;
+
+    impl Source for ReadOnly {
+        fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+            Err("not opened in this test".into())
+        }
+    }
+
+    #[test]
+    fn a_source_without_global_settings_refuses_mcp_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        for server in [
+            McpServerRef::Configured("notes".into()),
+            McpServerRef::Lightpanda,
+        ] {
+            assert_eq!(
+                ReadOnly.set_mcp_enabled(&paths, &server, true),
+                Err("Global settings are unavailable.".into())
+            );
+        }
+        assert!(!root.path().join("config").exists());
     }
 }

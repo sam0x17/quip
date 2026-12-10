@@ -1,6 +1,8 @@
 use clap::Subcommand;
-use quip_runtime::{Client, RuntimePaths, SettingsError, SettingsSnapshot, SettingsStore};
-use quip_types::{ClientAction, McpTransport, ServerResult};
+use quip_runtime::{
+    Client, RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStore,
+};
+use quip_types::{ClientAction, McpServerRef, McpTransport, ServerResult};
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
 
@@ -73,7 +75,7 @@ async fn status(paths: &RuntimePaths, name: Option<&str>) -> Result<Value> {
 
 fn set_enabled(paths: &RuntimePaths, name: &str, enabled: bool) -> Result<Value> {
     let store = SettingsStore::open(&paths.config)?;
-    let saved = save_enabled(&store, name, enabled)?;
+    let saved = save_enabled(&store, &McpServerRef::Configured(name.to_owned()), enabled)?;
     let transport = saved
         .settings
         .mcp
@@ -90,6 +92,7 @@ fn set_enabled(paths: &RuntimePaths, name: &str, enabled: bool) -> Result<Value>
 #[derive(Debug)]
 pub(crate) enum EnableError {
     UnknownServer,
+    NoLightpandaExecutable,
     Settings(SettingsError),
 }
 
@@ -97,6 +100,9 @@ impl fmt::Display for EnableError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownServer => formatter.write_str("unknown MCP server"),
+            Self::NoLightpandaExecutable => {
+                formatter.write_str("set lightpanda_executable before enabling Lightpanda")
+            }
             Self::Settings(error) => error.fmt(formatter),
         }
     }
@@ -117,47 +123,71 @@ impl From<SettingsError> for EnableError {
     }
 }
 
-/// Saves whether one configured MCP server is enabled in the global settings
-/// and returns the snapshot that holds the flag. Only that leaf changes, so
-/// comments and other keys stay; a flag that already has the value is not
-/// written. When another writer saved between the read and the write, the file
-/// is read again and the write retried once, since setting the flag twice is
-/// harmless.
+/// Saves whether one configured MCP server, or Lightpanda through the
+/// top-level `lightpanda` flag, is enabled in the global settings, and returns
+/// the snapshot that holds the flag. Only that leaf changes, so comments and
+/// other keys stay; a flag that already has the value is not written. When
+/// another writer saved between the read and the write, the file is read again
+/// and the write retried once, since setting the flag twice is harmless.
 pub(crate) fn save_enabled(
     store: &SettingsStore,
-    name: &str,
+    server: &McpServerRef,
     enabled: bool,
 ) -> std::result::Result<SettingsSnapshot, EnableError> {
-    save_enabled_with(store, name, enabled, || {})
+    save_enabled_with(store, server, enabled, || {})
 }
 
 /// [`save_enabled`] with a hook that runs before each write, so tests can save
 /// a competing edit first.
 fn save_enabled_with(
     store: &SettingsStore,
-    name: &str,
+    server: &McpServerRef,
     enabled: bool,
     mut before_write: impl FnMut(),
 ) -> std::result::Result<SettingsSnapshot, EnableError> {
     let mut retried = false;
     loop {
         let mut snapshot = store.load()?;
-        let server = snapshot
-            .settings
-            .mcp
-            .servers
-            .get_mut(name)
-            .ok_or(EnableError::UnknownServer)?;
-        if server.enabled() == enabled {
+        if !set_flag(&mut snapshot.settings, server, enabled)? {
             return Ok(snapshot);
         }
-        server.set_enabled(enabled);
         before_write();
         match store.update(&snapshot.stamp, snapshot.settings) {
             Err(SettingsError::Conflict) if !retried => retried = true,
             result => return Ok(result?),
         }
     }
+}
+
+/// Sets the flag and reports whether that changed it.
+fn set_flag(
+    settings: &mut Settings,
+    server: &McpServerRef,
+    enabled: bool,
+) -> std::result::Result<bool, EnableError> {
+    match server {
+        McpServerRef::Configured(name) => {
+            let server = settings
+                .mcp
+                .servers
+                .get_mut(name)
+                .ok_or(EnableError::UnknownServer)?;
+            if server.enabled() == enabled {
+                return Ok(false);
+            }
+            server.set_enabled(enabled);
+        }
+        McpServerRef::Lightpanda => {
+            if enabled && settings.lightpanda_executable.is_none() {
+                return Err(EnableError::NoLightpandaExecutable);
+            }
+            if settings.lightpanda == enabled {
+                return Ok(false);
+            }
+            settings.lightpanda = enabled;
+        }
+    }
+    Ok(true)
 }
 
 fn saved_entry(name: &str, transport: McpTransport, enabled: bool) -> Value {
@@ -167,7 +197,6 @@ fn saved_entry(name: &str, transport: McpTransport, enabled: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_runtime::Settings;
 
     const DOCUMENT: &str = r#"# Shared by every chat
 schema_version = 1
@@ -198,6 +227,10 @@ url = "https://example.invalid/mcp"
         store
     }
 
+    fn notes() -> McpServerRef {
+        McpServerRef::Configured("notes".into())
+    }
+
     fn edit_prompt(store: &SettingsStore, prompt: &str) {
         let current = store.load().unwrap();
         let mut settings = current.settings;
@@ -209,7 +242,7 @@ url = "https://example.invalid/mcp"
     fn saving_a_server_flag_changes_only_that_leaf() {
         let root = tempfile::tempdir().unwrap();
         let store = store(root.path(), DOCUMENT);
-        let saved = save_enabled(&store, "notes", true).unwrap();
+        let saved = save_enabled(&store, &notes(), true).unwrap();
         assert_eq!(saved.stamp, store.load().unwrap().stamp);
         assert_eq!(saved.stamp.revision, 2);
         assert_eq!(
@@ -219,12 +252,58 @@ url = "https://example.invalid/mcp"
                 .replace("enabled = false # switched", "enabled = true # switched")
         );
 
-        let again = save_enabled(&store, "notes", true).unwrap();
+        let again = save_enabled(&store, &notes(), true).unwrap();
         assert_eq!(again.stamp, saved.stamp);
-        let off = save_enabled(&store, "remote", false).unwrap();
+        let off = save_enabled(&store, &McpServerRef::Configured("remote".into()), false).unwrap();
         assert_eq!(off.stamp.revision, 3);
         assert!(!off.settings.mcp.servers["remote"].enabled());
         assert!(off.settings.mcp.servers["notes"].enabled());
+    }
+
+    #[test]
+    fn lightpanda_flips_the_top_level_flag_and_needs_an_executable_to_enable() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path(), DOCUMENT);
+        let off = save_enabled(&store, &McpServerRef::Lightpanda, false).unwrap();
+        assert!(!off.settings.lightpanda);
+        assert_eq!(off.stamp.revision, 2);
+        assert!(off.toml.contains("lightpanda = false"));
+        assert!(off.toml.contains("# Shared by every chat"));
+        assert!(off.toml.contains("# Off until reviewed"));
+        assert_eq!(
+            save_enabled(&store, &McpServerRef::Lightpanda, false)
+                .unwrap()
+                .stamp,
+            off.stamp
+        );
+        let on = save_enabled(&store, &McpServerRef::Lightpanda, true).unwrap();
+        assert!(on.settings.lightpanda);
+        assert_eq!(on.stamp.revision, 3);
+        assert!(!on.toml.contains("lightpanda = "));
+        assert!(
+            on.toml
+                .contains("lightpanda_executable = \"/bin/true\" # checked build")
+        );
+
+        let bare = tempfile::tempdir().unwrap();
+        let store = self::store(
+            bare.path(),
+            &DOCUMENT.replace(
+                "lightpanda_executable = \"/bin/true\" # checked build\n",
+                "",
+            ),
+        );
+        let before = store.load().unwrap();
+        assert!(before.settings.lightpanda);
+        let error = save_enabled(&store, &McpServerRef::Lightpanda, true).unwrap_err();
+        assert!(matches!(error, EnableError::NoLightpandaExecutable));
+        assert_eq!(
+            error.to_string(),
+            "set lightpanda_executable before enabling Lightpanda"
+        );
+        assert_eq!(store.load().unwrap().toml, before.toml);
+        let saved = save_enabled(&store, &McpServerRef::Lightpanda, false).unwrap();
+        assert!(!saved.settings.lightpanda);
     }
 
     #[test]
@@ -232,7 +311,7 @@ url = "https://example.invalid/mcp"
         let root = tempfile::tempdir().unwrap();
         let store = store(root.path(), DOCUMENT);
         let mut writes = 0;
-        let saved = save_enabled_with(&store, "notes", true, || {
+        let saved = save_enabled_with(&store, &notes(), true, || {
             writes += 1;
             if writes == 1 {
                 edit_prompt(&store, "Saved by another client");
@@ -247,7 +326,7 @@ url = "https://example.invalid/mcp"
         assert!(saved.toml.contains("enabled = true # switched from /mcp"));
 
         let mut writes = 0;
-        let error = save_enabled_with(&store, "remote", false, || {
+        let error = save_enabled_with(&store, &McpServerRef::Lightpanda, false, || {
             writes += 1;
             edit_prompt(&store, &format!("Saved by another client {writes}"));
         })
@@ -258,7 +337,7 @@ url = "https://example.invalid/mcp"
             EnableError::Settings(SettingsError::Conflict)
         ));
         let current = store.load().unwrap();
-        assert!(current.settings.mcp.servers["remote"].enabled());
+        assert!(current.settings.lightpanda);
         assert_eq!(current.settings.system_prompt, "Saved by another client 2");
     }
 
@@ -267,19 +346,22 @@ url = "https://example.invalid/mcp"
         let root = tempfile::tempdir().unwrap();
         let store = store(root.path(), DOCUMENT);
         let before = store.load().unwrap();
-        let error = save_enabled(&store, "missing", true).unwrap_err();
+        let unknown = McpServerRef::Configured("missing".into());
+        let error = save_enabled(&store, &unknown, true).unwrap_err();
         assert!(matches!(error, EnableError::UnknownServer));
         assert_eq!(error.to_string(), "unknown MCP server");
         assert_eq!(store.load().unwrap().toml, before.toml);
 
         let empty = tempfile::tempdir().unwrap();
         let store = SettingsStore::open(empty.path().join("config")).unwrap();
-        let error = save_enabled(&store, "notes", false).unwrap_err();
-        assert!(matches!(
-            error,
-            EnableError::Settings(SettingsError::Missing)
-        ));
-        assert_eq!(error.to_string(), SettingsError::Missing.to_string());
+        for server in [notes(), McpServerRef::Lightpanda] {
+            let error = save_enabled(&store, &server, false).unwrap_err();
+            assert!(matches!(
+                error,
+                EnableError::Settings(SettingsError::Missing)
+            ));
+            assert_eq!(error.to_string(), SettingsError::Missing.to_string());
+        }
         assert!(!empty.path().join("config").exists());
     }
 }

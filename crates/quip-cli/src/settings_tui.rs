@@ -12,7 +12,9 @@ use quip_tui::settings::{
     Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
     Source,
 };
-use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
+use quip_types::{
+    ClientAction, DisplayProfile, LifecycleStatus, McpServerRef, Revision, ServerResult,
+};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 pub(crate) struct SettingsSource;
@@ -37,6 +39,18 @@ impl Source for SettingsSource {
             Err(SettingsError::Missing) => Ok(None),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    fn set_mcp_enabled(
+        &self,
+        paths: &RuntimePaths,
+        server: &McpServerRef,
+        enabled: bool,
+    ) -> Result<Revision, String> {
+        let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
+        crate::mcp_cli::save_enabled(&store, server, enabled)
+            .map(|saved| saved.stamp.revision)
+            .map_err(|error| error.to_string())
     }
 
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
@@ -534,6 +548,85 @@ mod tests {
         let saved = store.load().unwrap().settings;
         assert!(!saved.lightpanda);
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
+    }
+
+    #[test]
+    fn mcp_switches_save_one_leaf_and_keep_comments_and_other_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource
+                .set_mcp_enabled(&paths, &McpServerRef::Lightpanda, false)
+                .unwrap_err(),
+            SettingsError::Missing.to_string()
+        );
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = r#"# Reviewed settings
+schema_version = 1
+revision = 0
+system_prompt = "Keep this prompt"
+lightpanda_executable = "/bin/true"
+
+[execution]
+mode = "journal_only"
+
+[appearance]
+hide_thinking = true
+
+# Disabled until reviewed
+[mcp.servers.notes]
+transport = "stdio"
+enabled = false # flipped from /mcp
+executable = "/bin/sh"
+cwd = "/tmp"
+
+[mcp.servers.remote]
+transport = "streamable_http"
+enabled = false
+url = "https://example.invalid/mcp"
+"#;
+        let before = store.update_document(&initial.stamp, document).unwrap();
+        let notes = McpServerRef::Configured("notes".into());
+
+        assert_eq!(SettingsSource.set_mcp_enabled(&paths, &notes, true), Ok(2));
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.toml,
+            document
+                .replace("revision = 0", "revision = 2")
+                .replace("enabled = false # flipped", "enabled = true # flipped")
+        );
+        assert_eq!(saved.settings.appearance, before.settings.appearance);
+        assert!(!saved.settings.mcp.servers["remote"].enabled());
+        assert_eq!(SettingsSource.set_mcp_enabled(&paths, &notes, true), Ok(2));
+
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, false),
+            Ok(3)
+        );
+        let saved = store.load().unwrap();
+        assert!(!saved.settings.lightpanda);
+        assert!(saved.toml.contains("# Disabled until reviewed"));
+        assert!(saved.settings.mcp.servers["notes"].enabled());
+        assert_eq!(saved.settings.system_prompt, "Keep this prompt");
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, true),
+            Ok(4)
+        );
+        assert!(store.load().unwrap().settings.lightpanda);
+
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(
+                &paths,
+                &McpServerRef::Configured("missing".into()),
+                true
+            ),
+            Err("unknown MCP server".into())
+        );
+        assert_eq!(store.load().unwrap().stamp.revision, 4);
+        assert!(!root.path().join("state").exists());
     }
 
     #[tokio::test]
