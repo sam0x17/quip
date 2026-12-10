@@ -6,7 +6,7 @@
 
 use crate::context::{
     NativeProjection, SystemState, compaction_message,
-    notices::{split_import_notices, with_import_notices},
+    notices::{neutralize_notice_lines, split_import_notices, with_import_notices},
     user_shell_message,
 };
 use quip_store::BlobStore;
@@ -889,7 +889,9 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         progress,
     )
     .await?;
-    let summary = with_import_notices(&plan.import_notices, &result.text);
+    // The model's text cannot pose as a kept notice: a line that starts like
+    // one is escaped before the real notices are put on top.
+    let summary = with_import_notices(&plan.import_notices, &neutralize_notice_lines(&result.text));
     let checkpoint_tokens = estimate_messages(&[compaction_message(&summary)]).tokens;
     let checkpoint_limit = plan
         .policy

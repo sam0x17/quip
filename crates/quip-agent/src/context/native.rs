@@ -2,7 +2,7 @@ use super::{
     BRANCH_PREFIX, BRANCH_SUFFIX, IssueKind, MessageGroup, ProjectionError, ProjectionIssue,
     SystemState, compaction_message,
     groups::{MessageShape, group_messages},
-    notices::{IMPORT_BOUNDARY_KIND, IMPORT_NOTICE_PREFIX, ImportNotice, split_import_notices},
+    notices::{IMPORT_BOUNDARY_KIND, ImportNotice, is_import_start_notice, split_import_notices},
     system::SystemAccumulator,
     user_shell_message,
 };
@@ -204,8 +204,8 @@ impl ProjectionBuilder {
                 validate_native_message(message, node.id, &mut result.issues);
                 if let NodePayload::CustomMessage { kind, .. } = &node.payload
                     && kind == IMPORT_BOUNDARY_KIND
-                    && let Some(ContentBlock::Text { text }) = message.content.first()
-                    && text.starts_with(IMPORT_NOTICE_PREFIX)
+                    && let [ContentBlock::Text { text }] = message.content.as_slice()
+                    && is_import_start_notice(text)
                 {
                     result.import_notices.push(ImportNotice {
                         message_index: Some(result.messages.len()),

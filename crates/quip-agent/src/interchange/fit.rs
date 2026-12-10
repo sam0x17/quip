@@ -33,7 +33,7 @@ use crate::{
     context::{
         compaction_message,
         counters::{count_bytes, count_message, count_text},
-        notices::{IMPORT_END_NOTICE, with_import_notices},
+        notices::{IMPORT_END_NOTICE, notice_file_name, notice_hash, with_import_notices},
         project_native,
     },
     secrets::KnownSecrets,
@@ -369,7 +369,7 @@ fn shown_line(
     conversation_count: usize,
     elided_count: usize,
 ) -> String {
-    let short_hash: String = prepared.source.sha256.chars().take(12).collect();
+    let short_hash = notice_hash(&prepared.source.sha256);
     let mut line = format!(
         "Shown: turns {shown_start}–{total} (the last {full_count} in full; {conversation_count} \
          without tool activity)."
@@ -384,7 +384,7 @@ fn shown_line(
         line,
         " The complete imported history is in this chat's tree (/tree) and in the stored copy of \
          {} (sha256 {short_hash}).",
-        prepared.source.file_name
+        notice_file_name(&prepared.source.file_name)
     );
     line
 }

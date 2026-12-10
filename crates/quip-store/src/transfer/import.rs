@@ -160,6 +160,32 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
     }
 }
 
+/// The import-boundary kind is reserved for the notices Quip writes. A copied
+/// chat keeps a notice whose text is exactly one Quip writes, so its keep
+/// rule still applies; any other message of that kind is renamed.
+pub fn with_reserved_kinds(payload: NodePayload) -> NodePayload {
+    match payload {
+        NodePayload::CustomMessage {
+            kind,
+            content,
+            display,
+        } if kind == IMPORT_BOUNDARY_KIND => {
+            let genuine = matches!(content.as_slice(),
+                [ContentBlock::Text { text }] if is_import_boundary_notice(text));
+            NodePayload::CustomMessage {
+                kind: if genuine {
+                    kind
+                } else {
+                    foreign_custom_kind(kind)
+                },
+                content,
+                display,
+            }
+        }
+        payload => payload,
+    }
+}
+
 /// Content rules that native appends enforce, applied to imported records.
 pub(super) fn validate_payload(payload: &NodePayload) -> Result<()> {
     validate_record_size(payload)?;
@@ -380,7 +406,7 @@ impl Visitor for Importer<'_> {
 
     fn node(&mut self, record: NodeRecord) -> Result<()> {
         self.graph.node(&record)?;
-        let mut payload = without_system_prompt(record.payload);
+        let mut payload = with_reserved_kinds(without_system_prompt(record.payload));
         match &mut payload {
             NodePayload::ContextEdit { target, .. }
             | NodePayload::ImportedMetadata(ImportedMetadata::Label { target, .. })

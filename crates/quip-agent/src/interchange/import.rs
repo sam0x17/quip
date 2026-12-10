@@ -24,7 +24,8 @@ use crate::{
     context::{
         IssueKind,
         notices::{
-            IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, import_start_notice, with_import_notices,
+            IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, import_start_notice, notice_file_name,
+            notice_hash, with_import_notices,
         },
         project_native,
         stored::{admit_image, text_or_blob},
@@ -828,11 +829,10 @@ impl<'a> Builder<'a> {
             }
             _ => "undated".into(),
         };
-        let short_hash: String = self.source.sha256.chars().take(12).collect();
         let notice = import_start_notice(
-            agent.display_name(),
-            &self.source.file_name,
-            &short_hash,
+            agent,
+            &notice_file_name(&self.source.file_name),
+            &notice_hash(&self.source.sha256),
             &dates,
         );
         let mut chain = Chain {
