@@ -403,6 +403,28 @@ impl CapacityProbeReport {
             .unwrap_or(self.decision.instances)
     }
 
+    /// Whether this run validated `profile`: its own, or the profile of an
+    /// alternative in the other memory mode it validated and kept as a
+    /// candidate, which a receipt has after a memory-mode switch applied
+    /// that candidate.
+    pub fn validated(&self, profile: &CapacityProfile) -> bool {
+        if self.profile == *profile {
+            return true;
+        }
+        let alternative = CapacityProfile {
+            instances: profile.instances,
+            ple_ssd_offload: profile.ple_ssd_offload,
+            ..self.profile.clone()
+        };
+        alternative == *profile
+            && profile.ple_ssd_offload != self.profile.ple_ssd_offload
+            && self.alternatives.iter().any(|candidate| {
+                candidate.is_validated()
+                    && candidate.ple_ssd_offload == Some(profile.ple_ssd_offload)
+                    && candidate.instances == Some(profile.instances)
+            })
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != CAPACITY_RECORD_SCHEMA_VERSION {
             return Err("unsupported capacity report schema");
@@ -1246,6 +1268,48 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    /// A run validated its own profile and the profile of an alternative
+    /// in the other memory mode it validated, and nothing else.
+    #[test]
+    fn a_report_validated_its_profile_and_its_validated_alternative() {
+        let mut report = report();
+        let own = report.profile.clone();
+        let offloaded = CapacityProfile {
+            ple_ssd_offload: true,
+            ..own.clone()
+        };
+        assert!(report.validated(&own));
+        assert!(!report.validated(&offloaded));
+        let offload = |instances: u32, measured: bool| ProbeAlternative {
+            instances: Some(instances),
+            ple_ssd_offload: Some(true),
+            quantization: None,
+            available: true,
+            measured,
+            context_tokens: Some(917_504),
+            reason: None,
+            resident_bytes: Some(39_664_628_204),
+        };
+        // Predicted, not validated.
+        report.alternatives = vec![offload(1, false)];
+        assert!(!report.validated(&offloaded));
+        report.alternatives = vec![offload(1, true), offload(2, false)];
+        assert!(report.validated(&offloaded));
+        assert!(!report.validated(&CapacityProfile {
+            instances: 2,
+            ..offloaded.clone()
+        }));
+        // Another host's or model's profile is not this run's.
+        assert!(!report.validated(&CapacityProfile {
+            host: "sha256:another".into(),
+            ..offloaded
+        }));
+        assert!(!report.validated(&CapacityProfile {
+            weights: "other/weights@2".into(),
+            ..own
+        }));
     }
 
     /// A pinned count is what the decision measured; the recommendation is

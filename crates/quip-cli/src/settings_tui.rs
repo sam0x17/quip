@@ -5,8 +5,9 @@ use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     capacity::{
-        CapacityProbeReport, CapacityTarget, ReceiptLookup, alternative_candidate_id, grouped,
-        plan::memory_mode_costs, read_candidate, read_report, utc_date,
+        CapacityCandidate, CapacityProbeReport, CapacityReceipt, CapacityTarget, ReceiptLookup,
+        alternative_candidate_id, grouped, plan::memory_mode_costs, read_candidate, read_report,
+        utc_date,
     },
     engine::omlx::maximum_instances,
     lifecycle_status,
@@ -360,11 +361,16 @@ impl EditSession {
         };
         let mut applied = settings_applied(profile);
         // A switch to a memory mode the last probe validated applies its
-        // ceiling without measuring again.
-        if let Ok(saved) = self.store.load()
-            && let Some(note) = apply_measured_alternative(&self.paths, &saved.settings).await
-        {
-            applied.message = format!("{} {note}", applied.message);
+        // ceiling without measuring again; a switch to one it did not runs
+        // at the fallback, which the message says.
+        if let Ok(saved) = self.store.load() {
+            let note = match apply_measured_alternative(&self.paths, &saved.settings).await {
+                Some(note) => Some(note),
+                None => unmeasured_mode_note(&self.original, &saved.settings, &self.paths),
+            };
+            if let Some(note) = note {
+                applied.message = format!("{} {note}", applied.message);
+            }
         }
         Ok(applied)
     }
@@ -590,16 +596,45 @@ async fn start_probe(client: &mut Client, scope: CapacityScope) -> Result<String
     }
 }
 
-/// How long measuring the context takes on a Mac, for the instance editor.
-const CONTEXT_PROBE_DURATION: &str = "about 10 minutes";
+/// How long the probe after a settings change stops the model on the
+/// backend `settings` run: a context-only probe and a full one take about
+/// as long.
+fn probe_duration(settings: &Settings) -> String {
+    quip_runtime::capacity::plan::probe_duration(match settings.execution {
+        ExecutionSettings::ManagedLlamaCpp(_) => "llama.cpp",
+        _ => "omlx",
+    })
+}
 
-/// The capacity report of the measurement that applies to managed oMLX
-/// `settings`, with that measurement's ceiling and the fallback an
-/// unmeasured profile runs at.
-fn matching_report(
-    settings: &Settings,
-    paths: &RuntimePaths,
-) -> Option<(CapacityProbeReport, u64, u64)> {
+fn memory_mode(ple_ssd_offload: bool) -> MemoryMode {
+    if ple_ssd_offload {
+        MemoryMode::SsdPle
+    } else {
+        MemoryMode::Resident
+    }
+}
+
+/// `settings` with managed oMLX holding the embeddings in `mode`.
+pub(crate) fn with_memory_mode(settings: &Settings, mode: MemoryMode) -> Settings {
+    let mut settings = settings.clone();
+    if let ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution {
+        managed.qwen4_ple_ssd_offload = mode == MemoryMode::SsdPle;
+    }
+    settings
+}
+
+/// The measurement that applies to managed oMLX `settings`: its receipt,
+/// the capacity report of the run that validated it, which is the run's
+/// own profile or, after a memory-mode switch applied it, the alternative
+/// the run validated beside it, and the fallback an unmeasured profile
+/// runs at.
+struct Matching {
+    report: CapacityProbeReport,
+    receipt: CapacityReceipt,
+    fallback: u64,
+}
+
+fn matching_report(settings: &Settings, paths: &RuntimePaths) -> Option<Matching> {
     let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
         return None;
     };
@@ -610,8 +645,32 @@ fn matching_report(
     let report = read_report(&paths.state, &target.profile.backend, &target.profile.model)
         .ok()
         .flatten()
-        .filter(|report| report.profile == receipt.profile)?;
-    Some((report, receipt.context_tokens, target.fallback))
+        .filter(|report| report.validated(&receipt.profile))?;
+    Some(Matching {
+        report,
+        receipt,
+        fallback: target.fallback,
+    })
+}
+
+/// The candidate `report`'s run kept for the memory mode of managed oMLX
+/// `settings`, while it still applies to them: switching to that mode
+/// installs it without a probe. Candidates expire after a week, and a run
+/// that could not write one only measured it.
+pub(crate) fn mode_candidate(
+    paths: &RuntimePaths,
+    settings: &Settings,
+    report: &CapacityProbeReport,
+) -> Option<CapacityCandidate> {
+    let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
+        return None;
+    };
+    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let id = alternative_candidate_id(&report.run_id, target.profile.ple_ssd_offload);
+    read_candidate(&paths.state, &id)
+        .ok()
+        .flatten()
+        .filter(|candidate| candidate.is_applicable(&target, quip_runtime::now_ms()))
 }
 
 /// The instance editor's rows from the capacity report of the measurement
@@ -624,8 +683,19 @@ fn instance_report(
     limit: Option<u32>,
 ) -> Option<InstanceReport> {
     let limit = limit.filter(|limit| *limit > 0)?;
-    let (report, measured_tokens, fallback) = matching_report(settings, paths)?;
-    Some(report_rows(&report, measured_tokens, fallback, limit))
+    let matching = matching_report(settings, paths)?;
+    let receipt = &matching.receipt;
+    Some(report_rows(
+        &matching.report,
+        (
+            memory_mode(receipt.profile.ple_ssd_offload),
+            receipt.profile.instances,
+            receipt.context_tokens,
+        ),
+        matching.fallback,
+        limit,
+        probe_duration(settings),
+    ))
 }
 
 /// The Model memory row: managed oMLX chooses between resident and
@@ -641,17 +711,50 @@ fn memory_choices(settings: &Settings, paths: &RuntimePaths) -> Option<MemoryCho
             ),
             options: Vec::new(),
             fallback_tokens: 0,
-            probe_duration: CONTEXT_PROBE_DURATION.into(),
+            probe_duration: probe_duration(settings),
         }),
         ExecutionSettings::ManagedOmlx(_) => {
+            let target = CapacityTarget::for_installation(settings, &paths.config);
+            let fallback = target.as_ref().map_or(0, |target| target.fallback);
             let matching = matching_report(settings, paths);
-            let fallback = CapacityTarget::for_installation(settings, &paths.config)
-                .map_or(0, |target| target.fallback);
+            let modes = [MemoryMode::Resident, MemoryMode::SsdPle];
+            let report = match &matching {
+                Some(matching) => Some(matching.report.clone()),
+                None => target.as_ref().and_then(|target| {
+                    read_report(&paths.state, &target.profile.backend, &target.profile.model)
+                        .ok()
+                        .flatten()
+                }),
+            };
+            // A mode is measured where its receipt applies, or where a
+            // candidate of the run applies, which a switch to it installs;
+            // any other mode, whatever the report says, runs at the
+            // fallback until it is measured.
+            let validated = modes.map(|mode| {
+                if let Some(matching) = &matching
+                    && memory_mode(matching.receipt.profile.ple_ssd_offload) == mode
+                {
+                    return Some((
+                        matching.receipt.profile.instances,
+                        matching.receipt.context_tokens,
+                    ));
+                }
+                let candidate =
+                    mode_candidate(paths, &with_memory_mode(settings, mode), report.as_ref()?)?;
+                Some((
+                    candidate.receipt.profile.instances,
+                    candidate.receipt.context_tokens,
+                ))
+            });
+            // Without a matching measurement, the last report still says
+            // what each mode costs while a candidate of its run applies.
+            let report =
+                report.filter(|_| matching.is_some() || validated.iter().any(Option::is_some));
             Some(memory_rows(
-                matching
-                    .as_ref()
-                    .map(|(report, tokens, _)| (report, *tokens)),
+                report.as_ref(),
+                validated,
                 fallback,
+                probe_duration(settings),
             ))
         }
         _ => None,
@@ -659,20 +762,32 @@ fn memory_choices(settings: &Settings, paths: &RuntimePaths) -> Option<MemoryCho
 }
 
 /// Both memory modes with what the report, or the benchmark, says of each.
-fn memory_rows(report: Option<(&CapacityProbeReport, u64)>, fallback_tokens: u64) -> MemoryChoices {
-    let costs = memory_mode_costs(report.map(|(report, _)| report), report.map(|(_, t)| t));
+/// `validated` holds, for resident and then SSD-backed embeddings, the
+/// count and ceiling a switch to the mode applies without a probe: only
+/// those read as measured ceilings.
+fn memory_rows(
+    report: Option<&CapacityProbeReport>,
+    validated: [Option<(u32, u64)>; 2],
+    fallback_tokens: u64,
+    probe_duration: String,
+) -> MemoryChoices {
+    let costs = memory_mode_costs(report, None);
     MemoryChoices {
         fixed: None,
         options: costs
             .into_iter()
-            .map(|cost| MemoryOption {
-                mode: cost.mode,
-                detail: cost.describe(),
-                measured_counts: cost.validated.map(|(count, _)| count).into_iter().collect(),
+            .zip(validated)
+            .map(|(mut cost, validated)| {
+                cost.validated = validated;
+                MemoryOption {
+                    mode: cost.mode,
+                    detail: cost.describe(),
+                    measured_counts: validated.map(|(count, _)| count).into_iter().collect(),
+                }
             })
             .collect(),
         fallback_tokens,
-        probe_duration: CONTEXT_PROBE_DURATION.into(),
+        probe_duration,
     }
 }
 
@@ -698,8 +813,8 @@ fn hardware_probe(settings: &Settings, paths: &RuntimePaths) -> Option<String> {
     })
 }
 
-/// The candidate of the last probe's validated alternative for managed
-/// oMLX `settings`, when no measurement applies to them yet: its run ID,
+/// The candidate of the last probe's validated profile for managed oMLX
+/// `settings`, when no measurement applies to them yet: its run ID,
 /// memory mode and ceiling.
 pub(crate) fn measured_alternative(
     paths: &RuntimePaths,
@@ -715,17 +830,40 @@ pub(crate) fn measured_alternative(
     let report = read_report(&paths.state, &target.profile.backend, &target.profile.model)
         .ok()
         .flatten()?;
-    let run_id = alternative_candidate_id(&report.run_id, target.profile.ple_ssd_offload);
-    let candidate = read_candidate(&paths.state, &run_id).ok().flatten()?;
-    if !candidate.is_applicable(&target, quip_runtime::now_ms()) {
+    let candidate = mode_candidate(paths, settings, &report)?;
+    Some((
+        candidate.run_id,
+        memory_mode(target.profile.ple_ssd_offload),
+        candidate.receipt.context_tokens,
+    ))
+}
+
+/// What a save that switched the memory mode of managed oMLX from
+/// `original` to `saved` says when no measurement applies to the new mode
+/// and none was applied: it runs at the conservative fallback until a
+/// probe measures it.
+fn unmeasured_mode_note(
+    original: &Settings,
+    saved: &Settings,
+    paths: &RuntimePaths,
+) -> Option<String> {
+    let (ExecutionSettings::ManagedOmlx(before), ExecutionSettings::ManagedOmlx(after)) =
+        (&original.execution, &saved.execution)
+    else {
+        return None;
+    };
+    if before.qwen4_ple_ssd_offload == after.qwen4_ple_ssd_offload {
         return None;
     }
-    let mode = if target.profile.ple_ssd_offload {
-        MemoryMode::SsdPle
-    } else {
-        MemoryMode::Resident
-    };
-    Some((run_id, mode, candidate.receipt.context_tokens))
+    let target = CapacityTarget::for_installation(saved, &paths.config)?;
+    if !target.automatic || matches!(target.lookup(&paths.state), ReceiptLookup::Matched(_)) {
+        return None;
+    }
+    Some(format!(
+        "{} has no measurement that applies, so Quip uses {} tokens until a probe measures it.",
+        memory_mode(after.qwen4_ple_ssd_offload).label(),
+        grouped(target.fallback)
+    ))
 }
 
 /// After managed oMLX settings switch to a memory mode the last probe
@@ -768,27 +906,32 @@ pub(crate) async fn apply_measured_alternative(
     })
 }
 
-/// Each count up to `limit`: the measured one with its validated context,
-/// and the others as the report predicts them or says why they cannot run.
+/// Each count up to `limit` in each memory mode `report` covers: the run's
+/// count in its own mode with its validated context, and the others as the
+/// report predicts them or says why they cannot run. `receipt` is the mode,
+/// count and ceiling of the receipt that applies, the run's own or the
+/// alternative a memory-mode switch applied.
 fn report_rows(
     report: &CapacityProbeReport,
-    measured_tokens: u64,
+    receipt: (MemoryMode, u32, u64),
     fallback_tokens: u64,
     limit: u32,
+    probe_duration: String,
 ) -> InstanceReport {
-    let measured = report.profile.instances;
-    let memory = if report.decision.ple_ssd_offload {
-        MemoryMode::SsdPle
+    let run = report.profile.instances;
+    let memory = memory_mode(report.decision.ple_ssd_offload);
+    let run_tokens = if receipt.0 == memory {
+        receipt.2
     } else {
-        MemoryMode::Resident
+        report.decision.context_tokens
     };
     let mut rows: Vec<InstanceRow> = (1..=limit)
         .map(|count| {
-            if count == measured {
+            if count == run {
                 return InstanceRow {
                     memory,
                     count,
-                    detail: format!("{} measured", grouped(measured_tokens)),
+                    detail: format!("{} measured", grouped(run_tokens)),
                     available: true,
                 };
             }
@@ -868,11 +1011,11 @@ fn report_rows(
     rows.extend(others);
     InstanceReport {
         recommended: report.recommended_instances().clamp(1, limit),
-        measured,
-        memory,
+        measured: receipt.1,
+        memory: receipt.0,
         rows,
         fallback_tokens,
-        probe_duration: CONTEXT_PROBE_DURATION.into(),
+        probe_duration,
     }
 }
 
@@ -1389,7 +1532,13 @@ mod tests {
                 ),
             ],
         );
-        let rows = report_rows(&report, 589_824, 262_144, 4);
+        let rows = report_rows(
+            &report,
+            (MemoryMode::Resident, 1, 589_824),
+            262_144,
+            4,
+            mac(),
+        );
         let details: Vec<(u32, &str, bool)> = rows
             .rows
             .iter()
@@ -1414,19 +1563,38 @@ mod tests {
         );
         assert_eq!((rows.recommended, rows.measured), (2, 1));
         assert_eq!(rows.fallback_tokens, 262_144);
-        assert_eq!(rows.probe_duration, "about 10 minutes");
+        assert_eq!(
+            rows.probe_duration,
+            "about 8 minutes, usually under 20, at most 45"
+        );
 
         // The heuristic RAM limit is the hard upper bound.
-        let capped = report_rows(&report, 589_824, 262_144, 1);
+        let capped = report_rows(
+            &report,
+            (MemoryMode::Resident, 1, 589_824),
+            262_144,
+            1,
+            mac(),
+        );
         assert_eq!(capped.rows.len(), 1);
         assert_eq!(capped.recommended, 1);
         // A count the report says nothing about is offered as unmeasured.
-        let sparse = report_rows(&mac_report(2, Vec::new()), 573_440, 262_144, 3);
+        let sparse = report_rows(
+            &mac_report(2, Vec::new()),
+            (MemoryMode::Resident, 2, 573_440),
+            262_144,
+            3,
+            mac(),
+        );
         let details: Vec<&str> = sparse.rows.iter().map(|row| row.detail.as_str()).collect();
         assert_eq!(
             details,
             ["not measured", "573,440 measured", "not measured"]
         );
+    }
+
+    fn mac() -> String {
+        quip_runtime::capacity::plan::probe_duration("omlx")
     }
 
     fn offload(
@@ -1447,7 +1615,7 @@ mod tests {
     /// count a switch to it applies without a probe.
     #[test]
     fn memory_rows_annotate_from_the_report_or_the_benchmark() {
-        let without = memory_rows(None, 262_144);
+        let without = memory_rows(None, [None, None], 262_144, mac());
         let details: Vec<(MemoryMode, &str, &[u32])> = without
             .options
             .iter()
@@ -1485,7 +1653,12 @@ mod tests {
             bytes_per_token: 46_080,
             guard_bytes_per_token: None,
         });
-        let measured = memory_rows(Some((&report, 589_824)), 262_144);
+        let measured = memory_rows(
+            Some(&report),
+            [Some((1, 589_824)), Some((1, 1_048_576))],
+            262_144,
+            mac(),
+        );
         let details: Vec<(&str, &[u32])> = measured
             .options
             .iter()
@@ -1501,7 +1674,13 @@ mod tests {
 
         // The instance editor shows the same configuration: each count in
         // each mode the report covers.
-        let rows = report_rows(&report, 589_824, 262_144, 2);
+        let rows = report_rows(
+            &report,
+            (MemoryMode::Resident, 1, 589_824),
+            262_144,
+            2,
+            mac(),
+        );
         let offloaded: Vec<(u32, &str)> = rows
             .rows
             .iter()
@@ -1513,6 +1692,165 @@ mod tests {
             [(1, "1,048,576 measured"), (2, "372,736 predicted")]
         );
         assert_eq!(rows.memory, MemoryMode::Resident);
+    }
+
+    /// A probe that validated both memory modes, run `r1` on this host:
+    /// its report, its resident receipt and the candidates it kept, the
+    /// offload one created `offload_age_ms` ago.
+    fn probed_both_modes(paths: &RuntimePaths, offload_age_ms: u64) -> (Settings, Settings) {
+        let mut resident = omlx_settings(None);
+        let ExecutionSettings::ManagedOmlx(managed) = &mut resident.execution else {
+            unreachable!()
+        };
+        managed.model = "qwen4-abliterated".into();
+        let offloaded = with_memory_mode(&resident, MemoryMode::SsdPle);
+        let target = |settings: &Settings| {
+            CapacityTarget::for_installation(settings, &paths.config)
+                .unwrap()
+                .profile
+        };
+        let mut report = mac_report(1, vec![offload(1, Some(917_504), true)]);
+        report.profile = target(&resident);
+        report.memory_model = Some(quip_runtime::capacity::MemoryModel {
+            resident_bytes: 62_706_000_000,
+            bytes_per_token: 46_080,
+            guard_bytes_per_token: None,
+        });
+        quip_runtime::capacity::write_report(&paths.state, &report).unwrap();
+        let now = quip_runtime::now_ms();
+        let receipt = |settings: &Settings, tokens: u64| {
+            quip_runtime::capacity::CapacityReceipt::new(target(settings), tokens, now, "fixture")
+        };
+        quip_runtime::capacity::write_receipt(&paths.state, &receipt(&resident, 589_824)).unwrap();
+        for (settings, tokens, age) in [
+            (&resident, 589_824, 0),
+            (&offloaded, 917_504, offload_age_ms),
+        ] {
+            let offload = settings != &resident;
+            quip_runtime::capacity::write_candidate(
+                &paths.state,
+                &CapacityCandidate::new(
+                    alternative_candidate_id("r1", offload),
+                    receipt(settings, tokens),
+                    now - age,
+                ),
+            )
+            .unwrap();
+        }
+        (resident, offloaded)
+    }
+
+    /// The Model memory row calls a mode's ceiling measured, and a switch to
+    /// it skips the question, only while the run's candidate for it still
+    /// applies: an expired one leaves the measured footprint and asks to
+    /// probe, as an unmeasured mode does.
+    #[test]
+    fn a_mode_reads_as_measured_only_while_its_candidate_applies() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let (resident, offloaded) = probed_both_modes(&paths, 0);
+        let rows = |choices: MemoryChoices| -> Vec<(String, Vec<u32>)> {
+            choices
+                .options
+                .into_iter()
+                .map(|option| (option.detail, option.measured_counts))
+                .collect()
+        };
+        assert_eq!(
+            rows(memory_choices(&resident, &paths).unwrap()),
+            [
+                ("58.4 GiB, 589,824 tokens measured".to_owned(), vec![1]),
+                (
+                    "36.9 GiB, 917,504 measured, ~10% slower".to_owned(),
+                    vec![1]
+                ),
+            ]
+        );
+        assert!(measured_alternative(&paths, &offloaded).is_some());
+
+        let (_root, paths) = crate::fake_daemon::paths();
+        let (resident, offloaded) =
+            probed_both_modes(&paths, quip_runtime::capacity::CANDIDATE_LIFETIME_MS + 1);
+        let choices = memory_choices(&resident, &paths).unwrap();
+        assert_eq!(
+            choices.probe_duration,
+            "about 8 minutes, usually under 20, at most 45"
+        );
+        assert_eq!(
+            rows(choices),
+            [
+                ("58.4 GiB, 589,824 tokens measured".to_owned(), vec![1]),
+                ("36.9 GiB measured, ~10% slower".to_owned(), Vec::new()),
+            ]
+        );
+        assert_eq!(measured_alternative(&paths, &offloaded), None);
+        // A save that switches anyway says the new mode runs at the
+        // fallback; one that keeps the mode, or reaches a measurement,
+        // says nothing.
+        assert_eq!(
+            unmeasured_mode_note(&resident, &offloaded, &paths).as_deref(),
+            Some(
+                "SSD-backed embeddings has no measurement that applies, so Quip uses 262,144 \
+                 tokens until a probe measures it."
+            )
+        );
+        assert_eq!(unmeasured_mode_note(&resident, &resident, &paths), None);
+        assert_eq!(unmeasured_mode_note(&offloaded, &resident, &paths), None);
+    }
+
+    /// After a switch applied the run's offload candidate, its report still
+    /// describes both modes, the instance rows say the offload count is the
+    /// measured one, and the switch back applies the run's resident
+    /// candidate without a probe.
+    #[test]
+    fn the_report_still_applies_after_a_switch_to_its_validated_alternative() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let (resident, offloaded) = probed_both_modes(&paths, 0);
+        let offload_receipt = quip_runtime::capacity::read_candidate(
+            &paths.state,
+            &alternative_candidate_id("r1", true),
+        )
+        .unwrap()
+        .unwrap()
+        .receipt;
+        quip_runtime::capacity::write_receipt(&paths.state, &offload_receipt).unwrap();
+
+        let choices = memory_choices(&offloaded, &paths).unwrap();
+        let rows: Vec<(&str, &[u32])> = choices
+            .options
+            .iter()
+            .map(|option| (option.detail.as_str(), option.measured_counts.as_slice()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("58.4 GiB, 589,824 tokens measured", &[1][..]),
+                ("36.9 GiB, 917,504 measured, ~10% slower", &[1][..]),
+            ]
+        );
+        let report = instance_report(&offloaded, &paths, Some(2)).unwrap();
+        assert_eq!((report.memory, report.measured), (MemoryMode::SsdPle, 1));
+        let details: Vec<(MemoryMode, u32, &str)> = report
+            .rows
+            .iter()
+            .filter(|row| row.count == 1)
+            .map(|row| (row.memory, row.count, row.detail.as_str()))
+            .collect();
+        assert_eq!(
+            details,
+            [
+                (MemoryMode::Resident, 1, "589,824 measured"),
+                (MemoryMode::SsdPle, 1, "917,504 measured"),
+            ]
+        );
+        assert_eq!(measured_alternative(&paths, &offloaded), None);
+        assert_eq!(
+            measured_alternative(&paths, &resident),
+            Some((
+                alternative_candidate_id("r1", false),
+                MemoryMode::Resident,
+                589_824
+            ))
+        );
     }
 
     /// Managed llama.cpp's row is read-only: it always maps the embeddings

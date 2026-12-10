@@ -14,7 +14,9 @@ use quip_runtime::{
         SystemCommandRunner,
     },
 };
-use quip_types::{ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, ServerResult};
+use quip_types::{
+    ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, MemoryMode, ServerResult,
+};
 use serde::Serialize;
 use std::{
     env,
@@ -649,7 +651,13 @@ fn check_capacity(
     let memory_bytes = quip_runtime::capacity::host::HostFacts::detect()
         .mac()
         .and_then(|mac| mac.memory_bytes);
-    if let Some(suggestion) = view.memory_suggestion(memory_bytes) {
+    // Measured offload numbers hold while the run's candidate for it
+    // applies, so a switch to it uses them.
+    let offload_candidate = view.report.as_ref().is_some_and(|report| {
+        let offload = crate::settings_tui::with_memory_mode(settings, MemoryMode::SsdPle);
+        crate::settings_tui::mode_candidate(paths, &offload, report).is_some()
+    });
+    if let Some(suggestion) = view.memory_suggestion(memory_bytes, offload_candidate) {
         detail.push(' ');
         detail.push_str(&suggestion);
     }
@@ -1082,7 +1090,7 @@ mod tests {
             reason: None,
             resident_bytes: Some(39_663_000_000),
         };
-        let suggest = |report: CapacityProbeReport| {
+        let suggest = |report: CapacityProbeReport, candidate: bool| {
             view(
                 target.clone(),
                 ReceiptLookup::Matched(measured.clone()),
@@ -1091,12 +1099,12 @@ mod tests {
                     ..Parts::default()
                 },
             )
-            .memory_suggestion(Some(128 << 30))
+            .memory_suggestion(Some(128 << 30), candidate)
         };
         let mut with_offload = report.clone();
         with_offload.alternatives.push(offload);
         assert_eq!(
-            suggest(with_offload).as_deref(),
+            suggest(with_offload.clone(), true).as_deref(),
             Some(
                 "Memory limits the resident ceiling of 589,824 tokens; SSD-backed embeddings \
                  keep 36.9 GiB per instance resident instead of 58.4 GiB and allow 1,048,576 \
@@ -1104,7 +1112,14 @@ mod tests {
                  `quip settings set execution.qwen4_ple_ssd_offload true`."
             )
         );
-        let benchmark = suggest(report.clone()).unwrap();
+        // Without the run's offload candidate a switch runs at the
+        // fallback until a probe, so the number is only a prediction.
+        let expired = suggest(with_offload, false).unwrap();
+        assert!(
+            expired.contains("(predicted from the measured footprint)"),
+            "{expired}"
+        );
+        let benchmark = suggest(report.clone(), false).unwrap();
         assert!(benchmark.contains("(benchmark estimate)"), "{benchmark}");
 
         let mut pinned = target.clone();
@@ -1118,7 +1133,7 @@ mod tests {
             },
         );
         assert_eq!(on.memory(), Some(quip_types::MemoryMode::SsdPle));
-        assert_eq!(on.memory_suggestion(Some(128 << 30)), None);
+        assert_eq!(on.memory_suggestion(Some(128 << 30), true), None);
     }
 
     fn run(phase: ProbePhase, detail: &str) -> ProbeRun {

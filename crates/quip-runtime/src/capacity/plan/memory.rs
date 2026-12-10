@@ -148,17 +148,24 @@ fn validated(alternative: &ProbeAlternative, run_instances: u32) -> Option<(u32,
 /// memory limits the resident ceiling below `model_limit` and offload
 /// raises it, or another instance fits only with offload. The numbers are
 /// the report's where it measured offload and the benchmark's otherwise,
-/// labelled as such. `None` when offload is on or would not help.
+/// labelled as such. A validated offload ceiling counts as measured only
+/// while `offload_candidate` says the run's candidate for it still applies,
+/// so a switch uses it; otherwise the ceiling is predicted from the
+/// measured footprint. `None` when offload is on or would not help.
 pub fn ssd_ple_suggestion(
     report: &CapacityProbeReport,
     measured_tokens: u64,
     memory_bytes: Option<u64>,
     model_limit: u64,
+    offload_candidate: bool,
 ) -> Option<String> {
     if report.decision.ple_ssd_offload {
         return None;
     }
-    let [_, offload] = memory_mode_costs(Some(report), Some(measured_tokens));
+    let [_, mut offload] = memory_mode_costs(Some(report), Some(measured_tokens));
+    if !offload_candidate {
+        offload.validated = None;
+    }
     if offload.unavailable.is_some() {
         return None;
     }
@@ -338,7 +345,7 @@ mod tests {
     fn doctor_suggests_offload_when_memory_limits_the_resident_ceiling() {
         let measured = report(vec![offload(1, Some(1_048_576), true)]);
         let suggestion =
-            ssd_ple_suggestion(&measured, 589_824, Some(128 * GIB), 1_048_576).unwrap();
+            ssd_ple_suggestion(&measured, 589_824, Some(128 * GIB), 1_048_576, true).unwrap();
         assert_eq!(
             suggestion,
             "Memory limits the resident ceiling of 589,824 tokens; SSD-backed embeddings keep \
@@ -346,10 +353,19 @@ mod tests {
              (measured), about 10% slower: choose Model memory in /settings or run `quip \
              settings set execution.qwen4_ple_ssd_offload true`."
         );
+        // Once its candidate no longer applies, a switch runs at the
+        // fallback until a probe, so the ceiling is only a prediction.
+        let expired =
+            ssd_ple_suggestion(&measured, 589_824, Some(128 * GIB), 1_048_576, false).unwrap();
+        assert!(
+            expired.contains("(predicted from the measured footprint)"),
+            "{expired}"
+        );
+        assert!(!expired.contains("(measured)"), "{expired}");
         // Without an offload measurement the benchmark predicts it.
         let unmeasured = report(Vec::new());
         let suggestion =
-            ssd_ple_suggestion(&unmeasured, 589_824, Some(128 * GIB), 1_048_576).unwrap();
+            ssd_ple_suggestion(&unmeasured, 589_824, Some(128 * GIB), 1_048_576, false).unwrap();
         assert!(suggestion.contains("(benchmark estimate)"), "{suggestion}");
         // At the model limit, a second instance that fits only with offload.
         let mut second = report(vec![ProbeAlternative {
@@ -364,7 +380,7 @@ mod tests {
         }]);
         second.decision.context_tokens = 1_048_576;
         let suggestion =
-            ssd_ple_suggestion(&second, 1_048_576, Some(256 * GIB), 1_048_576).unwrap();
+            ssd_ple_suggestion(&second, 1_048_576, Some(256 * GIB), 1_048_576, false).unwrap();
         assert!(
             suggestion.starts_with("2 instances fit only with SSD-backed embeddings, at "),
             "{suggestion}"
@@ -374,11 +390,17 @@ mod tests {
         let mut on = report(Vec::new());
         on.decision.ple_ssd_offload = true;
         assert_eq!(
-            ssd_ple_suggestion(&on, 589_824, Some(128 * GIB), 1_048_576),
+            ssd_ple_suggestion(&on, 589_824, Some(128 * GIB), 1_048_576, false),
             None
         );
         assert_eq!(
-            ssd_ple_suggestion(&report(Vec::new()), 1_048_576, Some(96 * GIB), 1_048_576),
+            ssd_ple_suggestion(
+                &report(Vec::new()),
+                1_048_576,
+                Some(96 * GIB),
+                1_048_576,
+                false
+            ),
             None
         );
     }

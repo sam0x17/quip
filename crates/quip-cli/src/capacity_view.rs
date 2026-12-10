@@ -179,8 +179,14 @@ impl CapacityView {
     /// Doctor's suggestion of SSD-backed embeddings for managed oMLX: when
     /// memory limits the resident ceiling, or another instance or a larger
     /// context fits only with them, with the report's numbers where it
-    /// measured them and the benchmark's otherwise.
-    pub(crate) fn memory_suggestion(&self, memory_bytes: Option<u64>) -> Option<String> {
+    /// measured them and the benchmark's otherwise. A validated offload
+    /// ceiling reads as measured only while `offload_candidate` says the
+    /// run's candidate for it applies, so a switch uses it.
+    pub(crate) fn memory_suggestion(
+        &self,
+        memory_bytes: Option<u64>,
+        offload_candidate: bool,
+    ) -> Option<String> {
         if self.memory() != Some(MemoryMode::Resident) {
             return None;
         }
@@ -195,6 +201,7 @@ impl CapacityView {
             self.capacity
                 .model_limit
                 .unwrap_or(self.capacity.configured),
+            offload_candidate,
         )
     }
 
