@@ -410,7 +410,7 @@ Each result's class comes from the first segment of its ID:
 | Idle CPU | `cpu.*` | none; baseline only | no | yes |
 | Microbenchmark | `micro.*` | none; baseline only | no | yes |
 | Allocation | `alloc.*` | at most (`≤`) | yes | no |
-| Deterministic | `ipc.*` | at most (`≤`) | yes | no |
+| Deterministic | `ipc.*`, `check.*` | at most (`≤`) | yes | no |
 | Informational | anything else, such as `stream.*` | none | no | no |
 
 A result's status is `pass` or `fail` against its budget, `info` when it has
@@ -429,7 +429,7 @@ value exactly 10% over is not more than 10% over.
 | Budget (B1-B3, B2f) | over its budget, or more than max(10%, 3 × MAD) over the baseline | more than 5% over |
 | Microbenchmark | more than max(10%, criterion's noise threshold of 1%) over | more than 5% over |
 | Allocation (B4, B4a, B4t) | over its budget, or more than 5% over | more than 2% over |
-| Deterministic (B4i) | over its budget, or any increase | none |
+| Deterministic (B4i, checks) | over its budget, or any increase | none |
 | Idle CPU (B3c) | more than max(25%, 3 × MAD) over | more than 10% over |
 
 MAD is the baseline run's. A baseline file records the tolerances it was

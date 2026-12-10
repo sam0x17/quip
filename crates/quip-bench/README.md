@@ -242,8 +242,8 @@ confidence interval for the mean from Student's t, and the unscaled median
 absolute deviation. Timeouts and `NaN` count as `+inf`, so a percentile that
 reaches one is infinite. `MetricClass::of(id)` classifies a result by its ID's
 first segment (`attach`, `keystroke`, `frame` and `rss` are budgets, `cpu` is
-idle CPU, `micro` criterion, `alloc` allocation, `ipc` deterministic, anything
-else informational), and `Statistic::of(id)` picks the statistic its budget
+idle CPU, `micro` criterion, `alloc` allocation, `ipc` and `check`
+deterministic, anything else informational), and `Statistic::of(id)` picks the statistic its budget
 and baseline judge. `compare` applies the regression table with the
 `Tolerances` a baseline was accepted with; a difference within one part in
 10^9 is rounding.

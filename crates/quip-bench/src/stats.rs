@@ -158,8 +158,9 @@ pub enum MetricClass {
     /// Allocation peaks and full-mode totals (B4, B4a, B4t): at most the
     /// budget, and fail more than 5% over the baseline.
     Allocation,
-    /// Deterministic counts and sizes (B4i): at most the budget, and fail on
-    /// any increase over the baseline.
+    /// Deterministic counts and sizes (B4i) and the scenarios' `check.*`
+    /// failure counts: at most the budget, and fail on any increase over the
+    /// baseline.
     Deterministic,
     /// Idle CPU (B3c): fail over max(25%, 3 x MAD).
     IdleCpu,
@@ -174,7 +175,7 @@ impl MetricClass {
             "attach" | "keystroke" | "frame" | "rss" => MetricClass::Budget,
             "cpu" => MetricClass::IdleCpu,
             "alloc" => MetricClass::Allocation,
-            "ipc" => MetricClass::Deterministic,
+            "ipc" | "check" => MetricClass::Deterministic,
             "micro" => MetricClass::Micro,
             _ => MetricClass::Informational,
         }
@@ -225,7 +226,7 @@ impl Statistic {
     pub fn of(id: &str) -> Self {
         match id.split('.').next().unwrap_or_default() {
             "rss" | "cpu" | "micro" => Statistic::Median,
-            "alloc" | "ipc" => Statistic::Max,
+            "alloc" | "ipc" | "check" => Statistic::Max,
             _ => Statistic::P95,
         }
     }
@@ -529,6 +530,11 @@ mod tests {
             ),
             (
                 "ipc.attach_independence",
+                MetricClass::Deterministic,
+                Statistic::Max,
+            ),
+            (
+                "check.attach.resume_direct",
                 MetricClass::Deterministic,
                 Statistic::Max,
             ),
