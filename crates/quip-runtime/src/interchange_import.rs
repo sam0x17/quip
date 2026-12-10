@@ -169,19 +169,51 @@ fn agent_of(agent: ExternalAgent) -> BundleAgent {
 }
 
 fn utf8_dir(path: &Path) -> Result<String, ForeignImportError> {
-    let canonical = std::fs::canonicalize(path).map_err(|error| {
-        refused(format!(
-            "cannot use the folder {} ({error})",
-            path.display()
-        ))
-    })?;
+    canonical_dir(path).map_err(ForeignImportError::Refused)
+}
+
+/// `path` as an existing canonical UTF-8 folder, or why it cannot be used.
+pub(crate) fn canonical_dir(path: &Path) -> Result<String, String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("cannot use the folder {} ({error})", path.display()))?;
     if !canonical.is_dir() {
-        return Err(refused(format!("{} is not a folder", path.display())));
+        return Err(format!("{} is not a folder", path.display()));
     }
     canonical
         .to_str()
         .map(str::to_owned)
-        .ok_or_else(|| refused(format!("{} is not a UTF-8 path", path.display())))
+        .ok_or_else(|| format!("{} is not a UTF-8 path", path.display()))
+}
+
+/// The agent's store directory, absolute, which must exist: the Claude
+/// configuration directory or the Codex home.
+pub(crate) fn store_dir(
+    env: &EnvView,
+    agent: ExternalAgent,
+) -> Result<(PathBuf, PathLabel), ExternalListError> {
+    let (path, source) = match agent {
+        ExternalAgent::ClaudeCode => {
+            let dir = claude_config::config_dir(env)?;
+            let path = std::path::absolute(&dir.path).map_err(|error| ExternalListError::Io {
+                dir: label(&dir.path, env),
+                kind: error.kind(),
+            })?;
+            (path, dir.source)
+        }
+        ExternalAgent::Codex => {
+            let home = codex_config::home(env, &RealFs)?;
+            (home.path, home.source)
+        }
+    };
+    let shown = label(&path, env);
+    if !path.is_dir() {
+        return Err(ExternalListError::StoreMissing {
+            agent,
+            dir: shown,
+            source,
+        });
+    }
+    Ok((path, shown))
 }
 
 /// The transcript file the options name.
@@ -205,35 +237,7 @@ fn locate(
         };
     }
     let name = options.agent.display_name();
-    let (store, store_label): (PathBuf, PathLabel) = match options.agent {
-        ExternalAgent::ClaudeCode => {
-            let dir = claude_config::config_dir(env)
-                .map_err(|error| ForeignImportError::Store(error.into()))?;
-            let path = std::path::absolute(&dir.path)?;
-            let shown = label(&path, env);
-            if !path.is_dir() {
-                return Err(ForeignImportError::Store(ExternalListError::StoreMissing {
-                    agent: options.agent,
-                    dir: shown,
-                    source: dir.source,
-                }));
-            }
-            (path, shown)
-        }
-        ExternalAgent::Codex => {
-            let home = codex_config::home(env, &RealFs)
-                .map_err(|error| ForeignImportError::Store(error.into()))?;
-            let shown = label(&home.path, env);
-            if !home.path.is_dir() {
-                return Err(ForeignImportError::Store(ExternalListError::StoreMissing {
-                    agent: options.agent,
-                    dir: shown,
-                    source: home.source,
-                }));
-            }
-            (home.path, shown)
-        }
-    };
+    let (store, store_label) = store_dir(env, options.agent).map_err(ForeignImportError::Store)?;
     let found = match (&options.source, options.agent) {
         (ForeignSource::SessionId(id), ExternalAgent::ClaudeCode) => {
             claude_discover::find_by_id(&store, id, limits)?.map(|found| found.newest.path)

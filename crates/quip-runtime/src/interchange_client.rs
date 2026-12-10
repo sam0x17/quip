@@ -4,7 +4,9 @@
 //! those paths. Listing needs no Claude Code or Codex configuration beyond
 //! the store directory, so a broken or legacy config file never affects it.
 
-pub use quip_external_config::{DirSource, EnvView, HomeError, Notice, PathLabel};
+pub use quip_external_config::{
+    DirSource, EnvView, HomeError, Notice, PathLabel, ProcessSpawner, Spawner,
+};
 
 use quip_external_config::{RealFs, claude, codex, label};
 use quip_external_session::{
@@ -18,6 +20,12 @@ use std::{fmt, io, path::PathBuf};
 /// The external agents Quip can read and write.
 pub use quip_types::ExternalAgent;
 
+pub use crate::interchange_export::{
+    Destination, ExternalExportError, ExternalExportOptions, ExternalExportRequestOptions,
+    ProviderReport, ResolvedExport, UNKNOWN_CODEX_VERSION, WrittenExport, close_external_export,
+    export_report, git_branch, prepare_external_export, resolve_export_target, resume_command,
+    write_external_export,
+};
 pub use crate::interchange_import::{
     ForeignImportError, ForeignImportOptions, ForeignSource, ForeignUpload,
     capture_import_environment, close_foreign_import, commit_foreign_import,

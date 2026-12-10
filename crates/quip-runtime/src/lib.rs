@@ -28,6 +28,8 @@ mod interchange;
 #[cfg(feature = "client")]
 pub mod interchange_client;
 #[cfg(feature = "client")]
+mod interchange_export;
+#[cfg(feature = "client")]
 mod interchange_import;
 #[cfg(feature = "server")]
 mod interchange_render;
