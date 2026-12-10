@@ -80,7 +80,8 @@ pub(super) enum Piece {
     /// so they are drawn on every assembly.
     Notices(NodeId),
     /// Where the calls of the last message that have not settled go while
-    /// a run is live. They are drawn on every frame, not here (design 3.6).
+    /// a run is live, with the spawns before them that wait for their
+    /// launch tree. They are drawn on every frame, not here (design 3.6).
     /// `spaced`: a blank row separates the first from what is above.
     Live { calls: Vec<Call>, spaced: bool },
 }
@@ -649,6 +650,8 @@ impl Transcript {
     /// are drawn on every frame. Quip runs a message's calls in order, so
     /// they are the window's last; calls found otherwise are left in place.
     /// A call whose outcome is unknown has settled as far as it ever will.
+    /// When that call is a spawn, the spawns that started just before it
+    /// are drawn with it, until the launch tree they share is complete.
     fn live_split(
         &self,
         results: &HashMap<(usize, usize), usize>,
