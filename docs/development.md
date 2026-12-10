@@ -775,9 +775,11 @@ blocked or interrupted chat pauses nothing below it. A parent's
 `agent_follow_up` without an objective resumes a child it paused. It cannot
 resume a child the user paused, and its result says what it can do instead.
 
-Mail to a root chat the user paused is held until the user resumes it. Set
-`paused_root = "one_turn"` under `[agents.mail]` in `~/.quip/settings.toml` to
-give such a root one answering turn instead. Mail to a root whose turn is blocked or
+Mail to a root chat the user paused is held until the user resumes it. Check
+**Paused chats answer agent mail in one turn** under **Agent permissions and
+coordination** in `/settings`, or set `paused_root = "one_turn"` under
+`[agents.mail]` in `~/.quip/settings.toml`, to give such a root one answering
+turn instead. Mail to a root whose turn is blocked or
 interrupted is held, and the result names the reason. A root whose goal is
 blocked, other than by an unknown effect, gets one answering turn for mail, and
 its goal stays blocked. A paused goal holds mail. A goal attempt that mail
