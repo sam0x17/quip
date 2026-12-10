@@ -631,17 +631,14 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
-                        // Counting belongs to the request, so a transient
-                        // failure is a failed attempt without output.
-                        Err(error) if error.is_transient() => {
+                        // Counting belongs to the request, so any other
+                        // failure is a failed attempt without output, kept
+                        // and retried or finished as a generation's would be.
+                        Err(error) => {
                             break Attempt::Generated(Generation::Interrupted {
                                 partial: PartialResponse::default(),
                                 error,
                             });
-                        }
-                        Err(error) => {
-                            drop(permit);
-                            return self.block(lease, error.to_string()).await;
                         }
                     }
                 }

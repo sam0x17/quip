@@ -73,6 +73,26 @@ fn cut_short(value: Value) -> Reply {
     }
 }
 
+/// A tokenizer reply that counts three tokens.
+fn counted() -> Reply {
+    Reply {
+        bytes: json!({"count":3,"tokens":[1,2,3],"max_model_len":262_144})
+            .to_string()
+            .into_bytes(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+/// The fake server's endpoint, counting tokens on the same server first.
+fn counting(server: &FakeServer) -> EndpointConfig {
+    server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap()
+}
+
 /// Failed attempts kept as history, oldest first.
 fn attempts(fixture: &Fixture) -> Vec<(Vec<ContentBlock>, Value, Option<AttemptFailure>)> {
     fixture
@@ -671,22 +691,11 @@ async fn a_schedule_refused_for_an_unsettled_tool_blocks_with_a_reason() {
 async fn a_transient_token_count_failure_uses_the_same_budget() {
     let server = FakeServer::start(vec![
         unavailable(),
-        Reply {
-            bytes: json!({"count":3,"tokens":[1,2,3],"max_model_len":262_144})
-                .to_string()
-                .into_bytes(),
-            hold_open: false,
-            status: 200,
-        },
+        counted(),
         answer("Counted after the retry."),
     ])
     .await;
-    let endpoint = server
-        .endpoint
-        .clone()
-        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
-        .unwrap();
-    let mut fixture = Fixture::new(endpoint);
+    let mut fixture = Fixture::new(counting(&server));
     let clock = Arc::new(TestClock::default());
     enable_retry(&mut fixture, clock.clone());
     assert_eq!(
@@ -701,6 +710,42 @@ async fn a_transient_token_count_failure_uses_the_same_budget() {
     let requests = server.finish().await;
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0], requests[1], "the count is repeated");
+}
+
+#[tokio::test]
+async fn a_lasting_token_count_failure_is_a_failed_attempt() {
+    for after_retry in [false, true] {
+        let mut replies = vec![unauthorized()];
+        if after_retry {
+            replies.insert(0, unavailable());
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(counting(&server));
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+            panic!("an authentication failure must block");
+        };
+        assert_eq!(reason, "Authentication: Invalid API key.");
+        let lasting = Some((None, None));
+        if after_retry {
+            assert_eq!(clock.delays(), [2_000]);
+            assert_eq!(
+                failures(&fixture),
+                [Some((Some(TransientCause::ServerError), Some(1))), lasting],
+                "both counts are failed attempts, as both generations would be"
+            );
+        } else {
+            assert!(clock.delays().is_empty());
+            assert_eq!(failures(&fixture), [lasting]);
+            assert_eq!(fixture.saved_run().model_retry, None);
+        }
+        let attempts = attempts(&fixture);
+        let (content, _, failure) = attempts.last().unwrap();
+        assert!(content.is_empty(), "a count has no output");
+        assert_eq!(failure.as_ref().unwrap().message, "Invalid API key.");
+        assert_eq!(server.finish().await.len(), 1 + usize::from(after_retry));
+    }
 }
 
 #[tokio::test]
