@@ -15,16 +15,21 @@ use std::path::{Path, PathBuf};
 /// A fork into a chosen directory or snapshot must name an existing directory
 /// by its canonical path and a private snapshot file of this user, and a new
 /// chat's snapshot must be such a file. Only the file's metadata is read. A
-/// command that already committed returns its receipt without the checks, so
-/// a retry still succeeds after the snapshot was purged or the directory
-/// removed.
+/// session environment request gets [`check_binding_change`]'s checks. A
+/// command that already committed skips the checks and goes on to be
+/// replayed, so a retry still gets its receipt after the snapshot was purged
+/// or the directory removed.
 pub(crate) async fn check_command(
     journal: &JournalHandle,
     state: &Path,
     action: &ClientAction,
 ) -> Result<(), ProtocolError> {
-    let ClientAction::Execute(request) = action else {
-        return Ok(());
+    let request = match action {
+        ClientAction::Execute(request) => request,
+        ClientAction::SessionEnvironment(request) => {
+            return check_binding_change(journal, state, request).await;
+        }
+        _ => return Ok(()),
     };
     let (cwd, environment, created) = match &request.command {
         Command::ForkSession {
@@ -85,14 +90,13 @@ pub(crate) async fn check_command(
 /// Check a `SessionEnvironment` request before it commits: a refresh names
 /// a snapshot that loads, whose `SHELL`, when set, is an existing absolute
 /// file, and a new directory must exist and be named by its canonical path.
-/// A command that already committed returns its receipt without the checks,
-/// so a retry still gets it after the snapshot was purged. `Ok(None)` means
-/// the request may commit.
-pub(crate) async fn check_binding_change(
+/// A command that already committed skips the checks, so its replay still
+/// returns the receipt after the snapshot was purged.
+async fn check_binding_change(
     journal: &JournalHandle,
     state: &Path,
     request: &CommandRequest,
-) -> Result<Option<CommandOutcome>, ProtocolError> {
+) -> Result<(), ProtocolError> {
     let (session_id, environment, cwd) = match &request.command {
         Command::RefreshSessionEnvironment {
             session_id,
@@ -111,12 +115,13 @@ pub(crate) async fn check_binding_change(
         }
     };
     let lookup = request.clone();
-    if let Some(outcome) = journal
+    if journal
         .call(move |store| store.replay_command(&lookup))
         .await
         .map_err(store_error)?
+        .is_some()
     {
-        return Ok(Some(outcome));
+        return Ok(());
     }
     let state = state.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -131,7 +136,7 @@ pub(crate) async fn check_binding_change(
                 "the working directory must be an existing directory named by its canonical path",
             ));
         }
-        Ok(None)
+        Ok(())
     })
     .await
     .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?

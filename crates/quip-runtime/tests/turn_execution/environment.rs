@@ -630,6 +630,40 @@ async fn a_refresh_lets_a_goal_blocked_on_its_snapshot_run_again() {
 }
 
 #[tokio::test]
+async fn a_repeated_refresh_returns_its_receipt_after_its_snapshot_was_deleted() {
+    let (_provider, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let chat = fixture.session(&mut client).await;
+    let environment = EnvironmentStore::open(&fixture.paths.state)
+        .unwrap()
+        .save(labelled("refreshed"))
+        .unwrap();
+    let refresh = |expected_revision| Command::RefreshSessionEnvironment {
+        session_id: chat.id,
+        expected_revision,
+        environment,
+        cwd: None,
+        descendants: true,
+    };
+    let request = CommandRequest::new(refresh(chat.metadata_revision));
+    let send =
+        |request: &CommandRequest| ClientAction::SessionEnvironment(Box::new(request.clone()));
+    let first = command(ask(&mut client, send(&request)).await);
+    let refreshed = current(&mut client, &chat).await;
+    fs::remove_file(snapshot_path(&fixture, &refreshed)).unwrap();
+    // The executing daemon replays the committed request before it would
+    // check the snapshot that is now gone.
+    assert_eq!(command(ask(&mut client, send(&request)).await), first);
+    let error = change_binding(&mut client, refresh(refreshed.metadata_revision))
+        .await
+        .unwrap_err();
+    unavailable(&error, &refreshed, EnvironmentProblem::Missing);
+    assert_eq!(current(&mut client, &chat).await, refreshed);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_binding_change_returns_its_receipt_when_its_goals_cannot_be_re_evaluated() {
     let (_provider, endpoint) = listener().await;
     let fixture = Fixture::new();
