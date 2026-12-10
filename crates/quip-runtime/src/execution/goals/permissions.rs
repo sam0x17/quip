@@ -5,10 +5,10 @@
 //! progress: when its report names what it needs, when its file changes
 //! cannot be verified without the shell, when a call was refused by the
 //! settings and nothing else moved, and when it would otherwise exhaust its
-//! item. Only a restriction a settings change can lift blocks, so a model
-//! cannot fake one, and a restriction its parent or its workspace made keeps
-//! the usual no-progress handling. The daemon readies the item again once
-//! the settings allow it.
+//! item while file or shell access is off. Only a restriction a settings
+//! change can lift blocks, so a model cannot fake one, and a restriction its
+//! parent or its workspace made keeps the usual no-progress handling. The
+//! daemon readies the item again once the settings allow it.
 
 use super::*;
 use quip_types::{AgentCapability, AgentPermissions, AgentWorkspace};
@@ -20,6 +20,16 @@ const ORDER: [AgentCapability; 5] = [
     AgentCapability::FileRead,
     AgentCapability::Browser,
     AgentCapability::Spawn,
+];
+
+/// What an attempt that ignores the instruction to say what it needs can
+/// block on when it would exhaust its item. Browser tools and sub-agents,
+/// which users often turn off by choice, are rarely what stalls work; a
+/// model that needs them says so or is refused.
+const STALLS: [AgentCapability; 3] = [
+    AgentCapability::Shell,
+    AgentCapability::FileWrite,
+    AgentCapability::FileRead,
 ];
 
 /// Where the user turns a permission on.
@@ -99,6 +109,79 @@ impl PermissionView {
             .collect()
     }
 
+    /// The file and shell access the settings keep from the session, which
+    /// an attempt that would exhaust its item blocks on.
+    fn stalled(&self) -> Vec<AgentCapability> {
+        self.restricted()
+            .into_iter()
+            .filter(|capability| STALLS.contains(capability))
+            .collect()
+    }
+
+    /// The switches in settings that are off and keep `capabilities` from
+    /// the session, in a block's order. A shell command also needs file
+    /// writes, and MCP and extension tools need every permission, so with
+    /// the shell switch on and file writes off, shell commands wait for
+    /// file writes.
+    fn switches(&self, capabilities: &[AgentCapability]) -> Vec<AgentCapability> {
+        use AgentCapability::{FileRead, FileWrite, FullAccess, Shell};
+        let switches: Vec<_> = ORDER
+            .into_iter()
+            .filter(|switch| !switch.allowed_by(self.settings))
+            .filter(|switch| {
+                capabilities.iter().any(|capability| {
+                    capability == switch
+                        || matches!((capability, switch), (Shell, FileWrite))
+                        || (*capability == FullAccess && *switch != FileRead)
+                })
+            })
+            .collect();
+        if switches.is_empty() {
+            capabilities.to_vec()
+        } else {
+            switches
+        }
+    }
+
+    /// The block of work that needs `needed`, the first of which it waits
+    /// for. It names the switches to turn on, and what for when that is
+    /// something else, as in `Needs file writes for shell commands.`
+    fn block(&self, needed: &[AgentCapability]) -> BlockReason {
+        let switches = self.switches(needed);
+        let (mut text, _, pronoun) = named(&switches);
+        let other: Vec<_> = needed
+            .iter()
+            .copied()
+            .filter(|capability| !switches.contains(capability))
+            .collect();
+        if !other.is_empty() {
+            text = format!("{text} for {}", named(&other).0);
+        }
+        BlockReason::Permission {
+            permission: needed[0].key().to_owned(),
+            next_action: format!(
+                "Needs {text}. Turn {pronoun} on {WHERE}, and the goal resumes by itself."
+            ),
+        }
+    }
+
+    /// The block of work that made no progress while the settings kept
+    /// `restricted` from it, which waits for any of them.
+    fn no_progress(&self, restricted: &[AgentCapability]) -> BlockReason {
+        let (text, verb, pronoun) = named(&self.switches(restricted));
+        BlockReason::Permission {
+            permission: restricted
+                .iter()
+                .map(|capability| capability.key())
+                .collect::<Vec<_>>()
+                .join(","),
+            next_action: format!(
+                "No progress while {text} {verb} off. Turn {pronoun} on {WHERE}, and the goal \
+                 resumes by itself, or use /goal resume to retry as is."
+            ),
+        }
+    }
+
     /// The block for a report's `needs`: the capabilities it names that the
     /// settings keep from the session, by key, in its order. Other keys are
     /// ignored, so naming what the session has, or what only its parent or
@@ -113,22 +196,22 @@ impl PermissionView {
                 needed.push(capability);
             }
         }
-        (!needed.is_empty()).then(|| needs(&needed))
+        (!needed.is_empty()).then(|| self.block(&needed))
     }
 
     /// The block for file changes that only a shell command can verify,
     /// while the settings keep the shell from the session.
     pub(super) fn unverified(&self) -> Option<BlockReason> {
         self.restricts(AgentCapability::Shell)
-            .then(|| needs(&[AgentCapability::Shell]))
+            .then(|| self.block(&[AgentCapability::Shell]))
     }
 
     /// The directive for an attempt that would be charged as one without
     /// progress, while the settings held it back: a block on the first
     /// capability a call was refused by the settings that they still keep
-    /// from the session, or, when the charge would exhaust the item, on
-    /// everything the settings keep from the session. Otherwise `directive`
-    /// as it is, so a refusal no grant could lift is charged.
+    /// from the session, or, when the charge would exhaust the item, on the
+    /// file and shell access they keep from it. Otherwise `directive` as it
+    /// is, so a refusal no grant could lift is charged.
     pub(super) fn instead_of_charge(
         &self,
         goal: &Goal,
@@ -150,11 +233,11 @@ impl PermissionView {
             .filter(|capability| self.restricts(*capability))
             .collect();
         if !refused.is_empty() {
-            return Ok(AttemptDirective::ObserveBlocked(needs(&refused)));
+            return Ok(AttemptDirective::ObserveBlocked(self.block(&refused)));
         }
-        let restricted = self.restricted();
-        if charge.exhausted() && !restricted.is_empty() {
-            return Ok(AttemptDirective::ObserveBlocked(no_progress(&restricted)));
+        let stalled = self.stalled();
+        if charge.exhausted() && !stalled.is_empty() {
+            return Ok(AttemptDirective::ObserveBlocked(self.no_progress(&stalled)));
         }
         Ok(directive)
     }
@@ -290,34 +373,6 @@ fn named(capabilities: &[AgentCapability]) -> (String, &'static str, &'static st
     (text, verb, pronoun)
 }
 
-/// The block of work that needs `needed`, the first of which it waits for.
-fn needs(needed: &[AgentCapability]) -> BlockReason {
-    let (text, _, pronoun) = named(needed);
-    BlockReason::Permission {
-        permission: needed[0].key().to_owned(),
-        next_action: format!(
-            "Needs {text}. Turn {pronoun} on {WHERE}, and the goal resumes by itself."
-        ),
-    }
-}
-
-/// The block of work that made no progress while the settings kept
-/// `restricted` from it, which waits for any of them.
-fn no_progress(restricted: &[AgentCapability]) -> BlockReason {
-    let (text, verb, pronoun) = named(restricted);
-    BlockReason::Permission {
-        permission: restricted
-            .iter()
-            .map(|capability| capability.key())
-            .collect::<Vec<_>>()
-            .join(","),
-        next_action: format!(
-            "No progress while {text} {verb} off. Turn {pronoun} on {WHERE}, and the goal \
-             resumes by itself, or use /goal resume to retry as is."
-        ),
-    }
-}
-
 /// What a block's `next_action` says the work needs, for the goal row:
 /// its first sentence, as in `needs shell commands`.
 pub(super) fn label(next_action: &str) -> String {
@@ -361,7 +416,9 @@ impl LastCeiling {
 
 /// The settings a settlement reads: those now within those the attempt's
 /// last check read, so a capability turned on after the model's last request
-/// still counts as off for that request.
+/// still counts as off for that request. Each switch stays as both set it,
+/// even the shell with file writes off, so a block names the switch that is
+/// off.
 pub(crate) fn settled_settings(
     now: Option<AgentPermissions>,
     last: Option<AgentPermissions>,
@@ -369,7 +426,12 @@ pub(crate) fn settled_settings(
     [now, last]
         .into_iter()
         .flatten()
-        .fold(AgentPermissions::FULL, AgentPermissions::intersect)
+        .fold(AgentPermissions::FULL, |both, settings| AgentPermissions {
+            files: both.files.min(settings.files),
+            shell: both.shell && settings.shell,
+            browser: both.browser && settings.browser,
+            spawn: both.spawn && settings.spawn,
+        })
 }
 
 #[cfg(test)]
@@ -411,6 +473,27 @@ mod tests {
         );
     }
 
+    /// An attempt that would exhaust its item blocks only on file and shell
+    /// access, not on browser tools or sub-agents turned off by choice.
+    #[test]
+    fn exhaustion_blocks_only_on_file_and_shell_access() {
+        assert_eq!(
+            PermissionView::new(AgentPermissions::FULL, AgentPermissions::RESEARCH, true).stalled(),
+            [AgentCapability::Shell, AgentCapability::FileWrite]
+        );
+        let by_choice = AgentPermissions {
+            browser: false,
+            spawn: false,
+            ..AgentPermissions::FULL
+        };
+        let view = PermissionView::new(AgentPermissions::FULL, by_choice, true);
+        assert_eq!(
+            view.restricted(),
+            [AgentCapability::Browser, AgentCapability::Spawn]
+        );
+        assert!(view.stalled().is_empty());
+    }
+
     #[test]
     fn needs_name_only_what_the_settings_keep_and_wait_for_the_first() {
         let view = PermissionView::new(AgentPermissions::FULL, AgentPermissions::RESEARCH, true);
@@ -445,7 +528,7 @@ mod tests {
             })
         );
         assert_eq!(
-            no_progress(&[AgentCapability::Shell, AgentCapability::FileWrite]),
+            view.no_progress(&[AgentCapability::Shell, AgentCapability::FileWrite]),
             BlockReason::Permission {
                 permission: "shell,file_write".into(),
                 next_action: "No progress while shell commands and file writes are off. Turn \
@@ -476,11 +559,63 @@ mod tests {
         assert!(research.releases("unknown"));
     }
 
+    /// With the shell switch on and file writes off, shell commands wait for
+    /// file writes, and a block says so rather than asking for a switch that
+    /// is already on.
+    #[test]
+    fn a_block_names_the_switches_that_are_off() {
+        let read_only = AgentPermissions {
+            files: AgentFileAccess::Read,
+            ..AgentPermissions::FULL
+        };
+        let view = PermissionView::new(AgentPermissions::FULL, read_only, true);
+        let shell = "Needs file writes for shell commands. Turn them on in /settings, under \
+                     Agent permissions and coordination, and the goal resumes by itself.";
+        let needs_shell = Some(BlockReason::Permission {
+            permission: "shell".into(),
+            next_action: shell.into(),
+        });
+        assert_eq!(view.needs(&["shell".into()]), needs_shell);
+        assert_eq!(view.unverified(), needs_shell);
+        assert_eq!(
+            view.no_progress(&view.restricted()),
+            BlockReason::Permission {
+                permission: "shell,file_write".into(),
+                next_action: "No progress while file writes are off. Turn them on in /settings, \
+                              under Agent permissions and coordination, and the goal resumes \
+                              by itself, or use /goal resume to retry as is."
+                    .into(),
+            }
+        );
+        let BlockReason::Permission { next_action, .. } = view.block(&[AgentCapability::Shell])
+        else {
+            unreachable!();
+        };
+        assert_eq!(label(&next_action), "needs file writes for shell commands");
+        // MCP and extension tools need every permission.
+        let off = AgentPermissions {
+            shell: false,
+            spawn: false,
+            ..AgentPermissions::FULL
+        };
+        assert_eq!(
+            PermissionView::new(AgentPermissions::FULL, off, true).needs(&["full_access".into()]),
+            Some(BlockReason::Permission {
+                permission: "full_access".into(),
+                next_action: "Needs shell commands and sub-agents for MCP and extension tools. \
+                              Turn them on in /settings, under Agent permissions and \
+                              coordination, and the goal resumes by itself."
+                    .into(),
+            })
+        );
+    }
+
     #[test]
     fn the_goal_row_shows_what_the_work_needs() {
+        let view = PermissionView::new(AgentPermissions::FULL, NO_SHELL, true);
         let (Some(BlockReason::Permission { next_action, .. }), no_progress) = (
-            PermissionView::new(AgentPermissions::FULL, NO_SHELL, true).unverified(),
-            no_progress(&[AgentCapability::Shell]),
+            view.unverified(),
+            view.no_progress(&[AgentCapability::Shell]),
         ) else {
             panic!("expected permission blocks");
         };
@@ -504,6 +639,15 @@ mod tests {
         assert_eq!(
             settled_settings(Some(AgentPermissions::RESEARCH), None),
             AgentPermissions::RESEARCH
+        );
+        // The shell switch stays on with file writes off.
+        let read_only = AgentPermissions {
+            files: AgentFileAccess::Read,
+            ..AgentPermissions::FULL
+        };
+        assert_eq!(
+            settled_settings(Some(AgentPermissions::FULL), Some(read_only)),
+            read_only
         );
     }
 }
