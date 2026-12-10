@@ -56,7 +56,9 @@ pub fn check_verified_layout(
 }
 
 /// Read the GGUF header of a verified weights or projector file and compare
-/// its layout with the pin.
+/// its layout with the pin. `files` must be the files of the tier whose
+/// manifest is verified: a manifest file that is neither its weights nor its
+/// projector is refused, so no GGUF file skips the check.
 fn check_layout(
     files: &LinuxModelFiles,
     artifact: &Artifact,
@@ -65,7 +67,13 @@ fn check_layout(
     let pinned = match artifact.path() {
         path if path == files.weights => files.weights_bytes,
         path if path == files.projector => files.projector_bytes,
-        _ => return Ok(()),
+        path => {
+            return Err(LlamaWeightsError::Content(format!(
+                "{path} is neither the weights {} nor the projector {} whose GPU-resident \
+                 bytes are pinned, so its layout cannot be checked",
+                files.weights, files.projector
+            )));
+        }
     };
     let layout = GgufLayout::read(
         BufReader::new(file),
@@ -388,6 +396,27 @@ mod tests {
             ),
             Err(LlamaWeightsError::Content(_))
         ));
+    }
+
+    #[test]
+    fn a_manifest_file_without_pinned_placement_bytes_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, weights) = directories(root.path());
+        let manifest = write(&weights, None);
+        // The file facts of another tier, whose weights the manifest does
+        // not hold.
+        let other = LinuxModelFiles {
+            weights: "model-Q4_K_M.gguf",
+            ..files(&manifest, 768)
+        };
+        let error = verify(&config, &weights, &manifest, &other).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "model-Q3_K_M.gguf is neither the weights model-Q4_K_M.gguf nor the projector \
+             mmproj-f16.gguf whose GPU-resident bytes are pinned, so its layout cannot be checked"
+        );
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 0, "no receipt");
+        assert!(verified_model::verified_model_path(&config, &weights, pin(), &manifest).is_err());
     }
 
     #[test]
