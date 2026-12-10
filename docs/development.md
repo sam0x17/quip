@@ -155,13 +155,34 @@ In chat, `/settings` edits the system prompt and global skill discovery.
 Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
 mode also accepts clicks. Choose **Save and apply changes** to save the draft.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
-thinking blocks and expanding tool output. Thinking is hidden by default, as in
-Claude Code; Pi shows it. Ctrl-T and Ctrl-O toggle those views in the current
-client. Ctrl-T also saves its choice as the thinking default, as Pi saves
-`hideThinkingBlock`: only that field changes, the latest choice is saved last,
-and a failed save is silent. Without a settings file, Ctrl-T creates none,
-since a new file would hold every default; its choice holds for the current
-client. Ctrl-O is not saved, as in Pi.
+thinking blocks and expanding tool output, and how compact the transcript is.
+Thinking is hidden by default, as in Claude Code; Pi shows it. Ctrl-T and
+Ctrl-O toggle those views in the current client. Ctrl-T also saves its choice
+as the thinking default, as Pi saves `hideThinkingBlock`: only that field
+changes, the latest choice is saved last, and a failed save is silent. Without
+a settings file, Ctrl-T creates none, since a new file would hold every
+default; its choice holds for the current client. Ctrl-O is not saved, as in
+Pi.
+
+The `[appearance.collapse]` table holds five switches:
+
+```toml
+[appearance]
+hide_thinking = true
+
+[appearance.collapse]
+reads = true    # read, grep, find, ls, web_search, web_fetch, load_skill, agent_list, agent_result
+shell = true    # bash and shell, including commands that exit with a non-zero status
+changes = true  # edit and write
+other = true    # MCP, extension and any other tool
+mail = true     # agent mail; no effect until agent mail rows are built (batch T4)
+```
+
+A switch that is on draws its kind's successful calls as one-line rows (see
+[Terminal controls](#terminal-controls)); one that is off draws them in Pi's
+box. With every switch off and thinking shown, the transcript is drawn exactly
+as Pi 1.8 draws it. The table is written only when a switch differs from its
+default.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
@@ -752,12 +773,12 @@ replay and print output.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-T's choice is saved as the default |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O shows every tool call in Pi's expanded box, rows included. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
-| Click | Fullscreen only: expand or collapse one settled tool box, thinking block, or skill, compaction or branch-summary card, as Pi's click does. A click is a left press and release on one cell without a drag; a box or card is clickable inside its padding. Ctrl-O resets the boxes and cards, and Ctrl-T the thinking blocks |
+| Click | Fullscreen only: expand or collapse one settled tool box, thinking block, or skill, compaction or branch-summary card, as Pi's click does. A click is a left press and release on one cell without a drag; a box or card is clickable inside its padding. Compact rows do not respond to clicks yet. Ctrl-O resets the boxes and cards, and Ctrl-T the thinking blocks |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
@@ -788,13 +809,55 @@ scroll down to the end to return to the newest output. Prompt jumps stop at
 each user prompt and at each reply without tool calls, including one that is
 still streaming.
 
-An edit's box shows its diff as Pi 1.8 does, whether tool output is expanded
-or not: removed lines as `-12 text`, added lines as `+12 text`, four lines of
-context as ` 13 text`, and `...` where lines are skipped. When one line is
-replaced by one line, the words that changed are shown in inverse video, chosen
-as jsdiff's `diffWords` chooses them. The diff comes from the patch the edit
-recorded, which the terminal fetches with `GetToolPatch` once the call's
-display facts say it has one. Until it arrives, the box shows `Loading diff…`.
+By default the transcript draws each successful tool call on one row, as
+Claude Code does, instead of in Pi's box. Consecutive reads, searches,
+listings, web calls, shell commands and other calls share an activity row,
+across assistant messages, that counts them by verb in the order they were
+first made, with the counts in bold: `Read 3 files, searched 2 patterns, ran 2
+commands`. Repeated reads of one path count once. A row of one call names what
+it acts on: `Read src/lib.rs:10-40`, `Searched /fn main/ in src (12
+matches)`, `Ran cargo test (240 lines, 3.1s)`; times under a second are left
+out. An edit or write has a row of its own, `Edited src/calc.py (+6 -4)` or
+`Created tests/test_edge.py (32 lines)`, and consecutive edits of one file
+share one, `(+9 -5, 2 edits)`. A shell command that exits with a non-zero
+status folds too, marked `· exit 1`, or `· 2 failed` on a shared row, in the
+error color, with one `⎿` line per failed command giving its last line of
+output. Rows have no blank rows between them and one blank row around them.
+Hidden thinking before visible text still shows `Thinking...`; thinking in a
+message that has only folded calls draws nothing. A run of rows ends at text,
+visible thinking, a box, a change row or a notice.
+
+The counts come from the calls' display facts (see [Tool display
+facts](#tool-display-facts)); without them, from an older daemon or an
+invocation recorded before them, a row names its target and leaves the counts
+out. A row never wraps. When it is too wide, the target is cut with `…` first,
+then the time and the line count are dropped, then the verb phrase is cut, and
+the diff counts and failure marks go last. These stay in Pi's boxes whatever
+the switches say: failed calls other than a shell command's exit, including
+refusals and cancellations; a command whose exit is not known; a call that is
+still running; agent tools and `propose_plan`, until their rows are built
+(batch T4); and every call while Ctrl-O is on. A call whose outcome is unknown
+is an error box followed by the command that settles it, `quip run
+reconcile-effect RUN_ID TOOL_ID succeeded|failed`.
+
+The rows are drawn from pieces. A grouping pass, which reads no Markdown and
+wraps nothing, turns the window's entries into pieces: an entry's text, a
+call's box, an activity row, a change row, or the notices after an entry. It
+runs whenever the window, a switch, a fact, a diff or a click changes. Each
+piece keeps the rows it was drawn with and everything they depend on besides
+the width and theme, so only pieces that changed are drawn again: appending a
+node draws the pieces it adds, and a fact draws only the row that shows it.
+
+An edit in Pi's box, which is where an edit is with the `changes` switch off
+or while Ctrl-O is on, shows its diff as Pi 1.8 does, whether tool output is
+expanded or not: removed lines as `-12 text`, added lines as `+12 text`, four
+lines of context as ` 13 text`, and `...` where lines are skipped. When one
+line is replaced by one line, the words that changed are shown in inverse
+video, chosen as jsdiff's `diffWords` chooses them. The diff comes from the
+patch the edit recorded, which the terminal fetches with `GetToolPatch` once
+the call's display facts say it has one. An edit on a change row needs only its
+counts, so its patch is not fetched until its box is shown. Until the patch
+arrives, the box shows `Loading diff…`.
 A daemon too old to send patches shows `Diff unavailable from this daemon; quip
 restart to update`. A patch the daemon could not read, or one still failing
 after five tries against a busy or unreachable daemon, shows `Diff
@@ -1044,9 +1107,10 @@ The request needs no protocol change: a daemon too old for it answers
 error, until it reconnects. The terminal asks for the calls of each history
 page before it draws the page. On a refresh it asks again, at most once a
 second, for calls that were cut, refused as busy or not yet settled, and for
-calls without a result while the chat has a run. A summary also names the run
-that made the call. The terminal uses an edit's facts to fetch its patch and
-draws no other fact yet. The tests are in
+calls without a result while the chat has a run. The terminal draws the facts
+on compact rows and uses an edit's facts to fetch its patch. A summary also
+names the run that made the call, so the hint for an unknown outcome can name
+the command that settles it. The tests are in
 `crates/quip-store/tests/tool_summaries.rs`,
 `crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
 `--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.
@@ -1247,9 +1311,21 @@ checks that the pending, success, custom message and user message backgrounds
 appear on given screens, so the goldens cannot lose them unnoticed. They record
 the transcript as it was before the transcript-ui work, except for the Pi
 parity fixes: a running tool call shows once, and an edit shows its diff. The
-walk sends the
-edit's display facts with each history page and answers the patch the terminal
-asks for, so the edit shows its diff.
+walk applies the `Pi 1.8` preset, sends the calls' display facts with each
+history page and answers the patch the terminal asks for, so the edit shows
+its diff. The `compact-baseline-*` goldens take the same walk with the default
+appearance; there the edit's patch is asked for only once Ctrl-O shows its box.
+
+The `compact-calc-*` goldens draw `goldens/compact.json`, the chat of the local
+`compact` scenario: the calc fix turn of design 3.12 and a second turn of calls
+whose messages hold only hidden thinking. They check the turn at 120x40, 80x24,
+40x20 and 20x12, where rows are cut in the documented order, the whole turn on
+a tall screen, which is 30 rows from the prompt to the answer where Pi 1.8 with
+thinking hidden takes 112, and the second turn before and after Ctrl-T. Unit
+tests in `crates/quip-tui/src/transcript/group_tests.rs` cover each switch,
+failed commands, rows without facts, the boxes that stay, narrow widths, and
+the piece cache: rows drawn piece by piece as nodes, facts, switches and
+clicks arrive equal rows drawn at once, at 20, 80, 120 and 200 columns.
 
 Regular mode has its own model test. The inline renderer plans each update
 (unchanged, rows repainted in place, a reprint from a row, or Pi's full
@@ -1292,9 +1368,15 @@ queue. A scenario holds a model reply
 open or blocks a tool on a FIFO to freeze a state, without sleeping. Captures
 are normalized: temporary paths, UUIDs, timestamps, durations, the version and
 spinner frames are masked. Each run leaves raw captures, request and daemon
-logs in `out/<scenario>/`. `fixture.py` turns the baseline scenario's recorded
-histories into `goldens/baseline.json`. `pi_oracle.py` compares Quip with Pi
-1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
+logs in `out/<scenario>/`. `fixture.py` turns the baseline and compact
+scenarios' recorded histories into `goldens/baseline.json` and
+`goldens/compact.json`, with the local user name replaced. The `baseline`,
+`clicks`, `edit_diffs` and `regular` scenarios, and `pi_oracle.py`, run with
+the `Pi 1.8` preset written by `quip settings init --stdin`. The `compact`
+scenario runs without settings: the calc turn as rows, absorbed thinking,
+Ctrl-T creating no settings file, and Ctrl-T's saved choice holding in a new
+terminal. `pi_oracle.py` compares Quip with Pi 1.8 through
+`.local/verification/pi-ui-oracle`; it needs Pi under
 `~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
 The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and
 Quip, both in regular mode, through the same eight scripted edits and fails

@@ -21,6 +21,7 @@ use crate::{
     terminal::{InlinePlan, model::Replay},
 };
 use crossterm::event::KeyEvent;
+use quip_types::Appearance;
 use std::{cell::RefCell, sync::Arc};
 
 const PROJECT: &str = "/work/fixture/project";
@@ -29,6 +30,9 @@ const BUILD: &str = "cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step
 /// The root's edit of `src/app.py`, and the patch the edit tool recorded.
 const BUILD_CALL: &str = "call_01a25f00-cda3-71dc-a7a5-94098fcd2ba7";
 const EDIT_CALL: &str = "call_01a25f00-ccdf-7167-a7c3-ca38c77776a7";
+/// The root's write of `NOTES.md`, and the child's read of `notes.txt`.
+const WRITE_CALL: &str = "call_01a25f00-cd40-76c7-bb24-d5d5d7dfeec2";
+const READ_CALL: &str = "call_01a25f01-07df-71f5-bca2-985ec00a6d10";
 const EDIT_TOOL: &str = "01a25f00-ccdf-7167-a7c3-ca38c77776a8";
 /// `src/app.py` after the edit: ten handlers of three lines, plus three.
 const EDIT_FILE: EditFile = EditFile {
@@ -125,34 +129,59 @@ impl Fixture {
         }
     }
 
-    /// The facts the worker sends with `nodes`: the edit's, once settled.
+    /// The facts the worker sends with `nodes`: those of each call settled
+    /// in them, as the tools recorded them in the scenario.
     fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
-        let settled = nodes.iter().any(|node| {
-            matches!(&node.payload, NodePayload::Message(message)
-                if message.tool_call_id.as_deref() == Some(EDIT_CALL))
-        });
-        settled
-            .then(|| ToolSummary {
-                call_id: EDIT_CALL.into(),
-                tool_id: EDIT_TOOL.parse().expect("a tool ID"),
-                run_id: None,
-                name: "edit".into(),
-                state: ToolState::Settled,
-                is_error: Some(false),
-                uncertain: false,
-                exit_code: None,
-                wall_ms: None,
-                lines: None,
+        let settled = |call_id: &str| {
+            nodes.iter().any(|node| {
+                matches!(&node.payload, NodePayload::Message(message)
+                    if message.tool_call_id.as_deref() == Some(call_id))
+            })
+        };
+        let fact = |call_id: &str, name: &str, tool_id: &str| ToolSummary {
+            call_id: call_id.into(),
+            tool_id: tool_id.parse().expect("a tool ID"),
+            run_id: None,
+            name: name.into(),
+            state: ToolState::Settled,
+            is_error: Some(false),
+            uncertain: false,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+        };
+        [
+            ToolSummary {
                 diff: Some(DiffStat {
                     added: 4,
                     removed: 1,
                     hunks: 2,
                 }),
-                created: None,
                 has_patch: true,
-            })
-            .into_iter()
-            .collect()
+                ..fact(EDIT_CALL, "edit", EDIT_TOOL)
+            },
+            ToolSummary {
+                lines: Some(25),
+                created: Some(true),
+                ..fact(WRITE_CALL, "write", "01a25f00-cd40-76c7-bb24-d5d5d7dfeec3")
+            },
+            ToolSummary {
+                lines: Some(60),
+                exit_code: Some(0),
+                wall_ms: Some(2_400),
+                ..fact(BUILD_CALL, "bash", "01a25f00-cda3-71dc-a7a5-94098fcd2ba8")
+            },
+            ToolSummary {
+                lines: Some(1),
+                ..fact(READ_CALL, "read", "01a25f01-07df-71f5-bca2-985ec00a6d11")
+            },
+        ]
+        .into_iter()
+        .filter(|summary| settled(&summary.call_id))
+        .collect()
     }
 
     /// Shortly after the last node, so every age in the picker reads `now`.
@@ -225,8 +254,9 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
         self.step();
     }
 
-    /// The worker's patch task answers the patches asked for.
-    fn serve_patches(&mut self) {
+    /// The worker's patch task answers the patches asked for, which must be
+    /// none unless `asked`.
+    fn serve_patches(&mut self, asked: bool) {
         let mut answered = false;
         while let Ok(action) = self.received.try_recv() {
             if let Action::ToolPatches { tool_ids, .. } = action {
@@ -247,7 +277,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
                 }
             }
         }
-        assert!(answered, "the edit's patch was asked for");
+        assert_eq!(answered, asked, "the edit's patch was asked for");
         self.app.sync_patches(&self.actions);
         self.step();
     }
@@ -293,10 +323,12 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
 }
 
 /// The fixture's sessions and a walk over a fullscreen or regular-mode `App`
-/// drawn with `palette`, which stays installed until the walk ends.
+/// drawn with `palette`, which stays installed until the walk ends, and the
+/// saved `appearance`.
 fn start<F: FnMut(Visit<'_>, &mut App)>(
     palette: TestPalette,
     fullscreen: bool,
+    appearance: Appearance,
     visit: F,
 ) -> (Fixture, Session, Session, Walk<F>) {
     let installed = palette.install();
@@ -326,8 +358,7 @@ fn start<F: FnMut(Visit<'_>, &mut App)>(
         _palette: installed,
     };
     apply_theme(&mut walk.app, palette);
-    // Pi 1.8's thinking, which the goldens record.
-    walk.app.apply_appearance(quip_types::Appearance::pi());
+    walk.app.apply_appearance(appearance);
     (fixture, root, child, walk)
 }
 
@@ -345,10 +376,17 @@ fn picker_row(session: &Session, first_prompt: Option<&str>, message_count: u64)
 }
 
 /// Replay the scenario on a fullscreen or regular-mode `App` drawn with
-/// `palette`, visiting the app after every update and key and at each named
-/// screen.
-fn walk(palette: TestPalette, fullscreen: bool, visit: impl FnMut(Visit<'_>, &mut App)) {
-    let (fixture, root, child, mut walk) = start(palette, fullscreen, visit);
+/// `palette` and `appearance`, visiting the app after every update and key
+/// and at each named screen.
+fn walk(
+    palette: TestPalette,
+    fullscreen: bool,
+    appearance: Appearance,
+    visit: impl FnMut(Visit<'_>, &mut App),
+) {
+    let (fixture, root, child, mut walk) = start(palette, fullscreen, appearance, visit);
+    // An edit on a change row needs no patch until Ctrl+O shows its box.
+    let boxed = !appearance.collapse.changes;
 
     walk.attach(&root, &[]);
     walk.check("01-startup");
@@ -359,7 +397,7 @@ fn walk(palette: TestPalette, fullscreen: bool, visit: impl FnMut(Visit<'_>, &mu
     let running = run(&root, RunState::Running);
     walk.update(Update::Run(Some(running.clone())));
     walk.history(&root, &fixture.root[..7]);
-    walk.serve_patches();
+    walk.serve_patches(boxed);
     walk.update(Update::Preview(TurnPreview {
         lease: running.lease(),
         stream_id: "fixture".into(),
@@ -386,7 +424,9 @@ fn walk(palette: TestPalette, fullscreen: bool, visit: impl FnMut(Visit<'_>, &mu
     // The child's completion wakes the root, which answers.
     walk.history(&root, &fixture.root[..15]);
     walk.check("04-finished");
+    // Ctrl+O shows the edit's box, whose patch a change row did not need.
     walk.control('o');
+    walk.serve_patches(!boxed);
     walk.check("06-expanded");
     walk.control('t');
     walk.check("07-expanded-thinking-hidden");
@@ -478,14 +518,14 @@ fn baseline_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
     let mut painted = 0;
     for (width, height) in SIZES {
-        walk(TestPalette::Dark, true, |visit, app| {
+        walk(TestPalette::Dark, true, Appearance::pi(), |visit, app| {
             if let Visit::Screen(name) = visit {
                 let styles = goldens.check(&format!("baseline-{name}"), app, width, height);
                 painted += assert_backgrounds(name, (width, height), &styles);
             }
         });
     }
-    walk(TestPalette::Dark, true, |visit, app| {
+    walk(TestPalette::Dark, true, Appearance::pi(), |visit, app| {
         if let Visit::Screen(name) = visit
             && let Some((_, (width, height))) = TALL.iter().find(|(tall, _)| *tall == name)
         {
@@ -495,12 +535,52 @@ fn baseline_screens_match_their_goldens() {
     });
     assert_eq!(painted, BACKGROUNDS.len());
     let (width, height) = SIZES[0];
-    walk(TestPalette::Fallback, true, |visit, app| {
-        if let Visit::Screen(name) = visit {
-            goldens.check(&format!("baseline-{name}"), app, width, height);
-        }
-    });
+    walk(
+        TestPalette::Fallback,
+        true,
+        Appearance::pi(),
+        |visit, app| {
+            if let Visit::Screen(name) = visit {
+                goldens.check(&format!("baseline-{name}"), app, width, height);
+            }
+        },
+    );
     goldens.finish("baseline-");
+}
+
+/// The screens of the walk that the compact transcript changes (design 3.2),
+/// the transcript a chat without settings shows.
+const COMPACT: [&str; 6] = [
+    "01b-bash-running",
+    "04-finished",
+    "06-expanded",
+    "08-user-shell",
+    "11-child-chat",
+    "13-back-to-parent",
+];
+
+/// The same walk with the default appearance: calls are rows, an edit has
+/// its counts and no diff until Ctrl+O shows its box, and hidden thinking in
+/// messages of folded calls draws nothing. The running build and the agent
+/// tools keep Pi's boxes until later batches.
+#[test]
+fn compact_screens_match_their_goldens() {
+    let mut goldens = Goldens::new();
+    for (width, height) in SIZES {
+        walk(
+            TestPalette::Dark,
+            true,
+            Appearance::default(),
+            |visit, app| {
+                if let Visit::Screen(name) = visit
+                    && COMPACT.contains(&name)
+                {
+                    goldens.check(&format!("compact-baseline-{name}"), app, width, height);
+                }
+            },
+        );
+    }
+    goldens.finish("compact-baseline-");
 }
 
 /// Regular mode prints the same walk inline, drawing after every update and
@@ -512,36 +592,47 @@ fn baseline_screens_match_their_goldens() {
 /// drawn earlier, and the resize take Pi's full render.
 #[test]
 fn regular_mode_shows_the_document_after_every_draw() {
-    for (size, resized) in [
+    for ((size, resized), appearance) in [
         ((120, 40), (100, 30)),
         ((80, 24), (120, 40)),
         ((120, 240), (120, 200)),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|sizes| [(sizes, Appearance::pi()), (sizes, Appearance::default())])
+    {
         let mut replay = Replay::new(size.0, size.1);
         let (mut current, mut draws, mut full) = (size, 0, 0);
-        walk(TestPalette::Dark, false, |visit, app| match visit {
-            Visit::Step => {
-                let (width, height) = current;
-                let lines = app.inline_document(width, height);
-                let plan = replay.draw(lines.clone());
-                app.inline_drawn(width, lines.len() - replay.rows_on_screen());
-                draws += 1;
-                full += usize::from(plan == InlinePlan::Full);
-                if let Err(problem) = replay.check(&lines) {
-                    panic!("draw {draws} at {width}x{height}, {plan:?}: {problem}");
+        walk(
+            TestPalette::Dark,
+            false,
+            appearance,
+            |visit, app| match visit {
+                Visit::Step => {
+                    let (width, height) = current;
+                    let lines = app.inline_document(width, height);
+                    let plan = replay.draw(lines.clone());
+                    app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+                    draws += 1;
+                    full += usize::from(plan == InlinePlan::Full);
+                    if let Err(problem) = replay.check(&lines) {
+                        panic!("draw {draws} at {width}x{height}, {plan:?}: {problem}");
+                    }
+                    if let Err(problem) = replay.check_screen(&lines) {
+                        panic!("draw {draws} at {width}x{height}, {plan:?}: {problem}");
+                    }
                 }
-                if let Err(problem) = replay.check_screen(&lines) {
-                    panic!("draw {draws} at {width}x{height}, {plan:?}: {problem}");
+                Visit::Screen("08-user-shell") => {
+                    current = resized;
+                    replay.resize(resized.0, resized.1);
                 }
-            }
-            Visit::Screen("08-user-shell") => {
-                current = resized;
-                replay.resize(resized.0, resized.1);
-            }
-            Visit::Screen(_) => {}
-        });
+                Visit::Screen(_) => {}
+            },
+        );
         assert!(draws > 20, "{draws} draws");
-        assert!(full >= 1, "{full} full renders at {size:?}");
+        assert!(
+            full >= 1,
+            "{full} full renders at {size:?} with {appearance:?}"
+        );
     }
 }
 
@@ -554,19 +645,20 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     let (width, height) = (80, 24);
     let replay = RefCell::new(Replay::new(width, height));
     let last = RefCell::new(None);
-    let (fixture, root, child, mut walk) = start(TestPalette::Dark, false, |visit, app| {
-        let Visit::Step = visit else {
-            return;
-        };
-        let lines = app.inline_document(width, height);
-        let mut replay = replay.borrow_mut();
-        let plan = replay.draw(lines.clone());
-        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
-        if let Err(problem) = replay.check(&lines) {
-            panic!("{plan:?}: {problem}");
-        }
-        last.replace(Some(plan));
-    });
+    let (fixture, root, child, mut walk) =
+        start(TestPalette::Dark, false, Appearance::pi(), |visit, app| {
+            let Visit::Step = visit else {
+                return;
+            };
+            let lines = app.inline_document(width, height);
+            let mut replay = replay.borrow_mut();
+            let plan = replay.draw(lines.clone());
+            app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+            if let Err(problem) = replay.check(&lines) {
+                panic!("{plan:?}: {problem}");
+            }
+            last.replace(Some(plan));
+        });
     walk.attach(&child, &fixture.child);
     let mut rows = vec![picker_row(
         &root,
@@ -611,19 +703,20 @@ fn regular_mode_rests_the_logo_before_it_leaves_the_screen_and_quits_without_a_f
     let (width, height) = (100, 30);
     let replay = RefCell::new(Replay::new(width, height));
     let last = RefCell::new(None);
-    let (fixture, root, _child, mut walk) = start(TestPalette::Dark, false, |visit, app| {
-        let Visit::Step = visit else {
-            return;
-        };
-        let lines = app.inline_document(width, height);
-        let mut replay = replay.borrow_mut();
-        let plan = replay.draw(lines.clone());
-        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
-        if let Err(problem) = replay.check(&lines) {
-            panic!("{plan:?}: {problem}");
-        }
-        last.replace(Some(plan));
-    });
+    let (fixture, root, _child, mut walk) =
+        start(TestPalette::Dark, false, Appearance::pi(), |visit, app| {
+            let Visit::Step = visit else {
+                return;
+            };
+            let lines = app.inline_document(width, height);
+            let mut replay = replay.borrow_mut();
+            let plan = replay.draw(lines.clone());
+            app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+            if let Err(problem) = replay.check(&lines) {
+                panic!("{plan:?}: {problem}");
+            }
+            last.replace(Some(plan));
+        });
     walk.attach(&root, &[]);
     let front = walk.app.inline_document(width, height)[..5].to_vec();
     assert!(walk.app.logo_visible);
@@ -660,15 +753,16 @@ fn regular_mode_rests_the_logo_before_it_leaves_the_screen_and_quits_without_a_f
 fn regular_mode_rests_a_turning_logo_on_exit_in_place() {
     let (width, height) = (100, 30);
     let replay = RefCell::new(Replay::new(width, height));
-    let (_fixture, root, _child, mut walk) = start(TestPalette::Dark, false, |visit, app| {
-        let Visit::Step = visit else {
-            return;
-        };
-        let lines = app.inline_document(width, height);
-        let mut replay = replay.borrow_mut();
-        replay.draw(lines.clone());
-        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
-    });
+    let (_fixture, root, _child, mut walk) =
+        start(TestPalette::Dark, false, Appearance::pi(), |visit, app| {
+            let Visit::Step = visit else {
+                return;
+            };
+            let lines = app.inline_document(width, height);
+            let mut replay = replay.borrow_mut();
+            replay.draw(lines.clone());
+            app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        });
     walk.attach(&root, &[]);
     walk.app.logo_frame = render::LOGO_FRAMES / 2;
     walk.step();

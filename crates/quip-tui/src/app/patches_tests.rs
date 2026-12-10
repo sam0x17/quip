@@ -1,10 +1,27 @@
 use super::super::tests::attached;
 use super::*;
 use crate::network::Update;
-use quip_types::{ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role, ToolSummary};
+use quip_types::{
+    Appearance, Collapse, ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role,
+    ToolSummary,
+};
 use ratatui::{Terminal, backend::TestBackend};
 
 const PATCH: &str = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n-old line\n+new line\n same\n";
+
+/// An attached app that draws edits in Pi's box, with the `changes` switch
+/// off, so they show their diffs.
+fn boxed_edits() -> App {
+    let mut app = attached();
+    app.apply_appearance(Appearance {
+        collapse: Collapse {
+            changes: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    });
+    app
+}
 
 /// `count` edits, each answered, with facts saying each has a patch.
 fn edits(app: &mut App, count: usize) -> Vec<ToolSummary> {
@@ -82,7 +99,7 @@ fn sent(received: &mut mpsc::Receiver<Action>) -> Vec<Vec<ToolInvocationId>> {
 
 #[test]
 fn an_edit_shows_that_its_diff_is_loading_until_the_patch_arrives() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(16);
     let summaries = edits(&mut app, 1);
@@ -156,7 +173,7 @@ fn serve(
 /// patch is fetched at most once.
 #[test]
 fn a_window_of_large_diffs_is_fetched_once_and_keeps_the_edits_on_screen() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(64);
     let summaries = edits(&mut app, 30);
@@ -202,7 +219,7 @@ fn a_window_of_large_diffs_is_fetched_once_and_keeps_the_edits_on_screen() {
 /// even if it never saw a list without it.
 #[test]
 fn a_list_carries_the_serial_of_the_last_patch_taken_in() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(16);
     let summaries = edits(&mut app, 1);
@@ -234,7 +251,7 @@ fn a_list_carries_the_serial_of_the_last_patch_taken_in() {
 
 #[test]
 fn edits_on_screen_are_asked_for_first_then_the_rest_of_the_window_newest_first() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(16);
     let summaries = edits(&mut app, 30);
@@ -273,7 +290,7 @@ fn edits_on_screen_are_asked_for_first_then_the_rest_of_the_window_newest_first(
 
 #[test]
 fn the_cache_stays_under_its_bound_and_asks_again_only_for_evicted_edits_on_screen() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(16);
     let summaries = edits(&mut app, 30);
@@ -326,7 +343,7 @@ fn the_cache_stays_under_its_bound_and_asks_again_only_for_evicted_edits_on_scre
 
 #[test]
 fn a_daemon_too_old_for_patches_shows_that_diffs_are_unavailable() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(16);
     edits(&mut app, 1);
@@ -361,7 +378,7 @@ fn a_daemon_too_old_for_patches_shows_that_diffs_are_unavailable() {
 
 #[test]
 fn a_patch_the_daemon_could_not_send_says_so_until_it_may_be_asked_again() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(16);
     let summaries = edits(&mut app, 1);
@@ -387,7 +404,7 @@ fn a_patch_the_daemon_could_not_send_says_so_until_it_may_be_asked_again() {
 
 #[test]
 fn failed_and_unsettled_edits_and_other_tools_ask_for_nothing() {
-    let mut app = attached();
+    let mut app = boxed_edits();
     app.fullscreen = true;
     let (actions, mut received) = mpsc::channel(16);
     let mut summaries = edits(&mut app, 3);
@@ -399,4 +416,37 @@ fn failed_and_unsettled_edits_and_other_tools_ask_for_nothing() {
     app.sync_patches(&actions);
     assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
     assert!(!draw(&mut app, 80, 24).contains("Loading diff"));
+}
+
+#[test]
+fn edits_on_change_rows_ask_for_no_patch_until_they_show_their_box() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    let summaries = edits(&mut app, 2);
+    let screen = draw(&mut app, 80, 24);
+    assert!(screen.contains(" Edited file_00.txt"), "{screen}");
+    assert!(!screen.contains("Loading diff"), "{screen}");
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
+    // Ctrl+O shows every box, and with it the diffs, newest first.
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('o'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        &actions,
+    );
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    let lists = sent(&mut received);
+    assert_eq!(
+        lists.last().map(Vec::len),
+        Some(2),
+        "{lists:?} for {:?}",
+        summaries
+            .iter()
+            .map(|summary| summary.tool_id)
+            .collect::<Vec<_>>()
+    );
 }

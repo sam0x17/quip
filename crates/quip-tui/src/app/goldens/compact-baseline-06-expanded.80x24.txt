@@ -1,0 +1,24 @@
+
+ {"waiting":true,"dependency":{"kind":"child","agent_id":"01a25f01-02d1-75ee-93
+ 07-63c8e4d97d61"}}
+
+
+
+ Agent activity
+
+ Agent update from 01a25f01-02d1-75ee-9307-63c8e4d97d61
+
+ Started: reading notes.txt now.
+
+
+ Thinking...
+
+ Fixture scenario finished. The child reported value 42.
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                    local-qwen4 • high

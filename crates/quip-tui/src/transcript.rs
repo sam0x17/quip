@@ -1,6 +1,8 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
+mod compact;
 mod diff;
+mod group;
 mod session;
 mod shell;
 mod tool;
@@ -8,9 +10,10 @@ mod word_diff;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
 
+use group::CallView;
 use quip_types::{
-    AgentMailOrigin, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
-    TextBlobKind,
+    AgentMailOrigin, Collapse, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
+    TextBlobKind, ToolSummary,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -46,7 +49,7 @@ const ERROR: Style = Style::new().fg(Color::Red);
 
 /// Styles shared by journal entries and the live preview. Default styles use
 /// Pi's ANSI palette fallback when the terminal cannot report its colors.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TranscriptTheme {
     pub(crate) user: Style,
     pub(crate) custom: Style,
@@ -145,11 +148,10 @@ impl Item {
 }
 
 /// How entries are drawn besides the width: the Ctrl+T and Ctrl+O states,
-/// the edits' diffs, and items a click set apart from those states.
+/// and items a click set apart from those states.
 struct Display<'a> {
     thinking: bool,
     tools: bool,
-    diffs: &'a HashMap<String, EditDiff>,
     overrides: &'a HashMap<Item, bool>,
 }
 
@@ -185,6 +187,8 @@ struct ToolPreview {
     id: Option<String>,
     detail: String,
     range: String,
+    /// What the call acts on, named as every view names it (`tool_target`).
+    target: Option<String>,
 }
 
 enum EntryKind {
@@ -243,6 +247,12 @@ pub(crate) struct Transcript {
     /// Items a click expanded or collapsed against Ctrl+T or Ctrl+O, which
     /// clear them, as Pi's toggles reset its components.
     overrides: HashMap<Item, bool>,
+    /// Which kinds of successful call fold into rows.
+    collapse: Collapse,
+    /// Display facts of the window's calls, by call ID.
+    summaries: HashMap<String, ToolSummary>,
+    /// Rows of the pieces the last `rows` call drew.
+    cache: group::Cache,
 }
 
 impl Default for Transcript {
@@ -261,6 +271,10 @@ impl Default for Transcript {
             cached_regions: Vec::new(),
             diffs: HashMap::new(),
             overrides: HashMap::new(),
+            // Pi 1.8's transcript until the app applies the appearance.
+            collapse: Collapse::none(),
+            summaries: HashMap::new(),
+            cache: group::Cache::default(),
         }
     }
 }
@@ -338,13 +352,7 @@ impl Transcript {
             return false;
         };
         let item = region.item.clone();
-        let display = Display {
-            thinking: self.thinking,
-            tools: self.tools,
-            diffs: &self.diffs,
-            overrides: &self.overrides,
-        };
-        let expanded = display.expanded(&item);
+        let expanded = self.display().expanded(&item);
         self.overrides.insert(item, !expanded);
         self.cached_width = None;
         true
@@ -358,25 +366,50 @@ impl Transcript {
         }
     }
 
-    /// Call IDs of the window's edits that succeeded, newest first.
+    /// Set which kinds of successful call fold into rows.
+    pub(crate) fn set_collapse(&mut self, collapse: Collapse) {
+        if self.collapse != collapse {
+            self.collapse = collapse;
+            self.cached_width = None;
+        }
+    }
+
+    /// Set the display facts of the window's calls, by call ID.
+    pub(crate) fn set_summaries(&mut self, summaries: &HashMap<String, ToolSummary>) {
+        if self.summaries != *summaries {
+            self.summaries.clone_from(summaries);
+            self.cached_width = None;
+        }
+    }
+
+    /// Call IDs of the window's edits that succeeded and are drawn in Pi's
+    /// box, which shows the diff, newest first. An edit on a change row
+    /// needs only its counts.
     pub(crate) fn edits(&self) -> Vec<String> {
-        let (results, _) = self.tool_results();
+        let index: HashMap<NodeId, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.id, index))
+            .collect();
         let mut edits = Vec::new();
-        for (entry_index, entry) in self.entries.iter().enumerate().rev() {
-            for (section_index, section) in entry.sections.iter().enumerate().rev() {
-                if let Kind::Tool(ToolPreview { id: Some(id), .. }) = &section.kind
-                    && section.title == "edit"
-                    && results
-                        .get(&(entry_index, section_index))
-                        .is_some_and(|&result| {
-                            matches!(
-                                self.entries[result].kind,
-                                EntryKind::Tool { failed: false, .. }
-                            )
-                        })
-                {
-                    edits.push(id.clone());
-                }
+        for piece in self.group().iter().rev() {
+            if let group::Piece::Box { call, .. } = piece
+                && let Some(entry) = index.get(&call.node).map(|&entry| &self.entries[entry])
+                && let Some(section) = entry.sections.get(call.section)
+                && let Kind::Tool(ToolPreview { id: Some(id), .. }) = &section.kind
+                && section.title == "edit"
+                && call
+                    .result
+                    .and_then(|result| index.get(&result))
+                    .is_some_and(|&result| {
+                        matches!(
+                            self.entries[result].kind,
+                            EntryKind::Tool { failed: false, .. }
+                        )
+                    })
+            {
+                edits.push(id.clone());
             }
         }
         edits
@@ -406,10 +439,9 @@ impl Transcript {
         let display = Display {
             thinking: show_thinking,
             tools: false,
-            diffs: &HashMap::new(),
             overrides: &HashMap::new(),
         };
-        entry.render(&mut rows, width, &display, |_| None);
+        entry.render_text(&mut rows, width, &display, false);
         rows.finish(width)
     }
 
@@ -435,14 +467,20 @@ impl Transcript {
         } else {
             arguments
         };
-        let call = ToolPreview {
+        let preview = ToolPreview {
             id: None,
             detail,
             range,
+            target: None,
         };
-        render_tool(
-            &mut rows, width, &name, &call, &arguments, None, self.tools, None,
-        );
+        let call = CallView {
+            name: &name,
+            preview: &preview,
+            args: &arguments,
+            result: None,
+            summary: None,
+        };
+        render_tool(&mut rows, width, &call, self.tools, None);
         rows.finish(width)
     }
 
@@ -599,7 +637,8 @@ impl Transcript {
         }
     }
 
-    /// Rewrapping occurs only when the window, visibility, or width changes.
+    /// The grouping pass runs again whenever the window, a switch, a fact or
+    /// a click changes, and draws only the pieces it changed (design 3.14).
     pub(crate) fn rows(&mut self, width: u16) -> &[Line<'static>] {
         let width = width.max(1);
         if self.cached_width != Some(width) {
@@ -610,23 +649,8 @@ impl Transcript {
             if !self.earlier_history {
                 self.render_notices(&mut rows, width, None);
             }
-            let (results, consumed_results) = self.tool_results();
-            let display = Display {
-                thinking: self.thinking,
-                tools: self.tools,
-                diffs: &self.diffs,
-                overrides: &self.overrides,
-            };
-            for (entry_index, entry) in self.entries.iter().enumerate() {
-                if !consumed_results.contains(&entry_index) {
-                    entry.render(&mut rows, width, &display, |section_index| {
-                        results
-                            .get(&(entry_index, section_index))
-                            .map(|&index| &self.entries[index])
-                    });
-                }
-                self.render_notices(&mut rows, width, Some(entry.id));
-            }
+            let pieces = self.group();
+            self.assemble(&pieces, width, &mut rows);
             let finished = rows.finish_with_marks(width);
             self.cached_rows = finished.rows;
             self.cached_prompts = finished.marks;
@@ -673,13 +697,9 @@ impl Transcript {
 }
 
 impl Entry {
-    fn render<'a>(
-        &self,
-        rows: &mut Rows,
-        width: u16,
-        display: &Display<'_>,
-        result: impl Fn(usize) -> Option<&'a Entry>,
-    ) {
+    /// Draw the entry without its tool calls, which are pieces of their own.
+    /// `absorb` leaves out hidden thinking inside a folded run.
+    fn render_text(&self, rows: &mut Rows, width: u16, display: &Display<'_>, absorb: bool) {
         if self.sections.is_empty()
             && !matches!(self.kind, EntryKind::Tool { .. } | EntryKind::Shell(_))
         {
@@ -722,7 +742,7 @@ impl Entry {
                                     }
                                 }
                             }
-                            if paragraphs.is_empty() {
+                            if paragraphs.is_empty() || absorb {
                                 continue;
                             }
                             if needs_spacer {
@@ -800,27 +820,12 @@ impl Entry {
                     }
                 }
                 // Pi renders the assistant's whole message before its tool cards,
-                // even when the provider interleaves calls and text in one response.
-                let mut tool_calls = false;
-                for (index, section) in self.sections.iter().enumerate() {
-                    if let Kind::Tool(call) = &section.kind {
-                        tool_calls = true;
-                        let expanded = match &call.id {
-                            Some(id) => display.expanded(&Item::Tool(id.clone())),
-                            None => display.tools,
-                        };
-                        render_tool(
-                            rows,
-                            width,
-                            &section.title,
-                            call,
-                            &section.body,
-                            result(index),
-                            expanded,
-                            call.id.as_ref().and_then(|id| display.diffs.get(id)),
-                        );
-                    }
-                }
+                // even when the provider interleaves calls and text in one
+                // response. The calls are pieces of their own.
+                let tool_calls = self
+                    .sections
+                    .iter()
+                    .any(|section| matches!(section.kind, Kind::Tool(_)));
                 if matches!(self.kind, EntryKind::Assistant) && !tool_calls {
                     rows.mark(first);
                 }
@@ -861,21 +866,20 @@ impl Entry {
                 rows.blank(style);
             }
             EntryKind::Tool { id, .. } => {
-                let call = ToolPreview {
+                let preview = ToolPreview {
                     id: None,
                     detail: id.as_deref().map(fragment).unwrap_or_default(),
                     range: String::new(),
+                    target: None,
                 };
-                render_tool(
-                    rows,
-                    width,
-                    "Tool result",
-                    &call,
-                    "",
-                    Some(self),
-                    display.tools,
-                    None,
-                );
+                let call = CallView {
+                    name: "Tool result",
+                    preview: &preview,
+                    args: "",
+                    result: Some(self),
+                    summary: None,
+                };
+                render_tool(rows, width, &call, display.tools, None);
             }
             EntryKind::Shell(card) => card.render(rows, width, display.tools, ' '),
         }
@@ -1316,6 +1320,12 @@ impl Builder {
                     pending_calls = pending_calls.saturating_sub(1);
                     let name = fragment(name);
                     let (detail, range) = call_details(&name, arguments);
+                    let target = quip_types::tool_target(&name, arguments)
+                        .map(|target| fragment_of(&target, 512))
+                        .filter(|target| {
+                            target.len() + detail.len() + range.len() + name.len() + 64
+                                <= self.remaining()
+                        });
                     let (detail, range) =
                         if detail.len() + range.len() + name.len() + 64 <= self.remaining() {
                             (detail, range)
@@ -1328,11 +1338,22 @@ impl Builder {
                                 <= self.remaining()
                         })
                         .filter(|_| !interrupted);
-                    self.bytes += id.as_ref().map_or(0, String::len) + detail.len() + range.len();
+                    self.bytes += id.as_ref().map_or(0, String::len)
+                        + detail.len()
+                        + range.len()
+                        + target.as_ref().map_or(0, String::len);
                     let (title, kind) = if interrupted {
                         (format!("Unexecuted tool fragment: {name}"), Kind::Plain)
                     } else {
-                        (name, Kind::Tool(ToolPreview { id, detail, range }))
+                        (
+                            name,
+                            Kind::Tool(ToolPreview {
+                                id,
+                                detail,
+                                range,
+                                target,
+                            }),
+                        )
                     };
                     let body_limit = self
                         .remaining()
@@ -1540,8 +1561,13 @@ fn preview(node: &ConversationNode) -> Entry {
 }
 
 fn fragment(text: &str) -> String {
-    let mut scan = 1024;
-    let (text, _) = sanitize(text, 160, &mut scan);
+    fragment_of(text, 160)
+}
+
+/// Terminal-safe text on one line, at most `limit` bytes.
+fn fragment_of(text: &str, limit: usize) -> String {
+    let mut scan = limit.saturating_mul(4).max(1024);
+    let (text, _) = sanitize(text, limit, &mut scan);
     text.replace('\n', " ")
 }
 

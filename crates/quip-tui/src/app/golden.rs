@@ -19,6 +19,7 @@
 //! none, have `.fallback` before the size: `<name>.fallback.<width>x<height>`.
 
 mod baseline;
+mod compact;
 
 use super::App;
 use crate::{palette::TestPalette, transcript::TranscriptTheme};

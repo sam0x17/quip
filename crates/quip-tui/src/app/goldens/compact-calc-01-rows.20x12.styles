@@ -1,0 +1,8 @@
+cursor hidden
+0 1..19 fg=#9d9d9d
+5 1..19 fg=#9d9d9d
+7 0..20 fg=#d51dd4
+8 0..1 reversed
+9 0..20 fg=#d51dd4
+10 0..20 fg=#7f7f7f
+11 0..20 fg=#7f7f7f

@@ -479,6 +479,7 @@ impl Default for App {
                 let mut transcript = Transcript::new();
                 let appearance = quip_types::Appearance::default();
                 transcript.set_visibility(!appearance.hide_thinking, appearance.expand_tool_output);
+                transcript.set_collapse(appearance.collapse);
                 transcript
             },
             session: None,
@@ -559,6 +560,7 @@ impl App {
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
+        self.transcript.set_collapse(appearance.collapse);
     }
 
     fn settings_pending(&self) -> bool {
@@ -1011,6 +1013,7 @@ impl App {
                 for summary in summaries {
                     self.tool_summaries.insert(summary.call_id.clone(), summary);
                 }
+                self.transcript.set_summaries(&self.tool_summaries);
             }
             Update::ToolPatch {
                 tool_id,
@@ -1452,6 +1455,7 @@ impl App {
             .into_iter()
             .map(|summary| (summary.call_id.clone(), summary))
             .collect();
+        self.transcript.set_summaries(&self.tool_summaries);
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
@@ -4373,6 +4377,8 @@ mod tests {
     #[test]
     fn a_click_on_a_settled_box_toggles_it_in_fullscreen() {
         let (mut app, mut terminal) = fullscreen_chat(1, 60, 30);
+        // Pi's boxes, which a successful read is only with `reads` off.
+        app.apply_appearance(quip_types::Appearance::pi());
         let (tx, _rx) = mpsc::channel(4);
         let mut request = message(&app, Role::Assistant, "");
         let NodePayload::Message(call) = &mut request.payload else {

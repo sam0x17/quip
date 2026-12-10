@@ -1,0 +1,567 @@
+//! One-line rows for tool calls (design 3.1 to 3.3): activity rows for runs
+//! of reads, searches, commands and other calls, change rows for edits and
+//! writes, and the `⎿` line of each failed command. A row never wraps; when
+//! it is too wide, parts are dropped in a fixed order.
+
+use super::{
+    Rows, TranscriptTheme,
+    group::{CallView, ToolKind},
+};
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+};
+use std::collections::HashSet;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// The narrowest a cut target or verb phrase becomes before the next part
+/// is dropped.
+const MIN_CUT: usize = 8;
+
+/// A run of folded calls on one row: one call names its target, more are
+/// counted by verb. Failed commands each add a `⎿` line.
+pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
+    let failures: Vec<_> = calls
+        .iter()
+        .filter_map(|call| Some((call, call.exit_failure()?)))
+        .collect();
+    let row = match calls {
+        [call] => single(call),
+        _ => {
+            let mut row = Row::new(group_phrase(calls));
+            if !failures.is_empty() {
+                row.mark = Some(format!(" · {} failed", failures.len()));
+            }
+            row
+        }
+    };
+    row.push(rows, width);
+    for (call, code) in failures {
+        let last = last_line(call);
+        if calls.len() == 1 {
+            if let Some(last) = last {
+                failure_line(rows, width, None, &last);
+            }
+        } else {
+            let command = call.target().unwrap_or_else(|| "command".into());
+            let mut facts = format!(" · exit {code}");
+            if let Some(lines) = shell_lines(call) {
+                facts.push_str(&format!(" · {lines}"));
+            }
+            if let Some(last) = last {
+                facts.push_str(&format!(" · {last}"));
+            }
+            failure_line(rows, width, Some(&command), &facts);
+        }
+    }
+}
+
+/// An edit or write, or consecutive edits of one path.
+pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
+    let Some(first) = calls.first() else {
+        return;
+    };
+    let target = first.target();
+    let mut row = if first.kind() == ToolKind::Write {
+        let created = first.summary.and_then(|summary| summary.created) == Some(true);
+        let mut row = Row::target(if created { "Created" } else { "Wrote" }, target);
+        row.lines = first
+            .summary
+            .and_then(|summary| summary.lines)
+            .map(|lines| plural(lines, "line", "lines"));
+        row
+    } else {
+        Row::target("Edited", target)
+    };
+    if first.kind() == ToolKind::Edit {
+        let stats: Option<Vec<_>> = calls
+            .iter()
+            .map(|call| call.summary.and_then(|summary| summary.diff))
+            .collect();
+        let edits = (calls.len() > 1).then_some(calls.len());
+        let totals = stats.map(|stats| {
+            stats.iter().fold((0u64, 0u64), |(added, removed), stat| {
+                (
+                    added + u64::from(stat.added),
+                    removed + u64::from(stat.removed),
+                )
+            })
+        });
+        if totals.is_some() || edits.is_some() {
+            row.diff = Some(Diff { totals, edits });
+        }
+    }
+    row.push(rows, width);
+}
+
+/// The row of a run of one call.
+fn single(call: &CallView<'_>) -> Row {
+    let target = call.target();
+    let summary = call.summary;
+    let lines = summary.and_then(|summary| summary.lines);
+    let mut row = match call.kind() {
+        ToolKind::Read => Row::target("Read", target),
+        ToolKind::Search => {
+            let mut row = Row::target("Searched", target);
+            row.lines = lines.map(|lines| plural(lines, "match", "matches"));
+            row
+        }
+        ToolKind::List => Row::target("Listed", target),
+        ToolKind::WebSearch => Row::target("Searched the web for", target),
+        ToolKind::WebFetch => Row::target("Fetched", target),
+        ToolKind::Skill => Row::target("Loaded skill", target),
+        ToolKind::AgentList => Row::new(vec![Phrase::text("Checked agents")]),
+        ToolKind::AgentResult => Row::new(vec![Phrase::text("Read an agent's result")]),
+        ToolKind::Shell => {
+            let mut row = Row::target("Ran", target);
+            row.lines = shell_lines(call);
+            row.time = summary
+                .and_then(|summary| summary.wall_ms)
+                .and_then(elapsed);
+            if let Some(code) = call.exit_failure() {
+                row.mark = Some(format!(" · exit {code}"));
+            }
+            row
+        }
+        ToolKind::Edit | ToolKind::Write | ToolKind::Agent | ToolKind::Other => match target {
+            Some(_) => Row::target(&format!("Called {}", call.name), target),
+            None => Row::new(vec![Phrase::text(&format!("Called {}", call.name))]),
+        },
+    };
+    if row.phrase.is_empty() {
+        row.phrase = group_phrase(std::slice::from_ref(call));
+    }
+    row
+}
+
+/// `Read 3 files, searched 2 patterns, ran 1 command`: each verb once, in
+/// the order its first call was made, with its count.
+fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Verb {
+        Read,
+        Image,
+        Search,
+        List,
+        Shell,
+        Fetch,
+        WebSearch,
+        Skill,
+        AgentList,
+        AgentResult,
+        Other,
+    }
+    let mut order: Vec<(Verb, u64)> = Vec::new();
+    let mut paths = HashSet::new();
+    for call in calls {
+        let verb = match call.kind() {
+            ToolKind::Read if call.image() => Verb::Image,
+            ToolKind::Read => Verb::Read,
+            ToolKind::Search => Verb::Search,
+            ToolKind::List => Verb::List,
+            ToolKind::Shell => Verb::Shell,
+            ToolKind::WebFetch => Verb::Fetch,
+            ToolKind::WebSearch => Verb::WebSearch,
+            ToolKind::Skill => Verb::Skill,
+            ToolKind::AgentList => Verb::AgentList,
+            ToolKind::AgentResult => Verb::AgentResult,
+            ToolKind::Edit | ToolKind::Write | ToolKind::Agent | ToolKind::Other => Verb::Other,
+        };
+        // Repeated reads of one path count once.
+        let counts = !matches!(verb, Verb::Read | Verb::Image)
+            || call.preview.detail.is_empty()
+            || paths.insert(call.preview.detail.as_str());
+        match order.iter_mut().find(|(seen, _)| *seen == verb) {
+            Some((_, count)) => *count += u64::from(counts),
+            None => order.push((verb, 1)),
+        }
+    }
+    let mut phrase = Vec::new();
+    for (index, (verb, count)) in order.into_iter().enumerate() {
+        let (word, one, many) = match verb {
+            Verb::Read => ("read", "file", "files"),
+            Verb::Image => ("read", "image", "images"),
+            Verb::Search => ("searched", "pattern", "patterns"),
+            Verb::List => ("listed", "directory", "directories"),
+            Verb::Shell => ("ran", "command", "commands"),
+            Verb::Fetch => ("fetched", "page", "pages"),
+            Verb::WebSearch => ("made", "web search", "web searches"),
+            Verb::Skill => ("loaded", "skill", "skills"),
+            Verb::AgentList => ("checked agents", "", ""),
+            Verb::AgentResult => ("read", "agent result", "agent results"),
+            Verb::Other => ("called", "tool", "tools"),
+        };
+        let mut word = word.to_owned();
+        if index == 0 {
+            word = capitalize(&word);
+        } else {
+            phrase.push(Phrase::text(", "));
+        }
+        if one.is_empty() {
+            phrase.push(Phrase::text(&word));
+            continue;
+        }
+        phrase.push(Phrase::text(&format!("{word} ")));
+        phrase.push(Phrase::count(count));
+        phrase.push(Phrase::text(&format!(
+            " {}",
+            if count == 1 { one } else { many }
+        )));
+    }
+    phrase
+}
+
+impl CallView<'_> {
+    /// What the call acts on, as every view names it.
+    pub(super) fn target(&self) -> Option<String> {
+        self.preview.target.clone()
+    }
+
+    /// Whether a read returned an image.
+    fn image(&self) -> bool {
+        self.result.is_some_and(|result| {
+            result
+                .sections
+                .iter()
+                .any(|section| section.body.starts_with("[Image: "))
+        })
+    }
+}
+
+/// A command's line count, left out when it printed nothing.
+fn shell_lines(call: &CallView<'_>) -> Option<String> {
+    let lines = call.summary?.lines.filter(|lines| *lines > 0)?;
+    Some(plural(lines, "line", "lines"))
+}
+
+/// The last non-blank line of a call's output as the window holds it.
+fn last_line(call: &CallView<'_>) -> Option<String> {
+    let result = call.result?;
+    result
+        .sections
+        .iter()
+        .rev()
+        .flat_map(|section| section.body.lines().rev())
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_owned())
+}
+
+/// A row's words: plain text, or a count drawn bold.
+#[derive(Clone)]
+struct Phrase {
+    text: String,
+    bold: bool,
+}
+
+impl Phrase {
+    fn text(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            bold: false,
+        }
+    }
+
+    fn count(count: u64) -> Self {
+        Self {
+            text: count.to_string(),
+            bold: true,
+        }
+    }
+}
+
+/// An edit row's diff counts, and the number of edits it merges.
+struct Diff {
+    totals: Option<(u64, u64)>,
+    edits: Option<usize>,
+}
+
+/// A row's parts, in the order 3.3 drops them: the target is cut first, then
+/// the time and the line count go, then the verb phrase is cut, then the
+/// diff counts and the failure mark go.
+struct Row {
+    /// The verb phrase, or the whole phrase of a group.
+    phrase: Vec<Phrase>,
+    target: Option<String>,
+    lines: Option<String>,
+    time: Option<String>,
+    diff: Option<Diff>,
+    mark: Option<String>,
+}
+
+impl Row {
+    fn new(phrase: Vec<Phrase>) -> Self {
+        Self {
+            phrase,
+            target: None,
+            lines: None,
+            time: None,
+            diff: None,
+            mark: None,
+        }
+    }
+
+    /// `verb target`, or no phrase when the target is unknown, which the
+    /// caller replaces with the counted phrase.
+    fn target(verb: &str, target: Option<String>) -> Self {
+        match target {
+            Some(target) => Self {
+                target: Some(target),
+                ..Self::new(vec![Phrase::text(&format!("{verb} "))])
+            },
+            None => Self::new(Vec::new()),
+        }
+    }
+
+    /// Draw the row in `width` columns, dropping parts until it fits.
+    fn push(mut self, rows: &mut Rows, width: u16) {
+        let pad = width >= 4;
+        let columns = usize::from(width.max(1)) - if pad { 2 } else { 0 };
+        let theme = rows.theme;
+        let (phrase, target) = (self.phrase.clone(), self.target.clone());
+        for stage in 0..6 {
+            if stage >= 1 {
+                self.time = None;
+            }
+            if stage >= 2 {
+                self.lines = None;
+            }
+            if stage >= 4 {
+                self.diff = None;
+            }
+            if stage >= 5 {
+                self.mark = None;
+            }
+            self.phrase.clone_from(&phrase);
+            self.target.clone_from(&target);
+            if stage >= 3 {
+                self.cut_phrase(columns, theme);
+            } else {
+                self.cut_target(columns, theme);
+            }
+            if self.width(theme) <= columns {
+                break;
+            }
+        }
+        let mut spans = self.spans(theme);
+        if self.width(theme) > columns {
+            spans = clip(spans, columns);
+        }
+        if pad {
+            spans.insert(0, Span::raw(" "));
+        }
+        rows.push(Line::from(spans));
+    }
+
+    fn width(&self, theme: TranscriptTheme) -> usize {
+        self.spans(theme).iter().map(Span::width).sum()
+    }
+
+    /// Cut the target with `…` to the columns the other parts leave, but not
+    /// below `MIN_CUT`.
+    fn cut_target(&mut self, columns: usize, theme: TranscriptTheme) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        let room = columns.saturating_sub(self.width(theme)).max(MIN_CUT);
+        self.target = Some(cut(&target, room));
+    }
+
+    /// Cut the verb phrase and target together with `…`, to the columns the
+    /// other parts leave, but not below `MIN_CUT`.
+    fn cut_phrase(&mut self, columns: usize, theme: TranscriptTheme) {
+        let mut text: String = self.phrase.iter().map(|part| part.text.as_str()).collect();
+        if let Some(target) = self.target.take() {
+            text.push_str(&target);
+        }
+        self.phrase = Vec::new();
+        let room = columns.saturating_sub(self.width(theme)).max(MIN_CUT);
+        self.phrase = vec![Phrase::text(&cut(&text, room))];
+    }
+
+    fn spans(&self, theme: TranscriptTheme) -> Vec<Span<'static>> {
+        let style = theme.tool_output;
+        let bold = style.add_modifier(Modifier::BOLD);
+        let mut spans: Vec<Span<'static>> = self
+            .phrase
+            .iter()
+            .map(|part| Span::styled(part.text.clone(), if part.bold { bold } else { style }))
+            .collect();
+        if let Some(target) = &self.target {
+            spans.push(Span::styled(target.clone(), style));
+        }
+        let facts: Vec<&String> = self.lines.iter().chain(self.time.iter()).collect();
+        if !facts.is_empty() {
+            spans.push(Span::styled(" (", style));
+            for (index, fact) in facts.into_iter().enumerate() {
+                if index > 0 {
+                    spans.push(Span::styled(", ", style));
+                }
+                counted(&mut spans, fact, style, bold);
+            }
+            spans.push(Span::styled(")", style));
+        }
+        if let Some(diff) = &self.diff {
+            spans.push(Span::styled(" (", style));
+            if let Some((added, removed)) = diff.totals {
+                spans.push(Span::styled(
+                    format!("+{added}"),
+                    theme.diff_added.add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(" ", style));
+                spans.push(Span::styled(
+                    format!("-{removed}"),
+                    theme.diff_removed.add_modifier(Modifier::BOLD),
+                ));
+                if diff.edits.is_some() {
+                    spans.push(Span::styled(", ", style));
+                }
+            }
+            if let Some(edits) = diff.edits {
+                spans.push(Span::styled(edits.to_string(), bold));
+                spans.push(Span::styled(" edits", style));
+            }
+            spans.push(Span::styled(")", style));
+        }
+        if let Some(mark) = &self.mark {
+            spans.push(Span::styled(mark.clone(), theme.error));
+        }
+        spans
+    }
+}
+
+/// A fact such as `58 lines` or `3.1s`, with its leading number bold.
+fn counted(spans: &mut Vec<Span<'static>>, fact: &str, style: Style, bold: Style) {
+    match fact.split_once(' ') {
+        Some((number, rest)) if number.bytes().all(|byte| byte.is_ascii_digit()) => {
+            spans.push(Span::styled(number.to_owned(), bold));
+            spans.push(Span::styled(format!(" {rest}"), style));
+        }
+        _ => spans.push(Span::styled(fact.to_owned(), style)),
+    }
+}
+
+/// `   ⎿  ` and one failed command's facts in the error role, cut to fit:
+/// the command first, then the whole line.
+fn failure_line(rows: &mut Rows, width: u16, command: Option<&str>, facts: &str) {
+    const ELBOW: &str = "  ⎿  ";
+    let pad = width >= 4;
+    let columns = usize::from(width.max(1)) - if pad { 2 } else { 0 };
+    let room = columns.saturating_sub(ELBOW.width());
+    let mut text = match command {
+        Some(command) => {
+            let command_room = room.saturating_sub(facts.width()).max(MIN_CUT);
+            format!("{}{facts}", cut(command, command_room))
+        }
+        None => facts.to_owned(),
+    };
+    text = cut(&text, room);
+    let style = rows.theme.error;
+    let mut spans = Vec::new();
+    if pad {
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(ELBOW, style));
+    spans.push(Span::styled(text, style));
+    let spans = clip(spans, usize::from(width.max(1)));
+    rows.push(Line::from(spans));
+}
+
+/// `text` in at most `columns` columns, ending with `…` when it was cut.
+fn cut(text: &str, columns: usize) -> String {
+    if text.width() <= columns {
+        return text.to_owned();
+    }
+    let mut output = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let size = grapheme.width();
+        if used + size + 1 > columns {
+            break;
+        }
+        output.push_str(grapheme);
+        used += size;
+    }
+    let trimmed = output.trim_end().len();
+    output.truncate(trimmed);
+    if columns > 0 {
+        output.push('…');
+    }
+    output
+}
+
+/// Spans cut to `columns` columns, the last resort for a row that does not
+/// fit once every part that may go is gone.
+fn clip(spans: Vec<Span<'static>>, columns: usize) -> Vec<Span<'static>> {
+    let mut used = 0;
+    let mut clipped = Vec::new();
+    for span in spans {
+        let mut text = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let size = grapheme.width();
+            if used + size > columns {
+                break;
+            }
+            text.push_str(grapheme);
+            used += size;
+        }
+        if text.is_empty() {
+            break;
+        }
+        let full = text.len() == span.content.len();
+        clipped.push(Span::styled(text, span.style));
+        if !full {
+            break;
+        }
+    }
+    clipped
+}
+
+/// A wall time as rows show it, or `None` under one second.
+fn elapsed(milliseconds: u64) -> Option<String> {
+    let seconds = milliseconds / 1000;
+    Some(match seconds {
+        0 => return None,
+        1..60 => format!("{:.1}s", milliseconds as f64 / 1000.0),
+        60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
+    })
+}
+
+fn plural(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn capitalize(word: &str) -> String {
+    let mut characters = word.chars();
+    characters
+        .next()
+        .map(|first| first.to_uppercase().chain(characters).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_under_a_second_are_left_out_and_longer_ones_use_units() {
+        assert_eq!(elapsed(999), None);
+        assert_eq!(elapsed(3_100).as_deref(), Some("3.1s"));
+        assert_eq!(elapsed(59_949).as_deref(), Some("59.9s"));
+        assert_eq!(elapsed(65_000).as_deref(), Some("1m 5s"));
+        assert_eq!(elapsed(3_725_000).as_deref(), Some("1h 02m"));
+    }
+
+    #[test]
+    fn cuts_end_with_an_ellipsis_and_fit_their_columns() {
+        assert_eq!(
+            cut("python3 tests/run_tests.py", 30),
+            "python3 tests/run_tests.py"
+        );
+        assert_eq!(cut("python3 tests/run_tests.py", 10), "python3 t…");
+        assert_eq!(cut("python3 tests/run_tests.py", 9), "python3…");
+        assert_eq!(cut("界界界界", 5), "界界…");
+        assert_eq!(cut("abc", 0), "");
+    }
+}

@@ -1,0 +1,829 @@
+//! Compact rows (design 3.1 to 3.4) and the grouping pass and row cache
+//! (3.14): TX-01's turn, absorbed thinking (TX-05), the switches (TX-07,
+//! TX-14), missing facts (TX-09, TX-13), the always-visible list (TX-10),
+//! narrow widths (TX-15), and rows drawn again only where they changed.
+
+use super::super::*;
+use quip_types::{
+    Appearance, BranchId, DiffStat, Message, RunId, SessionId, ToolInvocationId, ToolState,
+};
+
+/// A chat built node by node, with the display facts the daemon would send.
+#[derive(Default)]
+struct Chat {
+    nodes: Vec<ConversationNode>,
+    summaries: HashMap<String, ToolSummary>,
+}
+
+fn call(call_id: &str, name: &str, arguments: serde_json::Value) -> ContentBlock {
+    ContentBlock::ToolCall {
+        call_id: call_id.into(),
+        name: name.into(),
+        arguments,
+    }
+}
+
+fn bash(call_id: &str, command: &str) -> ContentBlock {
+    call(call_id, "bash", serde_json::json!({ "command": command }))
+}
+
+fn read(call_id: &str, path: &str) -> ContentBlock {
+    call(call_id, "read", serde_json::json!({ "path": path }))
+}
+
+fn thinking(text: &str) -> ContentBlock {
+    ContentBlock::Thinking { text: text.into() }
+}
+
+fn said(text: &str) -> ContentBlock {
+    ContentBlock::text(text)
+}
+
+fn summary(call_id: &str, name: &str) -> ToolSummary {
+    ToolSummary {
+        call_id: call_id.into(),
+        tool_id: ToolInvocationId::new(),
+        run_id: Some(RunId::new()),
+        name: name.into(),
+        state: ToolState::Settled,
+        is_error: Some(false),
+        uncertain: false,
+        exit_code: None,
+        wall_ms: None,
+        lines: None,
+        diff: None,
+        created: None,
+        has_patch: false,
+    }
+}
+
+impl Chat {
+    fn push(&mut self, payload: NodePayload) -> NodeId {
+        let node = ConversationNode {
+            id: NodeId::new(),
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent: None,
+            payload,
+            created_at: 1,
+        };
+        let id = node.id;
+        self.nodes.push(node);
+        id
+    }
+
+    fn user(&mut self, text: &str) -> &mut Self {
+        self.push(NodePayload::Message(Message::text(Role::User, text)));
+        self
+    }
+
+    fn assistant(&mut self, content: Vec<ContentBlock>) -> &mut Self {
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = content;
+        self.push(NodePayload::Message(message));
+        self
+    }
+
+    /// A call's result; a failed one starts as the agent bridge writes it.
+    fn result(&mut self, call_id: &str, output: &str, failed: bool) -> &mut Self {
+        let mut message = Message::text(Role::Tool, output);
+        if failed {
+            message
+                .content
+                .insert(0, ContentBlock::text("Tool reported an error:\n"));
+        }
+        message.tool_call_id = Some(call_id.into());
+        self.push(NodePayload::Message(message));
+        self
+    }
+
+    fn fact(&mut self, summary: ToolSummary) -> &mut Self {
+        self.summaries.insert(summary.call_id.clone(), summary);
+        self
+    }
+
+    /// A transcript of the whole chat with `appearance`, its facts known.
+    fn transcript(&self, appearance: Appearance) -> Transcript {
+        let mut transcript = Transcript::new();
+        transcript.set_visibility(!appearance.hide_thinking, appearance.expand_tool_output);
+        transcript.set_collapse(appearance.collapse);
+        transcript.replace(&self.nodes);
+        transcript.set_summaries(&self.summaries);
+        transcript
+    }
+}
+
+fn text(transcript: &mut Transcript, width: u16) -> Vec<String> {
+    transcript
+        .rows(width)
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+/// The rows from the first that contains `from`, without blank rows.
+fn shown(transcript: &mut Transcript, width: u16, from: &str) -> Vec<String> {
+    let rows = text(transcript, width);
+    let start = rows
+        .iter()
+        .position(|row| row.contains(from))
+        .unwrap_or_else(|| panic!("no row shows {from:?}:\n{}", rows.join("\n")));
+    rows[start..]
+        .iter()
+        .filter(|row| !row.is_empty())
+        .cloned()
+        .collect()
+}
+
+const RUN_TESTS: &str = "python3 tests/run_tests.py";
+const RERUN: &str = "sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py";
+
+/// The calc fix turn of design 3.12, with the facts its tools recorded.
+fn calc() -> Chat {
+    let mut chat = Chat::default();
+    let failing = (1..=56)
+        .map(|check| format!("[{check:03}] check {check}"))
+        .chain(["".into(), "56 checks, 4 failed".into()])
+        .collect::<Vec<_>>()
+        .join("\n");
+    chat.user("Run the tests and fix whatever is broken in src/calc.py.")
+        .assistant(vec![
+            thinking("Look at the layout first."),
+            said("I'll look around the project first."),
+            bash("c1", "ls -la"),
+            read("c2", "src/calc.py"),
+            read("c3", "README.md"),
+        ])
+        .result("c1", "total 8\nsrc\ntests", false)
+        .result("c2", "def mean(values):", false)
+        .result("c3", "# calc", false)
+        .assistant(vec![
+            thinking("Run the verbose runner."),
+            said("Now let me run the test suite."),
+            bash("c4", RUN_TESTS),
+        ])
+        .result("c4", &failing, true)
+        .assistant(vec![
+            said("Two bugs: mean uses floor division and round_money truncates. Fixing both."),
+            call(
+                "c5",
+                "edit",
+                serde_json::json!({"path": "src/calc.py", "edits": []}),
+            ),
+        ])
+        .result("c5", "Replaced 2 block(s) in src/calc.py.", false)
+        .assistant(vec![
+            said("Adding edge-case tests."),
+            call(
+                "c6",
+                "write",
+                serde_json::json!({"path": "tests/test_edge.py", "content": "import sys\n"}),
+            ),
+        ])
+        .result("c6", "Wrote 774 bytes to tests/test_edge.py.", false)
+        .assistant(vec![said("Re-running the suite."), bash("c7", RERUN)])
+        .result("c7", "56 checks, 0 failed\nedge cases passed", false)
+        .assistant(vec![
+            thinking("Summarize."),
+            said("Fixed both bugs in src/calc.py."),
+        ]);
+    chat.fact(ToolSummary {
+        lines: Some(7),
+        wall_ms: Some(12),
+        exit_code: Some(0),
+        ..summary("c1", "bash")
+    })
+    .fact(ToolSummary {
+        lines: Some(40),
+        ..summary("c2", "read")
+    })
+    .fact(ToolSummary {
+        lines: Some(18),
+        ..summary("c3", "read")
+    })
+    .fact(ToolSummary {
+        lines: Some(58),
+        wall_ms: Some(80),
+        exit_code: Some(1),
+        is_error: Some(true),
+        ..summary("c4", "bash")
+    })
+    .fact(ToolSummary {
+        diff: Some(DiffStat {
+            added: 6,
+            removed: 4,
+            hunks: 2,
+        }),
+        has_patch: true,
+        ..summary("c5", "edit")
+    })
+    .fact(ToolSummary {
+        lines: Some(32),
+        created: Some(true),
+        ..summary("c6", "write")
+    })
+    .fact(ToolSummary {
+        lines: Some(62),
+        wall_ms: Some(3_100),
+        exit_code: Some(0),
+        ..summary("c7", "bash")
+    });
+    chat
+}
+
+#[test]
+fn a_compact_turn_draws_each_call_as_one_row_with_its_facts() {
+    let mut transcript = calc().transcript(Appearance::default());
+    assert_eq!(
+        text(&mut transcript, 120),
+        [
+            "",
+            "",
+            " Run the tests and fix whatever is broken in src/calc.py.",
+            "",
+            "",
+            " Thinking...",
+            "",
+            " I'll look around the project first.",
+            "",
+            " Ran 1 command, read 2 files",
+            "",
+            " Thinking...",
+            "",
+            " Now let me run the test suite.",
+            "",
+            " Ran python3 tests/run_tests.py (58 lines) · exit 1",
+            "   ⎿  56 checks, 4 failed",
+            "",
+            " Two bugs: mean uses floor division and round_money truncates. Fixing both.",
+            "",
+            " Edited src/calc.py (+6 -4)",
+            "",
+            " Adding edge-case tests.",
+            "",
+            " Created tests/test_edge.py (32 lines)",
+            "",
+            " Re-running the suite.",
+            "",
+            " Ran sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py (62 lines, 3.1s)",
+            "",
+            " Thinking...",
+            "",
+            " Fixed both bugs in src/calc.py.",
+        ]
+    );
+    // Rows are not boxes, and nothing on them is clickable in this batch.
+    assert!(
+        transcript
+            .regions()
+            .iter()
+            .all(|region| !matches!(region.item, Item::Tool(_)))
+    );
+    // At 80 columns the command is cut first.
+    assert!(text(&mut transcript, 80).contains(
+        &" Ran sleep 3; python3 tests/run_tests.py && python3 tests/tes… (62 lines, 3.1s)".into()
+    ));
+}
+
+#[test]
+fn rows_use_the_tool_output_role_with_bold_counts_and_colored_diff_counts() {
+    let mut transcript = calc().transcript(Appearance::default());
+    let theme = TranscriptTheme {
+        tool_output: Style::new().fg(Color::Gray),
+        diff_added: Style::new().fg(Color::Green),
+        diff_removed: Style::new().fg(Color::Red),
+        error: Style::new().fg(Color::LightRed),
+        ..TranscriptTheme::default()
+    };
+    transcript.set_theme(theme);
+    let rows = transcript.rows(120).to_vec();
+    let row = |needle: &str| {
+        rows.iter()
+            .find(|row| row.to_string().contains(needle))
+            .unwrap_or_else(|| panic!("no row shows {needle:?}"))
+            .clone()
+    };
+    let span = |line: &Line<'static>, text: &str| {
+        line.spans
+            .iter()
+            .find(|span| span.content == text)
+            .unwrap_or_else(|| panic!("no span {text:?} in {line:?}"))
+            .style
+    };
+    let group = row("Ran 1 command");
+    assert_eq!(span(&group, "Ran "), theme.tool_output);
+    assert_eq!(
+        span(&group, "1"),
+        theme.tool_output.add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(group.style, Style::default(), "rows have no background");
+    let edited = row("Edited");
+    assert_eq!(
+        span(&edited, "+6"),
+        theme.diff_added.add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(
+        span(&edited, "-4"),
+        theme.diff_removed.add_modifier(Modifier::BOLD)
+    );
+    let failed = row("run_tests.py (58");
+    assert_eq!(
+        span(&failed, "58"),
+        theme.tool_output.add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(span(&failed, " · exit 1"), theme.error);
+    let elbow = row("⎿");
+    assert!(
+        elbow.spans[1..]
+            .iter()
+            .all(|span| span.style == theme.error),
+        "{elbow:?}"
+    );
+}
+
+/// TX-05: hidden thinking draws `Thinking...` before visible text only; a
+/// message of folded calls alone absorbs it. Ctrl+T shows every run, and
+/// visible thinking ends the row above it.
+#[test]
+fn hidden_thinking_inside_a_folded_run_draws_no_row() {
+    let mut chat = Chat::default();
+    chat.user("Look around.")
+        .assistant(vec![thinking("First the notes."), read("r1", "notes.txt")])
+        .result("r1", "one", false)
+        .assistant(vec![thinking("Then the list."), bash("b1", "ls")])
+        .result("b1", "notes.txt", false)
+        .assistant(vec![thinking("Answer now."), said("Done.")]);
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 80, "Look around."),
+        [
+            " Look around.",
+            " Read 1 file, ran 1 command",
+            " Thinking...",
+            " Done."
+        ]
+    );
+
+    transcript.set_visibility(true, false);
+    assert_eq!(
+        shown(&mut transcript, 80, "Look around."),
+        [
+            " Look around.",
+            " First the notes.",
+            " Read notes.txt",
+            " Then the list.",
+            " Ran ls",
+            " Answer now.",
+            " Done.",
+        ]
+    );
+}
+
+/// TX-07: `changes = false` alone puts edits in Pi's box with its diff while
+/// the other kinds stay rows.
+#[test]
+fn with_changes_off_edits_and_writes_are_pi_boxes_and_other_calls_stay_rows() {
+    let appearance = Appearance {
+        collapse: Collapse {
+            changes: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    };
+    let mut transcript = calc().transcript(appearance);
+    let rows = text(&mut transcript, 120);
+    assert!(rows.contains(&" edit src/calc.py".into()), "{rows:#?}");
+    assert!(
+        rows.contains(&" write tests/test_edge.py".into()),
+        "{rows:#?}"
+    );
+    assert!(rows.contains(&" Ran 1 command, read 2 files".into()));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("Edited") || row.contains("Created"))
+    );
+    // The edit's box is the one whose diff the app fetches.
+    assert_eq!(transcript.edits(), ["c5"]);
+    transcript.set_diffs(HashMap::from([("c5".into(), EditDiff::Loading)]));
+    assert!(text(&mut transcript, 120).contains(&" Loading diff…".into()));
+    // Compact edits need only their counts.
+    transcript.set_collapse(Collapse::default());
+    assert!(transcript.edits().is_empty());
+}
+
+/// TX-14 (U5): a failed command folds with its exit and its last output
+/// line; two in a group are counted; with `shell` off each is Pi's error box.
+#[test]
+fn failed_commands_fold_with_their_exit_and_last_line_unless_shell_is_off() {
+    let mut chat = Chat::default();
+    chat.user("Check.")
+        .assistant(vec![bash("t1", "cargo test")])
+        .result("t1", "running 3 tests\nerror: test failed\n\n", true)
+        .assistant(vec![said("Searching.")]);
+    chat.fact(ToolSummary {
+        lines: Some(240),
+        wall_ms: Some(12_400),
+        exit_code: Some(101),
+        is_error: Some(true),
+        ..summary("t1", "bash")
+    });
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 100, "Check."),
+        [
+            " Check.",
+            " Ran cargo test (240 lines, 12.4s) · exit 101",
+            "   ⎿  error: test failed",
+            " Searching.",
+        ]
+    );
+
+    chat.assistant(vec![
+        bash("t2", "rg TODO src"),
+        read("t3", "src/lib.rs"),
+        bash("t4", "cargo build"),
+    ])
+    .result("t2", "", true)
+    .result("t3", "fn main() {}", false)
+    .result("t4", "compiling\nerror[E0425]: cannot find value", true)
+    .fact(ToolSummary {
+        lines: Some(0),
+        exit_code: Some(1),
+        is_error: Some(true),
+        ..summary("t2", "bash")
+    })
+    .fact(ToolSummary {
+        lines: Some(2),
+        exit_code: Some(101),
+        is_error: Some(true),
+        ..summary("t4", "bash")
+    });
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 100, "Searching."),
+        [
+            " Searching.",
+            " Ran 2 commands, read 1 file · 2 failed",
+            "   ⎿  rg TODO src · exit 1",
+            "   ⎿  cargo build · exit 101 · 2 lines · error[E0425]: cannot find value",
+        ]
+    );
+
+    let appearance = Appearance {
+        collapse: Collapse {
+            shell: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    };
+    let mut transcript = chat.transcript(appearance);
+    let rows = shown(&mut transcript, 100, "Searching.");
+    assert!(rows.contains(&" $ rg TODO src".into()), "{rows:#?}");
+    assert!(rows.contains(&" $ cargo build".into()), "{rows:#?}");
+    assert!(rows.contains(&" Read src/lib.rs".into()), "{rows:#?}");
+    assert!(!rows.iter().any(|row| row.contains('⎿')));
+}
+
+/// TX-09 and TX-13: without facts, from an older invocation or an older
+/// daemon, rows name their targets and leave out what they cannot know. A
+/// failed command whose exit is unknown keeps Pi's error box.
+#[test]
+fn rows_without_facts_leave_out_counts_and_unknown_exits_stay_boxes() {
+    let mut chat = calc();
+    chat.summaries.clear();
+    let mut transcript = chat.transcript(Appearance::default());
+    let rows = text(&mut transcript, 120);
+    for row in [
+        " Ran 1 command, read 2 files",
+        " Edited src/calc.py",
+        " Wrote tests/test_edge.py",
+        " Ran sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py",
+        " $ python3 tests/run_tests.py",
+    ] {
+        assert!(rows.contains(&row.into()), "{row:?} in {rows:#?}");
+    }
+}
+
+/// TX-10: failures, refusals, cancellations, unknown outcomes and
+/// interrupted output are Pi's error boxes and lines with every switch on.
+/// An unknown outcome names the command that settles it.
+#[test]
+fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
+    let mut chat = Chat::default();
+    let unknown = ToolSummary {
+        state: ToolState::OutcomeUnknown,
+        is_error: None,
+        uncertain: true,
+        ..summary("u1", "bash")
+    };
+    let (run, tool) = (unknown.run_id.unwrap(), unknown.tool_id);
+    chat.user("Go.")
+        .assistant(vec![read("f1", "missing.txt")])
+        .result("f1", "ENOENT: no such file", true)
+        .assistant(vec![call(
+            "p1",
+            "write",
+            serde_json::json!({"path": "/etc/hosts", "content": "x"}),
+        )])
+        .result("p1", "Permission denied: writes outside the project", true)
+        .assistant(vec![bash("x1", "make deploy")])
+        .result("x1", "Cancelled by the user.", true)
+        .assistant(vec![bash("u1", "make migrate")]);
+    chat.push(NodePayload::InterruptedAssistant {
+        run_id: run,
+        content: vec![bash("i1", "rm -rf build")],
+        model: None,
+        usage: None,
+        reason: "The daemon stopped.".into(),
+        partial_response: serde_json::Value::Null,
+    });
+    chat.fact(ToolSummary {
+        is_error: Some(true),
+        ..summary("f1", "read")
+    })
+    .fact(ToolSummary {
+        is_error: Some(true),
+        ..summary("p1", "write")
+    })
+    .fact(ToolSummary {
+        is_error: Some(true),
+        exit_code: None,
+        ..summary("x1", "bash")
+    })
+    .fact(unknown);
+    let mut transcript = chat.transcript(Appearance::default());
+    let rows = text(&mut transcript, 200);
+    for row in [
+        " read missing.txt",
+        " ENOENT: no such file",
+        " write /etc/hosts",
+        " Permission denied: writes outside the project",
+        " $ make deploy",
+        " Cancelled by the user.",
+        " $ make migrate",
+        " Interrupted assistant output (not executed)",
+        " Unexecuted tool fragment: bash",
+    ] {
+        assert!(rows.contains(&row.into()), "{row:?} in {rows:#?}");
+    }
+    let hint = format!(
+        " Outcome unknown. Check the effect, then settle it: quip run reconcile-effect {run} {tool} succeeded|failed"
+    );
+    assert!(rows.contains(&hint), "{rows:#?}");
+    // The unknown call's box has the error background.
+    let error = Style::new().bg(Color::Red);
+    transcript.set_theme(TranscriptTheme {
+        tool_error: error,
+        ..TranscriptTheme::default()
+    });
+    let title = transcript
+        .rows(200)
+        .iter()
+        .find(|row| row.to_string().trim_end() == " $ make migrate")
+        .unwrap()
+        .clone();
+    assert_eq!(title.style, error);
+}
+
+/// Consecutive edits of one path share a row; reads count distinct paths;
+/// a notice ends a run.
+#[test]
+fn edits_of_one_path_merge_reads_count_paths_and_notices_end_runs() {
+    let mut chat = Chat::default();
+    let edit = |id: &str, path: &str| call(id, "edit", serde_json::json!({ "path": path }));
+    chat.user("Edit.")
+        .assistant(vec![edit("e1", "src/calc.py")])
+        .result("e1", "ok", false)
+        .assistant(vec![thinking("Again."), edit("e2", "src/calc.py")])
+        .result("e2", "ok", false)
+        .assistant(vec![edit("e3", "src/util.py")])
+        .result("e3", "ok", false)
+        .assistant(vec![
+            read("r1", "a.txt"),
+            read("r2", "b.txt"),
+            read("r3", "a.txt"),
+        ])
+        .result("r1", "a", false)
+        .result("r2", "b", false)
+        .result("r3", "a", false);
+    for (id, added, removed) in [("e1", 6, 4), ("e2", 3, 1), ("e3", 1, 0)] {
+        chat.fact(ToolSummary {
+            diff: Some(DiffStat {
+                added,
+                removed,
+                hunks: 1,
+            }),
+            ..summary(id, "edit")
+        });
+    }
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 80, "Edit."),
+        [
+            " Edit.",
+            " Edited src/calc.py (+9 -5, 2 edits)",
+            " Edited src/util.py (+1 -0)",
+            " Read 2 files",
+        ]
+    );
+    // Rows have no blank rows between them.
+    let rows = text(&mut transcript, 80);
+    let first = rows.iter().position(|row| row.contains("Edited")).unwrap();
+    assert_eq!(rows[first + 1], " Edited src/util.py (+1 -0)");
+    assert_eq!(rows[first + 2], " Read 2 files");
+
+    // A notice anchored after the second read splits the run.
+    let mut chat = Chat::default();
+    chat.user("Read.")
+        .assistant(vec![read("n1", "a.txt")])
+        .result("n1", "a", false);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.add_notice("Model switched.".into(), false);
+    chat.assistant(vec![read("n2", "b.txt")])
+        .result("n2", "b", false);
+    for node in &chat.nodes[3..] {
+        transcript.append(node);
+    }
+    assert_eq!(
+        shown(&mut transcript, 80, "Read."),
+        [" Read.", " Read a.txt", " Model switched.", " Read b.txt"]
+    );
+}
+
+/// Ctrl+O shows every call in Pi's expanded box, as it did before rows.
+#[test]
+fn ctrl_o_shows_every_call_as_a_box() {
+    let chat = calc();
+    let mut compact = chat.transcript(Appearance {
+        expand_tool_output: true,
+        ..Appearance::default()
+    });
+    let mut pi = chat.transcript(Appearance {
+        expand_tool_output: true,
+        hide_thinking: true,
+        collapse: Collapse::none(),
+    });
+    assert_eq!(text(&mut compact, 100), text(&mut pi, 100));
+    assert!(text(&mut compact, 100).contains(&" $ ls -la".into()));
+}
+
+/// TX-15: a row never wraps. Parts go in 3.3's order: the target is cut,
+/// then the time, then the line count, then the verb phrase is cut; the
+/// failure mark and the diff counts go last.
+#[test]
+fn narrow_rows_drop_parts_in_order_and_never_wrap() {
+    let mut chat = Chat::default();
+    chat.user("Narrow.")
+        .assistant(vec![bash("w1", "python3 tests/run_tests.py --verbose")])
+        .result("w1", "56 checks, 4 failed", true)
+        .assistant(vec![call(
+            "w2",
+            "edit",
+            serde_json::json!({"path": "src/calculator/rounding.py"}),
+        )])
+        .result("w2", "ok", false);
+    chat.fact(ToolSummary {
+        lines: Some(58),
+        wall_ms: Some(3_100),
+        exit_code: Some(1),
+        is_error: Some(true),
+        ..summary("w1", "bash")
+    })
+    .fact(ToolSummary {
+        diff: Some(DiffStat {
+            added: 6,
+            removed: 4,
+            hunks: 1,
+        }),
+        ..summary("w2", "edit")
+    });
+    let mut transcript = chat.transcript(Appearance::default());
+    let row = |transcript: &mut Transcript, width: u16, verb: &str| {
+        text(transcript, width)
+            .into_iter()
+            .find(|row| row.trim_start().starts_with(verb) || row.contains(verb))
+            .unwrap_or_else(|| panic!("no {verb:?} row at {width}"))
+    };
+    for (width, ran) in [
+        (
+            80,
+            " Ran python3 tests/run_tests.py --verbose (58 lines, 3.1s) · exit 1",
+        ),
+        // The command is cut, down to 8 columns.
+        (40, " Ran python3… (58 lines, 3.1s) · exit 1"),
+        // Then the time goes, then the line count.
+        (34, " Ran python3… (58 lines) · exit 1"),
+        (26, " Ran python3 te… · exit 1"),
+        // Then the verb phrase is cut, and the failure mark goes last.
+        (20, " Ran pyth… · exit 1"),
+        (12, " Ran pytho…"),
+        (6, " Ran"),
+    ] {
+        assert_eq!(row(&mut transcript, width, "Ran"), ran, "at {width}");
+    }
+    for (width, edited) in [
+        (60, " Edited src/calculator/rounding.py (+6 -4)"),
+        (30, " Edited src/calculat… (+6 -4)"),
+        (20, " Edited sr… (+6 -4)"),
+        (14, " Edited src/…"),
+    ] {
+        assert_eq!(row(&mut transcript, width, "Edited"), edited, "at {width}");
+    }
+    for width in [20, 40, 80, 120, 200] {
+        for line in transcript.rows(width) {
+            assert!(line.width() <= usize::from(width), "{line:?} at {width}");
+        }
+    }
+}
+
+/// R-P2 and 3.14: rows drawn piece by piece as nodes, facts, switches and
+/// clicks arrive equal rows drawn at once from the final state, at every
+/// width, with the same prompt marks and click regions.
+#[test]
+fn incremental_rows_equal_rows_drawn_from_scratch() {
+    let chat = calc();
+    for appearance in [Appearance::default(), Appearance::pi()] {
+        for width in [20, 80, 120, 200] {
+            let mut incremental = Transcript::new();
+            incremental.set_visibility(!appearance.hide_thinking, false);
+            for node in &chat.nodes {
+                incremental.append(node);
+                incremental.rows(width);
+            }
+            incremental.set_collapse(Collapse::none());
+            incremental.rows(width);
+            incremental.set_collapse(appearance.collapse);
+            incremental.rows(width);
+            let mut facts = HashMap::new();
+            for (call_id, summary) in &chat.summaries {
+                facts.insert(call_id.clone(), summary.clone());
+                incremental.set_summaries(&facts);
+                incremental.rows(width.saturating_sub(3).max(1));
+            }
+            incremental.set_visibility(appearance.hide_thinking, true);
+            incremental.rows(width);
+            incremental.set_visibility(!appearance.hide_thinking, false);
+            let fresh_rows = {
+                let mut fresh = chat.transcript(appearance);
+                let rows = fresh.rows(width).to_vec();
+                (rows, fresh.prompt_rows().to_vec(), fresh.regions().to_vec())
+            };
+            let rows = incremental.rows(width).to_vec();
+            assert_eq!(rows, fresh_rows.0, "{appearance:?} at {width}");
+            assert_eq!(incremental.prompt_rows(), fresh_rows.1);
+            assert_eq!(incremental.regions(), fresh_rows.2);
+        }
+    }
+}
+
+/// Appending a node draws only the pieces it adds or changes; a fact
+/// arriving draws only the row that shows it.
+#[test]
+fn a_change_draws_only_the_pieces_it_changes() {
+    let mut chat = calc();
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.rows(120);
+    let drawn = |transcript: &mut Transcript| {
+        let before = transcript.cache.drawn;
+        transcript.rows(120);
+        transcript.cache.drawn - before
+    };
+    assert_eq!(drawn(&mut transcript), 0);
+
+    // A new question: the user's message only.
+    chat.user("And percent?");
+    transcript.append(chat.nodes.last().unwrap());
+    assert_eq!(drawn(&mut transcript), 1);
+
+    // The re-run's facts change its row alone.
+    let mut facts = chat.summaries.clone();
+    facts.get_mut("c7").unwrap().lines = Some(63);
+    transcript.set_summaries(&facts);
+    assert_eq!(drawn(&mut transcript), 1);
+    assert!(
+        text(&mut transcript, 120)
+            .iter()
+            .any(|row| row.contains("(63 lines, 3.1s)"))
+    );
+
+    // A fact for a call drawn as a box draws nothing again.
+    let mut chat = Chat::default();
+    chat.user("Pending.").assistant(vec![bash("q1", "make")]);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.rows(120);
+    transcript.set_summaries(&HashMap::from([(
+        "q1".into(),
+        ToolSummary {
+            state: ToolState::Started,
+            is_error: None,
+            ..summary("q1", "bash")
+        },
+    )]));
+    assert_eq!(drawn(&mut transcript), 0);
+
+    // A width change draws every piece again.
+    let before = transcript.cache.drawn;
+    transcript.rows(100);
+    assert_eq!(transcript.cache.drawn - before, transcript.group().len());
+}

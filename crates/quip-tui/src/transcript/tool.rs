@@ -1,7 +1,9 @@
 use super::{
-    EditDiff, Entry, EntryKind, Item, MAX_SCAN_BYTES, MUTED, Rows, ToolPreview,
+    EditDiff, Item, MAX_SCAN_BYTES, MUTED, Rows,
     diff::{DiffRole, DiffView},
-    fragment, json_preview, sanitize,
+    fragment,
+    group::CallView,
+    json_preview, sanitize,
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -13,27 +15,29 @@ const UNAVAILABLE: &str = "Diff unavailable from this daemon; quip restart to up
 const FAILED: &str = "Diff unavailable: the daemon could not send it";
 
 /// A Pi tool box: a separator row, then a padded box of the title and body.
-/// A settled edit's body is its diff, as in Pi, whatever `expanded` says.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a Pi tool box is drawn from all of these"
-)]
+/// A settled edit's body is its diff, as in Pi, whatever `expanded` says. A
+/// call whose outcome is unknown is an error box, followed by the command
+/// that settles it.
 pub(super) fn render_tool(
     rows: &mut Rows,
     width: u16,
-    name: &str,
-    call: &ToolPreview,
-    args: &str,
-    result: Option<&Entry>,
+    view: &CallView<'_>,
     expanded: bool,
     diff: Option<&EditDiff>,
 ) {
-    let failed =
-        result.is_some_and(|entry| matches!(entry.kind, EntryKind::Tool { failed: true, .. }));
-    let base = match (result, failed) {
-        (None, _) => rows.theme.tool_pending,
+    let CallView {
+        name,
+        preview: call,
+        args,
+        result,
+        summary,
+    } = *view;
+    let failed = view.failed();
+    let unknown = view.unknown();
+    let base = match (result, failed || unknown) {
         (_, true) => rows.theme.tool_error,
-        (_, false) => rows.theme.tool_success,
+        (None, false) => rows.theme.tool_pending,
+        (Some(_), false) => rows.theme.tool_success,
     };
     let start = rows.pushed;
     rows.blank(Style::new());
@@ -126,6 +130,22 @@ pub(super) fn render_tool(
         && result.is_some()
     {
         rows.region(start + 2..rows.pushed - 1, true, Item::Tool(id.clone()));
+    }
+    if let Some(summary) = summary.filter(|_| unknown) {
+        let hint = match summary.run_id {
+            Some(run) => format!(
+                "Outcome unknown. Check the effect, then settle it: quip run reconcile-effect {run} {} succeeded|failed",
+                summary.tool_id
+            ),
+            None => "Outcome unknown. Check the effect, then settle it with quip run reconcile-effect; quip run uncertain-effects lists the IDs".to_owned(),
+        };
+        rows.padded(
+            &hint,
+            width,
+            crate::palette::role("dim"),
+            Style::default(),
+            true,
+        );
     }
 }
 
