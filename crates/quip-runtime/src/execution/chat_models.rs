@@ -494,6 +494,16 @@ impl ChatInference {
         default_level(model, &self.thinking, self.default_reasoning)
     }
 
+    /// The global default as Pi marks it: the saved default as saved, else
+    /// the backend's.
+    fn thinking_default(&self) -> Option<String> {
+        self.thinking
+            .default
+            .map(PiThinkingLevel::as_str)
+            .or_else(|| self.default_reasoning.map(ReasoningLevel::as_str))
+            .map(str::to_owned)
+    }
+
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
         let (model, reasoning) = self.selection(&preferences);
         let default_thinking = self.default_level(model);
@@ -515,6 +525,7 @@ impl ChatInference {
             context_reason: self.context.reason.to_string(),
             context_hint: self.context.hint.into(),
             default_thinking,
+            thinking_default: self.thinking_default(),
         }
     }
 
@@ -1149,10 +1160,22 @@ mod tests {
         // Without a backend default a model starts at its first level.
         let first = ChatInference {
             default_reasoning: None,
-            ..backend
+            ..backend.clone()
         };
         assert_eq!(resolve(&first, "qwen", None), shown("off", Some(Off)));
         assert_eq!(resolve(&first, "two", Some(Xhigh)), shown("low", Some(Off)));
+
+        // The global default Pi marks is the saved default as saved, else
+        // the backend's, whatever the chat's model offers.
+        let marked = |inference: &ChatInference| {
+            inference
+                .state(SessionId::new(), ChatModelPreferences::default())
+                .thinking_default
+        };
+        assert_eq!(marked(&backend).as_deref(), Some("high"));
+        assert_eq!(marked(&medium).as_deref(), Some("medium"));
+        assert_eq!(marked(&per_model).as_deref(), Some("max"));
+        assert_eq!(marked(&first), None);
     }
 
     /// Pi's `_getThinkingLevelForModelSwitch`: a level saved for the new

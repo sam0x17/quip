@@ -235,6 +235,13 @@ pub struct ChatModelState {
     /// default when the model offers it.
     #[serde(default)]
     pub default_thinking: Option<ReasoningLevel>,
+    /// The global default level, which Pi's thinking selector marks
+    /// ` · default`: the saved `[thinking].default` in Pi's spelling, as
+    /// saved and unclamped, else the daemon's default. A level this chat's
+    /// model lacks marks no level. `None` when the daemon has no default or
+    /// is older than this field; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_default: Option<String>,
 }
 
 /// The models a daemon routes, independent of any chat.
@@ -309,6 +316,47 @@ mod tests {
         assert!(state.context_reason.is_empty());
         assert!(state.context_hint.is_empty());
         assert_eq!(state.default_thinking, None);
+        assert_eq!(state.thinking_default, None);
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("thinking_default")
+        );
+    }
+
+    #[test]
+    fn the_global_default_level_keeps_pi_spelling_and_older_clients_ignore_it() {
+        let state = ChatModelState {
+            session_id: SessionId::new(),
+            preferences: ChatModelPreferences::default(),
+            models: Vec::new(),
+            display: DisplayProfile {
+                model: "local-qwen4".into(),
+                thinking: "high".into(),
+                context_tokens: 65_536,
+                automatic_compaction: true,
+                context_policy: None,
+            },
+            context_limit: 65_536,
+            context_choices: vec![65_536],
+            context_reason: String::new(),
+            context_hint: String::new(),
+            default_thinking: Some(ReasoningLevel::High),
+            thinking_default: Some("medium".into()),
+        };
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["thinking_default"], "medium");
+        assert_eq!(
+            serde_json::from_value::<ChatModelState>(wire.clone()).unwrap(),
+            state
+        );
+        // A client from before the field reads the rest.
+        #[derive(Deserialize)]
+        struct BeforeDefault {
+            default_thinking: Option<ReasoningLevel>,
+        }
+        let older: BeforeDefault = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.default_thinking, Some(ReasoningLevel::High));
     }
 
     #[test]

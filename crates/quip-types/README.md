@@ -53,7 +53,13 @@ no chat. `ChatModelPreferences.scoped_thinking` holds Pi's requested
 thinking level per scoped model, in Pi's spelling, and is omitted when empty,
 so older binaries ignore it; one that rewrites the record drops it.
 `ChatModelChange::ScopedThinking` replaces it inside a `Batch` or alone.
-Protocol 4 added the request and the change.
+Protocol 4 added the request and the change. `ChatModelState.default_thinking`
+is the level a chat gets on its current model without a level of its own: the
+saved level for that model, else the saved default, else the daemon's
+default, clamped as Pi clamps them. The optional `thinking_default` is the
+global default that Pi's thinking selector marks, as saved and in Pi's
+spelling. It is omitted when absent, so older clients ignore it, and states
+from older daemons decode with `None`.
 
 A chat's model state and the `GetDisplayProfile` reply carry a
 `DisplayProfile`. Its optional `context_policy` is the `ContextPolicyView` a

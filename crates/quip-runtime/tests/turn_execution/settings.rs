@@ -661,6 +661,7 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     let initial = state(&mut client, session.id).await;
     assert_eq!(initial.display.thinking, "high");
     assert_eq!(initial.default_thinking, Some(ReasoningLevel::High));
+    assert_eq!(initial.thinking_default.as_deref(), Some("high"));
     assert_eq!(display_profile(&mut client).await.thinking, "high");
 
     // Pi's minimal is clamped up to the first level the model offers.
@@ -674,6 +675,8 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     let minimal = state(&mut client, session.id).await;
     assert_eq!(minimal.display.thinking, "low");
     assert_eq!(minimal.default_thinking, Some(ReasoningLevel::Low));
+    // Pi marks the global default as saved, so no Quip level is marked.
+    assert_eq!(minimal.thinking_default.as_deref(), Some("minimal"));
     assert_eq!(minimal.preferences.thinking, None, "nothing is written");
     assert_eq!(display_profile(&mut client).await.thinking, "low");
 
@@ -704,6 +707,7 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     let per_model = state(&mut client, session.id).await;
     assert_eq!(per_model.display.thinking, "xhigh");
     assert_eq!(per_model.default_thinking, Some(ReasoningLevel::Xhigh));
+    assert_eq!(per_model.thinking_default.as_deref(), Some("minimal"));
     assert_eq!(display_profile(&mut client).await.thinking, "xhigh");
 
     let second = turn(&mut client, &session, "second").await;

@@ -85,6 +85,7 @@ fn state(session_id: SessionId, revision: Revision) -> ChatModelState {
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: Some(ReasoningLevel::High),
+        thinking_default: Some("high".into()),
     }
 }
 

@@ -49,6 +49,7 @@ fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> Chat
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: Some(ReasoningLevel::High),
+        thinking_default: Some("high".into()),
     }
 }
 
