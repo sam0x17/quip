@@ -46,6 +46,7 @@ pub(super) struct TranscriptView {
 impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.note_size(area.width, area.height);
         self.logo_visible = false;
         if area.width == 0 || area.height == 0 {
             return;
@@ -406,10 +407,20 @@ impl App {
     }
 
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
-        let mut surface = self.surface(width, height);
-        let first_visible = (surface.document.len() + surface.dock.len())
+        self.note_size(width, height);
+        let lines = self.composed_lines(width, height);
+        let first_visible = lines
+            .len()
             .saturating_sub(usize::from(height.saturating_sub(1)));
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
+        lines
+    }
+
+    /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
+    /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
+    /// mode writes these rows, and `/debug` records them.
+    pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let mut surface = self.surface(width, height);
         if let Some((column, row)) = surface.cursor
             && let Some(line) = surface.dock.get_mut(usize::from(row))
         {
@@ -420,6 +431,14 @@ impl App {
         }
         surface.document.extend(surface.dock);
         surface.document
+    }
+
+    /// Remember the terminal's size for `/debug`. A zero width, seen during a resize, keeps the
+    /// last known size.
+    pub(super) fn note_size(&mut self, width: u16, height: u16) {
+        if width > 0 {
+            self.screen_size = Some((width, height));
+        }
     }
 
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {

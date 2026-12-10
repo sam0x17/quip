@@ -257,7 +257,32 @@ fn write_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Re
 }
 
 fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result<()> {
-    let mut remaining = usize::from(width);
+    let remaining = write_spans(output, usize::from(width), line)?;
+    if remaining > 0 {
+        queue!(
+            output,
+            SetAttribute(Attribute::Reset),
+            SetStyle(line.style.into_crossterm()),
+            Clear(ClearType::UntilNewLine)
+        )?;
+    }
+    queue!(output, SetAttribute(Attribute::Reset))
+}
+
+/// A line as the styled text [`write_row`] sends for it, ending with a reset but without the
+/// clear to the end of the row. `/debug` records rows this way.
+pub(crate) fn line_to_ansi(line: &Line<'_>) -> String {
+    let mut bytes = Vec::new();
+    write_spans(&mut bytes, usize::MAX, line)
+        .and_then(|_| queue!(bytes, SetAttribute(Attribute::Reset)))
+        .expect("writing to memory cannot fail");
+    String::from_utf8(bytes).expect("styled text stays UTF-8")
+}
+
+/// Write a line's spans, each after a reset and its SGR style, up to `width` columns. Returns
+/// the columns left over.
+fn write_spans(output: &mut impl Write, width: usize, line: &Line<'_>) -> io::Result<usize> {
+    let mut remaining = width;
     for span in &line.spans {
         let text = truncate(&span.content, remaining, "");
         remaining -= text.width();
@@ -271,15 +296,7 @@ fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result
             break;
         }
     }
-    if remaining > 0 {
-        queue!(
-            output,
-            SetAttribute(Attribute::Reset),
-            SetStyle(line.style.into_crossterm()),
-            Clear(ClearType::UntilNewLine)
-        )?;
-    }
-    queue!(output, SetAttribute(Attribute::Reset))
+    Ok(remaining)
 }
 
 fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
@@ -318,5 +335,43 @@ impl Drop for TerminalGuard {
         if self.active {
             let _ = restore(self.mode, &mut self.keyboard);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{
+        style::{Color, Modifier, Style},
+        text::Span,
+    };
+
+    #[test]
+    fn line_to_ansi_is_the_row_without_the_clear_to_its_end() {
+        let line = Line::from(vec![
+            Span::styled(
+                "ab",
+                Style::new()
+                    .fg(Color::Indexed(4))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("界"),
+        ])
+        .style(Style::new().bg(Color::Indexed(1)));
+        let ansi = line_to_ansi(&line);
+        assert_eq!(
+            ansi,
+            "\x1b[0m\x1b[48;5;1m\x1b[38;5;4m\x1b[1mab\x1b[0m\x1b[48;5;1m界\x1b[0m"
+        );
+        // A row exactly as wide as the line sends the same bytes.
+        let mut row = Vec::new();
+        write_row(&mut row, 4, &line).unwrap();
+        assert_eq!(String::from_utf8(row).unwrap(), ansi);
+        // A wider row also clears to its end in the line's style.
+        let mut row = Vec::new();
+        write_row(&mut row, 10, &line).unwrap();
+        let row = String::from_utf8(row).unwrap();
+        assert!(row.starts_with(ansi.strip_suffix("\x1b[0m").unwrap()));
+        assert!(row.ends_with("\x1b[0m\x1b[48;5;1m\x1b[K\x1b[0m"));
     }
 }

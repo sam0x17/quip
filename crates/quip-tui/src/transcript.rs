@@ -56,6 +56,7 @@ pub(crate) struct TranscriptTheme {
     pub(crate) tool_output: Style,
     pub(crate) tool_title: Style,
     pub(crate) accent: Style,
+    pub(crate) muted: Style,
     /// Pi's bold `customMessageLabel`: the `[label]` of custom messages, skills and panels.
     pub(crate) custom_label: Style,
     pub(crate) dim: Style,
@@ -79,6 +80,7 @@ impl TranscriptTheme {
             tool_output: role("toolOutput"),
             tool_title: role("toolTitle").add_modifier(Modifier::BOLD),
             accent: role("accent"),
+            muted: role("muted"),
             custom_label: role("customMessageLabel").add_modifier(Modifier::BOLD),
             dim: role("dim"),
             error: role("error"),
@@ -173,6 +175,8 @@ enum NoticeContent {
     Panel(Panel),
     /// Whether the fullscreen keys apply.
     Hotkeys(bool),
+    /// The path `/debug` wrote.
+    DebugLog(String),
 }
 
 /// A declarative extension panel, shown like Pi's custom message card.
@@ -447,6 +451,11 @@ impl Transcript {
         self.push_notice(NoticeContent::Hotkeys(fullscreen));
     }
 
+    /// Pi's notice after `/debug`: a padded check line in `accent` and the log's path in `muted`.
+    pub(crate) fn add_debug_log(&mut self, path: &str) {
+        self.push_notice(NoticeContent::DebugLog(safe_text(path)));
+    }
+
     /// Pi shows command and extension failures as error-colored lines.
     pub(crate) fn add_error(&mut self, message: String) {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
@@ -517,6 +526,14 @@ impl Transcript {
                 }
                 NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
                 NoticeContent::Session(info) => info.render(rows, width),
+                // Pi's `Text` with one row of padding above and below.
+                NoticeContent::DebugLog(path) => {
+                    rows.push(Line::raw(""));
+                    let (accent, muted) = (rows.theme.accent, rows.theme.muted);
+                    rows.padded("✓ Debug log written", width, accent, Style::default(), true);
+                    rows.padded(path, width, muted, Style::default(), true);
+                    rows.push(Line::raw(""));
+                }
             }
         }
     }

@@ -867,6 +867,26 @@ chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
 Use `/run-resume` to continue a paused or interrupted turn.
 
+`/debug` writes Pi's diagnostic log to `logs/quip-debug.log` in the state
+directory, replacing the previous one, and adds a notice with its path. Pi
+names the same log `pi-debug.log`. As in Pi, the log records the terminal
+size, then every row of the chat at the current width with its visible width
+and its styled text as a JSON string, then the messages of the loaded history
+page, one JSON object per line. Quip adds the client version, protocol,
+layout, `TERM`, `TERM_PROGRAM`, whether colors are 24-bit, and the attached
+chat, branch and run. Nothing is fetched for the log, so stored images and
+large text stay blob references. A message whose line passes 1 MiB keeps only
+its ID and size, and the messages end with `<truncated>` at 64 MiB. The log is
+not redacted: it holds the transcript as shown, though no environment values
+other than `TERM` and `TERM_PROGRAM`, settings or credentials. The directory
+is created private and the file is readable only by you. For an ephemeral
+chat, every row and the messages read `<omitted: ephemeral chat>`, and only
+the row widths remain. As in Pi, `/debug` works while a turn runs, is not in
+the slash menu or the input history, and only the exact text counts:
+`/debug` with arguments is ordinary input, so a prompt template named `debug`
+still runs. A write that fails shows `Debug log failed:` and the error in the
+status line.
+
 `/model` opens one panel for the chat's model, reasoning effort and context
 ceiling. Type to search the model list. When the chat has a saved model scope,
 Tab switches between scoped and all models. Down past the last model, or Tab

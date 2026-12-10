@@ -1,6 +1,7 @@
 mod attachments;
 mod compaction;
 pub(crate) mod completion;
+mod debug;
 mod delete;
 mod extensions;
 mod input;
@@ -386,6 +387,8 @@ struct App {
     import_prompt: Option<transfer::Prompt>,
     editor: Editor,
     transcript: Transcript,
+    /// The history page the transcript was built from, oldest first. `/debug` writes it.
+    nodes: Vec<ConversationNode>,
     session: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
@@ -438,6 +441,9 @@ struct App {
     /// The live layout: the standalone picker stays on the main screen
     /// until it attaches, even when the chat will be fullscreen.
     fullscreen: bool,
+    /// The terminal's last known columns and rows. A zero width during a resize keeps the
+    /// previous size.
+    screen_size: Option<(u16, u16)>,
     search: Option<search::Search>,
     view: render::TranscriptView,
     /// The colors the terminal reported, which the system theme is solved from.
@@ -475,6 +481,7 @@ impl Default for App {
             import_prompt: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
+            nodes: Vec::new(),
             session: None,
             branch: None,
             run: None,
@@ -520,6 +527,7 @@ impl Default for App {
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,
+            screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
             reports: palette::Reports::default(),
@@ -758,7 +766,10 @@ impl App {
                 }
                 (false, self.mouse(mouse) || hover)
             }
-            Event::Resize(_, _) => (false, true),
+            Event::Resize(width, height) => {
+                self.note_size(width, height);
+                (false, true)
+            }
             _ => (false, false),
         }
     }
@@ -884,6 +895,7 @@ impl App {
                 self.goal = None;
                 self.agent = None;
                 self.transcript.replace(&nodes);
+                self.nodes = nodes;
                 self.preview = None;
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
@@ -925,6 +937,7 @@ impl App {
                 });
                 self.branch = Some(branch);
                 self.transcript.replace(&nodes);
+                self.nodes = nodes;
                 self.older = older;
                 if !live {
                     self.scroll.scroll_to_end();
@@ -1358,6 +1371,7 @@ impl App {
             self.input.menu.set_extension_commands(&[]);
             self.input.menu.close();
             self.transcript.replace(&[]);
+            self.nodes.clear();
             self.transcript.clear_notices();
             self.editor = Editor::new();
             self.ephemeral = false;
@@ -1540,6 +1554,14 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
+        // Pi handles `/debug` before every other command, template and prompt, whatever the
+        // chat is doing, and leaves it out of the input history.
+        if debug::is_command(self.editor.text()) {
+            self.input.menu.close();
+            self.editor.take();
+            self.write_debug_log();
+            return false;
+        }
         if (!self.pending || self.compaction.is_some())
             && !(kind == QueuedInputKind::FollowUp
                 && (self.is_working() || self.compaction.is_some()))
