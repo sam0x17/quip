@@ -1,5 +1,6 @@
 //! Automatic retry of transient model failures. Backoffs run on an injected
-//! clock that records each requested delay; loopback HTTP keeps real time.
+//! clock that records each requested delay, except in one test of the default
+//! sleep; loopback HTTP keeps real time.
 
 use super::*;
 use quip_agent::executor::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
@@ -729,6 +730,88 @@ async fn a_transient_token_count_failure_uses_the_same_budget() {
     let requests = server.finish().await;
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0], requests[1], "the count is repeated");
+}
+
+#[tokio::test]
+async fn token_count_and_generation_failures_share_one_budget() {
+    let server = FakeServer::start(vec![
+        unavailable(),
+        counted(),
+        unavailable(),
+        counted(),
+        unavailable(),
+    ])
+    .await;
+    let mut fixture = Fixture::new(counting(&server));
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("the shared budget must run out");
+    };
+    assert_eq!(reason, "Backend: Try again shortly.");
+    assert_eq!(clock.delays(), [2_000, 4_000]);
+    let cause = Some(TransientCause::ServerError);
+    assert_eq!(
+        failures(&fixture),
+        [
+            Some((cause, Some(1))),
+            Some((cause, Some(2))),
+            Some((cause, None))
+        ]
+    );
+    let retry = fixture.saved_run().model_retry.unwrap();
+    assert_eq!((retry.attempt, retry.max_attempts), (2, 2));
+    assert_eq!(
+        retry.status,
+        ModelRetryStatus::Failed {
+            final_transient: true
+        }
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0], requests[1], "the failed count is repeated");
+    assert_eq!(
+        requests[2], requests[4],
+        "the failed generation is repeated"
+    );
+}
+
+#[tokio::test]
+async fn without_a_clock_the_backoff_sleeps_in_real_time() {
+    let server = FakeServer::start(vec![unavailable(), answer("Recovered in real time.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
+        base_delay_ms: 100,
+        ..RetryPolicy::QWEN_PI
+    }));
+    assert!(fixture.executor.retry_clock.is_none());
+    let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+    fixture.executor.observer = Some(observer.clone());
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .expect("the backoff must wake")
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "the backoff must not return at once"
+    );
+    assert!(
+        observer.previews.lock().unwrap().iter().any(|item| {
+            item.snapshot.phase == TurnPhase::WaitingForModel
+                && item.durable_state == Some(RunState::Waiting)
+        }),
+        "the run waits durably during the backoff"
+    );
+    assert_eq!(answers(&fixture, "Recovered in real time."), 1);
+    assert_eq!(fixture.saved_run().model_retry, None);
+    assert_eq!(server.finish().await.len(), 2);
 }
 
 #[tokio::test]
