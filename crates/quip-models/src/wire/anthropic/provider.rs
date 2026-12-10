@@ -178,10 +178,10 @@ impl AnthropicProvider {
         self.shared.client.plan().key()
     }
 
-    /// The endpoint's credential and custom header values with their
-    /// variables, for the chat's redactor ([`HttpPlan::redaction_values`]).
-    pub fn redaction_values(&self) -> Vec<(&'static str, String)> {
-        self.shared.client.plan().redaction_values()
+    /// The endpoint's credential values for the chat's redactor, in a set
+    /// that gives none back ([`HttpPlan::redaction_credentials`]).
+    pub fn redaction_credentials(&self) -> quip_secrets::Credentials {
+        self.shared.client.plan().redaction_credentials()
     }
 
     pub fn memory(&self) -> &Arc<EndpointMemory> {

@@ -1866,6 +1866,7 @@ dependencies = [
  "bytes",
  "fs2",
  "quip-external-config",
+ "quip-secrets",
  "quip-types",
  "reqwest 0.12.28",
  "rustix",
@@ -1916,6 +1917,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "aho-corasick",
  "regex",
+ "zeroize",
 ]
 
 [[package]]

@@ -27,10 +27,16 @@
 //! least [`MIN_CUT_CHARS`] characters) or the start of a token shape.
 //!
 //! Secrets that match none of these pass through unchanged.
+//!
+//! A resolver hands the values it holds, whatever their names, to
+//! [`KnownSecrets::with_credentials`] in a [`Credentials`] set, which no
+//! caller can read a value back from. [`is_credential_header`] decides which
+//! custom header values count as credentials.
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
-use std::{borrow::Cow, sync::OnceLock};
+use std::{borrow::Cow, fmt, sync::OnceLock};
+use zeroize::Zeroizing;
 
 /// Name segments that mark an environment variable as a credential.
 pub const SECRET_NAME_SEGMENTS: [&str; 9] = [
@@ -57,6 +63,28 @@ pub const SECRET_NAMES: [&str; 8] = [
     "GITHUB_TOKEN",
 ];
 
+/// Header-name segments (split on `-` and `_`, case-insensitive) that mark
+/// a custom header as carrying a credential.
+pub const CREDENTIAL_HEADER_SEGMENTS: [&str; 17] = [
+    "AUTH",
+    "AUTHORIZATION",
+    "AUTHENTICATION",
+    "KEY",
+    "APIKEY",
+    "TOKEN",
+    "SECRET",
+    "SIGNATURE",
+    "SIG",
+    "COOKIE",
+    "SESSION",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "JWT",
+    "BEARER",
+];
+
 /// Shorter values are too likely to occur by chance to replace.
 pub const MIN_SECRET_CHARS: usize = 8;
 
@@ -78,14 +106,102 @@ pub fn is_secret_name(name: &str) -> bool {
         })
 }
 
+/// Whether a custom header carries a credential: its name has a segment
+/// (split on `-` and `_`, case-insensitive) in
+/// [`CREDENTIAL_HEADER_SEGMENTS`], such as `x-api-key` or `helicone-auth`,
+/// or its value is a scheme word such as `Bearer` or `Basic` before a token,
+/// or holds a token shape. A routing or tag header such as
+/// `x-portkey-provider: anthropic` does not, so its value is left in tool
+/// output, which can hold a file the model edits next.
+pub fn is_credential_header(name: &str, value: &str) -> bool {
+    let value = value.trim();
+    name.split(['-', '_']).any(|segment| {
+        CREDENTIAL_HEADER_SEGMENTS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(segment))
+    }) || value
+        .split_once(char::is_whitespace)
+        .is_some_and(|(scheme, _)| {
+            ["bearer", "basic", "token"]
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(scheme))
+        })
+        || token_shapes().iter().any(|shape| shape.is_match(value))
+}
+
+/// Whether a value is long enough to match and not a path.
+fn usable(value: &str) -> bool {
+    value.chars().count() >= MIN_SECRET_CHARS && !value.starts_with('/') && !value.starts_with('~')
+}
+
+/// Credential values a resolver holds, each named by the variable that set
+/// it, for [`KnownSecrets::with_credentials`]. Values go in and never come
+/// back out: there is no accessor, `Debug` shows only the names, and each
+/// value is zeroed when the set is dropped. Values the length and path rules
+/// skip are not kept.
+#[derive(Clone, Default)]
+pub struct Credentials {
+    entries: Vec<(String, Zeroizing<String>)>,
+}
+
+impl Credentials {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `value`, set by `name`.
+    pub fn add(&mut self, name: &str, value: &str) {
+        if usable(value) && !self.entries.iter().any(|(_, known)| **known == value) {
+            self.entries
+                .push((name.to_owned(), Zeroizing::new(value.to_owned())));
+        }
+    }
+
+    /// Adds one custom header's value, named `name` (the variable that set
+    /// it), when [`is_credential_header`] says it carries a credential.
+    pub fn add_header(&mut self, name: &str, header: &str, value: &str) {
+        if is_credential_header(header, value) {
+            self.add(name, value.trim());
+        }
+    }
+
+    /// Adds every value `other` holds.
+    pub fn extend(&mut self, other: &Credentials) {
+        for (name, value) in &other.entries {
+            self.add(name, value);
+        }
+    }
+
+    /// The variables, in the order their values were added.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(name, _)| name.as_str())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.names()).finish()
+    }
+}
+
 /// The credential values of one environment, and the shapes every secret
-/// rule recognizes. Its `Debug` output names variables, never values.
+/// rule recognizes. Its `Debug` output names variables, never values. The
+/// values it keeps are zeroed when it is dropped; the matcher built from
+/// them keeps its own copy for as long as it lives.
 #[derive(Clone, Default)]
 pub struct KnownSecrets {
     /// Variable names, indexed like the matcher's patterns.
     names: Vec<String>,
     /// The values, indexed like `names`.
-    values: Vec<String>,
+    values: Vec<Zeroizing<String>>,
     matcher: Option<AhoCorasick>,
 }
 
@@ -104,40 +220,59 @@ impl KnownSecrets {
         N: AsRef<str>,
         V: AsRef<str>,
     {
-        Self::with_credentials(vars, std::iter::empty::<(&str, &str)>())
+        Self::with_credentials(vars, &Credentials::default())
     }
 
     /// As [`Self::from_vars`], plus `credentials` whatever their names:
-    /// values a resolver selected to authenticate, such as a token from a
-    /// settings file's env block. The length and path rules still apply.
-    pub fn with_credentials<N, V, M, W>(
+    /// values a resolver holds, such as a token from a settings file's env
+    /// block.
+    pub fn with_credentials<N, V>(
         vars: impl IntoIterator<Item = (N, V)>,
-        credentials: impl IntoIterator<Item = (M, W)>,
+        credentials: &Credentials,
     ) -> Self
     where
         N: AsRef<str>,
         V: AsRef<str>,
-        M: AsRef<str>,
-        W: AsRef<str>,
     {
-        let usable = |value: &str| {
-            value.chars().count() >= MIN_SECRET_CHARS
-                && !value.starts_with('/')
-                && !value.starts_with('~')
-        };
-        let mut pairs: Vec<(String, String)> = vars
+        let pairs = vars
             .into_iter()
             .filter(|(name, value)| is_secret_name(name.as_ref()) && usable(value.as_ref()))
-            .map(|(name, value)| (name.as_ref().to_owned(), value.as_ref().to_owned()))
-            .chain(
-                credentials
-                    .into_iter()
-                    .filter(|(_, value)| usable(value.as_ref()))
-                    .map(|(name, value)| (name.as_ref().to_owned(), value.as_ref().to_owned())),
-            )
+            .map(|(name, value)| {
+                (
+                    name.as_ref().to_owned(),
+                    Zeroizing::new(value.as_ref().to_owned()),
+                )
+            })
+            .chain(credentials.entries.iter().cloned())
             .collect();
+        Self::build(pairs)
+    }
+
+    /// These values plus the ones in `credentials` this set lacks, or `None`
+    /// when it already has them all.
+    pub fn with_more(&self, credentials: &Credentials) -> Option<Self> {
+        let missing: Vec<_> = credentials
+            .entries
+            .iter()
+            .filter(|(_, value)| !self.values.contains(value))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        let pairs = self
+            .names
+            .iter()
+            .cloned()
+            .zip(self.values.iter().cloned())
+            .chain(missing)
+            .collect();
+        Some(Self::build(pairs))
+    }
+
+    fn build(mut pairs: Vec<(String, Zeroizing<String>)>) -> Self {
         // Deterministic: the same environment always yields the same output.
-        pairs.sort();
+        pairs.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
         pairs.dedup_by(|a, b| a.1 == b.1);
         if pairs.is_empty() {
             return Self::default();
@@ -439,6 +574,91 @@ mod tests {
             assert_eq!(none.redact_cut(text), text);
             assert_eq!(secrets.redact_cut(text), text);
         }
+    }
+
+    #[test]
+    fn credentials_are_matched_by_value_whatever_their_names_and_never_shown() {
+        let mut credentials = Credentials::new();
+        credentials.add("ANTHROPIC_AUTH_TOKEN", "settings-token-0001");
+        credentials.add("SHORT", "abc");
+        credentials.add("CA", "/etc/ssl/cert.pem");
+        credentials.add("AGAIN", "settings-token-0001");
+        credentials.add_header(
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "x-gateway-key",
+            " gateway-0002 ",
+        );
+        credentials.add_header(
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "x-portkey-provider",
+            "anthropic",
+        );
+        credentials.add_header("ANTHROPIC_CUSTOM_HEADERS", "x-trace", "Bearer trace-0003");
+        assert_eq!(
+            credentials.names().collect::<Vec<_>>(),
+            [
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "ANTHROPIC_CUSTOM_HEADERS"
+            ]
+        );
+        let debug = format!("{credentials:?}");
+        assert!(
+            !debug.contains("0001") && !debug.contains("0002"),
+            "{debug}"
+        );
+        let secrets = KnownSecrets::with_credentials([("PATH", "/usr/bin:/bin")], &credentials);
+        assert_eq!(
+            secrets.redact_values("a settings-token-0001 b gateway-0002 c anthropic d"),
+            "a <redacted:ANTHROPIC_AUTH_TOKEN> b <redacted:ANTHROPIC_CUSTOM_HEADERS> c \
+             anthropic d"
+        );
+        assert_eq!(
+            secrets.redact_values("Bearer trace-0003"),
+            "<redacted:ANTHROPIC_CUSTOM_HEADERS>"
+        );
+    }
+
+    #[test]
+    fn credential_headers_are_known_by_name_segment_or_value_shape() {
+        for (name, value) in [
+            ("x-api-key", "plain-value"),
+            ("X-Portkey-Api-Key", "plain-value"),
+            ("helicone-auth", "plain-value"),
+            ("cf-aig-authorization", "plain-value"),
+            ("Ocp-Apim-Subscription-Key", "plain-value"),
+            ("x_session_token", "plain-value"),
+            ("cookie", "a=b"),
+            ("x-trace", "Bearer abc"),
+            ("x-trace", "basic dXNlcjpwYXNz"),
+            ("x-trace", &format!("sk-ant-{}", "a".repeat(24))),
+        ] {
+            assert!(is_credential_header(name, value), "{name}: {value}");
+        }
+        for (name, value) in [
+            ("x-portkey-provider", "anthropic"),
+            ("x-portkey-config", "pc-abc123"),
+            ("monkey-business", "plain-value"),
+            ("x-request-tag", "team-a"),
+            ("x-trace", "bearer"),
+        ] {
+            assert!(!is_credential_header(name, value), "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn more_credentials_extend_a_set_only_with_values_it_lacks() {
+        let secrets = KnownSecrets::from_vars([("DEPLOY_TOKEN", "deploy-0001")]);
+        let mut credentials = Credentials::new();
+        credentials.add("ANTHROPIC_AUTH_TOKEN", "deploy-0001");
+        assert!(secrets.with_more(&credentials).is_none());
+        credentials.add("ANTHROPIC_API_KEY", "api-key-0002");
+        let more = secrets.with_more(&credentials).unwrap();
+        assert_eq!(more.names(), ["ANTHROPIC_API_KEY", "DEPLOY_TOKEN"]);
+        assert_eq!(
+            more.redact_values("deploy-0001 api-key-0002"),
+            "<redacted:DEPLOY_TOKEN> <redacted:ANTHROPIC_API_KEY>"
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::settings::{
     CacheTtlSetting, ClaudeProviderSettings, ProviderEnabled, ProvidersSettings,
     ThinkingDisplaySetting,
 };
+use quip_agent::secrets::Credentials;
 use quip_agent::{
     compaction::{CompactionPolicy, MINIMUM_CONTEXT_CEILING},
     context::{ContextEstimator, ExternalChatState, ExternalEstimator, SystemState},
@@ -201,9 +202,9 @@ impl ClaudeModel {
 pub(crate) struct ReadyClaude {
     provider: AnthropicProvider,
     pub(crate) models: Vec<ClaudeModel>,
-    /// The credential and header values this resolution sends, for the
-    /// chat's redactor. Held in memory only.
-    secrets: Vec<(String, String)>,
+    /// The credential values this resolution sends, for the chat's
+    /// redactor, in a set that gives none back.
+    credentials: Credentials,
 }
 
 /// What a chat's Claude configuration resolves to.
@@ -232,10 +233,10 @@ impl ClaudeResolution {
     }
 
     /// The credential values a chat's redactor removes.
-    pub(crate) fn secrets(&self) -> &[(String, String)] {
+    pub(crate) fn credentials(&self) -> Option<&Credentials> {
         match self {
-            Self::Ready(ready) => &ready.secrets,
-            Self::Disabled | Self::Unavailable { .. } => &[],
+            Self::Ready(ready) => Some(&ready.credentials),
+            Self::Disabled | Self::Unavailable { .. } => None,
         }
     }
 
@@ -380,12 +381,9 @@ impl ExternalProviders {
                 };
             }
         };
-        // Values leave their `Secret`s only in quip-models' HTTP layer.
-        let secrets = provider
-            .redaction_values()
-            .into_iter()
-            .map(|(variable, value)| (variable.to_owned(), value))
-            .collect();
+        // Values leave their `Secret`s only in quip-models' HTTP layer, into
+        // a set that gives none back.
+        let credentials = provider.redaction_credentials();
         let memory = Arc::clone(
             lock(&self.memories)
                 .entry(provider.endpoint_key().as_str().to_owned())
@@ -394,7 +392,7 @@ impl ExternalProviders {
         ClaudeResolution::Ready(Box::new(ReadyClaude {
             provider: provider.with_memory(memory),
             models,
-            secrets,
+            credentials,
         }))
     }
 
@@ -785,7 +783,7 @@ mod tests {
             &resolved,
             &providers.claude(&first, &settings, 0)
         ));
-        assert_eq!(resolved.secrets().len(), 1);
+        assert_eq!(resolved.credentials().map(Credentials::len), Some(1));
         // A refreshed snapshot has a new id, which resolves with its own
         // variables at once.
         let refreshed = ChatEnvironment::stored(

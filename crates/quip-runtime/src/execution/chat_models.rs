@@ -293,14 +293,15 @@ pub(super) fn secret_redactor(
     external: Option<&ExternalChat>,
 ) -> SecretRedactor {
     let claude = external.map(ExternalChat::claude);
-    let credentials = claude.as_deref().map_or(&[][..], ClaudeResolution::secrets);
+    let none = quip_agent::secrets::Credentials::default();
     SecretRedactor::new(
         environment
             .iter()
             .filter_map(|(name, value)| Some((name.to_str()?, value.to_str()?))),
-        credentials
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
+        claude
+            .as_deref()
+            .and_then(ClaudeResolution::credentials)
+            .unwrap_or(&none),
     )
 }
 

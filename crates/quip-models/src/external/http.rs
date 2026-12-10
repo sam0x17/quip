@@ -21,8 +21,8 @@
 //!   total limit. Dropping a response closes its connection.
 //! - **Credentials.** Credential headers are marked sensitive. A credential
 //!   leaves its `Secret` only here, in one private function, on its way into
-//!   a header, a [`Scrubber`] or the chat's redactor
-//!   ([`HttpPlan::redaction_values`]).
+//!   a header, a [`Scrubber`] or the chat's redactor's opaque
+//!   [`Credentials`] set ([`HttpPlan::redaction_credentials`]).
 //! - **Error bodies** are read up to 64 KiB. Messages built from them are
 //!   scrubbed and cut to 500 characters, and provider codes to 64.
 //! - **Response headers** are read only for `retry-after`, `x-should-retry`,
@@ -40,6 +40,7 @@ use quip_external_config::{
     guidance,
     scrub::Scrubber,
 };
+use quip_secrets::Credentials;
 use reqwest::{
     Certificate, Client, Identity, Method, NoProxy, Proxy, Response, StatusCode, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -316,15 +317,24 @@ impl HttpPlan {
         scrubber
     }
 
-    /// Each credential and custom header value the plan sends, with the
-    /// variable that set it, for the chat's `SecretRedactor`, which keeps
-    /// them out of tool and shell output (EP §10.3). With
-    /// [`Self::scrubber`], the only way a value leaves the plan.
-    pub fn redaction_values(&self) -> Vec<(&'static str, String)> {
-        self.headers
-            .iter()
-            .map(|header| (header.variable, reveal(&header.value).to_owned()))
-            .collect()
+    /// The values the chat's `SecretRedactor` keeps out of tool and shell
+    /// output (EP §10.3), named by the variable that set each: both
+    /// credential slots, and each custom header that carries a credential
+    /// ([`quip_secrets::is_credential_header`]). A routing or tag header's
+    /// value stays in tool output, which can hold a file the model edits
+    /// next; [`Self::scrubber`] still removes it from error text. The set
+    /// gives no value back, so nothing outside this layer can print one.
+    pub fn redaction_credentials(&self) -> Credentials {
+        let mut credentials = Credentials::new();
+        for header in &self.headers {
+            let value = reveal(&header.value);
+            if header.credential {
+                credentials.add(header.variable, value);
+            } else {
+                credentials.add_header(header.variable, header.name.as_str(), value);
+            }
+        }
+        credentials
     }
 
     /// Runs the destination guards over every secret header value.

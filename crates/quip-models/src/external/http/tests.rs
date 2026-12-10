@@ -132,15 +132,63 @@ fn the_scrubber_knows_every_secret_the_plan_holds() {
     let debug = format!("{plan:?}");
     assert!(!debug.contains("QUIP-UNIT"), "{debug}");
     assert!(debug.contains("x-gateway-key") && debug.contains("HTTPS_PROXY"));
+    // The redactor gets the credential slot and the credential header,
+    // and no value comes back out of the set.
+    let credentials = plan.redaction_credentials();
     assert_eq!(
-        plan.redaction_values(),
-        [
-            ("ANTHROPIC_AUTH_TOKEN", "bearer-QUIP-UNIT-111111".to_owned()),
-            (
-                "ANTHROPIC_CUSTOM_HEADERS",
-                "header-QUIP-UNIT-222222".to_owned()
-            ),
-        ]
+        credentials.names().collect::<Vec<_>>(),
+        ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"]
+    );
+    assert!(!format!("{credentials:?}").contains("QUIP-UNIT"));
+}
+
+/// A routing or tag header's value would hit ordinary words in files the
+/// model reads and edits, so only the error scrubber removes it.
+#[test]
+fn only_credential_headers_reach_the_tool_output_redactor() {
+    let plan = HttpPlan::claude(
+        base("https://gw.example"),
+        AuthPlan {
+            bearer: None,
+            api_key: Some(Credential {
+                secret: Secret::new("api-key-QUIP-UNIT-111111"),
+                origin: origin("ANTHROPIC_API_KEY"),
+            }),
+        },
+        vec![
+            CustomHeader {
+                name: "x-portkey-provider".into(),
+                value: Secret::new("anthropic"),
+            },
+            CustomHeader {
+                name: "x-request-tag".into(),
+                value: Secret::new("team-platform"),
+            },
+            CustomHeader {
+                name: "helicone-auth".into(),
+                value: Secret::new("Bearer helicone-QUIP-UNIT-222222"),
+            },
+        ],
+        TransportEnv::default(),
+    );
+    let secrets = quip_secrets::KnownSecrets::with_credentials(
+        std::iter::empty::<(&str, &str)>(),
+        &plan.redaction_credentials(),
+    );
+    assert_eq!(
+        secrets.redact_values(
+            "provider = \"anthropic\" tag team-platform key api-key-QUIP-UNIT-111111 \
+             Bearer helicone-QUIP-UNIT-222222"
+        ),
+        "provider = \"anthropic\" tag team-platform key <redacted:ANTHROPIC_API_KEY> \
+         <redacted:ANTHROPIC_CUSTOM_HEADERS>"
+    );
+    // Error text still loses the routing header's value.
+    assert!(
+        !plan
+            .scrubber()
+            .scrub("tag team-platform")
+            .contains("team-platform")
     );
 }
 

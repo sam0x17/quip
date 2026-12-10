@@ -1942,7 +1942,9 @@ client and TUI trees include the crate without that feature, and CI checks
 both. Only `quip-models`' external HTTP layer may call `Secret::expose`; the
 workspace `clippy.toml` lists it under `disallowed-methods`, so a call anywhere
 else fails strict Clippy. The runtime gets a chat's credential values for
-redaction from `AnthropicProvider::redaction_values`, which reads them there.
+redaction from `AnthropicProvider::redaction_credentials`, which reads them
+there into a `quip_secrets::Credentials` set that gives no value back, so no
+other crate can print one.
 The configuration crate's tests run with the feature on and off, so the
 credential canary passes either way:
 
@@ -1953,9 +1955,9 @@ cargo test -p quip-external-config --no-default-features --locked
 `quip-agent` depends on `quip-external-session` for the transcript readers.
 That crate stays a pure leaf: no regex, Tokio, clock or Quip server crate, so
 the runtime client can keep using it. Secret redaction lives in
-`quip-secrets`, whose only dependencies are `regex` and `aho-corasick`: the
-runtime client redacts listings with it, and `quip-agent` re-exports it as
-`quip_agent::secrets` for imports and exports.
+`quip-secrets`, whose only dependencies are `regex`, `aho-corasick` and
+`zeroize`: the runtime client redacts listings with it, and `quip-agent`
+re-exports it as `quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 

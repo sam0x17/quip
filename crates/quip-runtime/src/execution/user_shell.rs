@@ -397,12 +397,14 @@ mod tests {
 
     #[test]
     fn a_commands_output_and_failure_are_redacted_before_they_are_recorded() {
+        let mut credentials = quip_agent::secrets::Credentials::new();
+        credentials.add("ANTHROPIC_AUTH_TOKEN", "quip-sentinel-settings-token-0002");
         let secrets = quip_agent::redact::SecretRedactor::new(
             [(
                 "QUIP_TEST_SECRET_TOKEN",
                 "quip-sentinel-snapshot-token-0001",
             )],
-            [("ANTHROPIC_AUTH_TOKEN", "quip-sentinel-settings-token-0002")],
+            &credentials,
         );
         let result = quip_tools::ToolResult {
             content: vec![ContentBlock::text(
