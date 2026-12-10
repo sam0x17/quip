@@ -102,6 +102,15 @@ impl ShellOutcome {
         }
     }
 
+    /// Without the chat's credential values (EP §10.3).
+    fn redacted(mut self, secrets: &quip_agent::redact::SecretRedactor) -> Self {
+        secrets.redact_string(&mut self.output);
+        if let UserShellStatus::Failed(message) = &mut self.status {
+            secrets.redact_string(message);
+        }
+        self
+    }
+
     fn from_native(result: std::result::Result<quip_tools::ToolResult, ToolError>) -> Self {
         let result = match result {
             Ok(result) => result,
@@ -284,6 +293,7 @@ impl Supervisor {
                 return Ok(response(Some(record)));
             }
         }
+        let secrets = Arc::clone(&prepared.secrets);
         let mut context = prepared.tool_context;
         let observer = Arc::new(ShellObserver {
             journal: journal.clone(),
@@ -304,7 +314,9 @@ impl Supervisor {
                 if !shell_allowed() {
                     return ShellOutcome::empty(UserShellStatus::Failed(DENIED.into()), false);
                 }
+                // The record is journaled and can reach the model's context.
                 ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
+                    .redacted(&secrets)
             })
             .id();
         if let Some(chat) = &ephemeral {
@@ -376,5 +388,45 @@ impl Supervisor {
         self.refresh_goal_wake()
             .await
             .map_err(|error| RuntimeError::State(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commands_output_and_failure_are_redacted_before_they_are_recorded() {
+        let secrets = quip_agent::redact::SecretRedactor::new(
+            [(
+                "QUIP_TEST_SECRET_TOKEN",
+                "quip-sentinel-snapshot-token-0001",
+            )],
+            [("ANTHROPIC_AUTH_TOKEN", "quip-sentinel-settings-token-0002")],
+        );
+        let result = quip_tools::ToolResult {
+            content: vec![ContentBlock::text(
+                "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"quip-sentinel-settings-token-0002\"}}\n\
+                 quip-sentinel-snapshot-token-0001",
+            )],
+            is_error: false,
+            full_output: None,
+            structured_content: serde_json::json!({"exit_code": 0}),
+        };
+        let outcome = ShellOutcome::from_native(Ok(result)).redacted(&secrets);
+        assert_eq!(
+            outcome.output,
+            "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"<redacted:ANTHROPIC_AUTH_TOKEN>\"}}\n\
+             <redacted:QUIP_TEST_SECRET_TOKEN>"
+        );
+        assert_eq!(outcome.status, UserShellStatus::Completed { exit_code: 0 });
+        let failed = ShellOutcome::from_native(Err(ToolError::Refused(
+            "cannot open quip-sentinel-settings-token-0002".into(),
+        )))
+        .redacted(&secrets);
+        assert_eq!(
+            failed.status,
+            UserShellStatus::Failed("cannot open <redacted:ANTHROPIC_AUTH_TOKEN>".into())
+        );
     }
 }

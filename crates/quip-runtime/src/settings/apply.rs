@@ -53,6 +53,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("prompt_paths", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
+    ("providers", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
@@ -114,6 +115,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         goals: _,
         ui: _,
         images: _,
+        providers: _,
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
@@ -370,6 +372,9 @@ url = "http://127.0.0.1:1/mcp"
 
 [extensions.example]
 command = "/bin/true"
+
+[providers.claude]
+enabled = "auto"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -419,6 +424,7 @@ command = "/bin/true"
         ("prompt_paths", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
+        ("providers", ApplyClass::NextTurn),
         ("execution", ApplyClass::DaemonStart),
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
@@ -484,7 +490,11 @@ command = "/bin/true"
             ApplyClass::DaemonStart
         );
         assert_eq!(class_of(&path("lightpanda")), ApplyClass::NextUse);
-        assert_eq!(class_of(&path("providers.x")), ApplyClass::DaemonStart);
+        assert_eq!(class_of(&path("unknown_table.x")), ApplyClass::DaemonStart);
+        assert_eq!(
+            class_of(&path("providers.claude.enabled")),
+            ApplyClass::NextTurn
+        );
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
         assert!(ApplyClass::Client > ApplyClass::Unused);

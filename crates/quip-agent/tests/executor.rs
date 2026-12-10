@@ -467,6 +467,7 @@ impl Fixture {
             coordinated: None,
             retry_policy: None,
             retry_clock: None,
+            secrets: None,
         };
         Self {
             root,

@@ -217,6 +217,9 @@ pub struct Executor {
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
+    /// Removes the chat's credential values from tool results before they
+    /// are journaled (EP §10.3). `None` removes nothing.
+    pub secrets: Option<Arc<crate::redact::SecretRedactor>>,
 }
 
 pub struct LoadedContext {

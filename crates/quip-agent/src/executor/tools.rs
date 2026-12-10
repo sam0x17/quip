@@ -230,6 +230,9 @@ impl Executor {
         id: ToolInvocationId,
         mut outcome: ToolOutcome,
     ) -> Result<(), ExecutorError> {
+        if let Some(secrets) = &self.secrets {
+            secrets.redact_outcome(&mut outcome);
+        }
         outcome.content = self.bound_content(outcome.content)?;
         if serialized_size(&outcome.structured_content, 32 * 1024).is_none() {
             let bytes = serde_json::to_vec(&outcome.structured_content)
@@ -279,7 +282,12 @@ impl Executor {
         tool: &ToolInvocation,
         result: &ToolResult,
     ) -> Result<(), ExecutorError> {
-        let bytes = serde_json::to_vec(result)
+        let mut result = result.clone();
+        if let Some(secrets) = &self.secrets {
+            secrets.redact_content(&mut result.content);
+            secrets.redact_json(&mut result.structured_content);
+        }
+        let bytes = serde_json::to_vec(&result)
             .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
         let source = self
             .blobs

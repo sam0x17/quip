@@ -4,6 +4,7 @@ mod agents;
 mod branch_summary;
 mod chat_models;
 mod extension_commands;
+mod external;
 pub(crate) mod goals;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;
@@ -45,6 +46,8 @@ pub struct ExecutionConfig {
     pub inference_slots: usize,
     pub max_active_runs: usize,
     pub skill_settings: SkillSettings,
+    /// `[providers]`, when the daemon has no live settings.
+    pub providers: crate::settings::ProvidersSettings,
     /// Explicit paths override captured HOME/CODEX_HOME/CLAUDE_CONFIG_DIR.
     pub skill_paths: Option<SkillPaths>,
     pub skill_limits: DiscoveryLimits,
@@ -212,6 +215,7 @@ impl ExecutionConfig {
             inference_slots: 1,
             max_active_runs: 64,
             skill_settings: SkillSettings::default(),
+            providers: Default::default(),
             skill_paths: None,
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
@@ -283,6 +287,10 @@ struct PreparedExecution {
     turn: TurnSettings,
     root_session: bool,
     child: Option<AgentRecord>,
+    /// The chat's external provider context; `None` without a snapshot.
+    external: Option<chat_models::ExternalChat>,
+    /// Removes the chat's credential values from tool and `!` results.
+    secrets: Arc<quip_agent::redact::SecretRedactor>,
 }
 
 /// The settings one run reads when it starts. A running turn keeps them.
@@ -291,6 +299,7 @@ struct TurnSettings {
     generation: u64,
     custom_system_prompt: String,
     skill_settings: SkillSettings,
+    providers: crate::settings::ProvidersSettings,
 }
 
 pub(crate) struct Supervisor {
@@ -314,6 +323,8 @@ pub(crate) struct Supervisor {
     /// Rebuilt when the turn settings' generation changes, because the custom
     /// prompt counts toward the smallest usable ceiling.
     context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
+    /// Claude resolutions, endpoint memories and per-chat estimate state.
+    external: Arc<external::ExternalProviders>,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
@@ -377,6 +388,7 @@ impl Supervisor {
             preparation_admission: Arc::new(Semaphore::new(4)),
             live_settings,
             context_choices: std::sync::Mutex::new(None),
+            external: Arc::default(),
             browsers: config
                 .lightpanda
                 .clone()
@@ -793,12 +805,14 @@ impl Supervisor {
                     generation: hot.generation,
                     custom_system_prompt: hot.custom_system_prompt.clone(),
                     skill_settings: hot.skills.skill_settings(),
+                    providers: hot.providers.clone(),
                 }
             }
             None => TurnSettings {
                 generation: 0,
                 custom_system_prompt: self.config.custom_system_prompt.clone(),
                 skill_settings: self.config.skill_settings.clone(),
+                providers: self.config.providers.clone(),
             },
         }
     }
@@ -858,8 +872,32 @@ impl Supervisor {
             ));
         }
         let session_id = session.id.to_string();
+        let cwd = PathBuf::from(&session.cwd);
+        let chat_environment = match (&ephemeral, session.environment) {
+            (Some(_), _) => Some(external::ChatEnvironment::ephemeral(
+                session.id,
+                cwd.clone(),
+                environment.clone(),
+            )),
+            (None, Some(id)) => Some(external::ChatEnvironment::stored(
+                id,
+                cwd.clone(),
+                environment.clone(),
+            )),
+            (None, None) => None,
+        };
+        let external = chat_environment.map(|environment| chat_models::ExternalChat {
+            providers: Arc::clone(&self.external),
+            environment,
+            settings: turn.providers.clone(),
+            generation: turn.generation,
+        });
+        let secrets = Arc::new(chat_models::secret_redactor(
+            &environment,
+            external.as_ref(),
+        ));
         let mut tool_context = ToolContext {
-            cwd: PathBuf::from(session.cwd),
+            cwd,
             shell,
             exec_helper: self.config.exec_helper.clone(),
             environment,
@@ -881,6 +919,8 @@ impl Supervisor {
             turn,
             root_session: session.parent_id.is_none(),
             child: None,
+            external,
+            secrets,
         })
     }
 
@@ -908,6 +948,8 @@ impl Supervisor {
             turn,
             root_session,
             child,
+            external,
+            secrets,
         } = prepared;
         let goal_id = goal.as_ref().map(|(id, _)| *id);
         let prompt = match (goal.map(|(_, prompt)| prompt), wake_prompt) {
@@ -971,7 +1013,10 @@ impl Supervisor {
             blobs: blobs.clone(),
             admission: self.admission.clone(),
             inference_gate: None,
-            inference_router: Some(Arc::new(self.chat_inference_for(journal, &turn))),
+            inference_router: Some(Arc::new(
+                self.chat_inference_for(journal, &turn)
+                    .with_external(external),
+            )),
             private: ephemeral.is_some(),
             tool_context,
             policy: self.config.policy,
@@ -992,6 +1037,7 @@ impl Supervisor {
             // Daemon retries stay off until retry settings are wired in.
             retry_policy: None,
             retry_clock: None,
+            secrets: Some(secrets),
         };
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();

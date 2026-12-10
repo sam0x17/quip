@@ -1,0 +1,374 @@
+//! Claude models in chats (EP 1.5), against FakeAnthropic on loopback.
+
+use super::*;
+use fake_providers::{FakeAnthropic, anthropic};
+use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore};
+
+#[path = "../../../quip-models/tests/support/fake_providers.rs"]
+#[allow(dead_code)]
+mod fake_providers;
+
+const OPUS: &str = "claude/claude-opus-5-5";
+const SNAPSHOT_TOKEN: &str = "quip-sentinel-snapshot-token-0001";
+const SETTINGS_TOKEN: &str = "quip-sentinel-settings-token-0002";
+
+async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
+    let ServerResult::ChatModels(state) =
+        ask(client, ClientAction::GetChatModels { session_id }).await
+    else {
+        panic!("expected chat model settings");
+    };
+    state
+}
+
+async fn change(
+    client: &mut Client,
+    before: &ChatModelState,
+    change: ChatModelChange,
+) -> Result<ChatModelState, RuntimeError> {
+    let response = client
+        .request(ClientAction::SetChatModels(ChatModelUpdate {
+            session_id: before.session_id,
+            expected_revision: before.preferences.revision,
+            change,
+        }))
+        .await?;
+    let ServerResult::ChatModels(state) = response else {
+        panic!("expected chat model settings");
+    };
+    Ok(state)
+}
+
+async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    let mut request = prompt(session, branch.context_revision);
+    let Command::BeginTurn { message, .. } = &mut request.command else {
+        unreachable!()
+    };
+    *message = Message::text(Role::User, text);
+    receipt_run(&command(
+        ask(client, ClientAction::StartTurn(Box::new(request))).await,
+    ))
+}
+
+fn environment(home: &std::path::Path, extra: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    let mut variables = vec![
+        (OsString::from("SHELL"), OsString::from("/bin/sh")),
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (OsString::from("HOME"), home.as_os_str().to_owned()),
+    ];
+    variables.extend(
+        extra
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+    );
+    variables
+}
+
+fn home(fixture: &Fixture, name: &str) -> PathBuf {
+    let home = fixture._directory.path().join(name);
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    home
+}
+
+fn local_config(endpoint: &str) -> ExecutionConfig {
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.max_active_runs = 4;
+    config
+}
+
+#[tokio::test]
+async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
+    let (listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let base = claude.base_url();
+    let configured = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "configured home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &base),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let bare = fixture
+        .session_with_environment(&mut client, environment(&home(&fixture, "bare home"), &[]))
+        .await;
+
+    // Each chat lists what its own snapshot resolves to.
+    let initial = state(&mut client, configured.id).await;
+    assert_eq!(initial.display.model, "fixture-qwen");
+    let opus = initial
+        .models
+        .iter()
+        .find(|model| model.id == OPUS)
+        .expect("the configured chat lists Claude Opus 5.5");
+    assert_eq!(opus.provider, "Claude");
+    assert_eq!(opus.display_id.as_deref(), Some("claude-opus-5-5"));
+    let external = opus.external.as_ref().unwrap();
+    assert_eq!(external.endpoint_label, "127.0.0.1");
+    assert_eq!(external.billing, Billing::Unknown);
+    assert_eq!(
+        opus.context.as_ref().unwrap().choices,
+        [200_000, 400_000, 1_000_000]
+    );
+    let listed = serde_json::to_string(&initial).unwrap();
+    assert!(!listed.contains(SNAPSHOT_TOKEN), "{listed}");
+    let unconfigured = state(&mut client, bare.id).await;
+    assert!(
+        unconfigured
+            .models
+            .iter()
+            .all(|model| model.external.is_none())
+    );
+
+    // Model, effort and context change together as one revision.
+    let selected = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model(OPUS.into()),
+            ChatModelChange::Effort(Some("high".into())),
+            ChatModelChange::Context(Some(1_000_000)),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        selected.preferences.revision,
+        initial.preferences.revision + 1
+    );
+    assert_eq!(selected.display.model, OPUS);
+    assert_eq!(selected.display.thinking, "high");
+    assert_eq!(selected.display.context_tokens, 1_000_000);
+    assert_eq!(selected.context_limit, 1_000_000);
+    assert_eq!(selected.context_choices, [200_000, 400_000, 1_000_000]);
+    assert_eq!(selected.preferences.effort.as_deref(), Some("high"));
+    assert_eq!(
+        selected.preferences.context_by_model.get(OPUS),
+        Some(&1_000_000)
+    );
+    // The local ceiling is untouched.
+    assert_eq!(selected.preferences.context_tokens, None);
+    for refused in [
+        ChatModelChange::Effort(Some("ultra".into())),
+        ChatModelChange::Context(Some(300_000)),
+        ChatModelChange::Thinking(ReasoningLevel::High),
+    ] {
+        assert!(change(&mut client, &selected, refused).await.is_err());
+    }
+    // Choosing the default again is automatic sizing.
+    let automatic = change(
+        &mut client,
+        &selected,
+        ChatModelChange::Context(Some(400_000)),
+    )
+    .await
+    .unwrap();
+    assert!(automatic.preferences.context_by_model.is_empty());
+    assert_eq!(automatic.display.context_tokens, 400_000);
+
+    // A local turn holds the only local admission slot while the Claude
+    // chat's turn runs on the provider's own permit.
+    let local = turn(&mut client, &bare, "local").await;
+    let (mut local_stream, _) = request(&listener).await;
+    claude.push(anthropic::text("claude-opus-5-5", "Hello from Claude."));
+    let remote = turn(&mut client, &configured, "remote").await;
+    let remote = finished_run(&mut client, remote.id).await;
+    assert_eq!(remote.state, RunState::Completed, "{:?}", remote.reason);
+    assert_eq!(
+        get_run(&mut client, local.id).await.state,
+        RunState::Running
+    );
+    reply(
+        &mut local_stream,
+        &(delta(json!({"content":"local done"}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, local.id).await.state,
+        RunState::Completed
+    );
+
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json();
+    assert_eq!(body["model"], "claude-opus-5-5");
+    assert_eq!(body["output_config"]["effort"], "high");
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some(format!("Bearer {SNAPSHOT_TOKEN}").as_str())
+    );
+    let nodes = history(&mut client, configured.active_branch).await;
+    let journaled = serde_json::to_string(&nodes).unwrap();
+    assert!(journaled.contains("Hello from Claude."));
+    assert!(
+        journaled.contains(&format!("\"model\":\"{OPUS}\"")),
+        "{journaled}"
+    );
+    assert!(!journaled.contains(SNAPSHOT_TOKEN));
+
+    // Switching to a local model clears the Claude effort.
+    let current = state(&mut client, configured.id).await;
+    let local_again = change(
+        &mut client,
+        &current,
+        ChatModelChange::Model("fixture-qwen".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(local_again.preferences.effort, None);
+    daemon.stop().await;
+}
+
+/// `[providers.claude]` applies at the next turn of the same daemon; off
+/// hides Claude and a chat still on a Claude model is refused with
+/// `provider_unavailable`, never sent to a local model. Tool output that
+/// holds a credential is journaled redacted.
+#[tokio::test]
+async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the_chat() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let home = home(&fixture, "settings home");
+    let claude_settings = home.join(".claude/settings.json");
+    fs::write(
+        &claude_settings,
+        json!({"env": {
+            "ANTHROPIC_BASE_URL": claude.base_url(),
+            "ANTHROPIC_AUTH_TOKEN": SETTINGS_TOKEN,
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let startup = store.initialize(saved.clone()).unwrap();
+    let (daemon, mut client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(local_config(&endpoint)),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    let session = fixture
+        .session_with_environment(&mut client, environment(&home, &[]))
+        .await;
+    let initial = state(&mut client, session.id).await;
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+
+    // The credential comes from Claude Code's settings file; a tool that
+    // reads that file returns it redacted.
+    let settings_path = claude_settings.to_str().unwrap().to_owned();
+    claude.push(anthropic::tool_use(
+        "claude-opus-5-5",
+        "toolu_read",
+        "read",
+        json!({"path": settings_path}),
+    ));
+    claude.push(anthropic::text("claude-opus-5-5", "Read it."));
+    let first = turn(&mut client, &session, "read the settings").await;
+    let first = finished_run(&mut client, first.id).await;
+    assert_eq!(first.state, RunState::Completed, "{:?}", first.reason);
+    let requests = claude.requests();
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some(format!("Bearer {SETTINGS_TOKEN}").as_str())
+    );
+    let journaled =
+        serde_json::to_string(&history(&mut client, session.active_branch).await).unwrap();
+    assert!(
+        journaled.contains("<redacted:ANTHROPIC_AUTH_TOKEN>"),
+        "{journaled}"
+    );
+    assert!(!journaled.contains(SETTINGS_TOKEN));
+    // The second request carried the redacted result, not the value.
+    let body = String::from_utf8_lossy(&requests[1].body).into_owned();
+    assert!(body.contains("<redacted:ANTHROPIC_AUTH_TOKEN>"), "{body}");
+    assert!(!body.contains(SETTINGS_TOKEN));
+
+    // Off hides Claude at once and refuses the chat's next turn.
+    saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::Off;
+    let off = store.update(&startup.stamp, saved.clone()).unwrap();
+    let hidden = state(&mut client, session.id).await;
+    assert!(hidden.models.iter().all(|model| model.external.is_none()));
+    assert_eq!(hidden.display.model, OPUS);
+    let refused = turn(&mut client, &session, "still there?").await;
+    let refused = finished_run(&mut client, refused.id).await;
+    assert_eq!(refused.state, RunState::Blocked);
+    let reason = refused.reason.unwrap();
+    assert!(
+        reason.starts_with("provider_unavailable: claude.disabled"),
+        "{reason}"
+    );
+
+    // On again, without a usable credential: the chat is refused with the
+    // resolver's reason code.
+    fs::remove_file(&claude_settings).unwrap();
+    saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    store.update(&off.stamp, saved).unwrap();
+    // Resuming the blocked run routes again.
+    let resumed = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+                run_id: refused.id,
+                expected_epoch: refused.epoch,
+            }))),
+        )
+        .await,
+    ));
+    let unusable = bounded(async {
+        loop {
+            let run = get_run(&mut client, resumed.id).await;
+            if run.epoch > refused.epoch && run.state == RunState::Blocked {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(unusable.state, RunState::Blocked);
+    let reason = unusable.reason.unwrap();
+    assert!(
+        reason.starts_with("provider_unavailable: claude."),
+        "{reason}"
+    );
+    assert!(!reason.contains("claude.disabled"), "{reason}");
+    assert_eq!(
+        claude.requests().len(),
+        2,
+        "no request without a usable Claude"
+    );
+    daemon.stop().await;
+}

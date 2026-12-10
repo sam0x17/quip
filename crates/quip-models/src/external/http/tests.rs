@@ -132,6 +132,16 @@ fn the_scrubber_knows_every_secret_the_plan_holds() {
     let debug = format!("{plan:?}");
     assert!(!debug.contains("QUIP-UNIT"), "{debug}");
     assert!(debug.contains("x-gateway-key") && debug.contains("HTTPS_PROXY"));
+    assert_eq!(
+        plan.redaction_values(),
+        [
+            ("ANTHROPIC_AUTH_TOKEN", "bearer-QUIP-UNIT-111111".to_owned()),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "header-QUIP-UNIT-222222".to_owned()
+            ),
+        ]
+    );
 }
 
 #[test]

@@ -1,0 +1,835 @@
+//! Models the user's Claude Code configuration serves, per chat (EP §3.3,
+//! §5.6, §7).
+//!
+//! Each chat resolves with its own environment snapshot and working
+//! directory, as a `claude` process started there would. Resolutions are
+//! cached by snapshot, directory and `[providers]` settings for a short
+//! while, so a changed Claude Code settings file applies within
+//! [`RESOLUTION_TTL`] and a changed Quip setting or a refreshed snapshot (a
+//! new environment id) at once. Every route builds on one HTTP client per
+//! resolution and one [`EndpointMemory`] per endpoint key, and takes a
+//! permit from the provider's own semaphore, separate from local admission.
+
+use super::*;
+use crate::settings::{
+    CacheTtlSetting, ClaudeProviderSettings, ProviderEnabled, ProvidersSettings,
+    ThinkingDisplaySetting,
+};
+use quip_agent::{
+    compaction::{CompactionPolicy, MINIMUM_CONTEXT_CEILING},
+    context::{ContextEstimator, ExternalChatState, ExternalEstimator, SystemState},
+    executor::{InferenceRoute, Routing},
+};
+use quip_external_config::{
+    EnvView, Platform, RealFs,
+    claude::{
+        self as claude_config,
+        credentials::{self, Billing as ClaudeBilling, ClaudeConfig, Verdict},
+        knobs::{self, CacheTtl, Knobs},
+        models::{self, ApiWindow, ResolvedClaudeModel},
+        windows::{self, AUTOCOMPACT_BUFFER, ContextDefaultSource},
+    },
+};
+use quip_models::{
+    ModelProvider,
+    wire::anthropic::{
+        AnthropicProvider, AnthropicSettings, UNKNOWN_API_WINDOW,
+        memory::EndpointMemory,
+        model::{ModelTraits, ThinkingDisplay},
+    },
+};
+use quip_types::{
+    Billing, CapacitySource, EffortOption, ExternalModelInfo, ExternalProviderId, ModelContext,
+    TargetCapacity, TokenCounter,
+};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long a resolution is reused before Claude Code's files are read again.
+pub(crate) const RESOLUTION_TTL: Duration = Duration::from_secs(15);
+
+/// The reserved id prefix of Claude models.
+pub(crate) const CLAUDE_PREFIX: &str = "claude/";
+
+/// Room for the next prompt and the first reply when fitting a conversation
+/// to a Claude model (interchange S12).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by target_capacity"))]
+const FIRST_TURN_TOKENS: u64 = 16_000;
+
+/// Where a chat resolves: its snapshot and working directory.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ChatEnvironmentKey {
+    snapshot: SnapshotKey,
+    cwd: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SnapshotKey {
+    Stored(EnvironmentId),
+    /// An ephemeral chat keeps its snapshot in memory.
+    Ephemeral(SessionId),
+}
+
+/// A chat's environment snapshot and working directory.
+#[derive(Clone)]
+pub(crate) struct ChatEnvironment {
+    key: ChatEnvironmentKey,
+    variables: Arc<[(OsString, OsString)]>,
+}
+
+impl ChatEnvironment {
+    pub(crate) fn stored(
+        id: EnvironmentId,
+        cwd: PathBuf,
+        variables: Vec<(OsString, OsString)>,
+    ) -> Self {
+        Self {
+            key: ChatEnvironmentKey {
+                snapshot: SnapshotKey::Stored(id),
+                cwd,
+            },
+            variables: variables.into(),
+        }
+    }
+
+    pub(crate) fn ephemeral(
+        session: SessionId,
+        cwd: PathBuf,
+        variables: Vec<(OsString, OsString)>,
+    ) -> Self {
+        Self {
+            key: ChatEnvironmentKey {
+                snapshot: SnapshotKey::Ephemeral(session),
+                cwd,
+            },
+            variables: variables.into(),
+        }
+    }
+
+    fn view(&self) -> EnvView {
+        EnvView::from_vars(self.variables.iter().cloned())
+    }
+}
+
+/// One Claude model a chat can select.
+pub(crate) struct ClaudeModel {
+    pub(crate) row: ChatModel,
+    traits: ModelTraits,
+    knobs: Knobs,
+    api_window: u64,
+}
+
+impl ClaudeModel {
+    fn context(&self) -> &ModelContext {
+        self.row
+            .context
+            .as_ref()
+            .expect("Claude rows carry their context")
+    }
+
+    fn external(&self) -> &ExternalModelInfo {
+        self.row
+            .external
+            .as_ref()
+            .expect("Claude rows carry their provider details")
+    }
+
+    /// The chat's ceiling on this model: its stored choice, else the
+    /// default, clamped to the choices (EP §6.4).
+    pub(crate) fn ceiling(&self, preferences: &ChatModelPreferences) -> u64 {
+        self.context()
+            .effective(preferences.context_by_model.get(&self.row.id).copied())
+    }
+
+    /// The chat's effort when this model offers it; `None` uses the model's
+    /// default.
+    pub(crate) fn effort(&self, preferences: &ChatModelPreferences) -> Option<String> {
+        preferences
+            .effort
+            .clone()
+            .filter(|effort| self.external().offers_effort(effort))
+    }
+
+    /// The policy a chat's requests on this model use (EP §5.7): Claude
+    /// Code compacts 33,000 tokens below the window.
+    pub(crate) fn policy(&self, ceiling: u64) -> Option<CompactionPolicy> {
+        CompactionPolicy::for_external(
+            ceiling,
+            self.traits.max_output,
+            ceiling.saturating_sub(AUTOCOMPACT_BUFFER),
+        )
+        .ok()
+    }
+
+    /// What a conversation fitted to this model may fill (interchange S12,
+    /// as a provider-side helper): the compaction trigger at the chat's
+    /// ceiling, less the fixed prompt and tool costs under the Claude
+    /// counter and room for the first turn.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "imports onto Claude chats size with it in slice 1.6"
+        )
+    )]
+    pub(crate) fn target_capacity(
+        &self,
+        ceiling: u64,
+        system: &SystemState,
+    ) -> Option<TargetCapacity> {
+        let policy = self.policy(ceiling)?;
+        let estimator = ExternalEstimator::new(
+            self.row.id.clone(),
+            TokenCounter::ClaudeEstimate,
+            Arc::default(),
+        );
+        Some(TargetCapacity {
+            limit_tokens: policy.trigger_tokens(),
+            overhead_tokens: estimator.fixed_costs(system).total(),
+            first_turn_tokens: FIRST_TURN_TOKENS,
+            item_cap: None,
+            counter: TokenCounter::ClaudeEstimate,
+            image_tier: self.external().image_tier,
+            source: CapacitySource::ChatCeiling,
+        })
+    }
+}
+
+/// A usable Claude endpoint and the models it lists for one chat.
+pub(crate) struct ReadyClaude {
+    provider: AnthropicProvider,
+    pub(crate) models: Vec<ClaudeModel>,
+    /// The credential and header values this resolution sends, for the
+    /// chat's redactor. Held in memory only.
+    secrets: Vec<(String, String)>,
+}
+
+/// What a chat's Claude configuration resolves to.
+pub(crate) enum ClaudeResolution {
+    /// `enabled = "off"`, or `auto` with nothing configured.
+    Disabled,
+    /// Enabled but unusable: the reason code and its guidance, which hold
+    /// labels only.
+    Unavailable {
+        code: &'static str,
+        text: String,
+    },
+    Ready(Box<ReadyClaude>),
+}
+
+impl ClaudeResolution {
+    pub(crate) fn models(&self) -> &[ClaudeModel] {
+        match self {
+            Self::Ready(ready) => &ready.models,
+            Self::Disabled | Self::Unavailable { .. } => &[],
+        }
+    }
+
+    pub(crate) fn model(&self, id: &str) -> Option<&ClaudeModel> {
+        self.models().iter().find(|model| model.row.id == id)
+    }
+
+    /// The credential values a chat's redactor removes.
+    pub(crate) fn secrets(&self) -> &[(String, String)] {
+        match self {
+            Self::Ready(ready) => &ready.secrets,
+            Self::Disabled | Self::Unavailable { .. } => &[],
+        }
+    }
+
+    /// Why a chat whose model is `id` cannot route, when it names a Claude
+    /// model this resolution does not serve.
+    pub(crate) fn unavailable(&self, id: &str) -> Option<String> {
+        if !id.starts_with(CLAUDE_PREFIX) || self.model(id).is_some() {
+            return None;
+        }
+        Some(match self {
+            Self::Unavailable { code, text } => format!("provider_unavailable: {code}. {text}"),
+            Self::Disabled => "provider_unavailable: claude.disabled. Claude models are off \
+                 ([providers.claude] enabled); choose another model in /model."
+                .into(),
+            Self::Ready(_) => "provider_unavailable: claude.model_not_listed. The chat's Claude \
+                 model is not listed by this Claude configuration; choose another model in \
+                 /model."
+                .into(),
+        })
+    }
+}
+
+struct Cached {
+    /// The live settings generation it was made under: any saved change
+    /// resolves again at the next request.
+    generation: u64,
+    settings: ClaudeProviderSettings,
+    at: Instant,
+    resolution: Arc<ClaudeResolution>,
+}
+
+#[derive(Default)]
+struct Permits {
+    size: u32,
+    semaphore: Option<Arc<Semaphore>>,
+}
+
+/// The daemon's external providers.
+#[derive(Default)]
+pub(crate) struct ExternalProviders {
+    cache: Mutex<HashMap<ChatEnvironmentKey, Cached>>,
+    memories: Mutex<HashMap<String, Arc<EndpointMemory>>>,
+    chats: Mutex<HashMap<SessionId, Arc<ExternalChatState>>>,
+    permits: Mutex<Permits>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ExternalProviders {
+    /// The chat's Claude resolution, from the cache while it is fresh and
+    /// was made under the same settings generation.
+    pub(crate) fn claude(
+        &self,
+        environment: &ChatEnvironment,
+        settings: &ProvidersSettings,
+        generation: u64,
+    ) -> Arc<ClaudeResolution> {
+        let settings = &settings.claude;
+        if settings.enabled == ProviderEnabled::Off {
+            return Arc::new(ClaudeResolution::Disabled);
+        }
+        if let Some(cached) = lock(&self.cache).get(&environment.key)
+            && cached.generation == generation
+            && cached.settings == *settings
+            && cached.at.elapsed() < RESOLUTION_TTL
+        {
+            return Arc::clone(&cached.resolution);
+        }
+        let resolution = Arc::new(self.resolve(environment, settings));
+        let mut cache = lock(&self.cache);
+        cache.retain(|_, cached| cached.at.elapsed() < RESOLUTION_TTL);
+        cache.insert(
+            environment.key.clone(),
+            Cached {
+                generation,
+                settings: settings.clone(),
+                at: Instant::now(),
+                resolution: Arc::clone(&resolution),
+            },
+        );
+        resolution
+    }
+
+    fn resolve(
+        &self,
+        environment: &ChatEnvironment,
+        settings: &ClaudeProviderSettings,
+    ) -> ClaudeResolution {
+        let view = environment.view();
+        let Ok(dir) = claude_config::config_dir(&view) else {
+            return not_configured(
+                settings,
+                "claude.no_home",
+                "Quip found no HOME or CLAUDE_CONFIG_DIR in the chat's environment.",
+            );
+        };
+        let config = ClaudeConfig::load(&RealFs, &dir.path, Platform::current(), &view);
+        let resolved = credentials::resolve(&config, &view, &RealFs);
+        let endpoint = match resolved.verdict {
+            Verdict::Ready(endpoint) => endpoint,
+            Verdict::NotConfigured(reason) => {
+                return not_configured(settings, reason.code, &reason.text);
+            }
+            Verdict::Unsupported(reason) | Verdict::Refused(reason) => {
+                return ClaudeResolution::Unavailable {
+                    code: reason.code,
+                    text: reason.text,
+                };
+            }
+        };
+        let billing = match endpoint.billing {
+            ClaudeBilling::Metered => Billing::Metered,
+            ClaudeBilling::Unknown => Billing::Unknown,
+        };
+        let host = endpoint.base_url.host.clone();
+        let models: Vec<ClaudeModel> =
+            models::fallback_listing(&config.env, &config.settings, &settings.models)
+                .into_iter()
+                .map(|model| claude_model(&config, model, settings, billing, &host))
+                .collect();
+        let Some(first) = models.first() else {
+            return ClaudeResolution::Unavailable {
+                code: "claude.no_models",
+                text: "Claude Code's availableModels allows no model Quip can list.".into(),
+            };
+        };
+        let base =
+            AnthropicSettings::new(first.external().wire_model.clone(), first.traits.clone());
+        let provider = match AnthropicProvider::new(*endpoint, base) {
+            Ok(provider) => provider,
+            Err(error) => {
+                return ClaudeResolution::Unavailable {
+                    code: "claude.client",
+                    text: format!(
+                        "Quip could not prepare the Claude client ({:?}).",
+                        error.kind
+                    ),
+                };
+            }
+        };
+        // Values leave their `Secret`s only in quip-models' HTTP layer.
+        let secrets = provider
+            .redaction_values()
+            .into_iter()
+            .map(|(variable, value)| (variable.to_owned(), value))
+            .collect();
+        let memory = Arc::clone(
+            lock(&self.memories)
+                .entry(provider.endpoint_key().as_str().to_owned())
+                .or_default(),
+        );
+        ClaudeResolution::Ready(Box::new(ReadyClaude {
+            provider: provider.with_memory(memory),
+            models,
+            secrets,
+        }))
+    }
+
+    /// The chat's in-memory estimate and seal state.
+    pub(crate) fn chat_state(&self, session: SessionId) -> Arc<ExternalChatState> {
+        Arc::clone(lock(&self.chats).entry(session).or_default())
+    }
+
+    /// The provider's concurrency permit, sized by the current settings. A
+    /// new size takes effect for later routes; requests already admitted
+    /// keep the old semaphore.
+    fn permit(&self, size: u32) -> Arc<Semaphore> {
+        let mut permits = lock(&self.permits);
+        match &permits.semaphore {
+            Some(semaphore) if permits.size == size => Arc::clone(semaphore),
+            _ => {
+                let semaphore = Arc::new(Semaphore::new(size as usize));
+                *permits = Permits {
+                    size,
+                    semaphore: Some(Arc::clone(&semaphore)),
+                };
+                semaphore
+            }
+        }
+    }
+
+    /// A chat's route to one of its Claude models.
+    pub(crate) fn route(
+        &self,
+        session: SessionId,
+        resolution: &ClaudeResolution,
+        model: &ClaudeModel,
+        preferences: &ChatModelPreferences,
+        settings: &ProvidersSettings,
+    ) -> Routing {
+        let ClaudeResolution::Ready(ready) = resolution else {
+            return Routing::Blocked(
+                resolution
+                    .unavailable(&model.row.id)
+                    .unwrap_or_else(|| "provider_unavailable: claude".into()),
+            );
+        };
+        let ceiling = model.ceiling(preferences);
+        let Some(policy) = model.policy(ceiling) else {
+            return Routing::Blocked(format!(
+                "the {ceiling}-token context ceiling cannot hold a Claude request"
+            ));
+        };
+        let settings = &settings.claude;
+        let state = self.chat_state(session);
+        let external = model.external();
+        let anthropic = AnthropicSettings {
+            effort: model.effort(preferences),
+            effort_knob: model.knobs.effort.as_ref().map(|(knob, _)| knob.clone()),
+            display: match settings.thinking_display {
+                ThinkingDisplaySetting::Summarized => ThinkingDisplay::Summarized,
+                ThinkingDisplaySetting::Omitted => ThinkingDisplay::Omitted,
+            },
+            cache: model.knobs.prompt_caching.then(|| {
+                model.knobs.cache_ttl.unwrap_or(match settings.cache_ttl {
+                    CacheTtlSetting::FiveMinutes => CacheTtl::FiveMinutes,
+                    CacheTtlSetting::OneHour => CacheTtl::OneHour,
+                })
+            }),
+            max_output_tokens: model.knobs.max_output_tokens.map(|(tokens, _)| tokens),
+            api_window: Some(model.api_window),
+            id: Some(model.row.id.clone()),
+            seals: Some(Arc::clone(state.seals())),
+            ..AnthropicSettings::new(external.wire_model.clone(), model.traits.clone())
+        };
+        Routing::Ready(Box::new(InferenceRoute {
+            provider: ModelProvider::from(ready.provider.with_settings(anthropic)),
+            estimator: Some(Arc::new(ExternalEstimator::new(
+                model.row.id.clone(),
+                TokenCounter::ClaudeEstimate,
+                state,
+            ))),
+            permit: self.permit(settings.max_concurrent_requests),
+            gate: None,
+            reasoning: None,
+            context_tokens: None,
+            policy: Some(policy),
+            revoked: Cancellation::new(),
+            assignment: Box::new(()),
+        }))
+    }
+}
+
+fn not_configured(
+    settings: &ClaudeProviderSettings,
+    code: &'static str,
+    text: &str,
+) -> ClaudeResolution {
+    if settings.enabled == ProviderEnabled::Auto {
+        ClaudeResolution::Disabled
+    } else {
+        ClaudeResolution::Unavailable {
+            code,
+            text: text.to_owned(),
+        }
+    }
+}
+
+fn claude_model(
+    config: &ClaudeConfig,
+    model: ResolvedClaudeModel,
+    settings: &ClaudeProviderSettings,
+    billing: Billing,
+    host: &str,
+) -> ClaudeModel {
+    let honor = settings.honor_claude_code_env;
+    let traits = ModelTraits::from_table(&model);
+    let limits = models::limits(&model);
+    let knobs = knobs::knobs(&config.env, &model, honor);
+    let choices = windows::context_choices(
+        &model,
+        &config.env,
+        &config.settings,
+        honor,
+        settings.default_context,
+        MINIMUM_CONTEXT_CEILING,
+    );
+    let largest = choices
+        .choices
+        .last()
+        .copied()
+        .unwrap_or(UNKNOWN_API_WINDOW);
+    let api_window = match models::api_window(&model) {
+        ApiWindow::Known(window) => window,
+        ApiWindow::Unknown => largest.max(UNKNOWN_API_WINDOW),
+    };
+    let wire = model.id.clone();
+    let label = if model.one_m && api_window == models::ONE_MILLION {
+        format!("{wire}{}", models::ONE_M_SUFFIX)
+    } else {
+        wire.clone()
+    };
+    let name = display_name(&wire);
+    let reason = context_reason(&name, &choices);
+    let output = knobs::output_limit(&limits, &knobs);
+    let efforts = limits
+        .efforts
+        .iter()
+        .map(|effort| EffortOption {
+            id: (*effort).to_owned(),
+            label: (*effort).to_owned(),
+            description: String::new(),
+        })
+        .collect();
+    let row = ChatModel {
+        id: format!("{CLAUDE_PREFIX}{label}"),
+        name,
+        provider: ExternalProviderId::Claude.label().into(),
+        thinking_levels: Vec::new(),
+        context_tokens: largest,
+        output_tokens: u32::try_from(output).unwrap_or(u32::MAX),
+        images: traits.images,
+        display_id: Some(label),
+        context: Some(ModelContext {
+            choices: choices.choices.clone(),
+            default: choices.default,
+            reason,
+        }),
+        external: Some(ExternalModelInfo {
+            provider_id: ExternalProviderId::Claude,
+            wire_model: wire,
+            api_window,
+            efforts,
+            default_effort: knobs::default_effort(&limits, &knobs).map(str::to_owned),
+            image_tier: traits.images.then_some(traits.image_tier),
+            billing,
+            endpoint_label: host.to_owned(),
+            via: None,
+            untested: false,
+        }),
+    };
+    ClaudeModel {
+        row,
+        traits,
+        knobs,
+        api_window,
+    }
+}
+
+/// `Claude Opus 5.5` for `claude-opus-5-5`, ignoring a date suffix; any
+/// other id as it is.
+fn display_name(id: &str) -> String {
+    let Some(rest) = id.strip_prefix("claude-") else {
+        return id.to_owned();
+    };
+    let mut parts = rest.split('-');
+    let Some(family) = parts
+        .next()
+        .filter(|family| !family.is_empty() && family.chars().all(|c| c.is_ascii_lowercase()))
+    else {
+        return id.to_owned();
+    };
+    let version: Vec<&str> = parts.filter(|part| part.len() < 8).collect();
+    if version.is_empty()
+        || !version
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_digit()))
+    {
+        return id.to_owned();
+    }
+    let mut family_name = family.to_owned();
+    family_name[..1].make_ascii_uppercase();
+    format!("Claude {family_name} {}", version.join("."))
+}
+
+fn context_reason(name: &str, choices: &windows::ContextChoices) -> String {
+    let largest = choices.choices.last().copied().unwrap_or_default();
+    let mut reason = match choices.source {
+        ContextDefaultSource::Window => format!("{name} has a {} context window.", short(largest)),
+        ContextDefaultSource::SpendDefault => format!(
+            "{name} supports {}. {} is Quip's default for it.",
+            short(largest),
+            short(choices.default)
+        ),
+        ContextDefaultSource::QuipSetting => {
+            "[providers.claude] default_context sets the default.".into()
+        }
+        ContextDefaultSource::AutoCompactEnv(_) => {
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW sets the default.".into()
+        }
+        ContextDefaultSource::AutoCompactSetting(_) => {
+            "Claude Code's autoCompactWindow sets the default.".into()
+        }
+    };
+    if choices.capped_by_disable_1m {
+        reason.push_str(" CLAUDE_CODE_DISABLE_1M_CONTEXT caps it at 200K.");
+    }
+    reason
+}
+
+fn short(tokens: u64) -> String {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
+        format!("{}M", tokens / 1_000_000)
+    } else {
+        format!("{}K", tokens / 1_000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_external_config::RootedFs;
+
+    /// Every listed model with Claude Code's settings empty and `env`.
+    fn listed(env: &[(&str, &str)], settings: &ClaudeProviderSettings) -> Vec<ClaudeModel> {
+        let root = tempfile::tempdir().unwrap();
+        let fs = RootedFs::new(root.path()).unwrap();
+        let view = EnvView::from_vars(env.iter().copied());
+        let config = ClaudeConfig::load(
+            &fs,
+            std::path::Path::new("/home/.claude"),
+            Platform::current(),
+            &view,
+        );
+        models::fallback_listing(&config.env, &config.settings, &settings.models)
+            .into_iter()
+            .map(|model| claude_model(&config, model, settings, Billing::Unknown, "gateway.test"))
+            .collect()
+    }
+
+    #[test]
+    fn every_claude_row_pairs_its_limits_with_one_source_each() {
+        let settings = ClaudeProviderSettings {
+            models: vec!["claude-opus-4-6[1m]".into(), "claude-haiku-4-5".into()],
+            ..ClaudeProviderSettings::default()
+        };
+        let rows = listed(&[("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "64000")], &settings);
+        assert!(rows.len() >= 4, "{}", rows.len());
+        for model in &rows {
+            let row = &model.row;
+            let context = row.context.as_ref().unwrap();
+            let external = row.external.as_ref().unwrap();
+            assert!(row.id.starts_with(CLAUDE_PREFIX), "{}", row.id);
+            assert_eq!(row.provider, "Claude");
+            assert!(row.thinking_levels.is_empty());
+            assert_eq!(
+                Some(row.context_tokens),
+                context.choices.last().copied(),
+                "{}",
+                row.id
+            );
+            assert!(context.choices.contains(&context.default), "{}", row.id);
+            assert!(context.choices.is_sorted());
+            assert!(row.context_tokens <= external.api_window, "{}", row.id);
+            assert_eq!(
+                u64::from(row.output_tokens),
+                model.traits.max_output.min(64_000),
+                "{}",
+                row.id
+            );
+            assert_eq!(row.images, external.image_tier.is_some(), "{}", row.id);
+            assert_eq!(external.endpoint_label, "gateway.test");
+            assert_eq!(
+                row.display_id.as_deref(),
+                row.id.strip_prefix(CLAUDE_PREFIX)
+            );
+            if let Some(default) = &external.default_effort {
+                assert!(external.offers_effort(default), "{}", row.id);
+            }
+        }
+        let opus = rows
+            .iter()
+            .find(|model| model.row.id == "claude/claude-opus-5-5")
+            .expect("the opus alias lists Opus 5.5");
+        let context = opus.row.context.as_ref().unwrap();
+        assert_eq!(context.choices, [200_000, 400_000, 1_000_000]);
+        assert_eq!(context.default, 400_000);
+        assert_eq!(opus.row.name, "Claude Opus 5.5");
+        let one_m = rows
+            .iter()
+            .find(|model| model.row.id == "claude/claude-opus-4-6[1m]")
+            .expect("a [1m] extra lists with its suffix");
+        assert_eq!(one_m.external().wire_model, "claude-opus-4-6");
+        assert_eq!(one_m.row.context_tokens, 1_000_000);
+    }
+
+    #[test]
+    fn a_claude_target_fits_below_the_cli_threshold_with_claude_counts() {
+        let rows = listed(&[], &ClaudeProviderSettings::default());
+        let opus = rows
+            .iter()
+            .find(|model| model.row.id == "claude/claude-opus-5-5")
+            .unwrap();
+        assert_eq!(opus.policy(400_000).unwrap().trigger_tokens(), 367_000);
+        let system = SystemState {
+            content: "You are Quip.".into(),
+            sections: Vec::new(),
+            tools: Vec::new(),
+        };
+        let target = opus.target_capacity(400_000, &system).unwrap();
+        assert_eq!(target.limit_tokens, 367_000);
+        assert_eq!(target.first_turn_tokens, FIRST_TURN_TOKENS);
+        assert_eq!(target.counter, TokenCounter::ClaudeEstimate);
+        assert_eq!(
+            target.image_tier,
+            Some(quip_types::ImageTier::AnthropicHighRes)
+        );
+        assert_eq!(target.source, CapacitySource::ChatCeiling);
+        assert_eq!(target.item_cap, None);
+        assert_eq!(
+            target.overhead_tokens,
+            quip_agent::compaction::FixedContextCosts::from_system_counted(
+                &system,
+                TokenCounter::ClaudeEstimate
+            )
+            .total()
+        );
+    }
+
+    fn snapshot(home: &std::path::Path, base: &str) -> Vec<(OsString, OsString)> {
+        [
+            ("HOME", home.to_str().unwrap()),
+            ("ANTHROPIC_BASE_URL", base),
+            ("ANTHROPIC_AUTH_TOKEN", "quip-sentinel-snapshot-token-0001"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect()
+    }
+
+    fn endpoint(resolution: &ClaudeResolution) -> String {
+        let ClaudeResolution::Ready(ready) = resolution else {
+            panic!("expected a usable Claude endpoint");
+        };
+        ready.provider.endpoint_key().as_str().to_owned()
+    }
+
+    #[test]
+    fn a_refreshed_snapshot_resolves_again_and_the_same_one_is_reused() {
+        let home = tempfile::tempdir().unwrap();
+        let providers = ExternalProviders::default();
+        let mut settings = ProvidersSettings::default();
+        settings.claude.enabled = ProviderEnabled::On;
+        let cwd = PathBuf::from("/project");
+        let first_id = EnvironmentId::new();
+        let first = ChatEnvironment::stored(
+            first_id,
+            cwd.clone(),
+            snapshot(home.path(), "http://127.0.0.1:1"),
+        );
+        let resolved = providers.claude(&first, &settings, 0);
+        assert!(Arc::ptr_eq(
+            &resolved,
+            &providers.claude(&first, &settings, 0)
+        ));
+        assert_eq!(resolved.secrets().len(), 1);
+        // A refreshed snapshot has a new id, which resolves with its own
+        // variables at once.
+        let refreshed = ChatEnvironment::stored(
+            EnvironmentId::new(),
+            cwd.clone(),
+            snapshot(home.path(), "http://127.0.0.1:2"),
+        );
+        let again = providers.claude(&refreshed, &settings, 0);
+        assert_ne!(endpoint(&resolved), endpoint(&again));
+        // Another directory resolves on its own; a new settings generation
+        // resolves again.
+        let elsewhere = ChatEnvironment::stored(
+            first_id,
+            PathBuf::from("/elsewhere"),
+            snapshot(home.path(), "http://127.0.0.1:1"),
+        );
+        assert!(!Arc::ptr_eq(
+            &resolved,
+            &providers.claude(&elsewhere, &settings, 0)
+        ));
+        assert!(!Arc::ptr_eq(
+            &resolved,
+            &providers.claude(&first, &settings, 1)
+        ));
+        // Off lists nothing and needs no resolution.
+        settings.claude.enabled = ProviderEnabled::Off;
+        assert!(matches!(
+            *providers.claude(&first, &settings, 2),
+            ClaudeResolution::Disabled
+        ));
+    }
+
+    #[test]
+    fn claude_ids_get_readable_names() {
+        assert_eq!(display_name("claude-opus-5-5"), "Claude Opus 5.5");
+        assert_eq!(
+            display_name("claude-haiku-4-5-20251001"),
+            "Claude Haiku 4.5"
+        );
+        assert_eq!(display_name("claude-fable-5"), "Claude Fable 5");
+        assert_eq!(
+            display_name("us.anthropic.claude-sonnet-4-6-v1:0"),
+            "us.anthropic.claude-sonnet-4-6-v1:0"
+        );
+        assert_eq!(display_name("claude-custom"), "claude-custom");
+    }
+}

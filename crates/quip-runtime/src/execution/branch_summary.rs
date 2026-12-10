@@ -335,7 +335,12 @@ impl Supervisor {
         let options = self.config.request_options.clone();
         let mut policy = self.config.policy;
         policy.replay_thinking = options.replay_thinking;
-        let inference = self.chat_inference(&journal);
+        // A Claude chat summarizes on its Claude model, with that route's
+        // policy and estimator.
+        let external = self
+            .external_chat(&journal, session, ephemeral.as_deref())
+            .await;
+        let inference = self.chat_inference(&journal).with_external(external);
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();

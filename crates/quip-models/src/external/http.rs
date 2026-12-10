@@ -21,7 +21,8 @@
 //!   total limit. Dropping a response closes its connection.
 //! - **Credentials.** Credential headers are marked sensitive. A credential
 //!   leaves its `Secret` only here, in one private function, on its way into
-//!   a header or a [`Scrubber`].
+//!   a header, a [`Scrubber`] or the chat's redactor
+//!   ([`HttpPlan::redaction_values`]).
 //! - **Error bodies** are read up to 64 KiB. Messages built from them are
 //!   scrubbed and cut to 500 characters, and provider codes to 64.
 //! - **Response headers** are read only for `retry-after`, `x-should-retry`,
@@ -146,6 +147,8 @@ struct SecretHeader {
     prefix: &'static str,
     /// Where the value came from, for a refusal.
     source: String,
+    /// The variable that set it, which names it in redacted output.
+    variable: &'static str,
     credential: bool,
 }
 
@@ -204,6 +207,7 @@ impl HttpPlan {
             value,
             prefix,
             source: origin.label(),
+            variable: origin.variable,
             credential: true,
         };
         if let Some(bearer) = auth.bearer {
@@ -225,6 +229,7 @@ impl HttpPlan {
                     value: header.value,
                     prefix: "",
                     source: "ANTHROPIC_CUSTOM_HEADERS".to_owned(),
+                    variable: "ANTHROPIC_CUSTOM_HEADERS",
                     credential: false,
                 }),
                 Err(_) => invalid.push(header.value),
@@ -309,6 +314,17 @@ impl HttpPlan {
             scrubber.add(reveal(secret));
         }
         scrubber
+    }
+
+    /// Each credential and custom header value the plan sends, with the
+    /// variable that set it, for the chat's `SecretRedactor`, which keeps
+    /// them out of tool and shell output (EP §10.3). With
+    /// [`Self::scrubber`], the only way a value leaves the plan.
+    pub fn redaction_values(&self) -> Vec<(&'static str, String)> {
+        self.headers
+            .iter()
+            .map(|header| (header.variable, reveal(&header.value).to_owned()))
+            .collect()
     }
 
     /// Runs the destination guards over every secret header value.

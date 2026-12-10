@@ -51,6 +51,7 @@ pub struct HotSettings {
     pub stamp: Option<SettingsStamp>,
     pub custom_system_prompt: String,
     pub skills: SkillPreferences,
+    pub providers: super::ProvidersSettings,
 }
 
 pub struct LiveSettings {
@@ -83,6 +84,7 @@ impl LiveSettings {
             stamp: structural.clone(),
             custom_system_prompt: effective.system_prompt,
             skills: effective.skills,
+            providers: effective.providers,
         };
         Self {
             store,
@@ -148,12 +150,14 @@ impl LiveState {
             }
             let settings = &snapshot.settings;
             let changed = settings.system_prompt != self.current.custom_system_prompt
-                || settings.skills != self.current.skills;
+                || settings.skills != self.current.skills
+                || settings.providers != self.current.providers;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
                 custom_system_prompt: settings.system_prompt.clone(),
                 skills: settings.skills.clone(),
+                providers: settings.providers.clone(),
             });
             self.seen = Some(snapshot.stamp.clone());
         }
