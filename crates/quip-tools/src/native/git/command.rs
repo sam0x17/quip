@@ -417,6 +417,7 @@ impl Git {
             self.cancellation.clone(),
             timeout,
             false,
+            None,
         )
         .await
     }

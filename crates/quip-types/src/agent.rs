@@ -780,6 +780,10 @@ pub struct MailDeferral {
     pub senders: Vec<String>,
 }
 
+/// What a `bash` call that detached into a background job tells its model.
+pub const JOB_DETACHED_NOTE: &str =
+    "Still running in the background. Its exit will be delivered to you automatically.";
+
 /// A tool process that keeps running in the background.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {

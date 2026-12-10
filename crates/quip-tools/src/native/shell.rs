@@ -1,7 +1,10 @@
 use super::shell_guard::ShellGuard;
-use super::{Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled};
+use super::{
+    Cancellation, DisplayMode, JobFuture, OutputCapture, ProcessObserver, ToolContext,
+    check_cancelled,
+};
 use crate::{BashArgs, ToolError, ToolResult};
-use quip_types::{ContentBlock, ProcessIdentity};
+use quip_types::{BlobRef, ContentBlock, ProcessIdentity};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde_json::json;
 use std::{
@@ -245,7 +248,13 @@ enum Stop {
     OutputLimit,
     BindFailed,
     CaptureFailed,
+    /// The runtime wants the call's turn back; the command may detach.
+    Detach,
 }
+
+/// The most output a detached call shows of what its command printed so
+/// far, and the most a job's exit report quotes, in bytes.
+const JOB_TAIL_BYTES: usize = 2 * 1024;
 
 pub(crate) async fn bash(
     args: BashArgs,
@@ -266,15 +275,20 @@ pub(crate) async fn bash(
         ));
     }
     let frame = super::encode_exec_gate(&context.shell, &args.command, guarded)?;
-    execute_gated(frame, context, cancellation, timeout, guarded).await
+    // The user's own shell commands never detach.
+    let detachable = (!guarded).then_some(args.command.as_str());
+    execute_gated(frame, context, cancellation, timeout, guarded, detachable).await
 }
 
+/// Run a gated command. With `detachable`, the command's text, a call that
+/// runs long may detach into a background job of `context.jobs`.
 pub(super) async fn execute_gated(
     gate_payload: Vec<u8>,
     context: &ToolContext,
     cancellation: Cancellation,
     timeout: Duration,
     guarded: bool,
+    detachable: Option<&str>,
 ) -> Result<ToolResult, ToolError> {
     check_cancelled(&cancellation)?;
     let started = Instant::now();
@@ -288,7 +302,7 @@ pub(super) async fn execute_gated(
             "execution helper must be an existing absolute executable path".into(),
         ));
     }
-    let mut capture = OutputCapture::new(context, DisplayMode::Tail)?;
+    let capture = OutputCapture::new(context, DisplayMode::Tail)?;
     let guard = if guarded {
         Some(ShellGuard::start(&context.exec_helper, &cancellation, deadline).await?)
     } else {
@@ -321,7 +335,7 @@ pub(super) async fn execute_gated(
         ChildStdin::from_std(gate)
             .map_err(|_| ToolError::Uncertain("could not register execution gate stdin".into()))?,
     );
-    let mut stdout = ChildStdout::from_std(
+    let stdout = ChildStdout::from_std(
         process
             .child
             .stdout
@@ -329,7 +343,7 @@ pub(super) async fn execute_gated(
             .ok_or_else(|| ToolError::Uncertain("spawned shell has no stdout pipe".into()))?,
     )
     .map_err(|_| ToolError::Uncertain("could not register shell stdout".into()))?;
-    let mut stderr = ChildStderr::from_std(
+    let stderr = ChildStderr::from_std(
         process
             .child
             .stderr
@@ -338,8 +352,10 @@ pub(super) async fn execute_gated(
     )
     .map_err(|_| ToolError::Uncertain("could not register shell stderr".into()))?;
 
+    let mut recorded = None;
     let mut stop = match process_identity(process.pid, process.group()) {
         Ok(identity) => {
+            recorded = Some(identity.clone());
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Stop::Cancelled,
@@ -394,103 +410,72 @@ pub(super) async fn execute_gated(
         // stays in OwnedProcess until its Drop/cleanup has stopped the helper.
         drop(process.gate.take());
     }
-    let mut stdout_open = true;
-    let mut stderr_open = true;
-    let mut shell_exited = false;
-    let mut output_complete = true;
-    let mut stdout_chunk = [0_u8; 8192];
-    let mut stderr_chunk = [0_u8; 8192];
-    let mut poll = interval(POLL_INTERVAL);
+    let mut running = Running {
+        process,
+        stdout,
+        stderr,
+        capture,
+        stdout_open: true,
+        stderr_open: true,
+        shell_exited: false,
+    };
+    let host = detachable.and(context.jobs.clone());
     if stop == Stop::Finished {
+        let mut wanted: Option<JobFuture<'_, ()>> = host.as_ref().map(|host| {
+            let after = started + host.detach_after();
+            Box::pin(async move {
+                sleep_until(after).await;
+                host.wanted().await;
+            }) as JobFuture<'_, ()>
+        });
         loop {
-            if shell_exited && !stdout_open && !stderr_open {
+            stop = running
+                .pump(
+                    &cancellation,
+                    deadline,
+                    Some(&*context.process_observer),
+                    wanted.as_mut(),
+                )
+                .await;
+            if stop != Stop::Detach {
                 break;
             }
-            tokio::select! {
-                _ = cancellation.cancelled() => { stop = Stop::Cancelled; break; }
-                _ = sleep_until(deadline) => { stop = Stop::TimedOut; break; }
-                _ = poll.tick() => {
-                    match process.exited() {
-                        Ok(exited) => shell_exited |= exited,
-                        Err(_) => { stop = Stop::CaptureFailed; break; }
-                    }
-                }
-                read = stdout.read(&mut stdout_chunk), if stdout_open => {
-                    match read {
-                        Ok(0) => stdout_open = false,
-                        Ok(length) => match capture_shell_output(&mut capture, context, &stdout_chunk[..length]) {
-                            Ok(true) => {},
-                            Ok(false) => { stop = Stop::OutputLimit; break; },
-                            Err(_) => { stop = Stop::CaptureFailed; break; }
-                        },
-                        Err(_) => { stop = Stop::CaptureFailed; break; }
-                    }
-                }
-                read = stderr.read(&mut stderr_chunk), if stderr_open => {
-                    match read {
-                        Ok(0) => stderr_open = false,
-                        Ok(length) => match capture_shell_output(&mut capture, context, &stderr_chunk[..length]) {
-                            Ok(true) => {},
-                            Ok(false) => { stop = Stop::OutputLimit; break; },
-                            Err(_) => { stop = Stop::CaptureFailed; break; }
-                        },
-                        Err(_) => { stop = Stop::CaptureFailed; break; }
-                    }
-                }
+            wanted = None;
+            let (Some(host), Some(command), Some(identity)) =
+                (host.as_ref(), detachable, recorded.clone())
+            else {
+                return Err(ToolError::Uncertain(
+                    "a command without a job host asked to detach".into(),
+                ));
+            };
+            let output_so_far = running.capture.tail(JOB_TAIL_BYTES);
+            let pid = identity.pid;
+            let job = BackgroundJob {
+                running,
+                identity,
+                command: command.into(),
+                deadline,
+                timeout,
+            };
+            match host.adopt(job).await {
+                Ok(job) => return Ok(detached(job, pid, output_so_far, started)),
+                // Over a limit, the command finishes in the foreground.
+                Err(job) => running = job.running,
             }
         }
     }
 
-    // Keep the unreaped group leader reserved until every signal is sent.
-    let cleanup = process.kill_group(stop != Stop::Finished);
-    // A redirected background job can retain no pipe and outlive the leader.
-    // Cleaning it up is an interrupted effect, even if the leader exited zero.
-    let background_interrupted = stop == Stop::Finished
-        && cleanup
-            .as_ref()
-            .is_ok_and(|report| report.background_interrupted);
-    let group_inspection_failed = cleanup
-        .as_ref()
-        .is_ok_and(|report| report.inspection_failed);
-    let cleanup_failed = cleanup.is_err();
-    if cleanup_failed && !process.reaped {
-        let _ = process.child.kill();
-    }
-    let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
-    // Pipes that stay open past the drain deadline mean a process outside
-    // the stopped group may still hold them.
-    let mut drained = true;
-    while stdout_open || stderr_open {
-        tokio::select! {
-            _ = sleep_until(drain_deadline) => { drained = false; break; }
-            read = drain_one(&mut stdout, &mut stdout_chunk), if stdout_open => {
-                match read {
-                    Ok(0) => stdout_open = false,
-                    Ok(length) => {
-                        if capture.push(&stdout_chunk[..length]).is_err() { drained = false; break; }
-                    }
-                    Err(_) => { drained = false; stdout_open = false; }
-                }
-            }
-            read = drain_one(&mut stderr, &mut stderr_chunk), if stderr_open => {
-                match read {
-                    Ok(0) => stderr_open = false,
-                    Ok(length) => {
-                        if capture.push(&stderr_chunk[..length]).is_err() { drained = false; break; }
-                    }
-                    Err(_) => { drained = false; stderr_open = false; }
-                }
-            }
-        }
-    }
-    output_complete &= drained;
-    let status = process
-        .reap()
-        .map_err(|_| ToolError::Uncertain("could not reap the shell process".into()))?;
-    let exit_code = status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    output_complete &= !capture.is_limited() && stop != Stop::CaptureFailed;
+    let Settled {
+        status,
+        capture,
+        shell_exited,
+        cleanup_failed,
+        background_interrupted,
+        group_inspection_failed,
+        drained,
+        output_complete,
+    } = running.settle(stop).await?;
+    let exit_code = exit_code(status);
     // Quip chose to stop a command at its timeout or output limit. Forced
     // cleanup succeeds only after two equal snapshots show the leader exited
     // and no member runnable, and the group signal also reaches members no
@@ -539,13 +524,13 @@ pub(super) async fn execute_gated(
         Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and its process group was stopped; captured bytes are available. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.".to_owned()),
         Stop::OutputLimit => Some("Command stopped at its output capture limit; captured bytes are available, and external effects may require reconciliation.".to_owned()),
         Stop::BindFailed => Some("The spawned process identity could not be recorded; its group was stopped before releasing the command.".to_owned()),
-        Stop::CaptureFailed => Some("Shell output capture failed; external effects require reconciliation.".to_owned()),
+        Stop::CaptureFailed | Stop::Detach => Some("Shell output capture failed; external effects require reconciliation.".to_owned()),
     };
     if let Some(note) = note {
         result.content.push(ContentBlock::text(note));
     }
     if cleanup_failed {
-        result.content.push(ContentBlock::text("The process group could not be fully signaled; inspect the recorded process identity before continuing."));
+        result.content.push(ContentBlock::text(CLEANUP_FAILED));
     }
     if background_interrupted {
         result.content.push(ContentBlock::text("Background work remained after the shell exited. Its owned process group was stopped; inspect partial effects before continuing."));
@@ -561,14 +546,309 @@ pub(super) async fn execute_gated(
     Ok(result)
 }
 
-fn capture_shell_output(
-    capture: &mut OutputCapture,
-    context: &ToolContext,
-    bytes: &[u8],
-) -> Result<bool, ToolError> {
-    let keep_going = capture.push(bytes)?;
-    context.process_observer.output(bytes);
-    Ok(keep_going)
+const CLEANUP_FAILED: &str = "The process group could not be fully signaled; inspect the recorded process identity before continuing.";
+
+fn exit_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+/// The provisional result of a call whose command detached into `job`.
+fn detached(job: String, pid: u32, output_so_far: String, started: Instant) -> ToolResult {
+    let shown = json!({
+        "status": "detached",
+        "job": job,
+        "pid": pid,
+        "output_so_far": output_so_far,
+        "note": quip_types::JOB_DETACHED_NOTE,
+    });
+    let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
+    let mut structured_content = shown;
+    structured_content["outcome_unknown"] = false.into();
+    structured_content["wall_time_seconds"] = started.elapsed().as_secs_f64().into();
+    ToolResult {
+        content: vec![ContentBlock::text(text)],
+        is_error: false,
+        full_output: None,
+        structured_content,
+    }
+}
+
+/// A released command: its process, its pipes and the output so far.
+struct Running {
+    process: OwnedProcess,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    capture: OutputCapture,
+    stdout_open: bool,
+    stderr_open: bool,
+    shell_exited: bool,
+}
+
+/// What stopping a command observed.
+struct Settled {
+    status: ExitStatus,
+    capture: OutputCapture,
+    shell_exited: bool,
+    cleanup_failed: bool,
+    background_interrupted: bool,
+    group_inspection_failed: bool,
+    drained: bool,
+    output_complete: bool,
+}
+
+impl Running {
+    /// Capture output until the command finishes, `stop_token` is cancelled,
+    /// the deadline passes, capture fails or reaches its limit, or `detach`
+    /// resolves.
+    async fn pump(
+        &mut self,
+        stop_token: &Cancellation,
+        deadline: Instant,
+        observer: Option<&dyn ProcessObserver>,
+        mut detach: Option<&mut JobFuture<'_, ()>>,
+    ) -> Stop {
+        let mut stdout_chunk = [0_u8; 8192];
+        let mut stderr_chunk = [0_u8; 8192];
+        let mut poll = interval(POLL_INTERVAL);
+        loop {
+            if self.shell_exited && !self.stdout_open && !self.stderr_open {
+                return Stop::Finished;
+            }
+            let detach_wait = async {
+                match detach.as_deref_mut() {
+                    Some(wanted) => wanted.await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = stop_token.cancelled() => return Stop::Cancelled,
+                _ = sleep_until(deadline) => return Stop::TimedOut,
+                _ = detach_wait => return Stop::Detach,
+                _ = poll.tick() => {
+                    match self.process.exited() {
+                        Ok(exited) => self.shell_exited |= exited,
+                        Err(_) => return Stop::CaptureFailed,
+                    }
+                }
+                read = self.stdout.read(&mut stdout_chunk), if self.stdout_open => {
+                    match read {
+                        Ok(0) => self.stdout_open = false,
+                        Ok(length) => if let Some(stop) = self.captured(&stdout_chunk[..length], observer) {
+                            return stop;
+                        },
+                        Err(_) => return Stop::CaptureFailed,
+                    }
+                }
+                read = self.stderr.read(&mut stderr_chunk), if self.stderr_open => {
+                    match read {
+                        Ok(0) => self.stderr_open = false,
+                        Ok(length) => if let Some(stop) = self.captured(&stderr_chunk[..length], observer) {
+                            return stop;
+                        },
+                        Err(_) => return Stop::CaptureFailed,
+                    }
+                }
+            }
+        }
+    }
+
+    fn captured(&mut self, bytes: &[u8], observer: Option<&dyn ProcessObserver>) -> Option<Stop> {
+        match self.capture.push(bytes) {
+            Ok(keep_going) => {
+                if let Some(observer) = observer {
+                    observer.output(bytes);
+                }
+                (!keep_going).then_some(Stop::OutputLimit)
+            }
+            Err(_) => Some(Stop::CaptureFailed),
+        }
+    }
+
+    /// Stop the process group unless the command finished, drain the pipes
+    /// briefly and reap the shell. Cleanup can block this thread for about
+    /// two seconds.
+    async fn settle(mut self, stop: Stop) -> Result<Settled, ToolError> {
+        // Keep the unreaped group leader reserved until every signal is sent.
+        let cleanup = self.process.kill_group(stop != Stop::Finished);
+        // A redirected background job can retain no pipe and outlive the leader.
+        // Cleaning it up is an interrupted effect, even if the leader exited zero.
+        let background_interrupted = stop == Stop::Finished
+            && cleanup
+                .as_ref()
+                .is_ok_and(|report| report.background_interrupted);
+        let group_inspection_failed = cleanup
+            .as_ref()
+            .is_ok_and(|report| report.inspection_failed);
+        let cleanup_failed = cleanup.is_err();
+        if cleanup_failed && !self.process.reaped {
+            let _ = self.process.child.kill();
+        }
+        let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
+        let mut stdout_chunk = [0_u8; 8192];
+        let mut stderr_chunk = [0_u8; 8192];
+        // Pipes that stay open past the drain deadline mean a process outside
+        // the stopped group may still hold them.
+        let mut drained = true;
+        while self.stdout_open || self.stderr_open {
+            tokio::select! {
+                _ = sleep_until(drain_deadline) => { drained = false; break; }
+                read = drain_one(&mut self.stdout, &mut stdout_chunk), if self.stdout_open => {
+                    match read {
+                        Ok(0) => self.stdout_open = false,
+                        Ok(length) => {
+                            if self.capture.push(&stdout_chunk[..length]).is_err() { drained = false; break; }
+                        }
+                        Err(_) => { drained = false; self.stdout_open = false; }
+                    }
+                }
+                read = drain_one(&mut self.stderr, &mut stderr_chunk), if self.stderr_open => {
+                    match read {
+                        Ok(0) => self.stderr_open = false,
+                        Ok(length) => {
+                            if self.capture.push(&stderr_chunk[..length]).is_err() { drained = false; break; }
+                        }
+                        Err(_) => { drained = false; self.stderr_open = false; }
+                    }
+                }
+            }
+        }
+        let status = self
+            .process
+            .reap()
+            .map_err(|_| ToolError::Uncertain("could not reap the shell process".into()))?;
+        let output_complete = drained && !self.capture.is_limited() && stop != Stop::CaptureFailed;
+        Ok(Settled {
+            status,
+            capture: self.capture,
+            shell_exited: self.shell_exited,
+            cleanup_failed,
+            background_interrupted,
+            group_inspection_failed,
+            drained,
+            output_complete,
+        })
+    }
+}
+
+/// A `bash` command that keeps running after its call settled. Dropping it
+/// stops its process group, as dropping a running call does.
+pub struct BackgroundJob {
+    running: Running,
+    identity: ProcessIdentity,
+    command: String,
+    deadline: Instant,
+    timeout: Duration,
+}
+
+/// How a background job ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobEnd {
+    /// The shell's exit code, or 128 plus the signal that ended it; `None`
+    /// when it could not be observed.
+    pub exit_code: Option<i32>,
+    /// The call's timeout stopped it.
+    pub timed_out: bool,
+    /// It was killed on request.
+    pub killed: bool,
+    /// The newest output, at most 2 KiB.
+    pub tail: String,
+    /// Every captured byte, when the tail leaves some out.
+    pub output: Option<BlobRef>,
+    /// What the stop could not verify or keep, for the reader.
+    pub notes: Vec<String>,
+}
+
+impl BackgroundJob {
+    /// The process identity recorded when the command started.
+    pub fn identity(&self) -> &ProcessIdentity {
+        &self.identity
+    }
+
+    /// The command's text.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The call's timeout, which the job keeps.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// How long the job may still run before its timeout stops it.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Run until the command exits, its timeout or output limit stops it, or
+    /// `kill` is cancelled; then stop its process group and report. Cleanup
+    /// can block this thread for about two seconds.
+    pub async fn finish(mut self, kill: Cancellation) -> JobEnd {
+        let stop = self.running.pump(&kill, self.deadline, None, None).await;
+        let mut notes = Vec::new();
+        let (exit_code, mut capture) = match self.running.settle(stop).await {
+            Ok(settled) => {
+                if settled.cleanup_failed {
+                    notes.push(CLEANUP_FAILED.to_owned());
+                }
+                if settled.background_interrupted {
+                    notes.push("Background work remained after the shell exited; its process group was stopped.".to_owned());
+                }
+                if !settled.drained {
+                    notes.push(
+                        "A process outside the stopped group may still hold the output pipes."
+                            .to_owned(),
+                    );
+                }
+                (Some(exit_code(settled.status)), Some(settled.capture))
+            }
+            Err(error) => {
+                notes.push(error.to_string());
+                (None, None)
+            }
+        };
+        match stop {
+            Stop::OutputLimit => notes.push(
+                "The command reached its output capture limit and its process group was stopped."
+                    .to_owned(),
+            ),
+            Stop::CaptureFailed => {
+                notes.push("Output capture failed and the process group was stopped.".to_owned())
+            }
+            _ => {}
+        }
+        let tail = capture
+            .as_ref()
+            .map(|capture| capture.tail(JOB_TAIL_BYTES))
+            .unwrap_or_default();
+        let output = match capture.as_mut() {
+            Some(capture) if capture.omits(tail.len()) => match capture.store_all() {
+                Ok(reference) => Some(reference),
+                Err(_) => {
+                    notes.push("The full output could not be stored.".to_owned());
+                    None
+                }
+            },
+            _ => None,
+        };
+        JobEnd {
+            exit_code,
+            timed_out: stop == Stop::TimedOut,
+            killed: stop == Stop::Cancelled,
+            tail,
+            output,
+            notes,
+        }
+    }
+
+    /// Leave the command running without an owner, as when the daemon
+    /// stops. Its output pipes close: a command that writes again ends.
+    pub fn release(mut self) {
+        // The PID is no longer reserved for signals from this process.
+        self.running.process.reaped = true;
+        drop(self.running.process.guard.take());
+    }
 }
 
 async fn drain_one(reader: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> io::Result<usize> {

@@ -1,6 +1,6 @@
 use super::{ArtifactSink, Cancellation, ToolContext, ToolLimits};
 use crate::{ToolError, ToolResult};
-use quip_types::ContentBlock;
+use quip_types::{BlobRef, ContentBlock};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -143,6 +143,45 @@ impl OutputCapture {
     }
     pub(crate) fn is_limited(&self) -> bool {
         self.limited
+    }
+
+    /// The newest displayed output, at most `max_bytes`, starting at a
+    /// character boundary. Invalid UTF-8 is replaced.
+    pub(crate) fn tail(&self, max_bytes: usize) -> String {
+        let skip = self.display.len().saturating_sub(max_bytes);
+        let mut bytes: Vec<u8> = self.display.iter().skip(skip).copied().collect();
+        if skip > 0 {
+            let start = bytes
+                .iter()
+                .position(|byte| byte & 0xc0 != 0x80)
+                .unwrap_or(bytes.len());
+            bytes.drain(..start);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Whether `tail` showing `shown` bytes leaves captured output out.
+    pub(crate) fn omits(&self, shown: usize) -> bool {
+        self.bytes > shown as u64 || self.limited || self.utf8.invalid
+    }
+
+    /// Store every captured byte as one artifact.
+    pub(crate) fn store_all(&mut self) -> Result<BlobRef, ToolError> {
+        let reader: &mut dyn Read = match &mut self.raw {
+            CaptureBuffer::File(file) => {
+                file.rewind()?;
+                file
+            }
+            CaptureBuffer::Memory(buffer) => {
+                buffer.set_position(0);
+                buffer
+            }
+        };
+        self.artifacts.store(
+            "application/octet-stream",
+            reader,
+            self.limits.max_artifact_bytes,
+        )
     }
 
     pub(crate) fn finish(

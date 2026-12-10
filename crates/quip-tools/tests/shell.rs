@@ -914,3 +914,191 @@ async fn guarded_background_cleanup_and_bind_failure_preserve_ownership() {
     assert_eq!(result.structured_content["binding_failed"], true);
     assert!(!fixture.root.path().join("ungated").exists());
 }
+
+/// Wants every call back once it may detach, and keeps or gives back what
+/// it is offered.
+struct TestJobs {
+    after: Duration,
+    refuse: bool,
+    offered: std::sync::atomic::AtomicUsize,
+    adopted: std::sync::Mutex<Vec<quip_tools::BackgroundJob>>,
+}
+
+impl TestJobs {
+    fn new(after: Duration, refuse: bool) -> Arc<Self> {
+        Arc::new(Self {
+            after,
+            refuse,
+            offered: Default::default(),
+            adopted: Default::default(),
+        })
+    }
+
+    fn take(&self) -> quip_tools::BackgroundJob {
+        self.adopted.lock().unwrap().pop().expect("an adopted job")
+    }
+}
+
+impl quip_tools::JobHost for TestJobs {
+    fn detach_after(&self) -> Duration {
+        self.after
+    }
+
+    fn wanted(&self) -> quip_tools::JobFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn adopt(
+        &self,
+        job: quip_tools::BackgroundJob,
+    ) -> quip_tools::JobFuture<'_, Result<String, quip_tools::BackgroundJob>> {
+        Box::pin(async move {
+            self.offered.fetch_add(1, Ordering::SeqCst);
+            if self.refuse {
+                return Err(job);
+            }
+            self.adopted.lock().unwrap().push(job);
+            Ok("job-1".into())
+        })
+    }
+}
+
+fn fifo(fixture: &Fixture) -> std::path::PathBuf {
+    let path = fixture.root.path().join("gate");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_call_detaches_and_its_job_reports_the_exit() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::new(Duration::from_millis(100), false);
+    fixture.context.jobs = Some(jobs.clone());
+    let gate = fifo(&fixture);
+    let command = format!(
+        "printf 'started\\n'; read line < '{}'; printf 'done\\n'; exit 3",
+        gate.display()
+    );
+    let result = fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", text(&result));
+    let details = &result.structured_content;
+    assert_eq!(details["status"], "detached");
+    assert_eq!(details["job"], "job-1");
+    assert_eq!(details["outcome_unknown"], false);
+    assert_eq!(details["output_so_far"], "started\n");
+    assert_eq!(details["note"], quip_types::JOB_DETACHED_NOTE);
+    let pid = details["pid"].as_u64().unwrap() as u32;
+    assert!(text(&result).contains("\"status\": \"detached\""));
+
+    let job = jobs.take();
+    assert_eq!(job.identity().pid, pid);
+    assert_eq!(job.command(), command);
+    assert!(job.remaining() <= job.timeout());
+    let end = tokio::spawn(job.finish(Cancellation::new()));
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n"))
+        .await
+        .unwrap()
+        .unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), end)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit_code, Some(3));
+    assert!(!end.timed_out && !end.killed);
+    assert_eq!(end.tail, "started\ndone\n");
+    assert_eq!(end.output, None);
+    assert!(end.notes.is_empty(), "{:?}", end.notes);
+    assert_reaped(pid);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_detach_finishes_in_the_foreground() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::new(Duration::from_millis(50), true);
+    fixture.context.jobs = Some(jobs.clone());
+    let result = fixture
+        .call("bash", json!({"command": "sleep 0.4; printf 'hi\\n'"}))
+        .await
+        .unwrap();
+    assert_eq!(jobs.offered.load(Ordering::SeqCst), 1, "offered only once");
+    assert_eq!(result.structured_content["exit_code"], 0);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert_eq!(text(&result), "hi\n");
+
+    // The user's own shell never detaches.
+    let user = fixture
+        .tools
+        .user_shell("sleep 0.3".into(), &fixture.context, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(user.structured_content["exit_code"], 0);
+    assert_eq!(jobs.offered.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_keeps_its_timeout_and_can_be_killed_or_released() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::new(Duration::from_millis(50), false);
+    fixture.context.jobs = Some(jobs.clone());
+
+    // The call's timeout still stops the job: a known end.
+    let result = fixture
+        .call(
+            "bash",
+            json!({"command": "printf 'x%.0s' $(seq 1 3000); sleep 30", "timeout": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["status"], "detached");
+    let end = jobs.take().finish(Cancellation::new()).await;
+    assert!(end.timed_out && !end.killed);
+    assert_eq!(end.exit_code, Some(128 + 9));
+    assert_eq!(end.tail.len(), 2048);
+    let full = fixture.artifacts.bytes(end.output.as_ref().unwrap());
+    assert_eq!(full.len(), 3000);
+
+    // Killing it stops its whole process group.
+    fixture
+        .call("bash", json!({"command": "sleep 30 & sleep 30"}))
+        .await
+        .unwrap();
+    let job = jobs.take();
+    let identity = job.identity().clone();
+    let kill = Cancellation::new();
+    let end = tokio::spawn(job.finish(kill.clone()));
+    kill.cancel();
+    let end = end.await.unwrap();
+    assert!(end.killed && !end.timed_out);
+    assert_eq!(
+        quip_tools::process::liveness(&identity),
+        quip_tools::process::Liveness::Exited
+    );
+    assert_reaped(identity.pid);
+
+    // A released job keeps running without an owner.
+    fixture
+        .call("bash", json!({"command": "exec sleep 30"}))
+        .await
+        .unwrap();
+    let job = jobs.take();
+    let identity = job.identity().clone();
+    job.release();
+    assert_eq!(
+        quip_tools::process::liveness(&identity),
+        quip_tools::process::Liveness::Running
+    );
+    assert!(quip_tools::process::kill_group(&identity).unwrap());
+    let pid = rustix::process::Pid::from_raw(identity.pid as i32).unwrap();
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED,
+    )
+    .unwrap();
+}

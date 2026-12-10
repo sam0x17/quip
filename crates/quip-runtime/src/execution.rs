@@ -789,6 +789,7 @@ impl Supervisor {
             limits: ToolLimits::default(),
             artifacts: Arc::new(StoredArtifacts(blobs)),
             process_observer: Arc::new(UnboundProcess),
+            jobs: None,
         };
         tool_context
             .validate()

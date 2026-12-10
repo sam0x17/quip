@@ -455,6 +455,7 @@ impl Fixture {
                 limits: ToolLimits::default(),
                 artifacts: Arc::new(StoredArtifacts(blobs)),
                 process_observer: Arc::new(NoProcesses),
+                jobs: None,
             },
             policy: CompactionPolicy::mac_qwen(),
             request_options: RequestOptions::default(),
