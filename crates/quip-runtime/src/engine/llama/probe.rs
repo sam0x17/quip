@@ -125,6 +125,7 @@ pub struct ProbeRouter {
     endpoint: EndpointConfig,
     model_id: String,
     placement: WeightPlacement,
+    preset_digest: String,
     /// Reads the GPU before each load; `None` for the CPU fixture profile.
     gpu: Option<GpuRead>,
     /// Given back once the router's process group has exited.
@@ -164,6 +165,7 @@ impl ProbeRouter {
         let Prepared {
             command,
             api_key,
+            preset_digest,
             probe_claim,
             ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
@@ -182,6 +184,7 @@ impl ProbeRouter {
             endpoint,
             model_id: config.model_id.clone(),
             placement: config.placement,
+            preset_digest,
             gpu,
             claim: probe_claim,
         };
@@ -209,6 +212,15 @@ impl ProbeRouter {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The key of the worker VRAM records for this launch apart from its
+    /// context, which is production's for the same weights, preset and GPU:
+    /// the probe's memory margin is a router option its worker never gets.
+    /// A VRAM measured here applies to production's loads at the same
+    /// context.
+    pub fn preset_digest(&self) -> &str {
+        &self.preset_digest
     }
 
     /// An oracle that loads and asks this router's model.

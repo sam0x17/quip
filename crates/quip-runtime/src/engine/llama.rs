@@ -691,7 +691,11 @@ impl LlamaConfig {
             device: device.map(|device| (device.uuid.as_str(), device.driver.as_str())),
             model: &preset.model,
             runtime: &preset.runtime,
-            router_arguments: &router_arguments,
+            // A probe router's extra arguments never reach its worker: the
+            // router removes `--models-memory-margin` from a worker's
+            // arguments. Its worker allocates what production's does and
+            // shares production's records.
+            router_arguments: &ROUTER_ARGUMENTS,
             placement: self.placement,
             files: [
                 (weight_name, weights.metadata()?.len()),

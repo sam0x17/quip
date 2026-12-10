@@ -56,6 +56,7 @@ fn the_probe_router_runs_the_production_preset_with_the_memory_margin_under_the_
         .get_args()
         .map(|argument| argument.to_owned())
         .collect();
+    let production_digest = production.preset_digest.clone();
     drop(production);
 
     let probe = probe_generations(&state, "run-1");
@@ -100,7 +101,7 @@ fn the_probe_router_runs_the_production_preset_with_the_memory_margin_under_the_
             std::ffi::OsStr::new("CUDA_VISIBLE_DEVICES"),
             Some(std::ffi::OsStr::new(gpu.uuid.as_str()))
         )));
-    assert_eq!(preset_digest.len(), 64);
+    assert_eq!(preset_digest, production_digest);
     assert_eq!(lease_directory, state.canonicalize().unwrap());
     // The probe holds the engine lease; no lease file appears in its
     // directory, and production cannot start.
@@ -128,10 +129,11 @@ fn directory_in(parent: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// The probe's preset digest differs from production's, so the two never
-/// share VRAM records.
+/// The probe's worker allocates what production's does, since the router
+/// keeps `--models-memory-margin` from its worker, so the two share the key
+/// of the VRAM records and a probe's measurement applies to production.
 #[test]
-fn the_probe_preset_digest_is_not_production_s() {
+fn the_probe_router_s_vram_key_is_production_s() {
     let digest = |probe: bool| {
         let root = private_temp();
         let mut config = fixture(root.path());
@@ -151,8 +153,8 @@ fn the_probe_preset_digest_is_not_production_s() {
             .unwrap()
             .preset_digest
     };
-    assert_ne!(digest(true), digest(false));
-    assert_eq!(digest(true), digest(true));
+    assert_eq!(digest(true), digest(false));
+    assert_eq!(digest(true).len(), 64);
 }
 
 /// The router's priority reaches every process of its group, including a
