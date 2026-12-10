@@ -551,14 +551,18 @@ impl Panel {
         let Some(model) = self.target(state) else {
             return changes;
         };
-        if model.id != state.display.model {
+        let switching = model.id != state.display.model;
+        if switching {
             changes.push(ChatModelChange::Model(model.id.clone()));
         }
-        // The saved preference survives a model switch, so a level the daemon
-        // would choose anyway needs no change.
+        // A model switch without a level takes the level saved for the new
+        // model, as in Pi, so a level the user chose on a model that offers a
+        // choice goes with the switch even when it matches the chat's own.
+        // Otherwise a level the daemon would choose anyway needs no change.
+        let chosen = switching && model.thinking_levels.len() > 1;
         if self.effort_changed
             && let Some(level) = clamp_level(self.effort, &model.thinking_levels)
-            && Some(level) != resolved_level(state, model)
+            && (chosen || Some(level) != resolved_level(state, model))
         {
             changes.push(ChatModelChange::Thinking(level));
         }

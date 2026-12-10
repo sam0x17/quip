@@ -1654,7 +1654,8 @@ The effort row lists the levels of the highlighted model. Left and Right
 change the focused row, and Home on the slider selects max. Enter saves the
 rows you changed together as one change. An effort row you did not change
 saves no level, so after a model switch the daemon picks the level as it does
-for Ctrl+P. Esc closes the panel without saving. If another client saves
+for Ctrl+P. An effort row you changed saves its level with a model switch,
+even a level the chat already has, unless the new model offers only one. Esc closes the panel without saving. If another client saves
 first, the panel stays open with the refreshed values. Rows you did not
 change, including the model, follow the other client's save, and Enter
 applies only your changes. `/model ID` switches directly when the ID matches
