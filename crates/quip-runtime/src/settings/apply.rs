@@ -16,6 +16,12 @@ pub enum ApplyClass {
     Unused,
     /// Read by clients. The terminal that saved it applies it.
     Client,
+    /// Read by the daemon at every check: each tool dispatch and the tool
+    /// list of each model request, including a request already waiting for
+    /// an inference slot. Work that waits for a permission is checked again
+    /// when it changes, and the settings editor writes it before any change
+    /// that waits for a restart.
+    Immediate,
     /// Read by the daemon each time it is used, such as before a tool
     /// dispatch or a prompt lookup.
     NextUse,
@@ -32,6 +38,7 @@ impl ApplyClass {
         match self {
             Self::Unused => "unused",
             Self::Client => "client",
+            Self::Immediate => "immediate",
             Self::NextUse => "next_use",
             Self::NextTurn => "next_turn",
             Self::DaemonStart => "next_daemon_start",
@@ -46,8 +53,10 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("auto_update", ApplyClass::Client),
     ("external_editor", ApplyClass::Client),
     ("appearance", ApplyClass::Client),
-    ("lightpanda", ApplyClass::NextUse),
+    ("lightpanda", ApplyClass::Immediate),
+    // Fan-out, depth and the default workspace.
     ("agents", ApplyClass::NextUse),
+    ("agents.permissions", ApplyClass::Immediate),
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
@@ -130,7 +139,10 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
     Ok(changes)
 }
 
-/// The changed paths that take effect only at the next daemon start.
+/// The changed paths that take effect only at the next daemon start. A
+/// daemon reports these and nothing else as waiting for a restart, so
+/// `immediate`, `next_use` and `next_turn` changes saved since it started,
+/// such as the agent permissions, never make it look out of date.
 pub fn restart_pending(before: &Settings, after: &Settings) -> SettingsResult<Vec<String>> {
     Ok(changes(before, after)?
         .into_iter()
@@ -361,6 +373,12 @@ codex = false
 [agents]
 max_depth = 5
 
+[agents.permissions]
+files = "read_write"
+shell = false
+browser = true
+spawn = true
+
 [model_storage.locations]
 qwen4-standard = "/models/qwen"
 
@@ -412,7 +430,7 @@ command = "/bin/true"
         ("auto_update", ApplyClass::Client),
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
-        ("lightpanda", ApplyClass::NextUse),
+        ("lightpanda", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
@@ -430,6 +448,11 @@ command = "/bin/true"
         ("images", ApplyClass::Unused),
     ];
 
+    /// Keys inside a field that have a row of their own, with the class
+    /// docs/development.md gives them.
+    const DOCUMENTED_NESTED: &[(&str, ApplyClass)] =
+        &[("agents.permissions", ApplyClass::Immediate)];
+
     #[test]
     fn every_settings_field_has_a_row_with_its_documented_class() {
         let mut fields: Vec<&str> = settings_fields()
@@ -438,31 +461,59 @@ command = "/bin/true"
             .filter(|field| !matches!(*field, "schema_version" | "revision"))
             .collect();
         fields.sort_unstable();
-        let mut rows: Vec<&str> = APPLY_CLASSES.iter().map(|(path, _)| *path).collect();
+        let (nested, top): (Vec<&str>, Vec<&str>) = APPLY_CLASSES
+            .iter()
+            .map(|(path, _)| *path)
+            .partition(|path| path.contains('.'));
+        let mut rows = top;
         rows.sort_unstable();
         assert_eq!(rows, fields, "every field needs exactly one row");
         let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(field, _)| *field).collect();
         documented.sort_unstable();
         assert_eq!(documented, fields, "every field needs a documented class");
-        for (field, class) in DOCUMENTED {
-            assert_eq!(class_of(&[(*field).to_owned()]), *class, "{field}");
+        for (field, class) in DOCUMENTED.iter().chain(DOCUMENTED_NESTED) {
+            let path: Vec<String> = field.split('.').map(str::to_owned).collect();
+            assert_eq!(class_of(&path), *class, "{field}");
         }
+        let mut nested = nested;
+        nested.sort_unstable();
+        let mut documented: Vec<&str> = DOCUMENTED_NESTED.iter().map(|(key, _)| *key).collect();
+        documented.sort_unstable();
+        assert_eq!(
+            nested, documented,
+            "every nested row needs a documented class"
+        );
 
-        // `populated` changes every field, and each change has its field's
-        // class. No entry is nested yet, so a nested path has it too.
+        // `populated` changes every field, and each change has the class of
+        // the longest documented entry that covers it.
         let changes = changes(&Settings::default(), &populated()).unwrap();
         let mut changed = Vec::new();
+        let mut changed_nested = Vec::new();
         for change in &changes {
             let keys = toml_edit::Key::parse(&change.path).unwrap();
-            let field = keys[0].get();
-            let class = DOCUMENTED
+            let keys: Vec<&str> = keys.iter().map(|key| key.get()).collect();
+            let field = keys[0];
+            let (entry, class) = DOCUMENTED
                 .iter()
-                .find(|(name, _)| *name == field)
-                .unwrap()
-                .1;
-            assert_eq!(change.class, class, "{}", change.path);
+                .chain(DOCUMENTED_NESTED)
+                .filter(|(entry, _)| {
+                    let entry: Vec<&str> = entry.split('.').collect();
+                    entry.len() <= keys.len() && entry.iter().zip(&keys).all(|(a, b)| a == b)
+                })
+                .max_by_key(|(entry, _)| entry.split('.').count())
+                .unwrap();
+            assert_eq!(change.class, *class, "{}", change.path);
+            if entry.contains('.') {
+                changed_nested.push(*entry);
+            }
             changed.push(field.to_owned());
         }
+        changed_nested.sort_unstable();
+        changed_nested.dedup();
+        assert_eq!(
+            changed_nested, nested,
+            "populated() must set every nested row"
+        );
         changed.sort_unstable();
         changed.dedup();
         assert_eq!(changed, fields, "populated() must set every field");
@@ -483,10 +534,27 @@ command = "/bin/true"
             class_of(&path("lightpanda_executable")),
             ApplyClass::DaemonStart
         );
-        assert_eq!(class_of(&path("lightpanda")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("lightpanda")), ApplyClass::Immediate);
         assert_eq!(class_of(&path("providers.x")), ApplyClass::DaemonStart);
+        // The entries match whole keys, so `agents.permissions` covers its
+        // leaves and no other `[agents]` key.
+        assert_eq!(
+            class_of(&path("agents.permissions.shell")),
+            ApplyClass::Immediate
+        );
+        assert_eq!(class_of(&path("agents.permissions")), ApplyClass::Immediate);
+        for other in [
+            "agents.max_depth",
+            "agents.max_fan_out",
+            "agents.default_workspace",
+        ] {
+            assert_eq!(class_of(&path(other)), ApplyClass::NextUse, "{other}");
+        }
+        assert_eq!(class_of(&path("agents.permissionsx")), ApplyClass::NextUse);
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
+        assert!(ApplyClass::NextUse > ApplyClass::Immediate);
+        assert!(ApplyClass::Immediate > ApplyClass::Client);
         assert!(ApplyClass::Client > ApplyClass::Unused);
     }
 
@@ -517,6 +585,101 @@ command = "/bin/true"
         );
         assert!(changes(&after, &after).unwrap().is_empty());
         assert_eq!(activation(&[]), "none");
+    }
+
+    /// T29. One save changes leaves of every live class and one read at
+    /// startup. Each keeps its class, the slowest names the activation, and
+    /// the settings editor's live part leaves only the startup leaf for the
+    /// rest.
+    #[test]
+    fn a_save_splits_into_its_live_leaves_and_those_read_at_startup() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.agents.permissions.shell = false;
+        after.lightpanda = false;
+        after.agents.max_depth = 5u16.try_into().unwrap();
+        after.system_prompt = "new".into();
+        after.lightpanda_idle_timeout_seconds = 5;
+        let found = changes(&before, &after).unwrap();
+        let mut sorted = paths(&found);
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            [
+                ("agents.max_depth", ApplyClass::NextUse),
+                ("agents.permissions.shell", ApplyClass::Immediate),
+                ("lightpanda", ApplyClass::Immediate),
+                ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
+                ("system_prompt", ApplyClass::NextTurn),
+            ]
+        );
+        assert_eq!(activation(&found), "next_daemon_start");
+        assert_eq!(
+            restart_pending(&before, &after).unwrap(),
+            ["lightpanda_idle_timeout_seconds"]
+        );
+
+        // The live part, as the editor writes it for a daemon that reads the
+        // prompt at each turn, and the rest it saves after it.
+        let live = before
+            .with_changes(&before, &after, |change| {
+                change.class < ApplyClass::DaemonStart
+            })
+            .unwrap();
+        assert_eq!(activation(&changes(&before, &live).unwrap()), "next_turn");
+        assert!(restart_pending(&before, &live).unwrap().is_empty());
+        assert_eq!(
+            paths(&changes(&live, &after).unwrap()),
+            [("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart)]
+        );
+        let immediate = before
+            .with_changes(&before, &after, |change| {
+                change.class == ApplyClass::Immediate
+            })
+            .unwrap();
+        assert_eq!(
+            activation(&changes(&before, &immediate).unwrap()),
+            "immediate"
+        );
+        assert_eq!(immediate.agents.max_depth, before.agents.max_depth);
+    }
+
+    /// T29. A daemon reports a restart only for the saved leaves it reads at
+    /// startup, so live changes saved since it started leave it applied.
+    #[test]
+    fn only_leaves_read_at_startup_wait_for_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::open(root.path().join("config")).unwrap();
+        let startup = store.initialize(Settings::default()).unwrap();
+        let daemon = crate::settings::LiveSettings::new(crate::settings::SettingsBaseline::new(
+            store.clone(),
+            Some(startup.clone()),
+            startup.settings.clone(),
+        ));
+        let state_of = |saved: &crate::settings::SettingsSnapshot| {
+            let current = status(Some(daemon.status()));
+            let started = record(&current, Some(startup.stamp.clone()));
+            applied_state(Some(&saved.stamp), Some(&started), &current)
+        };
+
+        let mut settings = startup.settings.clone();
+        settings.agents.permissions.shell = false;
+        settings.lightpanda = false;
+        settings.agents.max_depth = 5u16.try_into().unwrap();
+        settings.system_prompt = "new".into();
+        settings.lightpanda_idle_timeout_seconds = 5;
+        let saved = store.update(&startup.stamp, settings.clone()).unwrap();
+        assert_eq!(
+            state_of(&saved),
+            AppliedState::RestartRequired {
+                paths: vec!["lightpanda_idle_timeout_seconds".into()]
+            }
+        );
+
+        settings.lightpanda_idle_timeout_seconds = startup.settings.lightpanda_idle_timeout_seconds;
+        let saved = store.update(&saved.stamp, settings).unwrap();
+        assert_ne!(saved.settings.agents, startup.settings.agents);
+        assert_eq!(state_of(&saved), AppliedState::AppliedLive);
     }
 
     #[test]

@@ -70,6 +70,8 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("system_prompt", "next_turn"),
         ("execution", "next_daemon_start"),
         ("agents", "next_use"),
+        ("agents.permissions", "immediate"),
+        ("lightpanda", "immediate"),
         ("appearance", "client"),
         ("ui", "unused"),
     ] {
@@ -288,12 +290,19 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         None,
     ));
     assert_eq!(switch["activation"], "next_daemon_start");
+    let browser = receipt(&cli(root.path(), &["set", "lightpanda", "false"], None));
+    assert_eq!(browser["activation"], "immediate");
+    assert_eq!(
+        browser["changes"],
+        serde_json::json!([{"path": "lightpanda", "class": "immediate"}])
+    );
     let saved = store.load().unwrap();
     assert!(saved.toml.starts_with("# keep this note\n"));
     assert_eq!(saved.settings.ui.tui_mode, quip_types::TuiMode::Regular);
     assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
     assert_eq!(saved.settings.system_prompt, "true");
     assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
+    assert!(!saved.settings.lightpanda);
 
     let unset = receipt(&cli(root.path(), &["set", "ui.tui_mode", "--unset"], None));
     assert_eq!(unset["changes"][0]["path"], "ui.tui_mode");
@@ -415,7 +424,18 @@ fn apply_reports_hot_saves_as_applied_and_startup_settings_as_pending() {
         shown["live"]["settings"]["structural"]["revision"]
     );
 
-    // A setting read only at startup waits for a restart.
+    // The agent permissions and the Lightpanda switch apply at the daemon's
+    // next check, so it stays current.
+    success(&cli(root.path(), &["permissions", "no-shell"], None));
+    let browser = receipt(&cli(root.path(), &["set", "lightpanda", "false"], None));
+    assert_eq!(browser["activation"], "immediate");
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "applied_live");
+    assert_eq!(report["live"]["hot"], browser["desired_stamp"]);
+    assert!(report["live"].get("restart_pending").is_none(), "{report}");
+
+    // A setting read only at startup waits for a restart, and it alone.
     receipt(&cli(
         root.path(),
         &["set", "lightpanda_idle_timeout_seconds", "5"],

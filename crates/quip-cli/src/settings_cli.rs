@@ -455,7 +455,9 @@ mod tests {
         settings.system_prompt = "Use the project style.".into();
         let prompt = store.update(&before.stamp, settings.clone()).unwrap();
         settings.agents.max_depth = 5u16.try_into().unwrap();
-        let agents = store.update(&prompt.stamp, settings).unwrap();
+        let agents = store.update(&prompt.stamp, settings.clone()).unwrap();
+        settings.agents.permissions.shell = false;
+        let permissions = store.update(&agents.stamp, settings).unwrap();
         // With no daemon, the next one reads the prompt when it starts.
         let receipt = receipt_json(&paths, &before.settings, &prompt)
             .await
@@ -490,11 +492,20 @@ mod tests {
             receipt["changes"],
             serde_json::json!([{"path": "system_prompt", "class": "next_turn"}])
         );
-        // Such a daemon already reads next_use settings on each use.
+        // Such a daemon already reads next_use settings on each use, and
+        // the agent permissions at each check.
         let receipt = receipt_json(&paths, &prompt.settings, &agents)
             .await
             .unwrap();
         assert_eq!(receipt["activation"], "next_use");
+        let receipt = receipt_json(&paths, &agents.settings, &permissions)
+            .await
+            .unwrap();
+        assert_eq!(receipt["activation"], "immediate");
+        assert_eq!(
+            receipt["changes"],
+            serde_json::json!([{"path": "agents.permissions.shell", "class": "immediate"}])
+        );
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), daemon)
             .await
