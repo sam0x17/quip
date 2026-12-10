@@ -4,9 +4,9 @@
 //!
 //! Both record what reached them, so a test can prove that a refused call
 //! never dispatched and that a lost result was not repeated: the stdio server
-//! appends each `tools/call` to an [`EffectLedger`](crate::ledger) file, and
-//! the HTTP server keeps the methods, call parameters and bearer tokens it
-//! received.
+//! appends each `tools/call` to an
+//! [`EffectLedger`](crate::ledger::EffectLedger) file, and the HTTP server
+//! keeps the methods, call parameters and bearer tokens it received.
 
 use crate::{
     http::{Body, CapturedRequest, FakeHttp, Reply},
@@ -117,6 +117,10 @@ impl CallBehavior {
 /// and answers each `tools/call` with the tool's scripted behaviors in turn.
 /// A tool's last behavior repeats; a tool with none answers with the text
 /// `ok`. Unknown methods and tools get JSON-RPC errors.
+///
+/// [`Self::command`] passes the script as one argument. Quip's settings limit
+/// each MCP server argument to 4096 bytes, which a server with many tools or
+/// long results can exceed; check [`Self::script`]'s length.
 ///
 /// ```no_run
 /// use quip_test_support::mcp::{CallBehavior, StdioScript};

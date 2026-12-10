@@ -1142,8 +1142,9 @@ quip-test-support = { path = "../quip-test-support" }
 
 Its default features depend on no Quip crate other than `quip-types`, so the
 terminal client can use them without breaking its dependency boundary. The
-package's own development dependency on `quip-models`, which checks the stream
-fakes against the real client, does not reach crates that use it.
+package's own development dependencies on `quip-models` and `quip-tools`,
+which check the stream fakes against the real client and the extension fake
+against the protocol codec, do not reach crates that use it.
 
 - `bounded` and `dirs`: every fixture wait is bounded, and runtime state,
   config and working directories are private temporary directories that refuse
@@ -1151,13 +1152,29 @@ fakes against the real client, does not reach crates that use it.
 - `http`, `sse` and `provider`: a scripted loopback HTTP server, OpenAI stream
   builders, and a fake model endpoint whose request bodies are the model
   context. A reply can hold, delay, truncate or reset the connection. `finish`
-  fails on an unexpected, oversized or unrequested exchange.
+  fails on an unexpected, oversized or unrequested exchange. A fake of a
+  stateful protocol computes each reply with `FakeHttp::respond_with`.
 - `process`: `ChildGuard` kills and reaps a child, and the process group it
   leads, when a test ends or panics. `helper!` declares an ignored test whose
   body runs only in a copy of the test binary that `reexec!` starts for it,
   for crash tests that need a process to kill. `PidHolder` keeps a PID a test
   can record, and `sigkill`, `sigkill_group` and `assert_gone` signal and
   check processes, refusing to signal the test itself.
+- `mcp` and `extension`: fake MCP servers and a fake native extension.
+  `StdioScript` and `ExtensionScript` generate POSIX shell programs, because
+  libtest writes to standard output before a re-executed helper runs, which
+  would corrupt a line protocol. Each tool answers its calls with scripted
+  behaviors in turn, including exits, hangs that keep reading, stalls that
+  stop reading, truncated, non-JSON and oversized lines, and, for the
+  extension, a reply to the wrong request. The fakes can keep an effect
+  ledger tagged with an environment variable, record their PIDs and `env -0`
+  environment (read them with `script::pids` and `script::environment`), and
+  refuse to start unless their arguments and variables arrive as given.
+  `FakeMcpHttp` is a Streamable HTTP server for protocol 2026-07-28, or
+  2025-11-25 with sessions, that checks each request's protocol headers,
+  pages tool lists, answers with JSON or an event stream, expires a session
+  on cue and can require a bearer token. Quip's settings limit each MCP
+  server argument to 4096 bytes, which a script with many tools can exceed.
 - `fault`: fault plans (below), and waits for the process that reached a
   point.
 - `oracle`, `ledger` and `canary`: byte-exact document checks, a hidden
