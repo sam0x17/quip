@@ -84,7 +84,8 @@ The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved
 configuration. The current execution profile connects to an external endpoint.
 `settings::apply` holds one table that assigns every settings path an apply
-class: `client`, `next_use`, `next_turn`, `next_daemon_start` or `unused`.
+class: `client`, `immediate` (the agent permissions and the Lightpanda switch,
+read at every check), `next_use`, `next_turn`, `next_daemon_start` or `unused`.
 Receipts, `settings show --json`, the settings editor and the daemon's restart
 report all read it. Readers that run on every use call
 `SettingsStore::load_cached`, which reuses the last parse while the file's
