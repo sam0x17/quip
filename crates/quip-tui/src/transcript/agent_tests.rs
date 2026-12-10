@@ -1591,6 +1591,85 @@ fn rows_are_drawn_again_only_when_names_change() {
     assert!(rows.iter().all(|row| !row.contains('\x1b')), "{rows:#?}");
 }
 
+/// 3.14: names that change draw again only the pieces that show one of
+/// the agents whose name changed, not the window, which a spawn's result
+/// changes every time.
+#[test]
+fn a_changed_name_draws_again_only_the_pieces_that_show_it() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    for index in 0..60 {
+        chat.user(&format!("Question {index}"))
+            .assistant(vec![ContentBlock::text(format!("Answer **{index}**"))]);
+    }
+    chat.assistant(vec![
+        call(
+            "m1",
+            "agent_send",
+            json!({ "recipient": family.tester, "kind": "update", "body": "Go." }),
+        ),
+        call("l1", "agent_list", json!({})),
+    ])
+    .result("m1", &delivered(MailId::new()), false)
+    .result(
+        "l1",
+        &json!([{ "id": family.tester, "state": "running", "objective": TEST }]).to_string(),
+        false,
+    );
+    chat.mail(
+        family.reviewer,
+        MailKind::Update,
+        "Halfway.",
+        Some(AgentMailOrigin::Agent),
+    );
+    let mut names: AgentNames = [(family.reviewer, "Reviewer".to_owned())].into();
+    let mut transcript = chat.transcript(Appearance::default(), &names);
+    // Ctrl+O opens the list's box, which names the children it lists.
+    transcript.set_visibility(false, true);
+    transcript.rows(120);
+    let first = transcript.cache.drawn;
+    assert!(first > 120, "{first}");
+    let start = chat.nodes.len();
+    chat.assistant(vec![spawn("s1", "Tester", TEST)]).result(
+        "s1",
+        &agent_record(family.tester, SPAWNER, "pending"),
+        false,
+    );
+    for node in &chat.nodes[start..] {
+        transcript.append(node);
+    }
+    transcript.rows(120);
+    let appended = transcript.cache.drawn;
+    // The spawn's result names the child: the send's row and the list's
+    // box show it, and nothing else is drawn again.
+    names.insert(family.tester, "Tester".into());
+    transcript.set_agent_names(&names);
+    let rows = text(&mut transcript, 120);
+    assert_eq!(transcript.cache.drawn - appended, 2);
+    assert!(
+        rows.contains(&" Tester · running · Run the store tests and report failures".to_owned())
+    );
+    // The name leaves the map with its spawn: the same two again.
+    names.remove(&family.tester);
+    transcript.set_agent_names(&names);
+    transcript.rows(120);
+    assert_eq!(transcript.cache.drawn - appended, 4);
+    // The mail's sender gets a new name: its piece alone.
+    names.insert(family.reviewer, "Critic".into());
+    transcript.set_agent_names(&names);
+    let rows = text(&mut transcript, 120);
+    assert_eq!(transcript.cache.drawn - appended, 5);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Agent update from Critic")),
+        "{rows:#?}"
+    );
+    // The same names draw nothing again.
+    transcript.set_agent_names(&names);
+    transcript.rows(120);
+    assert_eq!(transcript.cache.drawn - appended, 5);
+}
+
 /// The names the nodes give and the agents the client must ask about.
 #[test]
 fn names_in_reads_spawn_names_and_lists_the_agents_referred_to() {

@@ -15,7 +15,7 @@ use super::{
     ToolPreview, Transcript, TranscriptTheme, agent, compact,
     tool::{BoxState, render_tool},
 };
-use quip_types::{Collapse, NodeId, ToolSummary};
+use quip_types::{Collapse, NodeId, SessionId, ToolSummary};
 use ratatui::{style::Style, text::Line};
 use std::{
     collections::{HashMap, HashSet},
@@ -345,13 +345,6 @@ pub(super) struct Cache {
     /// tests that leaving them out changes nothing.
     #[cfg(test)]
     pub(super) draw_all: bool,
-}
-
-impl Cache {
-    /// Forget every piece's rows, so the next draw draws each again.
-    pub(super) fn forget(&mut self) {
-        self.pieces.clear();
-    }
 }
 
 impl Entry {
@@ -974,6 +967,45 @@ impl Transcript {
             }
         }
         self.cache.pieces = kept;
+    }
+
+    /// Forget the rows of the pieces that name one of `agents`, so the next
+    /// draw draws only those again, with the names they have now.
+    pub(super) fn forget_names(&mut self, agents: &HashSet<SessionId>) {
+        let index = self.entry_index();
+        let mut pieces = std::mem::take(&mut self.cache.pieces);
+        pieces.retain(|_, (piece, _)| !self.names_any(piece, &index, agents));
+        self.cache.pieces = pieces;
+    }
+
+    /// Whether the piece's rows name one of `agents`.
+    fn names_any(
+        &self,
+        piece: &Piece,
+        index: &HashMap<NodeId, usize>,
+        agents: &HashSet<SessionId>,
+    ) -> bool {
+        let calls = match piece {
+            Piece::Box { call, .. } => std::slice::from_ref(call),
+            Piece::Activity { calls, .. }
+            | Piece::Change { calls, .. }
+            | Piece::Agent { calls, .. }
+            | Piece::Live { calls, .. } => calls.as_slice(),
+            Piece::Mail { node, item, .. } => {
+                return index
+                    .get(node)
+                    .and_then(|&entry| match &self.entries[entry].kind {
+                        EntryKind::Mail(items) => items.get(*item),
+                        _ => None,
+                    })
+                    .is_some_and(|mail| agents.contains(&mail.from()));
+            }
+            Piece::Entry { .. } | Piece::Notices(_) => return false,
+        };
+        calls
+            .iter()
+            .filter_map(|call| self.call_view(call, index))
+            .any(|view| view.names_any(agents))
     }
 
     fn call_view<'a>(

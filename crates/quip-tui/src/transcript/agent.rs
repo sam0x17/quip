@@ -535,6 +535,11 @@ pub(super) struct MailView {
 }
 
 impl MailView {
+    /// The agent the message names: its sender.
+    pub(super) fn from(&self) -> SessionId {
+        self.from
+    }
+
     /// The first `limit` messages of a mail node, their bodies within
     /// `remaining` bytes, and the bytes they hold. A body that was cut, or
     /// the last body when later messages were left out, ends with the
@@ -1498,6 +1503,25 @@ impl CallView<'_> {
             EntryKind::Tool { receipt, .. } => receipt.as_deref(),
             _ => None,
         }
+    }
+
+    /// Whether the call's rows or box name one of `agents`: the agent it
+    /// addresses, or a child its `agent_list` result lists. A spawn's rows
+    /// take its name from its own arguments.
+    pub(super) fn names_any(&self, agents: &HashSet<SessionId>) -> bool {
+        let named = match self.agent() {
+            Some(
+                AgentCall::Send { recipient: id, .. }
+                | AgentCall::WaitChild(id)
+                | AgentCall::Interrupt(id)
+                | AgentCall::FollowUp { agent: id, .. }
+                | AgentCall::Result(id),
+            ) => *id,
+            _ => None,
+        };
+        named.is_some_and(|id| agents.contains(&id))
+            || matches!(self.receipt(), Some(Receipt::List(children))
+                if children.items.iter().any(|child| agents.contains(&child.id)))
     }
 
     /// Whether the plan's result says it was not shown to the user, which

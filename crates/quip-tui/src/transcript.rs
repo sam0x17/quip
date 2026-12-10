@@ -482,15 +482,23 @@ impl Transcript {
     }
 
     /// Set the names agent rows and mail rows give the chat's parent and
-    /// child agents. Rows already drawn with other names are drawn again.
+    /// child agents. Only the rows that name an agent whose name changed are
+    /// drawn again.
     pub(crate) fn set_agent_names(&mut self, names: &AgentNames) {
         let names: AgentNames = names
             .iter()
             .map(|(id, name)| (*id, fragment_of(name, 64)))
             .collect();
         if self.names != names {
+            let changed: HashSet<_> = self
+                .names
+                .keys()
+                .chain(names.keys())
+                .filter(|id| self.names.get(id) != names.get(id))
+                .copied()
+                .collect();
             self.names = names;
-            self.cache.forget();
+            self.forget_names(&changed);
             self.cached_width = None;
         }
     }
