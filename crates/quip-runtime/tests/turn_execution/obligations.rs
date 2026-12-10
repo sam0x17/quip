@@ -694,3 +694,77 @@ async fn reply_capture_answers_with_the_final_text() {
     assert_eq!(answers, 1);
     daemon.stop().await;
 }
+
+/// A finished child answers its parent's waited-for question with `prose`
+/// in its answer run. Returns the answer the parent woke for.
+async fn finished_child_answers(prose: &str) -> AgentInboxItem {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, RESULT).await;
+    let (call, _) = request(&listener).await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
+    reply(&mut call, &tool("ask", "agent_send", ask)).await;
+    let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
+    let (mut child_call, _) = turns.next().unwrap();
+    let question = newest_mail(&mut client, child.id).await.item.mail.id;
+    let (mut call, _) = turns.next().unwrap();
+    wait_for_answer(&mut call, question).await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+    say(&mut child_call, prose).await;
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let answer = newest_mail(&mut client, root.id).await;
+    assert_eq!(answer.item.mail.reply_to, Some(question));
+    assert!(answer.context.as_ref().unwrap().captured);
+    // A long answer may make the root compact its context before it replies.
+    drop(client);
+    daemon.stop().await;
+    drop(call);
+    answer
+}
+
+/// A long prose answer, which the journal keeps as a blob, is sent whole,
+/// not as the preview or a summary's first 8,192 characters.
+#[tokio::test]
+async fn reply_capture_sends_a_long_answer_whole() {
+    let prose = (0..500)
+        .map(|line| format!("Line {line} of the explanation, with the value 42."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prose.len() > 20_000);
+    let answer = finished_child_answers(&prose).await;
+    assert_eq!(answer.item.mail.body, prose);
+}
+
+/// A prose answer longer than one message carries is cut there, and says
+/// so and how to get the rest.
+#[tokio::test]
+async fn reply_capture_marks_an_answer_it_cut() {
+    let prose = "The value is 42, as each measurement shows. ".repeat(2_000);
+    let answer = finished_child_answers(&prose).await;
+    let body = &answer.item.mail.body;
+    assert!(body.len() <= 64 * 1024, "{}", body.len());
+    let (kept, marker) = body.rsplit_once("\n\n").unwrap();
+    assert!(prose.starts_with(kept));
+    assert_eq!(
+        marker,
+        format!(
+            "[Quip cut this answer after {} of its {} bytes, the most one message carries. Ask Agent for the rest.]",
+            kept.len(),
+            prose.len()
+        )
+    );
+}

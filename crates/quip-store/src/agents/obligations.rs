@@ -490,7 +490,11 @@ fn cycle(
 pub struct FinalReply {
     /// The final response's node.
     pub node: NodeId,
+    /// Its text, cut after `TEXT_BYTES` bytes.
     pub text: String,
+    /// The length of its whole text in bytes, which is more than `text`
+    /// holds when the text was cut.
+    pub bytes: u64,
     /// The mail the segment read.
     pub read: Vec<MailId>,
     /// The arguments of each `agent_send` the segment called.
@@ -498,20 +502,22 @@ pub struct FinalReply {
 }
 
 impl FinalReply {
-    /// The final response `node` with its `text`, before the scan of its
-    /// segment adds what it read and sent.
+    /// The most text of a final response Quip sends as an answer, in bytes:
+    /// what one message carries.
+    pub const TEXT_BYTES: usize = 64 * 1024;
+
+    /// The final response `node` with its whole `text`, before the scan of
+    /// its segment adds what it read and sent.
     pub fn new(node: NodeId, text: String) -> Self {
         Self {
             node,
+            bytes: text.len() as u64,
             text,
             read: Vec::new(),
             sends: Vec::new(),
         }
     }
 }
-
-/// The longest answer Quip takes from a final response, in bytes.
-const CAPTURED_BYTES: usize = 64 * 1024;
 
 /// Send `reply` as the answer to the one question `session` owes an asker
 /// that waits for it, when the segment read that question or a notice about
@@ -574,15 +580,26 @@ pub(super) fn capture(
         return Ok(None);
     }
     let id = notices::derived_id(session, asker, &format!("captured:{}", reply.node));
-    let mut body = text.to_owned();
-    if body.len() > CAPTURED_BYTES {
-        let mut end = CAPTURED_BYTES;
+    let mut body = text.replace('\0', "");
+    // A cut answer says so, and how to get the rest.
+    let whole = reply.bytes.max(reply.text.len() as u64);
+    if body.len() > FinalReply::TEXT_BYTES || (reply.text.len() as u64) < whole {
+        let name = session_label(c, session)?;
+        let marker = |kept: usize| {
+            format!(
+                "\n\n[Quip cut this answer after {kept} of its {whole} bytes, the most one message carries. Ask {name} for the rest.]"
+            )
+        };
+        let mut end = FinalReply::TEXT_BYTES
+            .saturating_sub(marker(FinalReply::TEXT_BYTES).len())
+            .min(body.len());
         while !body.is_char_boundary(end) {
             end -= 1;
         }
         body.truncate(end);
+        body.truncate(body.trim_end().len());
+        body.push_str(&marker(body.len()));
     }
-    let body = body.replace('\0', "");
     let mail = AgentMail {
         id,
         from: session,

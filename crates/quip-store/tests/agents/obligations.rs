@@ -829,10 +829,9 @@ fn a_final_reply_answers_the_one_waited_question_once() {
     consume_question(&mut fixture, lease, 1);
     let policy = fixture.policy.clone();
     let reply = |read: Vec<MailId>, sends: Vec<serde_json::Value>| quip_store::FinalReply {
-        node: NodeId::new(),
-        text: "Keep the old API.".into(),
         read,
         sends,
+        ..quip_store::FinalReply::new(NodeId::new(), "Keep the old API.".into())
     };
     let unread = reply(Vec::new(), Vec::new());
     assert_eq!(
@@ -905,6 +904,46 @@ fn a_final_reply_answers_the_one_waited_question_once() {
         text.contains("your final message, which Quip sent as the answer"),
         "{text}"
     );
+}
+
+/// A final response longer than one message carries, or one the runtime
+/// read only in part, is sent cut, with a note that says where and how to
+/// get the rest.
+#[test]
+fn a_cut_final_reply_says_so() {
+    for (text, bytes) in [
+        ("Measured detail line. ".repeat(4_000), None),
+        ("The value is 42.".to_owned(), Some(70_000)),
+    ] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let (child, question) = super::child_awaiting_answer(&mut fixture);
+        let lease = fixture.run(root, fixture.branch);
+        consume_question(&mut fixture, lease, 1);
+        let policy = fixture.policy.clone();
+        let mut reply = quip_store::FinalReply::new(NodeId::new(), text.clone());
+        reply.read = vec![question.context.id];
+        if let Some(bytes) = bytes {
+            reply.bytes = bytes;
+        }
+        let whole = reply.bytes;
+        fixture
+            .store
+            .capture_reply(lease.run_id, &reply, &policy, 20)
+            .unwrap()
+            .expect("the prose answers the question");
+        let body = newest(&fixture, child.id).item.mail.body;
+        assert!(body.len() <= quip_store::FinalReply::TEXT_BYTES);
+        let (kept, marker) = body.rsplit_once("\n\n").unwrap();
+        assert!(text.starts_with(kept), "{kept}");
+        assert_eq!(
+            marker,
+            format!(
+                "[Quip cut this answer after {} of its {whole} bytes, the most one message carries. Ask Parent chat for the rest.]",
+                kept.len()
+            )
+        );
+    }
 }
 
 /// A finished agent still answers in a one-turn answer run, so a wait for

@@ -317,7 +317,7 @@ impl Supervisor {
                             return Ok(());
                         }
                     }
-                    if let Some(reply) = answer_reply(store, run.branch_id, record)? {
+                    if let Some(reply) = answer_reply(store, &blobs, run.branch_id, record)? {
                         store.capture_reply(run.id, &reply, &policy, now)?;
                     }
                     store.end_stopped_answer_run(run_id, now)?;
@@ -350,7 +350,7 @@ impl Supervisor {
                     // that ended before generating leaves an earlier one at
                     // the end of the branch.
                     if run.state == RunState::Completed
-                        && let Some(reply) = segment_reply(store, &child)?
+                        && let Some(reply) = segment_reply(store, &blobs, &child)?
                         && run.final_response == Some(reply.node)
                     {
                         store.capture_reply(run.id, &reply, &policy, now)?;
@@ -587,6 +587,7 @@ fn child_result(
 /// final response.
 fn answer_reply(
     store: &Store,
+    blobs: &BlobStore,
     branch: BranchId,
     record: &AnswerRun,
 ) -> quip_store::Result<Option<FinalReply>> {
@@ -605,9 +606,9 @@ fn answer_reply(
                 earlier = Some(0);
             }
             let Some(found) = &mut reply else {
-                match final_text(&node.payload).filter(|_| earlier.is_none()) {
-                    Some(text) => {
-                        reply = Some(FinalReply::new(node.id, text));
+                match final_message(&node.payload).filter(|_| earlier.is_none()) {
+                    Some(message) => {
+                        reply = Some(reply_text(blobs, node.id, message));
                         continue;
                     }
                     None => return Ok(None),
@@ -639,7 +640,11 @@ fn answer_reply(
 /// segment replied to the parent (see `work_report`) and Quip may send it as
 /// an answer. A segment that starts the branch or runs past the scan is
 /// work.
-fn segment_reply(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<FinalReply>> {
+fn segment_reply(
+    store: &Store,
+    blobs: &BlobStore,
+    child: &AgentRecord,
+) -> quip_store::Result<Option<FinalReply>> {
     let mut reply: Option<FinalReply> = None;
     let mut segment = Segment::default();
     let mut before = None;
@@ -655,18 +660,18 @@ fn segment_reply(store: &Store, child: &AgentRecord) -> quip_store::Result<Optio
             if read > RESULT_SCAN_NODES {
                 return Ok(None);
             }
-            let text = final_text(&node.payload);
+            let last = final_message(&node.payload);
             let Some(found) = &mut reply else {
-                match text {
-                    Some(text) => {
-                        reply = Some(FinalReply::new(node.id, text));
+                match last {
+                    Some(message) => {
+                        reply = Some(reply_text(blobs, node.id, message));
                         continue;
                     }
                     None => return Ok(None),
                 }
             };
             // The final response before this segment.
-            if text.is_some() {
+            if last.is_some() {
                 return Ok(reply.filter(|_| segment.status().is_none()));
             }
             note(found, &node.payload);
@@ -675,8 +680,8 @@ fn segment_reply(store: &Store, child: &AgentRecord) -> quip_store::Result<Optio
     }
 }
 
-/// The text of a final response: an assistant message without tool calls.
-fn final_text(payload: &NodePayload) -> Option<String> {
+/// A final response: an assistant message without tool calls.
+fn final_message(payload: &NodePayload) -> Option<&Message> {
     match payload {
         NodePayload::Message(message)
             if message.role == Role::Assistant
@@ -685,9 +690,68 @@ fn final_text(payload: &NodePayload) -> Option<String> {
                     .iter()
                     .any(|block| matches!(block, ContentBlock::ToolCall { .. })) =>
         {
-            Some(message_text(message))
+            Some(message)
         }
         _ => None,
+    }
+}
+
+/// The final response `node` as a reply Quip may send: its whole text, with
+/// the body of each long text block the journal keeps as a blob, read up to
+/// what one answer carries. A blob that cannot be read gives its preview.
+fn reply_text(blobs: &BlobStore, node: NodeId, message: &Message) -> FinalReply {
+    let limit = FinalReply::TEXT_BYTES;
+    let mut text = String::new();
+    let mut bytes = 0u64;
+    let mut first = true;
+    for block in &message.content {
+        let (part, length) = match block {
+            ContentBlock::Text { text } => (text.clone(), text.len() as u64),
+            ContentBlock::TextBlob {
+                source,
+                preview,
+                kind: TextBlobKind::Text,
+            } => {
+                let wanted = usize::try_from(source.byte_length)
+                    .unwrap_or(usize::MAX)
+                    .min(limit.saturating_sub(text.len()));
+                let part = (wanted > 0)
+                    .then(|| blobs.read_range(source, 0, wanted).ok())
+                    .flatten()
+                    .map(|body| match String::from_utf8(body) {
+                        Ok(part) => part,
+                        // The read ended inside a character.
+                        Err(error) => {
+                            let valid = error.utf8_error().valid_up_to();
+                            let mut body = error.into_bytes();
+                            body.truncate(valid);
+                            String::from_utf8(body).unwrap_or_default()
+                        }
+                    })
+                    .unwrap_or_else(|| preview.clone());
+                (part, source.byte_length)
+            }
+            _ => continue,
+        };
+        // Blocks are joined by newlines.
+        if !std::mem::take(&mut first) {
+            bytes = bytes.saturating_add(1);
+            if text.len() < limit {
+                text.push('\n');
+            }
+        }
+        bytes = bytes.saturating_add(length);
+        if text.len() < limit {
+            let mut end = part.len().min(limit - text.len());
+            while !part.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&part[..end]);
+        }
+    }
+    FinalReply {
+        bytes,
+        ..FinalReply::new(node, text)
     }
 }
 
@@ -976,7 +1040,11 @@ fn message_text(message: &Message) -> String {
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
+            ContentBlock::TextBlob {
+                preview,
+                kind: TextBlobKind::Text,
+                ..
+            } => Some(preview.as_str()),
             _ => None,
         })
         .flat_map(|text| text.chars().chain(std::iter::once('\n')))
