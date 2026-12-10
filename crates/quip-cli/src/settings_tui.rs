@@ -1391,6 +1391,51 @@ mod tests {
         }
     }
 
+    /// A daemon that still runs the settings saved before, as a foreground
+    /// one does until it restarts, is not probed: it would measure the old
+    /// instance count.
+    #[tokio::test]
+    async fn a_daemon_running_earlier_settings_is_not_probed() {
+        let (_root, session, before) = saved_session(omlx_settings(Some(1)));
+        let identity = crate::fake_daemon::identity(&session.paths, false);
+        session
+            .store
+            .record_applied(
+                &session.paths.state,
+                Some(&before),
+                &before.settings,
+                &identity,
+                1,
+            )
+            .unwrap();
+        session
+            .store
+            .update(&before.stamp, omlx_settings(None))
+            .unwrap();
+        let daemon = probe_daemon(&session.paths, identity);
+        let applied = session
+            .probe_saved(Applied {
+                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
+                profile: None,
+            })
+            .await;
+        assert_eq!(
+            applied.message,
+            "Settings saved. Restart the foreground daemon to apply them. Run `quip probe` once \
+             the daemon runs these settings."
+        );
+        let asked = daemon.await.unwrap();
+        assert!(
+            matches!(
+                asked.as_slice(),
+                [ClientAction::Lifecycle(
+                    quip_types::LifecycleCommand::Inspect
+                )]
+            ),
+            "{asked:?}"
+        );
+    }
+
     /// Without a daemon that runs the saved settings, nothing is probed and
     /// the message says how to measure later.
     #[tokio::test]

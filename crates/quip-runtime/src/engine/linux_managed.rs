@@ -149,8 +149,25 @@ impl ManagedLlamaPlan {
     }
 
     /// How the profile's routers choose their GPU.
-    pub(crate) fn gpu_options(&self) -> EligibilityOptions {
+    fn gpu_options(&self) -> EligibilityOptions {
         self.managed.gpu_options()
+    }
+
+    /// The GPU a probe router loads on, chosen with the options the
+    /// production routers use: its UUID and whether it is a qualified model.
+    pub(crate) async fn probe_gpu(&self) -> Result<(String, bool), LlamaError> {
+        self.probe_gpu_with(llama::probe_gpu).await
+    }
+
+    /// [`Self::probe_gpu`], with `select` choosing the GPU for the options.
+    async fn probe_gpu_with<Selected>(
+        &self,
+        select: impl FnOnce(EligibilityOptions) -> Selected,
+    ) -> Result<(String, bool), LlamaError>
+    where
+        Selected: Future<Output = Result<(String, bool), LlamaError>>,
+    {
+        select(self.gpu_options()).await
     }
 
     /// The weights and projector files a probe load reads.
@@ -230,7 +247,7 @@ impl ManagedLlamaPlan {
             ),
             backend: linux_provision::environment_identity(),
             working_directory: work,
-            gpu: self.managed.gpu_options(),
+            gpu: self.gpu_options(),
         }
     }
 
@@ -602,6 +619,40 @@ mod tests {
         let (plan, _) = fixture_plan(&private(root.path().join("pinned")), pinned);
         measure(&plan, 184_320);
         assert_eq!(stage(&plan), "ctx-size = 184320\npredict = 1024");
+    }
+
+    /// Production routers, probe routers and the probe's GPU choice use the
+    /// GPU options of the saved settings, so a GPU setup accepted with
+    /// `--allow-unqualified-gpu` is the one each of them selects.
+    #[tokio::test]
+    async fn routers_and_the_probe_select_the_gpu_the_settings_allow() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = private(root.path().join("runtime"));
+        let executable = runtime.join("llama-server");
+        std::fs::write(&executable, []).unwrap();
+        for allow_unqualified_gpu in [false, true] {
+            let managed = ManagedLlamaSettings {
+                allow_unqualified_gpu,
+                ..ManagedLlamaSettings::default()
+            };
+            let name = format!("allow-{allow_unqualified_gpu}");
+            let (plan, _) = fixture_plan(&private(root.path().join(&name)), managed);
+            let work = private(root.path().join(format!("{name}-generation")));
+            let config = plan.launch_config(
+                (&executable, &runtime),
+                &plan.verified_weights().unwrap(),
+                &plan.resolve(&plan.state_dir),
+                work,
+            );
+            assert_eq!(config.gpu.allow_unqualified_gpu, allow_unqualified_gpu);
+            let (_, qualified) = plan
+                .probe_gpu_with(|options| async move {
+                    Ok(("GPU-1".to_owned(), !options.allow_unqualified_gpu))
+                })
+                .await
+                .unwrap();
+            assert_eq!(qualified, !allow_unqualified_gpu);
+        }
     }
 
     /// Save a measurement of `tokens` for `plan`'s profile on this host.
