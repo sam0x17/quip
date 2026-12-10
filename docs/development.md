@@ -853,7 +853,9 @@ after dropping Claude Code `session-owner` lines and Codex
 exported. A Quip export of the chat carries a `foreign_import` record with
 metadata only: format, external id, revision, consumed digest and size,
 stored digest, converter version, first materialized turn, read-only flag,
-entries and checkpoint.
+entries and checkpoint. A journal that imports the export keeps the records
+with the copy, and an export of the copy carries them on; a copy of a
+read-only import refuses turns as the original does.
 
 `--json` prints one object:
 

@@ -731,7 +731,88 @@ fn quip_exports_carry_foreign_records_as_metadata_only() {
     assert!(inspect_session_export(tampered.as_bytes()).is_err());
 }
 
-/// Recomputes the trailer of an edited export.
+/// Starts a turn on a chat's active branch.
+fn begin_turn(store: &mut Store, chat: &Session) -> quip_store::Result<CommandOutcome> {
+    let revision = store.get_branch(chat.active_branch)?.context_revision;
+    store.execute(
+        &CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: chat.id,
+            branch_id: chat.active_branch,
+            expected_revision: revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "continue here"),
+        }),
+        5_000,
+    )
+}
+
+/// Exports a chat and imports it into another journal.
+fn copy_to(source: &Journal, chat: SessionId, target: &mut Journal) -> Session {
+    let mut bytes = Vec::new();
+    source
+        .store
+        .export_session_jsonl(chat, &source.blobs, &mut bytes, 3_000)
+        .unwrap();
+    let inspected = inspect_session_export(&bytes[..]).unwrap();
+    target
+        .store
+        .import_session_export(
+            &bytes[..],
+            &target.blobs,
+            quip_store::SessionImportRequest {
+                export: &inspected,
+                cwd: "/synthetic/copy",
+                environment: EnvironmentId::new(),
+            },
+            4_000,
+        )
+        .unwrap()
+        .0
+}
+
+#[test]
+fn a_read_only_import_stays_read_only_when_copied() {
+    let mut journal = journal();
+    let mut read_only = prepared(&journal, b"locked\n", 2);
+    read_only.read_only = true;
+    let locked = journal
+        .store
+        .import_foreign(&request(), read_only, 2_000)
+        .unwrap()
+        .session;
+    let editable = journal
+        .store
+        .import_foreign(&request(), prepared(&journal, b"open\n", 2), 2_000)
+        .unwrap()
+        .session;
+
+    // Copies of copies keep the verdict, in journals that never imported a
+    // Claude Code or Codex session themselves.
+    let mut first = self::journal();
+    let copy = copy_to(&journal, locked.id, &mut first);
+    assert!(first.version() < journal.version());
+    let mut second = self::journal();
+    let copy_of_copy = copy_to(&first, copy.id, &mut second);
+    for (store, chat) in [
+        (&mut first.store, &copy),
+        (&mut second.store, &copy_of_copy),
+    ] {
+        assert!(
+            matches!(
+                begin_turn(store, chat),
+                Err(StoreError::Conflict(message)) if message.contains("read-only")
+            ),
+            "a copied read-only chat accepted a turn"
+        );
+    }
+
+    // A copy of an editable import is editable.
+    let open = copy_to(&journal, editable.id, &mut first);
+    begin_turn(&mut first.store, &open).unwrap();
+}
+
+/// Recomputes the trailer of an edited export./// Recomputes the trailer of an edited export.
 fn reseal(text: &str) -> String {
     let mut lines: Vec<&str> = text.lines().collect();
     lines.pop();

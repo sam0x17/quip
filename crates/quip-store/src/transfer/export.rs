@@ -154,7 +154,8 @@ fn write_jsonl(
         )));
     }
     let ledger = pi_ledger(c, id)?;
-    let foreign = foreign_import::export_metadata(c, id)?;
+    let mut foreign = foreign_import::export_metadata(c, id)?;
+    foreign.extend(import::copied_foreign_imports(c, id)?);
     // The first pass collects attachment references so the header can state
     // exact counts. Only digests are retained, never node contents.
     let mut references = BTreeMap::new();

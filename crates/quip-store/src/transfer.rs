@@ -17,7 +17,8 @@ mod import;
 pub use html::HtmlHeader;
 pub use import::{IMPORTED_SYSTEM_PROMPT, SessionImportRequest, without_system_prompt};
 pub(crate) use import::{
-    is_transferred_session, validate_payload as validate_imported_payload, with_reserved_kinds,
+    is_read_only_copy, is_transferred_session, validate_payload as validate_imported_payload,
+    with_reserved_kinds,
 };
 
 use crate::{foreign_import::ForeignImportMetadata, pi_import::PiImportRevision, *};

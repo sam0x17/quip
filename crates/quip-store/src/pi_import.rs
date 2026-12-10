@@ -422,7 +422,9 @@ pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Resu
             "branch contains unresolved read-only Pi history".into(),
         ));
     }
-    if foreign_import::is_read_only_branch(connection, branch)? {
+    if foreign_import::is_read_only_branch(connection, branch)?
+        || transfer::is_read_only_copy(connection, branch.session_id)?
+    {
         return Err(StoreError::Conflict(
             "branch contains read-only imported history".into(),
         ));

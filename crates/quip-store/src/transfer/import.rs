@@ -133,6 +133,46 @@ pub(crate) fn is_transferred_session(c: &Connection, id: SessionId) -> Result<bo
     )?)
 }
 
+/// Whether a chat was copied from a Quip export of a read-only Claude Code
+/// or Codex import. Nothing can be added to such a chat before it is
+/// exported, so all of the copy is that history and stays read-only.
+pub(crate) fn is_read_only_copy(c: &Connection, id: SessionId) -> Result<bool> {
+    if schema::version(c)? < schema::SESSION_TRANSFER_SCHEMA_VERSION {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM session_imports s, json_each(s.record, '$.foreign_imports') f
+            WHERE s.session_id = ?1 AND json_extract(f.value, '$.read_only') = 1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// The Claude Code and Codex import records a copied chat carries, so an
+/// export of the copy carries them on.
+pub(crate) fn copied_foreign_imports(
+    c: &Connection,
+    id: SessionId,
+) -> Result<Vec<ForeignImportMetadata>> {
+    if schema::version(c)? < schema::SESSION_TRANSFER_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let record: Option<String> = c
+        .query_row(
+            "SELECT record FROM session_imports WHERE session_id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(record) = record else {
+        return Ok(Vec::new());
+    };
+    check_record(&record)?;
+    let record: ImportRecord = serde_json::from_str(&record)?;
+    Ok(record.foreign_imports)
+}
+
 /// Marks where an imported file recorded a system prompt.
 pub const IMPORTED_SYSTEM_PROMPT: &str = "imported system prompt (not used)";
 
