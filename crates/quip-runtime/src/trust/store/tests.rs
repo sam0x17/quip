@@ -649,7 +649,7 @@ fn grants_of_missing_chats_and_moved_folders_are_collected() {
 }
 
 #[test]
-fn grants_are_evicted_archived_first_then_trusted_and_never_untrusted_live() {
+fn trusted_grants_are_evicted_archived_first_and_untrusted_ones_never() {
     let (_state, store) = new_store();
     let mut file = file_with(10);
     let mut archived = BTreeSet::new();
@@ -657,10 +657,11 @@ fn grants_are_evicted_archived_first_then_trusted_and_never_untrusted_live() {
     for index in 0..MAX_GRANTS {
         let id = SessionId::new();
         ids.push(id);
-        // Two archived grants, two trusted live grants, the rest untrusted
-        // live. Least recently used: the higher index.
+        // Two trusted archived grants, three trusted live grants, one
+        // untrusted archived grant and the rest untrusted live. Least
+        // recently used: the higher index.
         let trusted = index < 4 || index == 7;
-        if index < 2 {
+        if index < 2 || index == 5 {
             archived.insert(id);
         }
         file.sessions
@@ -692,7 +693,9 @@ fn grants_are_evicted_archived_first_then_trusted_and_never_untrusted_live() {
             "{victim}"
         );
     }
-    // Only untrusted live grants are left.
+    // Only untrusted grants are left, the archived chat's included: the
+    // folder's record or decision might admit what it disables.
+    assert!(store.snapshot().file.sessions.contains_key(&ids[5]));
     let before = fs::read(store.path()).unwrap();
     assert_eq!(add(&store).unwrap_err(), TrustError::StoreFull);
     assert_eq!(
@@ -758,6 +761,7 @@ fn the_byte_budget_evicts_archived_grants_then_trusted_grants_then_derived_recor
         trusted_old,
         trusted_new,
         untrusted,
+        untrusted_archived,
     ] = std::array::from_fn(|_| SessionId::new());
     for (id, trusted, archived, used) in [
         (archived_old, true, true, 1),
@@ -765,6 +769,7 @@ fn the_byte_budget_evicts_archived_grants_then_trusted_grants_then_derived_recor
         (trusted_old, true, false, 3),
         (trusted_new, true, false, 4),
         (untrusted, false, false, 0),
+        (untrusted_archived, false, true, 0),
     ] {
         let mut grant = test_grant("/p", trusted, 1, used);
         grant.approved = big().filter(|_| trusted);
@@ -803,7 +808,7 @@ fn the_byte_budget_evicts_archived_grants_then_trusted_grants_then_derived_recor
     fit(&mut trimmed, &presence, &kept, full - item * 2 - item / 2).unwrap();
     assert_eq!(
         trimmed.sessions.keys().copied().collect::<BTreeSet<_>>(),
-        BTreeSet::from([trusted_new, untrusted])
+        BTreeSet::from([trusted_new, untrusted, untrusted_archived])
     );
     assert_eq!(trimmed.records.len(), 3);
 
@@ -811,14 +816,14 @@ fn the_byte_budget_evicts_archived_grants_then_trusted_grants_then_derived_recor
     let mut trimmed = file.clone();
     let bytes = fit(&mut trimmed, &presence, &kept, full - item * 4 - item / 2).unwrap();
     assert_eq!(
-        trimmed.sessions.keys().copied().collect::<Vec<_>>(),
-        [untrusted]
+        trimmed.sessions.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([untrusted, untrusted_archived])
     );
     assert!(!trimmed.records.contains_key("/p/old"));
     assert!(trimmed.records.contains_key("/p/new"));
     assert_eq!(bytes, encode(&trimmed));
 
-    // Explicit records, untrusted live grants and what this write set stay.
+    // Explicit records, untrusted grants and what this write set stay.
     let mut trimmed = file.clone();
     assert_eq!(
         fit(&mut trimmed, &presence, &kept, 100),

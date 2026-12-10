@@ -384,9 +384,9 @@ impl TrustStore {
     /// the next revision, unless nothing changed. Grants of chats that
     /// `chats` reports missing, or whose folder changed, are removed in the
     /// same write. Before the write would pass a limit it evicts, in order,
-    /// grants of archived chats, trusted grants of live chats and derived
-    /// records, never what `change` wrote; when that is not enough the write
-    /// is refused.
+    /// trusted grants of archived chats, trusted grants of live chats and
+    /// derived records, never what `change` wrote; when that is not enough
+    /// the write is refused.
     pub fn update<T>(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
@@ -754,9 +754,11 @@ fn derived_victims<'a>(
     victims.into_iter().map(|(_, path)| path.clone())
 }
 
-/// Grants that may be evicted, in order: those of archived chats, then
-/// trusted grants of live chats, each least recently used first. Untrusted
-/// grants of live chats are never evicted.
+/// Grants that may be evicted, in order: trusted grants of archived chats,
+/// then trusted grants of live chats, each least recently used first. An
+/// untrusted grant is never evicted, archived or not: the record or folder
+/// decision under it could admit what it disables, and unarchiving the chat
+/// would start those resources.
 fn grant_victims<'a>(
     file: &'a StoreFile,
     presence: &'a BTreeMap<SessionId, ChatPresence>,
@@ -766,19 +768,14 @@ fn grant_victims<'a>(
         .sessions
         .iter()
         .filter(|(id, _)| !kept.contains(&Key::Grant(**id)))
-        .filter_map(|(id, grant)| {
+        .filter(|(_, grant)| grant.trusted)
+        .map(|(id, grant)| {
             let archived = matches!(
                 presence.get(id),
                 Some(ChatPresence::Present { archived: true, .. })
             );
-            let class = if archived {
-                0
-            } else if grant.trusted {
-                1
-            } else {
-                return None;
-            };
-            Some((class, grant.last_used_ms, grant.revision, *id))
+            let class = if archived { 0 } else { 1 };
+            (class, grant.last_used_ms, grant.revision, *id)
         })
         .collect();
     victims.sort();
