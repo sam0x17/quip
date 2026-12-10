@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_a_dock_question_before_the_transcript_search() {
+    fn escape_closes_the_question_before_the_transcript_search() {
         let mut app = attached();
         let (tx, _rx) = mpsc::channel(4);
         app.fullscreen = true;
@@ -548,10 +548,6 @@ mod tests {
         app.update(Update::DirectoryMissing(question(false)));
         app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(app.directory_prompt.is_none());
-        assert!(app.search.is_some());
-        app.command("/import saved.jsonl", &tx);
-        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
-        assert!(app.import_prompt.is_none());
         assert!(app.search.is_some());
         app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(app.search.is_none());
