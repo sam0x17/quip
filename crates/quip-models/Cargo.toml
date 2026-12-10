@@ -16,6 +16,11 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 [lints]
 workspace = true
 
+[features]
+# The hidden `bench` module: the stream and request stages one at a time,
+# for the workspace's performance harness.
+bench = []
+
 [dependencies]
 quip-types.workspace = true
 serde.workspace = true
