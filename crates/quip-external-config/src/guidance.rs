@@ -121,6 +121,15 @@ pub const CLAUDE_FEDERATION_INCOMPLETE: Guidance = Guidance {
     text: "ANTHROPIC_FEDERATION_RULE_ID is set (<source>), but workload identity federation also needs <missing>, so Quip can't tell which credential Claude Code would use. Set <missing>, or remove ANTHROPIC_FEDERATION_RULE_ID.",
 };
 
+/// An Anthropic profile whose settings Quip can't read, so it can't tell
+/// where the profile sends requests (slice 3, EP §4.4). `<file>` is the
+/// settings file or how the profile was chosen; `<problem>` says what is
+/// wrong, never what the file holds.
+pub const CLAUDE_PROFILE_UNREADABLE: Guidance = Guidance {
+    code: "claude.profile_unreadable",
+    text: "Quip can't use the Anthropic profile settings in <file>: <problem>. Quip doesn't know where that profile sends requests; fix the profile, or set ANTHROPIC_BASE_URL to its endpoint.",
+};
+
 /// `apiKeyHelper` or `ant` without an absolute `HOME` to run it in (slice
 /// 3).
 pub const CLAUDE_COMMAND_NO_HOME: Guidance = Guidance {

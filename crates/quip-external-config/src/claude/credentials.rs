@@ -29,7 +29,9 @@
 //!    federation rule without the rest of its set gives
 //!    `NotConfigured(claude.federation_incomplete)`; anything else gives
 //!    `NotConfigured(claude.no_usable_credential)`;
-//! 6. the base URL, custom headers, betas, transport variables and billing.
+//! 6. the base URL (`ANTHROPIC_BASE_URL`, else a profile's own `base_url`,
+//!    else the first-party API), custom headers, betas, transport variables
+//!    and billing.
 //!
 //! Resolution runs no command: a command slot holds a
 //! [`CredentialValue::Command`] on its own entry, which the daemon moves
@@ -222,6 +224,10 @@ pub const HELPER_ORIGIN: &str = "apiKeyHelper";
 /// The [`Origin::variable`] of a slot the `ant` CLI's token fills; its
 /// source is where the profile came from.
 pub const ANT_ORIGIN: &str = "ant";
+/// The [`Origin::variable`] of a base URL from an Anthropic profile's
+/// settings (`configs/<name>.json`); its source is where the profile came
+/// from.
+pub const PROFILE_BASE_URL_ORIGIN: &str = "base_url";
 
 /// Where a credential or endpoint value came from: a variable name and a
 /// source, never the value.
@@ -233,23 +239,26 @@ pub struct Origin {
 
 impl Origin {
     /// `ANTHROPIC_AUTH_TOKEN from the env block of user settings`,
-    /// `apiKeyHelper in user settings`, or `ant auth print-credentials`.
+    /// `apiKeyHelper in user settings`, `ant auth print-credentials`, or
+    /// `base_url of the Anthropic profile`.
     pub fn label(&self) -> String {
         match self.variable {
             HELPER_ORIGIN => format!("apiKeyHelper in {}", self.layer_label()),
             ANT_ORIGIN => command::ANT_LABEL.to_owned(),
+            PROFILE_BASE_URL_ORIGIN => "base_url of the Anthropic profile".to_owned(),
             _ => format!("{} from {}", self.variable, self.source.label()),
         }
     }
 
     /// The short form provider surfaces show next to the variable name:
-    /// `user settings env`, or `user settings` for a helper and `ant CLI`
-    /// for the `ant` token.
+    /// `user settings env`, or `user settings` for a helper, `ant CLI` for
+    /// the `ant` token and `Anthropic profile` for a profile's base URL.
     pub fn layer_label(&self) -> &'static str {
         match (self.variable, self.source) {
             (HELPER_ORIGIN, EnvSource::ManagedSettings) => "managed settings",
             (HELPER_ORIGIN, _) => "user settings",
             (ANT_ORIGIN, _) => "ant CLI",
+            (PROFILE_BASE_URL_ORIGIN, _) => "Anthropic profile",
             (_, source) => source.layer_label(),
         }
     }
@@ -761,9 +770,10 @@ const CLOUD_SWITCHES: [(&str, &str); 4] = [
     ("CLAUDE_CODE_USE_ANTHROPIC_AWS", "Claude Platform on AWS"),
 ];
 
-/// Resolves Claude credentials. Reads no file except the Anthropic profile
-/// marker, looks for `ant` on `PATH` only for a profile, and runs nothing:
-/// a helper or `ant` runs when a request needs its value.
+/// Resolves Claude credentials. Reads no file but an Anthropic profile's
+/// marker and settings (never its credentials), looks for `ant` on `PATH`
+/// only for a profile, and runs nothing: a helper or `ant` runs when a
+/// request needs its value.
 pub fn resolve(config: &ClaudeConfig, snapshot: &EnvView, fs: &dyn Fs) -> ClaudeCredentials {
     let mut notices = Vec::new();
     let verdict = verdict(config, snapshot, fs, &mut notices);
@@ -843,29 +853,39 @@ fn verdict(
             Err(verdict) => return verdict,
         }
     }
+    let mut profile = None;
     if bearer.is_none() && api_key.is_none() {
         if env.get("CLAUDE_CODE_OAUTH_TOKEN").is_some() {
             return Verdict::Unsupported(reason(guidance::CLAUDE_SETUP_TOKEN, &[]));
         }
-        let (source, profile) = match profile_source(&env, snapshot, fs) {
+        let found = match profile_source(&env, snapshot, fs) {
             Ok(Some(found)) => found,
             Ok(None) => {
                 return Verdict::NotConfigured(reason(guidance::CLAUDE_NO_USABLE_CREDENTIAL, &[]));
             }
             Err(verdict) => return verdict,
         };
+        if found.unusable_name {
+            return Verdict::Unsupported(reason(
+                guidance::CLAUDE_PROFILE_UNREADABLE,
+                &[
+                    ("file", &found.label),
+                    ("problem", "`ant` doesn't accept that profile name"),
+                ],
+            ));
+        }
         bearer = match ant_command(config, snapshot, &command_env, fs) {
             Ok(command) => Some(Credential {
                 value: CredentialValue::Command(command),
                 origin: Origin {
                     variable: ANT_ORIGIN,
-                    source: profile,
+                    source: found.source,
                 },
             }),
             Err(AntRefusal::Missing) => {
                 return Verdict::NotConfigured(reason(
                     guidance::CLAUDE_ANT_MISSING,
-                    &[("source", &source)],
+                    &[("source", &found.label)],
                 ));
             }
             Err(AntRefusal::NoHome) => {
@@ -875,9 +895,19 @@ fn verdict(
                 ));
             }
         };
+        profile = Some(found);
     }
-    let (base_url, base_url_origin) = match env.get("ANTHROPIC_BASE_URL") {
-        Some((value, origin)) => match BaseUrl::parse(value.value()) {
+    // A profile's own base_url, read only when no ANTHROPIC_BASE_URL
+    // overrides it, as in the SDKs and `ant` (EP §4.4).
+    let profile_base = match (&profile, env.get("ANTHROPIC_BASE_URL")) {
+        (Some(profile), None) => match profile.base_url(fs, snapshot) {
+            Ok(base) => base,
+            Err(verdict) => return verdict,
+        },
+        _ => None,
+    };
+    let (base_url, base_url_origin) = match (env.get("ANTHROPIC_BASE_URL"), profile_base) {
+        (Some((value, origin)), _) => match BaseUrl::parse(value.value()) {
             Some(url) => (url, Some(origin)),
             None => {
                 return Verdict::Unsupported(reason(
@@ -886,7 +916,8 @@ fn verdict(
                 ));
             }
         },
-        None => (
+        (None, Some((url, origin))) => (url, Some(origin)),
+        (None, None) => (
             BaseUrl::parse(DEFAULT_BASE_URL).expect("the default URL parses"),
             None,
         ),
@@ -1069,19 +1100,144 @@ const FEDERATION_NEEDS: [&[&str]; 2] = [
     &["ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_IDENTITY_TOKEN"],
 ];
 
-/// `ANTHROPIC_PROFILE`, complete workload identity federation, or an active
-/// profile under `$XDG_CONFIG_HOME/anthropic` (else `~/.config/anthropic`),
-/// in the SDKs' order: a label for the guidance and where it came from (the
-/// environment for the profile file). A federation rule without the rest of
-/// its set is `NotConfigured(claude.federation_incomplete)`: the SDKs would
-/// skip it, and `ant` would print the token of whatever profile is active.
+/// The most of `active_config` or a profile's settings file that is read.
+const MAX_PROFILE_FILE_BYTES: u64 = 64 * 1024;
+
+/// An Anthropic profile `ant` would print the token of.
+struct Profile {
+    /// How it was chosen, for guidance: `ANTHROPIC_PROFILE from the
+    /// environment`, or `the active profile in ~/.config/anthropic`.
+    label: String,
+    /// The `ant` token's [`Origin::source`].
+    source: EnvSource,
+    /// The profile's name and the folder `ant` keeps it in, when it has one
+    /// (federation without `ANTHROPIC_PROFILE` has none).
+    config: Option<(String, std::path::PathBuf)>,
+    /// A name `ant` and the SDKs refuse: empty, `.`, `..`, or with a
+    /// character other than a letter, digit, `_`, `.` or `-`.
+    unusable_name: bool,
+}
+
+impl Profile {
+    /// The `base_url` in `configs/<name>.json`, when the profile sets one.
+    /// The file holds settings, never tokens (those are in `credentials/`,
+    /// which Quip never opens). A file Quip can't read, or whose
+    /// `base_url` is not an http or https URL, is
+    /// `Unsupported(claude.profile_unreadable)`: the profile's requests
+    /// might go elsewhere than Quip would send them.
+    fn base_url(
+        &self,
+        fs: &dyn Fs,
+        snapshot: &EnvView,
+    ) -> Result<Option<(BaseUrl, Origin)>, Verdict> {
+        let Some((name, dir)) = &self.config else {
+            return Ok(None);
+        };
+        let file = dir.join("configs").join(format!("{name}.json"));
+        let unreadable = |problem: &str| {
+            Verdict::Unsupported(reason(
+                guidance::CLAUDE_PROFILE_UNREADABLE,
+                &[
+                    ("file", crate::label(&file, snapshot).as_str()),
+                    ("problem", problem),
+                ],
+            ))
+        };
+        let bytes = match fs.read(&file, MAX_PROFILE_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            // `ant` reports a profile without settings itself.
+            Err(crate::io::ReadError::NotFound) => return Ok(None),
+            Err(crate::io::ReadError::TooLarge) => return Err(unreadable("it is too large")),
+            Err(_) => return Err(unreadable("it can't be read")),
+        };
+        #[derive(serde::Deserialize)]
+        struct Settings {
+            #[serde(default)]
+            base_url: Option<serde_json::Value>,
+        }
+        // The parse error can quote the file, so it is never shown.
+        let Ok(settings) = serde_json::from_slice::<Settings>(&bytes) else {
+            return Err(unreadable("it is not a JSON object"));
+        };
+        let value = match settings.base_url {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(serde_json::Value::String(value)) => value,
+            Some(_) => return Err(unreadable("its base_url is not a string")),
+        };
+        let value = zeroize::Zeroizing::new(value);
+        if value.trim().is_empty() {
+            return Ok(None);
+        }
+        let url = BaseUrl::parse(&value)
+            .ok_or_else(|| unreadable("its base_url is not an http or https URL"))?;
+        Ok(Some((
+            url,
+            Origin {
+                variable: PROFILE_BASE_URL_ORIGIN,
+                source: self.source,
+            },
+        )))
+    }
+}
+
+/// Whether `ant` and the SDKs accept a profile name: letters, digits, `_`,
+/// `.` and `-`, but not `.` or `..` (the SDKs' `validateProfileName`).
+fn plain_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// The folder `ant` keeps its profiles in: `ANTHROPIC_CONFIG_DIR` when it is
+/// absolute, else `$XDG_CONFIG_HOME/anthropic`, else `~/.config/anthropic`.
+fn profile_dir(env: &CredentialEnv, snapshot: &EnvView) -> Option<std::path::PathBuf> {
+    if let Some((value, _)) = env.get("ANTHROPIC_CONFIG_DIR") {
+        let dir = std::path::PathBuf::from(value.value());
+        if dir.is_absolute() {
+            return Some(dir);
+        }
+    }
+    snapshot
+        .non_empty("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home_dir(snapshot).map(|home| home.join(".config")))
+        .map(|base| base.join("anthropic"))
+}
+
+/// `ANTHROPIC_PROFILE`, complete workload identity federation, or the
+/// active profile in [`profile_dir`], in `ant`'s order. A federation rule
+/// without the rest of its set is
+/// `NotConfigured(claude.federation_incomplete)`: the SDKs would skip it, and
+/// `ant` would print the token of whatever profile is active.
 fn profile_source(
     env: &CredentialEnv,
     snapshot: &EnvView,
     fs: &dyn Fs,
-) -> Result<Option<(String, EnvSource)>, Verdict> {
-    if let Some((_, origin)) = env.get("ANTHROPIC_PROFILE") {
-        return Ok(Some((origin.label(), origin.source)));
+) -> Result<Option<Profile>, Verdict> {
+    let dir = profile_dir(env, snapshot);
+    let named = |name: &str, label: String, source: EnvSource| {
+        let unusable_name = !plain_profile_name(name);
+        Profile {
+            label,
+            source,
+            config: dir
+                .clone()
+                .filter(|_| !unusable_name)
+                .map(|dir| (name.to_owned(), dir)),
+            unusable_name,
+        }
+    };
+    if let Some((value, origin)) = env.get("ANTHROPIC_PROFILE") {
+        return Ok(Some(named(
+            value.value().trim(),
+            origin.label(),
+            origin.source,
+        )));
     }
     if let Some((_, origin)) = env.get("ANTHROPIC_FEDERATION_RULE_ID") {
         let missing: Vec<String> = FEDERATION_NEEDS
@@ -1098,29 +1254,27 @@ fn profile_source(
                 ],
             )));
         }
-        return Ok(Some((origin.label(), origin.source)));
+        return Ok(Some(Profile {
+            label: origin.label(),
+            source: origin.source,
+            config: None,
+            unusable_name: false,
+        }));
     }
-    let Some(base) = snapshot
-        .non_empty("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| home_dir(snapshot).map(|home| home.join(".config")))
-    else {
+    let Some(dir) = dir.clone() else {
         return Ok(None);
     };
-    let marker = base.join("anthropic").join("active_config");
-    Ok(fs
-        .kind(&marker)
-        .is_ok_and(|kind| kind == FileKind::File)
-        .then(|| {
-            (
-                format!(
-                    "the active profile in {}",
-                    crate::label(&base.join("anthropic"), snapshot)
-                ),
-                EnvSource::Shell,
-            )
-        }))
+    let marker = dir.join("active_config");
+    if !fs.kind(&marker).is_ok_and(|kind| kind == FileKind::File) {
+        return Ok(None);
+    }
+    let name = fs
+        .read(&marker, MAX_PROFILE_FILE_BYTES)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    let label = format!("the active profile in {}", crate::label(&dir, snapshot));
+    Ok(Some(named(name.trim(), label, EnvSource::Shell)))
 }
 
 /// Parses `Name: value` lines. Credential and framing headers, malformed

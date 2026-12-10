@@ -242,12 +242,9 @@ impl ClaudeReport {
         report.endpoint = Some(EndpointLabel {
             url: endpoint.base_url.as_string(),
             host: endpoint.base_url.host.clone(),
-            source: endpoint.base_url_origin.map(|origin| {
-                (
-                    origin.variable.to_owned(),
-                    origin.source.layer_label().to_owned(),
-                )
-            }),
+            source: endpoint
+                .base_url_origin
+                .map(|origin| (origin.variable.to_owned(), origin.layer_label().to_owned())),
         });
         let billing = match endpoint.billing {
             credentials::Billing::Metered => Billing::Metered,

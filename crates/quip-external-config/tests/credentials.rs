@@ -12,7 +12,7 @@ use quip_external_config::{
         auth_status::AuthStatus,
         credentials::{
             ANT_ORIGIN, Billing, ClaudeConfig, ClaudeCredentials, Credential, CredentialKind,
-            HELPER_ORIGIN, Verdict, resolve,
+            HELPER_ORIGIN, PROFILE_BASE_URL_ORIGIN, Verdict, resolve,
         },
         env::EnvSource,
         transport::{
@@ -590,6 +590,160 @@ fn a_profile_takes_its_token_from_ant_on_the_absolute_path() {
         ],
     );
     assert!(ready(&resolved).auth.commands().is_empty());
+}
+
+/// A profile's `base_url`, in `configs/<name>.json` under
+/// `ANTHROPIC_CONFIG_DIR` (else the default folder), is where its requests
+/// go unless ANTHROPIC_BASE_URL overrides it, as in `ant` (EP §4.4).
+#[test]
+fn a_profile_sends_requests_to_its_own_base_url() {
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    tree.file(
+        USER,
+        &settings_env(&[
+            ("ANTHROPIC_PROFILE", "work"),
+            ("ANTHROPIC_CONFIG_DIR", "/home/u/profiles"),
+        ]),
+    );
+    tree.file(
+        "/home/u/profiles/configs/work.json",
+        r#"{"base_url":"https://gateway.example/anthropic","workspace_id":"wrkspc_review"}"#,
+    );
+    // The default folder's profile of that name is another one.
+    tree.file(
+        "/home/u/.config/anthropic/configs/work.json",
+        r#"{"base_url":"https://wrong.example"}"#,
+    );
+    let path = [("PATH", "/opt/ant/bin")];
+    let (_, resolved) = run(&tree, &path);
+    let endpoint = ready(&resolved);
+    assert_eq!(
+        endpoint.base_url.as_string(),
+        "https://gateway.example/anthropic"
+    );
+    let origin = endpoint.base_url_origin.unwrap();
+    assert_eq!(origin.variable, PROFILE_BASE_URL_ORIGIN);
+    assert_eq!(origin.source, EnvSource::UserSettings);
+    assert_eq!(origin.layer_label(), "Anthropic profile");
+    assert_eq!(
+        endpoint.provenance()[0],
+        "endpoint: https://gateway.example/anthropic (base_url of the Anthropic profile)"
+    );
+
+    // ANTHROPIC_BASE_URL wins, and the profile's settings aren't read.
+    let recording = RecordingFs::new(&tree);
+    let view = env(&[
+        ("HOME", "/home/u"),
+        ("PATH", "/opt/ant/bin"),
+        ("ANTHROPIC_BASE_URL", "https://proxy.example"),
+    ]);
+    let dir = claude::config_dir(&view).unwrap();
+    let config = ClaudeConfig::load(&recording, &dir.path, Platform::Linux, &view);
+    let resolved = resolve(&config, &view, &recording);
+    let endpoint = ready(&resolved);
+    assert_eq!(endpoint.base_url.as_string(), "https://proxy.example");
+    let origin = endpoint.base_url_origin.unwrap();
+    assert_eq!(origin.variable, "ANTHROPIC_BASE_URL");
+    assert_eq!(origin.source, EnvSource::Shell);
+    assert!(recording.under("/home/u/profiles/configs").is_empty());
+
+    // Without a base_url, or without settings, it's the first-party API.
+    for content in [
+        Some(r#"{"workspace_id":"wrkspc_review"}"#),
+        Some(r#"{"base_url":""}"#),
+        None,
+    ] {
+        let tree = Tree::new();
+        tree.file("/opt/ant/bin/ant", "");
+        if let Some(content) = content {
+            tree.file("/home/u/.config/anthropic/configs/work.json", content);
+        }
+        let (_, resolved) = run(
+            &tree,
+            &[("PATH", "/opt/ant/bin"), ("ANTHROPIC_PROFILE", "work")],
+        );
+        let endpoint = ready(&resolved);
+        assert_eq!(endpoint.base_url.as_string(), "https://api.anthropic.com");
+        assert!(endpoint.base_url_origin.is_none(), "{content:?}");
+    }
+
+    // Settings Quip can't follow are refused without showing what they hold.
+    for (content, problem) in [
+        ("{\"base_url\": secret-ish", "it is not a JSON object"),
+        (r#"{"base_url":42}"#, "its base_url is not a string"),
+        (
+            r#"{"base_url":"ftp://secret-ish.example"}"#,
+            "its base_url is not an http or https URL",
+        ),
+    ] {
+        let tree = Tree::new();
+        tree.file("/opt/ant/bin/ant", "");
+        tree.file("/home/u/.config/anthropic/configs/work.json", content);
+        let (config, resolved) = run(
+            &tree,
+            &[("PATH", "/opt/ant/bin"), ("ANTHROPIC_PROFILE", "work")],
+        );
+        let Verdict::Unsupported(reason) = &resolved.verdict else {
+            panic!("{:?}", resolved.verdict.code());
+        };
+        assert_eq!(reason.code, "claude.profile_unreadable");
+        assert_eq!(
+            reason.text,
+            format!(
+                "Quip can't use the Anthropic profile settings in \
+                 ~/.config/anthropic/configs/work.json: {problem}. Quip doesn't know where \
+                 that profile sends requests; fix the profile, or set ANTHROPIC_BASE_URL to \
+                 its endpoint."
+            )
+        );
+        assert!(!rendered(&config, &resolved).contains("secret-ish"));
+    }
+
+    // A profile name that would leave `configs/` is refused.
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    let (_, resolved) = run(
+        &tree,
+        &[("PATH", "/opt/ant/bin"), ("ANTHROPIC_PROFILE", "../work")],
+    );
+    assert_eq!(resolved.verdict.code(), Some("claude.profile_unreadable"));
+}
+
+/// The active profile marker is looked for under `ANTHROPIC_CONFIG_DIR`
+/// when that is set, and names the profile whose settings are read.
+#[test]
+fn the_active_profile_marker_follows_the_config_dir() {
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_CONFIG_DIR", "/home/u/profiles")]),
+    );
+    tree.file("/home/u/profiles/active_config", "work\n");
+    tree.file(
+        "/home/u/profiles/configs/work.json",
+        r#"{"base_url":"https://gateway.example"}"#,
+    );
+    let (_, resolved) = run(&tree, &[("PATH", "/opt/ant/bin")]);
+    let endpoint = ready(&resolved);
+    assert_eq!(endpoint.base_url.as_string(), "https://gateway.example");
+    assert_eq!(
+        endpoint.base_url_origin.unwrap().variable,
+        PROFILE_BASE_URL_ORIGIN
+    );
+
+    // With ANTHROPIC_CONFIG_DIR set, a marker in the default folder is not
+    // the active profile.
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_CONFIG_DIR", "/home/u/profiles")]),
+    );
+    tree.file("/home/u/.config/anthropic/active_config", "work");
+    let (_, resolved) = run(&tree, &[("PATH", "/opt/ant/bin")]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
 }
 
 /// Workload identity federation counts only with the set the SDKs need,
