@@ -60,7 +60,7 @@ impl Executor {
         costs: &ContextCosts,
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
-    ) -> Result<bool, ExecutorError> {
+    ) -> Result<Compacted, ExecutorError> {
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
@@ -75,7 +75,7 @@ impl Executor {
             error => ExecutorError::Invariant(error.to_string()),
         })?;
         let Some(plan) = plan else {
-            return Ok(false);
+            return Ok(Compacted::Skipped);
         };
         let plan = plan.with_blob_store(&self.blobs);
         let summary_cancellation = compaction::Cancellation::default();
@@ -98,7 +98,7 @@ impl Executor {
         }
         self.append(lease, &loaded.branch, prepared.into_payload())
             .await?;
-        Ok(true)
+        Ok(Compacted::Committed)
     }
 
     pub(super) async fn compaction_failure(
@@ -168,6 +168,14 @@ pub fn context_costs(
         message_images,
     }
 }
+/// The result of an in-turn compaction.
+pub(super) enum Compacted {
+    /// A checkpoint was appended; reload the context.
+    Committed,
+    /// Nothing could be removed.
+    Skipped,
+}
+
 pub(super) fn is_capacity(error: &ModelError) -> bool {
     matches!(
         error.kind,

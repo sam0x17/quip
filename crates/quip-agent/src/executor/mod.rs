@@ -8,6 +8,7 @@ mod mail;
 mod model;
 mod output;
 mod preview;
+mod retry;
 mod skills;
 mod tools;
 
@@ -20,13 +21,15 @@ pub use coordinated::{
     CoordinatedResult, CoordinatedTools, coordinated_tool_definitions,
 };
 pub use journal::load_context;
+use model::{Compacted, has_partial, is_capacity};
 pub use model::{ImageSizes, context_costs};
-use model::{has_partial, is_capacity};
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
+use retry::{Decision, ModelFailure, RequestRetry, decide};
+pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 use tools::pending_calls;
 
 use crate::{
@@ -177,6 +180,11 @@ pub struct Executor {
     /// Current global ceiling, sampled again immediately before tool dispatch.
     pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
+    /// Sampled at each model failure, so a changed setting applies to the next
+    /// one. `None` uses [`RetryPolicy::DISABLED`].
+    pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
+    /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
+    pub retry_clock: Option<Arc<dyn RetryClock>>,
 }
 
 pub struct LoadedContext {
@@ -191,6 +199,15 @@ enum Generation {
         partial: PartialResponse,
         error: ModelError,
     },
+}
+
+/// The typed record of a failed model attempt kept as history.
+fn attempt_failure(error: &ModelError, retry_attempt: Option<u32>) -> AttemptFailure {
+    AttemptFailure {
+        message: bound_retry_error(&error.message),
+        cause: error.transient,
+        retry_attempt,
+    }
 }
 
 impl Executor {
@@ -252,6 +269,7 @@ impl Executor {
         let mut skills_refreshed = false;
         let mut mail_staged = false;
         let mut steering_checked = false;
+        let mut retry = RequestRetry::default();
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -463,11 +481,12 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
             }
-            let mut recovered_capacity = false;
             let generation = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
+                // The route can change between retries, so the ceiling and
+                // the fixed prompt costs are recomputed on every pass.
                 let mut policy = self.policy;
                 policy.replay_thinking = self.request_options.replay_thinking;
                 policy = match policy
@@ -499,9 +518,9 @@ impl Executor {
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
                         Err(error) => {
-                            if matches!(error, bridge::BridgeError::Limit(_)) && !recovered_capacity
+                            if matches!(error, bridge::BridgeError::Limit(_))
+                                && !retry.recovered_capacity
                             {
-                                recovered_capacity = true;
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
@@ -514,11 +533,13 @@ impl Executor {
                                     )
                                     .await
                                 {
-                                    Ok(true) => {
+                                    Ok(Compacted::Committed) => {
+                                        retry.recovered_capacity = true;
                                         loaded = self.load_context(run.branch_id).await?;
                                         continue;
                                     }
-                                    Ok(false) => {}
+                                    // Nothing to remove: the request blocks below.
+                                    Ok(Compacted::Skipped) => {}
                                     Err(error) => {
                                         drop(permit);
                                         return self
@@ -567,8 +588,7 @@ impl Executor {
                             }
                         }
                         Err(error) if error.kind == ErrorKind::Unsupported => {}
-                        Err(error) if is_capacity(&error) && !recovered_capacity => {
-                            recovered_capacity = true;
+                        Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
@@ -581,11 +601,12 @@ impl Executor {
                                 )
                                 .await
                             {
-                                Ok(true) => {
+                                Ok(Compacted::Committed) => {
+                                    retry.recovered_capacity = true;
                                     loaded = self.load_context(run.branch_id).await?;
                                     continue;
                                 }
-                                Ok(false) => {}
+                                Ok(Compacted::Skipped) => {}
                                 Err(error) => {
                                     drop(permit);
                                     return self
@@ -596,14 +617,21 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
+                        // Counting belongs to the request, so a transient
+                        // failure is a failed attempt without output.
+                        Err(error) if error.is_transient() => {
+                            break Generation::Interrupted {
+                                partial: PartialResponse::default(),
+                                error,
+                            };
+                        }
                         Err(error) => {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
                     }
                 }
-                if input_tokens > policy.trigger_tokens() && !recovered_capacity {
-                    recovered_capacity = true;
+                if input_tokens > policy.trigger_tokens() && !retry.recovered_capacity {
                     let reason = if fallback > policy.trigger_tokens() {
                         CompactionReason::Threshold
                     } else {
@@ -614,11 +642,12 @@ impl Executor {
                         .compact((lease, provider), &loaded, policy, &costs, reason, signals)
                         .await
                     {
-                        Ok(true) => {
+                        Ok(Compacted::Committed) => {
+                            retry.recovered_capacity = true;
                             loaded = self.load_context(run.branch_id).await?;
                             continue;
                         }
-                        Ok(false) => {}
+                        Ok(Compacted::Skipped) => retry.recovered_capacity = true,
                         Err(error) => {
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;
@@ -642,7 +671,7 @@ impl Executor {
                     .await;
                 if let Generation::Interrupted { partial, error } = &attempt
                     && is_capacity(error)
-                    && !recovered_capacity
+                    && !retry.recovered_capacity
                 {
                     if has_partial(partial) {
                         self.persist_partial(
@@ -650,10 +679,10 @@ impl Executor {
                             &mut loaded.branch,
                             partial,
                             &error.to_string(),
+                            Some(attempt_failure(error, None)),
                         )
                         .await?;
                     }
-                    recovered_capacity = true;
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
@@ -666,11 +695,12 @@ impl Executor {
                         )
                         .await
                     {
-                        Ok(true) => {
+                        Ok(Compacted::Committed) => {
+                            retry.recovered_capacity = true;
                             loaded = self.load_context(run.branch_id).await?;
                             continue;
                         }
-                        Ok(false) => {
+                        Ok(Compacted::Skipped) => {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
@@ -683,7 +713,7 @@ impl Executor {
                 break attempt;
             };
             drop(permit);
-            match generation {
+            let (partial, failure) = match generation {
                 Generation::Complete(response) => {
                     if revoked.is_some_and(Cancellation::is_cancelled) {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
@@ -714,6 +744,14 @@ impl Executor {
                     }
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
+                    if retry.live {
+                        self.command(Command::RecordModelRetry {
+                            lease,
+                            update: ModelRetryUpdate::Succeeded,
+                        })
+                        .await?;
+                    }
+                    retry = RequestRetry::default();
                     mail_staged = false;
                     steering_checked = false;
                     if !has_tools {
@@ -727,26 +765,75 @@ impl Executor {
                             }
                         }
                     }
+                    continue;
                 }
                 Generation::Interrupted { partial, error } => {
-                    let engine_stopped = !cancellation.is_cancelled()
-                        && revoked.is_some_and(Cancellation::is_cancelled);
-                    let reason = if engine_stopped {
-                        ENGINE_DISABLED_RUN_REASON.into()
-                    } else {
-                        error.to_string()
-                    };
-                    self.persist_partial(lease, &mut loaded.branch, &partial, &reason)
-                        .await?;
-                    return if cancellation.is_cancelled()
-                        || (!engine_stopped && error.kind == ErrorKind::Cancelled)
-                    {
-                        self.pause(lease, reason).await
-                    } else {
-                        self.block(lease, reason).await
-                    };
+                    let cancelled = cancellation.is_cancelled();
+                    let engine_stopped =
+                        !cancelled && revoked.is_some_and(Cancellation::is_cancelled);
+                    if cancelled || engine_stopped || error.kind == ErrorKind::Cancelled {
+                        let reason = if engine_stopped {
+                            ENGINE_DISABLED_RUN_REASON.into()
+                        } else {
+                            error.to_string()
+                        };
+                        self.persist_partial(lease, &mut loaded.branch, &partial, &reason, None)
+                            .await?;
+                        return if engine_stopped {
+                            self.block(lease, reason).await
+                        } else {
+                            self.pause(lease, reason).await
+                        };
+                    }
+                    let reason = error.to_string();
+                    (partial, ModelFailure { error, reason })
                 }
+            };
+            // Decide first, so the failed attempt records the retry it caused.
+            let decision = decide(self.sample_retry_policy(), &retry, &failure.error);
+            self.persist_partial(
+                lease,
+                &mut loaded.branch,
+                &partial,
+                &failure.reason,
+                Some(attempt_failure(&failure.error, decision.retry_attempt())),
+            )
+            .await?;
+            let (attempt, max_attempts, delay_ms) = match decision {
+                Decision::Final { max_attempts } => {
+                    return self
+                        .fail_request(lease, &retry, max_attempts, failure)
+                        .await;
+                }
+                Decision::Retry {
+                    attempt,
+                    max_attempts,
+                    delay_ms,
+                } => (attempt, max_attempts, delay_ms),
+            };
+            // Calls are minted only for an accepted response, and each one
+            // settles before the next request.
+            debug_assert!(
+                prior_tools.pending.is_empty(),
+                "a model retry must not follow accepted tool calls"
+            );
+            let revoked = revoked.cloned();
+            // Release the engine assignment for the backoff.
+            drop(route);
+            if let Some(outcome) = self
+                .back_off(
+                    lease,
+                    (attempt, max_attempts, delay_ms),
+                    &failure,
+                    (&cancellation, revoked),
+                    progress,
+                )
+                .await?
+            {
+                return Ok(outcome);
             }
+            retry.attempt = attempt;
+            retry.live = true;
         }
     }
 

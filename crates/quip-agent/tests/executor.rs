@@ -45,6 +45,9 @@ mod coordinated_execution;
 #[path = "executor_images/mod.rs"]
 mod image_execution;
 
+#[path = "executor_retry/mod.rs"]
+mod retry_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -446,6 +449,8 @@ impl Fixture {
             permissions: None,
             permission_ceiling: None,
             coordinated: None,
+            retry_policy: None,
+            retry_clock: None,
         };
         Self {
             root,
@@ -579,6 +584,7 @@ async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
 }
 
 struct FakeServer {
+    address: std::net::SocketAddr,
     endpoint: EndpointConfig,
     sent: Arc<Notify>,
     sent_count: Arc<AtomicUsize>,
@@ -588,11 +594,9 @@ struct FakeServer {
 impl FakeServer {
     async fn start(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = EndpointConfig::new(&format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint =
+            EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap();
         let sent = Arc::new(Notify::new());
         let notify = sent.clone();
         let sent_count = Arc::new(AtomicUsize::new(0));
@@ -630,6 +634,7 @@ impl FakeServer {
             requests
         });
         Self {
+            address,
             endpoint,
             sent,
             sent_count,

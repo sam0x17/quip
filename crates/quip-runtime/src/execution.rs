@@ -873,6 +873,9 @@ impl Supervisor {
                 .map(|browsers| browsers.session(run.session_id)),
             mcp,
             extensions,
+            // Daemon retries stay off until retry settings are wired in.
+            retry_policy: None,
+            retry_clock: None,
         };
         let settings = self.config.skill_settings.clone();
         let limits = self.config.skill_limits.clone();
