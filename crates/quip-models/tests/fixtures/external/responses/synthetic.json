@@ -32,7 +32,22 @@
         "encrypted_content": "ENCRYPTED-SYNTHETIC-1"
       },
       {
+        "type": "message",
+        "id": "msg_synth",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "I'll read it."
+          }
+        ],
+        "phase": "commentary"
+      },
+      {
         "type": "function_call",
+        "id": "fc_synth",
+        "status": "completed",
         "call_id": "call_0193a5d2-7c1e-7f00-8000-000000000001",
         "name": "read",
         "arguments": "{\"path\":\"src/lib.rs\"}"

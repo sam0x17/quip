@@ -27,7 +27,7 @@ use quip_models::{
         seals::SealMemory,
     },
 };
-use quip_types::{ReasoningSeal, SealFamily, SealKind, TokenUsage, ToolDefinition};
+use quip_types::{ItemTag, ReasoningSeal, SealFamily, SealKind, TokenUsage, ToolDefinition};
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, sync::Arc};
 use support::{
@@ -220,9 +220,10 @@ async fn stream_error(provider: &ResponsesProvider) -> ModelError {
 }
 
 /// EP §5.3.2's synthetic request: instructions, tools, reasoning sealed by
-/// this endpoint and model, reasoning sealed elsewhere, a tool call and its
-/// result with an image, and a later system message, with effort, summary
-/// and the chat's cache key.
+/// this endpoint and model, reasoning sealed elsewhere, a `commentary`
+/// preamble and a tool call sent back with their ids, the call's result with
+/// an image, and a later system message, with effort, summary and the
+/// chat's cache key.
 #[tokio::test]
 async fn the_synthetic_conversation_matches_its_golden() {
     let fake = FakeResponses::start().await;
@@ -246,11 +247,26 @@ async fn the_synthetic_conversation_matches_its_golden() {
                     text: "Reading the file.".into(),
                     seal: seal("ENCRYPTED-SYNTHETIC-1", &here, MODEL),
                 },
-                AssistantPart::tool_call(ToolCall {
-                    id: call.into(),
-                    name: "read".into(),
-                    arguments: json!({"path": "src/lib.rs"}),
-                }),
+                AssistantPart::Text {
+                    text: "I'll read it.".into(),
+                    item: ItemTag {
+                        id: Some("msg_synth".into()),
+                        phase: Some("commentary".into()),
+                    }
+                    .boxed(),
+                },
+                AssistantPart::ToolCall {
+                    call: ToolCall {
+                        id: call.into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "src/lib.rs"}),
+                    },
+                    item: ItemTag {
+                        id: Some("fc_synth".into()),
+                        phase: None,
+                    }
+                    .boxed(),
+                },
             ],
         },
         RequestMessage::Tool {
@@ -543,6 +559,56 @@ async fn reasoning_round_trips_only_to_the_same_endpoint_and_model() {
     let body = String::from_utf8_lossy(&dropped.body).into_owned();
     assert!(!body.contains("ENC-ROUND-TRIP"));
     assert!(!body.contains("Thinking it over."));
+}
+
+/// A tool round goes back whole in one request: the reasoning, the
+/// preamble with its `commentary` phase, and each item's own id next to
+/// the reasoning it was paired with. Nothing is rejected, so nothing is
+/// stripped or sent twice.
+#[tokio::test]
+async fn a_tool_round_goes_back_with_its_phase_and_paired_ids_in_one_request() {
+    let fake = FakeResponses::start().await;
+    let provider = provider(&fake, settings());
+    fake.push(responses::reasoning_preamble_call(
+        MODEL,
+        "ENC-TOOL-ROUND",
+        "I'll read it.",
+        "call_round",
+        json!({"path": "src/lib.rs"}),
+    ));
+    let response = complete(&provider, simple()).await;
+    let mut conversation = simple();
+    conversation.messages.push(RequestMessage::Assistant {
+        parts: response.parts.clone(),
+    });
+    conversation
+        .messages
+        .push(RequestMessage::tool("call_round", "pub mod parser;"));
+    fake.push(responses::text(MODEL, "It exports parser."));
+    let mut stream = provider.stream(conversation).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(!stream.seals_stripped());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "one request per turn");
+    let input = requests[1].json()["input"].clone();
+    assert_eq!(
+        input.as_array().unwrap()[1..],
+        [
+            json!({"type": "reasoning", "id": "rs_fake",
+                   "summary": [{"type": "summary_text", "text": "Planning the read."}],
+                   "encrypted_content": "ENC-TOOL-ROUND"}),
+            json!({"type": "message", "id": "msg_fake", "status": "completed",
+                   "role": "assistant",
+                   "content": [{"type": "output_text", "text": "I'll read it."}],
+                   "phase": "commentary"}),
+            json!({"type": "function_call", "id": "fc_fake", "status": "completed",
+                   "call_id": "call_round", "name": "read",
+                   "arguments": "{\"path\":\"src/lib.rs\"}"}),
+            json!({"type": "function_call_output", "call_id": "call_round",
+                   "output": "pub mod parser;"}),
+        ]
+    );
 }
 
 #[tokio::test]

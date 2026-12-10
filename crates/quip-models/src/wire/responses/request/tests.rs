@@ -338,6 +338,170 @@ fn assistant_parts_keep_their_order_with_reasoning_replayed_exactly() {
     assert_eq!(built.seals, [seal_key("ENC-1")]);
 }
 
+fn tagged_text(text: &str, id: &str, phase: Option<&str>) -> AssistantPart {
+    AssistantPart::Text {
+        text: text.into(),
+        item: ItemTag {
+            id: Some(id.into()),
+            phase: phase.map(str::to_owned),
+        }
+        .boxed(),
+    }
+}
+
+fn tagged_call(call: ToolCall, id: &str) -> AssistantPart {
+    AssistantPart::ToolCall {
+        call,
+        item: ItemTag {
+            id: Some(id.into()),
+            phase: None,
+        }
+        .boxed(),
+    }
+}
+
+/// A gpt-5.5 tool round: reasoning, a `commentary` preamble and a call. The
+/// next request sends the items back as the API returned them: the phase
+/// on the message, and each item's id with `status: "completed"` next to
+/// the reasoning they were paired with.
+fn tool_round() -> CompletionRequest {
+    request(vec![
+        RequestMessage::user("Read src/lib.rs."),
+        assistant(vec![
+            thinking(seal("ENC-1")),
+            tagged_text("I'll read it.", "msg_1", Some("commentary")),
+            tagged_call(
+                call("call_1", "read", json!({"path": "src/lib.rs"})),
+                "fc_1",
+            ),
+        ]),
+        RequestMessage::tool("call_1", "pub mod parser;"),
+        assistant(vec![tagged_text(
+            "It exports `parser`.",
+            "msg_2",
+            Some("final_answer"),
+        )]),
+        RequestMessage::user("Thanks."),
+    ])
+}
+
+#[test]
+fn replayed_items_keep_their_phase_and_their_ids_with_their_reasoning() {
+    let built = build_with(&tool_round(), &Options::default()).unwrap();
+    let input = built.body["input"].as_array().unwrap();
+    assert_eq!(input[1]["type"], "reasoning");
+    assert_eq!(
+        input[2],
+        json!({"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+               "content": [{"type": "output_text", "text": "I'll read it."}],
+               "phase": "commentary"})
+    );
+    assert_eq!(
+        input[3],
+        json!({"type": "function_call", "id": "fc_1", "status": "completed",
+               "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"src/lib.rs\"}"})
+    );
+    // No reasoning led to the final answer: its phase goes back, its id
+    // does not.
+    assert_eq!(
+        input[5],
+        json!({"type": "message", "role": "assistant",
+               "content": [{"type": "output_text", "text": "It exports `parser`."}],
+               "phase": "final_answer"})
+    );
+    // Key order is part of the cached prefix.
+    let keys: Vec<_> = input[2].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["type", "id", "status", "role", "content", "phase"]);
+}
+
+#[test]
+fn ids_stay_out_with_their_reasoning_and_the_phase_goes_back_anyway() {
+    let stripped = build_with(
+        &tool_round(),
+        &Options {
+            strip_seals: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let memory = SealMemory::default();
+    memory.retire(&[seal_key("ENC-1")]);
+    let rejected = build_full(&tool_round(), &Options::default(), Some(&memory)).unwrap();
+    let mut elsewhere = tool_round();
+    let RequestMessage::Assistant { parts } = &mut elsewhere.messages[1] else {
+        unreachable!()
+    };
+    let mut other = seal("ENC-1");
+    other.endpoint = other_key().as_str().into();
+    parts[0] = thinking(other);
+    let moved = build_with(&elsewhere, &Options::default()).unwrap();
+    for built in [stripped, rejected, moved] {
+        let input = built.body["input"].as_array().unwrap();
+        assert!(!built.carries_seals);
+        assert_eq!(
+            input[1],
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "I'll read it."}],
+                   "phase": "commentary"})
+        );
+        assert_eq!(
+            input[2],
+            json!({"type": "function_call", "call_id": "call_1", "name": "read",
+                   "arguments": "{\"path\":\"src/lib.rs\"}"})
+        );
+        assert!(!built.body.to_string().contains("\"status\""));
+    }
+}
+
+#[test]
+fn an_item_follows_the_reasoning_just_before_it() {
+    let mut other = seal("ENC-ELSEWHERE");
+    other.model = "gpt-5.4".into();
+    let built = build_with(
+        &request(vec![
+            RequestMessage::user("hi"),
+            assistant(vec![
+                tagged_text("Before any reasoning.", "msg_0", None),
+                thinking(seal("ENC-1")),
+                tagged_text("Paired.", "msg_1", None),
+                thinking(other),
+                tagged_call(call("call_1", "read", json!({})), "fc_1"),
+                thinking(seal("ENC-2")),
+                tagged_call(call("call_2", "read", json!({})), "fc_2"),
+                tagged_text("Also paired.", "msg_2", Some("Final Answer")),
+            ]),
+        ]),
+        &Options::default(),
+    )
+    .unwrap();
+    let ids: Vec<_> = built.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["type"].as_str().unwrap(),
+                item.get("id").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("message", None),
+            ("message", None),
+            ("reasoning", Some("rs_1")),
+            ("message", Some("msg_1")),
+            ("function_call", None),
+            ("reasoning", Some("rs_1")),
+            ("function_call", Some("fc_2")),
+            ("message", Some("msg_2")),
+        ]
+    );
+    // A phase that is not a plain code stays out.
+    assert!(!built.body.to_string().contains("Final Answer"));
+}
+
 #[test]
 fn reasoning_is_replayed_only_from_this_endpoint_model_and_family() {
     let mut other_endpoint = seal("ENC-ENDPOINT");

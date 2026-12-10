@@ -85,13 +85,15 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
             ),
             added(
                 1,
-                json!({"type": "message", "id": "msg_synth", "role": "assistant", "content": []}),
+                json!({"type": "message", "id": "msg_synth", "role": "assistant", "content": [],
+                       "phase": "final_answer"}),
             ),
             text_delta(1, "It exports `parse`."),
             done(
                 1,
                 json!({"type": "message", "id": "msg_synth", "role": "assistant",
-                       "content": [{"type": "output_text", "text": "It exports `parse`."}]}),
+                       "content": [{"type": "output_text", "text": "It exports `parse`."}],
+                       "phase": "final_answer"}),
             ),
             completed(),
         ],
@@ -133,7 +135,13 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
                 text: "The module re-exports parse.".into(),
                 seal: Some(seal),
             },
-            AssistantPart::text("It exports `parse`."),
+            AssistantPart::Text {
+                text: "It exports `parse`.".into(),
+                item: Some(Box::new(ItemTag {
+                    id: Some("msg_synth".into()),
+                    phase: Some("final_answer".into()),
+                })),
+            },
         ]
     );
     assert_eq!(response.text, "It exports `parse`.");
@@ -141,6 +149,126 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
     assert_eq!(response.usage, usage);
     assert_eq!(response.finish_reason, FinishReason::Stop);
     assert_eq!(response.refusal, None);
+}
+
+fn tag(id: Option<&str>, phase: Option<&str>) -> Option<Box<ItemTag>> {
+    ItemTag {
+        id: id.map(str::to_owned),
+        phase: phase.map(str::to_owned),
+    }
+    .boxed()
+}
+
+/// gpt-5.5 marks a preamble before a tool call `commentary`; the part keeps
+/// that phase and each item's own id, which a later request sends back.
+#[test]
+fn messages_keep_their_id_and_phase_and_calls_their_id() {
+    let mut mapper = mapper();
+    feed(
+        &mut mapper,
+        &[
+            added(0, json!({"type": "reasoning", "id": "rs_1", "summary": []})),
+            done(
+                0,
+                json!({"type": "reasoning", "id": "rs_1", "summary": [],
+                       "encrypted_content": "ENC-1"}),
+            ),
+            // The phase arrives with the item's start; its end leaves it
+            // out.
+            added(
+                1,
+                json!({"type": "message", "id": "msg_1", "role": "assistant", "content": [],
+                       "phase": "commentary"}),
+            ),
+            text_delta(1, "I'll read it."),
+            done(
+                1,
+                json!({"type": "message", "id": "msg_1", "role": "assistant",
+                       "content": [{"type": "output_text", "text": "I'll read it."}]}),
+            ),
+            added(2, call_item("call_1", "read", "")),
+            arguments_delta(2, "{\"path\":\"a\"}"),
+            done(2, call_item("call_1", "read", "{\"path\":\"a\"}")),
+            completed(),
+        ],
+    );
+    let response = mapper.finish().unwrap();
+    assert_eq!(
+        response.parts[1..],
+        [
+            AssistantPart::Text {
+                text: "I'll read it.".into(),
+                item: tag(Some("msg_1"), Some("commentary")),
+            },
+            AssistantPart::ToolCall {
+                call: ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a"}),
+                },
+                item: tag(Some("fc_1"), None),
+            },
+        ]
+    );
+    // The executable call is the same call, without the tag.
+    assert_eq!(response.tool_calls[0].id, "call_1");
+}
+
+#[test]
+fn an_item_end_overrides_its_start_and_odd_ids_and_phases_are_dropped() {
+    let mut mapper = mapper();
+    feed(
+        &mut mapper,
+        &[
+            added(
+                0,
+                json!({"type": "message", "id": "msg_0", "role": "assistant", "content": [],
+                       "phase": "commentary"}),
+            ),
+            text_delta(0, "Stable answer."),
+            done(
+                0,
+                json!({"type": "message", "id": "msg_0", "role": "assistant",
+                       "phase": "partial_answer",
+                       "content": [{"type": "output_text", "text": "Stable answer."}]}),
+            ),
+            // Only its end: the item's text, id and phase still arrive.
+            done(
+                1,
+                json!({"type": "message", "id": "msg_1", "role": "assistant",
+                       "phase": "final_answer",
+                       "content": [{"type": "output_text", "text": " Done."}]}),
+            ),
+            added(
+                2,
+                json!({"type": "message", "id": "msg 2", "role": "assistant", "content": [],
+                       "phase": "Final Answer"}),
+            ),
+            text_delta(2, " Odd."),
+            done(
+                3,
+                json!({"type": "message", "role": "assistant", "phase": 7,
+                       "content": [{"type": "output_text", "text": " Bare."}]}),
+            ),
+            completed(),
+        ],
+    );
+    let response = mapper.finish().unwrap();
+    assert_eq!(
+        response.parts,
+        [
+            AssistantPart::Text {
+                text: "Stable answer.".into(),
+                item: tag(Some("msg_0"), Some("partial_answer")),
+            },
+            AssistantPart::Text {
+                text: " Done.".into(),
+                item: tag(Some("msg_1"), Some("final_answer")),
+            },
+            AssistantPart::text(" Odd."),
+            AssistantPart::text(" Bare."),
+        ]
+    );
 }
 
 #[test]

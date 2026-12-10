@@ -703,9 +703,22 @@ pub mod responses {
 
     /// A message item streamed word by word, at `index`.
     pub fn message(index: u64, text: &str) -> Vec<SseFrame> {
+        message_in_phase(index, text, None)
+    }
+
+    /// [`message`] with the `phase` gpt-5.5 marks its messages with, such
+    /// as `commentary` for a preamble.
+    pub fn message_in_phase(index: u64, text: &str, phase: Option<&str>) -> Vec<SseFrame> {
+        let item = |status: &str, content: Value| {
+            let mut item = json!({"type": "message", "id": "msg_fake", "role": "assistant",
+                                  "status": status, "content": content});
+            if let Some(phase) = phase {
+                item["phase"] = json!(phase);
+            }
+            item
+        };
         let mut frames = vec![event(json!({"type": "response.output_item.added",
-            "output_index": index, "item": {"type": "message", "id": "msg_fake",
-            "role": "assistant", "status": "in_progress", "content": []}}))];
+            "output_index": index, "item": item("in_progress", json!([]))}))];
         for piece in text.split_inclusive(' ') {
             frames.push(event(
                 json!({"type": "response.output_text.delta", "item_id": "msg_fake",
@@ -714,9 +727,8 @@ pub mod responses {
         }
         frames.push(event(
             json!({"type": "response.output_item.done", "output_index": index,
-            "item": {"type": "message", "id": "msg_fake", "role": "assistant",
-                     "status": "completed",
-                     "content": [{"type": "output_text", "text": text, "annotations": []}]}}),
+            "item": item("completed",
+                         json!([{"type": "output_text", "text": text, "annotations": []}]))}),
         ));
         frames
     }
@@ -789,6 +801,23 @@ pub mod responses {
         frames.extend(reasoning(0, "rs_fake", summary, encrypted));
         frames.extend(message(1, text));
         frames.push(completed(model, 40, 0, 9));
+        Scripted::sse(frames)
+    }
+
+    /// A tool round as gpt-5.5 streams it: reasoning, a `commentary`
+    /// preamble, then a function call.
+    pub fn reasoning_preamble_call(
+        model: &str,
+        encrypted: &str,
+        preamble: &str,
+        call_id: &str,
+        arguments: Value,
+    ) -> Scripted {
+        let mut frames = vec![created(model)];
+        frames.extend(reasoning(0, "rs_fake", "Planning the read.", encrypted));
+        frames.extend(message_in_phase(1, preamble, Some("commentary")));
+        frames.extend(function_call(2, call_id, "read", arguments));
+        frames.push(completed(model, 40, 0, 12));
         Scripted::sse(frames)
     }
 

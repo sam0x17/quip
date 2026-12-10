@@ -22,12 +22,18 @@
 //! | another `*_call` item | a `Protocol` error: Quip declares only function tools |
 //! | anything else | nothing; an unknown type is counted |
 //!
+//! A message's `id` and `phase` and a call's `id` are kept, from the
+//! item's `added` or, overriding it, its `done`, as the part's
+//! [`ItemTag`], so a later request can send the item back as it came
+//! (EP §5.3.1). An id that is not a plain id and a phase that is not a
+//! plain code are dropped.
+//!
 //! Usage: `input = input_tokens − cached_tokens`, `cache_read =
 //! cached_tokens`, `cache_write = 0`, `output = output_tokens` (reasoning
 //! included).
 
 use super::error::ApiError;
-use super::request::plain_item_id;
+use super::request::{plain_item_id, plain_phase};
 use crate::{
     AssistantPart, AssistantResponse, BlockKind, ErrorKind, FinishReason, ModelError, ModelEvent,
     PartialResponse, PartialToolCall, Result, StreamLimits, ToolCall, TransientCause,
@@ -35,7 +41,7 @@ use crate::{
     types::{valid_tool_call_id, valid_tool_name},
     wire::{common::ProviderScrub, seals::MAX_SEAL_BYTES, stream::StreamMapper},
 };
-use quip_types::{ReasoningSeal, SealFamily, SealKind, TokenUsage};
+use quip_types::{ItemTag, ReasoningSeal, SealFamily, SealKind, TokenUsage};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 
@@ -95,11 +101,35 @@ enum Item {
     },
     Message {
         text: String,
+        tag: ItemTag,
     },
     Call {
         /// The call's position among the response's tool calls.
         call: usize,
+        tag: ItemTag,
     },
+}
+
+impl Item {
+    /// Takes the `id` and `phase` `item` names, keeping what it leaves out.
+    fn read_tag(&mut self, item: &Map<String, Value>) {
+        let (tag, message) = match self {
+            Self::Message { tag, .. } => (tag, true),
+            Self::Call { tag, .. } => (tag, false),
+            Self::Reasoning { .. } => return,
+        };
+        if let Some(id) = Some(text(item, "id")).filter(|id| plain_item_id(id)) {
+            tag.id = Some(id.to_owned());
+        }
+        if message
+            && let Some(phase) = item
+                .get("phase")
+                .and_then(Value::as_str)
+                .filter(|phase| plain_phase(phase))
+        {
+            tag.phase = Some(phase.to_owned());
+        }
+    }
 }
 
 /// Maps one response's events and assembles it.
@@ -238,7 +268,7 @@ impl EventMapper {
             }
             "response.function_call_arguments.delta" => {
                 let index = output_index(event)?;
-                let Some(Item::Call { call }) = self.items.get(&index) else {
+                let Some(Item::Call { call, .. }) = self.items.get(&index) else {
                     return Err(protocol(
                         "function call arguments arrived for no function call",
                     ));
@@ -285,13 +315,24 @@ impl EventMapper {
         }
         match item_type(item) {
             "reasoning" => self.reasoning(index, events),
-            "message" => self.message(index, events),
+            "message" => {
+                self.message(index, events)?;
+                self.read_tag(index, item);
+                Ok(())
+            }
             "function_call" => {
                 let call = self.call(index, item, events)?;
                 let arguments = text(item, "arguments");
                 self.append_arguments(call, arguments, events)
             }
             other => self.other_item(other),
+        }
+    }
+
+    /// Keeps the id and phase of the message or call at `index`.
+    fn read_tag(&mut self, index: u64, item: &Map<String, Value>) {
+        if let Some(own) = self.items.get_mut(&index) {
+            own.read_tag(item);
         }
     }
 
@@ -345,7 +386,8 @@ impl EventMapper {
             }
             "message" => {
                 self.message(index, events)?;
-                if matches!(self.items.get(&index), Some(Item::Message { text }) if text.is_empty())
+                self.read_tag(index, item);
+                if matches!(self.items.get(&index), Some(Item::Message { text, .. }) if text.is_empty())
                 {
                     let content: String = item
                         .get("content")
@@ -364,10 +406,11 @@ impl EventMapper {
             }
             "function_call" => {
                 let call = match self.items.get(&index) {
-                    Some(Item::Call { call }) => *call,
+                    Some(Item::Call { call, .. }) => *call,
                     Some(_) => return Err(protocol("an output item changed its type")),
                     None => self.call(index, item, events)?,
                 };
+                self.read_tag(index, item);
                 let partial = &mut self.partial.tool_calls[call];
                 if partial.id.is_empty() {
                     text(item, "call_id").clone_into(&mut partial.id);
@@ -435,6 +478,7 @@ impl EventMapper {
                     index,
                     Item::Message {
                         text: String::new(),
+                        tag: ItemTag::default(),
                     },
                 );
                 Ok(())
@@ -471,7 +515,12 @@ impl EventMapper {
             name: Some(name),
             arguments: String::new(),
         });
-        self.items.insert(index, Item::Call { call });
+        let mut own = Item::Call {
+            call,
+            tag: ItemTag::default(),
+        };
+        own.read_tag(item);
+        self.items.insert(index, own);
         Ok(call)
     }
 
@@ -483,7 +532,7 @@ impl EventMapper {
         if self.partial.text.len() + text.len() > self.limits.output_text_bytes {
             return Err(limit());
         }
-        if let Some(Item::Message { text: own }) = self.items.get_mut(&index) {
+        if let Some(Item::Message { text: own, .. }) = self.items.get_mut(&index) {
             own.push_str(text);
         }
         self.partial.text.push_str(text);
@@ -687,8 +736,11 @@ impl EventMapper {
         let mut parts = Vec::with_capacity(self.items.len());
         for item in self.items.values() {
             match item {
-                Item::Message { text } if text.is_empty() => {}
-                Item::Message { text } => parts.push(AssistantPart::text(text.clone())),
+                Item::Message { text, .. } if text.is_empty() => {}
+                Item::Message { text, tag } => parts.push(AssistantPart::Text {
+                    text: text.clone(),
+                    item: tag.clone().boxed(),
+                }),
                 Item::Reasoning {
                     text, seal: None, ..
                 } if text.is_empty() => {}
@@ -696,9 +748,12 @@ impl EventMapper {
                     text: text.clone(),
                     seal: seal.clone(),
                 }),
-                Item::Call { call } => {
+                Item::Call { call, tag } => {
                     if let Some(call) = calls.get(*call) {
-                        parts.push(AssistantPart::tool_call(call.clone()));
+                        parts.push(AssistantPart::ToolCall {
+                            call: call.clone(),
+                            item: tag.clone().boxed(),
+                        });
                     }
                 }
             }

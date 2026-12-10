@@ -8,6 +8,12 @@
 //!   and this model, byte-exact with its item id and summary parts, and
 //!   only before a message or call of the same turn, as the API returned
 //!   it; any other thinking is left out.
+//! - A message keeps the `phase` its item had (`commentary` for a preamble,
+//!   `final_answer`), as Codex and Pi send it back: without it the model
+//!   can take an earlier preamble for a final answer. A message's or call's
+//!   own item id goes back, with `status: "completed"`, only when the
+//!   reasoning item that led to it in the same turn is replayed: the API
+//!   pairs the ids, so an id whose reasoning is left out stays out too.
 //! - A tool result is a `function_call_output` whose `output` is the text,
 //!   or, with images, a list of `input_text` and `input_image` parts.
 //! - `store` is always false and the encrypted reasoning is always asked
@@ -27,7 +33,7 @@ use crate::{
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use quip_types::{ReasoningSeal, SealFamily, SealKind};
+use quip_types::{ItemTag, ReasoningSeal, SealFamily, SealKind};
 use serde_json::{Map, Value, json};
 
 /// The most input items the Responses API takes in one request.
@@ -38,9 +44,11 @@ pub const COMPACT_AT_ITEMS: usize = 12_000;
 pub const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 /// Text for a user message that would otherwise be empty.
 pub const NO_CONTENT: &str = "(no content)";
-/// The longest reasoning item id replayed; a longer or odd one is left out
-/// of the item.
+/// The longest output item id replayed; a longer or odd one is left out of
+/// the item.
 const MAX_ITEM_ID_CHARS: usize = 256;
+/// The longest message phase kept.
+const MAX_PHASE_CHARS: usize = 32;
 
 /// Everything a request needs beyond the conversation.
 #[derive(Clone, Debug)]
@@ -278,36 +286,48 @@ impl<'a> Items<'a> {
                 // Reasoning waits for the item it led to: one followed by
                 // nothing is left out (see [`count_items`]).
                 let mut reasoning = Vec::new();
+                // Whether the reasoning that led to the next items is
+                // replayed, which their ids go back with.
+                let mut paired = false;
                 for part in parts {
                     let item = match part {
                         AssistantPart::Thinking { seal, .. } => {
-                            if let Some(seal) = replayable(seal.as_deref(), self.plan) {
-                                reasoning.push(seal);
-                            }
+                            let seal = replayable(seal.as_deref(), self.plan);
+                            paired = seal.is_some();
+                            reasoning.extend(seal);
                             continue;
                         }
-                        AssistantPart::Text { text, .. } => {
+                        AssistantPart::Text { text, item } => {
                             if text.trim().is_empty() {
                                 continue;
                             }
-                            json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": text}],
-                            })
+                            let mut message = output_item("message", item.as_deref(), paired);
+                            message.insert("role".into(), json!("assistant"));
+                            message.insert(
+                                "content".into(),
+                                json!([{"type": "output_text", "text": text}]),
+                            );
+                            if let Some(phase) = item
+                                .as_deref()
+                                .and_then(|item| item.phase.as_deref())
+                                .filter(|phase| plain_phase(phase))
+                            {
+                                message.insert("phase".into(), json!(phase));
+                            }
+                            Value::Object(message)
                         }
-                        AssistantPart::ToolCall { call, .. } => {
+                        AssistantPart::ToolCall { call, item } => {
                             let arguments = if call.arguments.is_object() {
                                 call.arguments.to_string()
                             } else {
                                 "{}".to_owned()
                             };
-                            json!({
-                                "type": "function_call",
-                                "call_id": wire_call_id(&call.id),
-                                "name": wire_tool_name(&call.name),
-                                "arguments": arguments,
-                            })
+                            let mut function =
+                                output_item("function_call", item.as_deref(), paired);
+                            function.insert("call_id".into(), json!(wire_call_id(&call.id)));
+                            function.insert("name".into(), json!(wire_tool_name(&call.name)));
+                            function.insert("arguments".into(), json!(arguments));
+                            Value::Object(function)
                         }
                     };
                     for seal in reasoning.drain(..) {
@@ -395,6 +415,30 @@ fn reasoning_item(seal: &ReasoningSeal) -> Value {
     item.insert("summary".into(), Value::Array(summary));
     item.insert("encrypted_content".into(), json!(seal.payload));
     Value::Object(item)
+}
+
+/// The start of a `message` or `function_call` item: its type, then its id
+/// and `status: "completed"` when `paired`, that is when the reasoning that
+/// led to it is replayed and the item kept a plain id.
+fn output_item(kind: &str, item: Option<&ItemTag>, paired: bool) -> Map<String, Value> {
+    let mut output = Map::new();
+    output.insert("type".into(), json!(kind));
+    if let Some(id) = item
+        .and_then(|item| item.id.as_deref())
+        .filter(|id| paired && plain_item_id(id))
+    {
+        output.insert("id".into(), json!(id));
+        output.insert("status".into(), json!("completed"));
+    }
+    output
+}
+
+/// A message phase as the API names them, such as `commentary` or
+/// `final_answer`: lower-case letters and `_`.
+pub(crate) fn plain_phase(phase: &str) -> bool {
+    !phase.is_empty()
+        && phase.len() <= MAX_PHASE_CHARS
+        && phase.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// An item id as the API issues them, such as `rs_68ad…`.
