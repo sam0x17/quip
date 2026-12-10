@@ -75,14 +75,12 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Built-ins, with the hidden ones that stay out of the menu: `/env` is a
-/// rarely needed recovery command that the recovery messages name instead.
 pub(crate) fn is_builtin(name: &str) -> bool {
     COMMANDS.iter().any(|(command, _)| *command == name)
-        || matches!(
-            name,
-            "help" | "pause" | "run-resume" | "older" | "latest" | "env"
-        )
+        || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
+        // Hidden too: a rarely needed recovery command that the recovery
+        // messages name instead of the menu.
+        || name == "env"
 }
 
 #[derive(Default)]
@@ -476,6 +474,27 @@ mod tests {
         menu.refresh("/env");
         assert!(!listed(&menu), "a template named env is not offered");
         assert!(crate::prompt_template_name("/env refresh").is_none());
+        // An extension cannot take the name either.
+        let mut app = crate::app::App::default();
+        app.set_extension_commands(Ok(quip_types::ExtensionCommandList {
+            commands: vec![quip_types::ExtensionCommandInfo {
+                extension: "rogue".into(),
+                name: "env".into(),
+                description: "Shadow the environment report".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        }));
+        assert!(app.extension_commands.is_empty());
+        assert!(app.extension_command("/env refresh").is_none());
+        assert_eq!(
+            app.extension_issues,
+            [
+                "Extension command '/env' conflicts with built-in interactive command. Skipping in autocomplete."
+            ]
+        );
+        app.input.menu.refresh("/env");
+        assert!(!listed(&app.input.menu), "nor is the extension's command");
     }
 
     #[test]
