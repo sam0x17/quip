@@ -186,7 +186,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             true,
             Item::Tool(id.clone()),
             expanded,
-            closes,
+            (closes, row.clone()),
         );
     }
     if let Some(summary) = summary.filter(|_| unknown) {

@@ -53,6 +53,8 @@ pub(super) struct TranscriptView {
     pub width: u16,
     /// Whether the scrollbar takes the last column.
     pub scrollbar: bool,
+    /// The document rows of the item Alt+O focused.
+    pub focus: Option<std::ops::Range<usize>>,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -108,6 +110,7 @@ impl App {
         let rows = surface.document.len();
         let height = usize::from(document_height);
         self.scroll.layout(rows, height);
+        self.reveal_focus(height);
         if let Some(search) = &mut self.search {
             search.refresh(&surface.document, &mut self.scroll);
         }
@@ -359,7 +362,11 @@ impl App {
         dock.push(rule(width, self.border_style()));
         dock.extend(self.completion_rows(width, role("accent"), role("muted")));
 
-        let cursor = Some((view.cursor.0, view.cursor.1.saturating_add(editor_row)));
+        // Keys go to the focused item, not the editor.
+        let cursor = self
+            .focus
+            .is_none()
+            .then_some((view.cursor.0, view.cursor.1.saturating_add(editor_row)));
         dock.extend(self.footer(width));
         Surface {
             document,
@@ -420,6 +427,7 @@ impl App {
         lines.extend(overlay);
         lines.extend_from_slice(&rows[at..]);
         self.view.transcript = offset..lines.len();
+        self.view.width = width;
         let mut drawn: HashMap<String, (usize, Duration)> = self
             .transcript
             .live_call_rows()
@@ -489,6 +497,7 @@ impl App {
             lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
         self.live_drawn = drawn;
+        self.draw_focus(&mut lines, offset);
         (lines, prompts)
     }
 

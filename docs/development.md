@@ -782,6 +782,7 @@ replay and print output.
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Click | Fullscreen only: show one more level of one item. A row of several calls opens into Pi's collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A settled tool box, thinking block, or skill, compaction or branch-summary card toggles as Pi's click does. A click is a left press and release on one cell without a drag; a box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
+| Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
@@ -896,6 +897,31 @@ level, a second click shows Pi's expanded level, and a third returns the row.
 An edit's diff is the same at both levels, so its row and its diff box simply
 toggle. Under Ctrl-O a click on an open group's row closes it, and a click on
 a single call's expanded box returns its row.
+
+Alt-O does what a click does from the keyboard, and in regular mode, which has
+no mouse, it is the only way to open one item. It focuses the newest item on
+screen, which while the view follows output is the newest item in the chat:
+an activity, change, agent or mail row, a tool box, a thinking block, a mail
+card, or a skill, compaction or branch-summary card. The focused item takes
+the selection background over all its rows, a box's padding included, and the
+editor's cursor hides while it has focus. A terminal that reports no colors
+shows it in reverse video. Up and Down move to the previous or next item, and
+in fullscreen the view scrolls to keep the focused one shown, its last row
+above the jump button. Enter or Space shows one more level of it, as a click
+does, and focus follows a row into the box it becomes and back to the row.
+Esc or a second Alt-O leaves and interrupts nothing, so a running turn goes
+on until the next Esc. Any other key leaves and is then handled as usual: a
+typed character reaches the editor, and Ctrl-O toggles every row. Opening a
+dialog, a selector or search, or switching chats also ends focus. Leaving
+keeps the view where focus scrolled it.
+
+In regular mode, the rows above the ones the next frame can redraw are in
+scrollback, where any change takes a full reprint. So there Alt-O starts on,
+and Up and Down move among, only the items whose rows are all below that line;
+with none, Alt-O says `No items to inspect on screen.` An item that output
+pushes above that line keeps focus. Toggling it reprints the chat once, after
+fetching the diffs it shows, as Ctrl-O does, and leaving it or moving off it
+reprints once more to clear its highlight.
 
 Agent tools have rows of their own, as Claude Code's background agents do.
 Pi has no agent tools, so no switch governs these rows, and the `Pi 1.8`
@@ -1022,13 +1048,13 @@ no longer fetched ahead.
 
 In regular mode, a box that appears above the screen changes rows in
 scrollback, which takes a full render, and so would each diff arriving after
-it. So there Ctrl-O, and an appearance saved in `/settings` such as the `Pi
-1.8` preset, first fetch the diffs of the edits whose boxes they show, newest
-first and before any other, and change the transcript once they are in, or
-after two seconds at most. A second Ctrl-O while the first waits cancels it.
-Diffs that miss the two seconds show `Loading diff…` and appear together once
-all of them still being fetched are in, so they take at most one more full
-render. Diffs the terminal stopped fetching, those of edits that left the
+it. So there Ctrl-O, an appearance saved in `/settings` such as the `Pi 1.8`
+preset, and Alt-O's Enter or Space first fetch the diffs of the edits whose
+boxes they show, newest first and before any other, and change the transcript
+once they are in, or after two seconds at most. A second Ctrl-O while the
+first waits cancels it. Diffs that miss the two seconds show `Loading diff…`
+and appear together once all of them still being fetched are in, so they take
+at most one more full render. Diffs the terminal stopped fetching, those of edits that left the
 history window or that are off screen once the window's diffs no longer fit
 the cache, are not waited for. Fullscreen has no scrollback to reprint and
 changes at once.
@@ -1085,7 +1111,8 @@ issue. `/login` and `/logout` describe endpoint credentials in
 installed version and source revision with a link to the commit history.
 `/pi-settings` opens the same appearance settings as `/appearance`.
 
-`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. In
+`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. Pi's
+Other table gains one row, Alt-O's, since it works in both modes. In
 fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
 addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
@@ -1489,6 +1516,17 @@ failed commands, rows without facts, the boxes that stay, narrow widths, and
 the piece cache: rows drawn piece by piece as nodes, facts, switches and
 clicks arrive equal rows drawn at once, at 20, 80, 120 and 200 columns.
 
+The `focus-*` goldens draw Alt-O's item focus on the calc fix turn at 120x40
+and 80x24 (TX-11): the newest item focused, an edit's row, its diff box after
+Enter, and the failed command's box after Space. The tests in
+`crates/quip-tui/src/app/golden/focus.rs` also move focus through every item
+of a scrolled view, keeping each on screen, open a group into its boxes and
+move into them, leave with Esc during a turn and check that only the next Esc
+pauses it, leave on a typed character, Ctrl-O and Ctrl-Shift-F, find nothing
+to inspect, end focus when another chat attaches, and draw the focus in
+reverse video with the fallback palette. Unit tests in
+`crates/quip-tui/src/app/focus_tests.rs` cover which keys focus takes.
+
 Regular mode has its own model test. The inline renderer plans each update
 (unchanged, rows repainted in place, a reprint from a row, or Pi's full
 render) and then writes it. Tests in `crates/quip-tui/src/terminal/model.rs`
@@ -1496,8 +1534,11 @@ and the baseline walk, which draws after every update and key as the run loop
 does, feed the written bytes to a small terminal with scrollback and check that
 it shows exactly the document, scrollback included, after each update (TX-16).
 Further tests check that Ctrl-O and the `Pi 1.8` preset each take one full
-render with the diff already shown, that late diffs take at most one more, and
-that a live row in scrollback holds still (TX-12).
+render with the diff already shown, that late diffs take at most one more,
+that a live row in scrollback holds still (TX-12), and that Alt-O's focus
+stays inside the window, toggles boxes there without a full render, and
+toggles an item pushed above the window with one that already shows its diff
+(TX-11).
 The cursor can climb only over the document rows still on the screen: at most
 one row less than the terminal's height, and fewer after the document shrinks,
 because the rows above it have scrolled into scrollback. A change above that
@@ -1549,8 +1590,14 @@ on a FIFO as a live row, Ctrl-O keeping reads at their header, and clicks
 opening one level at a time. `regular_compact` (TX-12) runs the default
 appearance in regular mode on a 12-row terminal and counts the scrollback
 clears after Ctrl-O, a second Ctrl-O and Ctrl-T: one each, with the edit's diff
-in the first reprint and no `Loading diff…`. `pi_oracle.py` compares Quip with Pi 1.8 through
-`.local/verification/pi-ui-oracle`; it needs Pi under
+in the first reprint and no `Loading diff…`. `focus` (TX-11) sends Alt-O as
+`ESC o`. In fullscreen it focuses a check held on a FIFO, opens its pending box
+and returns the row, leaves with Esc while the turn goes on, moves to an edit
+and opens its diff, and leaves on a typed character that reaches the editor.
+In regular mode on a 12-row terminal it keeps focus on an edit that the
+answer pushes into scrollback, and counts one scrollback clear for the toggle,
+with the diff in, and one for leaving. `pi_oracle.py` compares Quip with Pi
+1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
 `~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
 The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and
 Quip, both in regular mode, through the same eight scripted edits and fails

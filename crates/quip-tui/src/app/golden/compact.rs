@@ -29,20 +29,20 @@ use std::sync::Arc;
 
 const PROJECT: &str = "/work/fixture/project";
 /// The first turn's nodes, through its answer.
-const TURN: usize = 15;
+pub(super) const TURN: usize = 15;
 /// The first turn's nodes, through the re-run's result: the rows end the
 /// transcript, so even the smallest screen shows them.
 const ROWS: usize = 14;
 const SIZES: [(u16, u16); 4] = [(120, 40), (80, 24), (40, 20), (20, 12)];
 
-fn nodes() -> Vec<ConversationNode> {
+pub(super) fn nodes() -> Vec<ConversationNode> {
     let value: serde_json::Value =
         serde_json::from_str(include_str!("../goldens/compact.json")).expect("fixture JSON");
     serde_json::from_value(value["root"].clone()).expect("fixture nodes")
 }
 
 /// The facts of every call settled in `nodes`.
-fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
+pub(super) fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
     let results: HashMap<&str, (String, bool)> = nodes
         .iter()
         .filter_map(|node| match &node.payload {
@@ -132,7 +132,7 @@ fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
 
 /// An app attached to the chat's first `count` nodes, drawn with the dark
 /// test palette and the default appearance: compact, thinking hidden.
-fn attached(count: usize) -> App {
+pub(super) fn attached(count: usize) -> App {
     let nodes = nodes();
     let nodes = &nodes[..count];
     let first = &nodes[0];
@@ -241,7 +241,7 @@ const CALC_FILE: EditFile = EditFile {
     removed: 4,
 };
 
-fn control(app: &mut App, actions: &mpsc::Sender<Action>, character: char) {
+pub(super) fn control(app: &mut App, actions: &mpsc::Sender<Action>, character: char) {
     app.key(
         KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL),
         actions,
@@ -250,7 +250,7 @@ fn control(app: &mut App, actions: &mpsc::Sender<Action>, character: char) {
 
 /// Ask for the patches the screen needs, as the run loop does after a
 /// draw, and answer them with the edit's recorded patch.
-fn serve_patches(
+pub(super) fn serve_patches(
     app: &mut App,
     actions: &mpsc::Sender<Action>,
     asked: &mut mpsc::Receiver<Action>,
@@ -319,7 +319,7 @@ fn click(app: &mut App, actions: &mpsc::Sender<Action>, width: u16, height: u16,
     }
 }
 
-fn transcript_text(app: &mut App, width: u16) -> Vec<String> {
+pub(super) fn transcript_text(app: &mut App, width: u16) -> Vec<String> {
     app.transcript
         .rows(width)
         .iter()
@@ -407,7 +407,7 @@ fn click_screens_match_their_goldens() {
 
 /// The second turn's count of the sample rows, which follows its read of
 /// the notes and shares a message with hidden thinking.
-const COUNT: usize = 18;
+pub(super) const COUNT: usize = 18;
 
 /// TX-04 (design 3.6): the second turn's count of the sample rows held
 /// while it runs, 12 seconds after the TUI first saw it. The call is a live
@@ -488,7 +488,7 @@ fn live_screens_match_their_goldens() {
 }
 
 /// The text of a `width` x `height` screen, row by row.
-fn screen_text(app: &mut App, width: u16, height: u16) -> Vec<String> {
+pub(super) fn screen_text(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
     terminal.draw(|frame| app.draw(frame)).expect("test draw");
     let buffer = terminal.backend().buffer();
@@ -499,7 +499,7 @@ fn screen_text(app: &mut App, width: u16, height: u16) -> Vec<String> {
 
 /// Start a run on an app attached through the count's message, with the
 /// executor's preview of the count as it runs.
-fn run_count(app: &mut App) {
+pub(super) fn run_count(app: &mut App) {
     let all = nodes();
     let NodePayload::Message(message) = &all[COUNT].payload else {
         panic!("the count's message");

@@ -3,6 +3,7 @@ mod compaction;
 pub(crate) mod completion;
 mod delete;
 mod extensions;
+mod focus;
 #[cfg(test)]
 mod golden;
 mod input;
@@ -465,6 +466,8 @@ struct App {
     patches: patches::Patches,
     /// A change waiting for the patches of the edits it shows.
     prefetch: Option<patches::Prefetch>,
+    /// The transcript item Alt+O focused.
+    focus: Option<focus::Focus>,
 }
 
 impl Default for App {
@@ -546,6 +549,7 @@ impl Default for App {
             tool_summaries: HashMap::new(),
             patches: Default::default(),
             prefetch: None,
+            focus: None,
         }
     }
 }
@@ -905,6 +909,7 @@ impl App {
                 self.picker_delete = None;
                 self.picker_notice = None;
                 self.picker_flash = None;
+                self.focus = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
                     if !keep_summary_draft {
@@ -3409,7 +3414,8 @@ mod tests {
 
     #[test]
     fn hotkeys_are_local_and_copy_shortcut_preserves_the_composer() {
-        // Regular mode lists only Pi's tables; its keys are the ones that work.
+        // Regular mode lists only Pi's tables, plus Alt+O (D21), its one
+        // per-item key; its keys are the ones that work.
         let mut app = attached();
         let (tx, _rx) = mpsc::channel(4);
         app.fullscreen = false;
@@ -3424,6 +3430,12 @@ mod tests {
             .join("\n");
         assert!(table.contains("Keyboard Shortcuts") && table.contains("Slash commands"));
         assert!(!table.contains("Fullscreen") && !table.contains("Search transcript"));
+        let alt_o = if cfg!(target_os = "macos") {
+            "Option+O"
+        } else {
+            "Alt+O"
+        };
+        assert!(table.contains(alt_o) && table.contains("Inspect items"));
 
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
@@ -3441,6 +3453,7 @@ mod tests {
             assert!(table.contains("Keyboard Shortcuts") && table.contains("Navigation"));
             assert!(table.contains("Ctrl+X") && table.contains("Ctrl+G"));
             if width == 140 {
+                assert!(table.contains("Inspect items"));
                 assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
             }

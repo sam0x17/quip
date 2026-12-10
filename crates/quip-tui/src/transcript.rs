@@ -130,6 +130,37 @@ pub(crate) struct Region {
     /// instead of toggling the box: a single call's row opened into its
     /// box, which is at its most detailed level (design 3.1).
     pub(crate) closes: Option<Item>,
+    /// The single call's row a box was opened from, at either of Pi's
+    /// levels, which Alt+O's focus follows from the row to its box.
+    pub(crate) from: Option<Item>,
+}
+
+/// An item as the last [`Transcript::rows`] and [`Transcript::live_rows`]
+/// calls drew it, with rows counted from the transcript's first row as
+/// drawn with the live calls in place.
+pub(crate) struct Drawn<'a> {
+    /// The rows a click on the item reaches.
+    pub(crate) rows: Range<usize>,
+    /// Every row the item takes: a box's or card's rows with the padding
+    /// rows above and below them.
+    pub(crate) covers: Range<usize>,
+    pub(crate) region: &'a Region,
+}
+
+impl<'a> Drawn<'a> {
+    /// `region` drawn `by` rows further down than it was rendered.
+    fn at(region: &'a Region, by: usize) -> Self {
+        let covers = if region.inner {
+            region.rows.start.saturating_sub(1)..region.rows.end + 1
+        } else {
+            region.rows.clone()
+        };
+        Self {
+            rows: region.rows.start + by..region.rows.end + by,
+            covers: covers.start + by..covers.end + by,
+            region,
+        }
+    }
 }
 
 /// What a click toggles, as Pi's `MouseRegion`s do.
@@ -415,32 +446,102 @@ impl Transcript {
     /// Rows count from the transcript's first as drawn with the live
     /// calls ([`Transcript::live_rows`]).
     pub(crate) fn click(&mut self, row: usize, column: u16, width: u16) -> bool {
-        let overlay = &self.overlay;
-        let (regions, row) = if row < overlay.at {
-            (&self.cached_regions, row)
-        } else if row < overlay.at + overlay.rows {
-            (&overlay.regions, row - overlay.at)
-        } else {
-            (&self.cached_regions, row - overlay.rows)
-        };
-        let Some(region) = regions.iter().find(|region| {
-            region.rows.contains(&row)
-                && (!region.inner || (1..width.saturating_sub(1)).contains(&column))
-        }) else {
+        let Some(region) = self
+            .drawn()
+            .find(|drawn| {
+                drawn.rows.contains(&row)
+                    && (!drawn.region.inner || (1..width.saturating_sub(1)).contains(&column))
+            })
+            .map(|drawn| drawn.region.clone())
+        else {
             return false;
         };
-        let (item, open) = (region.item.clone(), region.open);
-        match region.closes.clone() {
-            Some(row) => {
-                self.overrides.remove(&item);
-                self.overrides.insert(row, false);
-            }
-            None => {
-                self.overrides.insert(item, !open);
-            }
-        }
+        self.open_one_more(&region);
         self.cached_width = None;
         true
+    }
+
+    /// Show one more level of `item` as drawn last, as a click on it does.
+    /// Returns whether the item was drawn.
+    pub(crate) fn toggle(&mut self, item: &Item) -> bool {
+        let Some(region) = self.drawn_item(item) else {
+            return false;
+        };
+        self.open_one_more(&region);
+        self.cached_width = None;
+        true
+    }
+
+    /// The edits [`Transcript::edits`] would list once [`Transcript::toggle`]
+    /// showed one more level of `item`. Nothing drawn changes.
+    pub(crate) fn edits_toggling(&mut self, item: &Item) -> Vec<String> {
+        let Some(region) = self.drawn_item(item) else {
+            return self.edits();
+        };
+        let overrides = self.overrides.clone();
+        self.open_one_more(&region);
+        let edits = self.edits_in(&self.group());
+        self.overrides = overrides;
+        edits
+    }
+
+    fn drawn_item(&self, item: &Item) -> Option<Region> {
+        self.drawn()
+            .find(|drawn| drawn.region.item == *item)
+            .map(|drawn| drawn.region.clone())
+    }
+
+    /// Set what a click on `region` changes: a single call's box at its
+    /// last level returns to its row, and any other item toggles.
+    fn open_one_more(&mut self, region: &Region) {
+        match &region.closes {
+            Some(row) => {
+                self.overrides.remove(&region.item);
+                self.overrides.insert(row.clone(), false);
+            }
+            None => {
+                self.overrides.insert(region.item.clone(), !region.open);
+            }
+        }
+    }
+
+    /// The items the last [`Transcript::rows`] and [`Transcript::live_rows`]
+    /// calls drew, in row order. Nothing is allocated.
+    pub(crate) fn drawn(&self) -> impl DoubleEndedIterator<Item = Drawn<'_>> + '_ {
+        let overlay = &self.overlay;
+        let at = overlay.at;
+        self.cached_regions
+            .iter()
+            .filter(move |region| region.rows.start < at)
+            .map(|region| Drawn::at(region, 0))
+            .chain(
+                overlay
+                    .regions
+                    .iter()
+                    .map(move |region| Drawn::at(region, at)),
+            )
+            .chain(
+                self.cached_regions
+                    .iter()
+                    .filter(move |region| region.rows.start >= at)
+                    .map(move |region| Drawn::at(region, overlay.rows)),
+            )
+    }
+
+    /// Draw again what changed since the last frame `width` columns wide,
+    /// so that [`Transcript::drawn`] holds every click and key so far. The
+    /// live calls are drawn without spinner frames or times, which change
+    /// no row's place.
+    pub(crate) fn refresh(&mut self, width: u16) {
+        if width == 0 || self.cached_width == Some(width) {
+            return;
+        }
+        self.rows(width);
+        let live = Live {
+            spinner: &|_| ' ',
+            elapsed: &|_| None,
+        };
+        self.live_rows(width, &live);
     }
 
     /// Set what each edit's box shows below its title.
@@ -1314,17 +1415,18 @@ impl Rows {
 
     /// Record an item over `rows`, values of `pushed`, drawn `open` or not.
     fn region(&mut self, rows: Range<usize>, inner: bool, item: Item, open: bool) {
-        self.closing_region(rows, inner, item, open, None);
+        self.closing_region(rows, inner, item, open, (None, None));
     }
 
-    /// Record an item whose click may return it to the row `closes`.
+    /// Record a box opened `from` a single call's row, whose click may
+    /// return it to the row `closes`.
     fn closing_region(
         &mut self,
         rows: Range<usize>,
         inner: bool,
         item: Item,
         open: bool,
-        closes: Option<Item>,
+        (closes, from): (Option<Item>, Option<Item>),
     ) {
         if rows.start < rows.end && rows.end <= self.pushed {
             self.regions.push(Region {
@@ -1333,6 +1435,7 @@ impl Rows {
                 item,
                 open,
                 closes,
+                from,
             });
         }
     }

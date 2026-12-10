@@ -9,9 +9,9 @@
 //!
 //! In regular mode, a change that shows edits' boxes above the screen
 //! takes a full reprint, and so would each patch that arrives after it. So
-//! Ctrl+O and a saved appearance first fetch the patches the new boxes
-//! show, for at most two seconds, and then change the transcript once
-//! (design 3.13). Patches that miss that deadline are held until all of
+//! Ctrl+O, a saved appearance and Alt+O's toggle first fetch the patches the
+//! new boxes show, for at most two seconds, and then change the transcript
+//! once (design 3.13). Patches that miss that deadline are held until all of
 //! them that are still coming are in, for at most one more reprint.
 
 use super::App;
@@ -34,12 +34,14 @@ pub(super) const MAX_PATCH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const PREFETCH_DEADLINE: Duration = Duration::from_secs(2);
 
 /// A change to what the transcript shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Change {
     /// Ctrl+O to this state.
     Tools(bool),
     /// An appearance the settings saved.
     Appearance(Appearance),
+    /// One more level of this item, as a click on it shows: Alt+O's toggle.
+    Item(Item),
 }
 
 /// A change waiting for the patches of the edits it shows.
@@ -177,15 +179,23 @@ impl App {
         if let Some(waiting) = self.prefetch.take() {
             self.apply_change(waiting.change);
         }
-        let (tools, collapse) = match change {
-            Change::Tools(tools) => (tools, self.transcript.collapse()),
-            Change::Appearance(appearance) => (appearance.expand_tool_output, appearance.collapse),
-        };
         let wanted: Vec<ToolInvocationId> = if self.fullscreen {
             Vec::new()
         } else {
-            self.transcript
-                .edits_with(tools, collapse)
+            let edits = match &change {
+                Change::Tools(tools) => {
+                    let collapse = self.transcript.collapse();
+                    self.transcript.edits_with(*tools, collapse)
+                }
+                Change::Appearance(appearance) => self
+                    .transcript
+                    .edits_with(appearance.expand_tool_output, appearance.collapse),
+                Change::Item(item) => {
+                    self.refresh_transcript();
+                    self.transcript.edits_toggling(item)
+                }
+            };
+            edits
                 .iter()
                 .filter_map(|call_id| self.tool_summaries.get(call_id))
                 .filter(|summary| fetchable(summary))
@@ -214,6 +224,10 @@ impl App {
                     .add_notice(format!("Tool output: {state}"), true);
             }
             Change::Appearance(appearance) => self.apply_appearance(appearance),
+            Change::Item(item) => {
+                self.refresh_transcript();
+                self.transcript.toggle(&item);
+            }
         }
         // The next frame shows the diffs that are in, not boxes without them.
         self.update_diffs();
@@ -235,7 +249,7 @@ impl App {
         if !late.is_empty() && self.clock.since(self.started) < prefetch.deadline {
             return false;
         }
-        let change = prefetch.change;
+        let change = prefetch.change.clone();
         self.prefetch = None;
         self.patches.late = late;
         self.apply_change(change);

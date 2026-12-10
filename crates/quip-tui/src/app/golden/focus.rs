@@ -1,0 +1,504 @@
+//! Alt+O item focus (TX-11, design 3.5 and D11) on the calc fix turn of
+//! `goldens/compact.json`, drawn with the default appearance: the newest
+//! item takes `selectedBg`, Up and Down move between items, Enter and Space
+//! show one more level as a click does, and Esc or Alt+O leaves without
+//! aborting a turn. Any other key leaves and is handled as usual. In
+//! regular mode focus stays among the items inside the rewind window, and a
+//! toggle of an item that output pushed above it reprints once, with the
+//! diff it shows already in (TX-16).
+
+use super::{super::*, Goldens, compact::*};
+use crate::{
+    app::focus::NOTHING_TO_INSPECT,
+    palette::{TestPalette, role},
+    terminal::{InlinePlan, model::Replay},
+};
+use crossterm::event::KeyEvent;
+use ratatui::{Terminal, backend::TestBackend, style::Modifier, text::Line};
+
+const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
+
+fn press(app: &mut App, actions: &mpsc::Sender<Action>, code: KeyCode) {
+    app.key(KeyEvent::new(code, KeyModifiers::NONE), actions);
+}
+
+fn alt_o(app: &mut App, actions: &mpsc::Sender<Action>) {
+    app.key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT),
+        actions,
+    );
+}
+
+/// The text of the screen rows the focus highlights, trimmed, without the
+/// scrollbar's column.
+fn highlighted(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    terminal.draw(|frame| app.draw(frame)).expect("test draw");
+    let selected = role("selectedBg")
+        .bg
+        .expect("the dark palette's selectedBg");
+    let buffer = terminal.backend().buffer();
+    let columns = width - u16::from(app.view.scrollbar);
+    (0..height)
+        .filter(|&y| buffer[(0, y)].bg == selected)
+        .map(|y| {
+            (0..columns)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Whether the screen shows the editor's cursor.
+fn cursor_shown(app: &mut App, width: u16, height: u16) -> bool {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    terminal.draw(|frame| app.draw(frame)).expect("test draw");
+    let buffer = terminal.backend().buffer();
+    (0..height).any(|y| (0..width).any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED)))
+}
+
+/// TX-11: Alt+O focuses the newest item, Up moves to older items, Enter
+/// opens the edit's row into its diff box and closes it again, Space opens
+/// the failed command's row into Pi's collapsed box, then its expanded box,
+/// then its row, and Esc leaves the screen exactly as it was.
+#[test]
+fn item_focus_screens_match_their_goldens() {
+    let _palette = TestPalette::Dark.install();
+    let mut goldens = Goldens::new();
+    for (width, height) in SIZES {
+        let (actions, mut asked) = mpsc::channel(16);
+        let mut app = attached(TURN);
+        let compact = transcript_text(&mut app, width);
+        screen_text(&mut app, width, height);
+        assert!(cursor_shown(&mut app, width, height));
+
+        alt_o(&mut app, &actions);
+        goldens.check("focus-01-newest", &mut app, width, height);
+        assert_eq!(highlighted(&mut app, width, height), [" Thinking..."]);
+        assert!(
+            !cursor_shown(&mut app, width, height),
+            "keys go to the focused item, not the editor"
+        );
+
+        press(&mut app, &actions, KeyCode::Up);
+        let rerun = highlighted(&mut app, width, height);
+        assert_eq!(rerun.len(), 1);
+        assert!(rerun[0].starts_with(" Ran sleep 3;"), "{rerun:?}");
+        press(&mut app, &actions, KeyCode::Up);
+        assert_eq!(
+            highlighted(&mut app, width, height),
+            [" Created tests/test_edge.py (32 lines)"]
+        );
+        press(&mut app, &actions, KeyCode::Up);
+        goldens.check("focus-02-edit", &mut app, width, height);
+        assert_eq!(
+            highlighted(&mut app, width, height),
+            [" Edited src/calc.py (+6 -4)"]
+        );
+
+        // Enter opens the edit's row into Pi's box with its diff, which
+        // keeps focus.
+        press(&mut app, &actions, KeyCode::Enter);
+        serve_patches(&mut app, &actions, &mut asked);
+        goldens.check("focus-03-edit-open", &mut app, width, height);
+        let shown = highlighted(&mut app, width, height);
+        assert!(shown.contains(&" edit src/calc.py".into()), "{shown:#?}");
+        assert!(
+            shown.iter().any(|row| row.starts_with(" -23     # BUG")),
+            "{shown:#?}"
+        );
+        press(&mut app, &actions, KeyCode::Enter);
+        assert_eq!(
+            highlighted(&mut app, width, height),
+            [" Edited src/calc.py (+6 -4)"]
+        );
+
+        // Space shows one more level as Enter does: the failed command's
+        // row becomes Pi's collapsed error box, then its expanded box, then
+        // its row again.
+        press(&mut app, &actions, KeyCode::Up);
+        assert_eq!(
+            highlighted(&mut app, width, height),
+            [
+                " Ran python3 tests/run_tests.py (58 lines) · exit 1",
+                "   ⎿  56 checks, 4 failed"
+            ]
+        );
+        press(&mut app, &actions, KeyCode::Char(' '));
+        goldens.check("focus-04-command-box", &mut app, width, height);
+        let collapsed = highlighted(&mut app, width, height);
+        assert!(
+            collapsed
+                .iter()
+                .any(|row| row.starts_with(" $ python3 tests/run_tests.py")),
+            "{collapsed:#?}"
+        );
+        press(&mut app, &actions, KeyCode::Char(' '));
+        let expanded = highlighted(&mut app, width, height);
+        assert!(expanded.len() > collapsed.len(), "{expanded:#?}");
+        press(&mut app, &actions, KeyCode::Enter);
+        assert_eq!(highlighted(&mut app, width, height).len(), 2);
+
+        // Esc leaves, and every item is as it was. The view stays where
+        // focus scrolled it.
+        press(&mut app, &actions, KeyCode::Esc);
+        assert!(app.focus.is_none());
+        assert!(highlighted(&mut app, width, height).is_empty());
+        assert_eq!(transcript_text(&mut app, width), compact);
+        assert!(cursor_shown(&mut app, width, height));
+    }
+    goldens.finish("focus-");
+}
+
+/// Up and Down stop at the oldest and newest items, and the view scrolls
+/// to keep the focused item on screen.
+#[test]
+fn item_focus_moves_between_items_and_keeps_the_focused_one_on_screen() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (80, 24);
+    let (actions, _asked) = mpsc::channel(16);
+    let mut app = attached(TURN);
+    screen_text(&mut app, width, height);
+    alt_o(&mut app, &actions);
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let shown = highlighted(&mut app, width, height);
+        assert!(!shown.is_empty(), "the focused item is on screen");
+        if seen.last() != Some(&shown) {
+            seen.push(shown);
+        }
+        press(&mut app, &actions, KeyCode::Up);
+    }
+    assert_eq!(seen.len(), 8, "{seen:#?}");
+    assert_eq!(seen[7], [" Thinking..."]);
+    assert_eq!(seen[6], [" Ran 1 command, read 2 files"]);
+    assert!(
+        !app.scroll.following(),
+        "the view scrolled up to the first item"
+    );
+    let screen = screen_text(&mut app, width, height);
+    assert!(screen[0].starts_with(" Thinking..."), "{screen:#?}");
+
+    for _ in 0..10 {
+        press(&mut app, &actions, KeyCode::Down);
+        assert!(!highlighted(&mut app, width, height).is_empty());
+    }
+    // The jump button on the last row leaves the item uncovered.
+    assert_eq!(highlighted(&mut app, width, height), [" Thinking..."]);
+    assert!(!app.scroll.following());
+}
+
+/// A group's row opens into Pi's collapsed boxes and keeps focus; Down
+/// moves into its boxes, Enter shows a read's file, and Up and Enter on the
+/// row close the group again.
+#[test]
+fn item_focus_opens_a_group_and_moves_into_its_boxes() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let (actions, _asked) = mpsc::channel(16);
+    let mut app = attached(TURN);
+    let compact = transcript_text(&mut app, width);
+    screen_text(&mut app, width, height);
+    alt_o(&mut app, &actions);
+    for _ in 0..6 {
+        press(&mut app, &actions, KeyCode::Up);
+    }
+    assert_eq!(
+        highlighted(&mut app, width, height),
+        [" Ran 1 command, read 2 files"]
+    );
+    press(&mut app, &actions, KeyCode::Enter);
+    assert_eq!(
+        highlighted(&mut app, width, height),
+        [" Ran 1 command, read 2 files"]
+    );
+    let rows = transcript_text(&mut app, width);
+    assert!(rows.contains(&" read src/calc.py".into()), "{rows:#?}");
+    assert!(!rows.iter().any(|row| row.contains("def add(a, b)")));
+
+    // The boxes follow the row, each with its padding rows.
+    let mut boxes = Vec::new();
+    for _ in 0..3 {
+        press(&mut app, &actions, KeyCode::Down);
+        let shown = highlighted(&mut app, width, height);
+        assert!(shown.len() >= 3, "{shown:#?}");
+        assert!(shown[0].is_empty() && shown.last().unwrap().is_empty());
+        boxes.push(shown[1].clone());
+    }
+    assert!(boxes.contains(&" read src/calc.py".into()), "{boxes:#?}");
+    while highlighted(&mut app, width, height)[1] != " read src/calc.py" {
+        press(&mut app, &actions, KeyCode::Up);
+    }
+    press(&mut app, &actions, KeyCode::Enter);
+    let file = highlighted(&mut app, width, height);
+    assert!(
+        transcript_text(&mut app, width).contains(&" def add(a, b):".into()),
+        "{file:#?}"
+    );
+    while highlighted(&mut app, width, height) != [" Ran 1 command, read 2 files"] {
+        press(&mut app, &actions, KeyCode::Up);
+    }
+    press(&mut app, &actions, KeyCode::Enter);
+    assert_eq!(transcript_text(&mut app, width), compact);
+}
+
+/// Esc leaves focus without pausing a running turn, and the next Esc is
+/// Pi's abort. A live row opens into Pi's pending box and returns.
+#[test]
+fn esc_leaves_item_focus_without_aborting_a_running_turn() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let (actions, mut sent) = mpsc::channel(16);
+    let mut app = attached(COUNT + 1);
+    run_count(&mut app);
+    screen_text(&mut app, width, height);
+    alt_o(&mut app, &actions);
+    let live = highlighted(&mut app, width, height);
+    assert_eq!(live.len(), 1);
+    assert!(
+        live[0].contains("Running wc -l data/sample.csv"),
+        "{live:?}"
+    );
+    press(&mut app, &actions, KeyCode::Enter);
+    let pending = highlighted(&mut app, width, height);
+    assert!(
+        pending.contains(&" $ wc -l data/sample.csv".into()),
+        "{pending:#?}"
+    );
+    press(&mut app, &actions, KeyCode::Enter);
+    assert_eq!(highlighted(&mut app, width, height).len(), 1);
+
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(app.focus.is_none());
+    assert!(sent.try_recv().is_err(), "Esc in focus sends nothing");
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(
+        matches!(sent.try_recv(), Ok(Action::Pause(_))),
+        "the next Esc is Pi's abort"
+    );
+}
+
+/// Alt+O leaves as Esc does; a typed character leaves and reaches the
+/// editor; Ctrl+O leaves and expands every row; search takes the keys.
+#[test]
+fn any_other_key_leaves_item_focus_and_is_handled_as_usual() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let (actions, _sent) = mpsc::channel(16);
+    let mut app = attached(TURN);
+    screen_text(&mut app, width, height);
+
+    alt_o(&mut app, &actions);
+    assert!(app.focus.is_some());
+    alt_o(&mut app, &actions);
+    assert!(app.focus.is_none());
+
+    alt_o(&mut app, &actions);
+    for character in "ok".chars() {
+        press(&mut app, &actions, KeyCode::Char(character));
+    }
+    assert!(app.focus.is_none());
+    assert_eq!(app.editor.text(), "ok");
+    assert!(highlighted(&mut app, width, height).is_empty());
+
+    alt_o(&mut app, &actions);
+    control(&mut app, &actions, 'o');
+    assert!(app.focus.is_none());
+    assert!(app.tools, "Ctrl+O was handled");
+
+    alt_o(&mut app, &actions);
+    app.key(
+        KeyEvent::new(
+            KeyCode::Char('F'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &actions,
+    );
+    assert!(app.focus.is_none());
+    assert!(app.search.is_some(), "Ctrl+Shift+F opened search");
+}
+
+/// Alt+O says so when no item is on screen, and a chat opened in its place
+/// ends focus.
+#[test]
+fn item_focus_needs_an_item_and_ends_with_its_chat() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let (actions, _sent) = mpsc::channel(16);
+    let mut app = attached(1);
+    screen_text(&mut app, width, height);
+    alt_o(&mut app, &actions);
+    assert!(app.focus.is_none());
+    assert_eq!(app.status, NOTHING_TO_INSPECT);
+
+    let mut app = attached(TURN);
+    screen_text(&mut app, width, height);
+    alt_o(&mut app, &actions);
+    assert!(app.focus.is_some());
+    let other = attached(TURN);
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(other.session.clone().expect("a session")),
+        branch: other.branch.clone().expect("a branch"),
+        nodes: nodes()[..TURN].to_vec(),
+        run: None,
+        summaries: summaries(&nodes()[..TURN]),
+        names: Default::default(),
+    });
+    assert!(app.focus.is_none());
+    assert!(highlighted(&mut app, width, height).is_empty());
+}
+
+/// A terminal that reports no colors has no `selectedBg`, so the focused
+/// item shows in reverse video.
+#[test]
+fn item_focus_shows_in_reverse_video_without_a_palette() {
+    let _palette = TestPalette::Fallback.install();
+    let (width, height) = (120, 40);
+    let (actions, _sent) = mpsc::channel(16);
+    let mut app = attached(TURN);
+    super::apply_theme(&mut app, TestPalette::Fallback);
+    app.inline_document(width, height);
+    alt_o(&mut app, &actions);
+    let lines = app.inline_document(width, height);
+    let focused: Vec<String> = lines
+        .iter()
+        .filter(|line| line.style.add_modifier.contains(Modifier::REVERSED))
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect();
+    assert_eq!(focused, [" Thinking..."]);
+}
+
+/// The document rows the focus highlights in regular mode.
+fn selected_rows(lines: &[Line<'static>]) -> Vec<String> {
+    let selected = role("selectedBg").bg;
+    lines
+        .iter()
+        .filter(|line| line.style.bg.is_some() && line.style.bg == selected)
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+/// TX-11 and TX-16 in regular mode, which has no mouse: focus starts on and
+/// moves among only the items inside the rewind window, and none of those
+/// moves or toggles takes a full reprint. A toggle of an item that rows
+/// after it pushed into scrollback first fetches the diff it shows, then
+/// reprints once with it; leaving focus there reprints once more. After
+/// every draw the terminal shows exactly the document.
+#[test]
+fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let mut app = attached(TURN);
+    app.fullscreen = false;
+    let (actions, mut asked) = mpsc::channel(16);
+    let mut replay = Replay::new(width, height);
+    let fulls = std::cell::Cell::new(0);
+    let mut draw = |app: &mut App| {
+        app.poll_prefetch();
+        let lines = app.inline_document(width, height);
+        let plan = replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        app.sync_patches(&actions);
+        fulls.set(fulls.get() + usize::from(plan == InlinePlan::Full));
+        (plan, selected_rows(&lines), lines)
+    };
+    draw(&mut app);
+    let window = app.view.shown.start;
+
+    alt_o(&mut app, &actions);
+    let (plan, selected, _) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(selected, [" Thinking..."]);
+    let mut seen = vec![selected];
+    for _ in 0..10 {
+        press(&mut app, &actions, KeyCode::Up);
+        let (plan, selected, _) = draw(&mut app);
+        assert_ne!(plan, InlinePlan::Full);
+        let focus = app.view.focus.clone().expect("a focused item");
+        assert!(focus.start >= app.view.shown.start, "{focus:?}");
+        if seen.last() != Some(&selected) {
+            seen.push(selected);
+        }
+    }
+    // The window starts below the first two items.
+    assert!(window > 0);
+    assert_eq!(seen.len(), 6, "{seen:#?}");
+    assert_eq!(seen[5], [" Thinking..."]);
+    assert_eq!(fulls.get(), 0);
+
+    // Toggles inside the window rewrite rows in place, even when the
+    // expanded box grows past the window's top.
+    for _ in 0..4 {
+        press(&mut app, &actions, KeyCode::Down);
+    }
+    let (_, selected, _) = draw(&mut app);
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].starts_with(" Ran sleep 3;"), "{selected:?}");
+    press(&mut app, &actions, KeyCode::Enter);
+    let (plan, selected, _) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    assert!(selected.len() > 5, "{selected:#?}");
+    press(&mut app, &actions, KeyCode::Enter);
+    let (plan, _, _) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(fulls.get(), 0);
+    let expanded = app.view.focus.clone().expect("the box keeps focus");
+    assert!(expanded.start < app.view.shown.start, "{expanded:?}");
+
+    // The box's top is in scrollback now: returning it to its row
+    // reprints once.
+    press(&mut app, &actions, KeyCode::Enter);
+    let (plan, selected, _) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Full);
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].starts_with(" Ran sleep 3;"), "{selected:?}");
+    assert_eq!(fulls.get(), 1);
+
+    // The edit's row, pushed into scrollback, keeps focus; its toggle
+    // waits for the diff, then reprints once with it.
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Up);
+    let (plan, selected, _) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_eq!(selected, [" Edited src/calc.py (+6 -4)"]);
+    app.transcript.show_hotkeys(false);
+    let (plan, _, _) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    let edit = app.view.focus.clone().expect("the edit keeps focus");
+    assert!(
+        edit.start < app.view.shown.start,
+        "the edit is in scrollback"
+    );
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(app.prefetch.is_some(), "the toggle waits for the diff");
+    let (plan, _, _) = draw(&mut app);
+    assert_ne!(plan, InlinePlan::Full);
+    serve_patches(&mut app, &actions, &mut asked);
+    let (plan, selected, lines) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Full);
+    assert!(
+        selected.iter().any(|row| row.starts_with(" -23     # BUG")),
+        "{selected:#?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.to_string().contains("Loading diff"))
+    );
+    let (plan, _, _) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Unchanged);
+    assert_eq!(fulls.get(), 2);
+
+    // Leaving takes the highlight off rows in scrollback: one reprint.
+    press(&mut app, &actions, KeyCode::Esc);
+    let (plan, selected, _) = draw(&mut app);
+    assert_eq!(plan, InlinePlan::Full);
+    assert!(selected.is_empty());
+    assert_eq!(fulls.get(), 3);
+}

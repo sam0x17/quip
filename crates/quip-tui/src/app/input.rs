@@ -61,6 +61,10 @@ impl App {
         if other {
             return false;
         }
+        // Alt+O's item focus takes its keys first, and gives up any other.
+        if self.focus.is_some() && self.focus_key(key) {
+            return false;
+        }
         if search::toggle_key(key) {
             if self.fullscreen {
                 self.toggle_search();
@@ -270,10 +274,14 @@ impl App {
                     true,
                 );
             }
+            KeyCode::Char('o') if alt && !control => {
+                self.start_focus();
+                return false;
+            }
             KeyCode::Char('o') if control && !alt => {
                 // A second Ctrl+O while the first waits for patches leaves
                 // the transcript as it is.
-                match self.prefetch.as_ref().map(|prefetch| prefetch.change) {
+                match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
                     Some(Change::Tools(_)) => self.prefetch = None,
                     _ => self.change_display(Change::Tools(!self.tools)),
                 }

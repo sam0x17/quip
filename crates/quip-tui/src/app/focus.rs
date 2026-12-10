@@ -1,0 +1,292 @@
+//! Alt+O item focus (design 3.5, D11): the keyboard's way to show one more
+//! level of one transcript item, as a click does, and the only one in
+//! regular mode, which has no mouse.
+//!
+//! Alt+O focuses the newest item on screen: an activity, change, agent or
+//! mail row, a tool box, a thinking run, a mail card, or a skill,
+//! compaction or branch-summary card. The focused item takes the
+//! `selectedBg` background. Up and Down move to the previous or next item,
+//! and in fullscreen the view scrolls to keep the focused one shown. Enter
+//! or Space shows one more level of it, as a click does. Esc or Alt+O
+//! leaves, and neither aborts a turn. Any other key leaves and is then
+//! handled as usual, so a typed character reaches the editor.
+//!
+//! In regular mode the rows above the rewind window are in scrollback,
+//! where any change takes a full reprint, so focus starts on and moves among
+//! only the items whose rows are all inside that window. An item that
+//! output has since pushed above it keeps focus, and toggling it reprints
+//! once: like Ctrl+O, the toggle first fetches the diffs it shows.
+
+use super::{App, Screen, patches::Change};
+use crate::{
+    palette::role,
+    transcript::{Drawn, Item},
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    style::{Modifier, Style},
+    text::Line,
+};
+use std::ops::Range;
+
+/// Said when Alt+O finds no item to focus.
+pub(super) const NOTHING_TO_INSPECT: &str = "No items to inspect on screen.";
+
+/// The focused item, as last found among the drawn items.
+#[derive(Clone, Debug)]
+pub(super) struct Focus {
+    pub(super) item: Item,
+    /// The single call's row the focused box was opened from.
+    from: Option<Item>,
+    /// The item's first row, counted from the transcript's first, near
+    /// which focus stays when the item is gone.
+    row: usize,
+    /// The next fullscreen frame scrolls to show the item.
+    reveal: bool,
+}
+
+impl Focus {
+    fn on(drawn: &Drawn<'_>, reveal: bool) -> Self {
+        Self {
+            item: drawn.region.item.clone(),
+            from: drawn.region.from.clone(),
+            row: drawn.covers.start,
+            reveal,
+        }
+    }
+}
+
+impl App {
+    /// Whether the transcript can take focus: the chat is shown with no
+    /// dialog, modal, selector or search over it.
+    pub(super) fn focus_allowed(&self) -> bool {
+        self.screen == Screen::Chat
+            && !self.switching
+            && self.search.is_none()
+            && self.settings.is_none()
+            && self.models.modal.is_none()
+            && self.tree.is_none()
+            && self.rename_dialog.is_none()
+            && self.delete_dialog.is_none()
+            && self.import_prompt.is_none()
+    }
+
+    /// Whether changing the rows `covers` of the transcript takes no full
+    /// reprint: always in fullscreen, and in regular mode when they are all
+    /// inside the rows the last draw left on the screen.
+    fn in_window(&self, covers: &Range<usize>) -> bool {
+        self.fullscreen || self.view.transcript.start + covers.start >= self.view.shown.start
+    }
+
+    /// Draw again what changed since the last frame, so the drawn items hold
+    /// every key so far.
+    pub(super) fn refresh_transcript(&mut self) {
+        self.transcript.set_live(self.is_working() && !self.older);
+        self.transcript.refresh(self.view.width);
+    }
+
+    /// Alt+O: focus the newest item on screen. In fullscreen, when no item
+    /// starts on screen, that is the newest above it, or else the first.
+    pub(super) fn start_focus(&mut self) {
+        self.input.menu.close();
+        self.refresh_transcript();
+        let bottom = self
+            .view
+            .shown
+            .end
+            .saturating_sub(self.view.transcript.start);
+        let reveal = self.fullscreen;
+        let newest = self
+            .transcript
+            .drawn()
+            .rev()
+            .find(|drawn| self.in_window(&drawn.covers) && drawn.covers.start < bottom)
+            .or_else(|| {
+                self.transcript
+                    .drawn()
+                    .find(|drawn| self.in_window(&drawn.covers))
+            })
+            .map(|drawn| Focus::on(&drawn, reveal));
+        match newest {
+            Some(focus) => self.focus = Some(focus),
+            None => self.status = NOTHING_TO_INSPECT.into(),
+        }
+    }
+
+    /// A key while an item has focus. Returns whether focus took it. Any
+    /// other key ends focus first, and the caller handles it as usual.
+    pub(super) fn focus_key(&mut self, key: KeyEvent) -> bool {
+        let modifiers = key.modifiers;
+        let plain = modifiers.is_empty();
+        let alt_o = key.code == KeyCode::Char('o')
+            && modifiers.contains(KeyModifiers::ALT)
+            && !modifiers.contains(KeyModifiers::CONTROL);
+        if !self.focus_allowed() {
+            self.focus = None;
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc if plain => self.focus = None,
+            _ if alt_o => self.focus = None,
+            KeyCode::Up | KeyCode::Down if plain => self.move_focus(key.code == KeyCode::Down),
+            KeyCode::Enter if plain => self.toggle_focus(),
+            KeyCode::Char(' ')
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.toggle_focus();
+            }
+            _ => {
+                self.focus = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Move focus to the next item down or up, inside the window in regular
+    /// mode. At either end it stays.
+    fn move_focus(&mut self, down: bool) {
+        self.refresh_transcript();
+        let Some(current) = self.resolve_focus() else {
+            return;
+        };
+        let reveal = self.fullscreen;
+        let mut items = self
+            .transcript
+            .drawn()
+            .filter(|drawn| self.in_window(&drawn.covers));
+        let next = if down {
+            items.find(|drawn| drawn.covers.start > current.start)
+        } else {
+            items.rev().find(|drawn| drawn.covers.start < current.start)
+        }
+        .map(|drawn| Focus::on(&drawn, reveal));
+        match next {
+            Some(next) => self.focus = Some(next),
+            None => {
+                if let Some(focus) = &mut self.focus {
+                    focus.reveal = reveal;
+                }
+            }
+        }
+    }
+
+    /// Show one more level of the focused item, as a click on it does.
+    fn toggle_focus(&mut self) {
+        self.refresh_transcript();
+        if self.resolve_focus().is_none() {
+            return;
+        }
+        let Some(focus) = &mut self.focus else {
+            return;
+        };
+        focus.reveal = self.fullscreen;
+        let item = focus.item.clone();
+        self.change_display(Change::Item(item));
+    }
+
+    /// Find the focused item among the drawn items and return the rows it
+    /// covers, counted from the transcript's first. A row's box takes its
+    /// place once a toggle opens it, and the row the box's last toggle
+    /// returns to takes the box's. When the item is gone, focus moves to
+    /// the drawn item nearest to where it was (inside the window, in
+    /// regular mode), or ends when there is none. Nothing is allocated.
+    fn resolve_focus(&mut self) -> Option<Range<usize>> {
+        let focus = self.focus.as_ref()?;
+        let transcript = &self.transcript;
+        let found = transcript
+            .drawn()
+            .find(|drawn| drawn.region.item == focus.item)
+            .or_else(|| {
+                transcript
+                    .drawn()
+                    .find(|drawn| drawn.region.from.as_ref() == Some(&focus.item))
+            })
+            .or_else(|| {
+                let from = focus.from.as_ref()?;
+                transcript.drawn().find(|drawn| drawn.region.item == *from)
+            })
+            .or_else(|| {
+                transcript
+                    .drawn()
+                    .filter(|drawn| self.in_window(&drawn.covers))
+                    .min_by_key(|drawn| drawn.covers.start.abs_diff(focus.row))
+            })
+            .map(|drawn| (Focus::on(&drawn, focus.reveal), drawn.covers));
+        match found {
+            Some((found, covers)) => {
+                self.focus = Some(found);
+                Some(covers)
+            }
+            None => {
+                self.focus = None;
+                None
+            }
+        }
+    }
+
+    /// Give the focused item's rows of `lines`, whose transcript starts at
+    /// row `offset`, the `selectedBg` background, and record where they
+    /// are. Focus ends while the transcript cannot take it.
+    pub(super) fn draw_focus(&mut self, lines: &mut [Line<'static>], offset: usize) {
+        self.view.focus = None;
+        if self.focus.is_none() {
+            return;
+        }
+        if !self.focus_allowed() {
+            self.focus = None;
+            return;
+        }
+        let Some(covers) = self.resolve_focus() else {
+            return;
+        };
+        let rows = (offset + covers.start).min(lines.len())..(offset + covers.end).min(lines.len());
+        let selected = role("selectedBg");
+        for line in &mut lines[rows.clone()] {
+            select(line, selected);
+        }
+        self.view.focus = Some(rows);
+    }
+
+    /// Scroll a fullscreen view `height` rows tall to show the focused item
+    /// when a key asked for it: its first row, and as much after it as fits
+    /// above the last row, where the jump button sits while the view does
+    /// not follow output.
+    pub(super) fn reveal_focus(&mut self, height: usize) {
+        let Some(focus) = self.focus.as_mut().filter(|focus| focus.reveal) else {
+            return;
+        };
+        focus.reveal = false;
+        let Some(rows) = self.view.focus.clone() else {
+            return;
+        };
+        let top = self.scroll.top();
+        if rows.start < top {
+            self.scroll.scroll_to(rows.start, false);
+        } else if rows.end >= top + height {
+            self.scroll
+                .scroll_to((rows.end + 1).saturating_sub(height).min(rows.start), false);
+        }
+    }
+}
+
+/// Give `line` the `selected` background, over the backgrounds of a box or
+/// card. A terminal that reports no colors gets no background roles, so it
+/// shows the item in reverse video instead.
+fn select(line: &mut Line<'static>, selected: Style) {
+    match selected.bg {
+        Some(background) => {
+            line.style.bg = Some(background);
+            for span in &mut line.spans {
+                if span.style.bg.is_some() {
+                    span.style.bg = Some(background);
+                }
+            }
+        }
+        None => line.style = line.style.add_modifier(Modifier::REVERSED),
+    }
+}
+
+#[cfg(test)]
+#[path = "focus_tests.rs"]
+mod tests;
