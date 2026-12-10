@@ -18,7 +18,7 @@ use crate::{
 use quip_agent::{
     compaction::{CompactionPolicy, FixedContextCosts},
     interchange::{
-        fit::{fit_import, quip_capacity},
+        fit::{fit_import, index_import, quip_capacity},
         import::{
             CONVERTER_VERSION, ImportError, ImportOptions, ImportSource, prepare_claude,
             prepare_codex,
@@ -462,9 +462,18 @@ fn convert(
         )));
     }
     let read_only = prepared.read_only();
-    let findings = finding_counts(&facts, &prepared, extras.missing_sidecars);
+    let mut findings = finding_counts(&facts, &prepared, extras.missing_sidecars);
+    // A read-only chat gets no checkpoint, so the prompts that would only
+    // be indexed are not in it.
+    if read_only {
+        let dropped = u32::try_from(prepared.indexed.len()).unwrap_or(u32::MAX);
+        findings.lossy = findings.lossy.saturating_add(dropped);
+    }
     let fitted = inspect.fit == FitMode::Auto && !read_only;
-    let (fit, checkpoint) = if fitted {
+    // An import that is not fitted still lists the prompts the source's own
+    // compaction or the window left out, in a checkpoint holding only them.
+    let indexed = inspect.fit == FitMode::None && !read_only && !prepared.indexed.is_empty();
+    let (fit, checkpoint) = if fitted || indexed {
         let session = SessionId::new();
         let branch = BranchId::new();
         let nodes: Vec<ConversationNode> = prepared
@@ -473,23 +482,40 @@ fn convert(
             .cloned()
             .map(|entry| entry.into_node(session, branch))
             .collect();
-        let fit = fit_import(
-            &prepared,
-            &nodes,
-            blobs,
-            &services.target.capacity,
-            inspect.policy,
-            services.target.image_tokens,
-            &secrets,
-        )
+        let (capacity, image_tokens) = (&services.target.capacity, services.target.image_tokens);
+        let fit = if fitted {
+            fit_import(
+                &prepared,
+                &nodes,
+                blobs,
+                capacity,
+                inspect.policy,
+                image_tokens,
+                &secrets,
+            )
+            .map(Some)
+        } else {
+            index_import(
+                &prepared,
+                &nodes,
+                blobs,
+                capacity,
+                inspect.policy,
+                image_tokens,
+                &secrets,
+            )
+        }
         .map_err(|error| invalid(format!("the import cannot be fitted: {error}")))?;
-        let checkpoint = fit.checkpoint.map(|checkpoint| ForeignCheckpoint {
-            id: NodeId::new(),
-            summary: checkpoint.summary,
-            first_kept: checkpoint.first_kept,
-            system_checkpoint: SystemPatch::default(),
-        });
-        (Some(fit.summary), checkpoint)
+        let checkpoint = fit
+            .as_ref()
+            .and_then(|fit| fit.checkpoint.clone())
+            .map(|checkpoint| ForeignCheckpoint {
+                id: NodeId::new(),
+                summary: checkpoint.summary,
+                first_kept: checkpoint.first_kept,
+                system_checkpoint: SystemPatch::default(),
+            });
+        (fit.filter(|_| fitted).map(|fit| fit.summary), checkpoint)
     } else {
         (None, None)
     };
@@ -573,7 +599,7 @@ fn convert(
             created_at,
             materialized_from_turn: facts.materialized_from_turn,
             read_only,
-            policy: fitted.then_some(inspect.policy),
+            policy: (fitted || indexed).then_some(inspect.policy),
         }),
     })
 }
@@ -593,16 +619,28 @@ fn notices(
             "An earlier import of this session is chat {session}; this creates a new chat (incremental re-import arrives later)."
         ));
     }
+    // A read-only chat gets no checkpoint to list earlier prompts in.
+    let (listed, turns_listed) = if read_only {
+        (
+            "are not in this read-only chat",
+            "are not in this read-only chat",
+        )
+    } else {
+        (
+            "are listed by text only",
+            "are listed by their prompts only",
+        )
+    };
     if extras.prior {
         notices.push(format!(
-            "{} compacted this session; its latest summary opens the imported history and the {} prompts before it are listed by text only.",
+            "{} compacted this session; its latest summary opens the imported history and the {} prompts before it {listed}.",
             agent.display_name(),
             extras.compacted
         ));
     }
     if extras.unmaterialized > 0 {
         notices.push(format!(
-            "The session is larger than one import holds ({} entries or {} MiB of lines), so turns {} to {} became messages and the {} turns before them are listed by their prompts only.",
+            "The session is larger than one import holds ({} entries or {} MiB of lines), so turns {} to {} became messages and the {} turns before them {turns_listed}.",
             window.max_entries,
             window.max_bytes / (1024 * 1024),
             facts.materialized_from_turn,

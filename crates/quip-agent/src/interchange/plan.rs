@@ -162,7 +162,8 @@ fn saturating_sum(values: impl Iterator<Item = u64>) -> u64 {
     values.fold(0_u64, u64::saturating_add)
 }
 
-fn summary_reserve(budget: u64) -> u64 {
+/// The summary block's share of a budget.
+pub(crate) fn summary_reserve(budget: u64) -> u64 {
     (budget / 5).clamp(SUMMARY_MIN, SUMMARY_CAP)
 }
 

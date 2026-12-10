@@ -818,8 +818,11 @@ complete line), reads and converts it, and fits it to a new chat at the
 daemon's context ceiling: its compaction trigger, its fixed prompt and tool
 costs and 8,000 tokens for the first turn. A daemon without inference fits to
 a 64 Ki-token chat. `--fill` (0.2 to 0.95, default 0.5) and `--budget-tokens`
-set the budget; `--fit none` imports without a checkpoint and leaves the first
-turn to native compaction. Before inspecting, the client captures the
+set the budget; `--fit none` keeps every imported node in context and leaves
+the first turn to native compaction, with a checkpoint that lists only the
+prompts before the source's own compaction or before the window, when there
+are any. A read-only import gets no checkpoint, so those prompts are not in
+the chat: its notices say so and they count as lossy. Before inspecting, the client captures the
 environment snapshot the new chat will bind, so the values of its credential
 variables are redacted from the history; `--dry-run` captures none and
 redacts token shapes only. Lines over 8 MiB are skipped with a notice, and a

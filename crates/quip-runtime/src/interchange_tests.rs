@@ -795,6 +795,128 @@ async fn a_crafted_uuid_cannot_collide_with_the_fit_checkpoint() {
     assert!(receipt.checkpoint, "the fit wrote a checkpoint");
 }
 
+fn claude_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/interchange/claude")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_unfitted_import_still_lists_the_prompts_left_out() {
+    let mut fixture = Fixture::new();
+    let environment = fixture.environment(&[("PATH", "/usr/bin")]);
+    let unfitted = |cwd: &str| ForeignInspect {
+        fit: FitMode::None,
+        ..inspect_at(cwd, Some(environment))
+    };
+    // Prompts before Claude Code's own compaction.
+    let bytes = claude_bundle(&claude_fixture("compaction.input.jsonl"), &[]);
+    let mut transfer = Transfer::default();
+    fixture.upload(&mut transfer, &bytes).await;
+    let preview = fixture
+        .inspect(&mut transfer, unfitted(WORK))
+        .await
+        .unwrap();
+    assert!(preview.fit.is_none(), "nothing was fitted");
+    assert!(
+        preview
+            .notices
+            .iter()
+            .any(|notice| notice.contains("listed by text only")),
+        "{:?}",
+        preview.notices
+    );
+    let receipt = fixture
+        .commit(&mut transfer, commit_for(&preview, Some(environment)))
+        .await
+        .unwrap();
+    assert!(receipt.checkpoint, "an index checkpoint was written");
+    let nodes = fixture.history(&receipt.session).await;
+    let NodePayload::Compaction { summary, .. } = &nodes.last().unwrap().payload else {
+        panic!("the head is the index checkpoint");
+    };
+    assert!(summary.contains("Set up the project."), "{summary}");
+    // Every imported node stays in the chat's context.
+    let projected = quip_agent::context::project_native(&nodes).unwrap();
+    assert!(projected.issues.is_empty());
+    let first = nodes
+        .iter()
+        .position(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User))
+        .unwrap();
+    assert!(
+        projected
+            .message_source_ids()
+            .any(|id| id == nodes[first].id)
+    );
+
+    // Turns before the materialization window.
+    fixture.services.foreign.window = WindowLimits {
+        max_entries: 4,
+        max_bytes: 64 * 1024 * 1024,
+    };
+    let mut messages = Vec::new();
+    for turn in 0..4 {
+        messages.push(user(&format!("Request {turn}.")));
+        messages.push(reply(&format!("Answer {turn}.")));
+    }
+    let bytes = claude_bundle(&claude_lines(&messages), &[]);
+    let mut transfer = Transfer::default();
+    fixture.upload(&mut transfer, &bytes).await;
+    let preview = fixture
+        .inspect(&mut transfer, unfitted(WORK))
+        .await
+        .unwrap();
+    let receipt = fixture
+        .commit(&mut transfer, commit_for(&preview, Some(environment)))
+        .await
+        .unwrap();
+    let text = node_text(&fixture.history(&receipt.session).await);
+    assert!(text.contains("Request 0."), "the indexed prompt is listed");
+    assert!(text.contains("Answer 3."));
+    assert!(!text.contains("Answer 0."));
+}
+
+#[test]
+fn a_read_only_import_says_its_earlier_prompts_are_not_in_the_chat() {
+    let facts = SourceFacts {
+        turns: 9,
+        materialized_from_turn: 6,
+        ..SourceFacts::default()
+    };
+    let extras = ReadExtras {
+        recorded: None,
+        missing_sidecars: 0,
+        prior: true,
+        compacted: 2,
+        unmaterialized: 3,
+        oversized_lines: 0,
+    };
+    let limits = (LineLimits::default(), WindowLimits::default());
+    let inspect = inspect_at(WORK, None);
+    let text = |read_only| {
+        notices(
+            limits,
+            ExternalAgent::ClaudeCode,
+            &facts,
+            &extras,
+            &ReimportStatus::New,
+            read_only,
+            &inspect,
+        )
+        .join("\n")
+    };
+    let writable = text(false);
+    assert!(writable.contains("the 2 prompts before it are listed by text only"));
+    assert!(writable.contains("the 3 turns before them are listed by their prompts only"));
+    let read_only = text(true);
+    assert!(read_only.contains("the 2 prompts before it are not in this read-only chat"));
+    assert!(read_only.contains("the 3 turns before them are not in this read-only chat"));
+    assert!(!read_only.contains("listed"));
+}
+
 #[tokio::test]
 async fn transcript_limits_skip_lines_window_turns_and_refuse_huge_files() {
     let fixture = Fixture::new();

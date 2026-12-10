@@ -26,12 +26,17 @@
 //! copied request) is quoted like the summary block's, so it cannot close
 //! the block or start a line that reads as a checkpoint heading or a
 //! boundary notice.
+//!
+//! An import that is not fitted still lists the prompts before the source's
+//! own compaction and before the materialization window: [`index_import`]
+//! writes a checkpoint that keeps every imported turn and holds only that
+//! index.
 
 use super::{
     extractive::{IndexEntry, SummaryInput, format_date, quote_imported, summary_block},
     import::{PreparedForeign, prior_label},
     ir::{Conversation, Item, Prompt, Turn},
-    plan::{Plan, PlanInput, TieredPlan, TurnCosts, plan},
+    plan::{Plan, PlanInput, TieredPlan, TurnCosts, plan, summary_reserve},
 };
 use crate::{
     compaction::{CompactionPolicy, FixedContextCosts},
@@ -137,6 +142,82 @@ pub fn fit_import(
     image_tokens: u64,
     secrets: &KnownSecrets,
 ) -> Result<QuipFit, FitError> {
+    fit(
+        &Fitting {
+            prepared,
+            nodes,
+            blobs,
+            capacity,
+            policy,
+            image_tokens,
+            secrets,
+        },
+        Planning::Budget,
+    )
+}
+
+/// The checkpoint of an import that is not fitted (`--fit none`), when
+/// prompts before the source's own compaction or before the materialization
+/// window are only indexed: every imported turn is kept, and the summary
+/// lists those prompts within the summary share of the policy's budget.
+/// `None` when nothing is indexed. Arguments are as for [`fit_import`].
+pub fn index_import(
+    prepared: &PreparedForeign,
+    nodes: &[ConversationNode],
+    blobs: &BlobStore,
+    capacity: &TargetCapacity,
+    policy: FitPolicy,
+    image_tokens: u64,
+    secrets: &KnownSecrets,
+) -> Result<Option<QuipFit>, FitError> {
+    if prepared.indexed.is_empty() {
+        return Ok(None);
+    }
+    fit(
+        &Fitting {
+            prepared,
+            nodes,
+            blobs,
+            capacity,
+            policy,
+            image_tokens,
+            secrets,
+        },
+        Planning::IndexOnly,
+    )
+    .map(Some)
+}
+
+/// What a fit reads.
+struct Fitting<'a> {
+    prepared: &'a PreparedForeign,
+    nodes: &'a [ConversationNode],
+    blobs: &'a BlobStore,
+    capacity: &'a TargetCapacity,
+    policy: FitPolicy,
+    image_tokens: u64,
+    secrets: &'a KnownSecrets,
+}
+
+/// How a fit picks its plan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Planning {
+    /// The planner fits the budget.
+    Budget,
+    /// Every turn in full, and a summary of only the indexed prompts.
+    IndexOnly,
+}
+
+fn fit(fitting: &Fitting<'_>, planning: Planning) -> Result<QuipFit, FitError> {
+    let Fitting {
+        prepared,
+        nodes,
+        blobs,
+        capacity,
+        policy,
+        image_tokens,
+        secrets,
+    } = *fitting;
     let budget = policy.budget(capacity)?;
     let counter = capacity.counter;
     let conversation = Conversation::from_nodes(nodes);
@@ -290,7 +371,23 @@ pub fn fit_import(
         ),
         contiguous: true,
     };
-    let chosen = plan(&input);
+    let chosen = match planning {
+        Planning::Budget => plan(&input),
+        Planning::IndexOnly => {
+            let turns = conversation.turns.len();
+            Plan::Tiered(TieredPlan {
+                anchor: turns.checked_sub(1),
+                anchor_tier: AnchorTier::Full,
+                full: 0..turns.saturating_sub(1),
+                conversation: 0..0,
+                elided: 0..0,
+                summary_budget: summary_reserve(budget),
+                max_prompt_tokens: None,
+                over_budget: false,
+                items_over_cap: false,
+            })
+        }
+    };
     let (checkpoint, first_kept_message) = match &chosen {
         Plan::Verbatim | Plan::AllFull => (None, Some(0)),
         Plan::Tiered(tiered) => {

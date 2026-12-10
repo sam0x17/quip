@@ -13,7 +13,7 @@ use quip_agent::{
         project_native,
     },
     interchange::{
-        fit::{fit_import, quip_capacity},
+        fit::{fit_import, index_import, quip_capacity},
         import::{
             ARGUMENT_DESCRIPTION, GOAL_CONTINUE_KIND, ImportOptions, ImportSource,
             MAX_INLINE_ARGUMENT_BYTES, MAX_INLINE_OUTPUT_BYTES, MAX_TITLE_BYTES, PreparedForeign,
@@ -1227,6 +1227,60 @@ fn the_default_quip_capacity_matches_the_worked_numbers() {
         quip_capacity(policy, FixedContextCosts::default(), true).counter,
         TokenCounter::QuipExact
     );
+}
+
+#[test]
+fn an_index_checkpoint_keeps_every_turn_and_lists_the_compacted_prompts() {
+    let policy = CompactionPolicy::for_capacity(65_536, 8_192).unwrap();
+    let capacity = quip_capacity(policy, FixedContextCosts::default(), false);
+    let index = |prepared: &PreparedForeign, blobs: &BlobStore| {
+        index_import(
+            prepared,
+            &place(prepared),
+            blobs,
+            &capacity,
+            FitPolicy::default(),
+            0,
+            &KnownSecrets::default(),
+        )
+        .unwrap()
+    };
+    let (plain, blobs) = import_claude(
+        &fixture("claude/minimal.input.jsonl"),
+        &KnownSecrets::default(),
+    );
+    assert!(index(&plain, &blobs).is_none(), "nothing is indexed");
+
+    let (prepared, blobs) = import_claude(
+        &fixture("claude/compaction.input.jsonl"),
+        &KnownSecrets::default(),
+    );
+    assert!(!prepared.indexed.is_empty());
+    let checkpoint = index(&prepared, &blobs).unwrap().checkpoint.unwrap();
+    assert!(checkpoint.summary.contains("Set up the project."));
+    let mut nodes = place(&prepared);
+    let first_prompt = nodes
+        .iter()
+        .find(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User))
+        .unwrap()
+        .id;
+    assert_eq!(checkpoint.first_kept, Some(first_prompt));
+    let (session, branch) = (nodes[0].session_id, nodes[0].branch_id);
+    nodes.push(ConversationNode {
+        id: NodeId::new(),
+        session_id: session,
+        branch_id: branch,
+        parent: nodes.last().map(|node| node.id),
+        payload: NodePayload::Compaction {
+            summary: checkpoint.summary,
+            first_kept: checkpoint.first_kept,
+            source_revision: nodes.len() as u64,
+            system_checkpoint: SystemPatch::default(),
+        },
+        created_at: 1,
+    });
+    let projection = project_native(&nodes).unwrap();
+    assert!(projection.issues.is_empty());
 }
 
 #[test]
