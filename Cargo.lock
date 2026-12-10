@@ -1781,11 +1781,13 @@ dependencies = [
 name = "quip-agent"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "quip-models",
  "quip-store",
  "quip-tools",
  "quip-types",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
