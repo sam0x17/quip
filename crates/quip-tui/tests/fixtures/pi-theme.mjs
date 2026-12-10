@@ -1,17 +1,22 @@
 // Regenerates pi-theme.json from an installed Pi 1.8.0 package:
 //   HOME="$(mktemp -d)" node pi-theme.mjs <pi-coding-agent directory> > pi-theme.json
+// The committed file was captured with Node v26.14.0 (its `node` field). The script needs
+// module.registerHooks, which arrived in Node 22.15 and 23.5.
 // Every case is synthetic. Theme documents are written to a temporary directory, loaded through
 // Pi's own file loader with Pi's validator installed, and removed again. Nothing is read from Pi's
 // configuration, and the environment variables that steer terminal detection are cleared first.
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import * as nodeModule from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+if (typeof nodeModule.registerHooks !== "function") {
+  throw new Error(`pi-theme.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
+}
 const loaded = [];
-registerHooks({
+nodeModule.registerHooks({
   load(url, context, next) {
     if (url.startsWith("file:")) loaded.push(fileURLToPath(url));
     return next(url, context);

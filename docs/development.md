@@ -1123,7 +1123,11 @@ holds:
 - the SHA-256 of every Pi module that ran.
 
 Unit tests compare the Rust reader with it and check these counts, so a
-truncated recapture fails. Recapture it with the pinned Pi:
+truncated recapture fails. The committed file was captured with Node v26.14.0,
+which its `node` field records; recapture with that version to reproduce it byte
+for byte. The script needs `module.registerHooks`, which arrived in Node 22.15
+and 23.5, and stops with an error on older releases. Recapture it with the pinned
+Pi:
 
 ```bash
 HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-theme.mjs \
