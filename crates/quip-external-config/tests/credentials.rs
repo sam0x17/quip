@@ -8,8 +8,10 @@ use quip_external_config::{
     EnvView, Platform, Secret,
     claude::{
         self,
+        auth_status::AuthStatus,
         credentials::{Billing, ClaudeConfig, ClaudeCredentials, CredentialKind, Verdict, resolve},
         env::EnvSource,
+        transport::{LoginKind, TransportChoice, TransportPolicy, choose},
     },
 };
 use support::{Tree, env, sentinel::Sentinel};
@@ -632,4 +634,95 @@ fn secrets_render_as_redacted_and_have_no_display_clone_or_serialize() {
     <Secret as AmbiguousIfSerialize<_>>::probe();
     <ClaudeCredentials as AmbiguousIfSerialize<_>>::probe();
     <ClaudeCredentials as AmbiguousIfClone<_>>::probe();
+}
+
+fn auth(name: &str) -> AuthStatus {
+    let text = match name {
+        "claude-ai" => include_str!("../../../fixtures/claude-2.1.340/auth-status/claude-ai.json"),
+        "login-managed-key" => {
+            include_str!("../../../fixtures/claude-2.1.340/auth-status/login-managed-key.json")
+        }
+        "none" => include_str!("../../../fixtures/claude-2.1.340/auth-status/none.json"),
+        "api-key-helper" => {
+            include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-helper.json")
+        }
+        _ => unreachable!(),
+    };
+    AuthStatus::parse(text.as_bytes()).unwrap()
+}
+
+#[test]
+fn an_explicit_check_refines_only_no_usable_credential() {
+    let refine = |name: &str| {
+        let (_, resolved) = run(&Tree::new(), &[]);
+        assert_eq!(resolved.login_kind(), LoginKind::NoUsableCredential);
+        resolved.refine(&auth(name), "~/.claude")
+    };
+    let refined = refine("claude-ai");
+    let Verdict::Unsupported(reason) = &refined.verdict else {
+        panic!("{:?}", refined.verdict.code());
+    };
+    assert_eq!(reason.code, "claude.subscription");
+    assert_eq!(refined.login_kind(), LoginKind::Subscription);
+    let refined = refine("login-managed-key");
+    assert_eq!(
+        refined.verdict.reason().unwrap().text,
+        "Claude Code keeps this API key in its own credential store, which Quip doesn't read. Export it as ANTHROPIC_API_KEY or add it to the env block of ~/.claude/settings.json."
+    );
+    assert_eq!(refined.login_kind(), LoginKind::KeychainKey);
+    let refined = refine("none");
+    assert!(
+        matches!(&refined.verdict, Verdict::NotConfigured(reason) if reason.code == "claude.none")
+    );
+    // An answer that names nothing the transport serves keeps the verdict.
+    let refined = refine("api-key-helper");
+    assert_eq!(refined.verdict.code(), Some("claude.no_usable_credential"));
+
+    // Other verdicts are kept whatever the check says.
+    let key = Sentinel::new();
+    let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_API_KEY", key.as_str())]);
+    let resolved = resolved.refine(&auth("claude-ai"), "~/.claude");
+    assert_eq!(resolved.login_kind(), LoginKind::Direct);
+    let (_, resolved) = run(&Tree::new(), &[("CLAUDE_CODE_OAUTH_TOKEN", key.as_str())]);
+    let resolved = resolved.refine(&auth("none"), "~/.claude");
+    assert_eq!(resolved.verdict.code(), Some("claude.setup_token"));
+}
+
+#[test]
+fn a_user_settings_credential_is_named_for_a_forced_session() {
+    let key = Sentinel::new();
+    let token = Sentinel::new();
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_AUTH_TOKEN", token.as_str())]),
+    );
+    let (_, resolved) = run(&tree, &[("ANTHROPIC_API_KEY", key.as_str())]);
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        panic!("{:?}", resolved.verdict.code());
+    };
+    assert_eq!(
+        endpoint.user_settings_credential(),
+        Some("ANTHROPIC_AUTH_TOKEN")
+    );
+    let forced = TransportPolicy {
+        transport: claude::transport::TransportSetting::ClaudeSession,
+        ..TransportPolicy::default()
+    };
+    let choice = choose(
+        resolved.login_kind(),
+        &forced,
+        endpoint.user_settings_credential().is_some(),
+    );
+    assert!(matches!(choice, TransportChoice::Session(plan) if plan.user_settings_hint));
+    assert_eq!(
+        quip_external_config::guidance::CLAUDE_SESSION_USER_SETTINGS
+            .render(&[("variable", "ANTHROPIC_AUTH_TOKEN")]),
+        "ANTHROPIC_AUTH_TOKEN comes from your Claude Code user settings, which the Claude-session transport loads only with [providers.claude.session] setting_sources = \"user\"."
+    );
+    let (_, resolved) = run(&Tree::new(), &[("ANTHROPIC_API_KEY", key.as_str())]);
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        panic!("{:?}", resolved.verdict.code());
+    };
+    assert_eq!(endpoint.user_settings_credential(), None);
 }

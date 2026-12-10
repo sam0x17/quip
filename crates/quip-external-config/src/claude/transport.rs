@@ -1,0 +1,225 @@
+//! The transport rule (CT §3.1, §3.2): whether a resolved Claude login goes
+//! to the Messages API directly, through the Claude-session transport
+//! (`claude -p`), or to guidance.
+//!
+//! The rule reads the resolver's reason code and Quip's own settings only.
+//! It runs nothing; [`TransportChoice::Refine`] asks the caller for an
+//! explicit `claude auth status --json` check first.
+
+/// `[providers.claude] transport`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportSetting {
+    #[default]
+    Auto,
+    /// Never spawns `claude -p`.
+    Direct,
+    /// Forces the session transport, even for a usable credential.
+    ClaudeSession,
+}
+
+/// `[providers.claude.session] enabled`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionEnabled {
+    /// On for the subscription kinds; opt-in for the others until a release
+    /// records their live smoke (CT §25 D2).
+    #[default]
+    Auto,
+    On,
+    /// The kill switch: no `claude -p` at all.
+    Off,
+}
+
+/// `[providers.claude.session] setting_sources` (CT §3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SettingSources {
+    /// `--setting-sources ""`.
+    #[default]
+    None,
+    /// User settings, with hooks and plugins turned off by an overlay.
+    User,
+}
+
+/// The session's profile (CT §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionProfile {
+    /// The user's own config dir, where Claude Code finds its login.
+    UserConfig,
+    /// A Quip-owned config dir under Quip state.
+    Isolated,
+}
+
+/// Whether this release records the live smoke for the opt-in kinds
+/// (`keychain_key`, `helper_not_yet`, `profile_not_yet`). Until it does,
+/// `enabled = "auto"` leaves them to guidance.
+pub const OPT_IN_SMOKE_RECORDED: bool = false;
+
+/// Quip's transport settings, from its user settings only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportPolicy {
+    pub transport: TransportSetting,
+    pub enabled: SessionEnabled,
+    pub setting_sources: SettingSources,
+    /// [`OPT_IN_SMOKE_RECORDED`] outside tests.
+    pub opt_in_smoke_recorded: bool,
+}
+
+impl Default for TransportPolicy {
+    fn default() -> Self {
+        Self {
+            transport: TransportSetting::Auto,
+            enabled: SessionEnabled::Auto,
+            setting_sources: SettingSources::None,
+            opt_in_smoke_recorded: OPT_IN_SMOKE_RECORDED,
+        }
+    }
+}
+
+/// The resolver's outcome as the rule sees it: a kind, never a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginKind {
+    /// A usable credential (the resolver is ready).
+    Direct,
+    Subscription,
+    SetupToken,
+    KeychainKey,
+    HelperNotYet,
+    ProfileNotYet,
+    /// `claude.no_usable_credential` before an explicit check.
+    NoUsableCredential,
+    /// `claude.no_usable_credential` after a check that found nothing the
+    /// transport serves.
+    Unknown,
+    /// `claude.none`: signed out.
+    SignedOut,
+    /// Refused or unsupported for good: an OAuth-shaped token in a generic
+    /// variable, a cloud provider, an invalid base URL.
+    NotEligible,
+}
+
+impl LoginKind {
+    /// The kind for a resolver code; `None` (ready) is [`Self::Direct`].
+    pub fn from_code(code: Option<&str>) -> Self {
+        match code {
+            None => Self::Direct,
+            Some(code) => match code {
+                "claude.subscription" => Self::Subscription,
+                "claude.setup_token" => Self::SetupToken,
+                "claude.keychain_key" => Self::KeychainKey,
+                "claude.helper_not_yet" => Self::HelperNotYet,
+                "claude.profile_not_yet" => Self::ProfileNotYet,
+                "claude.no_usable_credential" => Self::NoUsableCredential,
+                "claude.none" => Self::SignedOut,
+                _ => Self::NotEligible,
+            },
+        }
+    }
+
+    /// The kind after an explicit check refined `no_usable_credential`.
+    pub fn refined(state: super::auth_status::LoginState) -> Self {
+        use super::auth_status::LoginState;
+        match state {
+            LoginState::Subscription => Self::Subscription,
+            LoginState::KeychainKey => Self::KeychainKey,
+            LoginState::SignedOut => Self::SignedOut,
+            LoginState::Other => Self::Unknown,
+        }
+    }
+
+    /// The kinds the transport serves unless switched off.
+    pub fn on_by_default(self) -> bool {
+        matches!(self, Self::Subscription | Self::SetupToken)
+    }
+}
+
+/// How to run one session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SessionPlan {
+    pub profile: SessionProfile,
+    pub setting_sources: SettingSources,
+    /// The one-time notice applies (CT §3.3): subscription kinds only.
+    pub notice: bool,
+    /// A forced session for a credential that lives only in user-settings
+    /// `env`, without `setting_sources = "user"`:
+    /// [`crate::guidance::CLAUDE_SESSION_USER_SETTINGS`].
+    pub user_settings_hint: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "transport")]
+pub enum TransportChoice {
+    /// The Messages API with the resolved credential.
+    Direct,
+    /// One `claude -p` per model request.
+    Session(SessionPlan),
+    /// Run `claude auth status --json`, then choose again with
+    /// [`LoginKind::refined`].
+    Refine,
+    /// The resolver's guidance; with `session_hint`, followed by
+    /// [`crate::guidance::CLAUDE_SESSION_HINT`].
+    Guidance { session_hint: bool },
+}
+
+/// Chooses the transport. `credential_in_user_settings` is whether a filled
+/// slot came from the env block of user settings, which a session without
+/// user setting sources doesn't load.
+pub fn choose(
+    kind: LoginKind,
+    policy: &TransportPolicy,
+    credential_in_user_settings: bool,
+) -> TransportChoice {
+    let session_off = policy.enabled == SessionEnabled::Off;
+    let forced = policy.transport == TransportSetting::ClaudeSession;
+    match kind {
+        LoginKind::Direct if forced && !session_off => TransportChoice::Session(SessionPlan {
+            profile: SessionProfile::UserConfig,
+            setting_sources: policy.setting_sources,
+            notice: false,
+            user_settings_hint: credential_in_user_settings
+                && policy.setting_sources == SettingSources::None,
+        }),
+        LoginKind::Direct => TransportChoice::Direct,
+        LoginKind::NotEligible | LoginKind::SignedOut | LoginKind::Unknown => {
+            TransportChoice::Guidance {
+                session_hint: false,
+            }
+        }
+        _ if policy.transport == TransportSetting::Direct => TransportChoice::Guidance {
+            session_hint: false,
+        },
+        LoginKind::NoUsableCredential if session_off => TransportChoice::Guidance {
+            session_hint: false,
+        },
+        LoginKind::NoUsableCredential => TransportChoice::Refine,
+        _ if session_off => TransportChoice::Guidance { session_hint: true },
+        LoginKind::Subscription | LoginKind::SetupToken => {
+            TransportChoice::Session(plan(kind, policy))
+        }
+        _ if policy.enabled == SessionEnabled::On || forced || policy.opt_in_smoke_recorded => {
+            TransportChoice::Session(plan(kind, policy))
+        }
+        _ => TransportChoice::Guidance { session_hint: true },
+    }
+}
+
+/// The profile and setting sources for an eligible kind (CT §3.1, §3.4).
+fn plan(kind: LoginKind, policy: &TransportPolicy) -> SessionPlan {
+    let (profile, setting_sources) = match kind {
+        LoginKind::SetupToken | LoginKind::ProfileNotYet => {
+            (SessionProfile::Isolated, SettingSources::None)
+        }
+        // The helper lives in user settings, which the session must load.
+        LoginKind::HelperNotYet => (SessionProfile::UserConfig, SettingSources::User),
+        _ => (SessionProfile::UserConfig, policy.setting_sources),
+    };
+    SessionPlan {
+        profile,
+        setting_sources,
+        notice: kind.on_by_default(),
+        user_settings_hint: false,
+    }
+}

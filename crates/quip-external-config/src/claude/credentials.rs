@@ -23,11 +23,17 @@
 //!    `NotConfigured(claude.no_usable_credential)`;
 //! 6. the base URL, custom headers, betas, transport variables and billing.
 //!
+//! An explicit check (`claude auth status --json`) can then refine
+//! `claude.no_usable_credential` with [`ClaudeCredentials::refine`], and
+//! [`ClaudeCredentials::login_kind`] feeds the transport rule.
+//!
 //! Nothing here implements `Serialize` or `Clone`; values leave only through
 //! [`Secret::expose`].
 
+use super::auth_status::{AuthStatus, LoginState};
 use super::env::{ClaudeEnv, EnvSource, IGNORED_WHEN_MANAGED_BY_HOST, effective, managed_by_host};
 use super::settings::{ClaudeLayerKind, ClaudeSettings, plain_label};
+use super::transport::LoginKind;
 use crate::{EnvView, FileKind, Fs, Notice, Platform, Secret, guidance, home_dir};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::{collections::BTreeMap, fmt, path::Path};
@@ -471,6 +477,16 @@ pub struct ClaudeEndpoint {
 }
 
 impl ClaudeEndpoint {
+    /// The first filled slot that came from the env block of user settings,
+    /// for [`crate::guidance::CLAUDE_SESSION_USER_SETTINGS`].
+    pub fn user_settings_credential(&self) -> Option<&'static str> {
+        [&self.auth.bearer, &self.auth.api_key]
+            .into_iter()
+            .flatten()
+            .find(|credential| credential.origin.source == EnvSource::UserSettings)
+            .map(|credential| credential.origin.variable)
+    }
+
     /// Provenance lines, labels only (EP §4.1.3).
     pub fn provenance(&self) -> Vec<String> {
         let mut lines = vec![match &self.base_url_origin {
@@ -546,6 +562,35 @@ impl Verdict {
 pub struct ClaudeCredentials {
     pub verdict: Verdict,
     pub notices: Vec<Notice>,
+}
+
+impl ClaudeCredentials {
+    /// The kind the transport rule reads.
+    pub fn login_kind(&self) -> LoginKind {
+        LoginKind::from_code(self.verdict.code())
+    }
+
+    /// Refines `claude.no_usable_credential` with an explicit check's answer
+    /// (EP §4.2.4 step 3): `claude.subscription`, `claude.keychain_key` or
+    /// `claude.none`. Every other verdict, and an answer that names none of
+    /// those, is kept. `config_dir` is the label of Claude Code's config dir.
+    pub fn refine(mut self, status: &AuthStatus, config_dir: &str) -> Self {
+        if self.verdict.code() != Some(guidance::CLAUDE_NO_USABLE_CREDENTIAL.code) {
+            return self;
+        }
+        self.verdict = match status.login() {
+            LoginState::Subscription => {
+                Verdict::Unsupported(reason(guidance::CLAUDE_SUBSCRIPTION, &[]))
+            }
+            LoginState::KeychainKey => Verdict::Unsupported(reason(
+                guidance::CLAUDE_KEYCHAIN_KEY,
+                &[("config dir", config_dir)],
+            )),
+            LoginState::SignedOut => Verdict::NotConfigured(reason(guidance::CLAUDE_NONE, &[])),
+            LoginState::Other => return self,
+        };
+        self
+    }
 }
 
 /// The provider switches, in Claude Code's order.

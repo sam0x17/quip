@@ -10,11 +10,18 @@
 //! | `codex --version` | `CODEX_HOME` |
 //! | `codex debug models --bundled` | `CODEX_HOME` |
 //!
+//! One more command, [`ExplicitQuery::ClaudeAuthStatus`] (`claude auth status
+//! --json`), runs with the user's real configuration. It refines a verdict
+//! only on an explicit user action (`quip provider check`, doctor), never
+//! during resolution, so only a spawner built with
+//! [`ProcessSpawner::allow_explicit_queries`] runs it, and [`Spawner::run`]
+//! and [`Spawner::run_argv`] refuse it.
+//!
 //! Anything else is refused before a process starts: no session mode, no
-//! `-p`, no `exec`, no `app-server`, no login commands and no catalog fetch
-//! without `--bundled`.
+//! `-p`, no `exec`, no `app-server`, no login commands, no `auth status
+//! --text` (it prints the base URL) and no catalog fetch without `--bundled`.
 
-use crate::EnvView;
+use crate::{EnvView, scrub};
 use std::{
     collections::hash_map::RandomState,
     ffi::{OsStr, OsString},
@@ -23,7 +30,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -39,6 +46,13 @@ pub const MAX_STDOUT_BYTES: usize = 64 * 1024;
 /// The bundled catalog's output beyond this is refused. Codex 0.175 prints
 /// about 900 KB: every model carries its base instructions and messages.
 pub const MAX_CATALOG_STDOUT_BYTES: usize = crate::codex::catalog::MAX_CATALOG_BYTES as usize;
+
+/// Standard error kept from an explicit query, after scrubbing.
+pub const MAX_EXPLICIT_STDERR_BYTES: usize = 512;
+/// Standard error scrubbed before the cut to
+/// [`MAX_EXPLICIT_STDERR_BYTES`], so a secret that straddles the cut is
+/// still recognised whole. The rest is read and discarded.
+const STDERR_SCRUB_WINDOW: usize = 4096;
 
 /// Variables that make a CLI think it runs inside another session. They are
 /// removed, along with every `CLAUDE_CODE_CHILD_*` variable.
@@ -115,6 +129,72 @@ impl CliQuery {
     }
 }
 
+/// A command that reads the user's real configuration and runs only on an
+/// explicit user action (EP §4.1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExplicitQuery {
+    /// `claude auth status --json`, the cross-check of the credential kind
+    /// and login state. Never `--text`, which prints the base URL.
+    ClaudeAuthStatus,
+}
+
+impl ExplicitQuery {
+    pub const ALL: [Self; 1] = [Self::ClaudeAuthStatus];
+
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::ClaudeAuthStatus => "claude",
+        }
+    }
+
+    pub const fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::ClaudeAuthStatus => &["auth", "status", "--json"],
+        }
+    }
+
+    /// Matches an argv exactly, as [`CliQuery::from_argv`] does.
+    pub fn from_argv<S: AsRef<OsStr>>(argv: &[S]) -> Result<Self, SpawnError> {
+        let (program, args) = argv.split_first().ok_or(SpawnError::NotAllowed)?;
+        let program = Path::new(program.as_ref())
+            .file_name()
+            .ok_or(SpawnError::NotAllowed)?;
+        Self::ALL
+            .into_iter()
+            .find(|query| {
+                program == OsStr::new(query.program())
+                    && args.len() == query.args().len()
+                    && args
+                        .iter()
+                        .zip(query.args())
+                        .all(|(given, allowed)| given.as_ref() == OsStr::new(allowed))
+            })
+            .ok_or(SpawnError::NotAllowed)
+    }
+}
+
+/// A finished explicit query. A non-zero exit is not an error here: Claude
+/// Code 2.1.340 prints its JSON and exits 1 when signed out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExplicitOutput {
+    /// The exit status; `None` when a signal stopped the command.
+    pub status: Option<i32>,
+    pub stdout: Vec<u8>,
+    /// At most [`MAX_EXPLICIT_STDERR_BYTES`] of standard error, with known
+    /// secrets from the environment and token shapes redacted.
+    pub stderr: String,
+}
+
+impl fmt::Debug for ExplicitOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExplicitOutput")
+            .field("status", &self.status)
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
+            .finish()
+    }
+}
+
 /// A completed command's standard output.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SpawnOutput {
@@ -166,9 +246,21 @@ pub trait Spawner {
     /// Runs one allowlisted command with the view's environment.
     fn run(&self, query: CliQuery, env: &EnvView) -> Result<SpawnOutput, SpawnError>;
 
-    /// Runs an argv only when it is on the allowlist.
+    /// Runs an argv only when it is on the static allowlist. Explicit
+    /// queries are never matched here.
     fn run_argv(&self, argv: &[&OsStr], env: &EnvView) -> Result<SpawnOutput, SpawnError> {
         self.run(CliQuery::from_argv(argv)?, env)
+    }
+
+    /// Runs an explicit-only query. Refused unless the implementation was
+    /// built for an explicit user action.
+    fn run_explicit(
+        &self,
+        query: ExplicitQuery,
+        env: &EnvView,
+    ) -> Result<ExplicitOutput, SpawnError> {
+        let _ = (query, env);
+        Err(SpawnError::NotAllowed)
     }
 }
 
@@ -180,10 +272,17 @@ pub trait Spawner {
 /// directory afterwards. The
 /// child gets the view's variables minus the child-session ones;
 /// `claude --version` also gets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+///
+/// Explicit queries are refused unless [`Self::allow_explicit_queries`] was
+/// called. They keep the view's own `CLAUDE_CONFIG_DIR` (the user's real
+/// configuration), get `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and run
+/// in a fresh empty directory, so no project settings apply and nothing is
+/// written into a project.
 #[derive(Clone, Debug)]
 pub struct ProcessSpawner {
     temp_root: PathBuf,
     timeout: Duration,
+    explicit: bool,
 }
 
 impl ProcessSpawner {
@@ -193,11 +292,19 @@ impl ProcessSpawner {
         Self {
             temp_root: temp_root.into(),
             timeout: SPAWN_TIMEOUT,
+            explicit: false,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Lets this spawner run [`ExplicitQuery`] rows. Only explicit user
+    /// actions (`quip provider check`, doctor) build one.
+    pub fn allow_explicit_queries(mut self) -> Self {
+        self.explicit = true;
         self
     }
 }
@@ -224,15 +331,72 @@ impl Spawner for ProcessSpawner {
         drop(home);
         result
     }
+
+    fn run_explicit(
+        &self,
+        query: ExplicitQuery,
+        env: &EnvView,
+    ) -> Result<ExplicitOutput, SpawnError> {
+        if !self.explicit {
+            return Err(SpawnError::NotAllowed);
+        }
+        let program = find_program(query.program(), env).ok_or(SpawnError::NotFound)?;
+        let cwd = TempHome::create(&self.temp_root)
+            .map_err(|error| SpawnError::TempHome(error.kind()))?;
+        let mut command = Command::new(program);
+        command
+            .args(query.args())
+            .env_clear()
+            .envs(
+                env.iter()
+                    .filter(|(name, _)| !is_child_session_variable(name)),
+            )
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .current_dir(cwd.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let finished = run_process(
+            &mut command,
+            self.timeout,
+            MAX_STDOUT_BYTES,
+            STDERR_SCRUB_WINDOW,
+        );
+        drop(cwd);
+        let finished = finished?;
+        if finished.stdout.len() > MAX_STDOUT_BYTES {
+            return Err(SpawnError::OutputTooLarge);
+        }
+        let Some(status) = finished.status else {
+            return Err(SpawnError::TimedOut);
+        };
+        Ok(ExplicitOutput {
+            status: status.code(),
+            stdout: finished.stdout,
+            stderr: scrubbed_stderr(&finished.stderr, env),
+        })
+    }
 }
 
 fn keep_variable(name: &OsStr, query: CliQuery) -> bool {
-    let Some(name) = name.to_str() else {
-        return true;
-    };
-    name != query.home_variable()
-        && !CHILD_SESSION_VARIABLES.contains(&name)
-        && !name.starts_with("CLAUDE_CODE_CHILD_")
+    name.to_str() != Some(query.home_variable()) && !is_child_session_variable(name)
+}
+
+fn is_child_session_variable(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        CHILD_SESSION_VARIABLES.contains(&name) || name.starts_with("CLAUDE_CODE_CHILD_")
+    })
+}
+
+/// Scrubs the captured window, then cuts it to
+/// [`MAX_EXPLICIT_STDERR_BYTES`] on a character boundary.
+fn scrubbed_stderr(bytes: &[u8], env: &EnvView) -> String {
+    let text = scrub::scrub_with_env(&String::from_utf8_lossy(bytes), env);
+    let mut end = text.len().min(MAX_EXPLICIT_STDERR_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 fn run_bounded(
@@ -240,6 +404,58 @@ fn run_bounded(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<SpawnOutput, SpawnError> {
+    let finished = run_process(command, timeout, max_stdout, 0)?;
+    if finished.stdout.len() > max_stdout {
+        return Err(SpawnError::OutputTooLarge);
+    }
+    match finished.status {
+        None => Err(SpawnError::TimedOut),
+        Some(status) if status.success() => Ok(SpawnOutput {
+            stdout: finished.stdout,
+        }),
+        Some(status) => Err(SpawnError::Failed(status.code())),
+    }
+}
+
+/// A process that exited or was stopped at the deadline.
+struct Finished {
+    /// `None` when the deadline stopped it.
+    status: Option<ExitStatus>,
+    /// Up to one byte more than the cap, so the caller can refuse it.
+    stdout: Vec<u8>,
+    /// The first `keep_stderr` bytes of standard error, when it is piped.
+    stderr: Vec<u8>,
+}
+
+/// Reads the whole of `stream` on a thread, keeping at most `keep` bytes,
+/// so a chatty child never blocks on a full pipe.
+fn drain<R: Read + Send + 'static>(mut stream: R, keep: usize) -> mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let room = keep.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..read.min(room)]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = sender.send(kept);
+    });
+    receiver
+}
+
+fn run_process(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    keep_stderr: usize,
+) -> Result<Finished, SpawnError> {
     let mut child = command
         .spawn()
         .map_err(|error| SpawnError::Start(error.kind()))?;
@@ -248,6 +464,7 @@ fn run_bounded(
         let _ = child.wait();
         return Err(SpawnError::Start(io::ErrorKind::BrokenPipe));
     };
+    let stderr = child.stderr.take().map(|stderr| drain(stderr, keep_stderr));
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut buffer = Vec::new();
@@ -273,18 +490,18 @@ fn run_bounded(
             }
         }
     };
-    // A grandchild holding the pipe open must not hang the caller.
+    // A grandchild holding a pipe open must not hang the caller.
     let stdout = receiver
         .recv_timeout(Duration::from_millis(500))
         .unwrap_or_default();
-    if stdout.len() > max_stdout {
-        return Err(SpawnError::OutputTooLarge);
-    }
-    match status {
-        None => Err(SpawnError::TimedOut),
-        Some(status) if status.success() => Ok(SpawnOutput { stdout }),
-        Some(status) => Err(SpawnError::Failed(status.code())),
-    }
+    let stderr = stderr
+        .and_then(|receiver| receiver.recv_timeout(Duration::from_millis(500)).ok())
+        .unwrap_or_default();
+    Ok(Finished {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// The first executable regular file named `program` in an absolute entry

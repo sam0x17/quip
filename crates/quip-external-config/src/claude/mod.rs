@@ -1,12 +1,15 @@
 //! Claude Code: the config directory, settings layers, the effective
-//! environment, models and windows.
+//! environment, models and windows, the explicit `auth status` check and the
+//! transport rule.
 
+pub mod auth_status;
 #[cfg(feature = "credentials")]
 pub mod credentials;
 pub mod env;
 pub mod knobs;
 pub mod models;
 pub mod settings;
+pub mod transport;
 pub mod windows;
 
 use crate::{DirSource, EnvView, HomeError, home_dir};

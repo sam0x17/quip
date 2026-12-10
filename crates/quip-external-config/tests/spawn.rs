@@ -5,14 +5,15 @@
 mod support;
 
 use quip_external_config::{
-    CliQuery, EnvView, ProcessSpawner, RealFs, SpawnError, Spawner,
+    CliQuery, EnvView, ExplicitQuery, ProcessSpawner, RealFs, SpawnError, Spawner,
+    claude::auth_status::{self, AuthStatus, AuthStatusError, LoginState},
     codex::{
         catalog::{self, CatalogSource, parse_catalog},
         layers::CodexConfigView,
     },
     spawn::{
-        MAX_CATALOG_STDOUT_BYTES, MAX_STDOUT_BYTES, claude_version, codex_version, find_program,
-        parse_version,
+        MAX_CATALOG_STDOUT_BYTES, MAX_EXPLICIT_STDERR_BYTES, MAX_STDOUT_BYTES, claude_version,
+        codex_version, find_program, parse_version,
     },
 };
 use std::{
@@ -22,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use support::{FakeSpawner, sentinel::Sentinel};
 
 const FAKE_CLAUDE: &str = include_str!("../../../fixtures/fake-cli/claude");
 const FAKE_CODEX: &str = include_str!("../../../fixtures/fake-cli/codex");
@@ -559,3 +561,283 @@ const AUTH_FIXTURES: [(&str, &str); 11] = [
         include_str!("../../../fixtures/claude-2.1.340/auth-status/force-login-console.json"),
     ),
 ];
+
+/// The view for the explicit row: the sandbox's, with a real-looking config
+/// dir and a fixture for the fake.
+fn explicit_env(sandbox: &Sandbox, fixture: &Path, extra: &[(&str, &str)]) -> EnvView {
+    let config = sandbox.root.path().join("home/.claude");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), "{}").unwrap();
+    let mut vars: Vec<(String, String)> = sandbox
+        .env()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .filter(|(name, _)| name != "CLAUDE_CONFIG_DIR")
+        .collect();
+    vars.push(("CLAUDE_CONFIG_DIR".into(), config.display().to_string()));
+    vars.push(("FAKE_CLAUDE_AUTH".into(), fixture.display().to_string()));
+    vars.extend(
+        extra
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+    );
+    EnvView::from_vars(vars)
+}
+
+#[test]
+fn explicit_queries_run_only_on_a_spawner_built_for_them() {
+    assert_eq!(
+        ExplicitQuery::from_argv(&["/usr/local/bin/claude", "auth", "status", "--json"]),
+        Ok(ExplicitQuery::ClaudeAuthStatus)
+    );
+    let refused: &[&[&str]] = &[
+        &["claude", "auth", "status"],
+        &["claude", "auth", "status", "--text"],
+        &["claude", "auth", "status", "--json", "--text"],
+        &["claude", "auth", "login"],
+        &["claude", "-p", "hi"],
+        &["claude", "--version"],
+        &["codex", "login", "status"],
+        &["codex", "exec", "hi"],
+        &["codex", "app-server"],
+        &["sh", "-c", "claude auth status --json"],
+    ];
+    for argv in refused {
+        assert_eq!(
+            ExplicitQuery::from_argv(argv),
+            Err(SpawnError::NotAllowed),
+            "{argv:?}"
+        );
+    }
+
+    let sandbox = Sandbox::new();
+    let fixture = sandbox.root.path().join("auth.json");
+    std::fs::write(&fixture, AUTH_NONE).unwrap();
+    let env = explicit_env(&sandbox, &fixture, &[]);
+    // A plain spawner, and a fake that doesn't override the method, refuse.
+    assert_eq!(
+        sandbox
+            .spawner()
+            .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env),
+        Err(SpawnError::NotAllowed)
+    );
+    assert_eq!(
+        FakeSpawner::default().run_explicit(ExplicitQuery::ClaudeAuthStatus, &env),
+        Err(SpawnError::NotAllowed)
+    );
+    assert_eq!(
+        auth_status::check(&sandbox.spawner(), &env),
+        Err(AuthStatusError::Spawn(SpawnError::NotAllowed))
+    );
+    // The static path never runs it, even on an explicit spawner.
+    let explicit = sandbox.spawner().allow_explicit_queries();
+    for argv in [
+        &["claude", "auth", "status", "--json"][..],
+        &["claude", "auth", "status", "--text"],
+        &["claude", "-p", "hi"],
+        &["codex", "exec", "hi"],
+        &["codex", "app-server"],
+    ] {
+        let argv: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
+        assert_eq!(explicit.run_argv(&argv, &env), Err(SpawnError::NotAllowed));
+    }
+    assert!(
+        sandbox.invocations().is_empty(),
+        "{:?}",
+        sandbox.invocations()
+    );
+}
+
+#[test]
+fn auth_status_runs_with_the_real_config_dir_outside_any_project() {
+    let sandbox = Sandbox::new();
+    let fixture = sandbox.root.path().join("auth.json");
+    std::fs::write(&fixture, AUTH_NONE).unwrap();
+    // The sandbox view sets CLAUDECODE and a CLAUDE_CODE_CHILD_ variable; the
+    // fake exits 94 if either reaches it, and 96 without nonessential
+    // traffic off.
+    let env = explicit_env(&sandbox, &fixture, &[("FAKE_CLAUDE_AUTH_EXIT", "1")]);
+    let spawner = sandbox.spawner().allow_explicit_queries();
+    let output = spawner
+        .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env)
+        .unwrap();
+    assert_eq!(output.status, Some(1));
+    assert_eq!(output.stdout, AUTH_NONE.as_bytes());
+    assert_eq!(output.stderr, "");
+    // Signed out exits 1 and is still an answer.
+    let status = auth_status::check(&spawner, &env).unwrap();
+    assert_eq!(status.login(), LoginState::SignedOut);
+    let invocations = sandbox.invocations();
+    assert_eq!(invocations.len(), 2);
+    for (program, home, arguments) in &invocations {
+        assert_eq!(program, "claude");
+        assert_eq!(home, &sandbox.root.path().join("home/.claude"));
+        assert_eq!(arguments, "auth status --json");
+    }
+    // The working directory was a fresh temporary one, now removed.
+    assert_eq!(std::fs::read_dir(sandbox.temp()).unwrap().count(), 0);
+    let script = sandbox.root.path().join("bin/claude");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '{\"loggedIn\":false,\"authMethod\":\"none\",\"cwd\":\"%s\"}' \"$(pwd -P)\"\n",
+    )
+    .unwrap();
+    let output = spawner
+        .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env)
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let temp = std::fs::canonicalize(sandbox.temp()).unwrap();
+    assert!(
+        Path::new(value["cwd"].as_str().unwrap()).starts_with(&temp),
+        "{value}"
+    );
+}
+
+#[test]
+fn every_auth_status_fixture_maps_to_a_login_state() {
+    let sandbox = Sandbox::new();
+    let spawner = sandbox.spawner().allow_explicit_queries();
+    let fixture = sandbox.root.path().join("auth.json");
+    for (name, text) in AUTH_FIXTURES {
+        std::fs::write(&fixture, text).unwrap();
+        let status = auth_status::check(&spawner, &explicit_env(&sandbox, &fixture, &[])).unwrap();
+        let expected = match name {
+            "none" => LoginState::SignedOut,
+            "claude-ai" => LoginState::Subscription,
+            "login-managed-key" => LoginState::KeychainKey,
+            _ => LoginState::Other,
+        };
+        assert_eq!(status.login(), expected, "{name}");
+        assert_eq!(AuthStatus::parse(text.as_bytes()), Some(status.clone()));
+    }
+    let claude_ai = AuthStatus::parse(AUTH_FIXTURES[8].1.as_bytes()).unwrap();
+    assert_eq!(
+        claude_ai,
+        AuthStatus {
+            logged_in: true,
+            auth_method: "claude.ai".into(),
+            api_key_source: None,
+            api_provider: Some("firstParty".into()),
+        }
+    );
+    // Account fields are never kept.
+    for field in ["max", "subscriptionType", "storedClaudeAiLogin", "orgName"] {
+        assert!(!format!("{claude_ai:?}").contains(field), "{field}");
+    }
+    assert_eq!(
+        claude_ai.label(),
+        "authMethod claude.ai, apiProvider firstParty"
+    );
+    let managed = AuthStatus::parse(AUTH_FIXTURES[9].1.as_bytes()).unwrap();
+    assert_eq!(
+        managed.label(),
+        "authMethod api_key, apiKeySource /login managed key, apiProvider firstParty"
+    );
+    // Odd values become labels; missing fields and other shapes are no answer.
+    let odd = AuthStatus::parse(
+        br#"{"loggedIn":true,"authMethod":"x y","apiKeySource":"/etc/key path","apiProvider":7}"#,
+    );
+    assert_eq!(odd, None);
+    let odd = AuthStatus::parse(
+        br#"{"loggedIn":true,"authMethod":"x y","apiKeySource":"/etc/key path"}"#,
+    )
+    .unwrap();
+    assert_eq!(odd.label(), "authMethod <other>, apiKeySource <other>");
+    for text in [
+        &b"[]"[..],
+        b"{}",
+        br#"{"loggedIn":"yes","authMethod":"none"}"#,
+        b"not json",
+    ] {
+        assert_eq!(AuthStatus::parse(text), None);
+    }
+}
+
+#[test]
+fn auth_status_stderr_is_scrubbed_and_capped() {
+    let sandbox = Sandbox::new();
+    let spawner = sandbox.spawner().allow_explicit_queries();
+    let key = Sentinel::new();
+    let token = Sentinel::oauth_shaped();
+    let fixture = sandbox.root.path().join("auth.json");
+    std::fs::write(&fixture, "warning: not json").unwrap();
+    // The known key straddles the 512-byte cut; the bearer token is only
+    // recognisable by its shape.
+    let stderr = format!(
+        "{}{} Authorization: Bearer {} {}",
+        "w".repeat(500),
+        key.as_str(),
+        token.as_str(),
+        "x".repeat(10_000)
+    );
+    let env = explicit_env(
+        &sandbox,
+        &fixture,
+        &[
+            ("ANTHROPIC_API_KEY", key.as_str()),
+            ("FAKE_CLAUDE_AUTH_STDERR", &stderr),
+            ("FAKE_CLAUDE_AUTH_EXIT", "2"),
+        ],
+    );
+    let output = spawner
+        .run_explicit(ExplicitQuery::ClaudeAuthStatus, &env)
+        .unwrap();
+    assert_eq!(output.status, Some(2));
+    // Scrubbed first, then cut: the key is redacted whole, not cut in two.
+    assert_eq!(output.stderr.len(), MAX_EXPLICIT_STDERR_BYTES);
+    assert_eq!(output.stderr, format!("{}<redacted> A", "w".repeat(500)));
+    key.assert_absent("auth status stderr", &output.stderr);
+    key.assert_absent("explicit output debug", format!("{output:?}"));
+    let error = auth_status::check(&spawner, &env).unwrap_err();
+    let AuthStatusError::Unreadable { status, stderr } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*status, Some(2));
+    key.assert_absent("the check error", error.to_string());
+    key.assert_absent("the check error", stderr);
+    // The token shape is redacted wherever it falls inside the window.
+    let env = explicit_env(
+        &sandbox,
+        &fixture,
+        &[(
+            "FAKE_CLAUDE_AUTH_STDERR",
+            &format!("failed: Bearer {} and {}", token.as_str(), key.as_str()),
+        )],
+    );
+    let error = auth_status::check(&spawner, &env).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "claude auth status printed no status (exit status 0): failed: Bearer <redacted> and {}",
+            key.as_str()
+        ),
+        "a value is redacted only when the environment names it or its shape gives it away"
+    );
+    token.assert_absent("the check error", error.to_string());
+    // A missing fixture is the fake's own failure, still with a status.
+    let env = explicit_env(&sandbox, Path::new("/nonexistent"), &[]);
+    assert_eq!(
+        auth_status::check(&spawner, &env).unwrap_err().to_string(),
+        "claude auth status printed no status (exit status 93): fake claude: FAKE_CLAUDE_AUTH names no fixture"
+    );
+    // A hung command times out.
+    std::fs::write(
+        sandbox.root.path().join("bin/claude"),
+        "#!/bin/sh\nsleep 5\n",
+    )
+    .unwrap();
+    let slow = sandbox
+        .spawner()
+        .allow_explicit_queries()
+        .with_timeout(std::time::Duration::from_millis(200));
+    assert_eq!(
+        auth_status::check(&slow, &env),
+        Err(AuthStatusError::Spawn(SpawnError::TimedOut))
+    );
+    assert_eq!(std::fs::read_dir(sandbox.temp()).unwrap().count(), 0);
+}

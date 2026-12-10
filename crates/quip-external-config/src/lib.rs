@@ -29,7 +29,9 @@ pub use error::{ConfigError, ConfigErrorKind, HomeError, PathLabel, ProfileLabel
 pub use io::{EnvView, FileKind, Fs, Platform, ReadError, RealFs, RootedFs};
 #[cfg(feature = "credentials")]
 pub use secret::Secret;
-pub use spawn::{CliQuery, ProcessSpawner, SpawnError, SpawnOutput, Spawner};
+pub use spawn::{
+    CliQuery, ExplicitOutput, ExplicitQuery, ProcessSpawner, SpawnError, SpawnOutput, Spawner,
+};
 
 use std::path::{Path, PathBuf};
 
