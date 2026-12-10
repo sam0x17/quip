@@ -17,7 +17,7 @@ impl Executor {
         branch: &mut Branch,
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
-        cancellation: Cancellation,
+        (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
@@ -111,9 +111,10 @@ impl Executor {
                         .await?;
                     return Ok(None);
                 }
+                // Nothing has started, so a boundary pause ends the wait.
                 Dispatch::Hold { keys, .. } => {
                     if let Some(outcome) = self
-                        .hold(lease, keys, (&cancellation, None), progress)
+                        .hold(lease, keys, (&cancellation, Some(stop), None), progress)
                         .await?
                     {
                         return Ok(Some(outcome));

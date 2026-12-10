@@ -409,7 +409,7 @@ impl Executor {
                 Ok(permissions) => permissions,
                 // Nothing is patched while the settings cannot be read.
                 Err(keys) => match self
-                    .hold(lease, keys, (&cancellation, None), progress)
+                    .hold(lease, keys, (&cancellation, Some(&stop), None), progress)
                     .await?
                 {
                     Some(outcome) => return Ok(outcome),
@@ -515,7 +515,7 @@ impl Executor {
                             &mut loaded.branch,
                             (call_id.clone(), name, arguments),
                             prior_tools.pending.get(&call_id),
-                            cancellation.clone(),
+                            (cancellation.clone(), &stop),
                             answer_tools,
                             progress,
                         )
@@ -797,7 +797,7 @@ impl Executor {
                                 keys,
                                 &mut loaded,
                                 (gate, admission),
-                                signals,
+                                (&cancellation, Some(&stop), revoked),
                                 progress,
                             )
                             .await?

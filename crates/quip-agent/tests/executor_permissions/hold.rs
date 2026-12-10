@@ -1,6 +1,7 @@
 //! While the settings cannot be read, a turn neither loses nor gains a
 //! tool: it waits, holding no inference slot, and goes on once they read.
 use super::*;
+use quip_agent::executor::RunOptions;
 
 const KEYS: &str = "invalid TOML at line 3";
 
@@ -318,6 +319,48 @@ async fn cancelling_a_held_turn_pauses_it() {
         }
     );
     assert!(system_patches(&fixture).is_empty());
+}
+
+/// A pause at the run's boundary, such as a parent's `agent_interrupt`,
+/// ends a hold as it ends a wait for the slot: nothing is sent, and the
+/// run's cancellation, which would also stop tools, stays untouched.
+#[tokio::test]
+async fn a_boundary_pause_ends_a_held_turn() {
+    let model = ScriptedModel::start(false).await;
+    let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let observer = recorder(&mut fixture);
+    ceiling.hold(KEYS);
+    let cancellation = Cancellation::new();
+    let generation_stop = cancellation.child_token();
+    let script = async {
+        until_held(&observer).await;
+        generation_stop.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture.executor.execute_with(
+                fixture.run.lease(),
+                cancellation.clone(),
+                RunOptions {
+                    generation_stop: Some(generation_stop.clone()),
+                    ..RunOptions::default()
+                },
+            ),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "paused at its boundary".into()
+        }
+    );
+    assert!(!cancellation.is_cancelled());
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "never queued");
+    assert!(system_patches(&fixture).is_empty());
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
 }
 
 /// Settings that break while the turn reads its loaded skills again keep
