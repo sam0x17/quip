@@ -408,7 +408,7 @@ impl PiPreferences {
             None => unmapped.push(name),
         };
         for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
-            if let Some(read) = pi_reader(key) {
+            if let Some(read) = pi_reader(None, key) {
                 report(format!("pi.{key}"), Some(read(key, value, &mut pi)?));
                 continue;
             }
@@ -423,12 +423,12 @@ impl PiPreferences {
             let section = format!("pi.{key}");
             let entries = value.as_object().ok_or(WrongType)?;
             for (name, value) in entries.iter().filter(|(_, value)| !value.is_null()) {
-                if let Some(read) = pi_reader(&format!("{key}.{name}")) {
+                if let Some(read) = pi_reader(Some(key), name) {
                     report(
                         format!("{section}.{name}"),
                         Some(read(name, value, &mut pi)?),
                     );
-                } else if let Some(read) = pi_reader(&format!("{key}.*")) {
+                } else if let Some(read) = pi_row(&format!("{key}.*")) {
                     let mapping = read(name, value, &mut pi)?;
                     report(report_model(&section, name), Some(mapping));
                 } else {
@@ -540,7 +540,21 @@ fn report_name(section: &str, name: &str) -> String {
     }
 }
 
-fn pi_reader(path: &str) -> Option<PiReader> {
+/// The row that reads `name`, a key of the object `parent`, or a top-level
+/// key for `None`. Pi reads each key by its own name, such as
+/// `settings.compaction?.enabled`, so a name holding a dot never reaches a
+/// row inside an object, and `*` is only a map's wildcard row.
+fn pi_reader(parent: Option<&str>, name: &str) -> Option<PiReader> {
+    if name.contains('.') || name == "*" {
+        return None;
+    }
+    match parent {
+        Some(parent) => pi_row(&format!("{parent}.{name}")),
+        None => pi_row(name),
+    }
+}
+
+fn pi_row(path: &str) -> Option<PiReader> {
     PI_SETTINGS
         .iter()
         .find(|(row, _)| *row == path)

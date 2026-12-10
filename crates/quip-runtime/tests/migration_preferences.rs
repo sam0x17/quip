@@ -508,6 +508,37 @@ fn pi_values_quip_cannot_take_are_reported_with_the_reason_and_never_clamped() {
 }
 
 #[test]
+fn dotted_pi_keys_reach_no_row_inside_an_object_as_pi_never_reads_them() {
+    // Pi reads `settings.compaction?.enabled`, never a top-level
+    // "compaction.enabled", and no key named "*".
+    let root = tempfile::tempdir().unwrap();
+    let pi = json!({
+        "compaction.enabled": false,
+        "images.blockImages": true,
+        "modelThinkingLevels.*": "high",
+        "modelThinkingLevels.omlx/qwen4-standard": "low",
+        "compaction": { "images.blockImages": true },
+        "modelThinkingLevels": { "*": "low" },
+    });
+    let preferences = review_pi(root.path(), &pi.to_string()).unwrap();
+    assert!(preferences.review.mapped_fields.is_empty());
+    assert_eq!(
+        preferences.review.unmapped_fields,
+        names(&[
+            "pi.<nonstandard field name>",
+            "pi.compaction.<nonstandard field name>",
+            "pi.modelThinkingLevels.<nonstandard model name> (not a Quip model)",
+        ])
+    );
+    let mut quip = Settings::default();
+    preferences.apply_global(&mut quip).unwrap();
+    assert_eq!(
+        quip.to_toml().unwrap(),
+        Settings::default().to_toml().unwrap()
+    );
+}
+
+#[test]
 fn pi_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
     for pi in [
         json!({ "externalEditor": ["vim"] }),
