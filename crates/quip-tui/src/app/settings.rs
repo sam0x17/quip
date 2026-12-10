@@ -1,8 +1,12 @@
 mod agents;
+mod context;
+mod thinking;
 
 use crate::{
     editor::Editor,
-    settings::{Draft, ModelSummary, SaveControl, SaveStatus, Session, Snapshot, Source},
+    settings::{
+        Draft, ModelSummary, ProfileFuture, SaveControl, SaveStatus, Session, Snapshot, Source,
+    },
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -38,6 +42,72 @@ pub(super) enum Effect {
     Close,
 }
 
+/// The rows of the main page, in order. Code finds a row by what it is,
+/// never by its position, so adding a row moves no other row's behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainRow {
+    Model,
+    Instances,
+    IdleUnload,
+    Lightpanda,
+    Prompt,
+    SkillDiscovery,
+    CodexSkills,
+    ClaudeSkills,
+    SkillDirectories,
+    Context,
+    Thinking,
+    ResumeGoals,
+    Appearance,
+    Agents,
+    AutoUpdate,
+    Save,
+    Close,
+}
+
+const MAIN_ROWS: [MainRow; 17] = [
+    MainRow::Model,
+    MainRow::Instances,
+    MainRow::IdleUnload,
+    MainRow::Lightpanda,
+    MainRow::Prompt,
+    MainRow::SkillDiscovery,
+    MainRow::CodexSkills,
+    MainRow::ClaudeSkills,
+    MainRow::SkillDirectories,
+    MainRow::Context,
+    MainRow::Thinking,
+    MainRow::ResumeGoals,
+    MainRow::Appearance,
+    MainRow::Agents,
+    MainRow::AutoUpdate,
+    MainRow::Save,
+    MainRow::Close,
+];
+
+impl MainRow {
+    fn index(self) -> usize {
+        MAIN_ROWS.iter().position(|row| *row == self).unwrap()
+    }
+}
+
+/// What the daemon reported, for the context page.
+#[derive(Default)]
+struct Live {
+    /// The daemon's display profile: the one the terminal had when the
+    /// panel opened, then the daemon's answer when one arrives.
+    profile: Option<DisplayProfile>,
+    refresh: Option<oneshot::Receiver<Option<DisplayProfile>>>,
+}
+
+/// One page of choices: a bold title, muted lines under it, and the
+/// choices.
+struct ListPage {
+    title: String,
+    context: Vec<String>,
+    options: Vec<String>,
+}
+
 pub(super) struct Outcome {
     pub message: String,
     pub close: bool,
@@ -49,11 +119,13 @@ pub(super) struct Modal {
     session: Arc<dyn Session>,
     models: Vec<ModelSummary>,
     max_instances: Option<u32>,
+    live: Live,
     original: Draft,
     draft: Draft,
     selected: usize,
     main_selection: usize,
     agents_selection: usize,
+    context_selection: usize,
     hit_rows: Vec<(usize, usize)>,
     pub(super) body_origin: i64,
     mode: Mode,
@@ -81,6 +153,8 @@ enum Mode {
     Unavailable(&'static str, &'static str),
     Appearance,
     Agents(agents::Page),
+    Context,
+    Thinking,
     Edit(Box<Edit>),
 }
 
@@ -91,6 +165,7 @@ enum Field {
     ModelAlias,
     IdleTimeout,
     AgentLimit(agents::Limit),
+    Budget(context::Budget),
 }
 
 struct Edit {
@@ -109,6 +184,7 @@ impl Field {
             Self::ModelAlias => "Model alias served by the external inference backend",
             Self::IdleTimeout => IDLE_TITLE,
             Self::AgentLimit(limit) => return limit.title(),
+            Self::Budget(budget) => budget.title(),
         }
         .into()
     }
@@ -116,7 +192,7 @@ impl Field {
     fn single_line(self) -> bool {
         matches!(
             self,
-            Self::ModelAlias | Self::IdleTimeout | Self::AgentLimit(_)
+            Self::ModelAlias | Self::IdleTimeout | Self::AgentLimit(_) | Self::Budget(_)
         )
     }
 }
@@ -141,9 +217,14 @@ impl Modal {
             models,
             max_instances,
             session,
+            live: Live {
+                profile: profile.cloned(),
+                ..Live::default()
+            },
             selected: 0,
             main_selection: 0,
             agents_selection: 0,
+            context_selection: 0,
             hit_rows: Vec::new(),
             body_origin: 0,
             mode: Mode::Main,
@@ -153,8 +234,23 @@ impl Modal {
         })
     }
 
+    /// Follows the daemon: `profile` is the daemon's display profile now,
+    /// which replaces the one the panel opened with when it arrives.
+    pub(super) fn follow_daemon(&mut self, profile: ProfileFuture) {
+        let (sender, receiver) = oneshot::channel();
+        self.live.refresh = Some(receiver);
+        tokio::spawn(async move {
+            let _ = sender.send(profile.await);
+        });
+    }
+
+    /// The daemon's display profile has not arrived yet.
+    pub(super) fn refreshing(&self) -> bool {
+        self.live.refresh.is_some()
+    }
+
     pub(super) fn open_appearance(&mut self) {
-        self.selected = 9;
+        self.selected = MainRow::Appearance.index();
         self.show(Mode::Appearance);
     }
 
@@ -166,15 +262,42 @@ impl Modal {
         self.result.is_some()
     }
 
+    /// Whether a save's progress or the daemon's profile changed what the
+    /// panel shows.
     pub(super) fn progress_changed(&mut self) -> bool {
-        self.result.as_mut().is_some_and(|save| {
+        let refreshed = self.poll_profile();
+        let progressed = self.result.as_mut().is_some_and(|save| {
             if save.progress.has_changed().unwrap_or(false) {
                 save.progress.borrow_and_update();
                 true
             } else {
                 false
             }
-        })
+        });
+        refreshed || progressed
+    }
+
+    fn poll_profile(&mut self) -> bool {
+        use oneshot::error::TryRecvError;
+        let Some(refresh) = self.live.refresh.as_mut() else {
+            return false;
+        };
+        match refresh.try_recv() {
+            Err(TryRecvError::Empty) => false,
+            Ok(profile) => {
+                self.live.refresh = None;
+                // No answer keeps the profile the panel opened with.
+                let changed = profile.is_some() && profile != self.live.profile;
+                if profile.is_some() {
+                    self.live.profile = profile;
+                }
+                changed
+            }
+            Err(TryRecvError::Closed) => {
+                self.live.refresh = None;
+                false
+            }
+        }
     }
 
     pub(super) fn take_outcome(&mut self) -> Option<Outcome> {
@@ -239,11 +362,13 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => 14,
+            Mode::Main => MAIN_ROWS.len(),
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
             Mode::Appearance => 3,
+            Mode::Context => context::ROWS,
+            Mode::Thinking => self.thinking_choices().len() + 1,
             Mode::Unavailable(..) => 1,
             Mode::Edit(_) => unreachable!(),
         };
@@ -257,11 +382,16 @@ impl Modal {
                 return Effect::Stay;
             }
             let toggle = match (&self.mode, self.selected) {
-                (Mode::Main, 3) => self.draft.lightpanda.as_mut(),
-                (Mode::Main, 5) => Some(&mut self.draft.skills_enabled),
-                (Mode::Main, 6) => Some(&mut self.draft.codex_skills),
-                (Mode::Main, 7) => Some(&mut self.draft.claude_skills),
-                (Mode::Main, 11) => Some(&mut self.draft.auto_update),
+                (Mode::Main, row) => match MAIN_ROWS[row] {
+                    MainRow::Lightpanda => self.draft.lightpanda.as_mut(),
+                    MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
+                    MainRow::CodexSkills => Some(&mut self.draft.codex_skills),
+                    MainRow::ClaudeSkills => Some(&mut self.draft.claude_skills),
+                    MainRow::ResumeGoals => Some(&mut self.draft.goals.resume_after_restart),
+                    MainRow::AutoUpdate => Some(&mut self.draft.auto_update),
+                    _ => None,
+                },
+                (Mode::Context, 0) => Some(&mut self.draft.context.auto_compaction),
                 (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
                 (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
                 _ => None,
@@ -276,31 +406,40 @@ impl Modal {
         }
 
         match self.mode {
-            Mode::Main => match self.selected {
-                0 if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
+            Mode::Main => match MAIN_ROWS[self.selected] {
+                MainRow::Model if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
                     MODEL_TITLE,
                     "No inference model is available.",
                 )),
-                0 => self.show(Mode::Model),
-                1 => self.open_instance_picker(),
-                2 if self.draft.managed_omlx.is_some() => self.edit(Field::IdleTimeout),
-                2 => self.show(Mode::Unavailable(
+                MainRow::Model => self.show(Mode::Model),
+                MainRow::Instances => self.open_instance_picker(),
+                MainRow::IdleUnload if self.draft.managed_omlx.is_some() => {
+                    self.edit(Field::IdleTimeout)
+                }
+                MainRow::IdleUnload => self.show(Mode::Unavailable(
                     IDLE_TITLE,
                     self.unmanaged_hint(
                         "Idle unloading is controlled by the external inference backend.",
                     ),
                 )),
-                3 => self.show(Mode::Unavailable(
+                MainRow::Lightpanda => self.show(Mode::Unavailable(
                     "Enable Lightpanda web search and browsing",
                     "Configure the Lightpanda executable in settings.toml.",
                 )),
-                4 => self.edit(Field::Prompt),
-                8 => self.edit(Field::Directories),
-                9 => self.open_appearance(),
-                10 => self.show(Mode::Agents(agents::Page::Permissions)),
-                12 => self.save(),
-                13 => return Effect::Close,
-                _ => unreachable!(),
+                MainRow::Prompt => self.edit(Field::Prompt),
+                MainRow::SkillDirectories => self.edit(Field::Directories),
+                MainRow::Context => self.show(Mode::Context),
+                MainRow::Thinking => self.show(Mode::Thinking),
+                MainRow::Appearance => self.open_appearance(),
+                MainRow::Agents => self.show(Mode::Agents(agents::Page::Permissions)),
+                MainRow::Save => self.save(),
+                MainRow::Close => return Effect::Close,
+                // Checkboxes change above.
+                MainRow::SkillDiscovery
+                | MainRow::CodexSkills
+                | MainRow::ClaudeSkills
+                | MainRow::ResumeGoals
+                | MainRow::AutoUpdate => unreachable!(),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
                 let mut candidate = self.draft.clone();
@@ -324,6 +463,8 @@ impl Modal {
             }
             Mode::Appearance => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
+            Mode::Context => self.select_context_option(),
+            Mode::Thinking => self.select_thinking_default(),
             Mode::Unavailable(..) => self.show(Mode::Main),
             Mode::Edit(_) => unreachable!(),
         }
@@ -334,7 +475,7 @@ impl Modal {
         if let Mode::Edit(edit) = &mut self.mode {
             if edit.field.single_line() && text.contains(['\r', '\n']) {
                 self.error = Some(match edit.field {
-                    Field::IdleTimeout | Field::AgentLimit(_) => {
+                    Field::IdleTimeout | Field::AgentLimit(_) | Field::Budget(_) => {
                         "Enter a number on one line.".into()
                     }
                     _ => "Enter a single model alias.".into(),
@@ -355,21 +496,28 @@ impl Modal {
             Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
                 Mode::Agents(agents::Page::Permissions)
             }
+            Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
             _ => Mode::Main,
         };
         self.show(parent);
     }
 
     fn show(&mut self, mode: Mode) {
-        if matches!(self.mode, Mode::Main) {
-            self.main_selection = self.selected;
-            self.agents_selection = 0;
-        } else if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) {
-            self.agents_selection = self.selected;
+        match self.mode {
+            Mode::Main => {
+                self.main_selection = self.selected;
+                self.agents_selection = 0;
+                self.context_selection = 0;
+            }
+            Mode::Agents(agents::Page::Permissions) => self.agents_selection = self.selected,
+            Mode::Context => self.context_selection = self.selected,
+            _ => {}
         }
         self.selected = match mode {
             Mode::Main => self.main_selection,
             Mode::Agents(page) => page.selected(self.draft.agents, self.agents_selection),
+            Mode::Context => self.context_selection,
+            Mode::Thinking => self.current_thinking_choice(),
             Mode::Model if self.draft.managed_omlx.is_some() => self
                 .models
                 .iter()
@@ -419,6 +567,9 @@ impl Modal {
                 .join("\n"),
             Field::ModelAlias => self.model_alias().unwrap_or_default().to_owned(),
             Field::IdleTimeout | Field::AgentLimit(_) => String::new(),
+            Field::Budget(budget) => budget
+                .get(&self.draft.context)
+                .map_or_else(String::new, |tokens| tokens.to_string()),
         };
         let mut editor = Editor::new();
         if let Err(error) = editor.set_text(&value) {
@@ -439,7 +590,7 @@ impl Modal {
         let value = edit.editor.text();
         if value == edit.initial && !matches!(edit.field, Field::IdleTimeout | Field::AgentLimit(_))
         {
-            self.show(Mode::Main);
+            self.back();
             return;
         }
         let mut candidate = self.draft.clone();
@@ -460,6 +611,12 @@ impl Modal {
             Field::AgentLimit(limit) => {
                 if let Err(error) = limit.set(&mut candidate.agents, value) {
                     self.error = Some(error);
+                    return;
+                }
+            }
+            Field::Budget(budget) => {
+                if let Err(error) = budget.set(&mut candidate.context, value) {
+                    self.error = Some(error.into());
                     return;
                 }
             }
@@ -540,84 +697,149 @@ impl Modal {
     }
 
     fn main_options(&self) -> Vec<String> {
+        MAIN_ROWS.iter().map(|row| self.main_label(*row)).collect()
+    }
+
+    fn main_label(&self, row: MainRow) -> String {
         let dirty = self.original != self.draft;
         let model = self.model_alias().unwrap_or("none");
-        let model_label = if self.draft.managed_omlx.is_some() {
-            let name = self
-                .models
-                .iter()
-                .find(|entry| entry.id == model)
-                .map_or(model, |entry| entry.name);
-            format!("Model: {name}")
-        } else if self.model_alias().is_some() {
-            let active = self
-                .external_alias
-                .as_deref()
-                .filter(|running| *running != model)
-                .map_or_else(String::new, |running| format!(" (running: {running})"));
-            format!("External model: {model}{active}")
+        let unmanaged = if self.model_alias().is_some() {
+            "external backend"
         } else {
-            "Model: none".into()
+            "requires managed oMLX"
         };
-        let prompt = &self.draft.system_prompt;
-        let prompt = if prompt.is_empty() {
-            "none".into()
-        } else {
-            format!("{} characters", prompt.chars().count())
-        };
-        let (instances, idle) = match self.draft.managed_omlx {
-            Some(managed) => {
-                let limit = self
-                    .max_instances
-                    .map_or_else(|| "unknown".into(), |count| count.to_string());
-                let idle = if managed.idle_timeout_seconds == 0 {
-                    "never".into()
-                } else {
-                    format!("{} seconds", managed.idle_timeout_seconds)
-                };
-                (format!("{} (RAM limit {limit})", managed.instances), idle)
+        match row {
+            MainRow::Model if self.draft.managed_omlx.is_some() => {
+                let name = self
+                    .models
+                    .iter()
+                    .find(|entry| entry.id == model)
+                    .map_or(model, |entry| entry.name);
+                format!("Model: {name}")
             }
-            None => {
-                let value = if self.model_alias().is_some() {
-                    "external backend"
-                } else {
-                    "requires managed oMLX"
-                };
-                (value.into(), value.into())
+            MainRow::Model if self.model_alias().is_some() => {
+                let active = self
+                    .external_alias
+                    .as_deref()
+                    .filter(|running| *running != model)
+                    .map_or_else(String::new, |running| format!(" (running: {running})"));
+                format!("External model: {model}{active}")
             }
-        };
-        vec![
-            model_label,
-            format!("Separate model instances: {instances}"),
-            format!("Unload after idle: {idle}"),
-            self.draft.lightpanda.map_or_else(
+            MainRow::Model => "Model: none".into(),
+            MainRow::Instances => match self.draft.managed_omlx {
+                Some(managed) => {
+                    let limit = self
+                        .max_instances
+                        .map_or_else(|| "unknown".into(), |count| count.to_string());
+                    format!(
+                        "Separate model instances: {} (RAM limit {limit})",
+                        managed.instances
+                    )
+                }
+                None => format!("Separate model instances: {unmanaged}"),
+            },
+            MainRow::IdleUnload => match self.draft.managed_omlx {
+                Some(managed) if managed.idle_timeout_seconds == 0 => {
+                    "Unload after idle: never".into()
+                }
+                Some(managed) => {
+                    format!(
+                        "Unload after idle: {} seconds",
+                        managed.idle_timeout_seconds
+                    )
+                }
+                None => format!("Unload after idle: {unmanaged}"),
+            },
+            MainRow::Lightpanda => self.draft.lightpanda.map_or_else(
                 || "Lightpanda: not configured".into(),
                 |enabled| checkbox("Lightpanda browsing", enabled),
             ),
-            format!("System prompt additions: {prompt}"),
-            checkbox("Skill discovery", self.draft.skills_enabled),
-            checkbox("Codex skills", self.draft.codex_skills),
-            checkbox("Claude skills", self.draft.claude_skills),
-            format!(
+            MainRow::Prompt => {
+                let prompt = &self.draft.system_prompt;
+                if prompt.is_empty() {
+                    "System prompt additions: none".into()
+                } else {
+                    format!(
+                        "System prompt additions: {} characters",
+                        prompt.chars().count()
+                    )
+                }
+            }
+            MainRow::SkillDiscovery => checkbox("Skill discovery", self.draft.skills_enabled),
+            MainRow::CodexSkills => checkbox("Codex skills", self.draft.codex_skills),
+            MainRow::ClaudeSkills => checkbox("Claude skills", self.draft.claude_skills),
+            MainRow::SkillDirectories => format!(
                 "Additional skill directories: {}",
                 self.draft.additional_skill_dirs.len()
             ),
-            "Appearance".into(),
-            agents::Page::Permissions.title().into(),
-            checkbox("Automatic Quip updates", self.draft.auto_update),
-            if dirty {
-                "Save and apply changes"
-            } else {
-                "Apply saved settings / reload resources"
+            MainRow::Context => context::row(&self.draft.context),
+            MainRow::Thinking => thinking::row(self.draft.thinking_default),
+            MainRow::ResumeGoals => checkbox(
+                "Resume goals after restart",
+                self.draft.goals.resume_after_restart,
+            ),
+            MainRow::Appearance => "Appearance".into(),
+            MainRow::Agents => agents::Page::Permissions.title().into(),
+            MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
+            MainRow::Save if dirty => "Save and apply changes".into(),
+            MainRow::Save => "Apply saved settings / reload resources".into(),
+            MainRow::Close if dirty => "Discard changes and close".into(),
+            MainRow::Close => "Close".into(),
+        }
+    }
+
+    /// The page of choices the current mode shows.
+    fn list_page(&self) -> Option<ListPage> {
+        let page = |title: &str, options| ListPage {
+            title: title.into(),
+            context: Vec::new(),
+            options,
+        };
+        Some(match &self.mode {
+            Mode::Main => ListPage {
+                title: if self.original == self.draft {
+                    "Quip settings"
+                } else {
+                    "Quip settings (unsaved changes)"
+                }
+                .into(),
+                context: vec![self.path.to_string_lossy().into_owned()],
+                options: self.main_options(),
+            },
+            Mode::Model => page(
+                if self.draft.managed_omlx.is_some() {
+                    MODEL_TITLE
+                } else if self.model_alias().is_some() {
+                    "External model and managed oMLX setup"
+                } else {
+                    "Managed oMLX setup"
+                },
+                self.model_options(),
+            ),
+            Mode::Instances => page(
+                INSTANCE_TITLE,
+                (1..=self.max_instances.unwrap_or_default())
+                    .map(|count| count.to_string())
+                    .collect(),
+            ),
+            Mode::Agents(agent_page) => {
+                page(agent_page.title(), agent_page.options(self.draft.agents))
             }
-            .into(),
-            if dirty {
-                "Discard changes and close"
-            } else {
-                "Close"
-            }
-            .into(),
-        ]
+            Mode::Appearance => page(
+                "Appearance",
+                vec![
+                    checkbox("Show thinking", !self.draft.appearance.hide_thinking),
+                    checkbox(
+                        "Expand tool output",
+                        self.draft.appearance.expand_tool_output,
+                    ),
+                    "Back to settings".into(),
+                ],
+            ),
+            Mode::Context => self.context_page(),
+            Mode::Thinking => self.thinking_page(),
+            Mode::Unavailable(..) | Mode::Edit(_) => return None,
+        })
     }
 
     pub(super) fn rows(
@@ -667,81 +889,28 @@ impl Modal {
             }
         } else {
             match &self.mode {
-                Mode::Main | Mode::Model | Mode::Instances | Mode::Appearance | Mode::Agents(_) => {
-                    let options = match &self.mode {
-                        Mode::Main => {
-                            let title = if self.original == self.draft {
-                                "Quip settings"
-                            } else {
-                                "Quip settings (unsaved changes)"
-                            };
-                            push_text(
-                                &mut rows,
-                                title,
-                                " ",
-                                width,
-                                accent.add_modifier(Modifier::BOLD),
-                            );
-                            push_text(&mut rows, &self.path.to_string_lossy(), " ", width, muted);
-                            self.main_options()
-                        }
-                        Mode::Model => {
-                            push_text(
-                                &mut rows,
-                                if self.draft.managed_omlx.is_some() {
-                                    MODEL_TITLE
-                                } else if self.model_alias().is_some() {
-                                    "External model and managed oMLX setup"
-                                } else {
-                                    "Managed oMLX setup"
-                                },
-                                " ",
-                                width,
-                                accent.add_modifier(Modifier::BOLD),
-                            );
-                            self.model_options()
-                        }
-                        Mode::Instances => {
-                            push_text(
-                                &mut rows,
-                                INSTANCE_TITLE,
-                                " ",
-                                width,
-                                accent.add_modifier(Modifier::BOLD),
-                            );
-                            (1..=self.max_instances.unwrap_or_default())
-                                .map(|count| count.to_string())
-                                .collect()
-                        }
-                        Mode::Agents(page) => {
-                            push_text(
-                                &mut rows,
-                                page.title(),
-                                " ",
-                                width,
-                                accent.add_modifier(Modifier::BOLD),
-                            );
-                            page.options(self.draft.agents)
-                        }
-                        Mode::Appearance => {
-                            push_text(
-                                &mut rows,
-                                "Appearance",
-                                " ",
-                                width,
-                                accent.add_modifier(Modifier::BOLD),
-                            );
-                            vec![
-                                checkbox("Show thinking", !self.draft.appearance.hide_thinking),
-                                checkbox(
-                                    "Expand tool output",
-                                    self.draft.appearance.expand_tool_output,
-                                ),
-                                "Back to settings".into(),
-                            ]
-                        }
-                        _ => unreachable!(),
-                    };
+                Mode::Main
+                | Mode::Model
+                | Mode::Instances
+                | Mode::Appearance
+                | Mode::Agents(_)
+                | Mode::Context
+                | Mode::Thinking => {
+                    let ListPage {
+                        title,
+                        context,
+                        options,
+                    } = self.list_page().expect("a list mode has a page");
+                    push_text(
+                        &mut rows,
+                        &title,
+                        " ",
+                        width,
+                        accent.add_modifier(Modifier::BOLD),
+                    );
+                    for line in &context {
+                        push_text(&mut rows, line, " ", width, muted);
+                    }
                     rows.push(Line::raw(""));
                     let selection_is_checkbox = [CHECKED, UNCHECKED]
                         .iter()
@@ -993,6 +1162,16 @@ fn padded_text(text: String, style: Style) -> Line<'static> {
     }
 }
 
+impl super::App {
+    /// Carries out what a key or click in the settings panel asks.
+    pub(super) fn settings_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::Stay => {}
+            Effect::Close => self.settings = None,
+        }
+    }
+}
+
 /// A modal over a fixture settings file, for other tests of the app.
 #[cfg(test)]
 pub(super) fn test_modal() -> Modal {
@@ -1003,6 +1182,7 @@ pub(super) fn test_modal() -> Modal {
 mod tests {
     use super::*;
     use crate::settings::{Applied, ManagedOmlxDraft, SaveFuture};
+    use quip_types::{ContextBudget, ContextClamp, ContextPolicyView, PiThinkingLevel};
     use std::sync::Mutex;
 
     pub(super) struct Host {
@@ -1100,6 +1280,21 @@ mod tests {
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
     }
 
+    /// Moves to a row of the main page by what it is and presses Enter.
+    fn select_row(modal: &mut Modal, row: MainRow) {
+        assert!(matches!(modal.mode, Mode::Main));
+        select(modal, row.index());
+    }
+
+    fn option(modal: &Modal, row: MainRow) -> String {
+        modal.main_options()[row.index()].clone()
+    }
+
+    fn screen(modal: &mut Modal, width: u16, height: u16) -> Vec<String> {
+        let (rows, _) = modal.rows(width, height, Style::default(), Style::default());
+        rows.iter().map(ToString::to_string).collect()
+    }
+
     #[test]
     fn settings_separates_rows_and_preserves_the_external_alias() {
         let (host, mut modal) = fixture(false);
@@ -1115,7 +1310,7 @@ mod tests {
         assert_eq!(text[5], "");
         assert!(text[6].contains("Separate model instances"));
         assert!(text.iter().any(|row| row.contains("[✔]  Codex skills")));
-        select(&mut modal, 0);
+        select_row(&mut modal, MainRow::Model);
         assert_eq!(modal.model_options().len(), 3);
         modal.key(key(KeyCode::Enter));
         assert!(modal.draft == host.initial);
@@ -1142,12 +1337,15 @@ mod tests {
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
         let mut modal = Modal::open(&host, &paths, None).unwrap();
         assert_eq!(
-            modal.main_options()[1],
+            option(&modal, MainRow::Instances),
             "Separate model instances: 1 (RAM limit 3)"
         );
-        assert_eq!(modal.main_options()[2], "Unload after idle: 900 seconds");
+        assert_eq!(
+            option(&modal, MainRow::IdleUnload),
+            "Unload after idle: 900 seconds"
+        );
 
-        select(&mut modal, 0);
+        select_row(&mut modal, MainRow::Model);
         assert_eq!(modal.model_options().len(), 2);
         assert!(modal.model_options()[0].ends_with(" (saved)"));
         select(&mut modal, 1);
@@ -1155,14 +1353,14 @@ mod tests {
         assert!(modal.model_options()[0].ends_with(" (saved)"));
         assert!(modal.model_options()[1].ends_with(" (selected)"));
 
-        select(&mut modal, 1);
+        select_row(&mut modal, MainRow::Instances);
         let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());
         let labels: Vec<_> = rows.into_iter().map(|line| line.to_string()).collect();
         assert_eq!(&labels[3..8], [" ▸ 1", "", "   2", "", "   3"]);
         select(&mut modal, 8);
         assert_eq!(modal.draft.managed_omlx.unwrap().instances.get(), 3);
 
-        select(&mut modal, 2);
+        select_row(&mut modal, MainRow::IdleUnload);
         let (rows, cursor) = modal.rows(100, 32, Style::default(), Style::default());
         assert_eq!(rows[3].to_string(), "> ");
         assert_eq!(cursor, Some((2, 3)));
@@ -1174,27 +1372,30 @@ mod tests {
         modal.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(modal.draft.managed_omlx.unwrap().idle_timeout_seconds, 900);
 
-        select(&mut modal, 2);
+        select_row(&mut modal, MainRow::IdleUnload);
         modal.paste("0");
         modal.key(key(KeyCode::Enter));
         assert_eq!(modal.draft.managed_omlx.unwrap().idle_timeout_seconds, 0);
-        assert_eq!(modal.main_options()[2], "Unload after idle: never");
+        assert_eq!(
+            option(&modal, MainRow::IdleUnload),
+            "Unload after idle: never"
+        );
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
 
     #[test]
     fn only_valid_edits_change_the_draft() {
         let (host, mut modal) = fixture(false);
-        select(&mut modal, 4);
+        select_row(&mut modal, MainRow::Prompt);
         modal.key(key(KeyCode::Enter));
         assert_eq!(modal.draft.system_prompt, host.initial.system_prompt);
-        select(&mut modal, 8);
+        select_row(&mut modal, MainRow::SkillDirectories);
         modal.paste("relative/prompt");
         modal.key(key(KeyCode::Enter));
         assert!(modal.error.is_some());
         assert!(modal.draft.additional_skill_dirs.is_empty());
         modal.key(key(KeyCode::Esc));
-        select(&mut modal, 6);
+        select_row(&mut modal, MainRow::CodexSkills);
         assert!(!modal.draft.codex_skills);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
@@ -1205,13 +1406,19 @@ mod tests {
         let (_, mut modal) = fixture(false);
         modal.original.lightpanda = Some(true);
         modal.draft.lightpanda = Some(true);
-        select(&mut modal, 3);
+        select_row(&mut modal, MainRow::Lightpanda);
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, 3);
+        assert_eq!(modal.selected, MainRow::Lightpanda.index());
         assert_eq!(modal.draft.lightpanda, Some(false));
-        assert_eq!(modal.main_options()[3], "[ ]  Lightpanda browsing");
+        assert_eq!(
+            option(&modal, MainRow::Lightpanda),
+            "[ ]  Lightpanda browsing"
+        );
         modal.key(key(KeyCode::Char(' ')));
-        assert_eq!(modal.main_options()[3], "[✔]  Lightpanda browsing");
+        assert_eq!(
+            option(&modal, MainRow::Lightpanda),
+            "[✔]  Lightpanda browsing"
+        );
         assert_eq!(modal.original.lightpanda, Some(true));
     }
 
@@ -1219,7 +1426,7 @@ mod tests {
     fn agent_permissions_have_nested_navigation_and_keep_shell_within_file_access() {
         use quip_types::{AgentFileAccess, AgentPermissions, AgentWorkspaceChoice};
         let (host, mut modal) = fixture(false);
-        select(&mut modal, 10);
+        select_row(&mut modal, MainRow::Agents);
         assert_eq!(modal.draft.agents.permissions, AgentPermissions::FULL);
         select(&mut modal, 0);
         assert_eq!(modal.selected, 2);
@@ -1253,7 +1460,7 @@ mod tests {
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, 6);
         modal.key(key(KeyCode::Esc));
-        assert_eq!(modal.selected, 10);
+        assert_eq!(modal.selected, MainRow::Agents.index());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
@@ -1261,7 +1468,7 @@ mod tests {
     #[test]
     fn agent_limits_validate_before_returning_to_the_focused_row() {
         let (_, mut modal) = fixture(false);
-        select(&mut modal, 10);
+        select_row(&mut modal, MainRow::Agents);
         for (row, invalid, valid) in [(4, "65", "64"), (5, "0", "16")] {
             select(&mut modal, row);
             let original = modal.draft.agents;
@@ -1286,19 +1493,26 @@ mod tests {
         let (_, mut modal) = fixture(false);
         modal.draft.auto_update = true;
         modal.original.auto_update = true;
-        select(&mut modal, 11);
-        assert_eq!(modal.main_options()[11], "[ ]  Automatic Quip updates");
+        select_row(&mut modal, MainRow::AutoUpdate);
+        assert_eq!(
+            option(&modal, MainRow::AutoUpdate),
+            "[ ]  Automatic Quip updates"
+        );
         modal.key(key(KeyCode::Char(' ')));
-        assert_eq!(modal.main_options()[11], "[✔]  Automatic Quip updates");
+        assert_eq!(
+            option(&modal, MainRow::AutoUpdate),
+            "[✔]  Automatic Quip updates"
+        );
 
+        let auto_update = MainRow::AutoUpdate.index();
         modal.rows(40, 18, Style::default(), Style::default());
         let &(row, _) = modal
             .hit_rows
             .iter()
-            .find(|(_, index)| *index == 11)
+            .find(|(_, index)| *index == auto_update)
             .unwrap();
         assert_eq!(modal.click(row as u16), Effect::Stay);
-        assert_eq!(modal.selected, 11);
+        assert_eq!(modal.selected, auto_update);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
     }
@@ -1385,7 +1599,7 @@ mod tests {
         for fail in [false, true] {
             let (host, mut modal) = fixture(fail);
             modal.draft.codex_skills = false;
-            select(&mut modal, 12);
+            select_row(&mut modal, MainRow::Save);
             assert!(modal.pending());
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 loop {
@@ -1413,6 +1627,306 @@ mod tests {
             let saved = host.session.saved.lock().unwrap();
             assert_eq!(saved.len(), 1);
             assert!(saved[0].as_ref() == Some(&modal.draft));
+        }
+    }
+
+    /// A daemon on a 32,768-token window with a configured 65,536-token
+    /// reserve, which the window clamps to a quarter of itself.
+    fn small_window() -> DisplayProfile {
+        DisplayProfile {
+            model: "local-qwen4".into(),
+            thinking: "high".into(),
+            context_tokens: 32_768,
+            automatic_compaction: true,
+            context_policy: Some(ContextPolicyView {
+                automatic: true,
+                trigger_tokens: 24_576,
+                reserve: ContextBudget {
+                    tokens: 8_192,
+                    configured: Some(65_536),
+                    clamp: Some(ContextClamp::Backend),
+                },
+                keep_recent: ContextBudget {
+                    tokens: 2_048,
+                    configured: None,
+                    clamp: None,
+                },
+                fixed_tokens: Some(9_000),
+                fixed_counted: true,
+            }),
+        }
+    }
+
+    fn with_profile(profile: DisplayProfile) -> Modal {
+        let (host, _) = fixture(false);
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, Some(&profile)).unwrap();
+        modal.original.context.reserve_tokens = Some(65_536);
+        modal.draft.context.reserve_tokens = Some(65_536);
+        modal
+    }
+
+    /// Settings-coverage §4.1: the rows in order, with the rows other designs
+    /// add left to them.
+    #[test]
+    fn the_main_page_lists_every_setting_in_order() {
+        let (_, modal) = fixture(false);
+        assert_eq!(
+            modal.main_options(),
+            [
+                "External model: local-qwen4",
+                "Separate model instances: external backend",
+                "Unload after idle: external backend",
+                "Lightpanda: not configured",
+                "System prompt additions: 8 characters",
+                "[✔]  Skill discovery",
+                "[✔]  Codex skills",
+                "[✔]  Claude skills",
+                "Additional skill directories: 0",
+                "Context policy: automatic compaction",
+                "Default thinking: backend default",
+                "[✔]  Resume goals after restart",
+                "Appearance",
+                "Agent permissions and coordination",
+                "[ ]  Automatic Quip updates",
+                "Apply saved settings / reload resources",
+                "Close",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_context_page_edits_the_draft_beside_the_daemons_values() {
+        let mut modal = with_profile(small_window());
+        select_row(&mut modal, MainRow::Context);
+        let text = screen(&mut modal, 100, 40);
+        assert_eq!(text[1], " Context policy");
+        assert_eq!(
+            text[2],
+            " Effective limit 32,768 tokens · compaction starts at 24,576"
+        );
+        assert_eq!(text[3], " System prompt and tools: 9,000 tokens (counted)");
+        assert_eq!(
+            modal.context_page().options,
+            [
+                "[✔]  Automatic compaction",
+                "Reserve tokens: 65,536 (clamped to 8,192 for this backend)",
+                "Recent tail tokens: auto (2,048)",
+                "Back to settings",
+            ]
+        );
+
+        // Space toggles automatic compaction in the draft.
+        modal.key(key(KeyCode::Char(' ')));
+        assert!(!modal.draft.context.auto_compaction);
+        assert!(modal.original.context.auto_compaction);
+
+        // The reserve edits as a number; empty restores automatic sizing.
+        select(&mut modal, 1);
+        let text = screen(&mut modal, 100, 40);
+        assert_eq!(
+            text[1],
+            " Tokens kept free for the reply and compaction (empty restores auto)"
+        );
+        assert_eq!(text[3], "> 65536");
+        assert_eq!(text[5], " enter submit  escape/ctrl+c cancel");
+        for invalid in ["0", "16777217", "1,000", "-5"] {
+            modal.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            modal.paste(invalid);
+            modal.key(key(KeyCode::Enter));
+            assert_eq!(
+                modal.error.as_deref(),
+                Some("Enter a whole number from 1 to 16,777,216, or leave empty for auto."),
+                "{invalid}"
+            );
+            assert_eq!(modal.draft.context.reserve_tokens, Some(65_536));
+        }
+        modal.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        modal.key(key(KeyCode::Enter));
+        assert!(matches!(modal.mode, Mode::Context));
+        assert_eq!(modal.selected, 1);
+        assert_eq!(modal.draft.context.reserve_tokens, None);
+        // The daemon's numbers describe the saved reserve, not this one.
+        assert_eq!(modal.context_page().options[1], "Reserve tokens: auto");
+
+        select(&mut modal, 2);
+        assert_eq!(
+            screen(&mut modal, 100, 40)[1],
+            " Recent tokens kept verbatim when compacting (empty restores auto)"
+        );
+        modal.paste("16777216");
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.selected, 2);
+        assert_eq!(modal.draft.context.keep_recent_tokens, Some(16_777_216));
+        assert_eq!(
+            modal.context_page().options[2],
+            "Recent tail tokens: 16,777,216"
+        );
+
+        modal.key(key(KeyCode::Esc));
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, MainRow::Context.index());
+        assert_eq!(
+            option(&modal, MainRow::Context),
+            "Context policy: compaction off"
+        );
+    }
+
+    #[test]
+    fn the_context_page_names_each_clamp_and_a_daemon_without_one() {
+        let mut profile = small_window();
+        let policy = profile.context_policy.as_mut().unwrap();
+        policy.automatic = false;
+        policy.fixed_counted = false;
+        policy.reserve = ContextBudget {
+            tokens: 4_096,
+            configured: Some(65_536),
+            clamp: Some(ContextClamp::SystemPrompt),
+        };
+        let modal = with_profile(profile.clone());
+        let page = modal.context_page();
+        assert_eq!(
+            page.context,
+            [
+                "Effective limit 32,768 tokens · automatic compaction off",
+                "System prompt and tools: 9,000 tokens (estimated)",
+            ]
+        );
+        assert_eq!(
+            page.options[1],
+            "Reserve tokens: 65,536 (clamped to 4,096 to fit the system prompt)"
+        );
+        profile.context_policy.as_mut().unwrap().reserve.clamp = Some(ContextClamp::Unknown);
+        assert_eq!(
+            with_profile(profile.clone()).context_page().options[1],
+            "Reserve tokens: 65,536 (clamped to 4,096)"
+        );
+
+        // A daemon from before the context policy reports only its limit.
+        profile.context_policy = None;
+        let page = with_profile(profile).context_page();
+        assert_eq!(page.context, ["Effective limit 32,768 tokens"]);
+        assert_eq!(
+            page.options[1..3],
+            ["Reserve tokens: 65,536", "Recent tail tokens: auto"]
+        );
+        // Without a daemon there is nothing to report.
+        let (_, modal) = fixture(false);
+        assert!(modal.context_page().context.is_empty());
+    }
+
+    #[test]
+    fn the_default_thinking_list_marks_the_draft_level() {
+        let (_, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::Thinking);
+        let text = screen(&mut modal, 100, 40);
+        assert_eq!(text[1], " Default thinking level for new chats");
+        assert_eq!(
+            modal.thinking_page().options,
+            [
+                "off: No reasoning",
+                "low: Light reasoning",
+                "high: Deep reasoning",
+                "xhigh: Extra-high reasoning",
+                "Use backend default (current)",
+            ]
+        );
+        assert_eq!(modal.selected, 4);
+        select(&mut modal, 3);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, MainRow::Thinking.index());
+        assert_eq!(modal.draft.thinking_default, Some(PiThinkingLevel::Xhigh));
+        assert_eq!(option(&modal, MainRow::Thinking), "Default thinking: xhigh");
+
+        // A level only Pi has, such as an imported one, shows in Pi's order.
+        modal.draft.thinking_default = Some(PiThinkingLevel::Medium);
+        select_row(&mut modal, MainRow::Thinking);
+        assert_eq!(
+            modal.thinking_page().options[2..4],
+            [
+                "medium (current): Pi level; each model uses the nearest level it offers",
+                "high: Deep reasoning",
+            ]
+        );
+        assert_eq!(modal.selected, 2);
+        select(&mut modal, 5);
+        assert_eq!(modal.draft.thinking_default, None);
+        assert_eq!(
+            option(&modal, MainRow::Thinking),
+            "Default thinking: backend default"
+        );
+        // Escape leaves the draft as it was.
+        select_row(&mut modal, MainRow::Thinking);
+        modal.key(key(KeyCode::Up));
+        modal.key(key(KeyCode::Esc));
+        assert_eq!(modal.draft.thinking_default, None);
+    }
+
+    #[test]
+    fn resume_goals_toggles_in_the_draft() {
+        let (host, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::ResumeGoals);
+        assert!(!modal.draft.goals.resume_after_restart);
+        assert_eq!(
+            option(&modal, MainRow::ResumeGoals),
+            "[ ]  Resume goals after restart"
+        );
+        assert_eq!(
+            screen(&mut modal, 100, 40)[1],
+            " Quip settings (unsaved changes)"
+        );
+        modal.key(key(KeyCode::Char(' ')));
+        assert!(modal.draft.goals.resume_after_restart);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    struct Answering(Option<DisplayProfile>);
+
+    impl Source for Answering {
+        fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+            Ok(fixture(false).0.open(_paths).unwrap())
+        }
+
+        fn display_profile(&self, _paths: &RuntimePaths) -> ProfileFuture {
+            let profile = self.0.clone();
+            Box::pin(async move { profile })
+        }
+    }
+
+    /// The daemon's answer replaces the profile the panel opened with; no
+    /// answer keeps it.
+    #[tokio::test]
+    async fn the_daemons_profile_refreshes_the_context_page() {
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut stale = small_window();
+        stale.context_tokens = 1_048_576;
+        for answer in [Some(small_window()), None] {
+            let source = Answering(answer.clone());
+            let mut modal = Modal::open(&source, &paths, Some(&stale)).unwrap();
+            modal.follow_daemon(source.display_profile(&paths));
+            assert!(modal.refreshing());
+            let changed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    let changed = modal.progress_changed();
+                    if !modal.refreshing() {
+                        break changed;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(changed, answer.is_some());
+            let limit = if answer.is_some() {
+                "32,768"
+            } else {
+                "1,048,576"
+            };
+            assert!(
+                modal.context_page().context[0].starts_with(&format!("Effective limit {limit}")),
+                "{:?}",
+                modal.context_page().context
+            );
         }
     }
 }

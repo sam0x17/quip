@@ -1352,7 +1352,7 @@ fn context_slider(state: &ChatModelState, chosen: usize, width: usize) -> Vec<Sp
     spans
 }
 
-fn grouped(value: u64) -> String {
+pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -1430,7 +1430,7 @@ fn level_rank(level: ReasoningLevel) -> u8 {
     }
 }
 
-fn level_description(level: ReasoningLevel) -> &'static str {
+pub(super) fn level_description(level: ReasoningLevel) -> &'static str {
     match level {
         ReasoningLevel::Off => "No reasoning",
         ReasoningLevel::Low => "Light reasoning",

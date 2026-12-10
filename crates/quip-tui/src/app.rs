@@ -551,7 +551,9 @@ impl App {
     }
 
     fn settings_pending(&self) -> bool {
-        self.settings.as_ref().is_some_and(settings::Modal::pending)
+        self.settings
+            .as_ref()
+            .is_some_and(|modal| modal.pending() || modal.refreshing())
             || self.models.writing_default()
     }
 
@@ -587,7 +589,8 @@ impl App {
             return;
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
-            Ok(modal) => {
+            Ok(mut modal) => {
+                modal.follow_daemon(source.display_profile(paths));
                 self.settings = Some(modal);
                 self.status.clear();
             }
@@ -771,9 +774,7 @@ impl App {
                 }
                 _ => return false,
             };
-            if effect == settings::Effect::Close {
-                self.settings = None;
-            }
+            self.settings_effect(effect);
             return true;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)

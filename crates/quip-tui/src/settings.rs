@@ -22,6 +22,13 @@ pub struct Draft {
     pub codex_skills: bool,
     pub claude_skills: bool,
     pub additional_skill_dirs: Vec<PathBuf>,
+    /// `[context]`: automatic compaction and the budgets it keeps.
+    pub context: quip_types::ContextPreferences,
+    /// `[thinking].default`, the level new chats start at. `None` uses the
+    /// backend's default.
+    pub thinking_default: Option<quip_types::PiThinkingLevel>,
+    /// `[goals]`: whether goals resume after a daemon restart.
+    pub goals: quip_types::GoalPreferences,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,7 +71,17 @@ pub trait Source: Send + Sync {
     ) -> PreferenceFuture {
         Box::pin(async { Err("this client cannot save settings".into()) })
     }
+
+    /// The running daemon's display profile, with the context policy a
+    /// turn starting now would use, which `/settings` shows beside its
+    /// draft. `None` when no daemon answers in time.
+    fn display_profile(&self, _paths: &RuntimePaths) -> ProfileFuture {
+        Box::pin(async { None })
+    }
 }
+
+/// The outcome of [`Source::display_profile`].
+pub type ProfileFuture = Pin<Box<dyn Future<Output = Option<DisplayProfile>> + Send>>;
 
 /// The outcome of [`Source::set_preference`]: `Err` holds the reason, for
 /// a status line.

@@ -94,10 +94,8 @@ impl App {
             return false;
         }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
-            match modal.key(key) {
-                super::settings::Effect::Stay => {}
-                super::settings::Effect::Close => self.settings = None,
-            }
+            let effect = modal.key(key);
+            self.settings_effect(effect);
             return false;
         }
         if let Some(editor) = &mut self.rename_dialog {

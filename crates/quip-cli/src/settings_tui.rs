@@ -10,8 +10,8 @@ use quip_runtime::{
     settings::apply::changes,
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, PreferenceFuture, Preferences, SaveControl,
-    SaveFuture, Session, Snapshot, Source,
+    Applied, Draft, ManagedOmlxDraft, ModelSummary, PreferenceFuture, Preferences, ProfileFuture,
+    SaveControl, SaveFuture, Session, Snapshot, Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
@@ -61,6 +61,11 @@ impl Source for SettingsSource {
             .map(|_| ())
             .map_err(|error| error.to_string())
         })
+    }
+
+    fn display_profile(&self, paths: &RuntimePaths) -> ProfileFuture {
+        let paths = paths.clone();
+        Box::pin(async move { current_profile(&paths).await })
     }
 
     fn source_revision(&self, paths: &RuntimePaths) -> Option<String> {
@@ -126,6 +131,9 @@ impl Source for SettingsSource {
             codex_skills: original.skills.codex,
             claude_skills: original.skills.claude,
             additional_skill_dirs: original.skills.additional_dirs.clone(),
+            context: original.context,
+            thinking_default: original.thinking.default,
+            goals: original.goals,
         };
         let models = MODEL_CATALOG
             .iter()
@@ -210,13 +218,20 @@ impl Session for EditSession {
             // Changes the daemon reads after it starts are saved without a
             // restart. A daemon that predates live settings reads the prompt
             // and skills only at startup, so those still go through apply.
-            let slowest = settings
+            let changes = settings
                 .as_ref()
                 .map(|candidate| changes(&self.original, candidate))
                 .transpose()
                 .map_err(|error| error.to_string())?
-                .and_then(|changes| changes.iter().map(|change| change.class).max());
-            if let (Some(candidate), Some(slowest)) = (&settings, slowest)
+                .unwrap_or_default();
+            let slowest = changes.iter().map(|change| change.class).max();
+            let changed = |table: &str| {
+                changes
+                    .iter()
+                    .any(|change| change.path.split('.').next() == Some(table))
+            };
+            // Only a draft that changed something has a slowest change.
+            if let Some(slowest) = slowest
                 && slowest < ApplyClass::DaemonStart
             {
                 let reads_turn_settings = if slowest < ApplyClass::NextTurn {
@@ -224,19 +239,32 @@ impl Session for EditSession {
                 } else {
                     self.daemon_reads_turn_settings().await
                 };
-                let message = match (
-                    slowest == ApplyClass::NextTurn,
-                    candidate.auto_update != self.original.auto_update,
-                    candidate.agents != self.original.agents,
-                    candidate.appearance != self.original.appearance,
-                    candidate.lightpanda != self.original.lightpanda,
-                ) {
-                    (true, ..) => "Settings saved. New turns use them.".to_owned(),
-                    (false, false, false, true, false) => "Appearance saved.".to_owned(),
-                    (false, false, false, false, true) => "Lightpanda setting saved.".to_owned(),
-                    (false, false, true, false, false) => "Agent settings saved.".to_owned(),
-                    _ => "Settings saved.".to_owned(),
+                // A save of one table names it; Goal recovery reads its
+                // setting only when a daemon starts.
+                let only = |table: &str| {
+                    changes
+                        .iter()
+                        .all(|change| change.path.split('.').next() == Some(table))
                 };
+                let message = if slowest == ApplyClass::NextTurn {
+                    "Settings saved. New turns use them."
+                } else if only("goals") {
+                    "Settings saved. Goal recovery uses it at the next daemon start."
+                } else if only("appearance") {
+                    "Appearance saved."
+                } else if only("lightpanda") {
+                    "Lightpanda setting saved."
+                } else if only("agents") {
+                    "Agent settings saved."
+                } else {
+                    "Settings saved."
+                }
+                .to_owned();
+                // The display profile shows the saved compaction and default
+                // level, so the terminal reads it again from a daemon that
+                // answered, as a turn starting now reads them.
+                let refresh = matches!(reads_turn_settings, Ok(true))
+                    && (changed("context") || changed("thinking"));
                 // A daemon that could not be inspected may predate live
                 // settings, so the save cannot say the prompt is in effect.
                 let message = match reads_turn_settings {
@@ -247,10 +275,12 @@ impl Session for EditSession {
                 if let Some(message) = message {
                     control.begin_apply()?;
                     self.persist(settings).await?;
-                    return Ok(Applied {
-                        message,
-                        profile: None,
-                    });
+                    let profile = if refresh {
+                        current_profile(&self.paths).await
+                    } else {
+                        None
+                    };
+                    return Ok(Applied { message, profile });
                 }
             }
             if self.original.execution.managed_model().is_some() {
@@ -460,6 +490,9 @@ impl EditSession {
             .skills
             .additional_dirs
             .clone_from(&draft.additional_skill_dirs);
+        settings.context = draft.context;
+        settings.thinking.default = draft.thinking_default;
+        settings.goals = draft.goals;
         settings.validate().map_err(|error| error.to_string())?;
         Ok(settings)
     }
@@ -597,6 +630,16 @@ fn settings_applied(profile: Option<DisplayProfile>) -> Applied {
         message: "Shared settings applied.".into(),
         profile,
     }
+}
+
+/// The running daemon's display profile, or `None` when none answers
+/// within two seconds.
+async fn current_profile(paths: &RuntimePaths) -> Option<DisplayProfile> {
+    let mut client = tokio::time::timeout(Duration::from_secs(2), Client::connect(paths))
+        .await
+        .ok()?
+        .ok()?;
+    display_profile(&mut client).await
 }
 
 async fn display_profile(client: &mut Client) -> Option<DisplayProfile> {
@@ -1117,12 +1160,23 @@ mod tests {
         /// without reading saved settings after it starts.
         async fn start(paths: &RuntimePaths, store: &SettingsStore, live: bool) -> Self {
             let captured = store.load().unwrap();
+            // An external backend runs as `quip daemon run` would run it;
+            // nothing reaches its endpoint until a turn starts.
+            let execution = crate::daemon_cli::prepare_execution(
+                paths,
+                &captured.settings,
+                std::env::current_exe().unwrap(),
+                CredentialMode::Foreground,
+            )
+            .unwrap()
+            .execution;
             let (ready, listening) = tokio::sync::oneshot::channel();
             let (stop, shutdown) = tokio::sync::oneshot::channel();
             let (recorder, state, startup) = (store.clone(), paths.state.clone(), captured.clone());
             let task = tokio::spawn(quip_runtime::serve_with_options(
                 paths.clone(),
                 ServeOptions {
+                    execution,
                     settings: live.then(|| {
                         quip_runtime::SettingsBaseline::new(
                             store.clone(),
@@ -1205,6 +1259,141 @@ mod tests {
             apply.session.save(None).await.unwrap().message,
             "Settings saved. Restart the foreground daemon to apply them."
         );
+        daemon.stop().await;
+    }
+
+    /// `/settings` edits `[context]`, `[thinking].default` and `[goals]` in
+    /// its draft, and saves them beside the tables it leaves alone.
+    #[tokio::test]
+    async fn the_panel_maps_its_new_rows_and_reports_each_save() {
+        use quip_types::PiThinkingLevel;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "# Keep this note\n{}\n[thinking.models]\n\"qwen4-standard\" = \"low\"\n\n\
+             [mcp.servers.files]\ntransport = \"stdio\"\nenabled = true\n\
+             executable = \"/bin/cat\"\ncwd = \"/tmp\"\n\n\
+             [mcp.servers.search]\ntransport = \"streamable_http\"\n\
+             url = \"https://127.0.0.1:1/mcp\"\n\n\
+             [extensions.hello]\ncommand = \"/bin/cat\"\n",
+            initial.toml.trim_end()
+        );
+        store.update_document(&initial.stamp, &document).unwrap();
+
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        assert!(draft.context.auto_compaction && draft.goals.resume_after_restart);
+        assert_eq!(draft.thinking_default, None);
+        draft.context.auto_compaction = false;
+        draft.context.reserve_tokens = Some(32_768);
+        draft.thinking_default = Some(PiThinkingLevel::Xhigh);
+        assert_eq!(
+            panel.session.save(Some(draft)).await.unwrap().message,
+            "Settings saved. New turns use them."
+        );
+        let saved = store.load().unwrap();
+        assert!(
+            saved.toml.starts_with("# Keep this note\n"),
+            "{}",
+            saved.toml
+        );
+        assert!(!saved.settings.context.auto_compaction);
+        assert_eq!(saved.settings.context.reserve_tokens, Some(32_768));
+        assert_eq!(saved.settings.context.keep_recent_tokens, None);
+        assert_eq!(
+            saved.settings.thinking.default,
+            Some(PiThinkingLevel::Xhigh)
+        );
+        assert_eq!(saved.settings.thinking.models["qwen4-standard"], "low");
+        assert_eq!(saved.settings.mcp.servers.len(), 2);
+
+        // Goal recovery reads its setting only when a daemon starts.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        assert_eq!(draft.context.reserve_tokens, Some(32_768));
+        assert_eq!(draft.thinking_default, Some(PiThinkingLevel::Xhigh));
+        draft.goals.resume_after_restart = false;
+        let applied = panel.session.save(Some(draft)).await.unwrap();
+        assert_eq!(
+            applied.message,
+            "Settings saved. Goal recovery uses it at the next daemon start."
+        );
+        assert!(applied.profile.is_none());
+        assert!(!store.load().unwrap().settings.goals.resume_after_restart);
+
+        // Goals with anything else take the other change's message.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        draft.goals.resume_after_restart = true;
+        draft.appearance.hide_thinking = !draft.appearance.hide_thinking;
+        assert_eq!(
+            panel.session.save(Some(draft)).await.unwrap().message,
+            "Settings saved."
+        );
+
+        // A reserve out of range is refused before anything is written.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        draft.context.reserve_tokens = Some(0);
+        assert!(
+            panel
+                .session
+                .validate(&draft)
+                .unwrap_err()
+                .contains("between 1 and 16,777,216")
+        );
+    }
+
+    /// The panel reads the running daemon's display profile, and a save of
+    /// `[context]` or `[thinking]` returns the profile with it, so the
+    /// footer's ` (auto)` and the context page follow the save at once.
+    #[tokio::test]
+    async fn a_context_save_returns_the_daemons_new_display_profile() {
+        use quip_types::ContextClamp;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(SettingsSource.display_profile(&paths).await, None);
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store
+            .initialize(Settings {
+                execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                    endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+                    context_tokens: 32_768,
+                    output_tokens: 2_048,
+                    ..ExternalQwenSettings::default()
+                }),
+                ..Settings::default()
+            })
+            .unwrap();
+        let daemon = InProcessDaemon::start(&paths, &store, true).await;
+        let before = SettingsSource.display_profile(&paths).await.unwrap();
+        assert!(before.automatic_compaction);
+        let policy = before.context_policy.unwrap();
+        assert_eq!(policy.reserve.configured, None);
+
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        panel.draft.context.auto_compaction = false;
+        panel.draft.context.reserve_tokens = Some(65_536);
+        let applied = panel.session.save(Some(panel.draft)).await.unwrap();
+        assert_eq!(applied.message, "Settings saved. New turns use them.");
+        let profile = applied.profile.expect("the daemon answered");
+        assert!(!profile.automatic_compaction);
+        let reserve = profile.context_policy.unwrap().reserve;
+        assert_eq!(reserve.configured, Some(65_536));
+        assert_eq!(reserve.tokens, 8_192);
+        assert_eq!(reserve.clamp, Some(ContextClamp::Backend));
+        assert_eq!(SettingsSource.display_profile(&paths).await, Some(profile));
+
+        // A save that leaves the profile's settings alone reads nothing.
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        panel.draft.codex_skills = !panel.draft.codex_skills;
+        let applied = panel.session.save(Some(panel.draft)).await.unwrap();
+        assert_eq!(applied.message, "Settings saved. New turns use them.");
+        assert!(applied.profile.is_none());
         daemon.stop().await;
     }
 
