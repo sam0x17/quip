@@ -821,11 +821,27 @@ use it). The CLI calls them through `quip_runtime::interchange_client`.
 
 Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
 stand-ins that answer only `claude --version`, `codex --version` and
-`codex debug models --bundled`, the only commands Quip may spawn. They log
-their arguments and home to `$FAKE_CLI_LOG` and fail unless the home is a
-fresh, empty directory. Like the real one, the fake `codex` prints a catalog
-larger than 64 KiB, which is why the bundled query may print up to 16 MiB while
-a version query may print 64 KiB.
+`codex debug models --bundled`, the only commands Quip may spawn, plus the
+explicit-only `claude auth status --json`. They log their arguments and home to
+`$FAKE_CLI_LOG`. The static queries fail unless the home is a fresh, empty
+directory, with their own status (95) when it holds a credential or
+configuration file. `auth status --json` prints a fixture captured from Claude
+Code 2.1.340 (`fixtures/claude-2.1.340`, with its capture method) and fails
+unless nonessential traffic is off and no child-session variable is set. Like
+the real one, the fake `codex` prints a catalog larger than 64 KiB, which is
+why the bundled query may print up to 16 MiB while a version query may print
+64 KiB.
+
+The external-provider tests never leave loopback. With
+`QUIP_TEST_DENY_EGRESS=1` (set for every CI job), or once a test starts a fake
+provider, `quip_models::external::egress` refuses non-loopback URLs before a
+request is sent, answers only `localhost` names without DNS, and refuses
+redirects that leave loopback. `FakeAnthropic` in
+`crates/quip-models/tests/support` serves scripted Messages streams on
+127.0.0.1 and captures each request. Credential tests use random sentinels
+(`crates/quip-external-config/tests/support/sentinel.rs`) and check every
+rendered output, error and captured request for the whole sentinel and its
+first and last eight characters.
 
 ### Persistent goals
 
@@ -1231,9 +1247,12 @@ The TUI's normal, build, and development dependency trees must exclude
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.
 
-`quip-external-config` has a `credentials` feature reserved for external
-providers. The runtime client and TUI trees include the crate without that
-feature, and CI checks both. Its tests run with the feature on and off, so the
+`quip-external-config` has a `credentials` feature for the external
+providers: the `Secret` type and Claude credential selection. The runtime
+client and TUI trees include the crate without that feature, and CI checks
+both. Only `quip-models`' external HTTP layer may call `Secret::expose`; the
+workspace `clippy.toml` lists it under `disallowed-methods`, so a call anywhere
+else fails strict Clippy. Its tests run with the feature on and off, so the
 credential canary passes either way:
 
 ```sh

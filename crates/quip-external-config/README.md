@@ -6,13 +6,22 @@ Every function works over injected inputs: an `Fs` for file reads, an
 `EnvView` snapshot of the environment, and a `Spawner` for the only commands
 Quip may run (`claude --version`, `codex --version` and
 `codex debug models --bundled`, each with a fresh, empty, owner-only temporary
-home). The crate has no Tokio, no HTTP, no clock and reads no environment of
-its own.
+home). One more command, `claude auth status --json`, runs with the user's
+real configuration, so it is explicit-only: a spawner runs it only when built
+with `allow_explicit_queries`, which only explicit checks such as `quip
+provider check` and doctor do, and its stderr is scrubbed and cut to 512 bytes.
+The crate has no Tokio, no HTTP, no clock and reads no environment of its own.
 
-- Claude Code: the config directory, the user and managed settings layers, the
-  effective environment (settings `env` beats the shell, an empty string
-  removes a variable), model aliases and `[1m]`, and the working window and
-  compaction threshold.
+- Claude Code: the config directory, the user and managed settings layers as
+  Claude Code 2.1.340 reads them (a wrong-typed `model`, `availableModels`,
+  `apiKeyHelper` or `env` drops the whole file), the effective environment
+  (settings `env` beats the shell, an empty string removes a variable, and
+  `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` keeps settings from choosing the
+  provider), model aliases and `[1m]`, the working window and compaction
+  threshold, each model's output limit, efforts and image tier,
+  `availableModels`, the 200K/400K/1M context choices, the effort, output and
+  caching knobs, the `auth status` parser and the transport rule (direct
+  Messages API, the Claude-session transport, or guidance).
 - Codex: `CODEX_HOME`, the system, user, managed and trusted
   `.codex/config.toml` project layers, the legacy `profile` error, the
   effective provider, the model catalog, the default model and Codex 0.175's
@@ -24,6 +33,13 @@ enabled. Parse errors become `ConfigError` values that carry a file label, a
 line, a column and a kind, never the library's message, because those messages
 can quote the offending line.
 
-The `credentials` feature is reserved for the external providers and adds no
-code yet. Clients (the runtime's `client` module and the TUI) must not enable
-it; CI checks that.
+The `credentials` feature adds Claude credential selection for the external
+providers. The credential, endpoint and transport `env` entries of the user and
+managed settings are read straight into `Secret` values, which zero their
+buffer on drop and have no `Display`, `Clone` or `Serialize`; their `Debug` is
+`Secret(<redacted>)`. The resolver fills `Authorization: Bearer` and
+`x-api-key` independently, refuses `sk-ant-oat` values from any source, and
+answers everything else with an EP §4.5 reason code. Only `quip-models`'
+external HTTP layer may call `Secret::expose`; the workspace `clippy.toml`
+refuses it elsewhere. Clients (the runtime's `client` module and the TUI) must
+not enable the feature; CI checks that, and the tests run with it on and off.
