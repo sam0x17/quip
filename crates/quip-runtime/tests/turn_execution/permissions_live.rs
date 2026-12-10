@@ -80,6 +80,21 @@ async fn begin(client: &mut Client, session: &Session) -> Run {
     ))
 }
 
+/// Starts a turn with its own prompt, so its requests can be told apart.
+async fn begin_with(client: &mut Client, session: &Session, text: &str) -> Run {
+    let request = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        expected_revision: 0,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, text),
+    });
+    receipt_run(&command(
+        ask(client, ClientAction::StartTurn(Box::new(request))).await,
+    ))
+}
+
 /// Wait until a run's request is queued for inference, after the turn last
 /// sampled its permissions at its loop top.
 async fn queued_for_model(client: &mut Client, run_id: RunId) {
@@ -516,8 +531,14 @@ async fn an_mcp_server_and_an_extension_enabled_mid_turn_reach_the_next_request(
 /// A server turned on while the request waits for the only inference slot
 /// starts after the request has given the slot up: another chat's request
 /// reaches the model while it starts. Its tool then reaches the request.
+/// The queued chat's server holds its handshake until `queued-go`. MCP
+/// discovery gives up after 3 s, so the other chat has that long to reach
+/// the model; a queued chat that held the slot while it waited would keep
+/// the other chat out for all of it.
 #[tokio::test]
 async fn an_mcp_server_enabled_while_queued_starts_without_the_slot_and_reaches_the_request() {
+    const OTHER: &str = "List the notes.";
+    const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let store = saved(&fixture, endpoint, AgentPermissions::FULL);
@@ -531,6 +552,7 @@ async fn an_mcp_server_enabled_while_queued_starts_without_the_slot_and_reaches_
     let run = begin(&mut client, &queued).await;
     queued_for_model(&mut client, run.id).await;
     switch_external_tools(&store, true, false);
+    let released = std::time::Instant::now();
     say(&mut busy_call, "Done.").await;
 
     let started = fixture.cwd.join("queued-started");
@@ -540,12 +562,17 @@ async fn an_mcp_server_enabled_while_queued_starts_without_the_slot_and_reaches_
         }
     })
     .await;
-    let other_run = begin(&mut client, &other).await;
+    let other_run = begin_with(&mut client, &other, OTHER).await;
     let (mut other_call, other_first) = request(&listener).await;
     assert!(
-        advertised(&other_first, NOTE_TOOL),
-        "the other chat's request, sent while the queued chat's server starts: {other_first}"
+        other_first.to_string().contains(OTHER),
+        "the other chat's request reaches the model while the queued chat's server starts: {other_first}"
     );
+    assert!(
+        released.elapsed() < MCP_DISCOVERY_TIMEOUT,
+        "the queued chat held the slot while its server started"
+    );
+    assert!(advertised(&other_first, NOTE_TOOL), "{other_first}");
     fs::write(fixture.cwd.join("queued-go"), "").unwrap();
     say(&mut other_call, "Done.").await;
 
