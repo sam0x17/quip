@@ -223,7 +223,7 @@ pub(crate) fn detect_appearance(reports: &Reports, colorfgbg: Option<&str>) -> A
         .unwrap_or(Appearance::Dark)
 }
 
-/// The colors the terminal reported. A later report replaces only the colors it carries.
+/// The colors the terminal reported. The system theme uses the palette only when all 16 are known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reports {
     foreground: Option<Rgb>,
@@ -232,9 +232,8 @@ pub(crate) struct Reports {
 }
 
 impl Reports {
-    /// Record one OSC 4, 10 or 11 reply. Returns the reply's bit in [`ALL_REPLIES`] and whether
-    /// the color changed.
-    fn accept(&mut self, payload: &str) -> Option<(u32, bool)> {
+    /// Record one OSC 4, 10 or 11 reply. Returns the reply's bit in [`ALL_REPLIES`].
+    fn accept(&mut self, payload: &str) -> Option<u32> {
         let (code, payload) = payload.split_once(';')?;
         let (bit, target, value) = match code {
             "10" => (0, &mut self.foreground, payload),
@@ -246,15 +245,25 @@ impl Reports {
             }
             _ => return None,
         };
-        Some((1 << bit, replace_color(target, value)?))
+        *target = Some(parse_color(value)?);
+        Some(1 << bit)
     }
-}
 
-fn replace_color(target: &mut Option<Rgb>, value: &str) -> Option<bool> {
-    let color = Some(parse_color(value)?);
-    let changed = *target != color;
-    *target = color;
-    Some(changed)
+    /// These replies over `previous`, as Pi's `applyTerminalColors` merges them: a reported
+    /// foreground or background replaces the previous one, and the palette is one field that
+    /// replaces the previous palette only when all 16 colors were reported.
+    fn over(&self, previous: &Self) -> Self {
+        let palette = if self.palette.iter().all(Option::is_some) {
+            self.palette
+        } else {
+            previous.palette
+        };
+        Self {
+            foreground: self.foreground.or(previous.foreground),
+            background: self.background.or(previous.background),
+            palette,
+        }
+    }
 }
 
 fn parse_color(response: &str) -> Option<Rgb> {
@@ -306,9 +315,14 @@ pub(crate) struct Probe {
     deadline: Option<Instant>,
     pending: Vec<Event>,
     payload: String,
+    /// The colors this probe's replies carried.
     reports: Reports,
+    /// The reports last returned by [`Probe::take_changed`], or those a re-query started from.
+    /// Replies are merged over them.
+    previous: Reports,
     /// The replies this probe has received, as bits of [`ALL_REPLIES`].
     received: u32,
+    /// Whether the merged reports differ from `previous`.
     changed: bool,
     complete: bool,
     truecolor: bool,
@@ -321,8 +335,9 @@ impl Probe {
         Self::send(Reports::default())
     }
 
-    /// Ask again, keeping each previously reported color the terminal does not report this time,
-    /// as Pi's `applyTerminalColors` does. With no reply the reports stay as they were.
+    /// Ask again, keeping the previous foreground or background when the terminal does not report
+    /// it this time, and the previous palette unless it reports all 16 colors, as Pi's
+    /// `applyTerminalColors` does. With no reply the reports stay as they were.
     // `/reload` re-queries the terminal once it reloads themes.
     #[allow(dead_code)]
     pub(crate) fn requery(previous: Reports) -> Self {
@@ -344,13 +359,14 @@ impl Probe {
         probe
     }
 
-    fn new(started: Instant, truecolor: bool, reports: Reports) -> Self {
+    fn new(started: Instant, truecolor: bool, previous: Reports) -> Self {
         Self {
             started,
             deadline: None,
             pending: Vec::new(),
             payload: String::new(),
-            reports,
+            reports: Reports::default(),
+            previous,
             received: 0,
             changed: false,
             complete: false,
@@ -375,11 +391,11 @@ impl Probe {
             if matches_key(&event, 'g', KeyModifiers::CONTROL)
                 || matches_key(&event, '\\', KeyModifiers::ALT)
             {
-                if let Some((bit, changed)) = self.reports.accept(&self.payload) {
+                if let Some(bit) = self.reports.accept(&self.payload) {
                     self.pending.clear();
                     self.payload.clear();
                     self.deadline = None;
-                    self.changed |= changed;
+                    self.changed = self.reports.over(&self.previous) != self.previous;
                     self.received |= bit;
                     self.complete = self.received == ALL_REPLIES;
                     return;
@@ -423,8 +439,8 @@ impl Probe {
         self.deadline = None;
     }
 
-    /// The reports, once a reply changed them and either every reply has arrived or the initial
-    /// wait is over. Each change is returned once.
+    /// The replies merged over the previous reports, once they changed them and either every
+    /// reply has arrived or the initial wait is over. Each change is returned once.
     pub(crate) fn take_changed(&mut self) -> Option<Reports> {
         self.take_changed_at(Instant::now())
     }
@@ -434,7 +450,8 @@ impl Probe {
             return None;
         }
         self.changed = false;
-        Some(self.reports.clone())
+        self.previous = self.reports.over(&self.previous);
+        Some(self.previous.clone())
     }
 }
 
@@ -816,6 +833,51 @@ mod tests {
         assert_eq!(
             probe.take_changed().map(|reports| reports.foreground),
             Some(Some([32; 3]))
+        );
+    }
+
+    #[test]
+    fn a_partial_palette_reply_keeps_the_previous_palette_whole() {
+        // Pi's applyTerminalColors takes the palette as one field, which a query reports only
+        // once all 16 colors arrive.
+        let dark = fixtures::dark();
+        let mut replies = fixtures::reports(None, Some([243; 3]));
+        for (index, color) in replies.palette.iter_mut().enumerate() {
+            *color = Some([index as u8 * 10, 40, 80]);
+        }
+        let mut first = replies.clone();
+        first.palette[10..].fill(None);
+        let mut rest = Reports::default();
+        rest.palette[10..].copy_from_slice(&replies.palette[10..]);
+
+        let mut probe = fixtures::probe(dark.clone());
+        feed(&mut probe, fixtures::replies(&first));
+        let merged = probe.take_changed().expect("the background changed");
+        assert_eq!(
+            merged,
+            Reports {
+                background: Some([243; 3]),
+                ..dark.clone()
+            }
+        );
+        // Once all 16 colors have arrived, they replace the previous palette.
+        feed(&mut probe, fixtures::replies(&rest));
+        let merged = probe.take_changed().expect("the palette changed");
+        assert_eq!(
+            merged,
+            Reports {
+                foreground: dark.foreground,
+                ..replies.clone()
+            }
+        );
+        assert_eq!(probe.take_changed(), None, "a change is reported once");
+
+        // A first query with part of the palette reports no palette.
+        let mut probe = fixtures::probe(Reports::default());
+        feed(&mut probe, fixtures::replies(&first));
+        assert_eq!(
+            probe.take_changed(),
+            Some(fixtures::reports(None, Some([243; 3])))
         );
     }
 
