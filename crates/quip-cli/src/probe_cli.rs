@@ -704,6 +704,8 @@ pub(crate) struct Output {
     /// The JSON of the last event written.
     last_event: Option<String>,
     spinner: Option<indicatif::ProgressBar>,
+    /// Draw the terminal spinner on standard error.
+    draw_spinner: bool,
     /// The run keeps a candidate for `--apply`.
     dry_run: bool,
 }
@@ -724,9 +726,13 @@ impl Output {
         } else {
             Mode::Lines
         };
-        Self::to(mode, Box::new(io::stdout()))
+        Self {
+            draw_spinner: true,
+            ..Self::to(mode, Box::new(io::stdout()))
+        }
     }
 
+    /// Output to `writer` alone: a terminal-mode spinner is not drawn.
     fn to(mode: Mode, writer: Box<dyn Write + Send>) -> Self {
         Self {
             mode,
@@ -735,6 +741,7 @@ impl Output {
             notices: HashSet::new(),
             last_event: None,
             spinner: None,
+            draw_spinner: false,
             dry_run: false,
         }
     }
@@ -744,14 +751,11 @@ impl Output {
         match self.mode {
             Mode::Json => Ok(()),
             Mode::Lines => writeln!(self.writer, "probe: {text}"),
-            Mode::Terminal => {
-                if let Some(spinner) = &self.spinner {
-                    spinner.println(text);
-                    Ok(())
-                } else {
-                    writeln!(self.writer, "{text}")
-                }
-            }
+            Mode::Terminal => match &self.spinner {
+                // The line goes above the spinner, which is redrawn below it.
+                Some(spinner) => spinner.suspend(|| writeln!(self.writer, "{text}")),
+                None => writeln!(self.writer, "{text}"),
+            },
         }
     }
 
@@ -808,8 +812,14 @@ impl Output {
         ))?;
         if self.mode == Mode::Terminal {
             let spinner = indicatif::ProgressBar::new_spinner();
-            spinner.set_draw_target(indicatif::ProgressDrawTarget::stderr_with_hz(8));
-            spinner.enable_steady_tick(Duration::from_millis(120));
+            spinner.set_draw_target(if self.draw_spinner {
+                indicatif::ProgressDrawTarget::stderr_with_hz(8)
+            } else {
+                indicatif::ProgressDrawTarget::hidden()
+            });
+            if self.draw_spinner {
+                spinner.enable_steady_tick(Duration::from_millis(120));
+            }
             self.spinner = Some(spinner);
         }
         Ok(())
@@ -854,14 +864,20 @@ impl Output {
         );
         let text = step_text(run);
         if self.mode == Mode::Terminal {
-            if let Some(spinner) = &self.spinner {
+            if self.spinner.is_some() {
+                // The progress does not say how a step ended, so a step the
+                // run moved on from is listed without an outcome: a size the
+                // backend rejected is followed by a smaller one.
                 if let Some((last, _)) = &self.last
                     && *last != key
                     && !last.2.is_empty()
                 {
-                    spinner.println(format!("  ok  {}", last.2));
+                    let step = format!("  {}", last.2);
+                    self.line(&step)?;
                 }
-                spinner.set_message(text);
+                if let Some(spinner) = &self.spinner {
+                    spinner.set_message(text);
+                }
             }
             self.last = Some((key, now));
             return Ok(());

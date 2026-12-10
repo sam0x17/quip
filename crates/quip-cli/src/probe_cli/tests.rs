@@ -411,6 +411,66 @@ async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
     );
 }
 
+/// At a terminal each step the run moves on from stays as a line, without
+/// an outcome the progress does not carry: a size the backend rejected is
+/// followed by a smaller one, and a load that failed by the failure.
+#[tokio::test]
+async fn a_terminal_lists_the_steps_without_claiming_they_passed() {
+    let step = |step, detail| {
+        status(Some(run(
+            CapacityPhase::Measuring,
+            Some((step, detail, Some(100))),
+        )))
+    };
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        step(1, "Loading the model"),
+        step(5, "Validating 622,592 tokens"),
+        step(5, "Validating 622,592 tokens"),
+        step(5, "Validating 589,824 tokens"),
+        ended(
+            CapacityPhase::Applied,
+            "applied 589,824 tokens with 1 instance",
+        ),
+    ];
+    let followed = follow(&[], replies, Mode::Terminal, Presses(0)).await;
+    assert_eq!(
+        followed.lines,
+        [
+            "Probing model capacity (run r1). The model stops while it is measured; Ctrl-C \
+             keeps the current 262,144-token limit.",
+            "  Loading the model",
+            "  Validating 622,592 tokens",
+            "Context ceiling: 589,824 tokens (measured on 2026-12-09); was 262,144 \
+             (conservative automatic limit; not measured on this host).",
+            "Instances: 1.",
+        ]
+    );
+    assert!(
+        !followed
+            .lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("ok"))
+    );
+
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        step(1, "Loading the model"),
+        status(Some(run(CapacityPhase::Restoring, None))),
+        ended(CapacityPhase::Failed, "the model did not load"),
+    ];
+    let followed = follow(&[], replies, Mode::Terminal, Presses(0)).await;
+    assert_eq!(
+        followed.lines[1..],
+        [
+            "  Loading the model",
+            "The probe failed: the model did not load.",
+        ]
+    );
+}
+
 /// Ctrl-C cancels the run once and follows it to its end, which exits 4; a
 /// deferred run exits 3 and says why.
 #[tokio::test]
