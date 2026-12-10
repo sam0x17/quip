@@ -516,6 +516,38 @@ impl Executor {
                     drop(permit);
                     return self.block(lease, reason).await;
                 }
+                if retry.compact_first && !retry.recovered_capacity {
+                    retry.compact_first = false;
+                    progress.phase(TurnPhase::Compacting);
+                    match self
+                        .compact(
+                            (lease, provider),
+                            &loaded,
+                            policy,
+                            &costs,
+                            CompactionReason::CapacityRecovery,
+                            signals,
+                        )
+                        .await
+                    {
+                        Ok(Compacted::Committed) => {
+                            retry.recovered_capacity = true;
+                            loaded = self.load_context(run.branch_id).await?;
+                            continue;
+                        }
+                        // Nothing to remove under this route's ceiling: send
+                        // the request, and treat an overflow as usual.
+                        Ok(Compacted::Skipped) => {}
+                        Ok(Compacted::Transient(failure)) => {
+                            retry.compact_first = true;
+                            break Attempt::Summary(failure);
+                        }
+                        Err(error) => {
+                            drop(permit);
+                            return self.compaction_failure(lease, error, &cancellation).await;
+                        }
+                    }
+                }
                 let mut options = self.request_options.clone();
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;
@@ -716,7 +748,10 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
-                        Ok(Compacted::Transient(failure)) => break Attempt::Summary(failure),
+                        Ok(Compacted::Transient(failure)) => {
+                            retry.compact_first = true;
+                            break Attempt::Summary(failure);
+                        }
                         Err(error) => {
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;

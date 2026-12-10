@@ -93,6 +93,20 @@ fn counting(server: &FakeServer) -> EndpointConfig {
         .unwrap()
 }
 
+/// A stream that reports a context overflow after some text.
+fn overflow_after(text: &str) -> Reply {
+    Reply {
+        bytes: [
+            delta(json!({ "content": text }), Value::Null),
+            br#"data: {"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#.to_vec(),
+            b"\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
 /// Failed attempts kept as history, oldest first.
 fn attempts(fixture: &Fixture) -> Vec<(Vec<ContentBlock>, Value, Option<AttemptFailure>)> {
     fixture
@@ -759,37 +773,60 @@ async fn a_lasting_token_count_failure_is_a_failed_attempt() {
 #[tokio::test]
 async fn a_transient_summary_failure_after_capacity_compacts_once_after_the_retry() {
     let summary = "The user asked for a file write, a read, and a report.";
-    let server = FakeServer::start(vec![
-        capacity_error(),
-        unavailable(),
-        capacity_error(),
-        answer(summary),
-        answer("Continued after compaction."),
-    ])
-    .await;
-    let mut fixture = Fixture::new(server.endpoint.clone());
-    let clock = Arc::new(TestClock::default());
-    enable_retry(&mut fixture, clock.clone());
-    assert_eq!(
-        run(&fixture, Cancellation::new()).await,
-        TurnOutcome::Completed
-    );
-    assert_eq!(clock.delays(), [2_000]);
-    assert_eq!(checkpoints(&fixture), 1);
-    assert_eq!(answers(&fixture, "Continued after compaction."), 1);
-    assert!(
-        attempts(&fixture).is_empty(),
-        "a failed summary request is not an assistant attempt"
-    );
-    assert_eq!(fixture.saved_run().model_retry, None);
-    let requests = server.finish().await;
-    assert_eq!(requests.len(), 5);
-    assert!(requests[1].get("tools").is_none(), "summary request");
-    assert_eq!(
-        requests[1], requests[3],
-        "the same summary is requested again"
-    );
-    assert!(requests[4]["messages"].to_string().contains(summary));
+    // An overflow before any output, after streamed text, and with two
+    // failed summaries in a row.
+    for (streamed, failed_summaries) in [(false, 1), (true, 1), (false, 2)] {
+        let overflow = if streamed {
+            overflow_after("Text before the overflow")
+        } else {
+            capacity_error()
+        };
+        let mut replies = vec![overflow];
+        replies.extend((0..failed_summaries).map(|_| unavailable()));
+        replies.extend([answer(summary), answer("Continued after compaction.")]);
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        assert_eq!(clock.delays(), [2_000, 4_000][..failed_summaries]);
+        assert_eq!(checkpoints(&fixture), 1);
+        assert_eq!(answers(&fixture, "Continued after compaction."), 1);
+        let attempts = attempts(&fixture);
+        if streamed {
+            assert_eq!(attempts.len(), 1, "the overflow is kept once");
+            let (content, _, failure) = &attempts[0];
+            assert_eq!(content, &[ContentBlock::text("Text before the overflow")]);
+            let failure = failure.as_ref().unwrap();
+            assert_eq!((failure.cause, failure.retry_attempt), (None, None));
+        } else {
+            assert!(
+                attempts.is_empty(),
+                "a failed summary request is not an assistant attempt"
+            );
+        }
+        assert_eq!(fixture.saved_run().model_retry, None);
+        let requests = server.finish().await;
+        assert_eq!(
+            requests.len(),
+            3 + failed_summaries,
+            "the request known to overflow is not sent again"
+        );
+        let summaries = &requests[1..=1 + failed_summaries];
+        assert!(summaries[0].get("tools").is_none(), "summary request");
+        assert!(
+            summaries.iter().all(|request| *request == summaries[0]),
+            "the same summary is requested again"
+        );
+        assert!(
+            requests.last().unwrap()["messages"]
+                .to_string()
+                .contains(summary)
+        );
+    }
 }
 
 #[tokio::test]
@@ -905,16 +942,7 @@ async fn only_model_failures_carry_a_failure_record() {
     // A capacity error after streamed text keeps that text as a failed
     // attempt before compaction.
     let server = FakeServer::start(vec![
-        Reply {
-            bytes: [
-                delta(json!({"content":"Text before the overflow"}), Value::Null),
-                br#"data: {"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#.to_vec(),
-                b"\n\n".to_vec(),
-            ]
-            .concat(),
-            hold_open: false,
-            status: 200,
-        },
+        overflow_after("Text before the overflow"),
         answer("The user asked for a file write, a read, and a report."),
         answer("Done after compaction."),
     ])

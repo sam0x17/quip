@@ -88,6 +88,10 @@ pub(super) struct RequestRetry {
     /// summary failure leaves it unspent, so the retried request plans
     /// compaction again.
     pub recovered_capacity: bool,
+    /// A generation reported the request over capacity and the compaction it
+    /// started failed transiently. The retried request compacts before it is
+    /// sent, so a request known to overflow is not generated again.
+    pub compact_first: bool,
     /// A retried request is in flight; its accepted response clears the record.
     pub live: bool,
 }
