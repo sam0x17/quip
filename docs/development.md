@@ -735,7 +735,10 @@ image, up to eight images per request, and remembers them by content hash while
 it runs. Until the read returns, the line is `[Image: [image/png]]`, and it
 stays that way when the header names no size: an unreadable or missing image,
 a JPEG whose frame header lies beyond the first 64 KiB, or bytes of another
-format than the image's media type. Images in user messages keep Quip's
+format than the image's media type. A read that loses its connection is made
+again once the client next reaches the daemon; an image whose read loses it
+three times in a row, with no image read in between, also keeps the line
+without a size. Images in user messages keep Quip's
 `[Image: <type>, <bytes> bytes, blob <hash>]` line, where Pi shows only the
 message text. The terminal does not draw images inline yet.
 

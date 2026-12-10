@@ -58,6 +58,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         deferred_tree: None,
         summary: None,
         shell: None,
+        unread_images: Default::default(),
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
@@ -2081,6 +2082,93 @@ async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
         );
         assert!(rx.try_recv().is_err());
         assert!(worker.pending.is_some());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn images_a_lost_connection_left_are_read_once_the_worker_reaches_the_daemon_again() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&64_u32.to_be_bytes());
+        png.extend_from_slice(&32_u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let sources = ['a', 'b', 'c'].map(|sha| BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length: png.len() as u64,
+            media_type: "image/png".into(),
+        });
+        let replies = sources.clone();
+        let chunk = png.clone();
+        let server = tokio::spawn(async move {
+            // Per connection, the images read and whether the daemon answers before it goes away.
+            let connections: [&[(usize, bool)]; 4] = [
+                &[(0, true), (1, false)],
+                &[(1, false)],
+                &[(1, false)],
+                &[(2, true)],
+            ];
+            for reads in connections {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for &(index, answer) in reads {
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::ReadBlob { reference, .. } = &request.action else {
+                        panic!("expected a blob read");
+                    };
+                    assert_eq!(reference, &replies[index]);
+                    if !answer {
+                        break;
+                    }
+                    let result = ServerResult::BlobChunk {
+                        reference: reference.clone(),
+                        offset: 0,
+                        bytes: chunk.clone(),
+                    };
+                    reply(&mut stream, &request, result).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        let size = Some(quip_types::image::ImageDimensions {
+            width: 64,
+            height: 32,
+        });
+        worker
+            .handle(Action::ImageDimensions(sources.to_vec()))
+            .await
+            .unwrap();
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        assert_eq!(read, [(sources[0].sha256.clone(), size)]);
+        // Without a connection a poll has reached the daemon over, nothing is read again.
+        worker.retry_image_dimensions().await;
+        assert!(rx.try_recv().is_err());
+        // The second lost connection keeps the image for the next poll; the third gives it up.
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_dimensions().await;
+        assert!(rx.try_recv().is_err());
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_dimensions().await;
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        assert_eq!(read, [(sources[1].sha256.clone(), None)]);
+        // The image after it is read on the next poll that reaches the daemon.
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_dimensions().await;
+        let Some(Update::ImageDimensions(read)) = rx.recv().await else {
+            panic!("expected image dimensions");
+        };
+        assert_eq!(read, [(sources[2].sha256.clone(), size)]);
+        worker.retry_image_dimensions().await;
+        assert!(rx.try_recv().is_err());
         server.await.unwrap();
     })
     .await

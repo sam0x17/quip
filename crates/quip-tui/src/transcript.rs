@@ -266,8 +266,8 @@ impl Transcript {
     }
 
     /// Up to `limit` tool-result images in the window, newest first, whose dimensions are
-    /// neither known nor being read. They count as being read until the next
-    /// [`Self::set_image_dimensions`], and none are returned while a read is outstanding.
+    /// neither known nor being read. They count as being read until
+    /// [`Self::set_image_dimensions`] reports them, and none are returned while any is.
     pub(crate) fn image_reads(&mut self, limit: usize) -> Vec<BlobRef> {
         if !self.unread_images || !self.reading_images.is_empty() {
             return Vec::new();
@@ -291,17 +291,13 @@ impl Transcript {
         reads
     }
 
-    /// Record what the stored headers said, and redraw the image lines they name. An image that
-    /// was being read but is missing from `read` lost its connection; it is read again once the
-    /// window next changes.
+    /// Record what the stored headers said, and redraw the image lines they name. The worker
+    /// reports each image it was asked to read, and those a lost connection left once it reaches
+    /// the daemon again, so a batch stays outstanding until its last image is reported.
     pub(crate) fn set_image_dimensions(&mut self, read: Vec<(String, Option<ImageDimensions>)>) {
-        let mut reading = std::mem::take(&mut self.reading_images);
         for (sha256, dimensions) in read {
-            reading.remove(&sha256);
+            self.reading_images.remove(&sha256);
             self.image_sizes.insert(sha256, dimensions);
-        }
-        if !reading.is_empty() {
-            self.unread_images = false;
         }
         for entry in &mut self.entries {
             let before = entry.bytes;
@@ -2324,46 +2320,51 @@ mod tests {
     }
 
     #[test]
-    fn image_reads_come_in_batches_and_wait_for_the_window_after_a_lost_connection() {
-        let older = image('a', "image/png");
-        let newer = image('b', "image/webp");
-        let nodes = [
-            read_calls(&["older.png", "newer.webp"]),
-            tool_result(
-                "older.png",
+    fn image_reads_come_in_batches_and_wait_until_the_last_batch_is_reported() {
+        let oldest = image('a', "image/png");
+        let older = image('b', "image/gif");
+        let newer = image('c', "image/webp");
+        let mut nodes = vec![read_calls(&["oldest.png", "older.gif", "newer.webp"])];
+        for (path, source) in [
+            ("oldest.png", &oldest),
+            ("older.gif", &older),
+            ("newer.webp", &newer),
+        ] {
+            nodes.push(tool_result(
+                path,
                 vec![ContentBlock::Image {
-                    source: older.clone(),
+                    source: source.clone(),
                 }],
-            ),
-            tool_result(
-                "newer.webp",
-                vec![ContentBlock::Image {
-                    source: newer.clone(),
-                }],
-            ),
-        ];
+            ));
+        }
         let mut transcript = Transcript::new();
         transcript.replace(&nodes);
-        assert_eq!(transcript.image_reads(1), std::slice::from_ref(&newer));
-        assert!(transcript.image_reads(1).is_empty());
-        // The connection failed before the worker read the header.
-        transcript.set_image_dimensions(Vec::new());
-        assert!(transcript.image_reads(1).is_empty());
-        transcript.replace(&nodes);
-        assert_eq!(transcript.image_reads(1), std::slice::from_ref(&newer));
+        assert_eq!(transcript.image_reads(2), [newer.clone(), older.clone()]);
+        assert!(transcript.image_reads(2).is_empty());
+        // The connection was lost before the worker read the second header. It reports that
+        // image once it reaches the daemon again, and the batch is outstanding until then, even
+        // as the window changes.
         transcript.set_image_dimensions(vec![(newer.sha256.clone(), None)]);
-        assert_eq!(transcript.image_reads(1), std::slice::from_ref(&older));
+        assert!(transcript.image_reads(2).is_empty());
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "done",
+        ))));
+        assert!(transcript.image_reads(2).is_empty());
+        transcript.set_image_dimensions(vec![(older.sha256.clone(), None)]);
+        assert_eq!(transcript.image_reads(2), std::slice::from_ref(&oldest));
         transcript.set_image_dimensions(vec![(
-            older.sha256.clone(),
+            oldest.sha256.clone(),
             Some(ImageDimensions {
                 width: 800,
                 height: 600,
             }),
         )]);
-        assert!(transcript.image_reads(1).is_empty());
+        assert!(transcript.image_reads(2).is_empty());
         transcript.set_visibility(true, true);
         let shown = lines(&mut transcript, 100);
         assert!(shown.contains("[Image: [image/png] 800x600]"), "{shown}");
+        assert!(shown.contains("[Image: [image/gif]]"), "{shown}");
         assert!(shown.contains("[Image: [image/webp]]"), "{shown}");
     }
 

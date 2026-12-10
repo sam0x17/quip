@@ -262,8 +262,10 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
-    /// Image dimensions by SHA-256. `None` means the header named none or the
-    /// daemon refused the read. A requested image that is missing was not read.
+    /// Image dimensions by SHA-256. `None` means the header named none, the
+    /// daemon refused the read, or the read lost its connection three times in
+    /// a row. Images a lost connection left come in a later update, once the
+    /// worker reaches the daemon again.
     ImageDimensions(Vec<(String, Option<image::ImageDimensions>)>),
 }
 
@@ -414,6 +416,7 @@ pub(crate) async fn work(
         deferred_tree: None,
         summary: None,
         shell: None,
+        unread_images: Default::default(),
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
@@ -452,7 +455,11 @@ pub(crate) async fn work(
                 } else {
                     worker.refresh().await
                 };
-                if result.is_ok() { worker.poll_shell().await } else { result }
+                let result = if result.is_ok() { worker.poll_shell().await } else { result };
+                if result.is_ok() {
+                    worker.retry_image_dimensions().await;
+                }
+                result
             },
         };
         if let Err(error) = result {
@@ -487,6 +494,7 @@ struct Worker {
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
+    unread_images: images::Unread,
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
