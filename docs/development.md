@@ -1171,9 +1171,9 @@ leaves out the `prompt_paths` templates and the extensions, while a daemon
 with inference still lists the skills its turns use. Each list keeps at most
 64 prompt and context warnings together and 128 skill warnings, and ends with
 how many more it left out. If the listing would pass 6 MiB, which takes
-thousands of long or escaped paths, skill descriptions and long messages are
-cut first, then warnings from the longest list, then skills, each counted
-the same way.
+thousands of long or escaped paths, long messages are cut first, then
+warnings from the longest list, then the last skills' descriptions, then the
+last skills, and the warnings and skills left out are counted the same way.
 Missing default directories are skipped. A submitted or queued template
 keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs

@@ -35,12 +35,14 @@ pub(super) struct Omitted {
 /// Cuts `inventory` to the budget, then reports what discovery or the cuts
 /// left out. The cuts go in order, each only while the inventory is still
 /// too large:
-/// 1. skill descriptions, which the listing does not draw, and each
-///    diagnostic message past 256 bytes;
+/// 1. each diagnostic message past 256 bytes;
 /// 2. the legacy `diagnostics` strings, which repeat the prompt and context
 ///    lists for clients that predate them;
 /// 3. diagnostics, the last of the list holding the most bytes first;
-/// 4. skills, the last first.
+/// 4. skill descriptions, the last skill's first. The listing does not draw
+///    them, but the `skill:` commands' menu does, and discovery's skill
+///    index bounds them well below the budget, so warnings go first;
+/// 5. skills, the last first.
 pub(super) fn fit(inventory: &mut ResourceInventory, mut omitted: Omitted) {
     let limit = MAX_RESOURCE_INVENTORY_BYTES - NOTE_BYTES;
     if serialized(inventory) > limit {
@@ -50,9 +52,6 @@ pub(super) fn fit(inventory: &mut ResourceInventory, mut omitted: Omitted) {
 }
 
 fn shrink(inventory: &mut ResourceInventory, omitted: &mut Omitted, limit: usize) {
-    for skill in &mut inventory.skills {
-        skill.description.clear();
-    }
     for index in LISTS {
         for diagnostic in list(inventory, index) {
             diagnostic.message = cut(&diagnostic.message, CUT_MESSAGE_BYTES);
@@ -90,6 +89,18 @@ fn shrink(inventory: &mut ResourceInventory, omitted: &mut Omitted, limit: usize
             _ => omitted.context += 1,
         }
         size = size.saturating_sub(dropped);
+        if size <= limit {
+            size = serialized(inventory);
+        }
+    }
+
+    for index in (0..inventory.skills.len()).rev() {
+        if size <= limit {
+            break;
+        }
+        let description = std::mem::take(&mut inventory.skills[index].description);
+        // An empty description still writes its two quotes.
+        size = size.saturating_sub(serialized(&description).saturating_sub(2));
         if size <= limit {
             size = serialized(inventory);
         }
@@ -237,7 +248,38 @@ mod tests {
     }
 
     #[test]
-    fn descriptions_and_messages_are_cut_first() {
+    fn long_messages_are_cut_first() {
+        let mut inventory = ResourceInventory {
+            skills: vec![skill(0)],
+            skill_diagnostics: vec![
+                ResourceDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    path: Some("/skills/x/SKILL.md".into()),
+                    message: "m".repeat(8192),
+                    collision: None,
+                };
+                1000
+            ],
+            diagnostics: vec!["legacy".into()],
+            ..ResourceInventory::default()
+        };
+        assert!(serialized(&inventory) > MAX_RESOURCE_INVENTORY_BYTES);
+        fit(&mut inventory, Omitted::default());
+        // Cutting the messages was enough.
+        assert_eq!(inventory.skill_diagnostics.len(), 1000);
+        assert!(
+            inventory
+                .skill_diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.message == "m".repeat(256))
+        );
+        assert_eq!(inventory.skills, [skill(0)]);
+        assert_eq!(inventory.diagnostics, ["legacy"]);
+        assert!(serialized(&inventory) <= MAX_RESOURCE_INVENTORY_BYTES);
+    }
+
+    #[test]
+    fn skill_descriptions_go_after_every_warning_the_last_skills_first() {
         // Long skill descriptions alone pass the budget.
         let description = escaped(MAX_RESOURCE_INVENTORY_BYTES / 6 / 2048 + 1);
         let mut inventory = ResourceInventory {
@@ -247,26 +289,36 @@ mod tests {
                     ..skill(index)
                 })
                 .collect(),
-            skill_diagnostics: vec![ResourceDiagnostic {
-                message: "m".repeat(4096),
-                ..collision()
-            }],
+            skill_diagnostics: vec![collision()],
+            prompt_diagnostics: vec![collision()],
             diagnostics: vec!["legacy".into()],
             ..ResourceInventory::default()
         };
         assert!(serialized(&inventory) > MAX_RESOURCE_INVENTORY_BYTES);
         fit(&mut inventory, Omitted::default());
+        assert!(serialized(&inventory) <= MAX_RESOURCE_INVENTORY_BYTES);
+        assert!(inventory.diagnostics.is_empty());
+        assert_eq!(
+            notes(&inventory.skill_diagnostics),
+            ["1 more warning was left out."]
+        );
+        assert_eq!(
+            notes(&inventory.prompt_diagnostics),
+            ["1 more warning was left out."]
+        );
+        // Every skill stays, and only the last ones lost their descriptions.
         assert_eq!(inventory.skills.len(), 2048);
+        let kept = inventory
+            .skills
+            .iter()
+            .take_while(|skill| skill.description == description)
+            .count();
+        assert!(kept > 1024 && kept < 2048, "{kept}");
         assert!(
-            inventory
-                .skills
+            inventory.skills[kept..]
                 .iter()
                 .all(|skill| skill.description.is_empty())
         );
-        assert_eq!(inventory.skill_diagnostics.len(), 1);
-        assert_eq!(inventory.skill_diagnostics[0].message, "m".repeat(256));
-        assert_eq!(inventory.diagnostics, ["legacy"]);
-        assert!(serialized(&inventory) <= MAX_RESOURCE_INVENTORY_BYTES);
     }
 
     #[test]
@@ -308,14 +360,16 @@ mod tests {
         assert!(serialized(&inventory) > 2 * MAX_RESOURCE_INVENTORY_BYTES);
         let templates = inventory.templates.clone();
         let extensions = inventory.extensions.clone();
+        let skills = inventory.skills.clone();
         fit(&mut inventory, Omitted::default());
         let size = serialized(&inventory);
         assert!(size <= MAX_RESOURCE_INVENTORY_BYTES, "{size}");
         assert!(size > MAX_RESOURCE_INVENTORY_BYTES - 128 * 1024, "{size}");
-        // Only descriptions, legacy strings and diagnostics went.
+        // Only legacy strings and diagnostics went: the skills keep their
+        // descriptions for the `skill:` commands' menu.
         assert_eq!(inventory.templates, templates);
         assert_eq!(inventory.extensions, extensions);
-        assert_eq!(inventory.skills.len(), 512);
+        assert_eq!(inventory.skills, skills);
         assert!(inventory.diagnostics.is_empty());
         // The longest list lost the most, and each list says how many.
         let kept = |list: &[ResourceDiagnostic]| {
