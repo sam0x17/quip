@@ -2393,6 +2393,150 @@ async fn reused_calibrations_stand_after_failed_validations_only_once_asked_agai
     }
 }
 
+/// A measurement used for a second run starts afresh: no steps, progress,
+/// footprint or load count of the first one carries over.
+#[tokio::test]
+async fn a_reused_measurement_starts_each_run_afresh() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let cancel = ProbeCancel::new();
+    let mut probe = mac_probe(
+        MacScript {
+            guard: Some((80 * 1024, 96 * GIB)),
+            ask_twists: vec![(
+                3,
+                Twist {
+                    cancel: true,
+                    slow: Some(Duration::from_secs(5)),
+                },
+            )],
+            ..MacScript::default()
+        },
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    lock(&probe.world).cancel = cancel.clone();
+    let (_root, state) = state();
+    let first = probe_run(
+        &state,
+        Production::default(),
+        request("first", target.clone()),
+        &mut probe.measurement,
+        Some(cancel),
+    )
+    .await;
+    assert_eq!(first.outcome.phase, ProbePhase::Cancelled);
+
+    // Another profile on a host without the guard's refusal.
+    {
+        let mut world = lock(&probe.world);
+        world.script.guard = None;
+        world.script.ask_twists.clear();
+    }
+    let mut other = target.clone();
+    other.profile.weights = "fixture/qwen4@4567".into();
+    let (_root, state) = self::state();
+    let second = probe_run(
+        &state,
+        Production::default(),
+        request("second", other.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(
+        second.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        second.outcome
+    );
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let kinds: Vec<ProbeStepKind> = report.steps.iter().map(|step| step.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ProbeStepKind::Load,
+            ProbeStepKind::Calibrate,
+            ProbeStepKind::Calibrate,
+            ProbeStepKind::Validate
+        ]
+    );
+    assert_eq!(report.memory_model.unwrap().guard_bytes_per_token, None);
+    let first_step = second
+        .progress
+        .iter()
+        .find(|progress| progress.step.steps > 0)
+        .unwrap();
+    assert_eq!(first_step.step.step, 1);
+
+    // On Linux, the first load of the second run is predicted as cold as
+    // the page cache says, not warm from the first run's load.
+    let cold = LinuxScript {
+        prediction: LoadPrediction {
+            file_bytes: 18_500_000_000,
+            resident_bytes: Some(0),
+            unknown: None,
+        },
+        ask_twists: vec![(
+            0,
+            Twist {
+                cancel: true,
+                slow: Some(Duration::from_secs(5)),
+            },
+        )],
+        ..LinuxScript::default()
+    };
+    let cancel = ProbeCancel::new();
+    let mut probe = linux_probe(cold);
+    lock(&probe.world).cancel = cancel.clone();
+    let target = linux_target();
+    let (_root, state) = self::state();
+    let first = probe_run(
+        &state,
+        Production::default(),
+        request("first", target.clone()),
+        &mut probe.measurement,
+        Some(cancel),
+    )
+    .await;
+    assert_eq!(first.outcome.phase, ProbePhase::Cancelled);
+    lock(&probe.world).script.ask_twists.clear();
+    let (_root, state) = self::state();
+    let second = probe_run(
+        &state,
+        Production::default(),
+        request("second", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(
+        second.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        second.outcome
+    );
+    let load = second
+        .progress
+        .iter()
+        .find(|progress| progress.step.detail.starts_with("Loading at"))
+        .unwrap();
+    assert_eq!(load.step.step, 2);
+    assert_eq!(load.step.eta, Some(Duration::from_secs(90)));
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report
+            .steps
+            .iter()
+            .filter(|step| step.kind == ProbeStepKind::Load)
+            .count(),
+        1
+    );
+}
+
 fn recorded_run(
     phase: ProbePhase,
     previous: Option<CapacityReceipt>,

@@ -82,7 +82,13 @@ pub struct MacMeasurement<E: ProbeEngines, S> {
     sampler: Arc<Mutex<S>>,
     clock: Arc<dyn Clock>,
     inputs: MacProbeInputs,
-    session: Option<E::Session>,
+    state: MacState<E::Session>,
+}
+
+/// What one run has measured so far. Every run starts from a new one, so a
+/// measurement used again keeps nothing of an earlier run.
+struct MacState<Session> {
+    session: Option<Session>,
     loaded: bool,
     instances: u32,
     offload: bool,
@@ -95,17 +101,9 @@ pub struct MacMeasurement<E: ProbeEngines, S> {
     progress: u32,
 }
 
-impl<E, S> MacMeasurement<E, S>
-where
-    E: ProbeEngines,
-    S: ProbeSampler<Sample = MacSample> + 'static,
-{
-    pub fn new(engines: E, sampler: S, clock: Arc<dyn Clock>, inputs: MacProbeInputs) -> Self {
+impl<Session> MacState<Session> {
+    fn new() -> Self {
         Self {
-            engines,
-            sampler: Arc::new(Mutex::new(sampler)),
-            clock,
-            inputs,
             session: None,
             loaded: false,
             instances: 1,
@@ -119,6 +117,22 @@ where
             progress: 0,
         }
     }
+}
+
+impl<E, S> MacMeasurement<E, S>
+where
+    E: ProbeEngines,
+    S: ProbeSampler<Sample = MacSample> + 'static,
+{
+    pub fn new(engines: E, sampler: S, clock: Arc<dyn Clock>, inputs: MacProbeInputs) -> Self {
+        Self {
+            engines,
+            sampler: Arc::new(Mutex::new(sampler)),
+            clock,
+            inputs,
+            state: MacState::new(),
+        }
+    }
 
     pub fn engines(&self) -> &E {
         &self.engines
@@ -129,9 +143,9 @@ where
     const STEPS: u32 = 7;
 
     fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
-        self.progress = (self.progress + 1).min(Self::STEPS);
+        self.state.progress = (self.state.progress + 1).min(Self::STEPS);
         cx.recorder.progress(StepProgress {
-            step: self.progress,
+            step: self.state.progress,
             steps: Self::STEPS,
             detail,
             eta,
@@ -141,12 +155,12 @@ where
 
     /// The planned time of a validation at `context`.
     fn validation_time(&self, context: u64) -> Duration {
-        Duration::from_secs_f64(context as f64 / self.prefill.max(1.0) + 30.0)
+        Duration::from_secs_f64(context as f64 / self.state.prefill.max(1.0) + 30.0)
     }
 
     async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
-        self.loaded = false;
-        if self.session.take().is_some() {
+        self.state.loaded = false;
+        if self.state.session.take().is_some() {
             self.engines.stop().await;
             // The engine is gone: crash recovery has nothing to stop, and a
             // record still naming it only costs a start-time check.
@@ -173,9 +187,9 @@ where
             .map_err(|error| End::Failed(format!("the probe engine did not start: {error}")))?;
         let recorded = cx.recorder.engine(started.identity.clone());
         stepper.watch(started.processes);
-        self.session = Some(started.session);
-        self.instances = instances;
-        self.offload = offload;
+        self.state.session = Some(started.session);
+        self.state.instances = instances;
+        self.state.offload = offload;
         recorded.map_err(End::record)
     }
 
@@ -222,20 +236,20 @@ where
         cx: &mut MeasureContext<'_>,
     ) -> Result<(), End> {
         let mut retried = false;
-        while !self.loaded {
-            if self.session.is_none() {
-                self.launch(stepper, cx, self.instances, self.offload)
+        while !self.state.loaded {
+            if self.state.session.is_none() {
+                self.launch(stepper, cx, self.state.instances, self.state.offload)
                     .await?;
             }
             self.progress(cx, "Loading the model".into(), None);
             let mut watch = MacWatch::new(
                 MacContract {
-                    budget_bytes: self.budget_bytes,
+                    budget_bytes: self.state.budget_bytes,
                 },
                 stepper.sample().await,
             );
             let started = self.clock.now();
-            let Some(session) = self.session.as_mut() else {
+            let Some(session) = self.state.session.as_mut() else {
                 continue;
             };
             let stepped = stepper.step(&mut watch, session.load()).await;
@@ -245,22 +259,22 @@ where
                 Stepped::Done(Ok(loaded)) => {
                     let resident = watch.summary().footprint.map(|footprint| footprint.end);
                     step.resident_bytes = resident;
-                    self.steps.push(step);
+                    self.state.steps.push(step);
                     let Some(resident) = resident else {
                         return Err(End::Failed(
                             "the probe engine's memory footprint could not be read".into(),
                         ));
                     };
-                    self.resident_bytes = Some(resident);
+                    self.state.resident_bytes = Some(resident);
                     if let Some(ceiling) = loaded.guard_ceiling_bytes {
-                        self.conditions.omlx_final_ceiling_bytes = Some(ceiling);
+                        self.state.conditions.omlx_final_ceiling_bytes = Some(ceiling);
                     }
-                    self.loaded = true;
+                    self.state.loaded = true;
                 }
                 Stepped::Done(Err(error)) => {
                     step.outcome = ProbeStepOutcome::LoadFailed;
                     step.detail = Some(error.to_string());
-                    self.steps.push(step);
+                    self.state.steps.push(step);
                     return Err(End::Failed(format!(
                         "the probe engine did not load the model: {error}"
                     )));
@@ -268,8 +282,8 @@ where
                 Stepped::Aborted { abort, .. } => {
                     step.outcome = abort.outcome();
                     step.detail = Some(abort.to_string());
-                    self.steps.push(step);
-                    let kind = classify_abort(&abort, None, self.budget_bytes);
+                    self.state.steps.push(step);
+                    let kind = classify_abort(&abort, None, self.state.budget_bytes);
                     self.stop_engine(cx).await;
                     match kind {
                         AbortKind::Foreign if !retried => {
@@ -308,12 +322,12 @@ where
             self.ensure_loaded(stepper, cx).await?;
             let mut watch = MacWatch::new(
                 MacContract {
-                    budget_bytes: self.budget_bytes,
+                    budget_bytes: self.state.budget_bytes,
                 },
                 stepper.sample().await,
             );
             let started = self.clock.now();
-            let Some(session) = self.session.as_mut() else {
+            let Some(session) = self.state.session.as_mut() else {
                 continue;
             };
             let stepped = stepper.step(&mut watch, session.ask(prompt)).await;
@@ -331,7 +345,7 @@ where
                     step.decode_tokens_per_second = rate(answer.decode_tokens_per_second());
                     if !answer.passed() {
                         step.outcome = ProbeStepOutcome::RecallFailed;
-                        self.steps.push(step);
+                        self.state.steps.push(step);
                         if !recall_retried {
                             recall_retried = true;
                             continue;
@@ -344,10 +358,10 @@ where
                             .is_some_and(|rate| rate < MAC_DECODE_FLOOR)
                     {
                         step.outcome = ProbeStepOutcome::DecodeSlow;
-                        self.steps.push(step);
+                        self.state.steps.push(step);
                         return Ok(Asked::Failed(MacValidation::DecodeSlow));
                     }
-                    self.steps.push(step);
+                    self.state.steps.push(step);
                     return Ok(Asked::Passed { answer, peak });
                 }
                 Stepped::Done(Err(OracleError::Guard(rejection))) => {
@@ -356,11 +370,11 @@ where
                     if rejection.aborted {
                         step.outcome = ProbeStepOutcome::ReserveShort;
                         step.detail = Some("the memory guard stopped the prefill".into());
-                        self.steps.push(step);
+                        self.state.steps.push(step);
                         return Ok(Asked::Failed(MacValidation::ContractAbort));
                     }
                     step.outcome = ProbeStepOutcome::GuardRejected;
-                    self.steps.push(step);
+                    self.state.steps.push(step);
                     self.note_guard(&rejection, prompt);
                     return Ok(Asked::Failed(MacValidation::GuardRejected {
                         rejection,
@@ -373,15 +387,15 @@ where
                         OracleError::Evicted if !evict_retried => {
                             evict_retried = true;
                             step.outcome = ProbeStepOutcome::Error;
-                            self.steps.push(step);
-                            self.loaded = false;
+                            self.state.steps.push(step);
+                            self.state.loaded = false;
                         }
                         OracleError::Evicted
                         | OracleError::OutOfMemory(_)
                         | OracleError::Disconnected
                         | OracleError::WorkerExited { .. } => {
                             step.outcome = ProbeStepOutcome::ReserveShort;
-                            self.steps.push(step);
+                            self.state.steps.push(step);
                             // The engine may be gone or holding the
                             // failed request's memory.
                             self.stop_engine(cx).await;
@@ -389,7 +403,7 @@ where
                         }
                         error => {
                             step.outcome = ProbeStepOutcome::Error;
-                            self.steps.push(step);
+                            self.state.steps.push(step);
                             return Err(End::Failed(format!(
                                 "a {}-token request failed: {error}",
                                 grouped(prompt)
@@ -400,11 +414,11 @@ where
                 Stepped::Aborted { abort, stop_engine } => {
                     step.outcome = abort.outcome();
                     step.detail = Some(abort.to_string());
-                    self.steps.push(step);
+                    self.state.steps.push(step);
                     if stop_engine {
                         self.stop_engine(cx).await;
                     }
-                    match classify_abort(&abort, peak, self.budget_bytes) {
+                    match classify_abort(&abort, peak, self.state.budget_bytes) {
                         AbortKind::Foreign if !foreign_retried => {
                             foreign_retried = true;
                             self.wait_for_quiet(stepper, cx).await?;
@@ -424,14 +438,14 @@ where
 
     /// The guard's own bytes per token, for the report's memory model.
     fn note_guard(&mut self, rejection: &GuardRejection, prompt: u64) {
-        if self.guard_bytes_per_token.is_some() || prompt == 0 {
+        if self.state.guard_bytes_per_token.is_some() || prompt == 0 {
             return;
         }
         let current = rejection
             .current_bytes
-            .or(self.resident_bytes)
+            .or(self.state.resident_bytes)
             .unwrap_or_default();
-        self.guard_bytes_per_token = rejection
+        self.state.guard_bytes_per_token = rejection
             .estimated_bytes
             .and_then(|estimated| estimated.checked_sub(current))
             .map(|kv| kv / prompt);
@@ -466,7 +480,7 @@ where
                     if points.is_empty()
                         && let Some(rate) = prefill_rate(&answer)
                     {
-                        self.prefill = rate;
+                        self.state.prefill = rate;
                     }
                     if let Some(peak_bytes) = peak {
                         points.push(CalibrationPoint {
@@ -549,8 +563,8 @@ where
             .ok_or_else(|| End::interrupted(&cx.cancel))?;
         mac_start_gate(&gate).map_err(|refusal| End::gate(&refusal))?;
         let free_start = gate.iter().filter_map(|sample| sample.free_percent).min();
-        self.conditions.free_percent_start = free_start;
-        self.conditions.swap_bytes = gate.last().and_then(|sample| sample.swap_used_bytes);
+        self.state.conditions.free_percent_start = free_start;
+        self.state.conditions.swap_bytes = gate.last().and_then(|sample| sample.swap_used_bytes);
 
         let planned = |cost: InstanceCost| {
             plan_mac_instances(&MacInstanceInputs {
@@ -577,8 +591,8 @@ where
             .footprint
             .map_or(0, |footprint| footprint.current_bytes);
         let budget = mac_probe_budget(inputs.memory_bytes, free_start.unwrap_or(0), unloaded);
-        self.budget_bytes = budget.bytes;
-        self.conditions.others_bytes = Some(budget.others_bytes);
+        self.state.budget_bytes = budget.bytes;
+        self.state.conditions.others_bytes = Some(budget.others_bytes);
         self.ensure_loaded(stepper, cx).await?;
 
         let reused = cx
@@ -589,7 +603,7 @@ where
         let reused_calibrations = reused.is_some();
         let points = match reused {
             Some(points) => {
-                self.progress += MAC_CALIBRATION_TOKENS.len() as u32;
+                self.state.progress += MAC_CALIBRATION_TOKENS.len() as u32;
                 points
             }
             None => {
@@ -616,7 +630,8 @@ where
         let bytes_per_token = measured_slope.unwrap_or(inputs.estimate.bytes_per_token);
 
         // With R and s measured, an automatic count may change.
-        let resident_one = self.resident_bytes.unwrap_or_default() / u64::from(self.instances);
+        let resident_one =
+            self.state.resident_bytes.unwrap_or_default() / u64::from(self.state.instances);
         let measured = |resident_bytes: u64| InstanceCost {
             resident_bytes,
             bytes_per_token,
@@ -624,14 +639,14 @@ where
         };
         let plan = planned(measured(resident_one));
         let instances = choose(plan.recommended);
-        if instances != self.instances {
+        if instances != self.state.instances {
             self.launch(stepper, cx, instances, offload).await?;
             self.ensure_loaded(stepper, cx).await?;
         }
-        let resident_bytes = self.resident_bytes.unwrap_or_default();
+        let resident_bytes = self.state.resident_bytes.unwrap_or_default();
 
         let mut search = MacSearch::new(MacSearchInputs {
-            budget_bytes: self.budget_bytes,
+            budget_bytes: self.state.budget_bytes,
             model_limit: inputs.model_limit,
             instances,
             resident_bytes,
@@ -755,10 +770,10 @@ where
         let measured = async {
             self.launch(stepper, cx, instances, true).await?;
             self.ensure_loaded(stepper, cx).await?;
-            let resident = self.resident_bytes.unwrap_or_default() / u64::from(instances);
+            let resident = self.state.resident_bytes.unwrap_or_default() / u64::from(instances);
             let context = instance_context(
                 instances,
-                self.budget_bytes,
+                self.state.budget_bytes,
                 InstanceCost {
                     resident_bytes: resident,
                     bytes_per_token,
@@ -825,7 +840,7 @@ where
         bytes_per_token: u64,
         offload: bool,
     ) -> ProbeResult {
-        let passed = self.steps.iter().rev().find(|step| {
+        let passed = self.state.steps.iter().rev().find(|step| {
             step.kind == ProbeStepKind::Validate
                 && step.outcome == ProbeStepOutcome::Passed
                 && step.context_tokens == Some(result.context_tokens)
@@ -837,7 +852,7 @@ where
                 summary.push_str(&format!(
                     ", peak {} GiB of B {} GiB",
                     tenths(peak),
-                    tenths(self.budget_bytes)
+                    tenths(self.state.budget_bytes)
                 ));
             }
             if let Some(free) = passed.and_then(|step| step.min_free_percent) {
@@ -863,12 +878,12 @@ where
             reasons,
             alternatives,
             quantizations: Vec::new(),
-            steps: std::mem::take(&mut self.steps),
-            conditions: std::mem::take(&mut self.conditions),
+            steps: std::mem::take(&mut self.state.steps),
+            conditions: std::mem::take(&mut self.state.conditions),
             memory_model: Some(MemoryModel {
                 resident_bytes,
                 bytes_per_token,
-                guard_bytes_per_token: self.guard_bytes_per_token,
+                guard_bytes_per_token: self.state.guard_bytes_per_token,
             }),
             vram_model: None,
             method_label: if offload {
@@ -888,6 +903,9 @@ where
     S: ProbeSampler<Sample = MacSample> + 'static,
 {
     async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {
+        // An engine left by a run that was dropped mid-way stops first.
+        self.stop_engine(cx).await;
+        self.state = MacState::new();
         let stepper = Stepper::new(
             Arc::clone(&self.sampler),
             cx.cancel.clone(),
