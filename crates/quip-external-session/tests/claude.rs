@@ -412,3 +412,48 @@ fn symlinks_below_projects_are_skipped_by_every_lookup() {
     assert!(by_id.is_none());
     assert_eq!((folder.skipped_symlinks, all.skipped_symlinks), (1, 1));
 }
+
+#[test]
+fn folders_that_share_a_slug_list_only_their_own_sessions() {
+    let (_dir, root) = temp();
+    let config = root.join("config");
+    let dashed = root.join("a-b");
+    let nested = root.join("a/b");
+    fs::create_dir_all(&dashed).unwrap();
+    fs::create_dir_all(nested.join("sub")).unwrap();
+    assert_eq!(slug(&dashed).unwrap(), slug(&nested).unwrap());
+    let dir = projects_root(&config).join(slug(&nested).unwrap());
+    let theirs = dir.join(format!("{ID_A}.jsonl"));
+    write_lines(&theirs, &[user(ID_A, &dashed, "dashed")]);
+    // Started in a/b; the agent later changed into a/b/sub, and only that
+    // later folder is in the scanned lines.
+    let below = dir.join(format!("{ID_B}.jsonl"));
+    write_lines(&below, &[user(ID_B, &nested.join("sub"), "below")]);
+    let unknown = dir.join(format!("{ID_C}.jsonl"));
+    write_lines(
+        &unknown,
+        &[json!({"type":"user","uuid":"u","sessionId":ID_C,
+                 "message":{"role":"user","content":"no folder"}})],
+    );
+    set_mtime(&theirs, 3_000);
+    set_mtime(&below, 2_000);
+    set_mtime(&unknown, 1_000);
+    let limits = DiscoveryLimits::default();
+    let ids = |cwd: &Path| -> Vec<String> {
+        discover::list(&config, &Scope::Cwd(cwd.to_path_buf()), 10, limits)
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|s| s.file.session_id)
+            .collect()
+    };
+    assert_eq!(ids(&nested), [ID_B, ID_C]);
+    assert_eq!(ids(&dashed), [ID_A, ID_C]);
+    let latest = discover::latest_for_cwd(&config, &nested, limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.file.session_id, ID_B);
+    // The whole store still lists all three.
+    let all = discover::list(&config, &Scope::All, 10, limits).unwrap();
+    assert_eq!(all.sessions.len(), 3);
+}

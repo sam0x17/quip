@@ -7,7 +7,7 @@
 //! listing a folder, the whole store and lookup by id all skip a symlinked
 //! slug directory or session file, and listings count what they skipped.
 
-use super::{ProjectsDir, SlugError, is_session_id, projects_dir, projects_root, summary};
+use super::{SlugError, is_session_id, projects_dir, projects_root, summary};
 use crate::{DiscoveryLimits, Scope, recorded_cwd_matches, scan::ScanStats};
 use std::{
     fs::{self, DirEntry},
@@ -135,11 +135,12 @@ pub fn latest_for_cwd(
 
 /// Lists sessions newest first, at most `limit` of them.
 ///
-/// For [`Scope::Cwd`], the folder's projects directory is searched; when its
-/// slug is longer than 200 characters the directories sharing the prefix are
-/// searched and each session's recorded cwd must match. A missing projects
-/// root is an empty listing; the caller decides whether a missing config
-/// directory is an error.
+/// For [`Scope::Cwd`], the folder's projects directory is searched and each
+/// session's recorded cwd is checked (see [`CwdFilter`]): different folders
+/// can share a slug (`/w/a-b` and `/w/a/b`), and slugs longer than 200
+/// characters share directories by prefix. A missing projects root is an
+/// empty listing; the caller decides whether a missing config directory is
+/// an error.
 pub fn list(
     config_dir: &Path,
     scope: &Scope,
@@ -159,8 +160,11 @@ pub fn list(
             let dir = projects_dir(config_dir, cwd)?;
             let canonical =
                 fs::canonicalize(cwd).map_err(|error| SlugError::Canonicalize(error.kind()))?;
-            let filter = matches!(dir, ProjectsDir::Existing { .. }).then_some(canonical);
-            (dir.candidates(), filter)
+            let filter = CwdFilter {
+                canonical,
+                shared: dir.shared(),
+            };
+            (dir.candidates(), Some(filter))
         }
     };
     let mut files = Vec::new();
@@ -200,8 +204,8 @@ pub fn list(
         if !lines.has_chain || lines.sidechain {
             continue;
         }
-        if let Some(canonical) = &cwd_filter
-            && !recorded_cwd_matches(lines.cwd.as_deref(), canonical)
+        if let Some(filter) = &cwd_filter
+            && !filter.admits(lines.cwd.as_deref())
         {
             continue;
         }
@@ -222,6 +226,34 @@ pub fn list(
         });
     }
     Ok(listing)
+}
+
+/// Which sessions in a folder's projects directory belong to that folder.
+pub struct CwdFilter {
+    /// The folder, canonical.
+    pub canonical: PathBuf,
+    /// A long slug's prefix-shared directory ([`ProjectsDir::shared`]).
+    pub shared: bool,
+}
+
+impl CwdFilter {
+    /// In a prefix-shared directory the recorded cwd must be the folder. An
+    /// exact slug directory can also hold another folder's sessions, because
+    /// `/w/a-b` and `/w/a/b` share a slug, so a recorded cwd that is neither
+    /// the folder nor below it is refused there. Below it is a session started
+    /// here whose agent changed directory, since a folder below has a longer
+    /// slug of its own; a session with no recorded cwd is kept.
+    pub fn admits(&self, recorded: Option<&str>) -> bool {
+        if self.shared {
+            return recorded_cwd_matches(recorded, &self.canonical);
+        }
+        let Some(recorded) = recorded else {
+            return true;
+        };
+        let path = Path::new(recorded);
+        path.starts_with(&self.canonical)
+            || fs::canonicalize(path).is_ok_and(|resolved| resolved.starts_with(&self.canonical))
+    }
 }
 
 /// The directories found under the projects root.

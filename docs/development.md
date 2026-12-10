@@ -725,7 +725,9 @@ the folder's real path in NFC with every character outside `[A-Za-z0-9]`
 replaced by `-` (two for a character outside the Basic Multilingual Plane).
 Slugs longer than 200 characters get a hash suffix Quip cannot compute, so
 Quip searches the existing directories with the same 200-character prefix and
-keeps the sessions whose recorded folder matches. Titles follow Claude Code's
+keeps the sessions whose recorded folder matches. Shorter slugs can collide too
+(`/w/a-b` and `/w/a/b`), so a folder listing leaves out sessions recorded in a
+folder that is neither the listed one nor below it. Titles follow Claude Code's
 order: custom title, AI title, last prompt, summary, first prompt. Subagent
 transcripts are skipped. Codex threads live in
 `sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`. Titles come from
