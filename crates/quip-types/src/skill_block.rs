@@ -87,10 +87,15 @@ fn opening(text: &str) -> Option<(SkillHeader<'_>, &str)> {
     (!name.is_empty() && !location.is_empty()).then_some((SkillHeader { name, location }, rest))
 }
 
-/// JavaScript's `String.prototype.trim`: Unicode `White_Space` except U+0085,
-/// plus U+FEFF.
+/// Whether `c` is JavaScript whitespace, which `String.prototype.trim`
+/// removes: Unicode `White_Space` except U+0085, plus U+FEFF. Pi trims skill
+/// blocks' arguments, skill bodies and prompt templates with it.
+pub fn is_js_whitespace(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}'
+}
+
 fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}')
+    text.trim_matches(is_js_whitespace)
 }
 
 #[cfg(test)]
@@ -184,6 +189,22 @@ mod tests {
             ),
             block("a", "/l", "x", Some("y"))
         );
+    }
+
+    // ECMAScript's WhiteSpace (tab, vertical tab, form feed, U+FEFF and the
+    // space separators) and LineTerminator code points, which `\s` and
+    // `trim` use.
+    #[test]
+    fn javascript_whitespace_is_ecmascript_whitespace_and_line_terminators() {
+        let ecmascript = [
+            '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}',
+            '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
+            '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+            '\u{feff}',
+        ];
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            assert_eq!(is_js_whitespace(c), ecmascript.contains(&c), "{c:?}");
+        }
     }
 
     #[test]

@@ -20,7 +20,9 @@ read messages carry full-text storage independently of journal record limits.
 
 `skill_block` recognizes the text that Pi's `/skill:name` command sends, so
 clients and exports can show it as a skill block. It follows Pi 1.8.0, whose
-license is retained in [src/PI-LICENSE](src/PI-LICENSE).
+license is retained in [src/PI-LICENSE](src/PI-LICENSE). Its
+`is_js_whitespace` is the whitespace JavaScript's `trim` removes, which
+`quip-tools` also trims skill bodies and prompt templates with.
 
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated
 session queries use update time and ID as their cursor; paginated run queries
