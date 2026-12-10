@@ -4,12 +4,17 @@
 use super::{measure::ProbeResult, search::PROBE_VERSION};
 use crate::capacity::{
     CAPACITY_RECORD_SCHEMA_VERSION, CapacityProbeReport, CapacityReceipt, CapacityTarget, HostFact,
-    InstancePolicy, ProbeDecision, grouped,
+    InstancePolicy, ProbeAlternative, ProbeDecision, ProbeStep, grouped,
 };
 use quip_types::TimestampMs;
 
 /// The most bytes a receipt's method holds.
 pub const MAX_METHOD_BYTES: usize = 1_024;
+/// The most bytes of a step's detail, a reason or a limit in a report, and
+/// of each part of a run's detail.
+pub const MAX_DETAIL_BYTES: usize = 512;
+/// The most bytes of a run's detail in `probe-run.json` and its outcome.
+pub const MAX_RUN_DETAIL_BYTES: usize = 1_024;
 /// The most steps a report keeps: the last ones.
 const MAX_REPORT_STEPS: usize = 64;
 
@@ -32,18 +37,30 @@ pub fn receipt_method(label: &str, instances: u32, summary: &str, run_id: &str) 
         method.push_str(", concurrent peaks modeled");
     }
     method.push_str(&format!("; quip {}; run {run_id}", crate::build_identity()));
-    let mut clean: String = method
+    record_text(&method, MAX_METHOD_BYTES)
+}
+
+/// `text` as a record keeps it: control characters become spaces, and it
+/// is cut at a character boundary to at most `max` bytes. A record refuses
+/// either, so free text is passed through this before it is written.
+pub fn record_text(text: &str, max: usize) -> String {
+    let mut clean: String = text
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    if clean.len() > MAX_METHOD_BYTES {
-        let mut end = MAX_METHOD_BYTES;
+    if clean.len() > max {
+        let mut end = max;
         while !clean.is_char_boundary(end) {
             end -= 1;
         }
         clean.truncate(end);
     }
     clean
+}
+
+/// A report line of free text, cleaned and cut.
+fn line(text: &str) -> String {
+    record_text(text, MAX_DETAIL_BYTES)
 }
 
 /// The receipt for the measured profile with the chosen instance count, the
@@ -80,7 +97,13 @@ pub fn decide(
         profile,
         host_facts: host_facts.to_vec(),
         conditions: result.conditions.clone(),
-        steps: result.steps[skipped..].to_vec(),
+        steps: result.steps[skipped..]
+            .iter()
+            .map(|step| ProbeStep {
+                detail: step.detail.as_deref().map(line),
+                ..step.clone()
+            })
+            .collect(),
         memory_model: result.memory_model.clone(),
         vram_model: result.vram_model.clone(),
         decision: ProbeDecision {
@@ -90,10 +113,17 @@ pub fn decide(
             parallel: 1,
             quantization: result.quantization.clone(),
             ple_ssd_offload: result.ple_ssd_offload,
-            limited_by: result.limited_by.clone(),
-            reasons: result.reasons.clone(),
+            limited_by: line(&result.limited_by),
+            reasons: result.reasons.iter().map(|reason| line(reason)).collect(),
         },
-        alternatives: result.alternatives.clone(),
+        alternatives: result
+            .alternatives
+            .iter()
+            .map(|alternative| ProbeAlternative {
+                reason: alternative.reason.as_deref().map(line),
+                ..alternative.clone()
+            })
+            .collect(),
         quantizations: result.quantizations.clone(),
     };
     Decision {

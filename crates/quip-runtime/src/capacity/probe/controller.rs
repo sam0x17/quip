@@ -9,7 +9,7 @@
 
 use super::{
     ProbeTrigger,
-    decision::decide,
+    decision::{MAX_DETAIL_BYTES, MAX_RUN_DETAIL_BYTES, decide, record_text},
     measure::{
         DeferReason, MeasureContext, MeasureRecorder, Measured, Measurement, ProbeCancel,
         StepProgress,
@@ -448,6 +448,7 @@ impl<H: ProbeHost> ProbeController<H> {
                 self.record_end(run, ProbePhase::Applied, outcome.detail(detail))
             }
             Err(error) => {
+                let error = record_text(&error, MAX_DETAIL_BYTES);
                 let detail = self.restore_previous(
                     run,
                     &receipt,
@@ -485,6 +486,7 @@ impl<H: ProbeHost> ProbeController<H> {
             // start recovers whatever phase the file last holds.
             let _ = self.advance(run, ProbePhase::Restoring);
             if let Err(error) = self.host.launch_production().await {
+                let error = record_text(&error, MAX_DETAIL_BYTES);
                 let detail = outcome.text.take().unwrap_or_default();
                 outcome.text = Some(format!(
                     "{detail}; production did not relaunch: {error}. Run `quip engine start` to \
@@ -495,10 +497,25 @@ impl<H: ProbeHost> ProbeController<H> {
         self.record_end(run, phase, outcome)
     }
 
+    /// Record that the run ended in `phase`. A detail the record refuses is
+    /// left out rather than leaving the run unfinished, which would refuse
+    /// every later run until the daemon restarts.
     fn record_end(&self, run: &mut ProbeRun, phase: ProbePhase, outcome: Ended) -> ProbeOutcome {
-        run.detail = outcome.text.clone();
-        let _ = self.advance(run, phase);
-        let text = outcome.text.clone();
+        let mut text = outcome
+            .text
+            .as_deref()
+            .map(|text| record_text(text, MAX_RUN_DETAIL_BYTES));
+        run.detail = text.clone();
+        if self.advance(run, phase).is_err() {
+            run.detail = None;
+            if let Err(error) = write_probe_run(&self.state_dir, run) {
+                let detail = text.take().unwrap_or_default();
+                text = Some(record_text(
+                    &format!("{detail}; the end of the run could not be recorded: {error}"),
+                    MAX_RUN_DETAIL_BYTES,
+                ));
+            }
+        }
         outcome.into_outcome(phase, text)
     }
 }
@@ -527,10 +544,12 @@ impl Ended {
         }
     }
 
+    /// The outcome with `text`, cleaned and cut so that what follows it
+    /// still fits the record.
     fn detail(&mut self, text: impl Into<String>) -> Self {
         Self {
             run_id: std::mem::take(&mut self.run_id),
-            text: Some(text.into()),
+            text: Some(record_text(&text.into(), MAX_DETAIL_BYTES)),
             deferred: self.deferred.take(),
             receipt: self.receipt.take(),
             report: self.report.take(),

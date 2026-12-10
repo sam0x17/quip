@@ -4,8 +4,9 @@
 use super::*;
 use crate::capacity::{
     AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, CapacityProfile, CapacityReceipt,
-    CapacityTarget, HostFact, InstancePolicy, ProbePhase, ProbeRun, ProbeStepKind,
-    ProbeStepOutcome, ReceiptLookup, current_receipt, fingerprint,
+    CapacityTarget, HostFact, InstancePolicy, ProbeAlternative, ProbeConditions, ProbePhase,
+    ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome, ReceiptLookup, current_receipt,
+    fingerprint,
     host::{
         linux::{MemInfo, VmStat},
         mac::ProcessFootprint,
@@ -16,7 +17,7 @@ use crate::capacity::{
     probe::{
         Clock, GuardRejection, LoadPrediction, MacSample, ManualClock, ProbeController, ProbeHost,
         ProbeMode, ProbeOutcome, ProbeProgress, ProbeRequest, ProductionError,
-        decision::{MAX_METHOD_BYTES, receipt_method},
+        decision::{MAX_DETAIL_BYTES, MAX_METHOD_BYTES, MAX_RUN_DETAIL_BYTES, receipt_method},
         mac_probe_budget,
         recovery::{recover, recovery_plan},
         sample::{GpuProcess, GpuSample, LinuxSample, Neighbor},
@@ -1950,6 +1951,125 @@ async fn busy_work_or_a_refused_stop_defers_and_a_failed_launch_restores() {
         ["drained", "stop", "launch", "launch", "reopen"]
     );
     assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+}
+
+/// A measurement that ends as scripted, without engines.
+struct Scripted(Measured);
+
+impl Measurement for Scripted {
+    async fn measure(&mut self, _: &mut MeasureContext<'_>) -> Measured {
+        self.0.clone()
+    }
+}
+
+/// A validated result whose step, reason, alternative and limit all carry
+/// `detail`.
+fn result_with(detail: &str) -> ProbeResult {
+    let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Error);
+    step.detail = Some(detail.into());
+    ProbeResult {
+        context_tokens: 131_072,
+        output_tokens: 32_768,
+        instances: 1,
+        recommended_instances: 1,
+        ple_ssd_offload: false,
+        quantization: None,
+        validated: true,
+        limited_by: format!("the memory budget B\n{detail}"),
+        reasons: vec![detail.into()],
+        alternatives: vec![ProbeAlternative {
+            instances: None,
+            ple_ssd_offload: Some(true),
+            quantization: None,
+            available: false,
+            measured: true,
+            context_tokens: None,
+            reason: Some(format!("not measured: {detail}")),
+        }],
+        quantizations: Vec::new(),
+        steps: vec![step],
+        conditions: ProbeConditions::default(),
+        memory_model: None,
+        vram_model: None,
+        method_label: "omlx resident".into(),
+        method_summary: "validated 131072 (recall 4/4)".into(),
+    }
+}
+
+/// Records refuse control characters and text past 4 KiB, so a detail with
+/// a backend's newline or tab, or one past that size, is cleaned and cut
+/// before it is written: the run still ends, and the next one starts.
+#[tokio::test]
+async fn a_detail_with_control_characters_or_past_4_kib_still_ends_the_run() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let traceback = "a 589,824-token request failed: Internal Server Error\n  File \"server.py\", \
+                     line 1,\tin handle";
+    let long = format!(
+        "a 589,824-token request failed: {}",
+        "\u{e9}".repeat(5 * 1024 / 2)
+    );
+    let clean = |text: &str, max: usize| {
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.len() <= max, "{}", text.len());
+    };
+    for detail in [traceback.to_string(), long.clone()] {
+        let (_root, state) = state();
+        let previous = previous_receipt(&state, &target);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("failed-detail", target.clone()),
+            &mut Scripted(Measured::Failed(detail.clone())),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed);
+        let text = run.outcome.detail.unwrap();
+        clean(&text, MAX_RUN_DETAIL_BYTES);
+        assert!(
+            text.starts_with("a 589,824-token request failed: "),
+            "{text}"
+        );
+        let record = read_probe_run(&state).unwrap().unwrap();
+        assert_eq!(record.phase, ProbePhase::Failed);
+        assert_eq!(record.detail, Some(text));
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        let next = probe_run(
+            &state,
+            Production::default(),
+            request("next", target.clone()),
+            &mut Scripted(Measured::Cancelled),
+            None,
+        )
+        .await;
+        assert_eq!(next.outcome.phase, ProbePhase::Cancelled);
+    }
+
+    // In a step, an alternative, a reason or the limit, the report is
+    // still written and the receipt applies.
+    for detail in [traceback, long.as_str()] {
+        let (_root, state) = state();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("step-detail", target.clone()),
+            &mut Scripted(Measured::Result(Box::new(result_with(detail)))),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        let report = read_report(&state, "omlx", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        clean(report.steps[0].detail.as_deref().unwrap(), MAX_DETAIL_BYTES);
+        clean(&report.decision.limited_by, MAX_DETAIL_BYTES);
+        clean(&report.decision.reasons[0], MAX_DETAIL_BYTES);
+        clean(
+            report.alternatives[0].reason.as_deref().unwrap(),
+            MAX_DETAIL_BYTES,
+        );
+        assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 131_072);
+    }
 }
 
 #[tokio::test]
