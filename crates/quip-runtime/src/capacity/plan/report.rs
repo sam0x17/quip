@@ -42,6 +42,28 @@ const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
 const LINUX_COLD_LOAD_SECONDS: u64 = 80;
 const LINUX_WORST_SECONDS: u64 = 20 * 60;
 
+/// How long a probe stops the model on `backend`, as the plan, settings
+/// and dialogs say it: `about 8 minutes, usually under 20, at most 45` on a
+/// Mac. A context-only probe runs the same steps under the same budgets
+/// and differs from a full one by at most a relaunch at another count, so
+/// both scopes take this long.
+pub fn probe_duration(backend: &str) -> String {
+    match backend {
+        "llama.cpp" => format!(
+            "about {} minutes, {LINUX_COLD_LOAD_SECONDS} seconds more if the weights are read \
+             from disk, at most {} minutes",
+            LINUX_EXPECTED_SECONDS / 60,
+            LINUX_WORST_SECONDS / 60
+        ),
+        _ => format!(
+            "about {} minutes, usually under {}, at most {}",
+            MAC_EXPECTED_SECONDS / 60,
+            MAC_SOFT_SECONDS / 60,
+            MAC_WORST_SECONDS / 60
+        ),
+    }
+}
+
 /// What the plan reads.
 pub struct PlanContext<'a> {
     pub settings: &'a Settings,
@@ -758,11 +780,8 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             expected_seconds: MAC_EXPECTED_SECONDS,
             worst_seconds: MAC_WORST_SECONDS,
             disruption: format!(
-                "a probe stops the model for about {} minutes, usually under {}, at most {} \
-                 minutes; --plan stops nothing",
-                MAC_EXPECTED_SECONDS / 60,
-                MAC_SOFT_SECONDS / 60,
-                MAC_WORST_SECONDS / 60
+                "a probe stops the model for {} minutes; --plan stops nothing",
+                probe_duration("omlx")
             ),
         },
         notes: vec![
@@ -968,8 +987,8 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             expected_seconds: LINUX_EXPECTED_SECONDS,
             worst_seconds: LINUX_WORST_SECONDS,
             disruption: format!(
-                "a probe stops the model for about 2 minutes, {LINUX_COLD_LOAD_SECONDS} seconds \
-                 more if the weights are read from disk, at most 20 minutes; --plan stops nothing"
+                "a probe stops the model for {}; --plan stops nothing",
+                probe_duration("llama.cpp")
             ),
         },
         notes,
