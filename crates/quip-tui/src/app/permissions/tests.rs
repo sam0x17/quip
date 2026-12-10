@@ -525,7 +525,7 @@ fn attaching_warns_once_only_while_restricted() {
         lines[0]
             .spans
             .iter()
-            .any(|span| span.style.fg == Some(ratatui::style::Color::Yellow)),
+            .any(|span| span.style.fg == crate::palette::role("warning").fg),
         "{:?}",
         lines[0]
     );
